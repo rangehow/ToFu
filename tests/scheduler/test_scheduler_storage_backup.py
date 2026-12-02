@@ -178,17 +178,21 @@ def test_optimizer_task_rebuilds_the_durable_row_owner_principal(monkeypatch):
 
 def test_schema_36_retires_database_specific_tasks_and_adds_system_identity(
         tmp_path):
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql import schema
+    from tests.support.rust_sql_authority import (
+        SCHEMA_VERSION,
+        init_sqlite_db,
+        load_schema_contract,
+    )
 
-    connection = sqlite3.connect(tmp_path / 'schema-v35.db')
+    db_path = tmp_path / 'schema-v35.db'
+    connection = sqlite3.connect(db_path)
     connection.row_factory = sqlite3.Row
     connection.execute(
         'CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT)')
     connection.execute(
         'INSERT INTO storage_meta VALUES (?, ?)', ('schema_version', '35'))
     latest_task_table = next(
-        statement for statement in schema._TABLES
+        statement for statement in load_schema_contract()['tables']
         if 'CREATE TABLE IF NOT EXISTS storage_scheduled_tasks' in statement
     )
     connection.execute(latest_task_table.replace(
@@ -203,9 +207,13 @@ def test_schema_36_retires_database_specific_tasks_and_adds_system_identity(
         'task_type, command) VALUES (?, ?, ?, ?, ?, ?)',
         ('user-task', 7, 'User prompt', '* * * * *', 'prompt', 'status'),
     )
+    connection.commit()
+    connection.close()
 
-    schema.initialize_schema(SQLiteSession(connection))
+    init_sqlite_db(db_path)
 
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
     columns = {
         row['name'] for row in connection.execute(
             'PRAGMA table_info(storage_scheduled_tasks)')
@@ -218,7 +226,7 @@ def test_schema_36_retires_database_specific_tasks_and_adds_system_identity(
     ).fetchone()[0]
     connection.close()
 
-    assert int(version) == schema.SCHEMA_VERSION
+    assert int(version) == SCHEMA_VERSION
     assert 'system_key' in columns
     assert [tuple(row) for row in tasks] == [('user-task', '')]
 

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Check the sidecar operation registry against the authored storage catalog.
+"""Validate the authored storage operation catalog contract.
 
-Authority: ``contracts/storage_operations_v1.json`` is authored JSON (Rust
-rewrite Phase 0, docs/RUST_REWRITE_EVIDENCE.md). Change it first, then the
-sidecar registry (``lib/storage_authority_sql/operation_domains``), which stays
-the executable Python authority until the SQL mode moves to Rust. This script
-writes nothing: it checks that ``operationCount`` and ``operationsSha256``
-describe the catalog's operations and that the sidecar registry implements
-exactly the catalog (an operation or attribute on one side only fails with the
-difference). The clients derived from the catalog
+Authority: ``contracts/storage_operations_v1.json`` is the self-contained
+authored JSON contract (Rust rewrite Phase 0, docs/RUST_REWRITE_EVIDENCE.md).
+Validates ``contracts/storage_operations_v1.json`` directly (checking
+``operationCount``, ``operationsSha256``, operation schema, sorting/uniqueness,
+and the shared task-event read-guard contract).
+
+The clients derived from the catalog
 
     packages/tofu-db/src/generated_storage_operations.rs
     scripts/generated_storage_operations.py, tofu_db/generated_contract.py
@@ -31,46 +30,89 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from lib.storage_authority_sql.operation_domains import REGISTRY_VERSION  # noqa: E402
-from lib.storage_authority_sql.operation_registry import _DOMAIN_MODULES  # noqa: E402
-from lib.storage_authority_sql.schema import SCHEMA_VERSION  # noqa: E402
-
-
 CATALOG = REPOSITORY_ROOT / "contracts" / "storage_operations_v1.json"
+_REQUIRED_OP_KEYS = frozenset({
+    "name",
+    "domain",
+    "kind",
+    "receiptRequired",
+    "transactionTimeoutSeconds",
+    "ownerScope",
+})
+_OPTIONAL_OP_KEYS = frozenset({"receiptWhenTrue"})
+_ALLOWED_OP_KINDS = frozenset({"query", "command", "maintenance"})
 
 
-def _document() -> dict:
-    from importlib import import_module
+def _normalized_operation(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("operation entry must be a JSON object")
+    keys = set(raw.keys())
+    missing = sorted(_REQUIRED_OP_KEYS - keys)
+    extra = sorted(keys - (_REQUIRED_OP_KEYS | _OPTIONAL_OP_KEYS))
+    if missing or extra:
+        raise ValueError(
+            f"operation {raw.get('name')!r} has invalid keys (missing={missing}, extra={extra})"
+        )
+    name = raw["name"]
+    domain = raw["domain"]
+    kind = raw["kind"]
+    receipt_required = raw["receiptRequired"]
+    timeout_s = raw["transactionTimeoutSeconds"]
+    owner_scope = raw["ownerScope"]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("operation name must be a non-empty string")
+    if not isinstance(domain, str) or not domain.strip():
+        raise ValueError(f"{name}: domain must be a non-empty string")
+    if kind not in _ALLOWED_OP_KINDS:
+        raise ValueError(f"{name}: invalid kind {kind!r}")
+    if type(receipt_required) is not bool:
+        raise ValueError(f"{name}: receiptRequired must be boolean")
+    if timeout_s is not None and (type(timeout_s) not in (int, float) or timeout_s <= 0):
+        raise ValueError(f"{name}: transactionTimeoutSeconds must be null or positive")
+    if owner_scope != "handler-enforced":
+        raise ValueError(f"{name}: ownerScope must be 'handler-enforced'")
+    normalized: dict[str, Any] = {
+        "name": name,
+        "domain": domain,
+        "kind": kind,
+        "receiptRequired": receipt_required,
+        **(
+            {"receiptWhenTrue": raw["receiptWhenTrue"]}
+            if "receiptWhenTrue" in raw and raw["receiptWhenTrue"] is not None
+            else {}
+        ),
+        "transactionTimeoutSeconds": timeout_s,
+        "ownerScope": owner_scope,
+    }
+    return normalized
 
+
+def _document() -> dict[str, Any]:
+    """Build the canonical self-contained catalog document from JSON contract + event guard."""
     from lib.task_replay.task_event_contract import (
         EVENT_READ_GUARD_CONTRACT, EVENT_READ_GUARD_SCOPED_CONTRACT,
         EVENT_READ_GUARD_MAX_TYPES,
     )
 
-    operations: list[dict] = []
-    for domain in _DOMAIN_MODULES:
-        module = import_module(
-            f"lib.storage_authority_sql.operation_domains.{domain}"
-        )
-        for name, spec in module.OPERATIONS.items():
-            operations.append({
-                "name": name,
-                "domain": domain,
-                "kind": spec.kind,
-                "receiptRequired": bool(spec.receipt_required),
-                **({"receiptWhenTrue": spec.receipt_when_true}
-                   if spec.receipt_when_true is not None else {}),
-                "transactionTimeoutSeconds": spec.transaction_timeout_s,
-                # Existing handlers enforce owner scope.  Making that fact
-                # explicit prevents a new backend from mistaking omission in
-                # this legacy catalog for permission to run unscoped.
-                "ownerScope": "handler-enforced",
-            })
+    loaded = json.loads(CATALOG.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("storage operations catalog must be a JSON object")
+    schema_version = loaded.get("sourceSchemaVersion")
+    registry_version = loaded.get("sourceRegistryVersion")
+    if type(schema_version) is not int or schema_version < 1:
+        raise ValueError("sourceSchemaVersion must be a positive integer")
+    if type(registry_version) is not int or registry_version < 1:
+        raise ValueError("sourceRegistryVersion must be a positive integer")
+    raw_ops = loaded.get("operations")
+    if not isinstance(raw_ops, list) or not raw_ops:
+        raise ValueError("operations must be a non-empty list")
+    operations = [_normalized_operation(item) for item in raw_ops]
     operations.sort(key=lambda item: item["name"])
     canonical_operations = json.dumps(
         operations, ensure_ascii=False, separators=(",", ":"), sort_keys=True
@@ -79,8 +121,8 @@ def _document() -> dict:
         "format": "tofu.storage-operation-catalog.v1",
         "generatedBy": "scripts/gen_storage_operation_catalog.py",
         "sourceProtocol": "storage.v1",
-        "sourceSchemaVersion": SCHEMA_VERSION,
-        "sourceRegistryVersion": REGISTRY_VERSION,
+        "sourceSchemaVersion": schema_version,
+        "sourceRegistryVersion": registry_version,
         "operationCount": len(operations),
         "operationsSha256": hashlib.sha256(canonical_operations).hexdigest(),
         "operations": operations,
@@ -120,11 +162,17 @@ def _catalog_problems(catalog: dict, registry: dict) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(description=__doc__.split("\n", 1)[0]).parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.parse_args(argv)
     document = json.loads(CATALOG.read_text(encoding="utf-8"))
-    problems = _catalog_problems(document, _document())
+    try:
+        expected = _document()
+    except ValueError as exc:
+        print(f"contracts/storage_operations_v1.json is invalid: {exc}")
+        return 1
+    problems = _catalog_problems(document, expected)
     if problems:
-        print("contracts/storage_operations_v1.json and the sidecar registry disagree:")
+        print("contracts/storage_operations_v1.json validation failed:")
         for problem in problems:
             print(f"  - {problem}")
         return 1

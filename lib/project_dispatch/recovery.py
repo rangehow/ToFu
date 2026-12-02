@@ -24,6 +24,7 @@ from contextlib import ExitStack
 from lib.conversations.project_identity import normalize_project_path
 from lib.identity import require_user_id
 from lib.log import get_logger
+from . import _rust_bridge
 from .repository import LIMITS, ProjectDispatchRepository
 from .service import ProjectDispatchService
 
@@ -43,33 +44,27 @@ _RECOVERY_FILTERS = frozenset({'coordinator_profile', 'other_scope', 'other_reci
 
 def _filter_reason(assignment, *, owner, project, recipient_id, coordinator_only, affected) -> str:
     """The skip reason recovery decides from the discovered row alone, or ''."""
-    request, grant = assignment['request'], assignment['grant']
-    if coordinator_only or request.get('profile', {}).get('mode') == 'coordinator':
-        return 'coordinator_profile'
-    if grant.get('lifecycleVersion') != 1:
-        return 'grant_without_durable_stop_lifecycle'
-    if request['projectPath'] != project or grant['owner'] != owner:
-        return 'other_scope'
-    if recipient_id is not None and request['recipientId'] != recipient_id:
-        return 'other_recipient'
-    if affected is not None and assignment['id'] not in affected:
-        return 'not_a_dependent'
-    return ''
+    return _rust_bridge.call(
+        'pd_rec_filter_reason',
+        {
+            'assignment': assignment,
+            'owner': owner,
+            'project': project,
+            'recipient_id': recipient_id,
+            'coordinator_only': bool(coordinator_only),
+            'affected': list(affected) if affected is not None else None,
+        },
+    )
 
 
 def _recovery_skip_reason(assignment, repository, *, owner, project, recipient_id,
                           coordinator_only, affected, clock, attempts=None) -> str:
-    """Why recovery leaves this assignment alone, or '' when it is eligible.
-
-    Evaluated in the original order, so the restart-paused read still runs only
-    for assignments that pass the cheaper checks. ``attempts`` holds execution
-    attempts the pass already read together (id -> row or the read's error).
-    """
+    """Why recovery leaves this assignment alone, or '' when it is eligible."""
     reason = _filter_reason(assignment, owner=owner, project=project, recipient_id=recipient_id,
                             coordinator_only=coordinator_only, affected=affected)
     if reason:
         return reason
-    request, grant = assignment['request'], assignment['grant']
+    resume = None
     if assignment['execution'] is not None:
         attempt = (attempts or {}).get(assignment['execution']['attemptId'])
         if isinstance(attempt, Exception):
@@ -77,41 +72,20 @@ def _recovery_skip_reason(assignment, repository, *, owner, project, recipient_i
         resume = repository.restart_resume(assignment, attempt=attempt)
         if resume is None:
             return 'execution_not_restart_paused'
-        if grant['revoked']:
-            # Nothing can continue it, so its cut-off calls await no check.
-            return 'grant_revoked'
-        verdict = resume['verdict']
-        if verdict['supersededBy']:
-            # A newer input owns the lane.
-            return 'restart_paused_turn_superseded_by:' + verdict['supersededBy']
-        if resume.get('review'):
-            # Its Coordinator checks the calls the restart cut off before continuing it.
-            return 'restart_paused_turn_effect_unknown'
-        if resume['option'] is None:
-            return 'restart_paused_turn_offers_no_continue'
-    if grant['revoked']:
-        return 'grant_revoked'
-    deadline = request['budget'].get('deadline')
-    if deadline is not None and deadline <= clock():
-        return 'deadline_passed'
-    return ''
+    now = clock() if assignment['request']['budget'].get('deadline') is not None else 0.0
+    return _rust_bridge.call(
+        'pd_rec_post_filter_skip_reason',
+        {'assignment': assignment, 'resume': resume, 'now': float(now)},
+    )
 
 
 def _log_recovery_skip(assignment, owner, reason: str) -> None:
-    """Leave a trace for every decision not to resume a lane that has run.
-
-    One counter used to hide all of these; a restart left four of five
-    interrupted lanes without an attempt and no line saying why. A
-    restart-paused lane whose authority ended is a warning; filters and
-    settled executions stay at debug so ordinary passes add no noise.
-    """
-    ran = assignment['execution'] is not None
-    if reason in _RECOVERY_FILTERS or reason == 'execution_not_restart_paused' or not ran:
-        level = logging.DEBUG
-    elif reason in {'grant_revoked', 'deadline_passed', 'restart_paused_turn_effect_unknown'}:
-        level = logging.WARNING
-    else:
-        level = logging.INFO
+    """Leave a trace for every decision not to resume a lane that has run."""
+    level_name = _rust_bridge.call(
+        'pd_rec_log_level',
+        {'has_execution': assignment['execution'] is not None, 'reason': reason},
+    )
+    level = {'DEBUG': logging.DEBUG, 'WARNING': logging.WARNING}.get(level_name, logging.INFO)
     logger.log(level, '[ProjectDispatch] recovery left assignment=%s owner=%s unresumed: %s',
                assignment.get('id'), owner, reason)
 
@@ -148,15 +122,10 @@ def recover_project_dispatch(owner: int, project: str, *, recipient_id=None, coo
         rows, settled = repository.discover()
     if repository.storage_version == 1 and len(rows) > LIMITS['assignmentsPerProject']:
         raise ValueError('Project dispatch recovery record exceeds its bounded capacity')
-    # Persisted edges point backward in insertion order. One pass includes
-    # transitive dependents whose own completed evidence predates this wake.
-    affected = {prerequisite_id} if prerequisite_id is not None else None
-    if affected is not None:
-        for row in rows:
-            if any(ref['assignmentId'] in affected
-                   for ref in row['request'].get('dependencies', [])):
-                affected.add(row['id'])
-        affected.discard(prerequisite_id)
+    affected = (
+        set(_rust_bridge.call('pd_rec_affected_dependents', {'rows': rows, 'prerequisite_id': prerequisite_id}))
+        if prerequisite_id is not None else None
+    )
     stats = _stats()
     # Every lane the filters leave is decided from its execution attempt: read
     # them in one exchange, not one round trip per lane.
@@ -323,15 +292,13 @@ def recover_conversation_dispatch(conversation_id: str, *, user_id: int,
         conversations = ConversationRepository()
     row = conversations.get(conversation_id, user_id=owner, include_messages=False)
     metadata = getattr(row, 'metadata', row)
-    if not isinstance(metadata, Mapping):
+    project = _rust_bridge.call('pd_rec_extract_settings_project', {
+        'metadata': dict(metadata) if isinstance(metadata, Mapping) else None,
+        'require_coordinator_source': False,
+    }, sanitize=True)
+    if not project:
         return _stats()
-    settings = metadata.get('settings') or {}
-    if not isinstance(settings, Mapping):
-        return _stats()
-    project = settings.get('canonicalProjectPath') or settings.get('projectPath')
-    if not isinstance(project, str) or not project.strip():
-        return _stats()
-    project = normalize_project_path(project.strip())
+    project = normalize_project_path(project)
     repository_factory = repository_factory or ProjectDispatchRepository
     service_factory = service_factory or ProjectDispatchService
     repository = repository_factory(owner, project)
@@ -374,22 +341,24 @@ def revoke_conversation_dispatch(conversation_id, *, user_id, occurred_at=None,
         conversations = ConversationRepository()
     snapshot = conversations.get(conversation_id, user_id=owner, include_messages=False)
     metadata = getattr(snapshot, 'metadata', snapshot)
-    settings = metadata.get('settings') if isinstance(metadata, Mapping) else None
-    if not isinstance(settings, Mapping):
-        return outcome
-    project = settings.get('canonicalProjectPath') or settings.get('projectPath')
+    project = _rust_bridge.call('pd_rec_extract_settings_project', {
+        'metadata': dict(metadata) if isinstance(metadata, Mapping) else None,
+        'require_coordinator_source': False,
+    }, sanitize=True)
     if not project:
         return outcome
     project = normalize_project_path(project)
     repository = (repository_factory or ProjectDispatchRepository)(owner, project)
 
-    def referenced(row):
-        return (not row['grant']['revoked'] and row['grant']['createdAt'] <= timestamp
-                and conversation_id in (row['request']['coordinatorId'], row['request']['recipientId']))
+    def referenced_rows():
+        return _rust_bridge.call(
+            'pd_rec_referenced_grants',
+            {'rows': repository.list(), 'conversation_id': conversation_id, 'timestamp': float(timestamp)},
+        )
 
     # A conversation with no referenced grant has nothing to order against publication.
     try:
-        if not any(referenced(row) for row in repository.list()):
+        if not referenced_rows():
             return outcome
     except DispatchContention:
         pass
@@ -407,10 +376,8 @@ def revoke_conversation_dispatch(conversation_id, *, user_id, occurred_at=None,
             return outcome
         try:
             # Reread under the same lock as publication's final checks.
-            for row in repository.list():
-                if not referenced(row):
-                    continue
-                repository.revoke(row['id'], expected_revision=row['grant']['revision'])
+            for row in referenced_rows():
+                repository.revoke(row['id'], expected_revision=row['revision'])
                 outcome['revoked'] += 1
         except DispatchContention:
             # Concurrent writers share the project CAS; later grants would
@@ -438,18 +405,18 @@ def worker_conversation_admission(conversation_id, *, user_id, conversations=Non
         conversations = ConversationRepository()
     snapshot = conversations.get(conversation_id, user_id=owner, include_messages=False)
     metadata = getattr(snapshot, 'metadata', snapshot)
-    settings = metadata.get('settings') if isinstance(metadata, Mapping) else None
-    if not isinstance(settings, Mapping) or not settings.get('_coordinatorSource'):
-        return None
-    project = settings.get('canonicalProjectPath') or settings.get('projectPath')
-    if not isinstance(project, str) or not project.strip():
+    project = _rust_bridge.call('pd_rec_extract_settings_project', {
+        'metadata': dict(metadata) if isinstance(metadata, Mapping) else None,
+        'require_coordinator_source': True,
+    }, sanitize=True)
+    if not project:
         return None
     repository = (repository_factory or ProjectDispatchRepository)(
-        owner, normalize_project_path(project.strip()))
-    rows = [row for row in repository.list() if row['request']['recipientId'] == conversation_id]
-    if not rows:
-        return None
-    return repository.admission(max(rows, key=lambda row: row['grant']['createdAt'])['id'])
+        owner, normalize_project_path(project))
+    latest_id = _rust_bridge.call('pd_rec_latest_worker_assignment_id', {
+        'rows': repository.list(), 'conversation_id': conversation_id,
+    })
+    return repository.admission(latest_id) if latest_id is not None else None
 
 
 def recover_persisted_dispatch(*, client=None, repository_factory=None, recovery=None):
@@ -471,15 +438,14 @@ def recover_persisted_dispatch(*, client=None, repository_factory=None, recovery
     while True:
         page = client.query('record.list', {'namespace': NAMESPACE, 'prefix': '',
                             'after_key': cursor, 'limit': 4}, deadline=30.0)
-        if not isinstance(page, list) or len(page) > 4:
-            raise ValueError('Invalid bounded project dispatch recovery page')
-        if not page:
+        validated = _rust_bridge.call('pd_rec_validate_persisted_page', {
+            'page': page, 'cursor': cursor,
+        }, sanitize=True)
+        if not validated['rows']:
             break
-        for item in page:
-            key, value = item.get('key'), item.get('value')
-            if not isinstance(key, str) or not key or key <= cursor or not isinstance(value, Mapping):
-                raise ValueError('Invalid project dispatch recovery cursor/binding')
-            cursor = key
+        cursor = validated['cursor']
+        for item in validated['rows']:
+            key, value = item['key'], item['value']
             binding = value.get('binding') or {}
             owner = require_user_id(binding.get('owner'), context='persisted project dispatch discovery')
             project = normalize_project_path(binding.get('projectPath'))

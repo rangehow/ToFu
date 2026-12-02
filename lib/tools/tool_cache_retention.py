@@ -18,25 +18,16 @@ retries. Installed uv tools, managed Pythons and npm data are never touched.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import threading
 
 from lib.log import get_logger
+from lib.tools import _rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
-# uv holds a shared lock on its cache for the whole life of every `uv run`
-# process, and its prune needs the exclusive lock. Vendored MCP launchers are
-# long-lived `uv run` processes on the `uv` cache, so a cache shared with them
-# could never be pruned while Tofu runs; commands get their own uv cache. The
-# launcher cache is not pruned here: uv's prune also deletes cached `uv run`
-# environments, which would undo every launcher warm.
 COMMAND_UV_CACHE = 'uv-commands'
-
-_INSTALLER = re.compile(
-    r'(?:^|[\s;&|()`/])(?:uvx?|pip[0-9.]*)(?=\s|$)|(?:^|\s)-m\s+pip(?=\s|$)')
 
 _lock = threading.Lock()
 _running: set[str] = set()
@@ -49,7 +40,9 @@ def command_uv_cache(cache_root: str) -> str:
 
 def invokes_package_installer(command: str) -> bool:
     """Whether COMMAND ran uv, uvx or pip (each can fill the package caches)."""
-    return bool(command) and bool(_INSTALLER.search(command))
+    return bool(command) and bool(
+        _bridge.call('invokes_package_installer', {'command': str(command)})
+    )
 
 
 def _environment(cache_root: str) -> dict[str, str]:

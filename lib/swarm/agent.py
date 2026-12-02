@@ -1,29 +1,22 @@
-"""Swarm scheduling adapter over the canonical child invocation runtime.
-
-Execution, requests, tools, retries, compaction and terminal evidence belong to
-lib.tasks_pkg. This adapter owns role selection and bounded Swarm projections.
-"""
+"""Swarm scheduling adapter over the canonical child invocation runtime."""
 from __future__ import annotations
 
-import base64
-import binascii
 import copy
 import json
+import math
 import os
-import re
 import time
 import uuid
 from collections.abc import Callable
 
-from lib.image_mime import sniff_image_mime
 from lib.log import get_logger
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.liveness import ProgressBeacon, thread_progress_sink
 from lib.swarm.persistence_contract import (
-    SWARM_CHECKPOINT_MARKER_RESULT_FIELDS, SWARM_CHECKPOINT_MARKER_TEXT_CHARACTERS,
+    SWARM_CHECKPOINT_MARKER_RESULT_FIELDS,
 )
 from lib.swarm.presentation_budget import (
-    SWARM_TOOL_ARGS_BRIEF_CHARS, SWARM_TOOL_TIMELINE_DETAIL_CHARS,
-    SWARM_TOOL_TIMELINE_ROW_LIMIT,
+    SWARM_TOOL_TIMELINE_DETAIL_CHARS,
 )
 from lib.swarm.protocol import ArtifactStore, SubAgentResult, SubAgentStatus, SubTaskSpec, SwarmEvent
 from lib.swarm.registry import get_role_model_hint, get_role_system_suffix, resolve_model_for_tier, scope_tools_for_spec
@@ -31,202 +24,85 @@ from lib.swarm.tools import ARTIFACT_TOOL_NAMES, ARTIFACT_TOOLS
 from lib.utils import fast_deepcopy
 
 logger = get_logger(__name__)
-
-# ─────────────────────────────────────────────────
-#  Constants
-# ─────────────────────────────────────────────────
+_pres_rust = _rust_op("presentation")
+_exec_rust = _rust_op("execution")
 
 # Default truncation limit for tool results (chars)
 DEFAULT_TOOL_RESULT_MAX_CHARS = 30_000
-
-#: Compatibility name retained for tests and diagnostics. Live and durable
-#: timelines share one presentation budget; authoritative child messages and
-#: the final answer remain complete outside this reconstructible preview.
 _SSE_TOOL_PREVIEW_CHARS = SWARM_TOOL_TIMELINE_DETAIL_CHARS
-
 
 _FLOW_ROUND_MAX_DEPTH = 6
 _FLOW_ROUND_MAX_ITEMS = 100
 _FLOW_ROUND_MAX_STRING_CHARS = SWARM_TOOL_TIMELINE_DETAIL_CHARS
-# Rich renderer payloads are durable, so their exceptional string allowance
-# needs an independent hard ceiling rather than the normal preview limit.
 _FLOW_ROUND_MAX_IMAGE_URI_CHARS = 2 * 1024 * 1024
 _FLOW_ROUND_MAX_IMAGE_URIS = 16
-_FLOW_PRIVATE_KEYS = frozenset({'todoState'})
-_FLOW_RICH_TEXT_KEYS = frozenset({'output', 'content'})
-_FLOW_IMAGE_LIST_KEYS = frozenset({'imageDataUris', 'qrImages'})
-_FLOW_CANONICAL_ROUND_KEYS = frozenset({
-    'taskId', 'roundNum', 'llmRound', 'agentId', 'toolCallId', 'toolName', 'inspectorRef',
-    'toolArgs',
-    'query', 'results', 'status', 'error', 'toolContent', 'isError',
-    'tStart', 'tEnd', '_repaired', 'rejection', 'toolRejection',
-})
-_FLOW_DATA_IMAGE_RE = re.compile(
-    r'^data:(image/(?:avif|gif|jpeg|png|svg\+xml|webp));base64,([A-Za-z0-9+/]*={0,2})$',
-    re.IGNORECASE,
-)
-_FLOW_SNIFFED_IMAGE_MIMES = frozenset({
-    'image/gif', 'image/jpeg', 'image/png', 'image/webp',
-})
+
+
+def _json_wire(value, _depth: int = 0):
+    """Coerce arbitrary Python objects into JSON-safe values before Rust IPC."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return value
+    if _depth >= _FLOW_ROUND_MAX_DEPTH + 2:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [_json_wire(item, _depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _json_wire(v, _depth + 1) for k, v in value.items()}
+    return str(value)
 
 
 def _safe_flow_image_uri(value) -> str | None:
-    """Validate one renderer image reference without fetching external data."""
-    if not isinstance(value, str) or not value:
-        return None
-    if value.startswith(('http://', 'https://', 'blob:', '/')):
-        return (value if len(value) <= _FLOW_ROUND_MAX_STRING_CHARS else None)
-    # Renderer also accepts ordinary relative paths; reject scheme-like and
-    # protocol-relative strings instead of accidentally widening that rule.
-    if not value.lower().startswith('data:'):
-        if (len(value) <= _FLOW_ROUND_MAX_STRING_CHARS
-                and '://' not in value and not value.startswith('//')
-                and not re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', value)):
-            return value
-        return None
-    if len(value) > _FLOW_ROUND_MAX_IMAGE_URI_CHARS:
-        return None
-    match = _FLOW_DATA_IMAGE_RE.fullmatch(value)
-    if not match:
-        return None
-    media_type, encoded = match.groups()
-    if not encoded or len(encoded) % 4:
-        return None
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if not raw:
-        return None
-    declared = media_type.lower()
-    if declared in _FLOW_SNIFFED_IMAGE_MIMES:
-        if sniff_image_mime(raw[:16]) != declared:
-            return None
-    # AVIF and SVG are renderer-supported but outside image_mime's raster
-    # authority. Require their cheap, unambiguous container signatures.
-    elif declared == 'image/avif':
-        if len(raw) < 12 or raw[4:8] != b'ftyp' or b'avif' not in raw[8:32]:
-            return None
-    elif declared == 'image/svg+xml':
-        head = raw[:1024].lstrip().lower()
-        if not (head.startswith(b'<svg')
-                or (head.startswith(b'<?xml') and b'<svg' in head)):
-            return None
-    return value
+    """Validate one renderer image reference without fetching external data (Rust-backed)."""
+    return _pres_rust("safe_flow_image_uri", value=_json_wire(value))
 
 
-def _sanitize_flow_public_value(value, *, depth: int = 0,
-                                field_name: str = ''):
-    """Return a bounded, context-aware JSON-safe public presentation copy."""
-    if field_name in _FLOW_IMAGE_LIST_KEYS:
-        if not isinstance(value, (list, tuple)):
-            return []
-        images = []
-        for item in value[:_FLOW_ROUND_MAX_IMAGE_URIS]:
-            if isinstance(item, str):
-                uri = _safe_flow_image_uri(item)
-                if uri:
-                    images.append(uri)
-                continue
-            if not isinstance(item, dict):
-                continue
-            uri_key = 'uri' if 'uri' in item else ('dataUrl' if 'dataUrl' in item else '')
-            uri = _safe_flow_image_uri(item.get(uri_key)) if uri_key else None
-            if not uri:
-                continue
-            descriptor = _sanitize_flow_public_value(
-                item, depth=depth + 1, field_name='')
-            if isinstance(descriptor, dict):
-                descriptor[uri_key] = uri
-                images.append(descriptor)
-        return images
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return value[:_FLOW_ROUND_MAX_STRING_CHARS]
-    if depth >= _FLOW_ROUND_MAX_DEPTH:
-        return None
-    if isinstance(value, (list, tuple)):
-        return [
-            _sanitize_flow_public_value(item, depth=depth + 1)
-            for item in value[:_FLOW_ROUND_MAX_ITEMS]
-        ]
-    if isinstance(value, dict):
-        sanitized = {}
-        for key, item in list(value.items())[:_FLOW_ROUND_MAX_ITEMS]:
-            key = str(key)[:128]
-            if key in _FLOW_PRIVATE_KEYS or key.startswith('_runtime'):
-                continue
-            sanitized[key] = _sanitize_flow_public_value(
-                item, depth=depth + 1, field_name=key)
-        return sanitized
-    return str(value)[:_FLOW_ROUND_MAX_STRING_CHARS]
+def _sanitize_flow_public_value(value, *, depth: int = 0, field_name: str = ''):
+    """Return a bounded, context-aware JSON-safe public presentation copy (Rust-backed)."""
+    return _pres_rust(
+        "sanitize_flow_public_value",
+        value=_json_wire(value),
+        depth=int(depth),
+        field_name=str(field_name or ''),
+    )
 
 
 def flow_canonical_public_round(round_entry: dict, *, agent_id: str,
                                 tool_call_id: str, tool_args: dict,
                                 tool_content='', task_id: str = '') -> dict:
-    """Snapshot executor-finalized public round fields under strict bounds."""
-    source = dict(round_entry or {})
-    source.update({
-        'llmRound': source.get('roundNum'),
-        'taskId': task_id,
-        'agentId': agent_id,
-        'toolCallId': tool_call_id,
-        'toolArgs': tool_args,
-        'toolContent': tool_content,
-    })
-    return {
-        key: _sanitize_flow_public_value(value, field_name=key)
-        for key, value in source.items()
-        if key in _FLOW_CANONICAL_ROUND_KEYS
-    }
-
-
-_FLOW_STRUCTURED_META_KEYS = {
-    'todo_write': (
-        'todos', 'todoOperation', 'todoNoop', 'todoRejected',
-        'todoAutoPopped', 'todoUpdateCount', 'todoBreadcrumbs',
-        'checklistId', 'todoRevision', 'badge', 'todoExplanation',
-    ),
-    'run_command': (
-        'command', 'exitCode', 'notRun', 'timedOut', 'interrupted',
-        'badge', 'reason', 'recovered', 'grepSearchIntercepted',
-    ),
-}
+    """Snapshot executor-finalized public round fields under strict bounds (Rust-backed)."""
+    return _pres_rust(
+        "flow_canonical_public_round",
+        round_entry=_json_wire(round_entry or {}),
+        agent_id=str(agent_id),
+        tool_call_id=str(tool_call_id),
+        tool_args=_json_wire(tool_args),
+        tool_content=_json_wire(tool_content),
+        task_id=str(task_id),
+    )
 
 
 def flow_structured_result_meta(fn_name: str, results) -> dict:
-    """Compatibility helper for callers of the former per-tool projection."""
-    keys = _FLOW_STRUCTURED_META_KEYS.get(fn_name)
-    if (not keys or not isinstance(results, list) or not results
-            or not isinstance(results[0], dict)):
-        return {}
-    meta = results[0]
-    return {key: _sanitize_flow_public_value(meta[key])
-            for key in keys if key in meta}
+    """Compatibility helper for callers of the former per-tool projection (Rust-backed)."""
+    return _pres_rust(
+        "flow_structured_result_meta",
+        fn_name=str(fn_name or ''),
+        results=_json_wire(results),
+    )
+
 
 _PRESENCE_EDIT_ACTIONS = {'write_file': 'written', 'edit_file': 'edited',
     'apply_diff': 'patched', 'apply_diffs': 'patched', 'insert_content': 'inserted',
     'insert_contents': 'inserted'}
-# Reconstructible optional streaming logs have a per-worker disk ceiling.
 SWARM_OUTPUT_LOG_BYTES = 2 * 1024 * 1024
 SWARM_OUTPUT_LOG_BUFFER_BYTES = 16 * 1024
 
 
 class RunArtifactTools:
-    """A worker's task-local tool port: its run's artifact handlers first.
-
-    First-party, unlike a custom tool environment: it serves only
-    ``ARTIFACT_TOOL_NAMES`` from the run's in-process ``ArtifactStore`` and
-    decorates ``inherited``, the parent's own task-local tools. The flag and
-    handoff attributes dispatch reads from ``task['_tool_env']`` are
-    ``inherited``'s own, absence included, so a worker partitions, confirms,
-    reuses and hands off an inherited tool exactly as its parent does. The
-    artifact tools add no flags (the registry's swarm family declares them)
-    and the port adds no schemas. Project dispatch admits it only while
-    ``inherited`` is None (``project_dispatch.scope.admit_tool``).
-    """
+    """A worker's task-local tool port: its run's artifact handlers first."""
     __slots__ = ('_handlers', 'inherited')
 
     def __init__(self, handlers: dict, inherited):
@@ -341,9 +217,6 @@ class SubAgent:
         self._round_offset = 0
         self._child = None
         # (messages, result without marker fields, append base id) exactly as
-        # this run's last acknowledged write left them: detached copies that a
-        # compact marker overlays and an append extends. The id is '' when the
-        # authority keeps no append base.
         self._durable_checkpoint = None
         self._cleaned_up = False
         self._last_presence_beat = 0.0
@@ -390,12 +263,7 @@ class SubAgent:
             self._tool_count = self.result.tool_calls_made
 
     def request_abort(self) -> bool:
-        """Flip the live child invocation's abort flag.
-
-        The child loop's abort checkpoints turn this into a cancelled
-        settlement — the same path a whole-swarm ``abort()`` takes. Returns
-        False when no invocation is currently live (pending or settled).
-        """
+        """Flip the live child invocation's abort flag."""
         child = self._child
         if child is None:
             return False
@@ -461,61 +329,31 @@ class SubAgent:
             self._log_buffer.clear()
 
     def _project_tool_event(self, event: dict) -> None:
-        """Bounded presentation only; the child owns the actual tool result."""
-        kind = event['type']
-        raw_id = event.get('toolCallId') or str(event.get('roundNum', ''))
-        call_id = f'{self._child["id"]}:{raw_id}:{event.get("roundNum", 0)}'
-        entry = next((row for row in self.result.tool_log if row['tool_call_id'] == call_id), None)
-        if entry is None:
-            if kind != 'tool_start':
-                return
-            self._tool_count += 1
-            raw_args = str(event.get('query') or '')
-            entry = {'tool_call_id': call_id, 'provider_tool_call_id': raw_id,
-                     'tool': event.get('toolName') or '', 'round': self.result.rounds_used,
-                     'args_brief': raw_args[:SWARM_TOOL_ARGS_BRIEF_CHARS],
-                     'args_brief_full_chars': len(raw_args),
-                     'status': 'running', 'preview': '', 'error': '',
-                     't_start': event.get('tStart') or int(time.time() * 1000)}
-            self.result.tool_log.append(entry)
-            del self.result.tool_log[:-SWARM_TOOL_TIMELINE_ROW_LIMIT]
-            try:
-                args = json.loads(event.get('toolArgs') or '{}')
-                if isinstance(args, dict):
-                    entry['edited_path'] = self._presence_edited_path(entry['tool'], args)
-            except (TypeError, ValueError):
-                pass
-        if isinstance(event.get('inspectorRef'), dict):
-            entry['inspectorRef'] = dict(event['inspectorRef'])
-        if kind == 'tool_result':
-            entry['result_meta'] = flow_structured_result_meta(entry['tool'], event.get('results'))
-        if kind == 'tool_complete':
+        """Bounded presentation ('preview'/'error' on tool_log) projected in Rust."""
+        has_err = False
+        if event.get('type') == 'tool_complete':
             from lib.tools.result_envelope import tool_result_error
-            failed = bool(event.get('isError') or tool_result_error(event.get('toolContent'))
-                          or event.get('status') in {'error', 'failed', 'rejected', 'cancelled', 'interrupted', 'skipped'})
-            entry['status'] = 'failed' if failed else 'done'
-            entry['elapsed'] = max(0, (event.get('tEnd', int(time.time() * 1000)) - entry['t_start']) / 1000)
-            full = str(event.get('toolContent') or '')
-            field = 'error' if failed else 'preview'
-            entry[field] = full[:SWARM_TOOL_TIMELINE_DETAIL_CHARS]
-            entry[f'{field}_full_chars'] = len(full)
-            entry[f'{field}_truncated'] = len(full) > len(entry[field])
-            if not failed and entry.get('edited_path'):
-                self._presence_record_file(entry['edited_path'], _PRESENCE_EDIT_ACTIONS[entry['tool']])
+            has_err = bool(tool_result_error(event.get('toolContent')))
+        res = _exec_rust(
+            "project_tool_event",
+            tool_log=self.result.tool_log,
+            tool_count=self._tool_count,
+            child_id=str(self._child["id"]),
+            rounds_used=self.result.rounds_used,
+            model=str(self.model or ''),
+            event=_json_wire(event),
+            tool_result_has_error=has_err,
+            now_ms=int(time.time() * 1000),
+        )
+        if not res.get("matched"):
+            return
+        self.result.tool_log[:] = res["tool_log"]
+        self._tool_count = int(res["tool_count"])
         self.result.tool_calls_made = self._tool_count
-        self._emit_event('agent_tool_call', entry['tool'], status='running', phase='tool_use',
-                         round_num=self.result.rounds_used, callId=call_id, toolName=entry['tool'], model=self.model,
-                         inspectorRef=entry.get('inspectorRef'),
-                         argsBrief=entry['args_brief'], callStatus=entry['status'],
-                         argsBriefFullChars=entry.get('args_brief_full_chars', len(entry['args_brief'])),
-                         argsBriefTruncated=entry.get('args_brief_full_chars', 0) > len(entry['args_brief']),
-                         editedPath=entry.get('edited_path') if entry['status'] == 'done' else '',
-                         resultMeta=entry.get('result_meta'),
-                         callElapsed=entry.get('elapsed', 0), preview=entry['preview'],
-                         previewFullChars=entry.get('preview_full_chars', 0),
-                         previewTruncated=entry.get('preview_truncated', False), error=entry['error'],
-                         errorFullChars=entry.get('error_full_chars', 0),
-                         errorTruncated=entry.get('error_truncated', False))
+        edit = res.get("presence_edit")
+        if edit:
+            self._presence_record_file(edit[0], edit[1])
+        self._emit_event('agent_tool_call', res["tool_name"], **res["emit_kwargs"])
         self._card_phase = 'tool_use'
 
     def _restate_card_phase(self, *, phase: str) -> None:
@@ -802,11 +640,7 @@ class SubAgent:
         return self.result
 
     def _settle_output_contract(self) -> None:
-        """Canonicalize a completed structured answer or record its violation.
-
-        A violation keeps the raw answer and the completed status: retrying a
-        worker that already acted could replay its side effects.
-        """
+        """Canonicalize a completed structured answer or record its violation."""
         if self.result.status != 'completed' or self.spec.output_schema is None:
             return
         from lib.swarm.spawn_contracts import canonical_json, parse_structured_answer
@@ -871,17 +705,7 @@ class SubAgent:
 
 
     def _emit_event(self, event_type: str, text: str, **extra):
-        """Emit a structured SwarmEvent to the parent.
-
-        Creates a proper SwarmEvent and calls on_event with both the
-        structured object (via to_dict()) and backward-compatible format
-        (via to_legacy()).
-
-        Args:
-            event_type: One of SwarmEventType values or custom string.
-            text: Human-readable description.
-            **extra: Additional fields for SwarmEvent.metadata.
-        """
+        """Emit a structured SwarmEvent to the parent."""
         if not self.on_event:
             return
 
@@ -905,16 +729,7 @@ class SubAgent:
 
 
     def _emit_stream_phase(self, phase: str, detail: str, **meta):
-        """Push a transient 'phase' status through the stream sink.
-
-        Used to surface "waiting for the model…" / "retrying…" on the live
-        chat bubble while this agent's dispatch is in flight (e.g. blocked on
-        a rate-limited strict_model). The engine's stream_sink maps it to a
-        ``step_phase`` event → the FlowEventAdapter emits a wire ``phase``
-        event (transient UI, per the retry-notification-phase-not-delta
-        convention — NEVER a delta, so it can't pollute the assistant content).
-        No-op when no stream_sink is wired (swarm / unit tests). Never raises.
-        """
+        """Push a transient 'phase' status through the stream sink."""
         if not self.stream_sink:
             return
         try:
@@ -940,13 +755,7 @@ class SubAgent:
 
 
     def _presence_announce(self, phase: str = 'working') -> None:
-        """Register this sub-agent as a live presence peer of the project root.
-
-        Keyed by ``(parent convId, agent_id)`` so N concurrent sub-agents of
-        ONE conversation are N distinct peers that group under the parent
-        conversation (the composite key in lib/presence/registry.py). No-op
-        when there's no project root or convId. Best-effort.
-        """
+        """Register this sub-agent as a live presence peer of the project root."""
         conv_id = self._presence_conv_id()
         if not (self.project_path and conv_id):
             return
@@ -998,13 +807,12 @@ class SubAgent:
 
     @staticmethod
     def _presence_edited_path(fn_name: str, args: dict) -> str:
-        """Presentation hint from an authorized tool call; publish only on success."""
-        if fn_name not in _PRESENCE_EDIT_ACTIONS:
-            return ''
-        for row in [args, *(args.get('edits') or [] if isinstance(args.get('edits'), list) else [])]:
-            if isinstance(row, dict) and isinstance(row.get('path'), str) and row['path'].strip():
-                return row['path'].strip()
-        return ''
+        """Presentation hint from an authorized tool call; publish only on success (Rust-backed)."""
+        return _exec_rust(
+            "presence_edited_path",
+            fn_name=str(fn_name or ''),
+            args=_json_wire(args),
+        )["path"]
 
 
     def _presence_idle(self) -> None:
@@ -1024,14 +832,7 @@ class SubAgent:
 
 
     def _touch_progress(self, note: str = '') -> None:
-        """Record a sign of life on the shared beacon (never raises).
-
-        Called from every point that proves forward motion: round start, token
-        deltas, tool dispatch, tool return. This is what makes an agent blocked
-        inside a long-but-live tool distinguishable from a wedged one — the
-        distinction the round-top wall clock structurally could not make,
-        because an agent stuck in a tool never reaches the top of a round.
-        """
+        """Record a sign of life on the shared beacon (never raises)."""
         try:
             self.progress_beacon.touch(self.spec.id, note)
         except Exception as e:
@@ -1040,21 +841,7 @@ class SubAgent:
 
 
     def _checkpoint(self, *, final: bool = False):
-        """Persist resumable state through the shared required-write lifecycle.
-
-        Called at every round boundary (after the assistant message +
-        tool results for the round are in ``self.messages``) and once more
-        at run end. No-op unless ``self.swarm_key`` was set by the master.
-        Model/tool intent, ready receipts and terminal results require ACK.
-        Classified pressure waits on one frozen command; it never authorizes
-        another effect or restarts the agent. The write is the smallest one
-        that leaves the durable row exactly as a full save would: a
-        constant-size marker when only compact result fields changed since
-        this run's last acknowledged write (the pre-request ``model_in_flight``
-        write-ahead), an append of the new messages when the transcript only
-        grew, and otherwise (first write of a run, a compacted or rewritten
-        prefix, a refused append base) a full save.
-        """
+        """Persist resumable state through the shared required-write lifecycle."""
         required = final or self.result.checkpoint_phase in (
             'ready', 'tools_in_flight', 'model_in_flight', 'terminal_delivery')
         if (not self.swarm_key or self.parent_task.get('_transientRuntime')
@@ -1122,40 +909,28 @@ class SubAgent:
 
     @staticmethod
     def _checkpoint_marker(durable, result: dict, messages: list) -> dict | None:
-        """Compact fields to overlay, or None when a larger write is required.
-
-        A marker is exact only while the transcript and every other result
-        field equal this run's last acknowledged write. Otherwise (first
-        checkpoint, injected or compacted messages, settled tool results, a
-        status change) an append or a full save is written.
-        """
+        """Compact fields to overlay, or None when a larger write is required (Rust-backed)."""
         if durable is None:
             return None
         durable_messages, settled, _ = durable
-        marker = {key: result[key] for key in SWARM_CHECKPOINT_MARKER_RESULT_FIELDS}
-        if any(not (value is None or isinstance(value, (bool, int, float)) or (
-                isinstance(value, str)
-                and len(value) <= SWARM_CHECKPOINT_MARKER_TEXT_CHARACTERS))
-               for value in marker.values()):
-            return None
-        if {key: value for key, value in result.items()
-                if key not in SWARM_CHECKPOINT_MARKER_RESULT_FIELDS} != settled:
-            return None
-        return marker if messages == durable_messages else None
+        return _exec_rust(
+            "checkpoint_marker",
+            durable_messages=durable_messages,
+            settled=settled,
+            result=result,
+            messages=messages,
+        )
 
     def _appended_messages(self, durable) -> list | None:
-        """Detached messages beyond the durable base, or None if it cannot grow.
-
-        Appending is exact only while the authority keeps this run's base and
-        the live transcript still starts with every message that base holds,
-        unchanged; a compacted, rewritten or shortened prefix saves in full.
-        """
+        """Detached messages beyond the durable base, or None if it cannot grow (Rust-backed)."""
         if durable is None or not durable[2]:
             return None
-        base = durable[0]
-        if len(self.messages) < len(base) or self.messages[:len(base)] != base:
-            return None
-        return fast_deepcopy(self.messages[len(base):])
+        return _exec_rust(
+            "appended_messages",
+            durable_messages=durable[0],
+            base_checkpoint_id=str(durable[2]),
+            messages=self.messages,
+        )
 
 
     def _handle_store_artifact(self, args: dict) -> str:

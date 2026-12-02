@@ -2,8 +2,8 @@
 //! carriers while serializing; no full-history Value clone, routing or retries.
 use crate::{
     agent::{Provider, ProviderError},
-    http::{Cancellation, Error, Request, Transport},
     execution_contract::ProviderStreamState,
+    http::{Cancellation, Error, Request, Transport},
     provider::{Budget, StreamResult},
     session::ExecutionSession,
 };
@@ -73,7 +73,11 @@ pub struct HttpProvider<'a> {
     cancellation: &'a Cancellation,
     text_observer: Option<Arc<dyn crate::http::TextObserver>>,
     anthropic: Option<crate::anthropic::Budget>,
-    responses: Option<(crate::responses::Budget, bool, crate::responses_request::Profile)>,
+    responses: Option<(
+        crate::responses::Budget,
+        bool,
+        crate::responses_request::Profile,
+    )>,
     preserve_chat_text_parts: bool,
     prepared_tools: Option<Arc<crate::prepared_tool_wire::PreparedToolWire>>,
 }
@@ -132,7 +136,11 @@ impl<'a> HttpProvider<'a> {
         budget: crate::responses::Budget,
         replay: bool,
     ) -> Result<Self, Value> {
-        self.with_responses_profile(budget, replay, crate::responses_request::Profile::Compatible)
+        self.with_responses_profile(
+            budget,
+            replay,
+            crate::responses_request::Profile::Compatible,
+        )
     }
     pub fn with_responses_profile(
         mut self,
@@ -220,7 +228,10 @@ impl serde_core::Serialize for Body<'_> {
         if let Some((field, limit)) = self.output {
             map.serialize_entry(field, &limit)?;
         }
-        map.serialize_entry("messages", &crate::chat_wire::Messages(self.messages, self.preserve_text_parts))?;
+        map.serialize_entry(
+            "messages",
+            &crate::chat_wire::Messages(self.messages, self.preserve_text_parts),
+        )?;
         map.serialize_entry("stream", &true)?;
         map.end()
     }
@@ -242,9 +253,13 @@ impl Write for Bytes {
     }
 }
 impl HttpProvider<'_> {
-    pub fn with_prepared_tools(mut self, state: Arc<crate::prepared_tool_wire::PreparedToolWire>, names: std::collections::BTreeSet<String>) -> Self {
-        self.prepared_tools=Some(state);
-        self.tool_names=Arc::new(names);
+    pub fn with_prepared_tools(
+        mut self,
+        state: Arc<crate::prepared_tool_wire::PreparedToolWire>,
+        names: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.prepared_tools = Some(state);
+        self.tool_names = Arc::new(names);
         self
     }
     fn round_inner(
@@ -305,15 +320,25 @@ impl HttpProvider<'_> {
                     preserve_text_parts: self.preserve_chat_text_parts,
                 },
             )
-            .map_err(|error| failure(if error.is_io() { "agent_request_budget" }
-                else { "agent_chat_request_refused" }))?;
+            .map_err(|error| {
+                failure(if error.is_io() {
+                    "agent_request_budget"
+                } else {
+                    "agent_chat_request_refused"
+                })
+            })?;
         }
         let prepared_headers = if let Some(lease) = lease {
             lease.mark_dispatched(session).map_err(|error| {
-                if stop_now(session) { ProviderError::Stopped }
-                else { ProviderError::Failed(error) }
+                if stop_now(session) {
+                    ProviderError::Stopped
+                } else {
+                    ProviderError::Failed(error)
+                }
             })?
-        } else { None };
+        } else {
+            None
+        };
         let headers = prepared_headers.unwrap_or_else(|| c.headers.clone());
         let request_bytes = body.value.len();
         let (frame_sha256, frame_bytes) = frame_identity(&body.value);
@@ -328,7 +353,13 @@ impl HttpProvider<'_> {
         // expanded Responses items. Deserialize only its shape and no content.
         let items = serde_json::from_slice::<HistoryShape>(&body.value)
             .ok()
-            .and_then(|wire| if protocol == "responses" { wire.input } else { wire.messages })
+            .and_then(|wire| {
+                if protocol == "responses" {
+                    wire.input
+                } else {
+                    wire.messages
+                }
+            })
             .map(|history| history.len());
         let request = Request {
             headers,
@@ -384,17 +415,17 @@ impl HttpProvider<'_> {
             // winning poll, after select checked the stop branches. The
             // transfer has joined its consumer and released HTTP before this
             // publication check; retain transport/provider failures below.
-            Ok(_) if stop_now(session) || self.cancellation.is_cancelled() =>
-                Err(ProviderError::Stopped),
+            Ok(_) if stop_now(session) || self.cancellation.is_cancelled() => {
+                Err(ProviderError::Stopped)
+            }
             Ok(mut response) => {
-                let evidence = cache_exchange(
-                    protocol, items, &frame_sha256, frame_bytes, &response,
-                );
+                let evidence =
+                    cache_exchange(protocol, items, &frame_sha256, frame_bytes, &response);
                 if let Some(usage) = response.usage.as_object_mut() {
                     usage.insert("_cache_exchange".into(), evidence);
                 }
                 Ok(response)
-            },
+            }
             Err(Error::Cancelled) => Err(ProviderError::Stopped),
             Err(Error::WriteTimeout) => Err(ProviderError::Failed(json!({
                 "kind":"provider_transport", "message":"Request upload timed out",
@@ -403,7 +434,9 @@ impl HttpProvider<'_> {
                 "timeoutSeconds":self.transport.write_timeout().map(|value| value.as_secs_f64())
             }))),
             Err(Error::Provider(error)) => Err(ProviderError::Failed(error.task_error())),
-            Err(Error::UnsupportedProviderProfile) => Err(ProviderError::Failed(json!({"kind":"agent_responses_profile_refused"}))),
+            Err(Error::UnsupportedProviderProfile) => Err(ProviderError::Failed(
+                json!({"kind":"agent_responses_profile_refused"}),
+            )),
             Err(Error::HttpStatus(status)) => Err(ProviderError::Failed(json!({
                 "kind":"provider_http_status", "statusCode":status
             }))),
@@ -423,9 +456,15 @@ impl Provider for HttpProvider<'_> {
         messages: &[Value],
         session: &Arc<ExecutionSession>,
     ) -> Result<StreamResult, ProviderError> {
-        let prepared=self.prepared_tools.as_ref().map(|state|state.template()).transpose()
-            .map_err(|error|ProviderError::Failed(json!({"kind":"model_projection","message":error})))?;
-        let template=prepared.as_deref().unwrap_or(&self.configuration.template);
+        let prepared = self
+            .prepared_tools
+            .as_ref()
+            .map(|state| state.template())
+            .transpose()
+            .map_err(|error| {
+                ProviderError::Failed(json!({"kind":"model_projection","message":error}))
+            })?;
+        let template = prepared.as_deref().unwrap_or(&self.configuration.template);
         self.round_inner(template, messages, session, None, None)
     }
 }
@@ -459,7 +498,10 @@ enum SelectedAdmission {
 }
 enum SelectedLease {
     Native(crate::model_account::Lease),
-    External { lease: Option<Box<dyn crate::model_admission::Lease>>, dispatch_attempted: bool },
+    External {
+        lease: Option<Box<dyn crate::model_admission::Lease>>,
+        dispatch_attempted: bool,
+    },
 }
 fn external_callback<T>(call: impl FnOnce() -> Result<T, Value>) -> Result<T, Value> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
@@ -468,13 +510,20 @@ fn external_callback<T>(call: impl FnOnce() -> Result<T, Value>) -> Result<T, Va
 impl SelectedAdmission {
     fn authorize(&self, owner: u64, task: &str) -> Result<(), Value> {
         match self {
-            Self::Native(account) => account.authorize(owner, task)
+            Self::Native(account) => account
+                .authorize(owner, task)
                 .map_err(|_| json!({"kind":"model_account_owner"})),
             Self::External(port) => external_callback(|| port.authorize(owner, task)),
         }
     }
-    fn reserve(&self, owner: u64, task: &str, counts: crate::model_account::Counts,
-               session: &Arc<ExecutionSession>, runtime: &tokio::runtime::Runtime) -> Result<SelectedLease, Value> {
+    fn reserve(
+        &self,
+        owner: u64,
+        task: &str,
+        counts: crate::model_account::Counts,
+        session: &Arc<ExecutionSession>,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<SelectedLease, Value> {
         match self {
             Self::Native(account) => runtime.block_on(account.reserve(owner, task, counts, account_stop(session)))
                 .map(SelectedLease::Native).map_err(|error| json!({"kind":match error {
@@ -494,7 +543,10 @@ impl SelectedLease {
             Self::External { lease, .. } => lease.as_ref().map_or(0, |lease| lease.output_tokens()),
         }
     }
-    fn mark_dispatched(&mut self, session: &Arc<ExecutionSession>) -> Result<Option<reqwest::header::HeaderMap>, Value> {
+    fn mark_dispatched(
+        &mut self,
+        session: &Arc<ExecutionSession>,
+    ) -> Result<Option<reqwest::header::HeaderMap>, Value> {
         if stop_now(session) {
             return Err(json!({"kind":"model_account_dispatch"}));
         }
@@ -517,14 +569,26 @@ impl SelectedLease {
             }
         }
     }
-    fn settle(&mut self,usage:Option<&Value>,unsent:bool) -> Result<(),Value> {
-        self.settle_with_cost(usage,unsent).map(|_|())
+    fn settle(&mut self, usage: Option<&Value>, unsent: bool) -> Result<(), Value> {
+        self.settle_with_cost(usage, unsent).map(|_| ())
     }
-    fn settle_with_cost(&mut self, usage: Option<&Value>, unsent: bool) -> Result<Option<Box<Value>>, Value> {
+    fn settle_with_cost(
+        &mut self,
+        usage: Option<&Value>,
+        unsent: bool,
+    ) -> Result<Option<Box<Value>>, Value> {
         match self {
-            Self::Native(lease) => lease.settle(usage, unsent).map(|_|None).map_err(|_| json!({"kind":"model_account_settlement"})),
-            Self::External { lease, dispatch_attempted } => {
-                let Some(mut lease) = lease.take() else { return Ok(None); };
+            Self::Native(lease) => lease
+                .settle(usage, unsent)
+                .map(|_| None)
+                .map_err(|_| json!({"kind":"model_account_settlement"})),
+            Self::External {
+                lease,
+                dispatch_attempted,
+            } => {
+                let Some(mut lease) = lease.take() else {
+                    return Ok(None);
+                };
                 external_callback(|| lease.settle_with_cost(usage, unsent && !*dispatch_attempted))
             }
         }
@@ -532,7 +596,9 @@ impl SelectedLease {
 }
 impl Drop for SelectedLease {
     fn drop(&mut self) {
-        if matches!(self, Self::External { .. }) { let _ = self.settle(None, true); }
+        if matches!(self, Self::External { .. }) {
+            let _ = self.settle(None, true);
+        }
         // Native Lease's own Drop preserves its original account semantics.
     }
 }
@@ -554,21 +620,42 @@ impl<'a> HttpProvider<'a> {
         counter: Arc<dyn InputCounter>,
         output: OutputField,
     ) -> Result<BudgetedHttpProvider<'a>, Value> {
-        self.with_selected_admission(SelectedAdmission::Native(account), owner, task, counter, output)
+        self.with_selected_admission(
+            SelectedAdmission::Native(account),
+            owner,
+            task,
+            counter,
+            output,
+        )
     }
     /// Use the caller's existing shared account; no local mirror is constructed.
     pub fn with_model_admission(
-        self, admission: Arc<dyn crate::model_admission::Admission>, owner: u64,
-        task: String, counter: Arc<dyn InputCounter>, output: OutputField,
+        self,
+        admission: Arc<dyn crate::model_admission::Admission>,
+        owner: u64,
+        task: String,
+        counter: Arc<dyn InputCounter>,
+        output: OutputField,
     ) -> Result<BudgetedHttpProvider<'a>, Value> {
-        self.with_selected_admission(SelectedAdmission::External(admission), owner, task, counter, output)
+        self.with_selected_admission(
+            SelectedAdmission::External(admission),
+            owner,
+            task,
+            counter,
+            output,
+        )
     }
     fn with_selected_admission(
-        self, admission: SelectedAdmission, owner: u64, task: String,
-        counter: Arc<dyn InputCounter>, output: OutputField,
+        self,
+        admission: SelectedAdmission,
+        owner: u64,
+        task: String,
+        counter: Arc<dyn InputCounter>,
+        output: OutputField,
     ) -> Result<BudgetedHttpProvider<'a>, Value> {
         let key = output.key();
-        if owner == 0 || task.trim().is_empty()
+        if owner == 0
+            || task.trim().is_empty()
             || admission.authorize(owner, &task).is_err()
             || self
                 .configuration
@@ -645,17 +732,21 @@ impl Provider for BudgetedHttpProvider<'_> {
         if stop_now(session) {
             return Err(ProviderError::Stopped);
         }
-        let prepared=self.inner.prepared_tools.as_ref().map(|state|state.template()).transpose()
-            .map_err(|error|ProviderError::Failed(json!({"kind":"model_projection","message":error})))?;
-        let template=prepared.as_deref().unwrap_or(&self.inner.configuration.template);
+        let prepared = self
+            .inner
+            .prepared_tools
+            .as_ref()
+            .map(|state| state.template())
+            .transpose()
+            .map_err(|error| {
+                ProviderError::Failed(json!({"kind":"model_projection","message":error}))
+            })?;
+        let template = prepared
+            .as_deref()
+            .unwrap_or(&self.inner.configuration.template);
         let input = self
             .counter
-            .tokens(
-                self.owner,
-                &self.task,
-                messages,
-                template,
-            )
+            .tokens(self.owner, &self.task, messages, template)
             .map_err(ProviderError::Failed)?;
         let output = self.inner.configuration.template[self.output.key()]
             .as_u64()
@@ -668,12 +759,22 @@ impl Provider for BudgetedHttpProvider<'_> {
             output,
             minimum_output: 1,
         };
-        let mut lease = self.admission.reserve(self.owner, &self.task, counts, session, self.inner.runtime)
-            .map_err(|error| if stop_now(session) { ProviderError::Stopped } else { ProviderError::Failed(error) })?;
+        let mut lease = self
+            .admission
+            .reserve(self.owner, &self.task, counts, session, self.inner.runtime)
+            .map_err(|error| {
+                if stop_now(session) {
+                    ProviderError::Stopped
+                } else {
+                    ProviderError::Failed(error)
+                }
+            })?;
         let admitted_output = lease.output_tokens();
         if admitted_output < counts.minimum_output || admitted_output > counts.output {
             let settled = lease.settle(None, true);
-            return Err(ProviderError::Failed(json!({"kind":if settled.is_ok() {"model_account_output_cap"} else {"model_account_settlement"}})));
+            return Err(ProviderError::Failed(
+                json!({"kind":if settled.is_ok() {"model_account_output_cap"} else {"model_account_settlement"}}),
+            ));
         }
         let mut result = self.inner.round_inner(
             template,
@@ -682,11 +783,17 @@ impl Provider for BudgetedHttpProvider<'_> {
             Some((self.output.key(), admitted_output)),
             Some(&mut lease),
         );
-        match lease.settle_with_cost(result.as_ref().ok().map(|r|&r.usage),true) {
-            Ok(cost) => { if let Ok(result)=&mut result {result.cost=cost;} }
+        match lease.settle_with_cost(result.as_ref().ok().map(|r| &r.usage), true) {
+            Ok(cost) => {
+                if let Ok(result) = &mut result {
+                    result.cost = cost;
+                }
+            }
             Err(error) => {
-                let usage=result.as_ref().ok().map(|r|&r.usage);
-                return Err(ProviderError::Failed(json!({"kind":if error["kind"]=="model_pricing" {"model_pricing"} else {"model_account_settlement"},"usage":usage})));
+                let usage = result.as_ref().ok().map(|r| &r.usage);
+                return Err(ProviderError::Failed(
+                    json!({"kind":if error["kind"]=="model_pricing" {"model_pricing"} else {"model_account_settlement"},"usage":usage}),
+                ));
             }
         }
         result
@@ -722,7 +829,11 @@ mod model_admission_cost {
             malformed_frames: 0,
         };
         let evidence = cache_exchange(
-            "responses", wire.input.map(|items| items.len()), &frame_sha256, frame_bytes, &response,
+            "responses",
+            wire.input.map(|items| items.len()),
+            &frame_sha256,
+            frame_bytes,
+            &response,
         );
         assert_eq!(evidence["logical_input_items"], 3);
         assert_eq!(evidence["sent_input_items"], 3);
@@ -730,7 +841,10 @@ mod model_admission_cost {
         assert_eq!(evidence["provider_cached_tokens"], 0);
 
         let assert_frame_keys = |evidence: &serde_json::Value| {
-            assert_eq!(evidence["frame_sha256"].as_str(), Some(frame_sha256.as_str()));
+            assert_eq!(
+                evidence["frame_sha256"].as_str(),
+                Some(frame_sha256.as_str())
+            );
             assert_eq!(evidence["frame_bytes"].as_u64(), Some(frame_bytes as u64));
             assert_eq!(evidence["frame_kind"], "full");
             assert!(evidence["frame_reason"].is_null());
@@ -743,8 +857,13 @@ mod model_admission_cost {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
             for key in [
-                "protocol", "transport", "frame_sha256", "frame_bytes",
-                "frame_kind", "frame_reason", "frame_content_encoding",
+                "protocol",
+                "transport",
+                "frame_sha256",
+                "frame_bytes",
+                "frame_kind",
+                "frame_reason",
+                "frame_content_encoding",
             ] {
                 assert!(evidence.get(key).is_some(), "cache exchange lacks {key}");
             }
@@ -757,11 +876,21 @@ mod model_admission_cost {
                 .map(String::as_str)
                 .collect();
             let expected: std::collections::BTreeSet<&str> = [
-                "protocol", "transport", "verified", "logical_input_items",
-                "sent_input_items", "incremental", "reused_connection",
-                "reused_idle_connection", "full_reason", "frame_sha256",
-                "frame_bytes", "frame_kind", "frame_reason",
-                "frame_content_encoding", "provider_input_tokens",
+                "protocol",
+                "transport",
+                "verified",
+                "logical_input_items",
+                "sent_input_items",
+                "incremental",
+                "reused_connection",
+                "reused_idle_connection",
+                "full_reason",
+                "frame_sha256",
+                "frame_bytes",
+                "frame_kind",
+                "frame_reason",
+                "frame_content_encoding",
+                "provider_input_tokens",
                 "provider_cached_tokens",
             ]
             .into_iter()
@@ -771,12 +900,15 @@ mod model_admission_cost {
         };
         assert_frame_keys(&evidence);
 
-        response.usage = crate::anthropic::convert_usage(json!({
-            "input_tokens": 4, "output_tokens": 2, "cache_creation_input_tokens": 8,
-        }).as_object().unwrap()).unwrap();
-        let evidence = cache_exchange(
-            "anthropic", Some(1), &frame_sha256, frame_bytes, &response,
-        );
+        response.usage = crate::anthropic::convert_usage(
+            json!({
+                "input_tokens": 4, "output_tokens": 2, "cache_creation_input_tokens": 8,
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let evidence = cache_exchange("anthropic", Some(1), &frame_sha256, frame_bytes, &response);
         assert_eq!(evidence["provider_input_tokens"], 12);
         assert!(evidence["provider_cached_tokens"].is_null());
         assert_frame_keys(&evidence);

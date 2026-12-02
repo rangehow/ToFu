@@ -20,6 +20,7 @@ from typing import NamedTuple
 from lib.browser.log_safety import text_for_log, url_for_log
 from lib.identity import require_user_id
 from lib.log import get_logger
+from lib.search import _rust_cli as _rc
 
 logger = get_logger(__name__)
 
@@ -253,22 +254,13 @@ def select_search_browser(
     try:
         from lib.browser.queue import get_connected_clients
         clients = get_connected_clients(owner_user_id=uid)
-        by_id = {str(row.get('client_id') or ''): row for row in clients}
-        if client_id:
-            selected = by_id.get(str(client_id or ''))
-        else:
-            required = {str(value) for value in required_capabilities if value}
-            compatible = [
-                row for row in clients
-                if required <= set(row.get('capabilities') or ())
-            ]
-            candidates = compatible or clients
-            selected = (
-                max(candidates, key=lambda row: row.get('last_poll', 0))
-                if candidates else None)
-        return SearchBrowserBinding(
-            uid, str((selected or {}).get('client_id') or ''),
-            str((selected or {}).get('profile') or ''))
+        sel_id, sel_profile = _rc.call('host_search', {
+            'action': 'select_browser_client',
+            'clients': list(clients or ()),
+            'client_id': str(client_id or ''),
+            'required_capabilities': [str(v) for v in (required_capabilities or ()) if v],
+        }, sanitize=True, strict=False)
+        return SearchBrowserBinding(uid, sel_id, sel_profile)
     except Exception as exc:
         logger.debug('[Bridge] task browser binding failed: %s', exc)
         return SearchBrowserBinding(uid, '', '')
@@ -290,10 +282,11 @@ def current_browser_identity() -> SearchBrowserBinding:
 
 
 def withheld_browser_reason(refusal: str) -> str:
-    """One model-facing sentence naming why the owner's browser was withheld."""
-    reason = OWNER_BROWSER_REFUSALS.get(refusal) or OWNER_BROWSER_REFUSALS['unverified_request']
-    return (f"The owner's logged-in browser was not used: {reason}; only the "
-            "owner's own attended requests may use it.")
+    """One model-facing sentence naming why the owner's browser was withheld (Rust-backed)."""
+    return _rc.call('host_search', {
+        'action': 'withheld_browser_reason',
+        'refusal': str(refusal or ''),
+    })
 
 
 def note_withheld_browser_use() -> bool:

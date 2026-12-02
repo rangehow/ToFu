@@ -17,6 +17,7 @@ import os
 import re
 import ast
 import subprocess
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,15 @@ _SIDECAR_SHARED_MODULES = frozenset({
     "lib.paper.report_metadata",
     "lib.event_envelope",
     "lib.conversation_sync.settled_rows",
+    "lib.conversation_sync.event_vocabulary",
+    "lib.storage_contracts.errors",
+    "lib.storage_contracts.json",
+    "lib.storage_contracts.waits",
+    "lib.storage_contracts.event_policy",
+    "lib.storage_contracts.model_context_revision",
+    "lib.storage_contracts.tool_errors",
+    "lib.storage_contracts.generated_task_event_delivery_contract",
+    "lib.storage_contracts.generated_task_event_delivery_profile",
     "lib.turn_trace_contract",
     "lib.tool_results.tool_round_identity",
     "lib.agent_core.output_settlement",
@@ -140,6 +150,51 @@ _SIDECAR_SHARED_PATHS = frozenset(
     (ROOT / (name.replace(".", "/") + ".py")).resolve()
     for name in _SIDECAR_SHARED_MODULES
 )
+
+# ── Storage/execution import boundary ──────────────────────────────────────
+# The storage client is persistence; it may depend on schema and backend
+# adapters, never on the task-execution graph. The SQL archive entry is
+# included because real archive loading is the path that previously reached
+# agent_core through a lazy `_turns_core` import.
+_EXECUTION_LAYER_PREFIXES = (
+    "lib.tasks_pkg",
+    "lib.agent_core",
+    "lib.agent_loop",
+    "lib.task_replay",
+    "lib.swarm",
+    "lib.durable_worker",
+    "lib.goal_runs",
+    "lib.agent_verdict",
+)
+_STORAGE_IMPORT_ROOTS = ("lib.storage",)
+# Offline TofuDB migration toolkit relocated from lib.storage_authority_sql.migration;
+# never imported on the live lib.storage client path (only invoked as an offline
+# subprocess or settlement helper during database switch).
+_STORAGE_IMPORT_EXCLUDED_PREFIXES = ("lib.storage.tofudb_migration",)
+_STORAGE_LOAD_ROOTS = (
+    "lib.storage",
+)
+_STORAGE_LAZY_ENTRY = None
+
+# Deliberate runtime seams, not load-time edges. Storage metrics and warmup
+# use the shared instrumented executor; observability imports the agent worker
+# executor only when one is constructed, and event delivery only in its
+# interpreter-shutdown hook. Moving the generic executor is a separate
+# execution-layer change, so these pairs are the approved exception registry.
+_STORAGE_RUNTIME_APPROVED_EDGES = {
+    ("lib.storage.warmup", "lib.observability"): (
+        "shared instrumented thread-pool metrics; execution worker composition is runtime-only",
+        frozenset(),
+    ),
+    ("lib.storage.client", "lib.observability"): (
+        "lazy storage RPC metric recording; observability imports no execution at load",
+        frozenset(),
+    ),
+    ("lib.storage.v2_client", "lib.observability"): (
+        "lazy storage RPC metric recording; observability imports no execution at load",
+        frozenset(),
+    ),
+}
 
 # Composition roots wire routes into the app; they are the ONE place a lib
 # module may touch the delivery layer.
@@ -188,6 +243,183 @@ def _imported_modules(tree: ast.AST):
 
 def _matches(module: str, prefix: str) -> bool:
     return module == prefix or module.startswith(prefix + ".")
+
+
+def _is_execution_module(module: str) -> bool:
+    return any(_matches(module, prefix) for prefix in _EXECUTION_LAYER_PREFIXES)
+
+
+def _storage_import_graph(
+    root: Path,
+) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
+    """Return modules, load-time edges and all-import edges for the lib tree."""
+    from scripts import code_structure_metrics as csm
+
+    names: list[str] = []
+    lib_root = root / "lib"
+    for directory, dirnames, filenames in os.walk(lib_root):
+        dirnames[:] = [
+            name for name in dirnames
+            if not name.startswith(".") and name not in EXCLUDED_DIRECTORIES
+        ]
+        base = Path(directory)
+        names.extend(
+            (base / name).relative_to(root).as_posix()
+            for name in filenames if name.endswith(".py")
+        )
+    trees: dict[str, ast.Module] = {}
+    for name in names:
+        text = csm._read(root, name)
+        if text is None:
+            continue
+        try:
+            trees[name] = ast.parse(text, filename=name)
+        except SyntaxError:
+            continue
+    modules = {csm.module_name(name) for name in trees}
+    eager = csm._eager_graph(trees)
+    all_imports = {module: set() for module in modules}
+    for name, tree in trees.items():
+        module = csm.module_name(name)
+        for node in csm._all_imports(tree):
+            for target in csm._resolve(
+                node, module, name.endswith("__init__.py"), modules
+            ):
+                if target != module:
+                    all_imports[module].add(target)
+    return modules, eager, all_imports
+
+
+def _reachable(graph: dict[str, set[str]], root: str) -> set[str]:
+    seen: set[str] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, ()))
+    return seen
+
+
+def _path_to(
+    graph: dict[str, set[str]], root: str, target: str,
+) -> list[str] | None:
+    previous: dict[str, str | None] = {root: None}
+    queue = deque([root])
+    while queue:
+        node = queue.popleft()
+        if node == target:
+            path: list[str] = []
+            while node is not None:
+                path.append(node)
+                node = previous[node]
+            return list(reversed(path))
+        for child in sorted(graph.get(node, ())):
+            if child not in previous:
+                previous[child] = node
+                queue.append(child)
+    return None
+
+
+def _approved_targets(
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]],
+    module: str,
+    dependency: str,
+) -> frozenset[str]:
+    approved = approved_edges.get((module, dependency))
+    return approved[1] if approved else frozenset()
+
+
+def _storage_execution_edge(
+    *, module: str, dependency: str, eager: dict[str, set[str]],
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]],
+) -> list[str]:
+    """Return a violation when importing ``dependency`` reaches execution."""
+    allowed = _approved_targets(approved_edges, module, dependency)
+    if _is_execution_module(dependency):
+        if dependency in allowed:
+            return []
+        return [
+            f"storage module {module} imports execution module {dependency}; "
+            "move shared types/constants to a neutral contract or inject the "
+            "execution port"
+        ]
+    reached = _reachable(eager, dependency)
+    executions = sorted(node for node in reached if _is_execution_module(node))
+    unapproved = [node for node in executions if node not in allowed]
+    if not unapproved:
+        return []
+    target = unapproved[0]
+    path = _path_to(eager, dependency, target) or [dependency, target]
+    return [
+        f"storage module {module} reaches execution through "
+        f"{' -> '.join(path)}; move the shared leaf to a neutral contract or "
+        "register an approved runtime exception with a reason"
+    ]
+
+
+def storage_execution_boundary_violations(
+    *,
+    root: Path = ROOT,
+    storage_roots: tuple[str, ...] = _STORAGE_IMPORT_ROOTS,
+    load_roots: tuple[str, ...] = _STORAGE_LOAD_ROOTS,
+    lazy_entry: str | None = _STORAGE_LAZY_ENTRY,
+    approved_edges: dict[tuple[str, str], tuple[str, frozenset[str]]] | None = None,
+) -> list[str]:
+    """Fail when the storage layer imports or transitively loads execution.
+
+    Load-time reachability is the primary proof: ``lib.storage`` and the SQL
+    archive roots must not eagerly import the task/agent execution graph.
+    Plain AST imports are also checked, including function-level ones, so a
+    lazy import cannot bypass the gate. The archive entry additionally checks
+    each imported module's load-time closure, which is how the old
+    ``_archives -> _turns_core`` path reintroduced execution.
+    """
+    approved_edges = (
+        approved_edges if approved_edges is not None
+        else _STORAGE_RUNTIME_APPROVED_EDGES
+    )
+    modules, eager, all_imports = _storage_import_graph(root)
+    violations: list[str] = []
+    for module in sorted(modules):
+        if not any(_matches(module, prefix) for prefix in storage_roots):
+            continue
+        if any(_matches(module, prefix) for prefix in _STORAGE_IMPORT_EXCLUDED_PREFIXES):
+            continue
+        for dependency in sorted(all_imports.get(module, ())):
+            violations.extend(_storage_execution_edge(
+                module=module,
+                dependency=dependency,
+                eager=eager,
+                approved_edges=approved_edges,
+            ))
+    for load_root in load_roots:
+        if load_root not in modules:
+            continue
+        reached = _reachable(eager, load_root)
+        for execution in sorted(
+            node for node in reached if _is_execution_module(node)
+        ):
+            if execution in _approved_targets(
+                approved_edges, load_root, execution
+            ):
+                continue
+            path = _path_to(eager, load_root, execution) or [load_root, execution]
+            violations.append(
+                f"{load_root} eagerly reaches execution through "
+                f"{' -> '.join(path)}; move the shared leaf to a neutral "
+                "contract or register an approved exception"
+            )
+    if lazy_entry and lazy_entry in modules:
+        for dependency in sorted(all_imports.get(lazy_entry, ())):
+            violations.extend(_storage_execution_edge(
+                module=lazy_entry,
+                dependency=dependency,
+                eager=eager,
+                approved_edges=approved_edges,
+            ))
+    return sorted(set(violations))
 
 
 def import_direction_violations(
@@ -759,6 +991,7 @@ def main() -> int:
     sources = authored_sources()
     violations.extend(route_llm_bypass_violations(sources))
     violations.extend(import_direction_violations(sources))
+    violations.extend(storage_execution_boundary_violations())
     violations.extend(module_facade_mutation_violations(sources))
     violations.extend(lib_init_ratchet_violations())
     violations.extend(lib_toplevel_ratchet_violations())

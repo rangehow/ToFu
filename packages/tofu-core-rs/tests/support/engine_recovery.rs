@@ -14,8 +14,16 @@ use std::time::Duration;
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::checkpoint::{message_json, resume_execution_digest};
 use tofu_core_rs::engine::ports::{EventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort};
+use tofu_core_rs::engine::recovery::{
+    open_accepted_successor, retire_dead_source_attempt, verify_and_adopt_checkpoint,
+    AdoptRecoveryRequest, CheckpointPolicyExpectations, DeadProcessProof, OpenSuccessorRequest,
+    RecoveryRefusalCode, RetireSourceRequest,
+};
 use tofu_core_rs::engine::redaction::ExactValueRedactor;
-use tofu_core_rs::engine::session::{run, Ports, SessionConfig};
+use tofu_core_rs::engine::session::{run, run_with_content, Ports, SessionConfig};
+use tofu_core_rs::engine::storage_v2::{
+    complete_worker_job, read_attempt, read_turn_record, WorkerClaim,
+};
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 
 const ARCHIVE: &str = "scratch-recovery-checkpoint";
@@ -24,6 +32,13 @@ const CHILD: &str = "scratch_recovery::engine_child";
 const FRAME: &str = "scratch-engine-frame: ";
 const NO_AUTHORITY: &str = "accepted_successor_and_claim_required";
 const WATCHDOG: Duration = Duration::from_secs(30);
+
+fn test_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
 
 fn tool_call() -> ToolCall {
     ToolCall {
@@ -98,6 +113,7 @@ impl StorageProjection for OrderedProjection {
     ) -> Result<PreparedTurnEvent, StoreError> {
         let seq = self.0.fetch_add(1, Ordering::SeqCst);
         let mut prepared = Projection(AtomicU64::new(0), 0).prepare(id, event, terminal)?;
+        prepared.projection.insert("content".into(), json!(""));
         prepared.sequence = seq + 1;
         prepared.base_revision = self.1 + seq;
         Ok(prepared)
@@ -170,6 +186,43 @@ impl EventSink for Cut<'_> {
     }
 }
 
+struct ContinueOfflinePorts<'a>(&'a Path);
+impl ProviderPort for ContinueOfflinePorts<'_> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        emit: &mut dyn FnMut(StreamItem),
+        _: &CancelToken,
+    ) -> ProviderOutcome {
+        record(
+            &self.0.join("dispatch.jsonl"),
+            &json!({
+                "model": request.model, "round": request.round,
+                "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+            }),
+        );
+        let text = "Completed after SIGKILL recovery.";
+        emit(StreamItem::Text(text.into()));
+        ProviderOutcome::Completed {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            finish_reason: "stop".into(),
+            usage: json!({}),
+        }
+    }
+}
+impl ToolPort for ContinueOfflinePorts<'_> {
+    fn effect_class(&self, _: &str) -> EffectClass {
+        EffectClass::Mutating
+    }
+    fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+        panic!(
+            "settled tool {} must NEVER be re-entered on successor continuation",
+            call.id
+        );
+    }
+}
+
 #[test]
 #[ignore = "child entry: requires a disposable parent-owned authority on stdin"]
 fn engine_child() {
@@ -183,13 +236,131 @@ fn engine_child() {
         task_id: "scratch-task".into(),
     };
     let client = fixture_client(u16::try_from(request["port"].as_u64().unwrap()).unwrap());
-    let store = bound_store(client, &id, request["revision"].as_u64().unwrap());
+    let store = bound_store(client.clone(), &id, request["revision"].as_u64().unwrap());
     if request["phase"] == "inspect" {
         match read_frontier(&store) {
             Ok(view) => frame(&json!({"unsupported": NO_AUTHORITY, "archiveId": ARCHIVE,
                                      "verifiedCheckpoint": view})),
             Err(reason) => frame(&json!({"error": reason})),
         }
+        return;
+    }
+    if request["phase"] == "adopt_and_continue" {
+        let dead_pid = u32::try_from(request["deadPid"].as_u64().unwrap()).unwrap();
+        let now_ms = test_now_ms();
+        let retired = retire_dead_source_attempt(
+            &client,
+            &RetireSourceRequest {
+                owner_user_id: 7,
+                conversation_id: id.conversation_id.clone(),
+                turn_id: id.turn_id.clone(),
+                source_attempt_id: id.attempt_id.clone(),
+                proof: DeadProcessProof::ExitedPid(dead_pid),
+                cause: "server_restart".into(),
+                now_ms,
+                command_id: format!("retire-{}", id.attempt_id),
+            },
+        )
+        .unwrap();
+        let successor = open_accepted_successor(
+            &client,
+            &OpenSuccessorRequest {
+                owner_user_id: 7,
+                source: retired,
+                operation: "continue".into(),
+                config: json!({"model": MODEL}),
+                worker_id: format!("fresh-worker-{}", std::process::id()),
+                now_ms,
+                lease_ms: 60_000,
+                command_id: format!("restart-resume:{}", id.attempt_id),
+                worker_process: None,
+            },
+        )
+        .unwrap();
+        let adopted = verify_and_adopt_checkpoint(
+            &client,
+            &AdoptRecoveryRequest {
+                owner_user_id: 7,
+                conversation_id: id.conversation_id.clone(),
+                turn_id: id.turn_id.clone(),
+                successor_attempt_id: successor.attempt_id.clone(),
+                successor_task_id: successor.task_id.clone(),
+                claim: successor.claim.clone(),
+                archive_id: ARCHIVE.into(),
+                expectations: CheckpointPolicyExpectations {
+                    forbid_uncertain_effects: true,
+                    ..Default::default()
+                },
+                now_ms,
+            },
+        )
+        .unwrap();
+        let succ_id = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            task_id: successor.task_id.clone(),
+            turn_id: id.turn_id.clone(),
+            attempt_id: successor.attempt_id.clone(),
+        };
+        let succ_store = StorageV2DurableStore::new(
+            client.clone(),
+            succ_id.clone(),
+            CheckpointArchive {
+                archive_id: format!("ckpt-{}", successor.attempt_id),
+                created_at_ms: now_ms,
+            },
+            Arc::new(OrderedProjection(
+                AtomicU64::new(0),
+                adopted.projection_revision,
+            )),
+            Arc::new(Requeue::default()),
+        )
+        .unwrap()
+        .with_publication_fence(adopted.claim.to_json(), None);
+        let offline = ContinueOfflinePorts(Path::new(request["root"].as_str().unwrap()));
+        let config = SessionConfig {
+            task_id: succ_id.task_id.clone(),
+            turn_id: succ_id.turn_id.clone(),
+            attempt_id: succ_id.attempt_id.clone(),
+            owner_user_id: 7,
+            primary_model: MODEL.into(),
+            fallback_model: None,
+            resumed_accepted_model: Some(MODEL.into()),
+            auto_turn_retry_max: 0,
+        };
+        let outcome = run_with_content(
+            &config,
+            adopted.messages.clone(),
+            adopted.committed_content.clone(),
+            &Ports {
+                provider: &offline,
+                tools: &offline,
+                store: &succ_store,
+                sink: &Cut(&succ_store),
+                redactor: &ExactValueRedactor::new([]),
+                pause: &|_| panic!("no offline backoff"),
+            },
+            &CancelToken::new(),
+        );
+        complete_worker_job(
+            &client,
+            &successor.task_id,
+            &adopted.claim,
+            "succeeded",
+            &successor.task_id,
+            json!({}),
+            now_ms + 10,
+            &format!("complete-{}", successor.attempt_id),
+        )
+        .unwrap();
+        frame(&json!({
+            "kind": "adopted_and_settled",
+            "successorAttemptId": successor.attempt_id,
+            "successorTaskId": successor.task_id,
+            "fencingToken": adopted.claim.fencing_token,
+            "content": outcome.content,
+            "terminalCommitted": outcome.terminal_committed,
+        }));
         return;
     }
     assert_eq!(request["phase"], "initial");
@@ -278,13 +449,14 @@ fn read_records(path: &Path) -> Vec<Value> {
 fn real_engine_sigkill_at_completed_view_then_fresh_child_refuses_dispatch() {
     let daemon = Daemon::start();
     let client = daemon.client();
+    let now = test_now_ms();
     let pair = command(
         &client,
         "turn.create_pair",
         json!({
             "conversation_id": "scratch-recovery", "user_id": 7, "command_id": "scratch-pair",
             "input_projection": {"content": "synthetic input"}, "config": {"model": MODEL},
-            "now": 100, "conversation_defaults": {"allowCreate": true, "title": "scratch recovery", "createdAt": 100, "settings": {}},
+            "now": now, "conversation_defaults": {"allowCreate": true, "title": "scratch recovery", "createdAt": now, "settings": {}},
         }),
         "scratch-pair",
     );
@@ -357,4 +529,617 @@ fn real_engine_sigkill_at_completed_view_then_fresh_child_refuses_dispatch() {
         initial.0.id(),
         fresh.0.id()
     );
+}
+
+#[test]
+fn real_engine_sigkill_then_fresh_successor_adopts_and_settles_without_reentering_tool() {
+    let daemon = Daemon::start();
+    let client = daemon.client();
+    let now = test_now_ms();
+    let pair = command(
+        &client,
+        "turn.create_pair",
+        json!({
+            "conversation_id": "scratch-recovery", "user_id": 7, "command_id": "adopt-pair",
+            "input_projection": {"content": "synthetic input"}, "config": {"model": MODEL},
+            "now": now, "conversation_defaults": {"allowCreate": true, "title": "adopt recovery", "createdAt": now, "settings": {}},
+        }),
+        "adopt-pair",
+    );
+    let id = StorageIdentity {
+        owner_user_id: 7,
+        conversation_id: "scratch-recovery".into(),
+        turn_id: pair["attempt"]["turnId"].as_str().unwrap().into(),
+        attempt_id: pair["attempt"]["attemptId"].as_str().unwrap().into(),
+        task_id: "scratch-task".into(),
+    };
+    command(
+        &client,
+        "turn.attempt.bind",
+        json!({"attempt_id": id.attempt_id, "task_id": id.task_id, "user_id": 7}),
+        "adopt-bind",
+    );
+    let store = bound_store(client.clone(), &id, 0);
+    let mut request = json!({
+        "root": daemon.root,
+        "port": daemon.port,
+        "attemptId": id.attempt_id,
+        "turnId": id.turn_id,
+        "revision": store.read_turn().unwrap()["projectionRevision"],
+    });
+    let mut initial = Process::launch(request.clone(), "initial");
+    let barrier = initial.next();
+    assert_eq!(barrier["kind"], "fault_ready");
+    assert_eq!(initial.0.try_wait().unwrap(), None);
+    let dead_pid = initial.0.id();
+    initial.0.kill().unwrap();
+    assert_eq!(initial.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+    request["deadPid"] = json!(dead_pid);
+    let mut fresh = Process::launch(request, "adopt_and_continue");
+    assert_ne!(dead_pid, fresh.0.id());
+    let adopted = fresh.next();
+    fresh.expect_eof();
+    assert!(fresh.0.wait().unwrap().success());
+
+    assert_eq!(adopted["kind"], "adopted_and_settled");
+    assert_eq!(adopted["terminalCommitted"], true);
+    assert_eq!(adopted["content"], "Completed after SIGKILL recovery.");
+    let succ_attempt_id = adopted["successorAttemptId"].as_str().unwrap();
+    assert_ne!(succ_attempt_id, id.attempt_id);
+    assert!(adopted["fencingToken"].as_u64().unwrap() >= 1);
+
+    let turn = read_turn_record(&client, 7, &id.conversation_id, &id.turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["currentAttemptId"], succ_attempt_id);
+
+    let src_attempt = read_attempt(&client, 7, &id.attempt_id, true).unwrap();
+    assert_eq!(src_attempt["status"], "interrupted");
+
+    let succ_attempt = read_attempt(&client, 7, succ_attempt_id, true).unwrap();
+    assert_eq!(succ_attempt["status"], "completed");
+    assert_eq!(
+        succ_attempt["config"]["_resumeSource"]["attemptId"],
+        id.attempt_id
+    );
+    assert_eq!(
+        succ_attempt["config"]["_resumeSource"]["taskId"],
+        id.task_id
+    );
+    assert_eq!(
+        succ_attempt["config"]["_resumeSource"]["status"],
+        "interrupted"
+    );
+
+    // Mutating tool ran ONCE before SIGKILL and was NEVER re-entered by the successor.
+    assert_eq!(
+        read_records(&daemon.root.join("effect.jsonl")),
+        vec![json!({"call": "scratch-call"})]
+    );
+    let mut expected_assistant = Message::text(Role::Assistant, "");
+    expected_assistant.tool_calls.push(tool_call());
+    assert_eq!(
+        read_records(&daemon.root.join("dispatch.jsonl")),
+        vec![
+            json!({"model": MODEL, "round": 1, "messages": [message_json(&user_message())]}),
+            json!({
+                "model": MODEL,
+                "round": 1,
+                "messages": [
+                    message_json(&user_message()),
+                    message_json(&expected_assistant),
+                    message_json(&Message::tool_result("scratch-call", "marker written")),
+                ],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn real_tofudb_fail_closed_recovery_refuses_tampered_unaccepted_and_stale_fence() {
+    let daemon = Daemon::start();
+    let client = daemon.client();
+    let now = test_now_ms();
+    let pair = command(
+        &client,
+        "turn.create_pair",
+        json!({
+            "conversation_id": "scratch-recovery", "user_id": 7, "command_id": "neg-pair",
+            "input_projection": {"content": "synthetic input"}, "config": {"model": MODEL},
+            "now": now, "conversation_defaults": {"allowCreate": true, "title": "negative recovery", "createdAt": now, "settings": {}},
+        }),
+        "neg-pair",
+    );
+    let id = StorageIdentity {
+        owner_user_id: 7,
+        conversation_id: "scratch-recovery".into(),
+        turn_id: pair["attempt"]["turnId"].as_str().unwrap().into(),
+        attempt_id: pair["attempt"]["attemptId"].as_str().unwrap().into(),
+        task_id: "scratch-task".into(),
+    };
+    command(
+        &client,
+        "turn.attempt.bind",
+        json!({"attempt_id": id.attempt_id, "task_id": id.task_id, "user_id": 7}),
+        "neg-bind",
+    );
+    let store = bound_store(client.clone(), &id, 0);
+    let request = json!({
+        "root": daemon.root,
+        "port": daemon.port,
+        "attemptId": id.attempt_id,
+        "turnId": id.turn_id,
+        "revision": store.read_turn().unwrap()["projectionRevision"],
+    });
+    let mut initial = Process::launch(request, "initial");
+    let _ = initial.next();
+    let dead_pid = initial.0.id();
+
+    // 1. Live PID refuses retirement (SourceProcessNotDead) while initial is still alive.
+    let err = retire_dead_source_attempt(
+        &client,
+        &RetireSourceRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            source_attempt_id: id.attempt_id.clone(),
+            proof: DeadProcessProof::ExitedPid(dead_pid),
+            cause: "server_restart".into(),
+            now_ms: now,
+            command_id: "retire-live-refused".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::SourceProcessNotDead);
+
+    // 2. Claiming AlreadyRetired while still running fails closed.
+    let err = retire_dead_source_attempt(
+        &client,
+        &RetireSourceRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            source_attempt_id: id.attempt_id.clone(),
+            proof: DeadProcessProof::AlreadyRetired,
+            cause: "server_restart".into(),
+            now_ms: now,
+            command_id: "retire-active-refused".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::SourceAttemptStillActive);
+
+    // Now SIGKILL the initial child.
+    initial.0.kill().unwrap();
+    assert_eq!(initial.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+    // 3. Unaccepted direct adoption on original attempt fails closed (no durable worker fence).
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: id.attempt_id.clone(),
+            successor_task_id: id.task_id.clone(),
+            claim: WorkerClaim {
+                worker_id: "forged".into(),
+                fencing_token: 1,
+            },
+            archive_id: ARCHIVE.into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::PublicationFenceMissing);
+
+    // Retire dead source & open a genuinely accepted worker-fenced successor.
+    let retired = retire_dead_source_attempt(
+        &client,
+        &RetireSourceRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            source_attempt_id: id.attempt_id.clone(),
+            proof: DeadProcessProof::ExitedPid(dead_pid),
+            cause: "server_restart".into(),
+            now_ms: now,
+            command_id: "retire-dead-ok".into(),
+        },
+    )
+    .unwrap();
+    let successor = open_accepted_successor(
+        &client,
+        &OpenSuccessorRequest {
+            owner_user_id: 7,
+            source: retired,
+            operation: "continue".into(),
+            config: json!({"model": MODEL}),
+            worker_id: "legit-worker".into(),
+            now_ms: now,
+            lease_ms: 60_000,
+            command_id: "open-succ-ok".into(),
+            worker_process: None,
+        },
+    )
+    .unwrap();
+
+    // 4. Stale fencing token fails closed (PublicationFenceMismatch).
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: WorkerClaim {
+                worker_id: successor.claim.worker_id.clone(),
+                fencing_token: successor.claim.fencing_token + 99,
+            },
+            archive_id: ARCHIVE.into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::PublicationFenceMismatch);
+
+    // 5. Foreign worker_id fails closed (PublicationFenceMismatch).
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: WorkerClaim {
+                worker_id: "impostor-worker".into(),
+                fencing_token: successor.claim.fencing_token,
+            },
+            archive_id: ARCHIVE.into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::PublicationFenceMismatch);
+
+    // 6. Missing archive fails closed (CheckpointNotFound).
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: successor.claim.clone(),
+            archive_id: "nonexistent-archive".into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::CheckpointNotFound);
+
+    // 7. Pending (incomplete) archive in TofuDB fails closed (CheckpointNotCompleted).
+    command(
+        &client,
+        "compaction_archive.create",
+        json!({
+            "archive_id": "pending-only-archive",
+            "conversation_id": id.conversation_id,
+            "archive_scope": "",
+            "user_id": 7,
+            "messages": [],
+            "summary": "",
+            "trigger": "checkpoint",
+            "task_id": id.task_id,
+            "created_at_ms": 150,
+            "receipt": {"status": "pending", "implementation": "suspended_working_context", "trigger": "checkpoint"},
+        }),
+        "create-pending-arch",
+    );
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: successor.claim.clone(),
+            archive_id: "pending-only-archive".into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::CheckpointNotCompleted);
+
+    // 8. Tampered archive in TofuDB (altered tool output) fails closed (CheckpointToolPrefixMismatch).
+    let mut tampered_tool = expected_view(&id);
+    tampered_tool["postMessages"][2]["content"] = json!("FORGED TOOL RESULT");
+    let mut tampered_receipt = tampered_tool.as_object().unwrap().clone();
+    let tampered_post = tampered_receipt.remove("postMessages").unwrap();
+    command(
+        &client,
+        "compaction_archive.create",
+        json!({
+            "archive_id": "tampered-tool-archive",
+            "conversation_id": id.conversation_id,
+            "archive_scope": "",
+            "user_id": 7,
+            "messages": [],
+            "summary": "",
+            "trigger": "checkpoint",
+            "task_id": id.task_id,
+            "created_at_ms": 160,
+            "receipt": {"status": "pending", "implementation": "suspended_working_context", "trigger": "checkpoint"},
+        }),
+        "create-tampered-tool",
+    );
+    command(
+        &client,
+        "compaction_archive.update_summary",
+        json!({
+            "archive_id": "tampered-tool-archive",
+            "archive_scope": "",
+            "user_id": 7,
+            "summary": "",
+            "tokens_after": 0,
+            "msgs_after": 3,
+            "receipt": tampered_receipt,
+            "post_messages": tampered_post,
+        }),
+        "update-tampered-tool",
+    );
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: successor.claim.clone(),
+            archive_id: "tampered-tool-archive".into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+    // 9. Tampered executionDigest in TofuDB fails closed (CheckpointPresentationMismatch).
+    let mut tampered_pres = expected_view(&id);
+    tampered_pres["resumeWitness"]["executionDigest"] =
+        json!(resume_execution_digest("forged presentation", ""));
+    let mut pres_receipt = tampered_pres.as_object().unwrap().clone();
+    let pres_post = pres_receipt.remove("postMessages").unwrap();
+    command(
+        &client,
+        "compaction_archive.create",
+        json!({
+            "archive_id": "tampered-pres-archive",
+            "conversation_id": id.conversation_id,
+            "archive_scope": "",
+            "user_id": 7,
+            "messages": [],
+            "summary": "",
+            "trigger": "checkpoint",
+            "task_id": id.task_id,
+            "created_at_ms": 170,
+            "receipt": {"status": "pending", "implementation": "suspended_working_context", "trigger": "checkpoint"},
+        }),
+        "create-tampered-pres",
+    );
+    command(
+        &client,
+        "compaction_archive.update_summary",
+        json!({
+            "archive_id": "tampered-pres-archive",
+            "archive_scope": "",
+            "user_id": 7,
+            "summary": "",
+            "tokens_after": 0,
+            "msgs_after": 3,
+            "receipt": pres_receipt,
+            "post_messages": pres_post,
+        }),
+        "update-tampered-pres",
+    );
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: successor.claim.clone(),
+            archive_id: "tampered-pres-archive".into(),
+            expectations: CheckpointPolicyExpectations::default(),
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code,
+        RecoveryRefusalCode::CheckpointPresentationMismatch
+    );
+
+    // 10. Authenticated policyDigest mismatch fails closed (CheckpointPolicyMismatch).
+    let err = verify_and_adopt_checkpoint(
+        &client,
+        &AdoptRecoveryRequest {
+            owner_user_id: 7,
+            conversation_id: id.conversation_id.clone(),
+            turn_id: id.turn_id.clone(),
+            successor_attempt_id: successor.attempt_id.clone(),
+            successor_task_id: successor.task_id.clone(),
+            claim: successor.claim.clone(),
+            archive_id: ARCHIVE.into(),
+            expectations: CheckpointPolicyExpectations {
+                policy_digest: Some("expected-policy-digest".into()),
+                ..Default::default()
+            },
+            now_ms: now,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, RecoveryRefusalCode::CheckpointPolicyMismatch);
+
+    // None of the refusals re-entered the tool or settled the Turn.
+    assert_eq!(
+        read_records(&daemon.root.join("effect.jsonl")),
+        vec![json!({"call": "scratch-call"})]
+    );
+    let turn = read_turn_record(&client, 7, &id.conversation_id, &id.turn_id).unwrap();
+    assert_eq!(turn["status"], "running");
+}
+
+#[test]
+fn tofu_engine_process_recovery_cli_matches_engine_session_golden_across_real_sigkill() {
+    use base64::Engine as _;
+
+    let daemon = Daemon::start();
+    let config_path = daemon.root.join("storage_config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "format": "tofu.storage-connection/v2",
+            "host": "127.0.0.1",
+            "port": daemon.port,
+            "token": "0123456789abcdef0123456789abcdef",
+            "ownerId": 7,
+            "tenantId": 1,
+            "serviceId": "test-tofudb-authority",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let golden: Value =
+        serde_json::from_str(include_str!("../fixtures/engine_session_golden.json")).unwrap();
+    let cases_text = include_str!("../../../../tests/rust_parity_engine/cases.jsonl");
+    let restart_cases: Vec<Value> = cases_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["input"]["restartAfterRequest"].is_u64())
+        .collect();
+    assert_eq!(restart_cases.len(), 2);
+
+    let bin = env!("CARGO_BIN_EXE_tofu-engine");
+    for case in restart_cases {
+        let name = case["name"].as_str().unwrap();
+        let data_root = daemon.root.join(format!("cli-{name}"));
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        // Phase 1: initial child up to fault_ready barrier, then real SIGKILL.
+        let mut initial = Command::new(bin)
+            .args([
+                "process-recovery",
+                "--storage-config",
+                config_path.to_str().unwrap(),
+                "--data-root",
+                data_root.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let initial_pid = initial.id();
+        let initial_req = json!({
+            "id": name,
+            "boundary": "engine_session",
+            "input": case["input"],
+            "process": {"phase": "initial"},
+        });
+        writeln!(initial.stdin.take().unwrap(), "{initial_req}").unwrap();
+        let mut stdout_reader = BufReader::new(initial.stdout.take().unwrap());
+        let mut barrier_line = String::new();
+        stdout_reader.read_line(&mut barrier_line).unwrap();
+        let barrier: Value = serde_json::from_str(barrier_line.trim()).unwrap();
+        assert_eq!(barrier["kind"], "fault_ready", "{name}: {barrier}");
+        assert_eq!(barrier["requestId"], name);
+        assert_eq!(barrier["storageAuthority"], "test-tofudb-authority");
+        assert!(barrier["checkpoint"]["archiveId"].is_string());
+        assert_eq!(
+            initial.try_wait().unwrap(),
+            None,
+            "must block alive at barrier"
+        );
+
+        initial.kill().unwrap();
+        assert_eq!(initial.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+        // Phase 2: fresh resume child recovers via TofuDB and emits canonical parts.
+        let mut resume = Command::new(bin)
+            .args([
+                "process-recovery",
+                "--storage-config",
+                config_path.to_str().unwrap(),
+                "--data-root",
+                data_root.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let resume_pid = resume.id();
+        assert_ne!(initial_pid, resume_pid);
+        let resume_req = json!({
+            "id": name,
+            "boundary": "engine_session",
+            "input": case["input"],
+            "process": {"phase": "resume"},
+        });
+        writeln!(resume.stdin.take().unwrap(), "{resume_req}").unwrap();
+        let output = resume.wait_with_output().unwrap();
+        assert!(output.status.success(), "{name} resume failed");
+        let stdout_str = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout_str
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 1, "{name}: expected single answer line");
+        let answer: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(answer["id"], name);
+        assert_eq!(
+            answer["recovery"],
+            json!({
+                "storageAuthority": barrier["storageAuthority"],
+                "checkpoint": barrier["checkpoint"],
+            })
+        );
+        let expected_parts = golden["cases"][name].as_object().unwrap();
+        let actual_parts: std::collections::BTreeMap<String, String> = answer["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(p["b64"].as_str().unwrap())
+                    .unwrap();
+                (
+                    p["name"].as_str().unwrap().to_owned(),
+                    String::from_utf8(raw).unwrap(),
+                )
+            })
+            .collect();
+        for (part_name, expected_val) in expected_parts {
+            assert_eq!(
+                actual_parts.get(part_name).map(String::as_str),
+                expected_val.as_str(),
+                "part {part_name:?} mismatch for {name}"
+            );
+        }
+    }
 }

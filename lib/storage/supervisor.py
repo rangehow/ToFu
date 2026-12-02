@@ -1000,6 +1000,64 @@ def _resolve_tofudb_binary() -> str:
     raise EngineAdmissionRefusedError('TOFUDB_BIN must name an executable tofu-db binary')
 
 
+def _sql_authority_checkout_root() -> Path:
+    """This checkout's root for Rust SQL authority discovery; replaceable in tests."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _sql_authority_binary_name() -> str:
+    """The platform's executable filename for the Rust SQL authority."""
+    return (
+        'tofu-sql-authority.exe'
+        if sys.platform.startswith('win')
+        else 'tofu-sql-authority'
+    )
+
+
+def _bundled_sql_authority_candidates() -> list[Path]:
+    """Where a pre-built tofu-sql-authority ships inside a packaged install."""
+    name = _sql_authority_binary_name()
+    candidates: list[Path] = []
+    bundle_root = getattr(sys, '_MEIPASS', None)
+    if bundle_root:
+        candidates.append(Path(bundle_root) / name)
+    if getattr(sys, 'frozen', False):
+        candidates.append(Path(sys.executable).resolve().parent / name)
+    return candidates
+
+
+def _resolve_sql_authority_binary() -> str | None:
+    """Resolve the compiled Rust SQL authority binary, or ``None`` if absent.
+
+    Resolution order, first executable hit wins:
+      1. a prebuilt binary bundled inside a packaged install (frozen bundle);
+      2. this checkout's own release build
+         (``packages/tofu-sql-authority/target/release/tofu-sql-authority``);
+      3. a ``tofu-sql-authority`` executable on ``PATH``.
+
+    ``TOFU_TEST_SQL_AUTHORITY_BIN`` is deliberately never read here: test
+    fixtures inject a candidate explicitly via ``sql_authority_command`` so
+    production and maintenance launches stay fail-closed against inherited
+    test environment variables.
+    """
+    for bundled in _bundled_sql_authority_candidates():
+        resolved = _executable(bundled)
+        if resolved:
+            return resolved
+    source_build = (
+        _sql_authority_checkout_root()
+        / 'packages/tofu-sql-authority/target/release'
+        / _sql_authority_binary_name()
+    )
+    resolved = _executable(source_build)
+    if resolved:
+        return resolved
+    installed = shutil.which(_sql_authority_binary_name())
+    if installed:
+        return _executable(Path(installed))
+    return None
+
+
 def _tofudb_scope_ids() -> tuple[int, int | None]:
     """Resolve personal composition identity; scopes remain explicit on RPCs."""
     from lib.identity import PERSONAL_USER_ID
@@ -1425,6 +1483,40 @@ class StorageSupervisor:
                 holder += f" pid={lease['pid']}"
             raise StorageStartDeferred(f'the project lease is held by {holder}')
 
+    def _resolve_sql_authority_command(
+        self,
+        expected_backend: str,
+        *,
+        environ: dict[str, str] | os._Environ[str] | None = None,
+    ) -> list[str]:
+        """Select the child command for one SQL storage authority launch.
+
+        Explicit ``sql_authority_command`` always wins (preserving exact
+        identity isolation in tests). Otherwise both SQLite and PostgreSQL
+        launches fail closed to the compiled Rust ``tofu-sql-authority``
+        binary — there is no Python SQL authority daemon fallback.
+        """
+        del environ
+        if self._sql_authority_command is not None:
+            return list(self._sql_authority_command)
+        rust_binary = _resolve_sql_authority_binary()
+        root = (
+            self._project_root
+            if self._project_root is not None
+            else self._native_data_directory().parent
+        )
+        if expected_backend not in ('sqlite', 'postgres'):
+            raise RuntimeError(
+                f'unsupported SQL storage authority backend: {expected_backend!r}')
+        if rust_binary is None:
+            raise RuntimeError(
+                f'{expected_backend} storage authority requires the compiled Rust '
+                'tofu-sql-authority binary; build packages/tofu-sql-authority '
+                'or place tofu-sql-authority on PATH')
+        if expected_backend == 'postgres':
+            return [rust_binary, '--backend', 'postgres', '--root', str(root)]
+        return [rust_binary, '--root', str(root)]
+
     def start(self) -> StorageClient:
         if self._connection_file is not None:
             return self._attach_external_sidecar()
@@ -1444,10 +1536,10 @@ class StorageSupervisor:
         # can be slow, and status() must keep answering meanwhile.
         self._defer_while_lease_held()
         expected_protocol = PROTOCOL_VERSION
-        launch_command = (
-            list(self._sql_authority_command)
-            if self._sql_authority_command is not None and native_scope is None
-            else [sys.executable, '-m', 'lib.storage_authority_sql'])
+        launch_command: list[str] = (
+            self._resolve_sql_authority_command(expected_backend)
+            if native_scope is None
+            else [])
         verified_artifact = ''
         native_plan = None
         if native_scope is not None:
@@ -1461,7 +1553,7 @@ class StorageSupervisor:
             verified_artifact = self._resolve_native_daemon_binary()
             launch_artifact = self._native_launch_artifact()
             launch_command = [
-                sys.executable, '-m', 'lib.storage_authority_sql.native_launch',
+                sys.executable, '-m', 'lib.storage.native_launch',
                 launch_artifact, str(native_scope[0]),
                 str(native_scope[1] or 0),
             ]
@@ -1522,7 +1614,7 @@ class StorageSupervisor:
             try:
                 projection_directory = ''
                 if native_scope is not None:
-                    from lib.storage_authority_sql.projection_paths import prepare_search_projection_paths
+                    from lib.storage.projection_paths import prepare_search_projection_paths
 
                     if self._project_root is not None:
                         data_dir = self._project_root / 'data'
@@ -1932,12 +2024,12 @@ class StorageSupervisor:
         monitor fences the degraded case (driver failure, closed handle)
         through the same crash callbacks a daemon exit fires.
         """
-        from lib.storage_authority_sql.native_launch import (
+        from lib.storage.native_launch import (
             _bootstrap_fresh_authority,
             _durability_args,
             _refuse_unimported_sqlite,
         )
-        from lib.storage_authority_sql.preflight import ProjectLease
+        from lib.storage.preflight import ProjectLease
 
         if 'normal' in _durability_args():
             raise RuntimeError(
@@ -1957,7 +2049,7 @@ class StorageSupervisor:
         _refuse_unimported_sqlite(authority)
         if not authority.is_dir():
             _bootstrap_fresh_authority(binary, authority)
-        from lib.storage_authority_sql.projection_paths import (
+        from lib.storage.projection_paths import (
             prepare_search_projection_paths,
         )
 
@@ -2210,7 +2302,7 @@ class StorageSupervisor:
         with self._lock:
             if self.ready or self._starting:
                 return None
-        from lib.storage_authority_sql import native_fastpath_auto
+        from lib.storage import native_fastpath_auto
 
         data_dir = self._native_data_directory()
         self._native_fastpath_data_dir = data_dir
@@ -2218,7 +2310,7 @@ class StorageSupervisor:
             data_dir, binary, os.environ,
             timeout=native_fastpath_auto.seed_startup_timeout(os.environ))
         try:
-            from lib.storage_authority_sql.projection_paths import (
+            from lib.storage.projection_paths import (
                 resolve_search_projection_paths,
             )
 
@@ -2241,7 +2333,7 @@ class StorageSupervisor:
         self._native_fastpath_maintenance_at = time.monotonic() + 60.0
 
         def record() -> None:
-            from lib.storage_authority_sql import native_fastpath_auto
+            from lib.storage import native_fastpath_auto
 
             try:
                 native_fastpath_auto.record_launch(data_dir, plan, witness, declined)
@@ -2260,7 +2352,7 @@ class StorageSupervisor:
         if now < self._native_fastpath_maintenance_at or (
                 running is not None and running.is_alive()):
             return
-        from lib.storage_authority_sql import native_fastpath_auto
+        from lib.storage import native_fastpath_auto
 
         self._native_fastpath_maintenance_at = (
             now + native_fastpath_auto.MAINTENANCE_INTERVAL_SECONDS)

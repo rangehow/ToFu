@@ -5,9 +5,8 @@ release gate before Tofu-DB may be selected as a storage backend.  This tool
 is that gate for the first stable domain set:
 
 * reads the legacy SQLite authority through a bounded, driver-level
-  read-only connection (``lib.storage_authority_sql.offline`` — the same WAL
-  query-only mode ``debug/inspect_conversation.py`` uses) and never writes
-  to it;
+  read-only connection (resolved via Rust ``tofu-sql-authority`` and opened
+  query-only) and never writes to it;
 * replays domain state into a running ``tofu-db serve`` daemon through the
   production storage.v2 wire protocol (``scripts/tofudb_v2_client.py``), so
   migration exercises the same semantic operations production will use;
@@ -44,9 +43,11 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib.storage_authority_sql.offline import (  # noqa: E402
-    open_readonly_sqlite_authority,
+from lib.storage.authority_discovery import (  # noqa: E402
     resolve_readonly_sqlite_authority,
+)
+from lib.storage.tofudb_migration.offline_maintenance import (  # noqa: E402
+    open_readonly_sqlite_authority,
 )
 from tofu_db.wire import (  # noqa: E402
     StorageV2Error,
@@ -457,7 +458,7 @@ _RECORD_COLUMNS = ("namespace", "record_key", "value_json", "version")
 
 
 def _record_scan(connection: Any) -> Iterator[dict[str, Any]]:
-    from lib.storage_authority_sql.operations_pkg._records import _load_record_value
+    from lib.storage.tofudb_migration.codecs import load_record_value as _load_record_value
 
     rows = _paged_rows(
         connection, "storage_records", _RECORD_COLUMNS,

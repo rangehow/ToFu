@@ -145,17 +145,20 @@ def inspect_archive(path:Path,*,archive_sha256=None,application_version=None,bin
     Development inspection may omit a pin. Runtime callers must supply a trusted
     compressed-archive digest and expected version through seal_archive.
     """
+    from lib.agent_core import _rust_bridge
     extensions=((SPEC['optional_token_count'],TOKEN_COUNT_SPEC,'token-count'),
                 (SPEC['optional_flow'],FLOW_SPEC,'Flow'),
                 (SPEC['optional_html_projection'],HTML_SPEC,'HTML projection'),
                 (SPEC['optional_checkpoint_storage'],CHECKPOINT_STORAGE_SPEC,'SQL checkpoint'))
     library_members={extension['member'] for extension,_,_ in extensions}
     contract_members={extension['contract_member'] for extension,_,_ in extensions}
-    if image_member not in {'bin/tofu-native',*library_members}:raise _refuse('image member unsupported')
-    if verify_run and image_member!='bin/tofu-native':raise _refuse('self-check requires executable image')
-    if verify_run and not seal_image:raise _refuse('self-check requires sealed image')
-    if archive_sha256 is not None and (not isinstance(archive_sha256,str) or len(archive_sha256)!=64 or any(ch not in '0123456789abcdef' for ch in archive_sha256)):
-        raise _refuse('pin must be SHA-256')
+    _rust_bridge.call('archive_validate_inspect_params', {
+        'image_member': image_member,
+        'library_members': sorted(library_members),
+        'verify_run': bool(verify_run),
+        'seal_image': bool(seal_image),
+        'archive_sha256': archive_sha256,
+    })
     limit=SPEC['maximum_unpacked_bytes'];binary_bytes=limit if binary_bytes is None else binary_bytes
     descriptor=None;image=None
     try:
@@ -208,37 +211,20 @@ def inspect_archive(path:Path,*,archive_sha256=None,application_version=None,bin
                     records[name]={'sha256':hasher.hexdigest(),'bytes':length}
                     if retain:metadata[name]=json.loads(body)
             decompressed.finish()
-            manifest=metadata.get('manifest.json')
-            if not isinstance(manifest,dict) or manifest.get('format')!=SPEC['archive_format']:raise _refuse('manifest invalid')
-            members=manifest.get('files')
-            if not isinstance(members,dict) or set(records)!={'manifest.json',*members}:raise _refuse('member inventory differs')
-            for name,value in members.items():
-                if (not isinstance(value,dict) or type(value.get('bytes')) is not int
-                        or value!=records[name]):raise _refuse('member checksum differs')
-            if not set(SPEC['required_members']).issubset(records) or records['bin/tofu-native']['bytes']<4:raise _refuse('required member missing')
-            declared_libraries=set()
-            for extension,expected,label in extensions:
-                member=extension['member'];contract_member=extension['contract_member']
-                if contract_member not in records:continue
-                if (member not in records or records[member]['bytes']<4
-                        or metadata.get(contract_member)!=expected):
-                    raise _refuse(label+' extension differs')
-                declared_libraries.add(member)
-            if library_members.intersection(records)!=declared_libraries:
-                raise _refuse('library extension contract missing')
-            if seal_image and image_member not in records:raise _refuse('selected image member missing')
-            build=manifest.get('build');target=manifest.get('target')
-            if (not isinstance(build,dict) or build.get('format')!=SPEC['build_format']
-                    or not isinstance(target,str) or target not in SPEC['supported_targets'] or build.get('target_os')!='linux'
-                    or not isinstance(build.get('application_version'),str) or not build['application_version']
-                    or not isinstance(metadata.get('contracts/native_agent_stdio_v1.schema.json'),dict)
-                    or not isinstance(metadata.get('contracts/native_runtime_artifact_v1.json'),dict)
-                    or build.get('target_arch')!=target.split('-')[0]
-                    or build.get('stdio_contract')!=NATIVE_STDIO_CONTRACT
-                    or metadata['contracts/native_agent_stdio_v1.schema.json'].get('$id')!=NATIVE_STDIO_CONTRACT
-                    or metadata['contracts/native_runtime_artifact_v1.json'].get('contract_version')!=SPEC['contract_version']
-                    or (application_version is not None and build.get('application_version')!=application_version)):
-                raise _refuse('version/protocol/target differs')
+            manifest = _rust_bridge.call('archive_validate_manifest', {
+                'records': records,
+                'metadata': metadata,
+                'spec': SPEC,
+                'stdio_contract': NATIVE_STDIO_CONTRACT,
+                'extensions': [
+                    {'member': ext['member'], 'contract_member': ext['contract_member'], 'expected': exp, 'label': lbl}
+                    for ext, exp, lbl in extensions
+                ],
+                'seal_image': bool(seal_image),
+                'image_member': image_member,
+                'application_version': application_version,
+            })
+            build = manifest['build']
             if descriptor is not None:
                 fcntl.fcntl(descriptor,_ADD_SEALS,_ALL_SEALS)
                 image=os.fdopen(descriptor,'rb',buffering=0);descriptor=None
@@ -249,8 +235,7 @@ def inspect_archive(path:Path,*,archive_sha256=None,application_version=None,bin
                     raise _refuse('selected image missing')
                 with tempfile.TemporaryDirectory(prefix='tofu-native-check-') as directory:
                     results={command:_self_check(image,command,Path(directory),timeout,output_bytes) for command in SPEC['identity_commands']}
-                if (any(not isinstance(value,dict) for value in results.values()) or results['build-info']!=build or results['check-session'].get('invariants_satisfied') is not True
-                        or results['check-tool-gateway'].get('default_deny') is not True):raise _refuse('identity/runtime gate failed')
+                _rust_bridge.call('archive_validate_self_check', {'results': results, 'build': build})
             return manifest,image
     except BaseException:
         if image is not None:image.close()
@@ -273,17 +258,16 @@ def seal_executable(path, executable_sha256, application_version, binary_bytes, 
         with tempfile.TemporaryDirectory(prefix='tofu-native-check-') as directory:
             results = {command: _self_check(image, command, Path(directory), timeout, output_bytes)
                        for command in SPEC['identity_commands']}
-        build = results.get('build-info')
+        from lib.agent_core import _rust_bridge
         host = {'x86_64': 'x86_64', 'aarch64': 'aarch64'}.get(platform.machine())
-        if (platform.system() != 'Linux' or host is None
-                or not isinstance(build, dict) or build.get('format') != SPEC['build_format']
-                or build.get('application_version') != application_version
-                or build.get('stdio_contract') != NATIVE_STDIO_CONTRACT
-                or build.get('target_os') != 'linux' or build.get('target_arch') != host
-                or any(not isinstance(value, dict) for value in results.values())
-                or results['check-session'].get('invariants_satisfied') is not True
-                or results['check-tool-gateway'].get('default_deny') is not True):
-            raise NativeConfigurationError('native executable version/target/runtime gate failed')
+        _rust_bridge.call('archive_validate_executable_self_check', {
+            'results': results,
+            'build_format': SPEC['build_format'],
+            'application_version': application_version,
+            'stdio_contract': NATIVE_STDIO_CONTRACT,
+            'host_os': platform.system(),
+            'host_arch': host,
+        })
         image.seek(0)
         return image
     except BaseException:

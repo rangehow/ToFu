@@ -10,27 +10,14 @@ import uuid
 
 from lib.error_envelope import BadRequest
 from lib.identity import PrincipalContext
+from lib.memory import _rust_bridge as _rb
 from .contract import FactInputError, limit, validate
 from .repository import FactConflict, FactNotFound, FactRepository
 from .sources import SourceResolver
 
 
 def _assert_acyclic(facts):
-    visited, visiting = set(), set()
-    def visit(identifier):
-        if identifier in visiting:
-            raise ValueError('Working fact dependencies must be acyclic')
-        if identifier in visited:
-            return
-        if identifier not in facts:
-            raise ValueError('Working fact dependency is unavailable')
-        visiting.add(identifier)
-        for source in facts[identifier]['sources']:
-            if source['kind'] == 'fact':
-                visit(source['id'])
-        visiting.remove(identifier); visited.add(identifier)
-    for identifier in facts:
-        visit(identifier)
+    _rb.call('working-facts', {'action': 'assert_acyclic', 'facts': facts})
 
 
 class _FactView:
@@ -58,16 +45,12 @@ class _FactView:
         fact = self.facts[identifier]
         bindings = [self.binding(source) for source in fact['sources']] if fact['active'] else []
         states = [binding[0] for binding in bindings]
-        if not fact['active']:
-            status = 'withdrawn'
-        elif 'unavailable' in states:
-            status = 'unavailable'
-        elif any(state in {'stale', 'withdrawn'} for state in states):
-            status = 'stale'
-        elif fact['kind'] == 'derived' or 'needs_review' in states:
-            status = 'needs_review'
-        else:
-            status = 'observed' if fact['kind'] == 'observation' else 'owner_asserted'
+        status = _rb.call('working-facts', {
+            'action': 'derive_fact_status',
+            'active': bool(fact['active']),
+            'kind': fact['kind'],
+            'source_states': states,
+        })
         value = {**deepcopy(fact), 'status': status, 'sourceStates': states,
                  'reasons': sorted({binding[1] for binding in bindings if binding[1]})}
         self.memo[identifier] = value

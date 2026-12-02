@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from lib.ids import short_id
 from lib.storage import get_storage_client
-from lib.storage_authority_sql.generated_billing_contract import LEDGER_KINDS
+from lib.billing.generated_billing_contract import LEDGER_KINDS
 
 
 @dataclass(frozen=True)

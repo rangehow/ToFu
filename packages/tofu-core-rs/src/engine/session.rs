@@ -121,6 +121,8 @@ pub struct SessionOutcome {
     pub tools: Vec<ToolRecord>,
     pub fallbacks: Vec<FallbackRecord>,
     pub billing_labels: Vec<String>,
+    /// Per-round provider usage payloads captured from accepted `Completed` outcomes.
+    pub usage_rounds: Vec<Value>,
     pub events: Vec<Value>,
     pub messages: Vec<Message>,
 }
@@ -174,7 +176,10 @@ pub fn run(
     run_with_content(config, messages, String::new(), ports, cancel)
 }
 
-pub(crate) fn run_with_content(
+/// Continue an accepted Turn attempt from a verified recovered message history
+/// and durable presentation prefix (`content`). Callers outside replay must
+/// supply only state validated by `engine::recovery`.
+pub fn run_with_content(
     config: &SessionConfig,
     messages: Vec<Message>,
     content: String,
@@ -216,6 +221,7 @@ pub(crate) fn run_with_content(
             tools: Vec::new(),
             fallbacks: Vec::new(),
             billing_labels: Vec::new(),
+            usage_rounds: Vec::new(),
             events: Vec::new(),
             messages,
         },
@@ -375,6 +381,12 @@ impl Loop<'_> {
                         self.emit("delta", json!({"content": text}));
                         self.flush_events();
                     }
+                    StreamItem::Thinking(thinking) => {
+                        if !thinking.is_empty() {
+                            self.emit("delta", json!({"thinking": thinking}));
+                            self.flush_events();
+                        }
+                    }
                     StreamItem::ToolCall(call) => {
                         // A round's first attempt announces each call as it
                         // streams, durably, before the stream ends.
@@ -400,11 +412,14 @@ impl Loop<'_> {
                         text,
                         tool_calls,
                         finish_reason,
-                        ..
+                        usage,
                     } = outcome
                     else {
                         unreachable!("fallback accepts only completed outcomes")
                     };
+                    if usage.as_object().is_some_and(|m| !m.is_empty()) {
+                        self.trace.usage_rounds.push(usage);
+                    }
                     if !tool_calls.is_empty() {
                         let streamed_live = attempt == 0 && !announced.is_empty();
                         self.announce_tools(round, &tool_calls, attempt == 0, streamed_live);

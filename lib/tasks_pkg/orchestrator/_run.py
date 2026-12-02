@@ -224,6 +224,47 @@ def _execute_task_invocation(
         _prep_aborted = handle_abort_during_prep(task, rs, stage='startup',
                                                  tid=tid)
 
+        # External local-CLI agent runtime (e.g. Antigravity ACP): Rust
+        # packages/tofu-agent-runtime owns the agent loop, session handoff,
+        # model selection and cancellation. Never enter Tofu's HTTP model/tool
+        # loop or assemble Tofu HTTP tool schemas for an external runtime turn.
+        if task.get('_externalRuntime'):
+            round_num = -1
+            if not _prep_aborted:
+                from lib.tasks_pkg.external_runtime_bridge import (
+                    run_external_runtime_turn,
+                )
+                round_num = run_external_runtime_turn(
+                    task=task,
+                    rs=rs,
+                    messages=messages,
+                    cfg=cfg,
+                    model=model,
+                    project_path=project_path,
+                    project_enabled=project_enabled,
+                    tid=tid,
+                )
+            finalize_after_loop(
+                task,
+                cfg=cfg, tid=tid,
+                model=rs.model, preset=rs.preset,
+                thinking_depth=thinking_depth,
+                thinking_enabled=rs.thinking_enabled,
+                temperature=temperature, max_tokens=max_tokens,
+                messages=messages, original_messages=original_messages,
+                tool_list=None, assistant_msg=rs.assistant_msg,
+                round_num=round_num,
+                accumulated_usage=rs.accumulated_usage, api_rounds=rs.api_rounds,
+                last_finish_reason=rs.last_finish_reason, last_usage=rs.last_usage,
+                last_stream_result=rs.last_stream_result,
+                tool_call_happened=False,
+                all_search_results_text=all_search_results_text,
+                project_path=project_path, project_enabled=project_enabled,
+                loop_exit_reason=rs.exit_reason,
+                abort_detected_phase=rs.abort_phase,
+            )
+            return
+
         # Validate every Continue/checkpoint authority before project setup,
         # prefetch, context mutation, or provider dispatch. Keep the detached
         # result so the hydration seam does not parse/copy a large snapshot a
@@ -379,6 +420,7 @@ def _execute_task_invocation(
                 from lib.tools.registry import settle_stream_starts
                 settle_stream_starts(task)
             round_num = loop_result.last_round_num
+            _persist_tool_wire_baseline(task, cfg, round_num)
         # ── Post-loop success tail (slice 6 → _post_loop.finalize_after_loop).
         finalize_after_loop(
             task,
@@ -403,9 +445,16 @@ def _execute_task_invocation(
         if native_invocation is not None and task.get('status') in {'done','error','aborted'}:
             raise  # Preserve native terminal/commit evidence without a second finalizer.
         retain_failure_messages(task, messages)
+        from lib.tasks_pkg.external_runtime_bridge import ExternalRuntimeError
+        if isinstance(e, ExternalRuntimeError):
+            _ext_envelope = e.to_envelope(model=str(task.get('model') or ''))
+            e._user_message = _ext_envelope
+            if not task.get('error'):
+                task['error'] = _ext_envelope
         # FATAL-path handling (slice 6 → _post_loop.handle_task_fatal;
         # True → return early).
-        fatal = handle_task_fatal(task,e,allow_retry=False) if native_invocation is not None else handle_task_fatal(task,e)
+        _no_auto_retry = native_invocation is not None or bool(task.get('_externalRuntime'))
+        fatal = handle_task_fatal(task, e, allow_retry=False) if _no_auto_retry else handle_task_fatal(task, e)
         if fatal:
             return
     except BaseException as be:
@@ -420,6 +469,58 @@ def _execute_task_invocation(
         # each step fail-soft).
         stop_prefetches(task, _prefetch_executor, cancel_pending=True)
         finalize_task_lane(task, tid=tid)
+
+
+def _persist_tool_wire_baseline(task: dict[str, Any], cfg: dict[str, Any], round_num: int) -> None:
+    """Persist the compact private `_toolWireBaseline` for owned multi-turn conversations."""
+    if (round_num < 1 or task.get('_transientRuntime') is True
+            or task.get('_inline_messages')):
+        return
+    owner_user_id = int(task.get('_userId') or cfg.get('userId') or 0)
+    conv_id = str(task.get('convId') or '').strip()
+    if owner_user_id < 1 or not conv_id:
+        return
+    wire_names: list[str] = []
+    events = task.get('events')
+    if isinstance(events, (list, tuple)):
+        for event in reversed(events):
+            if isinstance(event, dict) and event.get('type') == 'tool_wire_projection':
+                names = event.get('toolNames')
+                if isinstance(names, (list, tuple)) and names:
+                    wire_names = [str(n).strip() for n in names if str(n).strip()]
+                    break
+    if not wire_names:
+        prev = task.get('_toolLifecycleBaseline')
+        if isinstance(prev, dict) and prev.get('wireNames'):
+            wire_names = [str(n).strip() for n in prev['wireNames'] if str(n).strip()]
+        else:
+            for schema in (task.get('_tool_schema') or ()):
+                if isinstance(schema, dict):
+                    fn = schema.get('function')
+                    name = (fn.get('name') if isinstance(fn, dict) else '') or schema.get('name')
+                    if isinstance(name, str) and name.strip():
+                        wire_names.append(name.strip())
+    if not wire_names:
+        return
+    exec_names = [
+        str(((t.get('function') or {}).get('name')
+             if isinstance(t.get('function'), dict) else '')
+            or t.get('name') or '').strip()
+        for t in (task.get('_executable_tool_catalog') or ())
+        if isinstance(t, dict)
+    ]
+    from lib.tools.gateway import build_tool_wire_baseline
+    from lib.storage.mcp_declarations import save_tool_wire_baseline
+    slot = build_tool_wire_baseline(
+        owner_user_id=owner_user_id,
+        conversation_id=conv_id,
+        compaction_boundary=str(task.get('_compactionBoundary') or cfg.get('_compactionBoundary') or ''),
+        wire_names=wire_names,
+        executable_names=[n for n in exec_names if n],
+        disabled_tools=list(task.get('_disabledTools') or ()),
+        plan_mode=bool(cfg.get('planMode') is True),
+    )
+    save_tool_wire_baseline(slot, user_id=owner_user_id, conversation_id=conv_id)
 
 
 @wraps(_execute_task_invocation, assigned=(), updated=())

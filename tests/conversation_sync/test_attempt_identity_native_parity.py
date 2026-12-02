@@ -1,35 +1,42 @@
-"""The native attempt-identity predicates match their Python oracle."""
+"""Single-path Rust attempt-identity predicates."""
 from __future__ import annotations
 
 import pytest
 
 from lib.conversation_sync import attempt_identity
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(attempt_identity._native is None,
-                       reason='native conversation-sync extension absent'),
+pytestmark = pytest.mark.unit
+
+ATTEMPT_CASES = [
+    (None, False),
+    ({}, False),
+    ({'_turnId': 't', '_attemptId': 'a'}, True),
+    ({'_turnId': ' t ', '_attemptId': 'a'}, True),
+    ({'_turnId': '   ', '_attemptId': 'a'}, False),
+    ({'_turnId': 't', '_attemptId': ''}, False),
+    ({'_turnId': 't', '_attemptId': 'a', '_inline_messages': True}, False),
+    ({'_turnId': 't', '_attemptId': 'a', '_vu_subtask': 1}, False),
+    ({'_turnId': 7, '_attemptId': 8}, True),
 ]
 
-CONTEXTS = [
-    None,
-    {},
-    {'_turnId': 't', '_attemptId': 'a'},
-    {'_turnId': ' t ', '_attemptId': 'a'},
-    {'_turnId': 't', '_attemptId': ''},
-    {'_turnId': 't', '_attemptId': 'a', '_inline_messages': True},
-    {'_turnId': 't', '_attemptId': 'a', '_vu_subtask': 1},
-    {'_turnId': 7, '_attemptId': 8},
+PERSISTED_CASES = [
+    (None, False),
+    ({}, False),
+    ({'turnId': 't', 'attemptId': 'a'}, True),
+    ({'turnId': ' t ', 'attemptId': 'a'}, True),
+    ({'turnId': 't', 'attemptId': ''}, False),
+    ({'turnId': 't', 'attemptId': 'a', '_inline_messages': True}, True),
+    ({'turnId': 't', 'attemptId': 'a', '_vu_subtask': 1}, True),
+    ({'_turnId': 't', '_attemptId': 'a'}, False),
+    ({'turnId': 7, 'attemptId': 8}, True),
 ]
 
 
-@pytest.mark.parametrize('context', CONTEXTS)
-def test_attempt_identity_matches_python(context):
-    assert (attempt_identity.is_conversation_attempt(context)
-            == attempt_identity._python_is_conversation_attempt(context))
+@pytest.mark.parametrize('context,expected', ATTEMPT_CASES)
+def test_attempt_identity_rust(context, expected):
+    assert attempt_identity.is_conversation_attempt(context) is expected
 
 
-@pytest.mark.parametrize('metadata', CONTEXTS)
-def test_persisted_identity_matches_python(metadata):
-    assert (attempt_identity.persisted_result_is_conversation_attempt(metadata)
-            == attempt_identity._python_persisted_result_is_conversation_attempt(metadata))
+@pytest.mark.parametrize('metadata,expected', PERSISTED_CASES)
+def test_persisted_identity_rust(metadata, expected):
+    assert attempt_identity.persisted_result_is_conversation_attempt(metadata) is expected

@@ -64,6 +64,7 @@ def test_unknown_locale_hash_404s_without_cross_language_redirect(flask_client, 
     )
     assert response.status_code == 404
     assert not response.headers.get('Location')
+    assert response.headers.get('Cache-Control') == 'no-store'
 
 
 def test_locale_assets_are_distinct_and_preserve_language_identity():

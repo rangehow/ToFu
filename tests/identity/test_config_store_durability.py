@@ -357,10 +357,10 @@ def test_failed_desktop_update_preserves_last_good_config(desktop_store):
 
 
 def test_concurrent_agent_id_initialization_uses_one_stable_id(desktop_store):
-    from lib.desktop_agent import _run
+    agent_config, _path = desktop_store
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        ids = list(pool.map(lambda _index: _run._ensure_agent_id(), range(16)))
+        ids = list(pool.map(lambda _index: agent_config.node_identity()['node_id'], range(16)))
 
     assert len(set(ids)) == 1
 

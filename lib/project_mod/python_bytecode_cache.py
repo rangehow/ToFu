@@ -22,17 +22,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-import hashlib
 import os
 from pathlib import Path
-import re
-import shlex
-import shutil
-import stat
 import tempfile
 import threading
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from serverctl_pkg.python_bytecode_cache import (
     RUN_NAMESPACE_NAME, reclaim_namespaces, record_namespace_identity,
     request_bytecode_sweep, volume_has_room,
@@ -44,14 +40,6 @@ _HARD_TTL_SECONDS = 30 * 24 * 60 * 60
 _MAX_AUTO_OBSERVATIONS = 256
 _MAX_MOUNT_DECISIONS = 256
 _NAMESPACE_NAME_RE = RUN_NAMESPACE_NAME
-_PYTHON_EXECUTABLE_RE = re.compile(
-    r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
-_OFF_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
-_ON_VALUES = frozenset({"1", "true", "yes", "on", "enabled", "force"})
-_AUTO_SEED_MODULES = frozenset({
-    "build", "compileall", "coverage", "mypy", "nox", "pip", "pytest",
-    "tox", "unittest",
-})
 _LOCAL_CACHE_CLASSES = frozenset({
     "local-block", "container-overlay", "memory-filesystem",
 })
@@ -67,7 +55,7 @@ _mount_decisions: OrderedDict[tuple[str, str], bool] = OrderedDict()
 
 def describe_mount(path):
     """Lazy mount probe so non-Python run commands load no storage stack."""
-    from lib.storage_authority_sql.storage_capabilities import describe_mount as probe
+    from lib.storage.storage_capabilities import describe_mount as probe
     return probe(path)
 
 
@@ -90,14 +78,9 @@ class PythonBytecodeCachePolicy:
 
     @classmethod
     def from_environment(cls) -> "PythonBytecodeCachePolicy":
-        enabled_value = os.environ.get(
-            "TOFU_RUN_PYTHON_CACHE", "auto").strip().lower()
-        if enabled_value in _OFF_VALUES:
-            mode = "off"
-        elif enabled_value in _ON_VALUES:
-            mode = "on"
-        else:
-            mode = "auto"
+        mode = _rust_bridge.call('pycache_parse_mode', {
+            'raw': os.environ.get("TOFU_RUN_PYTHON_CACHE", "auto"),
+        })
         default_root = os.path.join(
             tempfile.gettempdir(), f"tofu-python-pycache-{_process_user_id()}")
         configured_root = os.environ.get(
@@ -132,97 +115,26 @@ def _bounded_environment_integer(
     minimum: int,
     maximum: int,
 ) -> int:
-    raw = os.environ.get(name, "").strip()
-    try:
-        value = int(raw) if raw else default
-    except (TypeError, ValueError, OverflowError):
-        value = default
-    return min(maximum, max(minimum, value))
+    return int(_rust_bridge.call('pycache_bounded_int', {
+        'raw': os.environ.get(name, ''),
+        'default': default,
+        'minimum': minimum,
+        'maximum': maximum,
+    }))
 
 
 def _has_shell_control_syntax(source: str) -> bool:
-    """Reject everything that needs shell expansion or command composition."""
-    in_single = False
-    in_double = False
-    index = 0
-    while index < len(source):
-        char = source[index]
-        if char == "\\" and not in_single and index + 1 < len(source):
-            index += 2
-            continue
-        if char == "'" and not in_double:
-            in_single = not in_single
-        elif char == '"' and not in_single:
-            in_double = not in_double
-        elif char in "\n\r" or (
-            not in_single and not in_double and char in "$`;&|<>(){}*?[]#"
-        ):
-            return True
-        index += 1
-    return in_single or in_double
+    return bool(_rust_bridge.call('pycache_has_shell_control', {'source': source}))
 
 
 def parse_python_workload(command: str) -> tuple[str, ...] | None:
-    """Return argv only for one static, import-capable Python invocation.
-
-    ``-c`` and informational/isolated/no-site shapes stay untouched: measured
-    shell-launch overhead is sub-millisecond, while redirecting a one-shot
-    interpreter to a cold prefix can cost hundreds of milliseconds.
-    """
-    source = str(command or "").strip()
-    if not source or _has_shell_control_syntax(source):
-        return None
-    try:
-        argv = tuple(shlex.split(source, posix=True))
-    except ValueError:
-        return None
-    if not argv or not _PYTHON_EXECUTABLE_RE.fullmatch(
-        os.path.basename(argv[0])
-    ):
-        return None
-
-    arguments = argv[1:]
-    if not arguments:
-        return None
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--":
-            return argv if index + 1 < len(arguments) else None
-        if argument in {
-            "-B", "-c", "-E", "-h", "--help", "-I", "-S", "-V", "--version",
-        }:
-            return None
-        if (
-            re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]+", argument)
-            and any(flag in argument[1:] for flag in "BEIS")
-        ):
-            return None
-        if argument == "-m":
-            return argv if index + 1 < len(arguments) else None
-        if argument == "-X":
-            if index + 1 >= len(arguments):
-                return None
-            if arguments[index + 1].startswith("pycache_prefix"):
-                return None
-            index += 2
-            continue
-        if argument.startswith("-Xpycache_prefix"):
-            return None
-        if argument == "-W":
-            index += 2
-            continue
-        if argument.startswith("-"):
-            index += 1
-            continue
-        return argv
-    return None
+    """Return argv only for one static, import-capable Python invocation (Rust engine)."""
+    res = _rust_bridge.call('pycache_parse_workload', {'command': str(command or '')})
+    return tuple(res) if res is not None else None
 
 
 def _short_hash(value: str, length: int) -> str:
-    return hashlib.sha256(
-        value.encode("utf-8", errors="surrogatepass")
-    ).hexdigest()[:length]
+    return _rust_bridge.call('pycache_short_hash', {'value': value, 'length': length})
 
 
 def _resolve_interpreter(
@@ -230,14 +142,11 @@ def _resolve_interpreter(
     cwd: str,
     environment: dict[str, str],
 ) -> str | None:
-    if os.path.sep in executable or (os.path.altsep and os.path.altsep in executable):
-        candidate = executable
-        if not os.path.isabs(candidate):
-            candidate = os.path.join(cwd, candidate)
-        resolved = os.path.realpath(candidate)
-        return resolved if os.path.isfile(resolved) and os.access(resolved, os.X_OK) else None
-    found = shutil.which(executable, path=environment.get("PATH"))
-    return os.path.realpath(found) if found else None
+    return _rust_bridge.call('pyc_resolve_interpreter', {
+        'executable': executable,
+        'cwd': cwd,
+        'path_env': environment.get('PATH') or os.environ.get('PATH', ''),
+    })
 
 
 def _namespace_name(
@@ -252,70 +161,29 @@ def _namespace_name(
         interpreter_stat = os.stat(interpreter)
     except OSError:
         return None
-    owner_key = _short_hash(f"owner:{owner_user_id}", 12)
-    workspace_key = _short_hash(
-        f"{workspace}\0{workspace_stat.st_dev}\0{workspace_stat.st_ino}", 16)
-    interpreter_key = _short_hash(
-        "\0".join((
-            interpreter,
-            str(interpreter_stat.st_dev),
-            str(interpreter_stat.st_ino),
-            str(interpreter_stat.st_size),
-            str(interpreter_stat.st_mtime_ns),
-            environment.get("VIRTUAL_ENV", ""),
-        )),
-        16,
-    )
-    return f"ns-{owner_key}-{workspace_key}-{interpreter_key}"
+    return _rust_bridge.call('pycache_namespace_name', {
+        'owner_user_id': owner_user_id,
+        'workspace': workspace,
+        'ws_dev': workspace_stat.st_dev,
+        'ws_ino': workspace_stat.st_ino,
+        'interpreter': interpreter,
+        'ip_dev': interpreter_stat.st_dev,
+        'ip_ino': interpreter_stat.st_ino,
+        'ip_size': interpreter_stat.st_size,
+        'ip_mtime_ns': interpreter_stat.st_mtime_ns,
+        'virtual_env': environment.get("VIRTUAL_ENV", ""),
+    })
 
 
 def _auto_seed_workload(argv: tuple[str, ...]) -> bool:
-    """Whether one cold-prefix cost is reasonable in zero-config mode."""
-    arguments = argv[1:]
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--":
-            if index + 1 >= len(arguments):
-                return False
-            script_name = os.path.basename(arguments[index + 1]).lower()
-            return (
-                script_name.startswith("test_")
-                or script_name.endswith("_test.py")
-            )
-        if argument == "-m":
-            if index + 1 >= len(arguments):
-                return False
-            module = arguments[index + 1].split(".", 1)[0].lower()
-            module_arguments = arguments[index + 2:]
-            if any(value in {"-h", "--help", "--version"}
-                   for value in module_arguments):
-                return False
-            return module in _AUTO_SEED_MODULES
-        if argument in {"-W", "-X"}:
-            index += 2
-            continue
-        if argument.startswith("-"):
-            index += 1
-            continue
-        script_name = os.path.basename(argument).lower()
-        return (
-            script_name.startswith("test_")
-            or script_name.endswith("_test.py")
-        )
-    return False
+    return bool(_rust_bridge.call('pycache_auto_seed', {'argv': list(argv)}))
 
 
 def _has_seeded_marker(namespace: Path) -> bool:
-    try:
-        metadata = (namespace / ".seeded").lstat()
-        return stat.S_ISREG(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode)
-    except OSError:
-        return False
+    return bool(_rust_bridge.call('pyc_has_seeded_marker', {'namespace': str(namespace)}))
 
 
 def _auto_cache_ready(namespace: Path, argv: tuple[str, ...]) -> bool:
-    """Avoid a cold-prefix tax until a repeat-heavy workload actually repeats."""
     namespace_key = str(namespace)
     with _state_lock:
         if _has_seeded_marker(namespace):
@@ -331,19 +199,9 @@ def _auto_cache_ready(namespace: Path, argv: tuple[str, ...]) -> bool:
 
 
 def _contains_bytecode(prefix: Path, *, max_entries: int = 10_000) -> bool:
-    scanned = 0
-    try:
-        for _directory, directory_names, file_names in os.walk(
-            prefix, topdown=True, followlinks=False
-        ):
-            scanned += len(directory_names) + len(file_names)
-            if any(name.endswith(".pyc") for name in file_names):
-                return True
-            if scanned >= max_entries:
-                return False
-    except OSError:
-        return False
-    return False
+    return bool(_rust_bridge.call('pyc_contains_bytecode', {
+        'prefix': str(prefix), 'max_entries': int(max_entries),
+    }))
 
 
 def _mounts_support_local_cache(cwd: str, cache_root: Path) -> bool:
@@ -375,18 +233,9 @@ def _mounts_support_local_cache(cwd: str, cache_root: Path) -> bool:
 
 
 def _ensure_private_directory(path: Path) -> None:
-    existed = path.exists() or path.is_symlink()
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    metadata = path.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != _process_user_id()
-        or (existed and stat.S_IMODE(metadata.st_mode) & 0o077)
-    ):
-        raise ValueError("python bytecode cache directory is not privately owned")
-    if not existed:
-        os.chmod(path, 0o700)
+    _rust_bridge.call('pyc_ensure_private_dir', {
+        'path': str(path), 'uid': _process_user_id(),
+    })
 
 
 def _try_namespace_lock(namespace: Path, *, exclusive: bool) -> int | None:
@@ -459,26 +308,15 @@ def prepare_python_bytecode_cache(
     if owner_user_id < 1:
         return None
 
-    try:
-        cache_root = Path(resolved_policy.cache_root)
-        if cache_root.is_symlink():
-            return None
-        resolved_cache_root = cache_root.resolve(strict=False)
-        broad_roots = {
-            Path(resolved_cache_root.anchor),
-            Path(tempfile.gettempdir()).resolve(strict=False),
-            Path.home().resolve(strict=False),
-            Path(cwd).resolve(strict=False),
-        }
-        if (
-            not cache_root.is_absolute()
-            or resolved_cache_root in broad_roots
-            or resolved_cache_root.parent == resolved_cache_root
-        ):
-            return None
-        cache_root = resolved_cache_root
-    except (OSError, RuntimeError, ValueError):
+    valid_root = _rust_bridge.call('pyc_validate_cache_root', {
+        'cache_root': resolved_policy.cache_root,
+        'tempdir': tempfile.gettempdir(),
+        'home': str(Path.home()),
+        'cwd': cwd,
+    })
+    if not valid_root:
         return None
+    cache_root = Path(valid_root)
 
     interpreter = _resolve_interpreter(argv[0], cwd, environment)
     if not interpreter:
@@ -510,14 +348,7 @@ def prepare_python_bytecode_cache(
                 return None
             prefix = namespace / "pycache"
             _ensure_private_directory(prefix)
-            marker = namespace / ".last-used"
-            descriptor = os.open(
-                marker,
-                os.O_WRONLY | os.O_CREAT,
-                0o600,
-            )
-            os.close(descriptor)
-            os.utime(marker, None)
+            _rust_bridge.call('pyc_touch_marker', {'path': str(namespace / '.last-used')})
             record_namespace_identity(namespace, (cwd, interpreter))
             namespace_text = str(namespace)
             _active_namespaces[namespace_text] = (
@@ -566,14 +397,7 @@ def release_python_bytecode_cache(
             if namespace.is_dir() and _contains_bytecode(
                 Path(activation.pycache_prefix)
             ):
-                marker = namespace / ".seeded"
-                descriptor = os.open(
-                    marker,
-                    os.O_WRONLY | os.O_CREAT,
-                    0o600,
-                )
-                os.close(descriptor)
-                os.utime(marker, None)
+                _rust_bridge.call('pyc_touch_marker', {'path': str(namespace / '.seeded')})
                 _auto_observations.pop(str(namespace), None)
             _reclaim(root, activation.policy)
             if namespace.is_dir():

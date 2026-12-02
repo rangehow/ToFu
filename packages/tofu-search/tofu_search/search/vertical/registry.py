@@ -10,11 +10,16 @@ import re
 import time
 from concurrent.futures import as_completed
 from importlib import import_module
+from types import SimpleNamespace
+from urllib.parse import quote_plus
 
+from tofu_search._rust_bridge import bridge as _rb
+from tofu_search._native_kernels import format_wikipedia_extract, parse_rss_feed
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.log import get_logger
 
 # Leaf imports, not via the package: see base.py.
+base = import_module('tofu_search.search.vertical.base')
 arxiv = import_module('tofu_search.search.vertical.arxiv')
 cve = import_module('tofu_search.search.vertical.cve')
 doi = import_module('tofu_search.search.vertical.doi')
@@ -30,9 +35,102 @@ travel_hotel = import_module('tofu_search.search.vertical.travel_hotel')
 
 logger = get_logger(__name__)
 
+_API_UA = 'TofuSearch/0.12 (+https://github.com/tofu-search)'
+
+
+def _is_cjk_query(query: str) -> bool:
+    cjk = sum(1 for ch in query if '\u4e00' <= ch <= '\u9fff')
+    return cjk >= 2
+
+
+def _search_news_rss(identifier, params):
+    """Keyless news search via Google News RSS + Bing News RSS (Rust XML parser)."""
+    q = (identifier or '').strip()
+    if not q:
+        return None
+    is_zh = _is_cjk_query(q)
+    g_params = {'q': q, 'hl': 'zh-CN', 'gl': 'CN', 'ceid': 'CN:zh-Hans'} if is_zh else {
+        'q': q, 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'}
+    b_params = {'q': q, 'format': 'rss', 'mkt': 'zh-CN' if is_zh else 'en-US'}
+    feeds = [
+        ('Google News', 'https://news.google.com/rss/search', g_params),
+        ('Bing News', 'https://www.bing.com/news/search', b_params),
+    ]
+    rows = []
+    seen_urls = set()
+    headers = {'User-Agent': _API_UA, 'Accept': 'application/rss+xml, application/xml, text/xml'}
+    for label, url, fparams in feeds:
+        try:
+            resp = base.http_get(url, params=fparams, headers=headers, timeout=base._TIMEOUT)
+            if not resp.ok or not resp.text:
+                continue
+            for item in parse_rss_feed(resp.text, label, 10):
+                u = item.get('url', '')
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    rows.append(item)
+        except Exception as e:
+            logger.debug('[Vertical] %s RSS failed for %r: %s', label, q[:60], e)
+    if not rows:
+        return None
+    return _rb.call('engine_ops', {
+        'action': 'format_news_rss',
+        'query': q,
+        'rows': rows,
+    }, sanitize=True, strict=False)
+
+
+def _search_reference_wikipedia(identifier, params):
+    """Keyless encyclopedia lookup via official MediaWiki API (Rust formatter)."""
+    q = (identifier or '').strip()
+    if not q:
+        return None
+    lang = 'zh' if _is_cjk_query(q) else 'en'
+    api_url = f'https://{lang}.wikipedia.org/w/api.php'
+    headers = {'User-Agent': _API_UA, 'Accept': 'application/json'}
+    search_data = base._fetch_json(
+        api_url,
+        params={'action': 'query', 'list': 'search', 'srsearch': q,
+                'srlimit': '5', 'format': 'json'},
+        headers=headers, label='Wikipedia Search',
+    )
+    if search_data is base._FETCH_FAILED or not isinstance(search_data, dict):
+        return None
+    hits = ((search_data.get('query') or {}).get('search')) or []
+    if not hits:
+        return None
+    top_title = str(hits[0].get('title') or '').strip()
+    top_url = f"https://{lang}.wikipedia.org/wiki/{quote_plus(top_title.replace(' ', '_'))}"
+    lead = None
+    try:
+        ext_resp = base.http_get(
+            api_url,
+            params={'action': 'query', 'prop': 'extracts', 'exintro': '1',
+                    'explaintext': '1', 'redirects': '1', 'format': 'json',
+                    'titles': top_title},
+            headers=headers, timeout=base._TIMEOUT,
+        )
+        if ext_resp.ok:
+            lead = format_wikipedia_extract(ext_resp.text, top_url)
+    except Exception as e:
+        logger.debug('[Vertical] Wikipedia extract failed for %r: %s', top_title, e)
+    payload = {
+        'action': 'format_wikipedia_search',
+        'query': q,
+        'lang': lang,
+        'hits': hits[:5],
+    }
+    if lead:
+        payload['lead'] = lead
+    return _rb.call('engine_ops', payload, sanitize=True, strict=False)
+
+
+news_rss = SimpleNamespace(TYPE='news', DOMAIN='news', search=_search_news_rss)
+wikipedia_ref = SimpleNamespace(TYPE='wikipedia', DOMAIN='reference', search=_search_reference_wikipedia)
+
 # All vertical modules.
 _MODULES = [cve, arxiv, doi, pypi, npm, github, stock, ip, hf_papers,
-            semantic_scholar, travel_flight, travel_hotel]
+            semantic_scholar, travel_flight, travel_hotel, news_rss, wikipedia_ref]
 
 # Type → search handler. Built from each module's TYPE + search().
 _VERTICAL_HANDLERS = {m.TYPE: m.search for m in _MODULES}
@@ -52,12 +150,14 @@ _DETECT_CHAIN = [cve, doi, arxiv, pypi, npm, github, ip, hf_papers,
 # Domain → list of types that belong to it. Used by the explicit-domain
 # parameter path (`vertical='academic'` etc.) — order matters for fan-out.
 _DOMAIN_TYPES = {
-    'academic': ['arxiv', 'doi', 'hf_papers', 'semantic_scholar'],
-    'code':     ['pypi', 'npm', 'github'],
-    'finance':  ['stock'],
-    'security': ['cve'],
-    'network':  ['ip'],
-    'travel':   ['flight', 'hotel'],
+    'academic':  ['arxiv', 'doi', 'hf_papers', 'semantic_scholar'],
+    'code':      ['pypi', 'npm', 'github'],
+    'news':      ['news'],
+    'reference': ['wikipedia'],
+    'finance':   ['stock'],
+    'security':  ['cve'],
+    'network':   ['ip'],
+    'travel':    ['flight', 'hotel'],
 }
 
 # Domain-level capability metadata. This is the SOURCE OF TRUTH a host renders
@@ -67,18 +167,34 @@ DOMAIN_META = {
     'academic': {
         'purpose': 'Papers, citations and related work.',
         'when_to_use': 'Any research/paper query. Works with FREE-TEXT topics: '
-                       'an arXiv ID → paper metadata + Semantic Scholar '
-                       'citations; a DOI → CrossRef; "trending/daily" phrasing '
-                       '→ Hugging Face Papers; otherwise free text → HF keyword '
-                       'search + S2 related work in parallel.',
+                       'an arXiv ID → arXiv + OpenAlex fallback + citations; '
+                       'a DOI → CrossRef + OpenAlex; "trending/daily" → Hugging '
+                       'Face Papers; otherwise free text → HF keyword search + '
+                       'Semantic Scholar / OpenAlex in parallel.',
         'examples': ['2301.07041', 'papers related to Mamba', 'hf daily papers'],
     },
     'code': {
-        'purpose': 'Package and repository metadata.',
-        'when_to_use': 'Needs a package/repo IDENTIFIER, not a free-text '
-                       'concept (tries PyPI + npm + GitHub for that exact '
-                       'name; "best react libraries" returns nothing).',
-        'examples': ['pypi:requests', 'npm:express', 'github:facebook/react'],
+        'purpose': 'Packages, repositories, and developer Q&A.',
+        'when_to_use': 'Works with BOTH exact package/repo identifiers '
+                       '(PyPI, npm, crates.io, GitHub owner/repo) AND free-text '
+                       'coding/library queries (searches GitHub repositories + '
+                       'Stack Overflow Q&A via official APIs).',
+        'examples': ['pypi:requests', 'crates:tokio', 'github:facebook/react',
+                     'Python asyncio TaskGroup cancellation'],
+    },
+    'news': {
+        'purpose': 'Breaking and recent news headlines with publication dates.',
+        'when_to_use': 'Any current-events, breaking-news, release, or recent '
+                       'development query (keyless Google News + Bing News RSS, '
+                       'auto EN/ZH locale).',
+        'examples': ['AI chip export controls', '2026年新能源汽车销量'],
+    },
+    'reference': {
+        'purpose': 'Encyclopedia definitions, concepts, history, and entities.',
+        'when_to_use': 'Background knowledge, definitions, biographies, or '
+                       'structured overview of an entity/concept via official '
+                       'Wikipedia EN/ZH API.',
+        'examples': ['Retrieval-augmented generation', '量化宽松'],
     },
     'finance': {
         'purpose': 'Live quote and recent price history.',
@@ -269,62 +385,27 @@ def _structured_items_from_record(record):
     }]
 
 
+def _rust_domain_subtypes(domain, query):
+    plans = _rb.call(
+        'query-plan',
+        {'action': 'domain_subtypes', 'domain': str(domain or ''), 'query': str(query or '')},
+    )
+    return [(p['type'], p['identifier'], dict(p.get('params') or {})) for p in plans]
+
+
 def _academic_subtypes_for(query):
-    """Pick which academic sub-handlers to fan out for an explicit query.
-
-    Strategy:
-      - arXiv id present → ('arxiv', id) AND semantic_scholar citations
-      - DOI present → ('doi', doi)
-      - 'related to / similar to / citing X' phrase → semantic_scholar
-      - 'trending / daily' phrase → hf_papers
-      - free-text → hf_papers (keyword) AND semantic_scholar (related)
-    """
-    plans = []
-    arxiv_m = re.search(r'\b(\d{4}\.\d{4,5}(?:v\d+)?)\b', query)
-    if arxiv_m:
-        plans.append(('arxiv', arxiv_m.group(1), {}))
-        plans.append(('semantic_scholar', arxiv_m.group(1), {'mode': 'citations'}))
-        return plans
-    doi_m = re.search(r'(10\.\d{4,}/\S+)', query)
-    if doi_m:
-        plans.append(('doi', doi.strip_doi(doi_m.group(1)), {}))
-        return plans
-
-    ss_intent = semantic_scholar.detect(query)
-    if ss_intent:
-        plans.append(ss_intent)
-
-    hf_intent = hf_papers.detect(query)
-    if hf_intent:
-        plans.append(hf_intent)
-
-    if not plans:
-        # Free-text academic query: fan out HF keyword + S2 related.
-        plans.append(('hf_papers', query, {'period': 'day'}))
-        plans.append(('semantic_scholar', query, {'mode': 'related'}))
-    return plans
+    """Pick which academic sub-handlers to fan out via Rust ``query-plan``."""
+    return _rust_domain_subtypes('academic', query)
 
 
 def _travel_subtypes_for(domain, query):
-    """Plan a travel fan-out from the query's own intent.
+    """Plan a travel fan-out from the query's own intent via Rust ``query-plan``."""
+    return _rust_domain_subtypes(domain, query)
 
-    Firing both sub-handlers unconditionally would send a hotel query to the
-    flight endpoint (and vice versa) — two guaranteed-empty round trips on a
-    live inventory API. Intent cues pick the right one; a query that mentions
-    both (a trip plan) legitimately fans out to both.
-    """
-    from tofu_search.search.vertical import travel_slots
 
-    wants_flight = travel_slots.looks_like_flight(query)
-    wants_hotel = travel_slots.looks_like_hotel(query)
-    if not wants_flight and not wants_hotel:
-        wants_flight = wants_hotel = True
-    plans = []
-    if wants_flight:
-        plans.append(('flight', query, {}))
-    if wants_hotel:
-        plans.append(('hotel', query, {}))
-    return plans
+def _code_subtypes_for(domain, query):
+    """Plan code vertical fan-out via Rust ``query-plan``."""
+    return _rust_domain_subtypes(domain, query)
 
 
 def _simple_subtypes_for(domain, query):
@@ -334,6 +415,7 @@ def _simple_subtypes_for(domain, query):
 
 _DOMAIN_PLANNERS = {
     'academic': _academic_subtypes_for,
+    'code': _code_subtypes_for,
     'travel': _travel_subtypes_for,
 }
 
@@ -388,27 +470,12 @@ def search_vertical_domain(domain, query):
                     domain, time.time() - t0, query[:80])
         return None
 
-    # Merge: items per source + concatenated content for the LLM.
-    items = []
-    content_parts = []
-    for rec in sources:
-        sub_items = _structured_items_from_record(rec)
-        for it in sub_items:
-            it = dict(it)
-            it.setdefault('type', rec.get('type', ''))
-            it.setdefault('source', rec.get('source', ''))
-            items.append(it)
-        if rec.get('content'):
-            content_parts.append(f"## {rec.get('source', rec.get('type', ''))}\n\n{rec['content']}")
-
+    merged = _rb.call('engine_ops', {
+        'action': 'merge_vertical_domain_records',
+        'domain': domain,
+        'sources': sources,
+    }, sanitize=True, strict=False)
     elapsed = time.time() - t0
     logger.info('[Vertical] domain=%s OK in %.1fs (%d sources, %d items)',
-                domain, elapsed, len(sources), len(items))
-    return {
-        'domain': domain,
-        'sources': [{'type': r.get('type'), 'source': r.get('source'),
-                     'identifier': r.get('identifier')}
-                    for r in sources],
-        'items': items,
-        'content': '\n\n'.join(content_parts),
-    }
+                domain, elapsed, len(sources), len((merged or {}).get('items') or []))
+    return merged

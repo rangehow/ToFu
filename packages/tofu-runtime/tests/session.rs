@@ -14,11 +14,20 @@ fn observed_deadline_does_not_refund_preparation_and_expiry_still_settles() {
     let registry = Registry::new();
     let observed = std::time::Instant::now();
     std::thread::sleep(Duration::from_millis(25));
-    let session = registry.start_observed("observed", "task", 7, "",
-        Duration::from_secs(1), observed).unwrap();
-    assert!(session.snapshot().unwrap().deadline_remaining_nanos.unwrap() < 980_000_000);
-    let expired = registry.start_observed("expired", "task", 7, "",
-        Duration::ZERO, observed).unwrap();
+    let session = registry
+        .start_observed("observed", "task", 7, "", Duration::from_secs(1), observed)
+        .unwrap();
+    assert!(
+        session
+            .snapshot()
+            .unwrap()
+            .deadline_remaining_nanos
+            .unwrap()
+            < 980_000_000
+    );
+    let expired = registry
+        .start_observed("expired", "task", 7, "", Duration::ZERO, observed)
+        .unwrap();
     assert!(expired.snapshot().unwrap().cancel_requested);
     let receipt = expired.settle(Phase::Cancelled, "expired").unwrap();
     assert!(receipt.invariants_satisfied);

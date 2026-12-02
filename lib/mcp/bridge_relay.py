@@ -44,6 +44,7 @@ services), ``relayed_bridge`` (``lib.mcp.client.get_bridge``),
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import CancelledError
 import os
 from pathlib import Path
@@ -62,14 +63,32 @@ RECORD_NAME = 'mcp-bridge-relay.json'
 _NAME = 'MCP bridge'
 OWNER_ROLE = 'execution'
 RELAY_ROLES = ('execution_shard',)
-# The cancel observation MCPBridge._run_async already uses for a local call.
+# Cancel observation interval for local and relayed MCP calls.
 CANCEL_OBSERVATION_SECONDS = 0.1
 # Answered at once from the owner's in-memory catalog; a Turn keeps one
 # connection for them (lib/runtime/loopback_relay.py, "Session verbs").
 SESSION_METHODS = frozenset({'catalog', 'list_servers'})
 
-__all__ = ['FORMAT', 'RECORD_NAME', 'RelayedMCPBridge', 'configure_mcp_owner',
-           'record_path', 'relayed_bridge', 'stop_mcp_owner']
+__all__ = ['FORMAT', 'RECORD_NAME', 'RelayedMCPBridge', 'catalog_snapshot_row',
+           'configure_mcp_owner', 'record_path', 'relayed_bridge', 'stop_mcp_owner']
+
+
+def catalog_snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One ``get_tool_catalog_snapshot`` row (fresh containers) of a catalog row."""
+    return {
+        'server_id': row['server_name'],
+        'server_name': row['server_name'],
+        'tool_name': row['tool_name'],
+        'namespaced_name': row['namespaced_name'],
+        'description': row.get('description', ''),
+        'openai_def': row['openai_def'],
+        'read_only_hint': bool(row.get('read_only_hint')),
+        'annotations': dict(row.get('annotations') or {}),
+        'output_schema': dict(row.get('output_schema') or {}),
+        'meta': dict(row.get('meta') or {}),
+        'schema_hash': str(row.get('schema_hash') or ''),
+        'catalog_version': str(row.get('catalog_version') or ''),
+    }
 
 
 def record_path(project: str | os.PathLike) -> Path:
@@ -285,7 +304,6 @@ class RelayedMCPBridge:
             return mirror.frozen_defs
 
     def get_tool_catalog_snapshot(self) -> list[dict[str, Any]]:
-        from lib.mcp.client._bridge import catalog_snapshot_row
         return [catalog_snapshot_row(row) for row in self._current().rows]
 
     def get_tool_catalog_projection(self):

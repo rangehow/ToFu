@@ -94,7 +94,9 @@ def _search_tool_schema(domains: list[dict]) -> dict:
             "Search the web; results contain summaries and partial page content. "
             "Review evidence, fetch_url promising pages for details, then refine if "
             "needed. Batch independent searches with "
-            "queries:[{query,freshness?,vertical?}]; they run concurrently. "
+            "queries:[{query,freshness?,vertical?,depth?}]; they run concurrently. "
+            "depth='scan' skips page fetches for fast cheap discovery; 'standard' "
+            "(default) fetches top pages; 'deep' follows relevant page links one hop. "
             "When queries is present, top-level query is ignored.\n\n"
             "Auto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs "
             "(2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), "
@@ -122,6 +124,11 @@ def _search_tool_schema(domains: list[dict]) -> dict:
                     "enum": vertical_enum,
                     "description": "Force a vertical data source. 'auto' (default) phrase-detects. 'off' = web only. See the tool description for what each domain covers and which need an identifier."
                 },
+                "depth": {
+                    "type": "string",
+                    "enum": ["standard", "scan", "deep"],
+                    "description": "Retrieval depth: 'scan' (fast snippets only, no page fetches), 'standard' (default, fetch top pages), or 'deep' (fetch top pages plus 1-hop relevant links)."
+                },
                 "queries": {
                     "type": "array",
                     "description": "Array of search queries (for batch mode). All queries run concurrently. Much faster than multiple separate web_search calls. Each element MUST be an object like {\"query\": \"...\"} — never a single bare string or a concatenation of queries; for one search use the top-level 'query' field instead.",
@@ -141,6 +148,11 @@ def _search_tool_schema(domains: list[dict]) -> dict:
                                 "type": "string",
                                 "enum": vertical_enum,
                                 "description": "Force a vertical data source for this query. 'off' = web only. See the tool description for per-domain coverage."
+                            },
+                            "depth": {
+                                "type": "string",
+                                "enum": ["standard", "scan", "deep"],
+                                "description": "Retrieval depth for this query: 'scan', 'standard', or 'deep'."
                             }
                         },
                         "required": ["query"]
@@ -160,7 +172,8 @@ def build_fetch_url_tool() -> dict:
         "the selected browser streams bytes to staging, never browser Downloads. "
         "Use an authorized filesystem tool to copy/move and verify receipt. "
         "Concurrent batch urls:[{url}]: url ignored; "
-        "extract: single mode. extract returns quote-backed findings "
+        "query/extract: single mode. query selects matching passages locally "
+        "at zero model cost; extract returns quote-backed findings "
         "and unresolved requests from bounded windows; gaps do not prove absence. "
         "Raw source stays artifact-readable; failure returns raw."
     )
@@ -172,6 +185,12 @@ def build_fetch_url_tool() -> dict:
                 "Single HTTP(S) URL; omit with urls."
             ),
         },
+    }
+    properties["query"] = {
+        "type": "string",
+        "description": (
+            "Focus terms; zero-cost lexical passage selection, single mode."
+        ),
     }
     properties["extract"] = {
         "type": "string",

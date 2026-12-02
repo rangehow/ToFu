@@ -20,6 +20,7 @@ from lib.identity import PrincipalContext
 from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
 from lib.turn_initiation import INITIATOR_BRAIN, stamp_initiator
+from . import _rust_bridge
 from .admission import TrustedDispatch
 from .continuation import execution_status
 from .repository import CONTRACT, ProjectDispatchError, RestartContinuationRefused
@@ -115,19 +116,19 @@ class _HistoryEvidence:
         self.resolve = memoized_resolver()
         self.metadata, self.bodies, self.attempts, self.workspaces = {}, {}, {}, {}
         self.include_previews = include_previews
-        bound = [row for row in rows if row['execution'] is not None]
-        for owner in sorted({row['grant']['owner'] for row in bound}):
-            mine = [row for row in bound if row['grant']['owner'] == owner]
-            identities = sorted({(row['request']['recipientId'], row['execution']['turnId']) for row in mine})
-            attempts = sorted({row['execution']['attemptId'] for row in mine})
+        plans = _rust_bridge.call('pd_svc_plan_history_evidence', {
+            'rows': rows, 'previous_identities': [list(k) for k in previous],
+            'include_previews': bool(include_previews),
+        }, sanitize=True)
+        for plan in plans:
+            owner = plan['owner']
+            mine = [row for row in rows if row['execution'] is not None and row['grant']['owner'] == owner]
+            identities = [tuple(x) for x in plan['identities']]
+            reads = [(x[0], x[1], bool(x[2])) for x in plan['reads']]
+            attempts = plan['attempts']
             self._stop_if(cancelled)
-            # A remembered identity needs only metadata; a new one needs its
-            # server-cut preview. Neither reads the full projection body.
-            reads = [(*identity, include_previews and identity not in previous) for identity in identities]
             for (*identity, preview), turn in zip(reads, get_turns(
-                    [(conversation, turn, False,
-                      HISTORY_PREVIEW_CHARACTERS if preview else None)
-                     for conversation, turn, preview in reads],
+                    [(c, t, False, HISTORY_PREVIEW_CHARACTERS if p else None) for c, t, p in reads],
                     user_id=owner)):
                 (self.bodies if preview else self.metadata)[owner, tuple(identity)] = turn
             self._stop_if(cancelled)
@@ -145,8 +146,8 @@ class _HistoryEvidence:
             if changed:
                 self._stop_if(cancelled)
                 self.bodies.update(((owner, identity), turn) for identity, turn in zip(
-                    changed, get_turns([(conversation, turn, False, HISTORY_PREVIEW_CHARACTERS)
-                                        for conversation, turn in changed], user_id=owner)))
+                    changed, get_turns([(c, t, False, HISTORY_PREVIEW_CHARACTERS)
+                                        for c, t in changed], user_id=owner)))
             if workspaces:
                 self._stop_if(cancelled)
                 self.workspaces.update(((owner, key), row) for key, row in zip(
@@ -226,16 +227,11 @@ class ProjectDispatchService:
 
     def _continuation(self, assignment, resume):
         trusted = TrustedDispatch(self.repository.admission(assignment['id']))
-        execution, option = assignment['execution'], resume['option']
-        body = {
-            'commandId': 'project-dispatch-resume:' + assignment['id'] + ':' + execution['attemptId'],
-            'operation': option['operation'],
-            'expectedProjectionRevision': resume['turn']['projectionRevision'],
-            'config': {},
-        }
-        if option.get('anchor') is not None:
-            # The exact anchor the settlement offers, as the owner's Continue sends it.
-            body['resumeAnchor'] = deepcopy(option['anchor'])
+        execution = assignment['execution']
+        body = _rust_bridge.call('pd_svc_continuation_body', {
+            'assignment_id': assignment['id'], 'attempt_id': execution['attemptId'],
+            'option': resume['option'], 'projection_revision': resume['turn']['projectionRevision'],
+        }, sanitize=True)
         outcome = self.commands.resume_turn(
             assignment['request']['recipientId'], execution['turnId'], assignment['grant']['owner'], body,
             request_started_at=time.time(), principal=trusted.principal, trusted_dispatch=trusted)
@@ -272,32 +268,26 @@ class ProjectDispatchService:
         assignment = self.repository.validate(binding)
         owner, request = assignment['grant']['owner'], assignment['request']
         execution = assignment['execution'] or {}
-        follows = None
-        if execution.get('turnId') != turn_id or execution.get('attemptId') != attempt_id:
-            current = self.attempt_get(execution['attemptId'], user_id=owner) if execution else None
-            if not isinstance(current, Mapping) or current.get('commandId') != command_id:
-                raise FollowUpRefused(
-                    'This Worker session moved on since you read it: its assignment now continues '
-                    f"from Turn {execution.get('turnId')}. Read get_conversation_status and pin its "
-                    'latest settled Turn.')
-            if current.get('status') != 'pending' or current.get('taskId'):
-                # This follow-up was accepted and launched; report it, start nothing.
-                return {'turn': self.turn_get(request['recipientId'], execution['turnId'],
-                                              user_id=owner, include_projection=False),
-                        'attempt': current, 'idempotentReplay': True}
-        else:
-            previous = self.attempt_get(attempt_id, user_id=owner)
-            if not isinstance(previous, Mapping) or previous.get('status') in ('pending', 'running'):
-                raise FollowUpRefused(
-                    'The Worker is still running this assignment. follow_up continues a settled '
-                    'session; send_project_message reaches a running Worker at its next step.')
-            turn = self.turn_get(request['recipientId'], turn_id, user_id=owner, include_projection=False)
-            if not isinstance(turn, Mapping) or turn.get('projectionRevision') != expected_revision:
-                raise FollowUpRefused('The Worker result changed since you read it; read '
-                                      'get_conversation_status and pin its current projectionRevision.')
-            follows = {'execution': deepcopy(execution), 'source': {
-                'attemptId': attempt_id, 'turnId': turn_id, 'taskId': str(previous.get('taskId') or ''),
-                'status': previous['status']}}
+        same = execution.get('turnId') == turn_id and execution.get('attemptId') == attempt_id
+        current = (self.attempt_get(execution['attemptId'], user_id=owner) if (not same and execution) else None)
+        previous = self.attempt_get(attempt_id, user_id=owner) if same else None
+        turn = (self.turn_get(request['recipientId'], turn_id, user_id=owner, include_projection=False)
+                if same and isinstance(previous, Mapping) and previous.get('status') not in ('pending', 'running')
+                else None)
+        chk = _rust_bridge.call('pd_svc_follow_up_check', {
+            'execution': execution, 'turn_id': turn_id, 'attempt_id': attempt_id,
+            'expected_revision': expected_revision, 'command_id': command_id,
+            'current_attempt': dict(current) if isinstance(current, Mapping) else None,
+            'prev_attempt': dict(previous) if isinstance(previous, Mapping) else None,
+            'turn': dict(turn) if isinstance(turn, Mapping) else None,
+        }, sanitize=True)
+        if chk['action'] == 'refuse':
+            raise FollowUpRefused(chk['message'])
+        if chk['action'] == 'replay':
+            return {'turn': self.turn_get(request['recipientId'], execution['turnId'],
+                                          user_id=owner, include_projection=False),
+                    'attempt': current, 'idempotentReplay': True}
+        follows = chk['follows']
         trusted = TrustedDispatch(binding, follows=follows)
         from .delegation import follow_up_input
         projection = stamp_initiator({
@@ -317,11 +307,7 @@ class ProjectDispatchService:
         if request.get('reworkOf') is not None:
             reference = request['reworkOf']
             old = self.view(reference['assignmentId'], principal=principal)
-            if (old['grantRevision'] != reference['grantRevision'] or old['review'] is None
-                    or old['review']['decision'] != 'rework' or old['execution'] is None
-                    or old['execution']['status'] != 'completed'
-                    or old['execution']['resultRevision'] != reference['resultRevision']):
-                raise ValueError('Linked rework requires the exact current reviewed result')
+            _rust_bridge.call('pd_svc_check_rework', {'old': old, 'reference': reference}, sanitize=True)
 
     def authorize_and_dispatch(self, request, *, principal, command_id):
         self._check_rework(request, principal)
@@ -409,15 +395,12 @@ class ProjectDispatchService:
         if resume is None:
             return self._dispatch(assignment, binding=binding)
         if resume['option'] is None:
-            # A newer input owns the lane; cut-off calls with an unknown side effect
-            # need their owner's check; a Regenerate-only Turn would redo its work.
             from lib.conversations.restart_resume import describe_unknown_effects
             verdict, review = resume['verdict'], resume.get('review')
-            raise RestartContinuationRefused(
-                'Restart-paused Turn ' + execution['turnId'] + ' does not continue in place: '
-                + ('superseded by Turn ' + verdict['supersededBy'] if verdict['supersededBy']
-                   else describe_unknown_effects(review) + ', then continue it with control_conversation'
-                   if review else 'its settlement offers no continue/checkpoint resume'))
+            raise RestartContinuationRefused(_rust_bridge.call('pd_svc_restart_refusal_message', {
+                'turn_id': execution['turnId'], 'superseded_by': verdict.get('supersededBy'),
+                'review_desc': describe_unknown_effects(review) if review else None,
+            }))
         return self._continuation(assignment, resume)
 
     def view_authorized(self, binding):
@@ -470,15 +453,16 @@ class ProjectDispatchService:
             }, request_started_at=time.time(), principal=trusted.principal, trusted_dispatch=trusted)
         except Exception as error:
             from lib.turn_lifecycle import LifecycleConflict
-            if (coordinator and isinstance(error, LifecycleConflict) and error.code == 'lane_advanced'):
-                from .continuation import WakeEvidenceChanged
-                raise WakeEvidenceChanged('Coordinator Turn changed before wake birth') from error
             if isinstance(error, LifecycleConflict) and error.code in (
-                    'lane_busy', 'superseded_by_human', 'coordinator_results_observed'):
+                    'lane_busy', 'lane_advanced', 'superseded_by_human',
+                    'coordinator_results_observed'):
                 # The authorized row stays; the lane's own settlement births it.
+                # ``lane_advanced`` is another Turn winning the lane between this
+                # wake's proposal read and its birth, not changed evidence.
                 logger.info('[ProjectDispatch] assignment=%s birth deferred in conversation=%s: %s',
                             assignment_id, request['recipientId'], error.code)
-                if error.code == 'lane_busy' and request.get('profile', {}).get('mode') == 'coordinator':
+                if (error.code in ('lane_busy', 'lane_advanced')
+                        and request.get('profile', {}).get('mode') == 'coordinator'):
                     from .continuation import hold_lane
                     hold_lane(binding['owner'], request['recipientId'], error.turn)
                 return {**self._view(self.repository.validate_own(binding)), 'dispatch': 'deferred'}
@@ -614,14 +598,16 @@ class ProjectDispatchService:
                 turn, remembered = evidence.bound_turn(owner, identity, previews)
                 attempt = evidence.attempt(owner, association['attemptId'])
             if turn is not None and attempt is not None:
-
-                if (turn.get('turnId') != association['turnId']
-                        or turn.get('conversationId') != request['recipientId']
-                        or turn.get('actor') != 'assistant'
-                        or attempt.get('attemptId') != association['attemptId']
-                        or attempt.get('turnId') != association['turnId']
-                        or attempt.get('conversationId') != request['recipientId']):
-                    raise ValueError('Bound project execution association changed')
+                _rust_bridge.call(
+                    'pd_svc_validate_bound_exec',
+                    {
+                        'turn': turn,
+                        'attempt': attempt,
+                        'association': association,
+                        'recipient_id': request['recipientId'],
+                    },
+                    sanitize=True,
+                )
                 result = {}
                 if previews is not None:
                     if type(remembered[0][0]) is int:
@@ -629,22 +615,25 @@ class ProjectDispatchService:
                     result = {} if remembered[1] is None else {'content': remembered[1]}
                 elif not settlement_only:
                     projection = turn.get('projection') or {}
-                    result = deepcopy({name: projection[name] for name in COORDINATOR_RESULT_FIELDS
-                                       if name in projection} if coordinator else projection)
+                    receipt = None
                     if coordinator:
-                        # Review receipt: name the rounds that ran on a
-                        # non-primary model so a partly-fallback draft is
-                        # visible without opening the transcript. Derived
-                        # from the Turn's own paid ledger (apiRounds), which
-                        # also covers in-attempt and resume fallbacks.
                         from lib.tasks_pkg.orchestrator._model_continuation import (
                             model_fallback_receipt)
                         accepted = (projection.get('fallbackFrom')
                                     or request.get('model') or projection.get('model') or '')
                         receipt = model_fallback_receipt(
                             projection.get('apiRounds'), accepted)
-                        if receipt:
-                            result['modelFallback'] = receipt
+                    else:
+                        projection = deepcopy(projection)
+                    result = _rust_bridge.call(
+                        'pd_svc_project_result',
+                        {
+                            'projection': projection,
+                            'coordinator': bool(coordinator),
+                            'model_fallback': receipt,
+                        },
+                        sanitize=True,
+                    )
                 execution = {'turnId': association['turnId'], 'attemptId': association['attemptId'],
                     'taskId': attempt.get('taskId') or '', 'status': execution_status(attempt, turn),
                     'resultRevision': model_context_revision(turn),
@@ -658,25 +647,26 @@ class ProjectDispatchService:
                         if evidence is None else
                         delivery_view(assignment, attempt, evidence.workspace_get, resolve=evidence.resolve,
                                       diagnostic=diagnostic_receipts))
-        dependency_view = ({'dependencyStates': self.repository.dependency_states(assignment, value=snapshot)}
-                           if 'dependencies' in assignment['request'] and not settlement_only else {})
-        review = deepcopy(assignment['review'])
+        dep_states = (self.repository.dependency_states(assignment, value=snapshot)
+                      if 'dependencies' in assignment['request'] and not settlement_only else None)
+        acc_counts = None
         checks = request.get('acceptance')
-        if review is not None and checks:
+        if assignment['review'] is not None and checks:
             from .acceptance import counts
-            review['acceptanceCounts'] = counts(checks, review.get('acceptanceResults'))
-        if previews is not None:
-            request = {name: request[name] for name in HISTORY_REQUEST_FIELDS if name in request}
-        elif coordinator:
-            request = {name: request[name] for name in COORDINATOR_REQUEST_FIELDS if name in request}
-        return {**dependency_view,
-            **({'bindingRevision': assignment['grant']['bindingRevision']}
-               if 'bindingRevision' in assignment['grant'] else {}),
-            'assignmentId': assignment['id'], 'request': deepcopy(request),
-            'grantRevision': assignment['grant']['revision'], 'revoked': assignment['grant']['revoked'],
-            'execution': execution, 'review': review,
-            'publication': deepcopy(assignment.get('publication')), 'delivery': delivery,
-            'canonicalDelivery': bool(delivery is not None and delivery['status'] == 'delivered')}
+            acc_counts = counts(checks, assignment['review'].get('acceptanceResults'))
+        return _rust_bridge.call(
+            'pd_svc_build_view',
+            {
+                'assignment': assignment,
+                'execution': execution,
+                'delivery': delivery,
+                'dependency_states': dep_states,
+                'acceptance_counts': acc_counts,
+                'previews_mode': previews is not None,
+                'coordinator_mode': bool(coordinator),
+            },
+            sanitize=True,
+        )
 
     def list(self, *, principal, command_id=None):
 
@@ -781,15 +771,18 @@ class ProjectDispatchService:
         Coordinator conversation itself; its live turns are never swept.
         """
         owner, request = assignment['grant']['owner'], assignment['request']
-        attempts = [execution['attemptId']] if execution is not None else []
+        tasks = []
         if request['recipientId'] != request['coordinatorId']:
             from lib.tasks_pkg.manager.runtime import chat_task_runtime
-            for task in chat_task_runtime.snapshot_owned(user_id=owner):
-                attempt_id = task.get('_attemptId') or task.get('attemptId')
-                if (task.get('convId') == request['recipientId'] and attempt_id
-                        and task.get('status') in ('pending', 'running')
-                        and not task.get('aborted') and attempt_id not in attempts):
-                    attempts.append(attempt_id)
+            tasks = [
+                {k: task.get(k) for k in ('convId', '_attemptId', 'attemptId', 'status', 'aborted')}
+                for task in chat_task_runtime.snapshot_owned(user_id=owner)
+            ]
+        attempts = _rust_bridge.call('pd_svc_collect_cancel_attempts', {
+            'execution_attempt_id': execution['attemptId'] if execution is not None else None,
+            'recipient_id': request['recipientId'], 'coordinator_id': request['coordinatorId'],
+            'tasks': tasks,
+        })
         for attempt_id in attempts:
             self._cancel_execution(attempt_id, owner, provenance)
 
@@ -818,13 +811,11 @@ class ProjectDispatchService:
     def publish(self, assignment_id, *, principal, expected_revision, result_revision, expected_checkpoint_sha):
         with self._publication_lock():
             view = self.view(assignment_id, principal=principal)
+            _rust_bridge.call('pd_svc_validate_publish_precheck', {
+                'view': view, 'result_revision': result_revision,
+                'expected_checkpoint_sha': expected_checkpoint_sha,
+            }, sanitize=True)
             execution = view['execution']
-            if (execution is None or execution['status'] != 'completed'
-                    or execution['resultRevision'] != result_revision or not execution['taskId']):
-                raise ValueError('Publication requires the exact current completed executor result')
-            if (view['delivery'] is None or not expected_checkpoint_sha
-                    or view['delivery']['checkpointSha'] != expected_checkpoint_sha):
-                raise ValueError('Publication checkpoint differs from the exact reviewed workspace')
             from pathlib import Path
             from .publication import require_publishable
             workspace = self.repository.get_workspace(
@@ -847,10 +838,9 @@ class ProjectDispatchService:
 
     def review(self, assignment_id, *, principal, decision, note, result_revision, expected_revision):
         view = self.view(assignment_id, principal=principal)
-        result = view['execution']
-        if (result is None or result['status'] != 'completed'
-                or result['resultRevision'] != result_revision):
-            raise ValueError('Review requires the current completed execution result')
+        _rust_bridge.call('pd_svc_check_review_precheck', {
+            'result': view['execution'], 'result_revision': result_revision,
+        }, sanitize=True)
         self.repository.record_review(assignment_id, decision, note, result_revision, expected_revision)
 
         if decision == 'accept':

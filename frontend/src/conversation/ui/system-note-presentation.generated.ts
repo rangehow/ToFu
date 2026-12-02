@@ -28,6 +28,7 @@ export const SYSTEM_NOTE_REASON_PRESENTATION: Readonly<
   "branch_context": { labelKey: "systemNote.reasonBranch", tone: "info", fallback: "Branch context", glyph: "gitBranch" },
   "credential_vault": { labelKey: "systemNote.reasonCredentialVault", tone: "info", fallback: "Credential vault", glyph: "key" },
   "current_date": { labelKey: "systemNote.reasonCurrentDate", tone: "info", fallback: "Current date", glyph: "calendar" },
+  "deferred_capabilities": { labelKey: "systemNote.reasonDisclosedTools", tone: "info", fallback: "Disclosed tools", glyph: "wrench" },
   "delegate_mode": { labelKey: "systemNote.reasonDelegateMode", tone: "info", fallback: "Delegate mode", glyph: "gitBranch" },
   "disclosed_tools": { labelKey: "systemNote.reasonDisclosedTools", tone: "info", fallback: "Disclosed tools", glyph: "wrench" },
   "environment": { labelKey: "systemNote.reasonEnvironment", tone: "info", fallback: "Environment", glyph: "terminal" },
@@ -69,6 +70,7 @@ export const SYSTEM_NOTE_REASON_PRESENTATION: Readonly<
   "task_state_v1": { labelKey: "systemNote.reasonTaskState", tone: "info", fallback: "Task state", glyph: "checkCircle" },
   "terminal_recovery": { labelKey: "systemNote.reasonTerminalRecovery", tone: "info", fallback: "Terminal recovery", glyph: "refreshCw" },
   "todo_incomplete": { labelKey: "systemNote.reasonTodoIncomplete", tone: "ok", fallback: "Checklist continuation", glyph: "checkCircle" },
+  "tool_catalog_delta": { labelKey: "systemNote.reasonToolCatalogDelta", tone: "info", fallback: "Tool changes", glyph: "wrench" },
   "tool_progress": { labelKey: "systemNote.reasonToolProgress", tone: "warn", fallback: "No progress", glyph: "refresh" },
   "tool_repeat_reminder": { labelKey: "systemNote.reasonToolRepeat", tone: "warn", fallback: "Repeated call", glyph: "refreshCw" },
   "tool_stagnation": { labelKey: "systemNote.reasonToolStagnation", tone: "err", fallback: "Stagnation", glyph: "alertTriangle" },
@@ -112,6 +114,12 @@ export const SYSTEM_NOTE_DISPLAY_POLICY: Readonly<Record<string, SystemNoteDispl
     "provenanceField": ""
   },
   "current_date": {
+    "authority": "ambient",
+    "groupContext": true,
+    "noteKind": "context-injection",
+    "provenanceField": ""
+  },
+  "deferred_capabilities": {
     "authority": "ambient",
     "groupContext": true,
     "noteKind": "context-injection",
@@ -362,6 +370,12 @@ export const SYSTEM_NOTE_DISPLAY_POLICY: Readonly<Record<string, SystemNoteDispl
     "groupContext": true,
     "noteKind": "todo-continuation",
     "provenanceField": ""
+  },
+  "tool_catalog_delta": {
+    "authority": "platform",
+    "groupContext": true,
+    "noteKind": "context-injection",
+    "provenanceField": "toolCatalogDelta"
   },
   "tool_progress": {
     "authority": "workflow",

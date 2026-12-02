@@ -8,7 +8,7 @@ import pytest
 from tests.storage.test_storage_application_contract import application_storage as application_storage
 from lib.agent_core.execution_budget import _ensure_execution_budget, inherit_execution_budget
 from lib.billing.native_admission import protect_before_dispatch, is_protected
-from lib.storage_authority_sql.generated_billing_contract import NATIVE_ADMISSION_KIND
+from lib.billing.generated_billing_contract import NATIVE_ADMISSION_KIND
 
 pytestmark = pytest.mark.api
 

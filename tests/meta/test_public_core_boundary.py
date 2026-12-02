@@ -49,14 +49,7 @@ RETIRED_INTERNAL_MODULES = ('lib.catpaw_local_import', 'lib.channels.dx', 'lib.l
 INTERNAL_MODULES_IN_CORE: dict[str, str] = {}
 INTERNAL_IMPORT_DEBT: frozenset[tuple[str, str]] = frozenset()
 HOST_PATTERN = re.compile(r'sankuai\.com|meituan\.com|' + '/mnt/' + 'dolphinfs', re.IGNORECASE)
-HOST_LITERAL_DEBT: dict[str, int] = {
-    # The off-host repair relay forwards to the project gateway while Tofu
-    # itself may be down, so no routing document is readable then; the
-    # owner's watcher configuration (repairAgent) lives off this host and
-    # names no upstream today. Moving the default needs that config first
-    # (docs/PUBLIC_CORE.md remaining increment 5b).
-    'serverctl_pkg/oob_relay.py': 1,
-}
+HOST_LITERAL_DEBT: dict[str, int] = {}
 FRONTEND_HOST_LINE_DEBT: dict[str, int] = {}
 
 

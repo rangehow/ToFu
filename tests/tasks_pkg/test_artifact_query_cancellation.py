@@ -11,9 +11,6 @@ import pytest
 from lib.tasks_pkg.handlers import tool_result_artifacts as handler
 from lib.tasks_pkg.tool_dispatch.api import execute_tool_pipeline
 from lib.tasks_pkg.tool_display import _build_tool_round_entry
-from lib.storage_authority_sql.operations_pkg._artifacts import (
-    _tool_result_artifact_read, _tool_result_artifact_search,
-)
 from tests.tasks_pkg.test_tool_outcome_finality import observations as observations, task_for
 from tests.tools.test_artifact_decoded_results import artifact_store as artifact_store, save
 
@@ -51,11 +48,11 @@ def test_owner_stop_after_source_page_prevents_further_budget_retry(
     task['_userId'] = 17
     task['_toolContractDocumentsByName'] = {operation: handler._CONTRACTS[operation].search_document()}
     queries = []
-    source_query = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    source_query = artifact_store.read if is_read else artifact_store.search
 
     def query(**values):
         queries.append(values)
-        page = source_query(artifact_store, {**values, 'now_ms': 2})
+        page = source_query({**values, 'now_ms': 2})
         if len(queries) == stop_at:
             if signal == 'flag':
                 task['aborted'] = True
@@ -95,12 +92,12 @@ def test_stop_before_batch_refit_issues_no_additional_source_queries(
     task['_userId'] = 17
     task['_toolContractDocumentsByName'] = {operation: handler._CONTRACTS[operation].search_document()}
     calls = []
-    source_query = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    source_query = artifact_store.read if is_read else artifact_store.search
 
     def query(**values):
         with artifact_store.lock:
             calls.append(values)
-            return source_query(artifact_store, {**values, 'now_ms': 2})
+            return source_query({**values, 'now_ms': 2})
 
     count = handler._model_tokens
 
@@ -145,8 +142,7 @@ def test_stop_joins_running_batch_queries_and_keeps_completed_sibling_receipts(
                 assert release.wait(5), 'test did not release its owned query'
             finally:
                 exited.set()
-        with artifact_store.lock:
-            result = _tool_result_artifact_read(artifact_store, {**values, 'now_ms': 2})
+        result = artifact_store.read({**values, 'now_ms': 2})
         if values['artifact_ref'] == fast:
             completed.set()
         return result
@@ -188,7 +184,7 @@ def test_source_control_failure_without_owner_stop_keeps_nonretryable_failure(
     from lib.llm.llm_errors import AbortedError
     is_read = operation == 'read_tool_artifact'
     good, failed = save(artifact_store, 'tiny needle', canonical=True), 'tool-result:' + 'f' * 64
-    source_query = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    source_query = artifact_store.read if is_read else artifact_store.search
     arguments = {'reads' if is_read else 'searches': [
         {'artifact_ref': reference, **({} if is_read else {'query': 'needle'})}
         for reference in (good, failed)]}
@@ -196,7 +192,7 @@ def test_source_control_failure_without_owner_stop_keeps_nonretryable_failure(
     def query(**values):
         if values['artifact_ref'] == failed:
             raise AbortedError('source operation ended independently')
-        return source_query(artifact_store, {**values, 'now_ms': 2})
+        return source_query({**values, 'now_ms': 2})
 
     task = task_for(handler._handle_tool_result_artifact, name=operation)
     task['_userId'] = 17

@@ -9,7 +9,10 @@ import {
   resolveRuntimeAction,
   setRuntimeService,
 } from './runtime/app-runtime.js';
-import { _onLanguageChange, t } from './i18n';
+import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type UiLanguage } from './i18n';
+import { createLanguageMirror } from './i18n/language-mirror';
+import type { createUsersEndpoints } from './api/endpoint-registry/users';
+import { createButton, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
 import { type FeatureCallable } from './runtime-bridge';
 import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
@@ -72,13 +75,14 @@ const diagnosticsPresenterEntries = new Set([
 ]);
 const compactionViewerEntries = new Set(['openCompactionViewer']);
 const slidesEntries = new Set(['openSlidesEditor']);
+const conversationToolsEntries = new Set(['toggleConvToolsPopover']);
+const costPopoverEntries = new Set(['_toggleCostPopover']);
 const miscEntries = new Set([
-  'resolveWriteApproval', 'submitStdinInput', 'submitStdinEof',
+  'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
   'undoConvModifications', 'undoAllModifications',
   'redoConvModifications', 'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
-  '_toggleCostPopover',
 ]);
 
 const routedFeatureEntries = new Set([
@@ -86,8 +90,8 @@ const routedFeatureEntries = new Set([
   ...projectBrainEntries, ...mydayEntries, ...utilityPanelEntries,
   ...projectEntries, ...browserExtensionEntries,
   ...diagnosticsPresenterEntries, ...compactionViewerEntries,
-  ...miscEntries, ...paperEntries,
-  ...paperPreviewEntries, ...slidesEntries,
+  ...costPopoverEntries, ...miscEntries, ...paperEntries,
+  ...paperPreviewEntries, ...slidesEntries, ...conversationToolsEntries,
   'openOrchestration', '_wireConvSyncPush',
 ]);
 
@@ -106,8 +110,10 @@ const domainLoaders = Object.freeze({
   browserExtension: () => import('./features/browser-extension'),
   diagnosticsPresenters: () => import('./features/diagnostics-presenters'),
   compactionViewer: () => import('./features/compaction-viewer'),
+  costPopover: () => import('./features/cost-popover'),
   misc: () => import('./features/misc'),
   slides: () => import('./features/slides'),
+  conversationTools: () => import('./features/conversation-tools'),
   orchestration: () => import('./features/orchestration'),
   devices: () => import('./features/devices'),
   infrastructure: () => import('./features/infrastructure'),
@@ -133,8 +139,10 @@ function domainLoader(name: string): () => Promise<DomainModule> {
   if (compactionViewerEntries.has(name)) {
     return domainLoaders.compactionViewer;
   }
+  if (costPopoverEntries.has(name)) return domainLoaders.costPopover;
   if (miscEntries.has(name)) return domainLoaders.misc;
   if (slidesEntries.has(name)) return domainLoaders.slides;
+  if (conversationToolsEntries.has(name)) return domainLoaders.conversationTools;
   if (name === 'openOrchestration') {
     return domainLoaders.orchestration;
   }
@@ -253,8 +261,175 @@ try {
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
  * through the eager registry; every target entry point lazy-loads itself. */
 registerAction('jumpToPage', jumpToPage);
+/* Classic welcome Studio Launchpad cards lazy-load their declarative lit-html surface on new-chat mount. */
+const loadStudio = () => import('./application-shell/studio-launchpad');
+const loadStudioSurface = () => import('./surfaces/studio-launchpad');
+registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then(m => m.launchStudioCard(cardId)); });
+setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
+  if (host) void loadStudioSurface().then(m => { if (host.isConnected) m.mountStudioLaunchpadSurface(host); });
+});
+/* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
+let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
+const loadConvRefs = () => (convRefsPromise ??= import('./surfaces/conv-refs'));
+setRuntimeService('renderConvRefChipsSurface', (
+  host: HTMLElement | null,
+  items: ReadonlyArray<{ id: string; title: string; subtitle: string }>,
+  removeLabel: string,
+  onRemove: (index: number) => void,
+) => {
+  if (!host) return;
+  if (!items.length && !convRefsPromise) {
+    host.textContent = '';
+    return;
+  }
+  void loadConvRefs().then(m => {
+    if (host.isConnected) m.renderConvRefChipsInto(host, items, removeLabel, onRemove);
+  });
+});
+/* First-run onboarding wizard: synchronous dismissal gate keeps returning users
+ * from fetching the lit-html surface chunk. */
+const ONBOARD_DISMISS_KEY = 'tofu_onboarding_v1_done';
+let onboardingPromise: Promise<typeof import('./surfaces/onboarding')> | null = null;
+const loadOnboarding = () => (onboardingPromise ??= import('./surfaces/onboarding'));
+const closeOnboardingAction = (): void => {
+  try { window.localStorage.setItem(ONBOARD_DISMISS_KEY, '1'); } catch { /* private mode */ }
+  document.getElementById('onboardingModal')?.remove();
+  if (onboardingPromise) void onboardingPromise.then(m => m.closeOnboardingSurface());
+};
+setRuntimeService('_obClose', closeOnboardingAction);
+registerAction('_obClose', closeOnboardingAction);
+setRuntimeService('maybeShowOnboarding', (opts?: { force?: boolean }): boolean => {
+  const force = Boolean(opts?.force);
+  try {
+    if (!force && window.localStorage.getItem(ONBOARD_DISMISS_KEY) === '1') return false;
+  } catch { /* private mode */ }
+  if (document.getElementById('onboardingModal')) return true;
+  void loadOnboarding().then(m => m.openOnboardingSurface(opts)).catch((error: unknown) => {
+    console.warn('[onboarding] surface load failed', error);
+  });
+  return true;
+});
+/* Log noise detection & cleaning: short pastes (< 5 lines) and normal clears
+ * never fetch the lit-html surface chunk. */
+let logCleanPromise: Promise<ReturnType<typeof import('./surfaces/log-clean').getLogCleanController>> | null = null;
+const ensureLogClean = () => (
+  logCleanPromise ??= import('./surfaces/log-clean').then(m => m.getLogCleanController())
+);
+setRuntimeService('detectLogNoise', async (text: unknown) => {
+  if (!text || typeof text !== 'string' || text.split('\n').length < 5) return null;
+  return (await ensureLogClean()).detectLogNoise(text);
+});
+setRuntimeService('showLogCleanBanner', (result: unknown) => {
+  setRuntimeService('_pendingLogClean', result ?? null);
+  void ensureLogClean().then(ctrl => {
+    if (getRuntimeService('_pendingLogClean') === result) {
+      ctrl.showLogCleanBanner(result as Parameters<typeof ctrl.showLogCleanBanner>[0]);
+    }
+  });
+});
+const hideLogCleanBannerAction = () => {
+  const banner = document.getElementById('logCleanBanner');
+  if (banner) banner.style.display = 'none';
+  setRuntimeService('_pendingLogClean', null);
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.hideLogCleanBanner());
+};
+setRuntimeService('hideLogCleanBanner', hideLogCleanBannerAction);
+registerAction('hideLogCleanBanner', hideLogCleanBannerAction);
+registerAction('applyLogClean', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.applyLogClean());
+});
+registerAction('aiCompressLog', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.aiCompressLog());
+});
+registerAction('previewLogClean', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.previewLogClean());
+});
+/* Artifacts panel lazy runtime: loaded on demand when a conversation has
+ * artifacts or the user opens an artifact/library view. */
+setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
+/* Async translation lazy runtime: loaded on demand when a user translates a
+ * turn or receives/resumes an active translation task. */
+setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation-runtime.generated.js'));
+/* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
+ * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
+setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
+
+// The picker remains authoritative in i18n. Only explicit choices write the
+// owner mirror; startup creates it if absent and never overwrites another device.
+const selectableLanguages = new Set<string>(UI_LANGUAGES.map(language => language.code));
+const isUiLanguage = (language: unknown): language is UiLanguage => (
+  typeof language === 'string' && selectableLanguages.has(language)
+);
+const languageUsers = () => {
+  const api = getRuntimeService('Api') as { users?: ReturnType<typeof createUsersEndpoints> } | undefined;
+  if (!api?.users) throw new Error('users API unavailable');
+  return api.users;
+};
+let languageSyncWarning: ToastHandle | null = null;
+let languageSelectionFailed = false;
+let failedLanguageChoice: UiLanguage | null = null;
+let retryMirrorInitialization = false;
+const showLanguageSyncFailure = () => {
+  if (languageSyncWarning && !languageSyncWarning.el.isConnected) languageSyncWarning = null;
+  if (!languageSyncWarning) {
+    languageSyncWarning = toast(`${t('settings.language')}: ${t('modelCatalog.aa.statusUnavailable')}`,
+      { variant: 'error', duration: 0 });
+    languageSyncWarning.el.appendChild(createButton({
+      label: t('folder.settings.retry'), size: 'sm',
+      onClick: () => {
+        if (failedLanguageChoice) _onLanguageChange(failedLanguageChoice);
+        else if (retryMirrorInitialization) languageMirror.initialize(_i18nLang);
+        else languageMirror.choose(_i18nLang);
+      },
+    }));
+  }
+};
+let explicitLanguageChoice = false;
+const languageMirror = createLanguageMirror({
+  owner: async () => {
+    await runtimeReady;
+    const resolveOwner = getRuntimeService('initCurrentUserId');
+    return typeof resolveOwner === 'function' ? await resolveOwner() : null;
+  },
+  read: signal => languageUsers().readUiLanguage(signal),
+  initialize: (owner, language, signal) => languageUsers().initializeUiLanguage(owner, language, signal),
+  write: (owner, language, revision, signal) => languageUsers().setUiLanguage(owner, language, revision, signal),
+  isConflict: error => error instanceof ApiError && error.status === 409,
+  isLanguage: isUiLanguage,
+  status: status => {
+    if (status === 'synced' && !languageSelectionFailed) {
+      languageSyncWarning?.dismiss();
+      languageSyncWarning = null;
+    } else if (status === 'mismatch') {
+      // Retrying a confirmed mismatch is an explicit choice to synchronize the
+      // current UI value. A failed initial request remains create-only.
+      retryMirrorInitialization = false;
+      showLanguageSyncFailure();
+    } else if (status === 'unsynced') {
+      showLanguageSyncFailure();
+    }
+  },
+});
+window.addEventListener('tofu:language-change', event => {
+  const detail = (event as CustomEvent<{ language?: unknown; source?: string }>).detail;
+  if (detail?.source !== 'user' || !isUiLanguage(detail.language)) return;
+  explicitLanguageChoice = true;
+  retryMirrorInitialization = false;
+  languageSelectionFailed = false;
+  failedLanguageChoice = null;
+  languageMirror.choose(detail.language);
+});
+window.addEventListener('tofu:language-change-failed', event => {
+  const language = (event as CustomEvent<{ language?: unknown }>).detail?.language;
+  languageSelectionFailed = true;
+  failedLanguageChoice = isUiLanguage(language) ? language : null;
+  showLanguageSyncFailure();
+});
+window.addEventListener('pagehide', event => {
+  if (!(event as PageTransitionEvent).persisted) languageMirror.dispose();
+});
 
 /* The settings language picker (static/settings_panels/general.html) names
  * `_onLanguageChange('<code>')` in declarative data-tofu-action attributes.
@@ -297,8 +472,49 @@ const preloadIdleFeatures = (): void => {
   preloadUtilityPanels();
   mountDevicesPill();
 };
+const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
+  world: 'openWorld',
+  devices: '_mountDevicesPage',
+  paper: 'togglePaperMode',
+};
+const installIntentFeaturePreload = (): void => {
+  // Warm lazy feature JS+CSS chunks on explicit pointer hover or keyboard
+  // focus so clicks open panels immediately without blanket idle loading.
+  const preloaded = new WeakSet<() => Promise<DomainModule>>();
+  const warmFromTarget = (target: EventTarget | null): void => {
+    if (!(target instanceof Element)) return;
+    const trigger = target.closest('[data-workspace-link], [data-tofu-action]');
+    if (!trigger) return;
+    const workspace = trigger.getAttribute('data-workspace-link');
+    let entry = workspace ? WORKSPACE_PRELOAD_ENTRIES[workspace] : undefined;
+    if (!entry) {
+      const action = trigger.getAttribute('data-tofu-action');
+      if (action) {
+        const match = /(?:^|;\s*)([A-Za-z_$][\w$]*)\s*\(/.exec(action);
+        if (match && routedFeatureEntries.has(match[1])) entry = match[1];
+      }
+    }
+    if (!entry) return;
+    const loader = domainLoader(entry);
+    if (preloaded.has(loader)) return;
+    preloaded.add(loader);
+    void loadFeatureModule(loader).catch(() => {});
+  };
+  document.addEventListener('pointerenter', event => {
+    if ((event as PointerEvent).pointerType === 'touch') return;
+    warmFromTarget(event.target);
+  }, { capture: true, passive: true });
+  document.addEventListener('focusin', event => {
+    warmFromTarget(event.target);
+  }, { passive: true });
+};
 export function startApplication(): Promise<void> {
   return Promise.resolve(runtimeReady).then(() => {
+    installIntentFeaturePreload();
+    if (!explicitLanguageChoice) {
+      retryMirrorInitialization = true;
+      languageMirror.initialize(_i18nLang);
+    }
     installWorkspaceNavigation(async page => {
       if (page === 'chat') {
         const exit = getFeatureBinding('exitPaperMode');

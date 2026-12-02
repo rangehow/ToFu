@@ -1,8 +1,8 @@
 /* ── Toast Notifications ── */
 .toast-container {
   position: fixed;
-  bottom: 22px;
-  right: 22px;
+  bottom: var(--space-5);
+  right: var(--space-5);
   z-index: 10000;
   display: flex;
   flex-direction: column-reverse;
@@ -12,13 +12,13 @@
 }
 
 .toast {
-  --toast-accent: #60a5fa;
+  --toast-accent: var(--toast-accent-info);
   pointer-events: auto;
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 11px;
-  padding: 13px 14px 13px var(--space-4);
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
   border-radius: 12px;
   background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
   -webkit-backdrop-filter: blur(14px) saturate(160%);
@@ -27,10 +27,7 @@
   color: var(--text-primary);
   font-size: var(--font-size-md);
   font-family: inherit;
-  box-shadow:
-    0 10px 30px -8px rgba(0, 0, 0, 0.45),
-    0 2px 8px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: var(--toast-shadow);
   opacity: 0;
   transform: translateX(120%) scale(0.96);
   animation: toastSlideIn 0.42s cubic-bezier(0.21, 1.02, 0.45, 1) forwards;
@@ -70,15 +67,15 @@
 }
 .toast-icon-wrap svg { display: block; }
 
-.toast.t-success, .toast-icon-wrap.t-success { --toast-accent: #34d399; }
-.toast.t-error,   .toast-icon-wrap.t-error   { --toast-accent: #f87171; }
-.toast.t-warning, .toast-icon-wrap.t-warning { --toast-accent: #fbbf24; }
-.toast.t-info,    .toast-icon-wrap.t-info    { --toast-accent: #60a5fa; }
+.toast.t-success, .toast-icon-wrap.t-success { --toast-accent: var(--toast-accent-success); }
+.toast.t-error,   .toast-icon-wrap.t-error   { --toast-accent: var(--toast-accent-error); }
+.toast.t-warning, .toast-icon-wrap.t-warning { --toast-accent: var(--toast-accent-warning); }
+.toast.t-info,    .toast-icon-wrap.t-info    { --toast-accent: var(--toast-accent-info); }
 
 .toast-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--signal-latency-bar-gap);
   min-width: 0;
   flex: 1;
   padding-top: var(--space-1);
@@ -113,8 +110,8 @@
   gap: var(--space-1);
   align-self: flex-start;
   max-width: 100%;
-  margin-bottom: 3px;
-  padding: 1px 7px 1px 5px;
+  margin-bottom: var(--signal-reason-gap);
+  padding: var(--signal-icon-nudge) var(--space-2) var(--signal-icon-nudge) var(--signal-kind-gap);
   border-radius: 999px;
   font-size: var(--font-size-xs);
   line-height: 1.5;
@@ -142,10 +139,10 @@
 
 /* Quieter "what can you do?" guidance line under the detail. */
 .toast-hint {
-  margin-top: 5px;
-  padding-top: 5px;
+  margin-top: var(--signal-kind-gap);
+  padding-top: var(--signal-kind-gap);
   border-top: 1px solid var(--border-light);
-  font-size: 11.5px;
+  font-size: var(--font-size-xs);
   color: var(--text-tertiary);
   line-height: 1.5;
   word-break: break-word;
@@ -161,7 +158,7 @@
   border: none;
   color: var(--text-tertiary);
   cursor: pointer;
-  padding: 3px;
+  padding: var(--signal-reason-gap);
   border-radius: 6px;
   line-height: 0;
   display: flex;
@@ -169,7 +166,7 @@
   justify-content: center;
   transition: color 0.15s, background 0.15s;
   flex-shrink: 0;
-  margin-top: 2px;
+  margin-top: var(--signal-latency-bar-gap);
 }
 .toast-close svg { display: block; }
 .toast-close:hover {
@@ -187,7 +184,7 @@
   font-family: inherit;
   font-size: var(--font-size-sm);
   font-weight: 600;
-  padding: 5px var(--space-3);
+  padding: var(--signal-kind-gap) var(--space-3);
   border-radius: 8px;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
@@ -197,14 +194,16 @@
   border-color: var(--toast-accent);
 }
 
-/* Timer progress bar at bottom */
+/* Timer progress bar at bottom — GPU-composited scaleX avoids 60fps full-page layout. */
 .toast-progress {
   position: absolute;
   bottom: 0;
   left: 0;
+  width: 100%;
   height: 2px;
   background: var(--toast-accent);
   opacity: 0.7;
+  transform-origin: left center;
 }
 
 @keyframes toastSlideIn {
@@ -215,6 +214,6 @@
   to   { opacity: 0; transform: translateX(120%) scale(0.96); }
 }
 @keyframes toastTimer {
-  from { width: 100%; }
-  to   { width: 0%; }
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
 }

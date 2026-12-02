@@ -1,12 +1,10 @@
-"""Request-local, content-free browser timings; no persistent metric registry.
-
-Queue dispatch records monotonic durations. Workflows explicitly propagate a
-collector to their bounded workers. At most 128 samples exist per invocation.
-"""
+"""Request-local, content-free browser timings; no persistent metric registry (Rust-backed)."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import threading
+
+from . import _rust_bridge
 
 _current = ContextVar('browser_timings', default=None)
 
@@ -18,38 +16,26 @@ class BrowserTimings:
     _lock: object = field(default_factory=threading.Lock, repr=False)
 
     def record(self, *, queue_ms, total_ms, execution_ms=None, failed=False, phase='other'):
+        row = _rust_bridge.call('metrics_normalize_sample', {
+            'queue_ms': float(queue_ms),
+            'total_ms': float(total_ms),
+            'execution_ms': None if execution_ms is None else float(execution_ms),
+            'failed': bool(failed),
+            'phase': str(phase or 'other'),
+        })
         with self._lock:
             if len(self.samples) >= 128:
                 self.dropped += 1
                 return
-            row = {'queue_ms': max(0, round(queue_ms, 2)),
-                   'total_ms': max(0, round(total_ms, 2)), 'failed': bool(failed),
-                   'phase': phase if phase in ('navigation', 'read', 'interaction', 'cleanup') else 'other'}
-            if execution_ms is not None:
-                row['execution_ms'] = max(0, min(300000, round(execution_ms, 2)))
-                row['transport_and_settlement_ms'] = max(
-                    0, round(total_ms - queue_ms - row['execution_ms'], 2))
             self.samples.append(row)
 
     def summary(self):
         with self._lock:
             rows = list(self.samples)
             dropped = self.dropped
-        out = {'command_count': len(rows), 'dropped_samples': dropped,
-               'failed_commands': sum(row['failed'] for row in rows)}
-        phases = {}
-        for row in rows:
-            phase = phases.setdefault(row['phase'], {'commands': 0, 'total_ms': 0})
-            phase['commands'] += 1
-            phase['total_ms'] = round(phase['total_ms'] + row['total_ms'], 2)
-        out['by_phase'] = phases
-        for name in ('queue_ms', 'total_ms', 'execution_ms', 'transport_and_settlement_ms'):
-            values = sorted(row[name] for row in rows if name in row)
-            if values:
-                out[name] = {'sum': round(sum(values), 2),
-                             'p50': values[(len(values) - 1) // 2],
-                             'p95': values[min(len(values) - 1, int(len(values) * .95))]}
-        return out
+        return _rust_bridge.call('metrics_summarize_timings', {
+            'samples': rows, 'dropped': int(dropped),
+        })
 
 
 @contextmanager

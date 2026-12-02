@@ -50,9 +50,6 @@ def tool_history_from_segments(segments: list[dict[str, Any]]) -> list[dict[str,
     replay_prefix = scan_replayable_tool_round_prefix(
         _rounds_view_from_segments(segments))
     rounds = list(replay_prefix.rounds)
-    # ``llmRound`` is local to one execution attempt.  Delegating both batch
-    # identity and shape to their shared owners prevents this compatibility
-    # path from recreating the old global-dict merge after Continue.
     return [
         build_tool_history_round(batch)
         for batch in tool_round_batches(rounds)

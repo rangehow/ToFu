@@ -7,6 +7,7 @@ use super::*;
 use crate::authority::AuthorityDatabase;
 use crate::authority_gc::AuthorityGarbageCollectionBudget;
 use crate::authority_gc_online::OnlineGarbageCollector;
+use crate::block::HEADER_BYTES;
 use crate::entity::EntityKey;
 use crate::vfs::DeterministicVfs;
 
@@ -1157,10 +1158,12 @@ fn unchanged_generation_reads_no_held_blob_chunk_from_either_store() {
     let second = run(&database, &context);
     assert_eq!(second.copied_blocks, 0);
     let reads = reads.lock().unwrap().clone();
-    // Neither store reads a held chunk as a block: not its loose file in
-    // either directory, and no source payload-segment read as large as one
-    // encoded chunk (each exceeds 256 KiB). Retained history segments are
-    // still decoded to enumerate their transactions.
+    // Neither store reads a held chunk as a block: not its payload from its
+    // loose file in either directory, and no source payload-segment read as
+    // large as one encoded chunk (each exceeds 256 KiB). A loose file's
+    // 16-byte block-format header is framing, which the store's open guard
+    // reads for every loose block; it is not chunk content. Retained history
+    // segments are still decoded to enumerate their transactions.
     let loose = |root: &str, id: &BlockId| {
         let name = id.to_hex();
         Path::new(root)
@@ -1173,7 +1176,9 @@ fn unchanged_generation_reads_no_held_blob_chunk_from_either_store() {
         .flat_map(|id| [loose(STORE, id), loose("/data", id)])
         .collect::<Vec<_>>();
     assert!(
-        reads.iter().all(|(path, _)| !held.contains(path)),
+        reads
+            .iter()
+            .all(|(path, bytes)| !held.contains(path) || *bytes <= HEADER_BYTES),
         "{reads:?}"
     );
     let segment_bytes: usize = reads

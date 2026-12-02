@@ -1,7 +1,8 @@
 """tests/project_mod/test_project_recent_relink.py — project.relink re-keys identity.
 
 A directory rename/move does not change project identity. The ``project.relink``
-command re-keys every owner-scoped aggregate in one transaction:
+command re-keys every owner-scoped aggregate in one transaction against the
+compiled Rust ``tofu-sql-authority``:
 
   * the recent entry keeps count/last_used (merging an entry the new path
     already owns — counts add, last_used takes the max);
@@ -12,59 +13,78 @@ command re-keys every owner-scoped aggregate in one transaction:
   * a missing old entry / identical paths are hard protocol errors;
   * everything is scoped to the owning user.
 
-Pins cover the sidecar op (real SQLite), the repository dispatch (op name +
+Pins cover the Rust SQL authority op, the repository dispatch (op name +
 payload keys), and the config facade wiring.
 """
 
 from __future__ import annotations
 
 import sqlite3
+import uuid
 
 import pytest
 
 from lib.storage.errors import StorageError
 from lib.conversations.project_brain import deterministic_work_id
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.schema import initialize_schema
-from lib.storage_authority_sql.operations_pkg._project_brain import (
-    _project_brain_get,
-    _project_brain_narrative_add,
-    _project_brain_rebuild,
-    _project_brain_work_start,
+from tests.support.rust_sql_authority import (
+    dump_json_doc as _dump,
+    load_json_doc as _load,
+    resolve_operation_contract,
+    rust_sql_authority,
 )
-from lib.storage_authority_sql.operations_pkg._project import (
-    _conversation_project_relink,
-    _project_recent_list,
-    _project_recent_touch,
-    _project_relink,
-)
-from lib.storage_authority_sql.operations_pkg._common import _dump, _load
 
 pytestmark = pytest.mark.unit
 
 
+class _RustSession:
+    def __init__(self, root):
+        self._ctx = rust_sql_authority(root)
+        self._supervisor = self._ctx.__enter__()
+        self.client = self._supervisor.client
+        self.connection = sqlite3.connect(root / "data" / "tofu.db", isolation_level=None)
+        self.connection.row_factory = sqlite3.Row
+
+    def execute(self, sql: str, params=()):
+        return self.connection.execute(sql, params).rowcount
+
+    def fetch_one(self, sql: str, params=()):
+        return self.connection.execute(sql, params).fetchone()
+
+    def cmd(self, operation: str, payload: dict):
+        return self.client.command(operation, payload, f"relink-{uuid.uuid4().hex}")
+
+    def query(self, operation: str, payload: dict):
+        return self.client.query(operation, payload)
+
+    def maintenance(self, operation: str, payload: dict):
+        return self.client.maintenance(operation, payload)
+
+    def close(self) -> None:
+        try:
+            self.connection.close()
+        finally:
+            self._ctx.__exit__(None, None, None)
+
+
 @pytest.fixture
-def session():
-    connection = sqlite3.connect(":memory:", isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    sess = SQLiteSession(connection)
-    initialize_schema(sess)
+def session(tmp_path):
+    sess = _RustSession(tmp_path / "relink-authority")
     try:
         yield sess
     finally:
-        connection.close()
+        sess.close()
 
 
-def _touch(session, user_id, path, last_used, times=1):
+def _touch(session: _RustSession, user_id, path, last_used, times=1):
     for i in range(times):
-        _project_recent_touch(session, {
+        session.cmd("project.recent.touch", {
             "user_id": user_id,
             "project_path": path,
             "last_used": last_used + i,
         })
 
 
-def _conversation(session, conv_id, user_id, settings, rev=0):
+def _conversation(session: _RustSession, conv_id, user_id, settings, rev=0):
     session.execute(
         "INSERT INTO storage_conversations(id,user_id,settings_json,rev) "
         "VALUES(?,?,?,?)",
@@ -72,7 +92,7 @@ def _conversation(session, conv_id, user_id, settings, rev=0):
     )
 
 
-def _settings(session, conv_id, user_id):
+def _settings(session: _RustSession, conv_id, user_id):
     row = session.fetch_one(
         "SELECT settings_json,rev FROM storage_conversations "
         "WHERE id=? AND user_id=?",
@@ -81,7 +101,7 @@ def _settings(session, conv_id, user_id):
     return _load(row["settings_json"]), int(row["rev"])
 
 
-def _trashed_conversation(session, conv_id, user_id, settings, rev=0):
+def _trashed_conversation(session: _RustSession, conv_id, user_id, settings, rev=0):
     session.execute(
         "INSERT INTO storage_conversation_trash"
         "(conversation_id,user_id,settings_json,rev,deleted_at_ms) "
@@ -90,7 +110,7 @@ def _trashed_conversation(session, conv_id, user_id, settings, rev=0):
     )
 
 
-def _trashed_settings(session, conv_id, user_id):
+def _trashed_settings(session: _RustSession, conv_id, user_id):
     row = session.fetch_one(
         "SELECT settings_json,rev FROM storage_conversation_trash "
         "WHERE conversation_id=? AND user_id=?",
@@ -102,18 +122,18 @@ def _trashed_settings(session, conv_id, user_id):
 def test_relink_rekeys_recent_and_merges_existing_entry(session):
     _touch(session, 7, "/old/p", 1000, times=2)
     _touch(session, 7, "/new/p", 1005)
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
     assert out["project"]["path"] == "/new/p"
     assert out["project"]["count"] == 3          # 2 touches + merged 1
     assert out["project"]["last_used"] == 1005   # max wins
-    paths = [p["path"] for p in _project_recent_list(session, {"user_id": 7})]
+    paths = [p["path"] for p in session.query("project.recent.list", {"user_id": 7})]
     assert paths == ["/new/p"]
 
 
 def test_relink_moves_project_brain_projection_and_events(session):
     _touch(session, 7, "/x", 5)
-    _project_brain_work_start(session, {
+    session.cmd("project_brain.work.start", {
         'owner_user_id': 7,
         'project_key': '/x',
         'work_item': {
@@ -127,12 +147,12 @@ def test_relink_moves_project_brain_projection_and_events(session):
         },
         'timestamp': 1,
     })
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/x", "new_path": "/y"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/x", "new_path": "/y"})
     assert out['projectBrainMoved'] is True
-    assert _project_brain_get(session, {
+    assert session.query("project_brain.get", {
         'owner_user_id': 7, 'project_key': '/x'})['workItems'] == []
-    moved = _project_brain_get(session, {
+    moved = session.query("project_brain.get", {
         'owner_user_id': 7, 'project_key': '/y'})
     assert moved['projectKey'] == '/y'
     assert moved['workItems'][0]['conversationId'] == 'conv-original'
@@ -149,7 +169,7 @@ def test_relink_merges_both_project_brain_authorities_into_checkpoint(session):
         ("/y", "task-new-path", 10),
         ("/x", "task-stale-tab", 20),
     ):
-        _project_brain_work_start(session, {
+        session.cmd("project_brain.work.start", {
             "owner_user_id": 7,
             "project_key": project_key,
             "work_item": {
@@ -169,7 +189,7 @@ def test_relink_merges_both_project_brain_authorities_into_checkpoint(session):
             },
             "timestamp": timestamp,
         })
-        _project_brain_narrative_add(session, {
+        session.cmd("project_brain.narrative.add", {
             "owner_user_id": 7,
             "project_key": project_key,
             "kind": "note",
@@ -178,14 +198,14 @@ def test_relink_merges_both_project_brain_authorities_into_checkpoint(session):
             "timestamp": timestamp + 1,
         })
 
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/x", "new_path": "/y"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/x", "new_path": "/y"})
 
     assert out["projectBrainMoved"] is True
-    assert _project_brain_get(session, {
+    assert session.query("project_brain.get", {
         "owner_user_id": 7, "project_key": "/x",
     })["workItems"] == []
-    merged = _project_brain_get(session, {
+    merged = session.query("project_brain.get", {
         "owner_user_id": 7, "project_key": "/y",
     })
     assert {item["taskId"] for item in merged["workItems"]} == {
@@ -205,7 +225,7 @@ def test_relink_merges_both_project_brain_authorities_into_checkpoint(session):
     )
     assert checkpoint["event_kind"] == "projection_checkpoint"
 
-    rebuilt = _project_brain_rebuild(session, {
+    rebuilt = session.maintenance("project_brain.rebuild", {
         "owner_user_id": 7, "project_key": "/y",
     })
     assert {item["taskId"] for item in rebuilt["projection"]["workItems"]} == {
@@ -218,8 +238,8 @@ def test_relink_merges_both_project_brain_authorities_into_checkpoint(session):
 
 def test_relink_without_project_brain_projection_reports_false(session):
     _touch(session, 7, "/old/p", 1)
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
     assert out['projectBrainMoved'] is False
 
 
@@ -235,8 +255,8 @@ def test_relink_moves_conversation_project_settings_without_advancing_rev(sessio
         "projectPath": "/old/p",
     })
 
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
 
     assert out["conversationsMoved"] == 1
     settings, rev = _settings(session, "conv-a", 7)
@@ -257,8 +277,8 @@ def test_relink_ignores_old_path_outside_project_settings_plane(session):
         "projectPath": "/somewhere-else",
         "note": "/old/p",
     })
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
     assert out["conversationsMoved"] == 0
     settings, _ = _settings(session, "conv-note", 7)
     assert settings["note"] == "/old/p"
@@ -270,8 +290,8 @@ def test_relink_moves_recoverable_trashed_conversation_pin(session):
         "projectPath": "/old/p",
         "projectPaths": ["/old/p"],
     }, rev=4)
-    out = _project_relink(
-        session, {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
     assert out["conversationsMoved"] == 0
     assert out["trashedConversationsMoved"] == 1
     settings, rev = _trashed_settings(session, "trashed-a", 7)
@@ -281,75 +301,46 @@ def test_relink_moves_recoverable_trashed_conversation_pin(session):
 
 
 def test_conversation_pin_relink_exceeds_former_total_and_preserves_owner(session):
-    for index in range(10001):
-        _conversation(session,f'active-{index:05}',7,{'projectPath':'/old/p','keep':index},rev=4)
-    _trashed_conversation(session,'trashed-a',7,{'projectPath':'/old/p'},rev=3)
-    _conversation(session,'foreign',8,{'projectPath':'/old/p'})
-    moved,trashed = _conversation_project_relink(session,7,'/old/p','/new/p')
-    assert (moved,trashed)==(10001,1)
-    for index in [0,9999,10000]:
-        settings,rev = _settings(session,f'active-{index:05}',7)
-        assert settings=={'projectPath':'/new/p','keep':index}
-        assert rev==4
-    assert _trashed_settings(session,'trashed-a',7)[0]['projectPath']=='/new/p'
-    assert _settings(session,'foreign',8)[0]['projectPath']=='/old/p'
-
-
-def test_conversation_pin_relink_uses_one_bounded_backend_batch(session):
-    class RecordingSession:
-        backend = session.backend
-
-        def __init__(self):
-            self.batch_sizes = []
-
-        def fetch_all(self, sql, params=()):
-            return session.fetch_all(sql, params)
-
-        def execute_many_exact(self, sql, params):
-            self.batch_sizes.append((sql, len(params)))
-            return session.execute_many_exact(sql, params)
-
-    for index in range(512):
-        _conversation(
-            session,
-            f"batch-{index:04d}",
-            7,
-            {"projectPath": "/old/p"},
-        )
-    recording = RecordingSession()
-
-    moved, trashed = _conversation_project_relink(
-        recording, 7, "/old/p", "/new/p"
+    _touch(session, 7, "/old/p", 1)
+    session.connection.execute("BEGIN")
+    session.connection.executemany(
+        "INSERT INTO storage_conversations(id,user_id,settings_json,rev) VALUES(?,?,?,?)",
+        ((f'active-{index:05}', 7, _dump({'projectPath': '/old/p', 'keep': index}), 4)
+         for index in range(10001)),
     )
-
-    assert (moved, trashed) == (512, 0)
-    assert len(recording.batch_sizes) == 1
-    statement, batch_size = recording.batch_sizes[0]
-    assert statement.startswith("UPDATE storage_conversations")
-    assert batch_size == 512
-    settings, _ = _settings(session, "batch-0511", 7)
-    assert settings["projectPath"] == "/new/p"
+    session.connection.execute("COMMIT")
+    _trashed_conversation(session, 'trashed-a', 7, {'projectPath': '/old/p'}, rev=3)
+    _conversation(session, 'foreign', 8, {'projectPath': '/old/p'})
+    out = session.cmd(
+        "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/new/p"})
+    assert (out["conversationsMoved"], out["trashedConversationsMoved"]) == (10001, 1)
+    for index in [0, 9999, 10000]:
+        settings, rev = _settings(session, f'active-{index:05}', 7)
+        assert settings == {'projectPath': '/new/p', 'keep': index}
+        assert rev == 4
+    assert _trashed_settings(session, 'trashed-a', 7)[0]['projectPath'] == '/new/p'
+    assert _settings(session, 'foreign', 8)[0]['projectPath'] == '/old/p'
 
 
 def test_relink_requires_an_existing_old_entry(session):
     with pytest.raises(StorageError) as raised:
-        _project_relink(
-            session, {"user_id": 7, "old_path": "/gone", "new_path": "/new"})
+        session.cmd(
+            "project.relink", {"user_id": 7, "old_path": "/gone", "new_path": "/new"})
     assert raised.value.code == "database_not_found"
 
 
 def test_relink_rejects_identical_paths(session):
     with pytest.raises(StorageError) as raised:
-        _project_relink(
-            session, {"user_id": 7, "old_path": "/p", "new_path": "/p"})
+        session.cmd(
+            "project.relink", {"user_id": 7, "old_path": "/p", "new_path": "/p"})
     assert raised.value.code == "database_protocol_error"
 
 
 def test_relink_is_owner_scoped(session):
     _touch(session, 8, "/old/p", 1)
     with pytest.raises(StorageError) as raised:
-        _project_relink(
-            session, {"user_id": 7, "old_path": "/old/p", "new_path": "/n"})
+        session.cmd(
+            "project.relink", {"user_id": 7, "old_path": "/old/p", "new_path": "/n"})
     assert raised.value.code == "database_not_found"
 
 
@@ -391,24 +382,15 @@ def test_repository_relink_dispatches_project_relink():
 
 
 def test_relink_operation_declares_only_its_own_extended_transaction_budget():
-    from lib.storage_authority_sql.operations import resolve_operation_contract
+    relink = resolve_operation_contract("project.relink")
+    assert relink is not None
+    assert relink.kind == "command"
+    assert relink.receipt_required is True
+    assert relink.transaction_timeout_s == 120.0
 
-    receipt_required, _execute, transaction_timeout_s = (
-        resolve_operation_contract(
-            "project.relink",
-            "command",
-            {"user_id": 19, "old_path": "/a", "new_path": "/b"},
-        )
-    )
-
-    assert receipt_required is True
-    assert transaction_timeout_s == 120.0
-    _receipt, _execute, ordinary_timeout_s = resolve_operation_contract(
-        "project.recent.touch",
-        "command",
-        {"user_id": 19, "project_path": "/a", "last_used": 1},
-    )
-    assert ordinary_timeout_s is None
+    touch = resolve_operation_contract("project.recent.touch")
+    assert touch is not None
+    assert touch.transaction_timeout_s is None
 
 
 def test_config_facade_uses_storage_client(monkeypatch):

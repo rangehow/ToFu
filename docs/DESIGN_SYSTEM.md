@@ -560,3 +560,73 @@ tests under a temporary pytest root and failing if a preview is missing or
 produced twice. Alternatives rejected: an environment switch that lets tests
 write `previews/` keeps a test as the writer of shipped files; copying images
 by hand from pytest's temporary directories has no stable, reviewable owner.
+
+## Calm editorial chrome & three-theme parity
+
+**Problem:** Across Tofu, Dark, and Light themes, the application had accumulated
+four competing visual eras: Settings and Onboarding hardcoded light `--s-*`
+tokens (blinding white cards in Dark mode) alongside legacy teal `#0c8a80`
+toggles and SNES/3D-bevel Tofu overrides; the Topbar surfaced low-value ops
+widgets (`netLatencyBadge`, neon `OPTIMIZER` pill, sidebar bug icon) at
+primary hierarchy; empty chats showed a duplicate `添加项目` control and dead
+`上下文 — / 轮次 —/—` placeholders; Paper Reader's Dark mode kept an old
+midnight-purple aurora palette while its Tofu landing mixed 3D tan buttons with
+flat accent buttons; and visual iteration required booting the full backend.
+
+**Decision:**
+- Extend `00-design-tokens.css` with unified `--surface-*`, `--shadow-*`,
+  theme-aware `--s-*`, and `--s-toggle-{track,thumb}` tokens across all three
+  themes (preserving Tofu's warm washi paper `#F7F1E6`/`#FFFEFA` + `#8F5126`,
+  deepening Light's `--accent` to `#4F46E5` for AA contrast, and grounding Dark
+  in warm charcoal `#24221f`/`#1c1b18` + parchment `#d9c3a1`).
+- Retire hardcoded light overrides, teal toggles, spinning purple Search glow,
+  neo-brutalist comic bevels, SNES cartridge modal skins, and Paper Reader's
+  midnight-purple / 3D-tan theme overrides so every surface inherits one flat
+  editorial grammar.
+- Consolidate `#netLatencyBadge`, `#optimizerBadge`, and `#debugToggle` into one
+  native `<details class="topbar-status-menu">` popover in `.topbar`, preserving
+  all existing element IDs and delegated `data-tofu-action` handlers.
+- Auto-collapse idle `.conv-status-strip` via CSS `:has()` whenever
+  `#projectBar[data-active="false"]` and `#turnNav[data-empty="true"]`, and
+  hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
+  is mounted.
+- Add `designs/ui-lab/` (`index.html` + `audit.py`): a pure-static visual
+  workbench that captures 30 scenes (chat desktop & 390px mobile, composer,
+  topbar, settings, settings sub-panels including Local Deploy hardware/fit/state
+  cards and `.btn-danger`, onboarding API form, context cards, paper reader,
+  world empty, dialogs) across `tofu`, `dark`, `light`, and 390px mobile without
+  booting the backend, producing screenshots plus machine-readable contrast,
+  luminance, overflow, provenance, `app-runtime.js` byte size, and CSS-debt JSON.
+- Eliminate all 83 `check_style_tokens.mjs` violations in
+  `14-conversation-context.css`, retire 10 stylesheets from `LEGACY_ALLOWLIST`
+  (28 → 18, including deleting dead 0-byte `settings/05-remote-devices.css`,
+  retiring glossy 3D `.btn-danger` in `07-settings-providers-onboarding.css`,
+  and migrating `settings/08-local-deploy.css` to full three-theme parity with
+  `--s-done` / `--warning-*` / `--error-*` status pills), and migrate 18
+  `legacyTokenSha256` application stylesheets (composer toolbar/capability/footer/
+  controls/workflows, update log/steps, preview/file-change/project modals, tool
+  row/search/terminal/command styles, tooltips) to strict design tokens (raising
+  strictly gated CSS files to 141 and dropping unchanged legacy copies to 46).
+- Align the welcome screen's Studio Launchpad, edition bar, browser-extension
+  card (de-escalating `.welcome-browser-install__action` to a calm tonal
+  secondary control so the Launchpad and primary Send CTA own focus), and
+  composer along one `--conversation-reading-measure` (800px) column; harmonize
+  mobile composer toolbar controls (`+`, model picker, `···`, search, send) to a
+  shared `--radius-sm` geometry; and tighten conversation turn action cadence
+  and Studio Launchpad card wrapping (`text-wrap: pretty`) in `39-shell-polish.css`
+  and `40-welcome-studio-launchpad.css`.
+- Deepen Tofu `--info-text` to `#335E7A` (5.45:1 AA on `--info-bg`), finish
+  dark-mode parity across Settings sub-panels, `.stg-field` inputs/labels, and
+  the Log Clean banner (retiring 48 lines of Tofu-only `.log-clean-*` overrides
+  in `11-tofu-theme-foundation.css`).
+
+**Alternatives rejected:** A full big-bang CSS rewrite breaks existing visual
+contracts and drifts past the `1,500,000 B` stylesheet budget; keeping separate
+per-theme override blocks in `11/12/13-tofu-theme-*.css` and
+`04-paper-reader-themes.css` caused the multi-era drift in the first place;
+keeping `.welcome-browser-install__action` as a primary accent fill created a
+competing CTA below the Launchpad; removing `#debugToggle` or `#optimizerBadge`
+from DOM instead of folding them into a native `<details>` popover would break
+keyboard/diagnostic flows and existing tests; refreshing `legacyTokenSha256`
+digests to hide raw hex colors would defeat the style-token ratchet.
+

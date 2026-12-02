@@ -1,0 +1,585 @@
+{
+  "specs": [
+    {
+      "provider_id": "codex",
+      "name": "ChatGPT (Codex)",
+      "brand": "openai",
+      "method": "oauth",
+      "multi_account": true,
+      "key_console_url": "",
+      "terms_url": "",
+      "account_provider": "codex",
+      "access_methods": [
+        {
+          "method": "oauth",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "tofu",
+          "availability": "available"
+        },
+        {
+          "method": "local_cli",
+          "supported_runtimes": [
+            "codex_app_server"
+          ],
+          "multi_account": false,
+          "credential_owner": "vendor_cli",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "codex",
+        "provider_id": "sub_credit_codex",
+        "label": "OpenAI API",
+        "default_base_url": "https://api.openai.com/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "openai",
+        "key_console_url": "https://platform.openai.com/api-keys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_codex"
+    },
+    {
+      "provider_id": "claude",
+      "name": "Claude (Pro/Max)",
+      "brand": "claude",
+      "method": "oauth",
+      "multi_account": false,
+      "key_console_url": "",
+      "terms_url": "",
+      "account_provider": "claude",
+      "access_methods": [
+        {
+          "availability": "available",
+          "credential_owner": "tofu",
+          "method": "oauth",
+          "multi_account": false,
+          "supported_runtimes": [
+            "tofu"
+          ]
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "claude",
+        "provider_id": "sub_credit_claude",
+        "label": "Anthropic API",
+        "default_base_url": "https://api.anthropic.com/v1",
+        "protocol": "anthropic_messages",
+        "discovery_protocol": "anthropic",
+        "template_key": "",
+        "key_console_url": "https://console.anthropic.com/settings/keys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_claude"
+    },
+    {
+      "provider_id": "kimi",
+      "name": "Kimi Code",
+      "brand": "kimi",
+      "method": "oauth",
+      "multi_account": false,
+      "key_console_url": "https://www.kimi.com/code/console",
+      "terms_url": "https://www.kimi.com/code/docs/en/kimi-code/models.html",
+      "account_provider": "kimi",
+      "access_methods": [
+        {
+          "method": "oauth",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": false,
+          "credential_owner": "tofu",
+          "availability": "available"
+        },
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "kimi",
+        "provider_id": "sub_credit_kimi",
+        "label": "Moonshot API",
+        "default_base_url": "https://api.moonshot.cn/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "kimi",
+        "key_console_url": "https://platform.moonshot.cn/console/api-keys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_kimi"
+    },
+    {
+      "provider_id": "antigravity",
+      "name": "Antigravity (Google)",
+      "brand": "antigravity",
+      "method": "local_cli",
+      "multi_account": false,
+      "key_console_url": "",
+      "terms_url": "",
+      "account_provider": "antigravity",
+      "access_methods": [
+        {
+          "method": "local_cli",
+          "supported_runtimes": [
+            "acp"
+          ],
+          "multi_account": false,
+          "credential_owner": "vendor_cli",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "antigravity",
+        "provider_id": "sub_credit_antigravity",
+        "label": "Google Gemini API",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "gemini",
+        "key_console_url": "https://aistudio.google.com/apikey",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_antigravity"
+    },
+    {
+      "provider_id": "bailian_coding_plan",
+      "name": "Alibaba Bailian Coding Plan",
+      "brand": "qwen",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan",
+      "terms_url": "https://help.aliyun.com/zh/model-studio/coding-plan",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "bailian_coding_plan",
+        "provider_id": "sub_credit_bailian_coding_plan",
+        "label": "Alibaba DashScope API",
+        "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "qwen",
+        "key_console_url": "https://bailian.console.aliyun.com/?apiKey=1",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_bailian_coding_plan"
+    },
+    {
+      "provider_id": "bailian_token_plan",
+      "name": "Alibaba Bailian Token Plan",
+      "brand": "qwen",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal",
+      "terms_url": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "bailian_token_plan",
+        "provider_id": "sub_credit_bailian_token_plan",
+        "label": "Alibaba DashScope API",
+        "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "qwen",
+        "key_console_url": "https://bailian.console.aliyun.com/?apiKey=1",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_bailian_token_plan"
+    },
+    {
+      "provider_id": "command_code",
+      "name": "Command Code",
+      "brand": "commandcode",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://commandcode.ai/settings/keys",
+      "terms_url": "https://commandcode.ai/docs/reference/cli/models",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "command_code",
+        "provider_id": "sub_credit_command_code",
+        "label": "Command Code API",
+        "default_base_url": "https://api.commandcode.ai/provider/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "command_code",
+        "key_console_url": "https://commandcode.ai/settings/keys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_command_code"
+    },
+    {
+      "provider_id": "minimax_mplan",
+      "name": "MiniMax M Plan",
+      "brand": "minimax",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://platform.minimax.cn/console/plan",
+      "terms_url": "https://platform.minimax.cn/docs/m-plan/faq",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "minimax_mplan",
+        "provider_id": "sub_credit_minimax_mplan",
+        "label": "MiniMax API",
+        "default_base_url": "https://api.minimax.cn/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "",
+        "key_console_url": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_minimax_mplan"
+    },
+    {
+      "provider_id": "opendesign",
+      "name": "Open Design",
+      "brand": "opendesign",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://open-design.ai/cloud/api-keys",
+      "terms_url": "https://open-design.ai/pricing/",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "opendesign",
+        "provider_id": "sub_credit_opendesign",
+        "label": "Open Design API",
+        "default_base_url": "https://amr-link.open-design.ai/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "opendesign",
+        "key_console_url": "https://open-design.ai/cloud/api-keys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_opendesign"
+    },
+    {
+      "provider_id": "opencode_go",
+      "name": "OpenCode Go",
+      "brand": "opencode",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://opencode.ai/console/go",
+      "terms_url": "https://opencode.ai/docs/console/go/",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "opencode_go",
+        "provider_id": "sub_credit_opencode_go",
+        "label": "OpenCode Zen API",
+        "default_base_url": "https://opencode.ai/zen/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "",
+        "key_console_url": "https://opencode.ai/auth",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_opencode_go"
+    },
+    {
+      "provider_id": "tencent_coding_plan",
+      "name": "Tencent Cloud Coding Plan",
+      "brand": "hunyuan",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://console.cloud.tencent.com/tokenhub/codingplan",
+      "terms_url": "https://cloud.tencent.com.cn/document/product/1823/130092",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "tencent_coding_plan",
+        "provider_id": "sub_credit_tencent_coding_plan",
+        "label": "Tencent Cloud API",
+        "default_base_url": "https://api.lkeap.cloud.tencent.com/v1",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "",
+        "key_console_url": "https://console.cloud.tencent.com/lkeap/api",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_tencent_coding_plan"
+    },
+    {
+      "provider_id": "ark_coding_plan",
+      "name": "Volcengine Ark Coding Plan",
+      "brand": "doubao",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://ark.volcengine.com/region:cn-beijing/apikey",
+      "terms_url": "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "ark_coding_plan",
+        "provider_id": "sub_credit_ark_coding_plan",
+        "label": "Volcengine Ark API",
+        "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "doubao",
+        "key_console_url": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_ark_coding_plan"
+    }
+  ],
+  "price_tiers": {
+    "bailian_coding_plan": [
+      {
+        "name": "Pro",
+        "amount": 200.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://help.aliyun.com/zh/model-studio/coding-plan",
+        "checkedAt": "2026-11-25",
+        "note": "The only purchasable Coding Plan tier; Lite stopped renewing on 2026-04-13."
+      }
+    ],
+    "tencent_coding_plan": [
+      {
+        "name": "Lite",
+        "amount": 40.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.tencent.com.cn/document/product/1823/130092",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Pro",
+        "amount": 200.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.tencent.com.cn/document/product/1823/130092",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      }
+    ],
+    "opencode_go": [
+      {
+        "name": "Go",
+        "amount": 10.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://opencode.ai/docs/console/go/",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Go Plus",
+        "amount": 40.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://opencode.ai/docs/console/go/",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Go Teams",
+        "amount": 20.0,
+        "currency": "USD",
+        "unit": "member",
+        "sourceUrl": "https://opencode.ai/docs/console/go/",
+        "checkedAt": "2026-11-25",
+        "note": "Per member per month; two-member minimum."
+      }
+    ],
+    "codex": [
+      {
+        "name": "Plus",
+        "amount": 20.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Pro 100",
+        "amount": 100.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Pro 200",
+        "amount": 200.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Pro 500",
+        "amount": 500.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      }
+    ],
+    "claude": [
+      {
+        "name": "Pro",
+        "amount": 20.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://support.claude.com/en/articles/8325606-what-is-claude-pro",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Max",
+        "amount": 100.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://support.claude.com/en/articles/11049741-what-is-the-max-plan",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      },
+      {
+        "name": "Ultra",
+        "amount": 200.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan",
+        "checkedAt": "2026-11-25",
+        "note": ""
+      }
+    ],
+    "kimi": [
+      {
+        "name": "Plus",
+        "amount": 99.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://www.kimi.com/en/help/membership/membership-pricing",
+        "checkedAt": "2026-11-25",
+        "note": "China membership plan; Kimi Code included."
+      },
+      {
+        "name": "Pro",
+        "amount": 199.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://www.kimi.com/en/help/membership/membership-pricing",
+        "checkedAt": "2026-11-25",
+        "note": "China membership plan; Kimi Code included."
+      },
+      {
+        "name": "Max",
+        "amount": 699.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://www.kimi.com/en/help/membership/membership-pricing",
+        "checkedAt": "2026-11-25",
+        "note": "China membership plan; Kimi Code included."
+      },
+      {
+        "name": "Ultra",
+        "amount": 1399.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://www.kimi.com/en/help/membership/membership-pricing",
+        "checkedAt": "2026-11-25",
+        "note": "China membership plan; Kimi Code included."
+      }
+    ]
+  }
+}

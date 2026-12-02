@@ -7,12 +7,12 @@ progress/cancellation; :mod:`lib.translate.engine` owns provider selection,
 cache/MT routing, retries, and content-quality validation.
 """
 
-import re
 import time
 import uuid
 
 import lib as _lib
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import (
     PAPER_TRANSLATION_MAX_OUTPUT_BYTES,
     PAPER_TRANSLATION_MAX_OUTPUT_CHARS,
@@ -33,46 +33,12 @@ from .translate_runtime import (
 logger = get_logger(__name__)
 
 
-# Sentence endings are preferred close to the slice ceiling.  Whitespace is a
-# secondary boundary and a hard cut is the final fallback for minified/code-
-# heavy input.  The zero-width alternative handles Chinese prose, where the
-# next sentence commonly starts immediately after ``。`` without a space.
-_TRANSLATION_BOUNDARY_RE = re.compile(
-    r'(?<=[。！？；.!?])(?:[ \t]+|\n+)?'
-)
-_TRANSLATION_WHITESPACE_RE = re.compile(r'\s+')
-
-
 def _split_oversized_translation_block(text: str, max_chars: int) -> list[str]:
     """Split one paragraph while keeping every non-final slice near the cap."""
-    pieces = []
-    remaining = text.strip()
-    preferred_floor = max(1, int(max_chars * 0.75))
-    while len(remaining) > max_chars:
-        window = remaining[:max_chars + 1]
-        sentence_cuts = [
-            match.end()
-            for match in _TRANSLATION_BOUNDARY_RE.finditer(window)
-            if preferred_floor <= match.end() <= max_chars
-        ]
-        if sentence_cuts:
-            cut_at = sentence_cuts[-1]
-        else:
-            whitespace_cuts = [
-                match.end()
-                for match in _TRANSLATION_WHITESPACE_RE.finditer(window)
-                if preferred_floor <= match.end() <= max_chars
-            ]
-            cut_at = whitespace_cuts[-1] if whitespace_cuts else max_chars
-        piece = remaining[:cut_at].strip()
-        if not piece:
-            cut_at = max_chars
-            piece = remaining[:cut_at]
-        pieces.append(piece)
-        remaining = remaining[cut_at:].strip()
-    if remaining:
-        pieces.append(remaining)
-    return pieces
+    return _rust_call(
+        'split_oversized_translation_block',
+        {'text': text, 'max_chars': int(max_chars)},
+    )
 
 
 def _split_paper_translation_chunks(
@@ -81,45 +47,18 @@ def _split_paper_translation_chunks(
     """Return paragraph/sentence-aware, non-empty slices bounded by ``max_chars``."""
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
         raise ValueError('paper translation max_chars must be a positive integer')
-    paragraphs = [
-        paragraph.strip()
-        for paragraph in re.split(r'\n[ \t]*\n+', text.strip())
-        if paragraph.strip()
-    ]
-    chunks: list[str] = []
-    buffer = ''
-    for paragraph in paragraphs:
-        for piece in _split_oversized_translation_block(paragraph, max_chars):
-            candidate = f'{buffer}\n\n{piece}' if buffer else piece
-            if len(candidate) <= max_chars:
-                buffer = candidate
-                continue
-            if buffer:
-                chunks.append(buffer)
-            buffer = piece
-    if buffer:
-        chunks.append(buffer)
-    if any(not chunk or len(chunk) > max_chars for chunk in chunks):
-        raise AssertionError('paper translation splitter violated its size invariant')
-    return chunks
+    return _rust_call(
+        'split_paper_translation_chunks',
+        {'text': text, 'max_chars': max_chars},
+    )
 
 
 def _translation_model_from_usage(usage) -> str:
     """Extract the provider/model provenance attached by the shared engine."""
-    if not isinstance(usage, dict):
-        return ''
-    trace = usage.get('_translate_trace')
-    dispatch = usage.get('_dispatch')
-    candidates = (
-        trace.get('model') if isinstance(trace, dict) else '',
-        dispatch.get('model') if isinstance(dispatch, dict) else '',
-        usage.get('model'),
+    return _rust_call(
+        'translation_model_from_usage',
+        {'usage': sanitize_json(usage)},
     )
-    for candidate in candidates:
-        normalized = str(candidate or '').strip()
-        if normalized and normalized not in {'?', 'cache'}:
-            return normalized
-    return ''
 
 
 def _run_translate_task(task, paper_text):

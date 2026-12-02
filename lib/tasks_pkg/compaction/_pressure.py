@@ -10,8 +10,10 @@ state. No LLM, durable reads, or new cache.
 """
 
 from copy import deepcopy
+import math
 
 from lib.log import audit_log, get_logger
+from lib.tasks_pkg.compaction import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -44,36 +46,32 @@ def retain_oversized_tool_batch(messages, task, *, target_tokens,
         owner = task_user_id(task)
     except (ValueError, TypeError):
         return False
-    functions = {call['id']: call.get('function', {}).get('name', '') for call in calls}
     rows = list(task.get('_checkpointToolRounds') or ()) + list(task.get('toolRounds') or ())
-    results, origins = {}, {}
-    for index in range(start + 1, end):
-        message = messages[index]
-        content = message.get('content')
-        if not isinstance(content, str):
-            # Images and opaque provider state retain their ordinary boundary.
-            return False
-        call_id = message.get('tool_call_id')
-        row = next((row for row in reversed(rows) if isinstance(row, dict)
-                    and row.get('toolCallId') == call_id
-                    and content in (row.get('toolContent'), row.get('toolModelContent'))), {})
-        evidence = row.get('toolResultEvidence') or {}
-        if (isinstance(evidence, dict)
-                and evidence.get('resultContractVersion') == 'tofu.tool-result/v2'):
-            # Only executor-owned metadata can authorize an existing envelope.
-            try:
-                value = json.loads(content)
-                import re
-                ref = evidence.get('artifactRef')
-                if (isinstance(value, dict) and isinstance(ref, str)
-                        and re.fullmatch(r'tool-result:[0-9a-f]{64}', ref)
-                        and value.get('artifactRef') == ref):
-                    content = TrustedResultText(content, envelope=True)
-            except ValueError:
-                pass
-        key = str(index)
-        origins[key] = row
-        results[key] = (content, functions.get(call_id, ''), str(call_id or ''))
+    matched = _rust_bridge.call('pressure_match_batch', {
+        'batch_messages': messages[start + 1:end],
+        'start': int(start),
+        'calls': calls,
+        'rows': [
+            {
+                'toolCallId': r.get('toolCallId'),
+                'toolContent': r.get('toolContent') if isinstance(r.get('toolContent'), str) else None,
+                'toolModelContent': r.get('toolModelContent') if isinstance(r.get('toolModelContent'), str) else None,
+                'status': r.get('status'),
+                'toolResultEvidence': r.get('toolResultEvidence') if isinstance(r.get('toolResultEvidence'), dict) else None,
+            }
+            for r in rows if isinstance(r, dict)
+        ],
+    })
+    if not matched.get('valid'):
+        return False
+    results, origin_status = {}, {}
+    for entry in matched['entries']:
+        key = str(entry['key'])
+        content = messages[int(key)]['content']
+        if entry.get('isTrustedEnvelope'):
+            content = TrustedResultText(content, envelope=True)
+        origin_status[key] = str(entry.get('rowStatus') or '')
+        results[key] = (content, str(entry['toolName']), str(entry['callId']))
     budget = max(1, (int(target_tokens) - int(schema_tokens)) // 4)
     reduced = enforce_round_aggregate_budget_v2(
         results, user_id=owner, model=str((task.get('config') or {}).get('model') or ''),
@@ -81,7 +79,7 @@ def retain_oversized_tool_batch(messages, task, *, target_tokens,
         recovery_by_call_id={key: {'policy': 'artifact'} for key in results})
     candidate = deepcopy(messages)
     for key, (content, _, _) in reduced.items():
-        if (origins[key].get('status') in {'error', 'failed'}
+        if (origin_status[key] in {'error', 'failed'}
                 and content != messages[int(key)]['content']):
             value = json.loads(content)
             value.update(status='error', executionStatus='error')
@@ -124,23 +122,16 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
     from lib.tasks_pkg.context_composer import compact_context_snapshots
 
     def _first_change(before, after):
-        """Index of the first changed message and the tokens before it.
-
-        Those leading tokens stay byte-identical, so the provider reads them
-        back from its cache; only the suffix after the index is written.
-        """
-        index = next((i for i, (old, new) in enumerate(zip(before, after))
-                      if old != new), min(len(before), len(after)))
+        index = int(_rust_bridge.call('pressure_first_change', {
+            'before': before, 'after': after,
+        }))
         return index, _estimate_total_tokens(before[:index])
 
     def _accepts(after, *, rewrite_from_tokens, reduction_floor):
-        if after > target_tokens or after >= total_tokens:
-            return False, None
-        if reduction_floor and ((total_tokens - after) / max(1, total_tokens)
-                                < _AUTO_COMPACT_MIN_REDUCTION_RATIO):
-            return False, None
-        payback = None
-        if not mandatory:
+        warm_prefix = 0
+        payback_val = None
+        horizon = 1.0
+        if not mandatory and after <= target_tokens and after < total_tokens:
             from lib.tasks_pkg.compaction._cache_economics import (
                 _proactive_cache_economics, _proactive_payback_policy)
             economics = _proactive_cache_economics(
@@ -149,10 +140,21 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
             horizon, _ = _proactive_payback_policy(
                 task, current_round=round_num,
                 remaining_api_rounds=remaining_api_rounds)
-            payback = economics['payback_rounds']
-            if economics['warm_prefix_tokens'] > 0 and payback > horizon:
-                return False, payback
-        return True, payback
+            warm_prefix = int(economics['warm_prefix_tokens'])
+            pb = economics['payback_rounds']
+            payback_val = float(pb) if isinstance(pb, (int, float)) and math.isfinite(pb) else None
+        verdict = _rust_bridge.call('pressure_accept', {
+            'total_tokens': int(total_tokens),
+            'after': int(after),
+            'target_tokens': int(target_tokens),
+            'mandatory': bool(mandatory),
+            'reduction_floor': bool(reduction_floor),
+            'min_reduction_ratio': float(_AUTO_COMPACT_MIN_REDUCTION_RATIO),
+            'warm_prefix_tokens': warm_prefix,
+            'payback_rounds': payback_val,
+            'horizon': float(horizon),
+        })
+        return bool(verdict['accepted']), verdict.get('payback')
 
     def _measure_candidate(candidate):
         if measure is not None:
@@ -177,15 +179,18 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
             task.pop('_autoCompactRetryAfterTokens', None)
             task.pop('_autoCompactRetryWitness', None)
         stable_prefix = _estimate_total_tokens(messages[:first_change])
-        evidence = dict(round=int(round_num or 0), mandatory=bool(mandatory),
-                        beforeTokens=int(total_tokens),
-                        candidateTokens=int(after),
-                        targetTokens=int(target_tokens), accepted=True,
-                        mode=mode, rewriteFromIndex=int(first_change),
-                        stablePrefixTokens=int(stable_prefix),
-                        rewriteTokens=int(max(0, after - stable_prefix)))
-        if payback is not None and payback != float('inf'):
-            evidence['paybackRounds'] = payback
+        evidence = dict(_rust_bridge.call('pressure_build_evidence', {
+            'round_num': int(round_num or 0),
+            'mandatory': bool(mandatory),
+            'total_tokens': int(total_tokens),
+            'after': int(after),
+            'target_tokens': int(target_tokens),
+            'accepted': True,
+            'mode': mode,
+            'first_change': int(first_change),
+            'stable_prefix': int(stable_prefix),
+            'payback': float(payback) if isinstance(payback, (int, float)) and math.isfinite(payback) else None,
+        }))
         if task is not None:
             task['_lastPressureL1'] = evidence
         # One grep-able line per accepted rewrite: its cost is the invalidated

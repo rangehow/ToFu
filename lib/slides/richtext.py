@@ -1,26 +1,11 @@
-"""lib/slides/richtext.py — PPTD rich text → paragraph/run model.
-
-The SINGLE parser both the PPTX exporter and anything else that needs
-structured text uses (the HTML renderer passes markup through natively and
-does not need it). Parses the PPTD rich-text subset — ``<p>/<span>/<strong>/
-<em>/<u>/<s>/<sup>/<sub>/<ul>/<ol>/<li>/<br>`` plus inline ``style`` props
-(color/font-size/font-family/background-color, with ``$token`` resolution) —
-into ``[Paragraph]`` of ``[Run]``.
-
-Not an HTML parser by trade: unknown tags are unwrapped (their text kept),
-never fatal — a model's malformed tag degrades to plain text, not an error.
-"""
+"""lib/slides/richtext.py — PPTD rich text → paragraph/run model (single-path pure Rust)."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
+import re
 
-from lib.log import get_logger
-from lib.slides.pptd import resolve_color
-
-logger = get_logger(__name__)
+from lib.slides._rust_bridge import call as _rust_call
 
 __all__ = ['Run', 'Paragraph', 'parse_rich_text']
 
@@ -53,164 +38,6 @@ class Paragraph:
     list_index: int = 0             # 1-based within its list
 
 
-_INLINE_STYLE_RE = re.compile(r'([\w-]+)\s*:\s*([^;]+)')
-
-
-class _Parser(HTMLParser):
-    def __init__(self, theme: dict):
-        super().__init__(convert_charrefs=True)
-        self.theme = theme
-        self.paragraphs: list = []
-        self._cur: Paragraph | None = None
-        self._stack: list = []      # inherited run flags
-        self._list_stack: list = []
-        self._list_counter: list = []
-
-    # ── paragraph management ──
-    def _para(self) -> Paragraph:
-        if self._cur is None:
-            self._cur = Paragraph()
-        return self._cur
-
-    def _close_para(self):
-        if self._cur is not None and self._cur.runs:
-            self.paragraphs.append(self._cur)
-        self._cur = None
-
-    def _flags(self) -> dict:
-        out = {'bold': False, 'italic': False, 'underline': False,
-               'strike': False, 'sup': False, 'sub': False, 'color': '',
-               'font_size': 0.0, 'font_family': '', 'background': '',
-               'link': ''}
-        for flags in self._stack:
-            for k, v in flags.items():
-                if v not in (False, '', 0.0, None):
-                    out[k] = v
-        return out
-
-    def _style_flags(self, style: str) -> dict:
-        out: dict = {}
-        for name, value in _INLINE_STYLE_RE.findall(style or ''):
-            name, value = name.strip().lower(), value.strip()
-            if name == 'color':
-                out['color'] = resolve_color(value, self.theme, value)
-            elif name == 'background-color':
-                out['background'] = resolve_color(value, self.theme, value)
-            elif name == 'font-size':
-                m = re.match(r'([\d.]+)px', value)
-                if m:
-                    out['font_size'] = float(m.group(1))
-            elif name == 'font-family':
-                out['font_family'] = value.strip('\'"')
-        return out
-
-    # ── tag handlers ──
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == 'p':
-            self._close_para()
-            p = self._para()
-            for name, value in _INLINE_STYLE_RE.findall(attrs.get('style', '')):
-                name, value = name.strip().lower(), value.strip()
-                if name == 'text-align':
-                    p.align = value
-                elif name == 'line-height':
-                    if value.endswith('px'):
-                        p.line_height_px = float(value[:-2] or 0)
-                    else:
-                        try:
-                            p.line_height = float(value)
-                        except ValueError as e:
-                            logger.debug('[Slides] bad line-height %r: %s',
-                                         value, e)
-                            pass
-                elif name == 'margin-top' and value.endswith('px'):
-                    p.margin_top = float(value[:-2] or 0)
-                elif name == 'margin-left' and value.endswith('px'):
-                    p.margin_left = float(value[:-2] or 0)
-            return
-        if tag == 'br':
-            self.handle_data('\n')
-            return
-        if tag in ('ul', 'ol'):
-            self._close_para()
-            self._list_stack.append(tag)
-            self._list_counter.append(0)
-            return
-        if tag == 'li':
-            self._close_para()
-            p = self._para()
-            kind = self._list_stack[-1] if self._list_stack else 'ul'
-            if kind == 'ol':
-                self._list_counter[-1] += 1
-                p.list_index = self._list_counter[-1]
-            p.list_kind = kind
-            for name, value in _INLINE_STYLE_RE.findall(attrs.get('style', '')):
-                if name.strip().lower() == 'text-align':
-                    p.align = value.strip()
-            return
-        flags = {}
-        if tag in ('strong', 'b'):
-            flags['bold'] = True
-        elif tag in ('em', 'i'):
-            flags['italic'] = True
-        elif tag == 'u':
-            flags['underline'] = True
-        elif tag == 's':
-            flags['strike'] = True
-        elif tag == 'sup':
-            flags['sup'] = True
-        elif tag == 'sub':
-            flags['sub'] = True
-        elif tag == 'a':
-            href = attrs.get('href', '')
-            if href.startswith(('http://', 'https://', 'mailto:')):
-                flags['link'] = href
-        elif tag == 'span':
-            flags = self._style_flags(attrs.get('style', ''))
-        else:
-            return                            # unknown tag: unwrap
-        self._stack.append(flags)
-
-    def handle_endtag(self, tag):
-        if tag == 'p':
-            self._close_para()
-        elif tag in ('ul', 'ol'):
-            self._close_para()
-            if self._list_stack:
-                self._list_stack.pop()
-                self._list_counter.pop()
-        elif tag == 'li':
-            self._close_para()
-        elif tag in ('strong', 'b', 'em', 'i', 'u', 's', 'sup', 'sub',
-                     'a', 'span'):
-            if self._stack:
-                self._stack.pop()
-
-    def handle_data(self, data):
-        if not data:
-            return
-        # Pretty-printed PPTD commonly separates sibling block tags with a
-        # newline and indentation, e.g. ``</p>\n    <p>``.  Browsers discard
-        # that inter-tag whitespace, but the OOXML path used to open a fresh
-        # paragraph for it.  PowerPoint therefore received five paragraphs
-        # for a visibly three-line title and expanded the shape past its
-        # authored bounds.  Whitespace outside an active paragraph is source
-        # formatting, never slide content.  Newlines inside a paragraph stay
-        # significant (``<br>`` deliberately arrives here as ``"\n"``).
-        if not data.strip() and self._cur is None:
-            return
-        if not data.strip() and '\n' not in data:
-            return
-        p = self._para()
-        flags = self._flags()
-        p.runs.append(Run(text=data, **flags))
-
-    def close(self):
-        super().close()
-        self._close_para()
-
-
 #: Text containing any of these tags is rich text; anything else is plain
 #: lines. The HTML preview uses this same test, so both renderings agree on
 #: whether ``a<br/>b`` is a line break or literal characters.
@@ -221,18 +48,36 @@ RICH_MARKUP_RE = re.compile(
 def parse_rich_text(text: str, theme: dict) -> list:
     """Rich text string → [Paragraph]. Plain text (no tags) → one <p> per
     line; an empty input yields []."""
-    raw = (text or '').strip()
-    if not raw:
-        return []
-    if not RICH_MARKUP_RE.search(raw):
-        return [Paragraph(runs=[Run(text=ln.strip())])
-                for ln in raw.split('\n') if ln.strip()]
-    parser = _Parser(theme)
-    try:
-        parser.feed(raw)
-        parser.close()
-    except Exception as e:
-        logger.warning('[Slides] rich text parse degraded (%s) — plain text',
-                       e)
-        return [Paragraph(runs=[Run(text=re.sub(r'<[^>]+>', '', raw))])]
-    return parser.paragraphs
+    raw = _rust_call('slides_richtext_parse', {
+        'text': text,
+        'theme': theme or {},
+    }, sanitize=True)
+    return [
+        Paragraph(
+            runs=[
+                Run(
+                    text=str(r.get('text') or ''),
+                    bold=bool(r.get('bold', False)),
+                    italic=bool(r.get('italic', False)),
+                    underline=bool(r.get('underline', False)),
+                    strike=bool(r.get('strike', False)),
+                    sup=bool(r.get('sup', False)),
+                    sub=bool(r.get('sub', False)),
+                    color=str(r.get('color') or ''),
+                    font_size=float(r.get('font_size') or 0.0),
+                    font_family=str(r.get('font_family') or ''),
+                    background=str(r.get('background') or ''),
+                    link=str(r.get('link') or ''),
+                )
+                for r in (p.get('runs') or [])
+            ],
+            align=str(p.get('align') or ''),
+            line_height=float(p.get('line_height') or 0.0),
+            line_height_px=float(p.get('line_height_px') or 0.0),
+            margin_top=float(p.get('margin_top') or 0.0),
+            margin_left=float(p.get('margin_left') or 0.0),
+            list_kind=str(p.get('list_kind') or ''),
+            list_index=int(p.get('list_index') or 0),
+        )
+        for p in raw
+    ]

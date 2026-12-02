@@ -364,6 +364,13 @@ fn token_before(text: &str, delims: &[u8]) -> Option<usize> {
     bytes.get(len).filter(|b| delims.contains(b)).map(|_| len)
 }
 
+/// Google's `models/` API resource collection prefix.
+fn strip_model_resource(text: &str) -> &str {
+    text.strip_prefix("models/")
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        .unwrap_or(text)
+}
+
 /// `_REGIONAL_PREFIX.sub('', text, count=1)`.
 fn strip_regional(text: &str) -> &str {
     for prefix in ["au", "ap", "ca", "eu", "jp", "sa", "us", "global"] {
@@ -523,8 +530,9 @@ fn strip_routing_decoration(model_id: &str) -> String {
     let mut text = model_id.trim().to_owned();
     let mut regional = false;
     loop {
-        let after_regional = strip_regional(&text);
-        regional = regional || after_regional.len() != text.len();
+        let after_resource = strip_model_resource(&text);
+        let after_regional = strip_regional(after_resource);
+        regional = regional || after_regional.len() != after_resource.len();
         let stripped = strip_one_creator_namespace(after_regional);
         let stripped = strip_relay_publisher(&stripped).to_owned();
         let stripped = strip_version_suffix(&stripped, true).to_owned();
@@ -579,6 +587,8 @@ mod tests {
             ("aws.claude-opus-4.8", Some("anthropic")),
             ("mistral-large-4-0", Some("mistral")),
             ("mistralai/devstral-small", Some("mistral")),
+            ("models/gemini-4-argon", Some("google")),
+            ("models/aqa", None),
             // No namespace or prefix rule claims the gateway's `kunlunbedrock.`.
             ("kunlunbedrock.gpt-6.1-sol-m17", None),
             ("Doubao-Seed-2.0-pro", Some("bytedance")),

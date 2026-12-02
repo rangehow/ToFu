@@ -29,7 +29,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::authority::AuthorityDatabase;
@@ -640,8 +640,19 @@ impl AuthorityContentionObserver {
 /// drivers; `stop_and_join` follows their bounded-join contract.
 pub struct AuthorityContentionWatch {
     stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     observer: AuthorityContentionObserver,
+}
+
+struct WatchExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WatchExitSignal {
+    fn drop(&mut self) {
+        let (done, cvar) = &*self.0;
+        *done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        cvar.notify_all();
+    }
 }
 
 impl AuthorityContentionWatch {
@@ -655,6 +666,7 @@ impl AuthorityContentionWatch {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let thread = std::thread::Builder::new()
             .name("tofu-db-auth-watch".to_owned())
             .stack_size(WATCH_STACK_BYTES)
@@ -662,8 +674,10 @@ impl AuthorityContentionWatch {
                 let shared = Arc::clone(&shared);
                 let stop = Arc::clone(&stop);
                 let stopped = Arc::clone(&stopped);
+                let done = Arc::clone(&done);
                 let database = Arc::clone(database);
                 move || {
+                    let _exit_signal = WatchExitSignal(done);
                     let mut previous_progress = foreground_admissions.load(Ordering::Relaxed);
                     loop {
                         if stop.load(Ordering::Acquire) {
@@ -684,6 +698,9 @@ impl AuthorityContentionWatch {
                             progress != previous_progress,
                         );
                         previous_progress = progress;
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         std::thread::park_timeout(WATCH_POLL_INTERVAL);
                     }
                     stopped.store(true, Ordering::Release);
@@ -691,6 +708,7 @@ impl AuthorityContentionWatch {
             })?;
         Ok(Self {
             stop,
+            done,
             thread: Mutex::new(Some(thread)),
             observer: AuthorityContentionObserver { shared, stopped },
         })
@@ -700,8 +718,17 @@ impl AuthorityContentionWatch {
         self.observer.clone()
     }
 
-    pub fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(guard) = self.thread.lock() {
+            if let Some(thread) = guard.as_ref() {
+                thread.thread().unpark();
+            }
+        }
+    }
+
+    pub fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let thread = self
             .thread
             .lock()
@@ -709,16 +736,17 @@ impl AuthorityContentionWatch {
             .take();
         if let Some(thread) = thread {
             thread.thread().unpark();
-            let deadline = Instant::now() + WATCH_STOP_JOIN_BUDGET;
-            loop {
-                if thread.is_finished() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(25));
+            let (done, cvar) = &*self.done;
+            let guard = done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(guard, WATCH_STOP_JOIN_BUDGET, |finished| !*finished)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*finished {
+                return Ok(());
             }
+            drop(finished);
             thread
                 .join()
                 .map_err(|_| io::Error::other("authority contention watch panicked"))?;

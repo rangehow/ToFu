@@ -219,6 +219,41 @@ _LOCAL_JS_IMPORT = re.compile(
     r"(?:from\s*|import\s*\(?\s*)['\"](\.[^'\"]+\.(?:mjs|cjs|js))['\"]")
 
 
+def _strip_js_comments(source: str) -> str:
+    """Strip ``//`` and ``/* ... */`` comments while preserving quoted strings."""
+    out: list[str] = []
+    index, length = 0, len(source)
+    while index < length:
+        char = source[index]
+        if char in ("'", '"', '`'):
+            quote = char
+            out.append(char)
+            index += 1
+            while index < length:
+                current = source[index]
+                out.append(current)
+                index += 1
+                if current == '\\' and index < length:
+                    out.append(source[index])
+                    index += 1
+                elif current == quote:
+                    break
+        elif char == '/' and index + 1 < length and source[index + 1] == '/':
+            index += 2
+            while index < length and source[index] != '\n':
+                index += 1
+        elif char == '/' and index + 1 < length and source[index + 1] == '*':
+            end = source.find('*/', index + 2)
+            if end == -1:
+                break
+            out.append(' ')
+            index = end + 2
+        else:
+            out.append(char)
+            index += 1
+    return ''.join(out)
+
+
 def _script_import_dependencies(root: Path, path: Path) -> set[str]:
     """Read static script imports, including imports owned by retained tests."""
     dependencies: set[str] = set()
@@ -304,7 +339,7 @@ def check_declared_scripts(root: Path, tracked: set[str], *,
         if path.suffix == '.py':
             pending.update(_script_import_dependencies(root, path))
         if path.suffix in {'.js', '.mjs', '.cjs'}:
-            for imported in _LOCAL_JS_IMPORT.findall(path.read_text()):
+            for imported in _LOCAL_JS_IMPORT.findall(_strip_js_comments(path.read_text())):
                 dependency = (path.parent / imported).resolve()
                 if dependency.is_relative_to(root.resolve() / 'scripts'):
                     pending.add(dependency.relative_to(root.resolve()).as_posix())

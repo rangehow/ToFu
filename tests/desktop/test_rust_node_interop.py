@@ -15,7 +15,7 @@ the multi-device invariants hold end to end with the Rust node:
   distinct credentials, and the Rust and Python nodes derive the same slot key.
 
 The two-process Home (API host + execution host) runs in
-tests/chaos/test_chaos_nodes.py, parametrized over both node implementations.
+tests/chaos/test_chaos_nodes.py against the Rust node binary.
 """
 from __future__ import annotations
 
@@ -206,13 +206,14 @@ def test_every_frame_the_rust_node_sends_matches_the_contracts(tmp_path):
 
 
 def test_rust_and_python_nodes_derive_the_same_host_slot():
+    from lib.desktop_agent import host_identity
+    from tests.support.tofu_node import node_binary as built_node_binary
+
     host = ('image-machine', 'shared-host', 'c' * 64)
     rust = subprocess.run(node_command('--simulate-host', *host, '--host-key'), capture_output=True,
                           text=True, check=True).stdout.strip()
-    python = subprocess.run([sys.executable, '-m', 'tests.chaos.node_main', *host, '--host-key'],
-                            cwd=str(_REPO), capture_output=True, text=True, check=True,
-                            env=dict(os.environ, PYTHONPATH=str(_REPO))).stdout.strip().splitlines()[-1]
-    assert rust == python
+    delegated = host_identity.identity(binary=built_node_binary(), simulate_host=host)['host_key']
+    assert rust == delegated
     twin = subprocess.run(node_command('--simulate-host', host[0], host[1], 'd' * 64, '--host-key'),
                           capture_output=True, text=True, check=True).stdout.strip()
     assert twin != rust  # containers sharing machine id, hostname and $HOME differ

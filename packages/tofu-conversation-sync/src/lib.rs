@@ -1,17 +1,31 @@
-//! Conversation-sync cursor codec, byte-identical to
-//! `lib/conversation_sync/cursor.py`.
+//! Pure-Rust conversation-sync engine (`rlib`), standalone zero-`libpython`
+//! CLI (`tofu-conversation-sync-cli`), and optional PyO3 extension (`--features python`).
 //!
 //! `c2` cursors carry the authority epoch and the stored change digest so a
 //! cursor minted before a crash/restore cannot silently skip a replacement
 //! change at the same sequence. `c1` cursors remain the lineage-free ordering
-//! hint used by invalidation frames. The Python owner is the oracle; this
-//! crate is its native implementation.
+//! hint used by invalidation frames.
 
 use sha2::{Digest, Sha256};
 
 pub mod attempt_identity;
+pub mod broker_state;
+pub mod command_policy;
+pub mod derived_rows;
+pub mod dispatch_contract;
+pub mod execution_identity;
+pub mod resume_plan;
+pub mod rpc;
+pub mod schema_validation;
+pub mod settings_policy;
+pub mod snapshot_admission;
+pub mod sync_protocol;
+pub mod tool_results;
 pub mod turn_image;
+pub mod usage_recovery;
 pub mod worker_control;
+pub mod worker_recovery;
+pub mod workspace;
 
 pub const MAX_CURSOR_CHARS: usize = 128;
 const HEX_DIGITS: usize = 16;
@@ -58,7 +72,7 @@ pub fn scope_fingerprint(conversation_id: &str, user_id: &str) -> String {
     hex[..16].to_owned()
 }
 
-/// Base-36 encoding; negative sequences are refused, as in the oracle.
+/// Base-36 encoding; negative sequences are refused.
 pub fn base36_encode(value: i64) -> Result<String, String> {
     if value < 0 {
         return Err("cursor sequence cannot be negative".to_owned());
@@ -307,8 +321,6 @@ mod python {
         let private: std::collections::BTreeSet<String> = private_keys.into_iter().collect();
         let filtered = PyDict::new(py);
         for (key, value) in settings.iter() {
-            // Python only treats an exact string key as public; other keys can
-            // never equal a private name and are copied verbatim.
             let public = key
                 .extract::<String>()
                 .map_or(true, |name| !private.contains(&name));
@@ -328,8 +340,6 @@ mod python {
         let reserved: std::collections::BTreeSet<String> = reserved_keys.into_iter().collect();
         let filtered = PyDict::new(py);
         for (key, item) in value.iter() {
-            // Python only treats an exact string key as private; other keys can
-            // never equal a reserved name and are copied verbatim.
             let public = key
                 .extract::<String>()
                 .map_or(true, |name| !reserved.contains(&name));
@@ -340,7 +350,6 @@ mod python {
         Ok(filtered)
     }
 
-    // The keyword list mirrors the machine contract one field at a time.
     #[allow(clippy::too_many_arguments)]
     #[pyfunction(name = "bind_accepted_capabilities")]
     fn bind_accepted_capabilities_py<'py>(
@@ -395,6 +404,11 @@ mod python {
             .map_err(|error| PyValueError::new_err(error.message()))
     }
 
+    #[pyfunction(name = "turn_image_owner_scope")]
+    fn turn_image_owner_scope_py(user_id: i64, conversation_id: &str) -> PyResult<String> {
+        turn_image::turn_image_owner_scope(user_id, conversation_id).map_err(value_error)
+    }
+
     #[pymodule]
     fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
@@ -412,6 +426,8 @@ mod python {
         )?)?;
         module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
         module.add_function(wrap_pyfunction!(decode_stored_turn_image_py, module)?)?;
+        module.add_function(wrap_pyfunction!(turn_image_owner_scope_py, module)?)?;
+        module.add_function(wrap_pyfunction!(derived_rows::derive_rows, module)?)?;
         module.add_function(wrap_pyfunction!(public_execution_fields_py, module)?)?;
         module.add_function(wrap_pyfunction!(bind_accepted_capabilities_py, module)?)?;
         Ok(())

@@ -1,20 +1,16 @@
-"""Pure effect-recovery policy over request-owned ToolContractV2 documents.
-
-Entry: effect_recovery_policy. Missing/contradictory declarations reconcile;
-provider names, rendered text and equal arguments never establish idempotency.
-Dependencies: none. Policy does not grant execution or approval authority.
-"""
+"""Pure effect-recovery policy over request-owned ToolContractV2 documents (pure-Rust backed)."""
 from collections.abc import Mapping
+
+from lib.tools import _rust_bridge as _bridge
 
 
 def effect_recovery_policy(documents: Mapping, tool_name: str) -> str:
-    document = documents.get(tool_name) if isinstance(documents, Mapping) else None
-    if not isinstance(document, Mapping) or document.get('name') != tool_name:
+    if not isinstance(documents, Mapping):
         return 'reconcile'
-    policy = document.get('effectRecovery')
-    if (policy == 'read_only' and document.get('permission') == 'read'
-            and document.get('idempotency') == 'read_only'):
-        return 'read_only'
-    if policy == 'idempotent' and document.get('idempotency') == 'idempotent':
-        return 'idempotent'
-    return 'reconcile'
+    return str(
+        _bridge.call(
+            'effect_recovery_policy',
+            {'documents': dict(documents), 'tool_name': str(tool_name)},
+            sanitize=True,
+        )
+    )

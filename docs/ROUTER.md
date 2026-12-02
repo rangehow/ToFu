@@ -667,13 +667,40 @@ logical model is inherited, not the Coordinator's provider route, and models
 cannot choose models. A light Coordinator can still delegate to a different
 model by setting `workerModel` explicitly.
 
-**Current state.** `workerModel` is a server-authored key of
+**Current state.** `workerModel`, `fastWorkerModel`, `reviewerModel`, and
+`workerThinkingDepth` are server-authored keys of
 `contracts/conversation_settings_v1.json`, written only by
-`ProjectCoordinationRepository.set_worker_model` (HTTP
-`POST /api/v4/router/worker-model`) after `admit_worker_model` resolves it in
-the owner's routing document; `null` clears it. `GET
-/api/v4/router/worker-model?path=` reads it for any bound router. The owner
-sees and sets it in the browser (`frontend/src/features/router-worker-model.ts`):
+`ProjectCoordinationRepository.set_worker_policy` / `set_worker_model` (HTTP
+`POST /api/v4/router/worker-model` and `router_project(action=configure_router)`)
+after `admit_worker_model` resolves each non-null model in the owner's routing
+document (`null` clears a key). `GET /api/v4/router/worker-model?path=` reads
+all four fields for any bound router.
+
+**Worker model tiers and decoupled thinking depth (owner decision 2026-11-30).**
+Problem: Coordinators previously had one shared `workerModel` and forced every
+Worker to inherit the Coordinator's own `thinkingDepth`, causing 74.7% of
+Coordinator rounds and 79.6% of Worker rounds in production to run at
+`thinkingDepth=max` and routing routine mechanical Workers and independent
+reviewers onto the same high-cost model as complex coding Workers. Decision:
+1. `workerThinkingDepth` decouples Worker reasoning depth from the Coordinator's
+   own `thinkingDepth`: `apply_session_policy` applies the Coordinator's
+   `workerThinkingDepth` at Worker dispatch admission (`TrustedDispatch.capture`)
+   whenever the Worker conversation has no explicit `thinkingDepth` of its own,
+   while Coordinator continuations keep reading the Coordinator's own
+   `thinkingDepth`.
+2. `fastWorkerModel` and `reviewerModel` let the owner pre-authorize distinct
+   models for economical routine delegations (`delegate_project_work(tier="fast")`)
+   and independent review-loop reviewers (`review_loops._Ports.delegate`).
+   Models never choose arbitrary model IDs: `tier` is an enum (`standard`|`fast`)
+   that falls back cleanly to `workerModel` when `fastWorkerModel` is unset and
+   always escalates to `standard` on `rework_of`; reviewers use `reviewerModel`
+   and fall back to `workerModel` when unset.
+Alternative rejected: letting `delegate_project_work` accept arbitrary model
+strings (breaks R5's owner-only route admission boundary) or hardcoding model
+slugs in backend code.
+
+The owner
+sees and sets `workerModel` in the browser (`frontend/src/features/router-worker-model.ts`):
 one compact labelled select on a single row (its closed value is the current
 model, its tooltip the explanation) whose choices are the composer model
 picker's catalog and visibility policy (hidden models, chat capability,
@@ -831,10 +858,11 @@ through `dispatch_scheduled_turn(..., inject_mode='steer')`:
   sidebar entry.
 - **Periodic review.** An owner-visible keyed scheduler task (type
   `router_watchdog_review`). Its run builds the deterministic health snapshot
-  and wakes the Watchdog (`proactive`, one command id per task and minute)
-  only on a fault: a stalled lead, an open signal, an outbox item, an
-  unhealthy channel or an unreadable router. Workers making progress are not
-  a fault.
+  and wakes the Watchdog (`proactive`, one command id per task and scheduler
+  occurrence) only on a fault: a stalled lead, an open signal, an outbox item,
+  an unhealthy channel or an unreadable router. Retries of one occurrence
+  reuse that command id, so they replay the first Turn; the next cron point is
+  a new occurrence. Workers making progress are not a fault.
 - **Re-checks.** The Watchdog arms one-shot `once:` scheduler tasks for
   intermittent faults and keeps re-arming until recovery; a re-check always
   wakes it.
@@ -999,6 +1027,28 @@ new signals do not wake it either (the review will), and its next
 `watchdog_snapshot` closes its own failures. Without an enabled review every new
 signal still wakes it, so a failure cannot silence it for good. A wake lost
 after its signal committed surfaces at the next review or snapshot.
+
+**Re-check coalescing and evidence gating (2026-12-02).** Problem: over a
+measured 5.25 h window the Watchdog ran 85 Turns (16.2/h) while per-turn cost
+was already low ($0.00827): a 32-signal snapshot never changed, and each
+self-armed `watchdog_schedule_recheck` woke the model every 6-10 minutes even
+though it had judged the identical snapshot when arming the re-check. Decision:
+at most one one-shot re-check is pending per Watchdog conversation; a later
+request with a different idempotency key folds into that row and the earlier due
+time wins. Every re-check carries a digest of the review-relevant snapshot (open
+signal identities, stalled-lead/Worker/board facts, outbox states and channel
+states; volatile activity timestamps are excluded). A re-check that fires with
+the digest it was armed with ends without a model turn; a changed digest, every
+periodic review, and every new fault signal still wake. A re-check without a
+stamp (armed before this change, or stamped when storage could not be read)
+always wakes, so the gate cannot silence a fault it cannot compare. Alternatives
+rejected: a fixed minimum interval or other tuning knob (constraint 5); gating
+the periodic review (it is the regular judgment and the out-of-band heartbeat);
+waking on unchanged evidence (the defect). Specs:
+`tests/router/test_watchdog_recheck_evidence.py` (gate and 24-event replay) and
+`tests/router/test_watchdog_authority.py` (one pending row; changed evidence
+still wakes).
+
 `health_snapshot` (`snapshot.py`) is a deterministic read with no model call or
 side effect: the Global Router and a page of Project Routers (availability,
 last activity, open signal IDs, the main lane's newest Turn as `lead_turn`,
@@ -1082,6 +1132,24 @@ state, and slower to see a real stall); letting the Watchdog review, follow up
 or re-delegate Workers itself (it would hold Worker authority; waking the
 lead keeps judgment with the lead under the owner's existing grant); steering
 the notice into a busy lane (a running lead is not stalled).
+
+**Board-backlog stall detection (2026-12-01):** Problem: the Watchdog only
+inspected Workers settling after the lead's newest Turn (`_workers`), so an idle
+lead with `running_workers == 0` whose task board still held positively stalled
+`in_progress` rows (`ready_to_dispatch`, `ended`, or `delivered`) or
+`ready_to_dispatch` `pending` rows sat idle indefinitely. Decision: `_router`
+adds a bounded `board_progress` summary (read through `CoordinatorTaskProgress.read`
+with the owner's `chat`-scoped principal, capping `actionable_tasks` at the
+existing `PAGE_ROWS` bound) and marks an idle lead `stalled` when actionable board
+tasks either settled after the lead's newest Turn or remain stranded with
+`running_workers == 0` and the lead's newest settled Turn was not already a
+Watchdog `peer` notice (preventing wake storms with no time threshold or knob).
+`resume_stalled_continuation` includes `board_progress` in its audit evidence and
+names the actionable board tasks and keys in `_stall_notice`. Alternatives
+rejected: waking on `unverified`/`unknown` board rows or owner/external waits
+(false wakes on honest waits or legacy boards); waking on a timer regardless of
+the last Turn's origin (wake storms); adding a configurable threshold (constraint
+5). Verification: `tests/router/test_watchdog_authority.py`.
 
 Every periodic review that ran writes `logs/watchdog-heartbeat-<owner>.json`
 last (`heartbeat.py`, on disk, never TofuDB). The file records when the next
@@ -2001,16 +2069,23 @@ exceptions still propagate. The legacy boolean reflects a returning enqueue,
 an in-app publish, or an empty skip; it can be true when the result says
 `FAILED`.
 
-For an explicitly injected client, the current account lookup, enqueue, and
-asynchronous executor are not proven to use the same authority. This diagnostic
-change does not fix that scope mismatch, an account-rebinding race, possible
-unknown-result resends, scheduler success accounting, or a delivery-confirmed
-watermark; `last_run` is not such a watermark.
+The command-chat lookup and the outbox admission use the same owner-scoped
+store configuration, including an explicitly injected client. Admission also
+refuses a target that is no longer the account's command chat in the snapshot
+it reads (`enqueue(..., require_command_chat=True)`), so a rebind between the
+lookup and admission cannot reroute the digest through a non-command-thread
+policy to the superseded thread. A rebind after that snapshot leaves the
+already-recorded item under the ordinary outbox rules; whether such a queued
+item should stop or continue is the owner's pending decision, not this path's.
+The asynchronous executor remains a separate process and authority boundary:
+possible unknown-result resends, scheduler success accounting, and a
+delivery-confirmed watermark are still open; `last_run` is not such a
+watermark.
 
 **Digest message.** `assemble_digest` writes its own copy in the owner's UI
-language: the `uiLang` recorded on the owner's most recently updated
-conversation — the same value every UI turn carries — defaulting to the UI
-manifest's default. Fault-kind titles come from the shipped UI catalogs
+language: the owner's last confirmed language mirror, defaulting to the UI
+manifest's default only when that mirror is absent. Fault-kind titles come
+from the shipped UI catalogs
 (`err.k.<kind>.title`), so the producer key and the kind enum never reach the
 owner. Each section names concrete subjects: counts, projects, conversation
 ids, and first-seen or due times. Embedded owner- and agent-authored text
@@ -2021,7 +2096,7 @@ not sent; there is no filler for a quiet day.
 printed the producer key (`turn`), the kind enum (`worker_lost`), one raw
 English detail cut at 120 characters, and only a conversation count, so the
 owner could not tell which work stalled. **Decision:** the seven-language
-catalog above plus the durable `uiLang` record, and fault lines grouped by
+catalog above plus the confirmed owner language mirror, and fault lines grouped by
 the interface's own kind title with every affected role and conversation id.
 **Alternatives rejected:** translating the assembled text through a model
 request (the digest must stay zero-model, and translation can mangle ids and
@@ -2401,6 +2476,39 @@ recording per lane, ordinal and actor, the ask-time decision and its race,
 permanence, failed writes, and the memo cases (a randomized full-walk parity
 check, read-once and resume-below-floor).
 
+**Digest language mirror.** The browser i18n owner remains the only UI language
+picker. Background digests cannot read a browser's `localStorage`, and a
+conversation's composer-derived `uiLang` is not the owner's current choice.
+The authenticated owner therefore has a durable, manifest-validated mirror
+(`lib/ui_language_settings.py`; `GET`/`POST`/`PUT` on
+`/api/v4/users/me/ui-language`). A page initializes it with the current UI value
+only when the mirror is absent. Subsequent explicit selections use a revision
+CAS; an equal-value selection advances the revision too, fencing an earlier
+request whose acknowledgement was lost. A page serializes and coalesces its
+choices, and across devices the order of successful server commits wins. The
+expected owner is a session-change fence, not an authority: the request
+principal and existing `conversations` scope authorize every operation.
+
+A newly assembled digest reads that owner's confirmed mirror exactly once;
+its existing in-flight assembly keeps its language snapshot. With no mirror it
+uses the UI manifest default. A storage read failure is not absence: that digest
+run sends nothing on any channel and records `language_unavailable` (with the
+storage code) in its durable scheduler result, so the skipped send and its
+reason stay visible instead of guessing a fallback language. If a mirror write
+fails, the browser keeps its local selection and visibly marks language synchronization
+as failed; background work continues using the last confirmed mirror. If startup
+finds a different existing mirror, it leaves both values untouched; a user
+retry explicitly commits the browser's current choice using the same CAS.
+Seven manifest languages cover the digest's own static portfolio labels and
+known structured deferral templates. Unknown or inconsistent detail and all
+user-authored titles, reasons, values and exception text remain unchanged; the
+promised amount is not a probability-weighted expectation. This mirror changes
+neither ownership, authorization, recipients, scheduling nor replay policy, and
+never rewrites an already assembled or historical digest. Alternatives rejected:
+using the newest active conversation (its setting can be stale), a request
+cookie (not available to a background task), and overwriting a confirmed mirror
+on every page load (an older device could silently win).
+
 ### R11. Owner-action inventory and `owner_settings` (owner decision 2026-11-09)
 
 **Problem:** 「…就反正人能干的事情，总负责人都要能干」 (coordinator-1a390889…, Turn
@@ -2633,8 +2741,11 @@ project.
 The writes need the owner's grant (R9, one switch now covering this scope too),
 the owner's trigger and a `reason`; each takes an `idempotency_key` and one key
 applies once (a retry reads the state back instead of acting again, and an
-interrupted action is named as such). `configure_router` ensures the Router and
-then writes its conversation's settings through the composer's resolver over
+interrupted action is named as such). The key is bound to its target: a retry
+repeats the original target, and the same key naming a different target is
+refused (`owner_delegation_idempotency_conflict`) before any effect.
+`configure_router` ensures the Router and then writes its conversation's settings
+through the composer's resolver over
 every current choice plus the change — so an unnamed setting keeps its value —
 and its Worker model through `set_worker_model`, the backend of
 `/api/v4/router/worker-model`. Both are the exact UI write paths; only

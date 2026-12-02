@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -309,9 +309,7 @@ fn drain_overlay_in_background(
 /// page traversal/encoding runs between them with only an immutable pin.
 fn merge_overlay_outside_authority(database: &Arc<Mutex<AuthorityDatabase>>) -> io::Result<bool> {
     let prepared = {
-        let guard = database
-            .lock()
-            .map_err(|_| io::Error::other("maintenance authority mutex is poisoned"))?;
+        let guard = crate::authority_admission::lock_authority_notifying(database)?;
         let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.capture");
         guard.prepare_entity_overlay_merge()?
     };
@@ -319,9 +317,7 @@ fn merge_overlay_outside_authority(database: &Arc<Mutex<AuthorityDatabase>>) -> 
         return Ok(false);
     };
     let encoded = prepared.encode()?;
-    let mut guard = database
-        .lock()
-        .map_err(|_| io::Error::other("maintenance authority mutex is poisoned"))?;
+    let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
     let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.publish");
     guard.finish_entity_overlay_merge(encoded)
 }
@@ -590,6 +586,10 @@ impl MaintenanceScheduler {
         MaintenanceObserver {
             shared: Arc::clone(&self.shared),
         }
+    }
+
+    pub(crate) fn signal_stop(&self) {
+        let _ = request_stop(&self.shared);
     }
 
     pub fn stop_and_join(&self) -> io::Result<MaintenanceMetrics> {
@@ -884,7 +884,7 @@ fn run_overlay_drain(
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             let started = Instant::now();
-            let outcome = match database.lock() {
+            let outcome = match crate::authority_admission::lock_authority_notifying(database) {
                 Ok(guard) => retire_history_slice(
                     database,
                     guard,
@@ -1346,13 +1346,13 @@ fn run_tombstone_compaction(
 /// continues with its other work under the same hold.
 fn retire_history_slice<'a>(
     database_arc: &'a Arc<Mutex<AuthorityDatabase>>,
-    mut database: MutexGuard<'a, AuthorityDatabase>,
+    mut database: crate::authority_admission::NotifyingAuthorityGuard<'a>,
     round_hold: crate::authority_watch::AuthorityHoldTimer<'static>,
     history_retained_segments: usize,
 ) -> Result<
     RoundOutcome,
     (
-        MutexGuard<'a, AuthorityDatabase>,
+        crate::authority_admission::NotifyingAuthorityGuard<'a>,
         crate::authority_watch::AuthorityHoldTimer<'static>,
     ),
 > {
@@ -1363,14 +1363,15 @@ fn retire_history_slice<'a>(
             let outcome = crate::engine::encode_history_compaction(&prepared);
             // The reserved physical lane must complete even when foreground
             // traffic remains hot. Only metadata publication needs this hold.
-            let mut database = match database_arc.lock() {
-                Ok(database) => database,
-                Err(_) => {
-                    return Ok(RoundOutcome::Terminal(io::Error::other(
-                        "maintenance authority mutex is poisoned",
-                    )))
-                }
-            };
+            let mut database =
+                match crate::authority_admission::lock_authority_notifying(database_arc) {
+                    Ok(database) => database,
+                    Err(_) => {
+                        return Ok(RoundOutcome::Terminal(io::Error::other(
+                            "maintenance authority mutex is poisoned",
+                        )))
+                    }
+                };
             let _hold = crate::authority_watch::AuthorityHoldTimer::probe("history.install");
             Ok(
                 match database.finish_history_compaction(prepared, outcome) {
@@ -1398,9 +1399,9 @@ fn run_round(
     // is almost always held a fresh try_lock almost never wins, so retrying
     // with it starved every lane below (2026-11-11: 660 of 671 rounds).
     let acquired = if wait_for_authority {
-        database.lock().ok()
+        crate::authority_admission::lock_authority_notifying(database).ok()
     } else {
-        match database.try_lock() {
+        match crate::authority_admission::try_lock_authority_notifying(database) {
             Ok(database) => Some(database),
             Err(TryLockError::WouldBlock) => return RoundOutcome::ForegroundBusy,
             Err(TryLockError::Poisoned(_)) => None,
@@ -1427,7 +1428,8 @@ fn run_round(
                 Ok(encoded) => encoded,
                 Err(error) => return round_engine_error(error),
             };
-            let mut guard = match database_arc.lock() {
+            let mut guard = match crate::authority_admission::lock_authority_notifying(database_arc)
+            {
                 Ok(guard) => guard,
                 Err(_) => {
                     return RoundOutcome::Terminal(io::Error::other(
@@ -1469,7 +1471,8 @@ fn run_round(
         RoundOutcome::NoWork => {}
         outcome => return outcome,
     }
-    let mut database = match database_arc.try_lock() {
+    let mut database = match crate::authority_admission::try_lock_authority_notifying(database_arc)
+    {
         Ok(database) => database,
         Err(TryLockError::WouldBlock) => return RoundOutcome::ForegroundBusy,
         Err(TryLockError::Poisoned(_)) => {
@@ -1494,22 +1497,25 @@ fn run_round(
             drop(round_hold);
             drop(database);
             let outcome = crate::engine::publish_prepared_pack_adoption(&mut prepared);
-            let mut database = match database_arc.try_lock() {
-                Ok(database) => database,
-                Err(TryLockError::WouldBlock) => match database_arc.lock() {
+            let mut database =
+                match crate::authority_admission::try_lock_authority_notifying(database_arc) {
                     Ok(database) => database,
-                    Err(_) => {
+                    Err(TryLockError::WouldBlock) => {
+                        match crate::authority_admission::lock_authority_notifying(database_arc) {
+                            Ok(database) => database,
+                            Err(_) => {
+                                return RoundOutcome::Terminal(io::Error::other(
+                                    "maintenance authority mutex is poisoned",
+                                ))
+                            }
+                        }
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
                         return RoundOutcome::Terminal(io::Error::other(
                             "maintenance authority mutex is poisoned",
                         ))
                     }
-                },
-                Err(TryLockError::Poisoned(_)) => {
-                    return RoundOutcome::Terminal(io::Error::other(
-                        "maintenance authority mutex is poisoned",
-                    ))
-                }
-            };
+                };
             let _hold = crate::authority_watch::AuthorityHoldTimer::probe("pack.install");
             match database.finish_pack_adoption(prepared, outcome) {
                 Ok(true) => RoundOutcome::PayloadPackPublished,

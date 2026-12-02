@@ -803,13 +803,27 @@ it('replaces request-scoped receipts, clears stale evidence during reads, and re
     finish(state('b', 'worker-b')); await waiting;
     expect(f.canvas.querySelector('[data-assignment-id="assignment-a"]')).toBeNull();
     expect(f.canvas.querySelector('[data-assignment-id="assignment-b"]')).not.toBeNull();
-    f.canvas.querySelector<HTMLButtonElement>('.coordinator-progress-live-receipt button')!.click();
+    f.canvas.querySelector<HTMLButtonElement>('.coordinator-progress-workers button')!.click();
     expect(f.ports.navigate).toHaveBeenCalledWith('worker-b');
     vi.mocked(f.ports.progress!.read).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const retired = f.surface.refresh(true);
     f.conversation('worker-b'); await f.surface.refresh();
     finish(state('late', 'worker-late')); await retired;
     expect(f.canvas.querySelector('[data-assignment-id]')).toBeNull();
+  } finally { f.surface.destroy(); }
+});
+
+it('passes per-task progress evidence to the board card', async () => {
+  const f = fixture('canvas');
+  const key = 'a'.repeat(32);
+  vi.mocked(f.ports.progress!.read).mockResolvedValue({ ...progressState(), taskKeys: ['b'.repeat(32), key],
+    progressEvidence: [{ taskKey: key, status: 'in_progress', phase: 'active', assignmentId: 'assignment',
+      conversationId: 'worker', source: 'active_dispatch' }] });
+  try {
+    await f.surface.refresh();
+    expect(f.canvas.querySelector('[data-assignment-id="assignment"]')).not.toBeNull();
+    expect(f.canvas.querySelector('.coordinator-progress-workers > summary')?.textContent)
+      .toBe('projectCoordination.graph.status.running');
   } finally { f.surface.destroy(); }
 });
 
@@ -828,7 +842,7 @@ it.each(['network', 'timeout'])('retires receipts without losing confirmed bindi
     expect(f.canvas.querySelector('[data-assignment-id]')).toBeNull();
     expect(f.canvas.querySelector('.coordination-read-error')).toBeNull();
     expect(f.canvas.querySelector('.coordinator-progress')).not.toBeNull();
-    expect(f.canvas.querySelectorAll('.coordinator-progress-live-receipt')).toHaveLength(0);
+    expect(f.canvas.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
     expect(f.canvas.textContent).toContain('projectCoordination.graph.assignmentsUnavailable');
     expect(f.surface.recover()).toBe(true);
     await vi.waitFor(() => expect(f.canvas.querySelector('[data-assignment-id]')).not.toBeNull());
@@ -1000,4 +1014,29 @@ it('publishes the authorized Coordinator identity while report metadata is still
     finishReport(reportState()); await flight;
     expect(f.surface.coordinatorId()).toBe('leader');
   } finally { f.surface.destroy(); finishReport?.(reportState()); }
+});
+
+it('surfaces stalled in_progress counts in the sidebar headline when progressEvidence proves tasks stalled', async () => {
+  const f = fixture('sidebar');
+  const KEY_1 = '1'.repeat(32), KEY_2 = '2'.repeat(32);
+  const stalledBoard: CoordinatorProgressBoard = {
+    revision: 5, updatedAt: Date.UTC(2026, 10, 2, 9, 0), summary: 'One running, one stalled.',
+    tasks: [
+      { title: 'Running work', status: 'in_progress' },
+      { title: 'Dead worker row', status: 'in_progress' },
+    ],
+  };
+  vi.mocked(f.ports.progress!.read).mockResolvedValue({
+    projectPath: '/project', conversationId: 'leader', bindingRevision: 4, board: stalledBoard,
+    taskKeys: [KEY_1, KEY_2],
+    progressEvidence: [
+      { taskKey: KEY_1, status: 'in_progress', phase: 'active', assignmentId: 'a1', conversationId: 'w1' },
+      { taskKey: KEY_2, status: 'in_progress', phase: 'ended', assignmentId: 'a2', conversationId: 'w2' },
+    ],
+  });
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent)
+      .toBe('coordinatorProgress.sidebar.active · coordinatorProgress.sidebar.stalled');
+  } finally { f.surface.destroy(); }
 });

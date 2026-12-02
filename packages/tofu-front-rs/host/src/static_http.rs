@@ -1,0 +1,883 @@
+//! Conditional (`ETag`, `Last-Modified`, `If-None-Match`, `If-Modified-Since`)
+//! and byte-range (`Accept-Ranges`, `Range`, `If-Range`, `206`, `416`) static
+//! HTTP semantics matching `lib/static_serving.py` and RFC 9110.
+//!
+//! Responsibility: deterministic validator computation (`"<mtime>-<size>-<adler32>"`),
+//! IMF-fixdate formatting/parsing, single byte-range resolution, and streaming
+//! file reads so `HEAD`, `304`, `416`, and narrow `206` slices never allocate
+//! the whole file in memory.
+
+use bytes::Bytes;
+use http::header::{
+    HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
+    RANGE,
+};
+use http::{HeaderMap, Method, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use std::io::{ErrorKind, SeekFrom};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+use crate::{BoxBody, BoxError};
+
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Incremental Adler-32 matching Python's `zlib.adler32(data) & 0xFFFFFFFF`.
+pub fn adler32_update(state: (u32, u32), data: &[u8]) -> (u32, u32) {
+    const MOD_ADLER: u32 = 65_521;
+    let (mut a, mut b) = state;
+    // 5552 is the largest block that cannot overflow u32 before modulo.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
+    }
+    (a, b)
+}
+
+pub fn adler32_finish(state: (u32, u32)) -> u32 {
+    (state.1 << 16) | state.0
+}
+
+pub fn adler32(data: &[u8]) -> u32 {
+    adler32_finish(adler32_update((1, 0), data))
+}
+
+/// Strong quoted ETag matching `lib/static_serving.py`:
+/// `"<int(mtime)>-<size>-<adler32>"`.
+pub fn format_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
+    format!("\"{mtime_secs}-{size}-{checksum}\"")
+}
+
+/// Convert `SystemTime` to whole Unix seconds (matching `int(stat.st_mtime)`).
+pub fn system_time_to_unix_secs(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(error) => {
+            let duration = error.duration();
+            let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+            if duration.subsec_nanos() > 0 {
+                -secs - 1
+            } else {
+                -secs
+            }
+        }
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    // Reject impossible calendar dates like Feb 30 by round-tripping.
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days)
+}
+
+/// Format Unix seconds as an RFC 9110 §5.6.7 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`).
+pub fn format_http_date(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // 1970-01-01 was Thursday (index 4).
+    let wday = (days + 4).rem_euclid(7) as usize;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[wday],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
+fn parse_month(token: &str) -> Option<u32> {
+    MONTHS
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(token))
+        .map(|index| (index + 1) as u32)
+}
+
+fn parse_hms(token: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = token.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let s: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s.min(59)))
+}
+
+/// Parse an RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, or asctime).
+pub fn parse_http_date(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    if let Some((_day_name, rest)) = text.split_once(',') {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 5 && parts[4].eq_ignore_ascii_case("GMT") {
+            // IMF-fixdate: "06 Nov 1994 08:49:37 GMT"
+            let day: u32 = parts[0].parse().ok()?;
+            let month = parse_month(parts[1])?;
+            let year: i64 = parts[2].parse().ok()?;
+            let (hour, minute, second) = parse_hms(parts[3])?;
+            let days = days_from_civil(year, month, day)?;
+            return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+        }
+        if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
+            // Obsolete RFC 850: "06-Nov-94 08:49:37 GMT"
+            let mut date_parts = parts[0].split('-');
+            let day: u32 = date_parts.next()?.parse().ok()?;
+            let month = parse_month(date_parts.next()?)?;
+            let yy: i64 = date_parts.next()?.parse().ok()?;
+            if date_parts.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (hour, minute, second) = parse_hms(parts[1])?;
+            let days = days_from_civil(year, month, day)?;
+            return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+        }
+        return None;
+    }
+    // ANSI C asctime(): "Sun Nov  6 08:49:37 1994"
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() == 5 {
+        let month = parse_month(parts[1])?;
+        let day: u32 = parts[2].parse().ok()?;
+        let (hour, minute, second) = parse_hms(parts[3])?;
+        let year: i64 = parts[4].parse().ok()?;
+        let days = days_from_civil(year, month, day)?;
+        return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+    }
+    None
+}
+
+fn weak_opaque_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim();
+    let stripped = tag.strip_prefix("W/").unwrap_or(tag);
+    if stripped.len() >= 2 && stripped.starts_with('"') && stripped.ends_with('"') {
+        Some(stripped)
+    } else {
+        None
+    }
+}
+
+/// Split an `If-None-Match` header value on commas outside quoted strings.
+fn split_etag_list(header: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let bytes = header.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                result.push(header[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    result.push(header[start..].trim());
+    result
+}
+
+/// RFC 9110 §13.1.2 weak entity-tag comparison for `If-None-Match`.
+pub fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(target) = weak_opaque_tag(etag) else {
+        return false;
+    };
+    for value in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for item in split_etag_list(raw) {
+            if item == "*" {
+                return true;
+            }
+            if weak_opaque_tag(item).is_some_and(|candidate| candidate == target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// RFC 9110 §13.1.3 `If-Modified-Since` check (ignored when `If-None-Match` is present).
+pub fn if_modified_since_not_modified(headers: &HeaderMap, mtime_secs: i64) -> bool {
+    let Some(raw) = headers
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    parse_http_date(raw).is_some_and(|since_secs| mtime_secs <= since_secs)
+}
+
+/// RFC 9110 §13.1.5 and `lib/static_serving.py:if_range_allows`.
+///
+/// Strong comparison only for ETags (weak `W/` ETags never match `If-Range`),
+/// and `mtime_secs <= date_secs` for HTTP-dates. Malformed values fail closed
+/// to serving the full `200 OK` representation.
+pub fn if_range_allows(headers: &HeaderMap, etag: &str, mtime_secs: i64) -> bool {
+    let Some(value) = headers.get(IF_RANGE) else {
+        return true;
+    };
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        return trimmed == etag;
+    }
+    parse_http_date(trimmed).is_some_and(|date_secs| mtime_secs <= date_secs)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeOutcome {
+    /// No `Range` header, non-`bytes` unit, multi-range, or syntactically invalid spec:
+    /// serve the full `200 OK` representation.
+    Ignore,
+    /// Single satisfiable inclusive byte range `[start, end]`.
+    Satisfiable { start: u64, end: u64 },
+    /// Syntactically valid single byte range that cannot be satisfied for `total`:
+    /// return `416 Range Not Satisfiable`.
+    Unsatisfiable,
+}
+
+fn parse_ascii_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Parse a single `Range: bytes=...` header matching `lib/static_serving.py`
+/// and RFC 9110 §14.1.2.
+pub fn parse_single_byte_range(raw: &str, total: u64) -> RangeOutcome {
+    let trimmed = raw.trim();
+    let Some((unit, spec)) = trimmed.split_once('=') else {
+        return RangeOutcome::Ignore;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return RangeOutcome::Ignore;
+    }
+    let spec = spec.trim();
+    // Multi-range requests fall back to full 200 (mirrors lib/static_serving.py).
+    if spec.contains(',') {
+        return RangeOutcome::Ignore;
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return RangeOutcome::Ignore;
+    };
+    let start_str = start_raw.trim();
+    let end_str = end_raw.trim();
+    match (start_str.is_empty(), end_str.is_empty()) {
+        (true, true) => RangeOutcome::Ignore,
+        (true, false) => {
+            // Suffix range: bytes=-<suffix>
+            let Some(suffix) = parse_ascii_u64(end_str) else {
+                return RangeOutcome::Ignore;
+            };
+            if suffix == 0 || total == 0 {
+                return RangeOutcome::Unsatisfiable;
+            }
+            let start = total.saturating_sub(suffix);
+            RangeOutcome::Satisfiable {
+                start,
+                end: total - 1,
+            }
+        }
+        (false, true) => {
+            // Open-ended range: bytes=<start>-
+            let Some(start) = parse_ascii_u64(start_str) else {
+                return RangeOutcome::Ignore;
+            };
+            if total == 0 || start >= total {
+                return RangeOutcome::Unsatisfiable;
+            }
+            RangeOutcome::Satisfiable {
+                start,
+                end: total - 1,
+            }
+        }
+        (false, false) => {
+            // Bounded range: bytes=<start>-<end>
+            let (Some(start), Some(end)) = (parse_ascii_u64(start_str), parse_ascii_u64(end_str))
+            else {
+                return RangeOutcome::Ignore;
+            };
+            if start > end {
+                return RangeOutcome::Ignore;
+            }
+            if total == 0 || start >= total {
+                return RangeOutcome::Unsatisfiable;
+            }
+            RangeOutcome::Satisfiable {
+                start,
+                end: end.min(total - 1),
+            }
+        }
+    }
+}
+
+pub struct StaticOptions {
+    pub content_type: Option<HeaderValue>,
+    pub cache_control: &'static str,
+    pub is_font: bool,
+    pub advertise_accept_ranges: bool,
+}
+
+/// Serve one disk file with `ETag`, `Last-Modified`, conditional `304`, and
+/// single byte-range `206` / `416` parity.
+pub async fn serve_file_result(
+    method: &Method,
+    request_headers: &HeaderMap,
+    file: &Path,
+    options: StaticOptions,
+) -> Result<Response<BoxBody>, StatusCode> {
+    let mut handle = match tokio::fs::File::open(file).await {
+        Ok(file) => file,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let meta = match handle.metadata().await {
+        Ok(meta) => meta,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let total = meta.len();
+    let mtime_secs = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
+    let last_modified = format_http_date(mtime_secs);
+
+    let has_conditional = request_headers.contains_key(IF_NONE_MATCH)
+        || request_headers.contains_key(IF_MODIFIED_SINCE);
+    let has_range = request_headers.contains_key(RANGE);
+
+    // For HEAD, conditional checks, or range requests, stream-hash the file in
+    // fixed 64 KiB chunks so 304/416/HEAD/small-206 never allocate the whole file.
+    let (checksum, preloaded_body) = if *method == Method::HEAD || has_conditional || has_range {
+        let mut state = (1u32, 0u32);
+        let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+        loop {
+            let read = match handle.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            };
+            if read == 0 {
+                break;
+            }
+            state = adler32_update(state, &buf[..read]);
+        }
+        (adler32_finish(state), None)
+    } else {
+        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        if handle.read_to_end(&mut data).await.is_err() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let checksum = adler32(&data);
+        (checksum, Some(Bytes::from(data)))
+    };
+
+    let etag = format_etag(mtime_secs, total, checksum);
+
+    // Conditional evaluation (RFC 9110 §13.2.2): If-None-Match supersedes If-Modified-Since.
+    if request_headers.contains_key(IF_NONE_MATCH) {
+        if if_none_match_matches(request_headers, &etag) {
+            return Ok(not_modified_response(&etag, &last_modified, &options));
+        }
+    } else if !has_range && if_modified_since_not_modified(request_headers, mtime_secs) {
+        return Ok(not_modified_response(&etag, &last_modified, &options));
+    }
+
+    // Single byte-range evaluation (RFC 9110 §14.1 & lib/static_serving.py).
+    if let Some(range_raw) = request_headers
+        .get(RANGE)
+        .and_then(|value| value.to_str().ok())
+    {
+        if if_range_allows(request_headers, &etag, mtime_secs) {
+            match parse_single_byte_range(range_raw, total) {
+                RangeOutcome::Unsatisfiable => {
+                    return Ok(range_not_satisfiable_response(total));
+                }
+                RangeOutcome::Satisfiable { start, end } => {
+                    let slice_len = end - start + 1;
+                    let body = if *method == Method::HEAD {
+                        Bytes::new()
+                    } else {
+                        if handle.seek(SeekFrom::Start(start)).await.is_err() {
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                        let mut slice = Vec::with_capacity(usize::try_from(slice_len).unwrap_or(0));
+                        if handle
+                            .take(slice_len)
+                            .read_to_end(&mut slice)
+                            .await
+                            .is_err()
+                        {
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                        if slice.len() as u64 != slice_len {
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                        Bytes::from(slice)
+                    };
+                    return Ok(partial_content_response(
+                        body,
+                        start,
+                        end,
+                        total,
+                        &etag,
+                        &last_modified,
+                        &options,
+                    ));
+                }
+                RangeOutcome::Ignore => {}
+            }
+        }
+    }
+
+    // Full 200 OK response.
+    let body = if *method == Method::HEAD {
+        Bytes::new()
+    } else if let Some(bytes) = preloaded_body {
+        bytes
+    } else {
+        if handle.seek(SeekFrom::Start(0)).await.is_err() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        if handle.read_to_end(&mut data).await.is_err() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Bytes::from(data)
+    };
+
+    Ok(ok_response(body, total, &etag, &last_modified, &options))
+}
+
+/// Serve in-memory static bytes (e.g., embedded favicon SVG) with deterministic
+/// `ETag` and `If-None-Match` -> `304` support.
+pub fn serve_bytes(
+    method: &Method,
+    request_headers: &HeaderMap,
+    bytes: Bytes,
+    options: StaticOptions,
+) -> Response<BoxBody> {
+    let total = bytes.len() as u64;
+    let etag = format_etag(0, total, adler32(&bytes));
+    if request_headers.contains_key(IF_NONE_MATCH) && if_none_match_matches(request_headers, &etag)
+    {
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            response.headers_mut().insert(ETAG, value);
+        }
+        response.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(options.cache_control),
+        );
+        if options.is_font {
+            response
+                .headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        }
+        return response;
+    }
+
+    let body = if *method == Method::HEAD {
+        Bytes::new()
+    } else {
+        bytes
+    };
+    let mut response = Response::new(full_body(body));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    if let Some(content_type_header) = options.content_type {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type_header);
+    }
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(options.cache_control),
+    );
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        response.headers_mut().insert(ETAG, value);
+    }
+    if options.advertise_accept_ranges {
+        response
+            .headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if options.is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+fn ok_response(
+    body: Bytes,
+    total: u64,
+    etag: &str,
+    last_modified: &str,
+    options: &StaticOptions,
+) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(body));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    if let Some(content_type_header) = &options.content_type {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type_header.clone());
+    }
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(options.cache_control),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(ETAG, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(last_modified) {
+        response.headers_mut().insert(LAST_MODIFIED, value);
+    }
+    if options.advertise_accept_ranges {
+        response
+            .headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if options.is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+fn not_modified_response(
+    etag: &str,
+    last_modified: &str,
+    options: &StaticOptions,
+) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(options.cache_control),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(ETAG, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(last_modified) {
+        response.headers_mut().insert(LAST_MODIFIED, value);
+    }
+    if options.advertise_accept_ranges {
+        response
+            .headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if options.is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+fn partial_content_response(
+    body: Bytes,
+    start: u64,
+    end: u64,
+    total: u64,
+    etag: &str,
+    last_modified: &str,
+    options: &StaticOptions,
+) -> Response<BoxBody> {
+    let slice_len = end - start + 1;
+    let mut response = Response::new(full_body(body));
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(slice_len));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
+    }
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(content_type_header) = &options.content_type {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type_header.clone());
+    }
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(options.cache_control),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(ETAG, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(last_modified) {
+        response.headers_mut().insert(LAST_MODIFIED, value);
+    }
+    if options.is_font {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    response
+}
+
+/// 416 Range Not Satisfiable with `Content-Range: bytes */<total>` and
+/// `Cache-Control: no-store` (errors are never cached or retyped as JS/CSS).
+fn range_not_satisfiable_response(total: u64) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(0usize));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
+    }
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes)
+        .map_err(|never| -> BoxError { match never {} })
+        .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adler32_matches_python_zlib() {
+        assert_eq!(adler32(b""), 1);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        assert_eq!(adler32(b"hello world"), 0x1A0B_045D);
+        // Streaming chunked update matches one-shot.
+        let large = vec![b'A'; 20_000];
+        let mut state = (1, 0);
+        for chunk in large.chunks(137) {
+            state = adler32_update(state, chunk);
+        }
+        assert_eq!(adler32_finish(state), adler32(&large));
+    }
+
+    #[test]
+    fn http_date_round_trips_all_rfc9110_formats() {
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(
+            format_http_date(784_111_777),
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+        assert_eq!(
+            format_http_date(1_796_137_853),
+            "Tue, 01 Dec 2026 15:10:53 GMT"
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Thu, 30 Feb 2026 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("not a date"), None);
+    }
+
+    #[test]
+    fn if_none_match_handles_strong_weak_lists_and_wildcard() {
+        let etag = format_etag(1_700_000_000, 12, 999);
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("W/{etag}")).unwrap(),
+        );
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("\"other\", W/{etag}, \"third\"")).unwrap(),
+        );
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("\"different\""));
+        assert!(!if_none_match_matches(&headers, &etag));
+
+        // Unquoted malformed tag does not match.
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("1700000000-12-999"));
+        assert!(!if_none_match_matches(&headers, &etag));
+    }
+
+    #[test]
+    fn if_range_enforces_strong_etag_and_date_semantics() {
+        let etag = format_etag(1_700_000_000, 100, 42);
+        assert!(if_range_allows(&HeaderMap::new(), &etag, 1_700_000_000));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_RANGE, HeaderValue::from_str(&etag).unwrap());
+        assert!(if_range_allows(&headers, &etag, 1_700_000_000));
+
+        // Weak ETag MUST NOT match If-Range (RFC 9110 §13.1.5).
+        headers.insert(
+            IF_RANGE,
+            HeaderValue::from_str(&format!("W/{etag}")).unwrap(),
+        );
+        assert!(!if_range_allows(&headers, &etag, 1_700_000_000));
+
+        headers.insert(IF_RANGE, HeaderValue::from_static("\"wrong\""));
+        assert!(!if_range_allows(&headers, &etag, 1_700_000_000));
+
+        let same_date = format_http_date(1_700_000_000);
+        headers.insert(IF_RANGE, HeaderValue::from_str(&same_date).unwrap());
+        assert!(if_range_allows(&headers, &etag, 1_700_000_000));
+
+        let older_date = format_http_date(1_699_999_999);
+        headers.insert(IF_RANGE, HeaderValue::from_str(&older_date).unwrap());
+        assert!(!if_range_allows(&headers, &etag, 1_700_000_000));
+
+        headers.insert(IF_RANGE, HeaderValue::from_static("garbage"));
+        assert!(!if_range_allows(&headers, &etag, 1_700_000_000));
+    }
+
+    #[test]
+    fn single_byte_range_parsing_covers_bounded_open_suffix_and_errors() {
+        assert_eq!(
+            parse_single_byte_range("bytes=0-4", 10),
+            RangeOutcome::Satisfiable { start: 0, end: 4 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=5-99", 10),
+            RangeOutcome::Satisfiable { start: 5, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=6-", 10),
+            RangeOutcome::Satisfiable { start: 6, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-4", 10),
+            RangeOutcome::Satisfiable { start: 6, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-50", 10),
+            RangeOutcome::Satisfiable { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=10-12", 10),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=10-", 10),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-0", 10),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-0", 0),
+            RangeOutcome::Unsatisfiable
+        );
+        // Invalid syntax or multi-range -> Ignore (serve 200).
+        assert_eq!(
+            parse_single_byte_range("bytes=5-2", 10),
+            RangeOutcome::Ignore
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-1, 3-4", 10),
+            RangeOutcome::Ignore
+        );
+        assert_eq!(
+            parse_single_byte_range("items=0-4", 10),
+            RangeOutcome::Ignore
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=abc", 10),
+            RangeOutcome::Ignore
+        );
+        assert_eq!(parse_single_byte_range("bytes=-", 10), RangeOutcome::Ignore);
+    }
+}

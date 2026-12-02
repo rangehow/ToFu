@@ -1,16 +1,14 @@
 """Private Codex outbound resolution for one immutable account generation."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-import hashlib
 import secrets
-from urllib.parse import urlsplit
 
+from lib.agent_core.storage_errors import StorageError
 from lib.llm.llm_errors import SubscriptionCredentialUnavailableError
 from lib.model_routing.domain import ModelRoutingError
 from lib.model_routing.repository import ModelRoutingRepository
+from lib.oauth._rust_bridge import call as call_rust
 from lib.oauth.accounts import SubscriptionAccounts
-from lib.agent_core.storage_errors import StorageError
-
 
 _scope = ContextVar('issued_codex_account', default=None)
 
@@ -35,9 +33,9 @@ def current_account_dispatch():
 
 
 def require_codex_destination(endpoint):
-    parsed = urlsplit(endpoint)
-    if (parsed.scheme != 'https' or parsed.netloc not in {'chatgpt.com', 'chatgpt.com:443'}
-            or parsed.path != '/backend-api/codex/responses' or parsed.query or parsed.fragment):
+    if not isinstance(endpoint, str) or not call_rust(
+        'validate_codex_destination', {'endpoint': endpoint}
+    ):
         raise _unavailable()
 
 
@@ -61,7 +59,6 @@ def reject_bound_account(scoped):
         except StorageError as error:
             if error.code != 'database_conflict':
                 raise
-    # Do not report a successful rejection write on sustained contention.
     raise ModelRoutingError('Subscription rejection could not be recorded', kind='model_routing_revision_conflict')
 
 
@@ -73,7 +70,7 @@ def revalidate_codex_account(binding, repository):
 
 
 def resolve_codex_account_snapshot(binding, *, repository=None):
-    from lib.oauth.codex import _access_snapshot
+    from lib.oauth.codex import _access_snapshot, account_fingerprint
 
     try:
         account = SubscriptionAccounts(repository if repository is not None else ModelRoutingRepository())
@@ -81,7 +78,7 @@ def resolve_codex_account_snapshot(binding, *, repository=None):
         snapshot = _access_snapshot(token)
         if snapshot is None or not snapshot.bearer_account_id or snapshot.account_id != snapshot.bearer_account_id:
             raise ValueError('Invalid Codex account credential')
-        subject = hashlib.sha256(snapshot.bearer_account_id.encode()).hexdigest()
+        subject = account_fingerprint(snapshot.bearer_account_id)
         if not secrets.compare_digest(subject, account.revalidate(binding)):
             raise ValueError('Invalid Codex account credential')
         return snapshot

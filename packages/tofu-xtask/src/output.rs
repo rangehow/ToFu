@@ -6,15 +6,32 @@
 //! (that selects the crate's toolchain override and any `rustfmt.toml`) with
 //! the edition its `Cargo.toml` declares.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub struct Output {
-    /// Repository-relative path.
-    pub path: &'static str,
+    /// Repository-relative (or explicit override) path.
+    pub path: Cow<'static, str>,
     pub text: String,
+}
+
+impl Output {
+    pub fn borrowed(path: &'static str, text: String) -> Self {
+        Self {
+            path: Cow::Borrowed(path),
+            text,
+        }
+    }
+
+    pub fn owned(path: String, text: String) -> Self {
+        Self {
+            path: Cow::Owned(path),
+            text,
+        }
+    }
 }
 
 pub fn rustfmt(root: &Path, relative: &str, source: String) -> Result<String, String> {
@@ -70,6 +87,7 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
     let text =
         fs::read_to_string(manifest).map_err(|error| format!("{}: {error}", manifest.display()))?;
     let mut in_package = false;
+    let mut uses_workspace = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -77,8 +95,36 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
         } else if in_package {
             if let Some(value) = line.strip_prefix("edition") {
                 let value = value.trim_start();
-                if let Some(value) = value.strip_prefix('=') {
-                    return Ok(value.trim().trim_matches('"').to_string());
+                if let Some(rest) = value.strip_prefix('.') {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix("workspace") {
+                        if let Some(rest) = rest.trim_start().strip_prefix('=') {
+                            if rest.trim() == "true" {
+                                uses_workspace = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(value) = value.strip_prefix('=') {
+                    let trimmed = value.trim();
+                    if trimmed.starts_with('{') && trimmed.contains("workspace") {
+                        uses_workspace = true;
+                        break;
+                    }
+                    return Ok(trimmed.trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    if uses_workspace {
+        if let Some(parent) = manifest.parent() {
+            for ancestor in parent.ancestors().skip(1) {
+                let ws_manifest = ancestor.join("Cargo.toml");
+                if !ws_manifest.is_file() {
+                    continue;
+                }
+                if let Some(edition) = workspace_package_edition(&ws_manifest)? {
+                    return Ok(edition);
                 }
             }
         }
@@ -86,12 +132,32 @@ fn crate_edition(manifest: &Path) -> Result<String, String> {
     Err(format!("{}: no [package] edition", manifest.display()))
 }
 
+fn workspace_package_edition(manifest: &Path) -> Result<Option<String>, String> {
+    let text =
+        fs::read_to_string(manifest).map_err(|error| format!("{}: {error}", manifest.display()))?;
+    let mut in_ws_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_ws_package = line == "[workspace.package]";
+        } else if in_ws_package {
+            if let Some(value) = line.strip_prefix("edition") {
+                let value = value.trim_start();
+                if let Some(value) = value.strip_prefix('=') {
+                    return Ok(Some(value.trim().trim_matches('"').to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Stale repository-relative paths (`check`), or write every changed output
 /// atomically and return the written paths.
 pub fn publish(root: &Path, outputs: &[Output], check: bool) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for output in outputs {
-        let path = root.join(output.path);
+        let path = root.join(output.path.as_ref());
         let current = fs::read(&path).ok();
         if current.as_deref() == Some(output.text.as_bytes()) {
             continue;
@@ -99,6 +165,9 @@ pub fn publish(root: &Path, outputs: &[Output], check: bool) -> Result<Vec<Strin
         changed.push(output.path.to_string());
         if check {
             continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", output.path))?;
         }
         let temporary = path.with_file_name(format!(
             ".{}.publish-{}",

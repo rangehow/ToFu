@@ -160,7 +160,12 @@ URL allowed an apparently permitted redirector to deliver a banned source.
 **Alternative rejected:** checking only the final response prevents publication
 but still contacts the forbidden target. Loopback and host tests:
 `packages/tofu-search/tests/test_fetch_redirect_bans.py` and
-`tests/tasks_pkg/test_fetch_redirect_policy.py`.
+`tests/tasks_pkg/test_fetch_redirect_policy.py`. Reader and search-vertical
+API requests through `tofu_search.http_client` apply the same matcher before
+creating the request and on every redirect hop; the browser scrape provider
+checks its requested URL before opening a tab and the final tab URL before
+extraction (`packages/tofu-search/tests/test_http_client_ban.py`,
+`tests/browser/test_browser_scrape_provider.py`).
 
 ### Browser bridge containment for operator bans
 
@@ -198,6 +203,18 @@ they do not return an empty page or claim that the
 initial URL itself matched a ban. Direct HTTP remains available under the
 canonical per-hop matcher. With an empty ban, the existing renderer and its
 call-owned context lifecycle are unchanged.
+
+**Registered pool task kinds.** A host may register additional browser task
+kinds on the shared pool. Every non-built-in kind is subject to the same
+admission rule: an optional synchronous `policy_guard(payload)` runs before any
+browser resource is acquired, and an unguarded kind refuses while the current
+operator policy is nonempty. A guard returning false, or raising, is a
+`PlaywrightPolicyRefusal` (`browser_policy_unenforceable`); no browser starts.
+The host `page_preview` kind supplies its existing preview guard, so a pinned
+passive local document remains the only allowed preview under a ban while
+URL/active previews are refused. `pdf_render` remains the self-contained,
+network-aborting built-in. A guard is a code-level host declaration, not a new
+user permission; the pool cannot prove arbitrary handler code follows it.
 
 `search.skip_domains` is deployment-wide, not per-owner. The host mirrors it
 into the package-wide configuration when Settings reloads; the `SearchConfig`
@@ -443,6 +460,33 @@ delays their settlement); serializing foreground
 commands to keep the single-command slots (forfeits command overlap). Writes
 without a declared target (`run_command`, MCP tools) are not target-ordered:
 their targets are unknowable, and the owner asked for them to overlap.
+
+### Read-only qualification and the serial rollback (Python peer)
+
+The Python pipeline exposes the same conservative selector the native
+scheduler already has (same field name and qualification rule; the defaults
+differ because the application's Python root loop already selected all-call
+dispatch). `parallel_tool_names` is read from the task config by
+`execute_tool_pipeline` before admission:
+
+- absent: the owner-decided all-call scheduler above; no change to existing
+tasks;
+- an explicit list: only those side-effect-free reads may overlap. Writes,
+ordered-state tools, execution gateways and confirmation-gated calls are
+barriers: each waits for every earlier call and holds every later call, so a
+read never observes a write issued before it and a write never races a read
+issued after it. Qualified reads may overlap each other;
+- `[]`: the full serial rollback, one call at a time in provider order.
+
+`tool_dispatch._pipeline._declared_parallel_names` validates the list before
+any handler can take an effect (a write/ordered/gateway/confirmation name or a
+duplicate is refused), and `_qualified_call_predecessors` adds only
+earlier-pointing waits, so ordering stays acyclic and Stop still releases a
+waiting call. This is an explicit safety/rollback selector, not a tuning knob:
+it does not cap normal overlap and it does not change the default policy.
+`tests/tools/test_parallel_dispatch_overlap.py` pins the serial rollback,
+the read-only qualification, invalid-selector refusal, per-call failure
+reporting and identical final state between the two modes.
 
 Known limits: native-application rounds follow these rules through the
 settled call order ("Native application rounds" below), where a sibling counts
@@ -2142,7 +2186,27 @@ read-only-root refusal and Python environment selection use the directory a
 leading literal `cd` chain leaves the shell in (`leading_cd_directory`): the
 directory `working_dir` used to name, judged once, in time linear in the
 command. A `cd` after another command is not followed there, as it was not
-before.
+before. When only that leading `cd` moved the command into the read-only
+root, the refusal names the writable start directory so the command can be
+rerun without the `cd`; a command already starting inside the root keeps the
+plain refusal.
+
+Read-only-root admission accepts one verification shape: a pytest run with
+`-p no:cacheprovider`, no report, coverage or snapshot-output option and no
+output redirection. Admission injects `PYTHONDONTWRITEBYTECODE=1` into the
+command environment (it also reaches Python children) unless the command
+explicitly sets it false, so pytest's own bytecode and cache writes stay out
+of the root. It still executes the project's test code, so this remains a
+textual admission policy, not a filesystem boundary. Parameter expansions
+(`$VAR`, `$?`, `${VAR}`) and inert arithmetic only produce words and stay
+read-only; a command substitution, backtick or process substitution executes a
+program and keeps the command write-classified. `readonly_command_verdict`
+in `command_analysis.py` owns the admission. Human approval uses
+`run_command_requires_approval`, which demotes read-only commands and every
+pytest verification run in any cache form. The snapshot/index heuristic
+(`_is_destructive_command`) still treats pytest as destructive, so the project
+index is invalidated after a test run even though an opaque command is never
+snapshotted.
 
 Problem: `working_dir` was a second spelling of `cd` with the same path
 tokens. Its only distinct behavior, a per-task sticky directory, was invisible

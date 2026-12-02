@@ -1,15 +1,42 @@
 /** Settings subscription overview → detail navigation. Provider presenters still own all status and writes. */
 import {brandIconHtml} from '../../core/model-brand-icons';
+import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {createButton} from '../../ui';
-import {setCodexAccountDetailActive} from './oauth-accounts';
+import {setCodexAccountDetailActive, setKimiAccountDetailActive} from './oauth-accounts';
 import {prepareAntigravityDetail} from './antigravity-card';
-import {preparePlanDetail} from './subscription-plans';
+import {
+  getSubscriptionDirectoryEntry, onSubscriptionDirectoryChange, preparePlanDetail,
+} from './subscription-plans';
+import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 import {subscriptionUsage} from './subscription-usage';
 import {currentSettingsReadSession} from './panel-read-session';
 
 const byId = (id: string) => document.getElementById(id);
 let unmount: (() => void) | undefined;
+let openByProvider: ((provider: string) => void) | undefined;
+let pendingJumpProvider: string | null = null;
+
+function providerIdForCard(card: HTMLElement): string {
+  if (card.id === 'oauthDetailClaude') return 'claude';
+  if (card.id === 'oauthDetailCodex') return 'codex';
+  if (card.id === 'oauthDetailKimi') return 'kimi';
+  if (card.id === 'oauthDetailAntigravity') return 'antigravity';
+  if (card.dataset.planKey) return card.dataset.planKey;
+  return '';
+}
+
+export function openSubscriptionDetail(provider: string): void {
+  const canonical = provider === 'kimi_code' ? 'kimi' : provider;
+  if (openByProvider) {
+    openByProvider(canonical);
+  } else {
+    pendingJumpProvider = canonical;
+  }
+}
+
+(featureRegistry as unknown as {_openSubscriptionDetail?: (provider: string) => void})._openSubscriptionDetail =
+  openSubscriptionDetail;
 
 export function syncSubscriptionTab(tab: string): void {
   if (tab !== 'oauth') { unmount?.(); return; }
@@ -64,17 +91,33 @@ function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof c
   const badge = document.createElement('span');
   badge.className = status.className;
   badge.id = `${card.id}-tile-status`;
-  meta.append(method, badge);
+  const creditChip = document.createElement('span');
+  creditChip.className = 'oauth-tile-credit-badge';
+  creditChip.hidden = true;
+  meta.append(method, badge, creditChip);
+  button.dataset.subscriptionProvider = providerIdForCard(card);
   button.setAttribute('aria-labelledby', title.id);
   button.setAttribute('aria-describedby', badge.id);
   const arrow = document.createElement('span');
   arrow.className = 'oauth-subscription-arrow';
   arrow.setAttribute('aria-hidden', 'true');
   button.replaceChildren(icon, title, meta, arrow);
+  const syncCreditChip = () => {
+    const pid = providerIdForCard(card);
+    const credit = pid ? getSubscriptionDirectoryEntry(pid)?.api_credit : undefined;
+    if (credit?.connected) {
+      creditChip.textContent = t('settings.subscriptionApiCreditTileChip');
+      creditChip.hidden = false;
+    } else {
+      creditChip.textContent = '';
+      creditChip.hidden = true;
+    }
+  };
   const sync = () => {
     title.textContent = name.textContent;
     badge.className = status.className;
     badge.textContent = status.textContent;
+    syncCreditChip();
   };
   sync();
   observer.watch(status, sync);
@@ -124,8 +167,17 @@ function mount(surface: Surface, signal: AbortSignal): void {
   const scroller = overview.closest<HTMLElement>('.settings-content');
   let overviewScroll = 0;
 
+  function unmountStandaloneCredits() {
+    const claudeCredit = byId('oauthClaudeCredit');
+    if (claudeCredit) unmountSubscriptionApiCredit('claude', claudeCredit);
+    const agyCredit = byId('oauthAntigravityCredit');
+    if (agyCredit) unmountSubscriptionApiCredit('antigravity', agyCredit);
+  }
+
   function showOverview(focus: boolean) {
     setCodexAccountDetailActive(false);
+    setKimiAccountDetailActive(false);
+    unmountStandaloneCredits();
     if (selected) selected.hidden = true;
     selected = null;
     subscriptionUsage.showDetail(null);
@@ -149,11 +201,65 @@ function mount(surface: Surface, signal: AbortSignal): void {
     card.hidden = false;
     subscriptionUsage.showDetail(card);
     if (card.id === 'oauthDetailCodex') setCodexAccountDetailActive(true);
-    if (card.id === 'oauthDetailAntigravity') prepareAntigravityDetail();
+    if (card.id === 'oauthDetailKimi') setKimiAccountDetailActive(true);
+    if (card.id === 'oauthDetailClaude') {
+      const claudeCredit = byId('oauthClaudeCredit');
+      if (claudeCredit) mountSubscriptionApiCredit(claudeCredit, {provider: 'claude'});
+    }
+    if (card.id === 'oauthDetailAntigravity') {
+      prepareAntigravityDetail();
+      const agyCredit = byId('oauthAntigravityCredit');
+      if (agyCredit) mountSubscriptionApiCredit(agyCredit, {provider: 'antigravity'});
+    }
     if (card.dataset.planKey) preparePlanDetail(card);
     if (scroller) scroller.scrollTop = 0;
     card.querySelector<HTMLElement>('.oauth-provider-name')?.focus({preventScroll: true});
   }
+
+  function syncAllTileCreditChips() {
+    for (const tileButton of [...signInTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile'),
+      ...planTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')]) {
+      const pid = tileButton.dataset.subscriptionProvider;
+      const chip = tileButton.querySelector<HTMLElement>('.oauth-tile-credit-badge');
+      if (!pid || !chip) continue;
+      const credit = getSubscriptionDirectoryEntry(pid)?.api_credit;
+      if (credit?.connected) {
+        chip.textContent = t('settings.subscriptionApiCreditTileChip');
+        chip.hidden = false;
+      } else {
+        chip.textContent = '';
+        chip.hidden = true;
+      }
+    }
+  }
+
+  function tryOpenProvider(provider: string) {
+    const allTiles = [
+      ...signInTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile'),
+      ...planTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile'),
+    ];
+    const targetTile = allTiles.find(btn => btn.dataset.subscriptionProvider === provider);
+    if (!targetTile) {
+      pendingJumpProvider = provider;
+      return;
+    }
+    pendingJumpProvider = null;
+    const cardId = targetTile.getAttribute('aria-controls');
+    const card = cardId ? byId(cardId) : null;
+    if (!card) return;
+    if (!overview.hidden) {
+      open(card, targetTile);
+    } else if (selected !== card) {
+      showOverview(false);
+      open(card, targetTile);
+    }
+  }
+
+  openByProvider = tryOpenProvider;
+  const unsubDir = onSubscriptionDirectoryChange(() => {
+    syncAllTileCreditChips();
+    if (pendingJumpProvider) tryOpenProvider(pendingJumpProvider);
+  });
 
   const back = createButton({label: t('settings.oauthTitle'), variant: 'ghost', onClick: () => showOverview(true)});
   const backward = document.createElement('span');
@@ -193,8 +299,12 @@ function mount(surface: Surface, signal: AbortSignal): void {
   const plans = new MutationObserver(syncPlans);
   plans.observe(planCards, {childList: true});
   syncPlans();
+  syncAllTileCreditChips();
+  if (pendingJumpProvider) tryOpenProvider(pendingJumpProvider);
   unmount = () => {
     showOverview(false);
+    openByProvider = undefined;
+    unsubDir();
     staticBadges.disconnect();
     planBadges.disconnect();
     plans.disconnect();

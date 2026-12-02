@@ -61,19 +61,18 @@ Entry points
     ``unit_of``.
 
 Dependencies: standard library, the git executable and the private
-``lib.storage_authority_sql.impact_cache`` persistence owner.
+``lib.project_mod.impact_cache`` persistence owner.
 Contract: docs/modules/project_integration.md, "Landing verification".
 """
 from __future__ import annotations
 
 import ast
 import dataclasses
-import hashlib
-import os
 import subprocess
 from pathlib import Path
 
-from lib.storage_authority_sql.impact_cache import (
+from lib.project_mod import _rust_bridge
+from lib.project_mod.impact_cache import (
     ImpactCache,
     ImpactCacheError as ImpactCacheError,
     Record as Record,
@@ -239,7 +238,7 @@ def conftest_units(source: str, path: str) -> set[str]:
 
 
 def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:20]
+    return _rust_bridge.call('imp_digest', {'text': text})
 
 
 def unit_fingerprints(source) -> dict[str, str] | None:
@@ -299,10 +298,7 @@ def unit_fingerprints(source) -> dict[str, str] | None:
 
 def unit_of(qualname: str) -> str:
     """The unit a code object's qualified name belongs to."""
-    base = qualname.split('.<locals>', 1)[0]
-    if not base or any(part.startswith('<') for part in base.split('.')):
-        return MODULE_UNIT
-    return base
+    return _rust_bridge.call('imp_unit_of', {'qualname': qualname})
 
 
 def _git(root, *args: str) -> subprocess.CompletedProcess:
@@ -322,35 +318,28 @@ class Tree:
         # Optional text loader for trees that are not Git revisions (synthetic
         # trees in the recorder's own specification). None means unavailable.
         self.source = source
-        self._children: dict[str, set[str]] | None = None
         self._listings: dict[str, str] = {}
+        self._listings_loaded: bool = False
 
     @classmethod
     def of(cls, root, revision: str) -> 'Tree':
         listing = _git(root, 'ls-tree', '-r', '-z', '--full-tree', revision)
         if listing.returncode:
             raise OSError(f'git ls-tree {revision} failed: {listing.stderr.strip()[:300]}')
-        blobs = {}
-        for entry in listing.stdout.split('\0'):
-            if entry:
-                meta, path = entry.split('\t', 1)
-                _mode, kind, oid = meta.split()
-                if kind == 'blob':
-                    blobs[path] = oid
+        blobs = _rust_bridge.call('imp_parse_ls_tree', {'stdout': listing.stdout})
         return cls(blobs)
 
     def listing(self, directory: str) -> str:
         """Digest of the names directly inside DIRECTORY ('' is the repository root)."""
+        if not self._listings_loaded:
+            self._listings = _rust_bridge.call(
+                'imp_tree_listings',
+                {'paths': list(self.blobs.keys()), 'wanted_dirs': []},
+            )
+            self._listings_loaded = True
         digest = self._listings.get(directory)
         if digest is None:
-            if self._children is None:
-                children: dict[str, set[str]] = {'': set()}
-                for path in self.blobs:
-                    parts = path.split('/')
-                    for depth in range(len(parts)):
-                        children.setdefault('/'.join(parts[:depth]), set()).add(parts[depth])
-                self._children = children
-            digest = _digest('\0'.join(sorted(self._children.get(directory, ()))))
+            digest = _digest('')
             self._listings[directory] = digest
         return digest
 
@@ -405,164 +394,82 @@ def same_code(root, before_blob: str | None, after_blob: str | None,
 
 def conftest_chain(test: str, paths=None) -> list[str]:
     """The conftest.py files pytest loads for TEST, from the repository root down."""
-    chain, directory = [], os.path.dirname(test)
-    while True:
-        candidate = f'{directory}/conftest.py' if directory else 'conftest.py'
-        if paths is None or candidate in paths:
-            chain.append(candidate)
-        if not directory:
-            return chain[::-1]
-        directory = os.path.dirname(directory)
+    return _rust_bridge.call(
+        'imp_conftest_chain',
+        {'test': test, 'paths': None if paths is None else list(paths)},
+    )
 
 
-def _empty(**extra) -> dict:
-    return {'units': {}, 'data': set(), 'dirs': set(), 'opaque': False, **extra}
+def _ensure_listings(tree: Tree) -> dict[str, str]:
+    if not tree._listings_loaded:
+        tree._listings = _rust_bridge.call(
+            'imp_tree_listings',
+            {'paths': list(tree.blobs.keys()), 'wanted_dirs': []},
+        )
+        tree._listings_loaded = True
+    return tree._listings
 
 
-def _merge(target: dict, line: dict) -> None:
-    for path, names in (line.get('units') or {}).items():
-        target['units'].setdefault(path, set()).update(unit_of(name) for name in names)
-    for field in ('data', 'dirs'):
-        target[field].update(line.get(field) or ())
-    target['opaque'] = target['opaque'] or bool(line.get('opaque'))
+def _record_payload(record: Record) -> dict:
+    return {
+        'test': record.test,
+        'tree': record.tree,
+        'outcome': record.outcome,
+        'failed': list(record.failed),
+        'opaque': bool(record.opaque),
+        'deps': {p: [blob, names] for p, (blob, names) in record.deps.items()},
+        'dirs': dict(record.dirs),
+    }
 
 
 def records_from_observations(observations: list[dict], tests: list[str], tree: Tree, tree_id: str,
                               refs: dict[str, set[str]],
                               global_inputs: dict[str, str] | None = None) -> list[Record]:
-    """Records for whole-file runs; incomplete observations keep a file unrecorded.
-
-    REFS are each test file's direct static references (imports and literal
-    paths). A referenced Python file counts through its module body even when
-    another test file triggered its import; a test that starts a program whose
-    reads are unobserved, or forks, is opaque, so every referenced file counts
-    byte for byte. GLOBAL_INPUTS maps each blast-radius path to its scope:
-    ``ALL`` or the basename prefix of the test files it can change.
-    """
-    fixtures: dict[str, dict] = {}
-    files: dict[str, dict] = {}
-    import_time: dict[str, dict[str, set[str]]] = {}
-    for line in observations:
-        kind = line.get('kind')
-        if kind == 'import-time':
-            executed = import_time.setdefault(line.get('module') or '', {})
-            for path, names in (line.get('units') or {}).items():
-                executed.setdefault(path, set()).update(unit_of(name) for name in names)
-        elif kind == 'fixture':
-            _merge(fixtures.setdefault(line['key'], _empty()), line)
-        elif kind == 'file':
-            merged = files.setdefault(line['test'], _empty(
-                failed=set(), fixtures=set(), collected=set(), executed=set(), skipped=set()))
-            for field in ('failed', 'fixtures', 'collected', 'executed', 'skipped'):
-                merged[field].update(line.get(field) or ())
-            _merge(merged, line)
-    records = []
+    """Records for whole-file runs; incomplete observations keep a file unrecorded (Rust)."""
+    conftest_map: dict[str, list[str]] = {}
     for test in tests:
-        observed = files.get(test)
-        if (observed is None or not observed['collected'] or observed['skipped']
-                or not observed['collected'] <= observed['executed']):
-            continue
-        merged = _empty()
-        _merge(merged, {'units': observed['units'], 'data': observed['data'],
-                        'dirs': observed['dirs'], 'opaque': observed['opaque']})
-        for key in observed['fixtures']:
-            if key in fixtures:
-                _merge(merged, {'units': fixtures[key]['units'], 'data': fixtures[key]['data'],
-                                'dirs': fixtures[key]['dirs'], 'opaque': fixtures[key]['opaque']})
-        executed = set(merged['units'])
-        for module in executed | set(refs.get(test, ())):
-            executed.update(import_time.get(module, {}))
-        if executed - tree.blobs.keys():
-            merged['opaque'] = True
-        deps = _dependencies(test, merged, tree, refs.get(test, ()), import_time,
-                             global_inputs or {})
-        failed = sorted(observed['failed'])
-        records.append(Record(test, tree_id, 'failed' if failed else 'passed', failed,
-                              merged['opaque'], deps,
-                              {directory: tree.listing(directory) for directory in merged['dirs']}))
-    return records
-
-
-def _dependencies(test: str, observed: dict, tree: Tree, refs, import_time,
-                  global_inputs: dict[str, str]) -> dict:
-    deps: dict[str, tuple[str, list[str] | None]] = {}
-
-    def need(path, names):
-        # Strongest wins: bytes (WHOLE_FILE), then any code (ALL_UNITS), then named units.
-        # Absence is an input too: creating an optional read/import or a new
-        # conftest must invalidate the run that observed it missing.
-        blob, known = deps.get(path, (tree.blobs.get(path, ''), []))
-        if known is WHOLE_FILE or names is WHOLE_FILE:
-            deps[path] = (blob, WHOLE_FILE)
-        elif known == ALL_UNITS or names == ALL_UNITS:
-            deps[path] = (blob, ALL_UNITS)
-        else:
-            deps[path] = (blob, sorted(set(known) | set(names)))
-
-    def by_code(path):
-        return ALL_UNITS if path.endswith('.py') else WHOLE_FILE
-
-    # The conftest chain is loaded for every test file in a run, but which files
-    # share a session depends on how the run is split. Keep it out of the units
-    # a test file's own session observed; the directory listing below covers
-    # shared state such as a registry whose entries a conftest imports.
-    own_units = {path: names for path, names in observed['units'].items()
-                 if not path.endswith('conftest.py')}
-    own_data = {path for path in observed['data'] if not path.endswith('conftest.py')}
-    for path, names in own_units.items():
-        need(path, {MODULE_UNIT, *names})  # executed code reads its module's globals
-    for path in refs:
-        need(path, WHOLE_FILE if observed['opaque'] or not path.endswith('.py')
-             else {MODULE_UNIT})
-    for path in [*own_data, test]:
-        need(path, WHOLE_FILE)
-    for path in conftest_chain(test):
-        if path not in tree.blobs or not path.endswith('.py'):
-            need(path, by_code(path))
-            continue
-        # A conftest's session/collection code is an input to every test in its
-        # scope; the helpers a particular run executed are inputs to that run
-        # only. Its own module unit keeps the imports and the hook/fixture
-        # declarations that pytest reads at collection, while helper bodies
-        # stay separate units: a signature-only edit to one helper must not
-        # re-run the whole suite.
-        source = tree.source(path) if tree.source is not None else _git(
-            tree.root, 'cat-file', 'blob', tree.blobs[path]).stdout
-        names = conftest_units(source, path) if source is not None else {ALL_UNITS[0]}
-        need(path, {MODULE_UNIT, *names} | observed['units'].get(path, set()))
-    basename = os.path.basename(test)
-    for path, scope in global_inputs.items():
-        if scope == 'ALL' or basename.startswith(scope):
-            need(path, by_code(path))
-    # Functions that ran while a module this test depends on was imported built
-    # state the test observes, whichever test file triggered the import.
-    for module in [path for path in deps if path.endswith('.py')]:
-        for path, names in import_time.get(module, {}).items():
-            need(path, names)
-    return deps
+        for path in conftest_chain(test):
+            if path in conftest_map or path not in tree.blobs or not path.endswith('.py'):
+                continue
+            source = (tree.source(path) if tree.source is not None
+                      else _git(tree.root, 'cat-file', 'blob', tree.blobs[path]).stdout)
+            conftest_map[path] = (sorted(conftest_units(source, path))
+                                  if source is not None else [ALL_UNITS[0]])
+    rows = _rust_bridge.call('imp_records_from_observations', {
+        'observations': list(observations),
+        'tests': list(tests),
+        'blobs': dict(tree.blobs),
+        'tree_id': tree_id,
+        'refs': {k: sorted(v) for k, v in (refs or {}).items()},
+        'global_inputs': dict(global_inputs or {}),
+        'conftest_units': conftest_map,
+    })
+    return [
+        Record(
+            r['test'], r['tree'], r['outcome'], list(r['failed']), bool(r['opaque']),
+            {p: (pair[0], pair[1]) for p, pair in r['deps'].items()},
+            dict(r['dirs']),
+        )
+        for r in rows
+    ]
 
 
 def affected(record: Record, tree: Tree, store: ImpactStore, root) -> str:
-    """The first dependency of RECORD that differs in TREE, or '' when none differs."""
-    for path, (recorded_blob, names) in record.deps.items():
-        current = tree.blobs.get(path, '')
-        if current == recorded_blob:
-            continue
-        if not current or not recorded_blob or names is WHOLE_FILE or not path.endswith('.py'):
-            return path
-        before = store.fingerprints(root, recorded_blob)
-        after = store.fingerprints(root, current)
-        if before is None or after is None:
-            return path
-        if names == ALL_UNITS:
-            if before != after:
-                return path
-        elif any(before.get(name) != after.get(name) for name in names):
-            return path
-    for directory, recorded in record.dirs.items():
-        if tree.listing(directory) != recorded:
-            return directory or 'the repository root'
-    return ''
+    """The first dependency of RECORD that differs in TREE, or '' when none differs (Rust)."""
+    rec = _record_payload(record)
+    listings = _ensure_listings(tree)
+    known_fps: dict[str, dict[str, str] | None] = {}
+    while True:
+        res = _rust_bridge.call('imp_affected_check', {
+            'record': rec,
+            'tree_blobs': dict(tree.blobs),
+            'tree_listings': listings,
+            'known_fps': known_fps,
+        })
+        if res['done']:
+            return res['changed']
+        for blob in res['need_blobs']:
+            known_fps[blob] = store.fingerprints(root, blob)
 
 
 @dataclasses.dataclass
@@ -574,32 +481,26 @@ class Plan:
 
 def plan(records: dict[str, Record], tests: list[str], static: dict[str, str],
          tip: Tree, merged: Tree, store: ImpactStore, root) -> Plan:
-    """Which of TESTS must run on the merged tree, and why.
-
-    A recorded file runs when a dependency differs in the merged tree; when
-    it failed and the current branch differs from its recorded tree (so it may
-    pass there); or when static selection chooses an opaque file, whose
-    external inputs cannot be proved unchanged. An unrecorded file runs when
-    the static selector chose it.
-    """
-    run, skipped = {}, 0
-    for test in tests:
-        reason = static.get(test)
-        record = records.get(test)
-        if record is None:
-            if reason is not None:
-                run[test] = f'not yet recorded; {reason}'
-            continue
-        changed = affected(record, merged, store, root)
-        if changed:
-            run[test] = f'executed code changed in {changed}'
-        elif record.outcome == 'failed' and affected(record, tip, store, root):
-            run[test] = 'previously failing; the current branch differs from its recorded run'
-        elif record.opaque and reason is not None:
-            run[test] = 'selected test has inputs outside the recorded snapshot'
-        else:
-            skipped += 1
-    return Plan(run, skipped, sum(1 for test in tests if test in records))
+    """Which of TESTS must run on the merged tree, and why (Rust)."""
+    rec_map = {k: _record_payload(v) for k, v in records.items()}
+    tip_listings = _ensure_listings(tip)
+    merged_listings = _ensure_listings(merged)
+    known_fps: dict[str, dict[str, str] | None] = {}
+    while True:
+        res = _rust_bridge.call('imp_plan_step', {
+            'records': rec_map,
+            'tests': list(tests),
+            'static': dict(static),
+            'tip_blobs': dict(tip.blobs),
+            'merged_blobs': dict(merged.blobs),
+            'tip_listings': tip_listings,
+            'merged_listings': merged_listings,
+            'known_fps': known_fps,
+        })
+        if res['done']:
+            return Plan(dict(res['run']), int(res['skipped']), int(res['recorded']))
+        for blob in res['need_blobs']:
+            known_fps[blob] = store.fingerprints(root, blob)
 
 
 def plugin_source(snapshot_paths=None) -> str:

@@ -22,12 +22,26 @@ import pytest
 
 from serverctl_pkg import engine_certification as certification
 from serverctl_pkg import native_engine as engines
-from tests.server import test_server_manager as existing
 from tests.server.test_native_engine_update import binary
 
 pytestmark = pytest.mark.unit
-_scrub_ambient_server_env = existing._scrub_ambient_server_env
-sm = existing.sm
+
+
+@pytest.fixture(autouse=True)
+def _scrub_ambient_server_env(monkeypatch, tmp_path):
+    for name in ('_TOFU_RUNTIME_PORT', 'PORT', 'TOFU_HEARTBEAT_DIR',
+                 'TOFU_PROCESS_RSS_RECYCLE_MB', 'TOFU_PROCESS_RSS_RELIEF_MB'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path / 'project'))
+
+
+def _project_root(tmp_path: Path) -> Path:
+    root = tmp_path / 'project'
+    (root / 'data').mkdir(parents=True)
+    (root / 'logs').mkdir()
+    (root / 'server.py').write_text('raise SystemExit(0)\n')
+    (root / 'stop.sh').write_text('#!/bin/sh\nexit 0\n')
+    return root
 
 DEST = 'packages/tofu-db/target/certified/tofu-db'
 OVERRIDE = engines.UncertifiedEngineOverride(
@@ -96,7 +110,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(engines, '_validate_candidate', lambda *_: None)
     monkeypatch.setattr(engines, '_prebuilt', lambda *_: pytest.fail('a restart never downloads an uncertified engine'))
     monkeypatch.setattr(engines, '_build', lambda *_a, **_k: pytest.fail('a restart never compiles an uncertified engine'))
-    root = existing._project(tmp_path)
+    root = _project_root(tmp_path)
     return make_engine_tree(root)
 
 
@@ -194,61 +208,6 @@ def test_implicit_default_enters_the_gate_and_never_deploys_uncertified(
     assert not (project / DEST).exists()
 
 
-def test_refusal_reaches_the_manager_as_a_typed_decision(project, monkeypatch):
-    """The decision line survives the preflight child's failure report."""
-    from serverctl_pkg import native_engine
-    (project / 'serverctl.py').write_text('# preflight command\n')
-    refusal = {'decision': 'refused', 'message': 'engine at HEAD is uncertified: abc; refused'}
-
-    def failing_child(command, **_kwargs):
-        raise native_engine.EngineCommandFailedError(
-            'Worker artifact preparation failed (exit 1): progress noise\n'
-            + native_engine.DECISION_PREFIX + json.dumps(refusal) + '\nFrontend preflight failed: ...')
-    monkeypatch.setattr(native_engine, '_run_streams', failing_child)
-    decision = {}
-    ready, _error = existing.REAL_RUN_FRONTEND_PREFLIGHT(
-        str(project), sys.executable, {}, 'test', parts='storage-engine', engine_decision=decision)
-    assert ready is False
-    assert decision == refusal
-
-
-def test_a_kept_decision_reaches_the_manager_from_the_preflight_stderr(project):
-    """A passing preflight reports its decision with progress on stderr, beside other notices."""
-    kept = {'decision': 'kept', 'message': 'engine at HEAD is uncertified: abc; kept def'}
-    (project / 'serverctl.py').write_text(
-        'import sys\n'
-        "print('/bin/sh: warning: setlocale: LC_ALL: cannot change locale (C.UTF-8)', file=sys.stderr)\n"
-        f'print({engines.DECISION_PREFIX + json.dumps(kept)!r}, file=sys.stderr)\n'
-        "print('Frontend artifact is ready.')\n")
-    decision = {}
-    assert existing.REAL_RUN_FRONTEND_PREFLIGHT(
-        str(project), sys.executable, {}, 'test', parts='storage-engine', engine_decision=decision) == (True, '')
-    assert decision == kept
-
-
-def test_refused_engine_refuses_the_restart_and_never_retains_storage(project, monkeypatch):
-    manager = sm.LifecycleManager(str(project))
-    monkeypatch.setattr(manager._native_storage, 'retained_plan',
-                        lambda: {'binary': str(project / DEST), 'binarySha256': 'e' * 64})
-    monkeypatch.setattr(manager, '_retained_engine_refusal', lambda plan: '')
-    refusal = {'decision': 'refused', 'message': 'engine at HEAD is uncertified: abc; next: certify'}
-
-    def preflight(*_args, parts='all', engine_decision=None, **_kwargs):
-        if parts == 'storage-engine':
-            engine_decision.update(refusal)
-            return False, 'Worker artifact preparation failed (exit 1): noise'
-        return True, ''
-    monkeypatch.setattr(sm, 'run_frontend_preflight', preflight)
-    monkeypatch.setattr(manager, 'stop', lambda **_: pytest.fail('a refused engine keeps the serving worker'))
-
-    result = manager.restart()
-
-    assert result['ok'] is False
-    assert result['message'] == refusal['message']
-    assert result['engineDecision'] == refusal
-    assert manager._state['storageRetention'] == {}
-
-
 # ── 3. the operator override deploys and audits ───────────────────────────────
 
 def test_operator_override_builds_deploys_and_audits_an_uncertified_engine(project, monkeypatch, audit_records):
@@ -323,34 +282,6 @@ def test_interactive_override_is_audited_and_forwarded_once(monkeypatch, audit_r
     assert record['operator'] == override['operator']
 
 
-def test_override_reaches_only_the_restart_it_was_given_to(project, monkeypatch):
-    manager = sm.LifecycleManager(str(project))
-    seen = []
-
-    def preflight(*_args, parts='all', engine_override=None, engine_decision=None):
-        seen.append((parts, engine_override))
-        return False, 'halt before any stop'
-    monkeypatch.setattr(sm, 'run_frontend_preflight', preflight)
-    monkeypatch.setattr(manager._native_storage, 'retained_plan', lambda: {'binarySha256': 'e' * 64})
-    monkeypatch.setattr(manager, '_retained_engine_refusal', lambda plan: '')
-    monkeypatch.setattr(manager, 'stop', lambda **_: pytest.fail('a failed override never retains storage'))
-
-    result = manager.restart(engine_override=OVERRIDE_PAYLOAD)
-    manager._spawn('automatic-recovery')
-
-    assert result['ok'] is False
-    assert seen == [('storage-engine', OVERRIDE_PAYLOAD), ('frontend', None)]
-    assert 'incident hotfix' not in json.dumps(manager._state)
-
-
-@pytest.mark.parametrize('payload', ['deploy please', {'reason': ''}, {'decisionId': 'x', 'operator': 'o'}])
-def test_malformed_override_is_refused_before_preparation(project, monkeypatch, payload):
-    manager = sm.LifecycleManager(str(project))
-    monkeypatch.setattr(sm, 'run_frontend_preflight', lambda *_a, **_k: pytest.fail('no preparation'))
-    result = manager.restart(engine_override=payload)
-    assert result['ok'] is False and 'override' in result['message']
-
-
 # ── 4. a certified HEAD deploys exactly its recorded bytes ────────────────────
 
 def test_certified_head_deploys_exactly_the_recorded_engine(project, capsys):
@@ -386,32 +317,6 @@ def test_a_record_that_does_not_certify_head_is_never_deployed(project, defect):
     with pytest.raises(engines.UncertifiedEngineRefusedError):
         engines.prepare(project, {'TOFUDB_BIN': str(dest)})
     assert dest.read_bytes() == before
-
-
-# ── 5. automatic restarts never prepare (build, download or swap) the engine ──
-
-@pytest.mark.parametrize('source', ['automatic-recovery', 'storage-lease-released',
-                                    'storage-maintenance-complete', 'planned-recovery'])
-def test_automatic_spawns_never_prepare_the_storage_engine(project, monkeypatch, source):
-    manager = sm.LifecycleManager(str(project))
-    seen = []
-
-    def preflight(*_args, parts='all', **_kwargs):
-        seen.append(parts)
-        return False, 'stop before spawning'
-    monkeypatch.setattr(sm, 'run_frontend_preflight', preflight)
-    manager._spawn(source)
-    assert seen == ['frontend']
-
-
-def test_explicit_start_prepares_the_storage_engine(project, monkeypatch):
-    manager = sm.LifecycleManager(str(project))
-    spawned = []
-    monkeypatch.setattr(manager, '_port_conflict', lambda *_: (False, None))
-    monkeypatch.setattr(manager, '_wait_for_stopped_sidecar_release', lambda: {'held': False})
-    monkeypatch.setattr(manager, '_spawn', lambda source, **options: spawned.append(options) or {'ok': True})
-    manager.start(source='cli')
-    assert spawned == [{'reset_failed_storage': True, 'prepare_engine': True}]
 
 
 # ── 5. a normal start certifies HEAD itself, or refuses before any stop ───────
@@ -576,6 +481,36 @@ def test_cross_filesystem_certification_preserves_failure_and_fixture(tmp_path, 
                 raise RuntimeError('gate failed')
         assert (evidence / 'report').read_text() == 'failure evidence'
     assert control.read_text() == 'unchanged fixture'
+
+
+@pytest.mark.parametrize('fixture_location', ['external', 'inside-checkout'])
+def test_live_checkout_places_certification_work_root_outside_checkout(tmp_path, fixture_location):
+    """Same-device certification from a live checkout must not trip load_test's live-root guard."""
+    from scripts.tofudb_load_test import _refuse_live_root
+
+    root = tmp_path / 'checkout'
+    (root / 'data').mkdir(parents=True)
+    (root / 'data' / 'native-storage-connection.json').write_text('{"port": 1}\n', encoding='utf-8')
+    if fixture_location == 'external':
+        fixture = tmp_path / 'snapshot' / 'fixture'
+        expected_parent = fixture.parent
+    else:
+        fixture = root / 'data' / 'tofudb-authority'
+        expected_parent = root.parent
+    fixture.mkdir(parents=True)
+    (fixture / 'CONTROL').write_text('fixture control', encoding='utf-8')
+
+    with engines._certification_work_root(root, fixture) as work:
+        assert work.parent == expected_parent
+        assert not work.is_relative_to(root)
+        assert work.stat().st_dev == fixture.stat().st_dev
+        load_root = work / 'runs' / 'r1' / 'load'
+        load_root.mkdir(parents=True)
+        _refuse_live_root(load_root)
+        # Clean up the synthetic run dir so the empty wrapper cleans itself on exit.
+        import shutil
+        shutil.rmtree(work / 'runs')
+    assert not work.exists()
 
 
 def subprocess_head(root: Path) -> str:

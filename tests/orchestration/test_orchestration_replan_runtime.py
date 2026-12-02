@@ -102,7 +102,11 @@ def test_engine_replan_methods_are_thin_runtime_facades():
         '\n    def ', 1,
     )[0]
     assert 'self._replan_runtime.run(' in method
+    rust_runtime = (
+        ROOT / 'packages' / 'tofu-orchestration' / 'src' / 'runtime_state.rs'
+    ).read_text()
     assert 'Structural plan defect to fix' not in engine
-    assert 'Structural plan defect to fix' in runtime
+    assert 'runtime.build_replan_payload' in runtime
+    assert 'Structural plan defect to fix' in rust_runtime
     assert 'render_role_brief' not in engine
     assert 'from lib.orchestration.engine import' not in runtime

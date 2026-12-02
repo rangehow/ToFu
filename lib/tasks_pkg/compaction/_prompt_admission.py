@@ -10,6 +10,7 @@ with an oversized prompt or silently drops durable history.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -18,6 +19,7 @@ from lib.llm.llm_errors import (
     AbortedError, ContextCompactionError, LocalRequestPreparationError, PromptTooLongError,
 )
 from lib.log import audit_log, get_logger
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._admission_budget import (
     admission_ceiling_for_resolved_output, resolve_admission_budget,
 )
@@ -26,8 +28,12 @@ from lib.tasks_pkg.compaction._pipeline import recompose_context_after_compactio
 
 from lib.tasks_pkg.context_composer.checklist import restore_checklist_context
 from lib.tasks_pkg.context_composer.turn_requirements import refresh_turn_requirements
+from lib.tasks_pkg.compaction._constants import (
+    _COMPACTION_RESERVE, _OUTPUT_RESERVE, _PRESERVE_BUDGET_RATIO, _SUMMARY_TRIGGER_RATIO,
+)
 from lib.tasks_pkg.compaction._tokens import (
     _compaction_trigger_threshold, _count_tokens_authoritative,
+    _pricing_tier_compaction_ceiling,
 )
 from lib.token_counter.base import (
     REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY,
@@ -38,6 +44,22 @@ logger = get_logger(__name__)
 _MIN_SUMMARY_PRESERVE_TOKENS = 8_000
 _MAX_SUMMARY_PRESERVE_TOKENS = 32_000
 _MEASUREMENT_VERSION = 'tofu.prompt-admission/v2'
+
+_PRICING_TIER_GUARD_ENV = 'TOFU_PRICING_TIER_DISPATCH_GUARD'
+_PRICING_TIER_GUARD_OFF = frozenset({'0', 'false', 'off', 'no'})
+
+
+def pricing_tier_dispatch_guard_enabled() -> bool:
+    """Whether the final-admission pricing-tier guard is active.
+
+    ``TOFU_PRICING_TIER_DISPATCH_GUARD=0`` is the rollback switch: it restores
+    the previous behavior, where the provider pricing cliff is enforced only by
+    the proactive per-round gate. Unset or any other value keeps the guard
+    enabled. Read at call time so a running process can be rolled back without
+    a restart; this is a kill switch, not a tunable target.
+    """
+    return ((os.environ.get(_PRICING_TIER_GUARD_ENV) or '').strip().lower()
+            not in _PRICING_TIER_GUARD_OFF)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,23 +81,21 @@ class PromptAdmissionPlanInput:
 def plan_dispatch_prompt_limit(
     facts: PromptAdmissionPlanInput,
 ) -> Literal['fits', 'needs_compaction', 'unknown']:
-    """Classify initial prompt pressure without resolving or applying anything.
+    """Classify initial prompt pressure without resolving or applying anything."""
+    def _safe_int(val):
+        return val if type(val) is int and val.bit_length() <= 63 else None
 
-    Over-budget does not promise compaction is possible. A fit applies only
-    to the supplied candidate, not a later injection or provider dispatch.
-    """
-    total = facts.total_tokens
-    window = facts.context_window_tokens
-    output = facts.resolved_output_tokens
-    if (type(total) is not int or not 0 < total <= 2**53 - 1
-            or type(window) is not int or not 0 < window <= 2**53 - 1
-            or type(output) is not int or not 0 < output < window):
-        return 'unknown'
-
-    _, window_safety, _ = _compaction_trigger_threshold(context_limit=window)
-    ceiling = admission_ceiling_for_resolved_output(
-        window=window, window_safety=window_safety, output=output)
-    return 'fits' if total <= ceiling else 'needs_compaction'
+    return _rust_bridge.call(
+        'admission_plan_dispatch_limit',
+        {
+            'total_tokens': _safe_int(facts.total_tokens),
+            'context_window_tokens': _safe_int(facts.context_window_tokens),
+            'resolved_output_tokens': _safe_int(facts.resolved_output_tokens),
+            'output_reserve': int(_OUTPUT_RESERVE),
+            'compaction_reserve': int(_COMPACTION_RESERVE),
+            'summary_trigger_ratio': float(_SUMMARY_TRIGGER_RATIO),
+        },
+    )
 
 
 def _tool_schema_tokens(tools: Any, *, model: str) -> int:
@@ -135,61 +155,38 @@ def _measure(
         tools, precomputed_tool_schema_tokens)
     if schema_local is None:
         schema_local = _tool_schema_tokens(tools, model=model)
-    # The canonical counter above counts the complete request, including the
-    # selected tool surface.  Schema counting is only a decomposition for
-    # diagnostics and the message compaction budget; adding it again would
-    # trigger lossy compaction one whole tool catalog too early.
-    prompt_tokens = max(0, int(prompt_tokens))
-    # The total is in the serving model's units; the schema count is local.
-    # Decompose the total by the schema's local share so message and schema
-    # budgets add up to the number compared with the ceiling.
-    local_total = int(detail.get('local_tokens') or 0)
-    schema_tokens = (min(prompt_tokens, -(-prompt_tokens * schema_local // local_total))
-                     if local_total > 0 else schema_local)
-    message_tokens = max(0, prompt_tokens - schema_tokens)
-    measurement = {
-        'measurementVersion': _MEASUREMENT_VERSION,
-        'messageTokens': message_tokens,
-        'toolSchemaTokens': schema_tokens,
-        'totalTokens': prompt_tokens,
+    measurement = dict(_rust_bridge.call('admission_decompose', {
+        'prompt_tokens': int(prompt_tokens),
+        'local_total': int(detail.get('local_tokens') or 0),
+        'schema_local': int(schema_local),
         'method': str(method or detail.get('method') or 'unknown'),
-        'messageCount': len(messages),
-        # Reused as the next count's local schema evidence (and telemetry).
-        '_toolSchemaLocalTokens': schema_local,
-    }
+        'message_count': len(messages),
+        'version': _MEASUREMENT_VERSION,
+    }))
     if isinstance(detail.get('token_units'), dict):
         measurement['tokenUnits'] = detail['token_units']
     if detail.get('serving_measurement') is not None:
-        # Rides only to the body built from this admission (round request
-        # builder); it carries the request ledger and is never evidence.
         measurement['_servingMeasurement'] = detail['serving_measurement']
-    reusable_counts = detail.get(
-        REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY)
+    reusable_counts = detail.get(REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY)
     if isinstance(reusable_counts, dict):
-        measurement[REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY] = (
-            reusable_counts)
+        measurement[REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY] = reusable_counts
     return measurement
 
 
 def sent_prompt_admission(admission: dict[str, Any], *, admitted_local_schema: Any,
                           sent_local_schema: int) -> dict[str, Any]:
-    """The admission record restated for the tool schemas actually sent.
-
-    Admission measures the candidate surface before a route is chosen and
-    stays that upper bound; a route's tool-name budget can then hide tools.
-    The schema share is converted to serving units at the admission's own
-    serving/local ratio, the total stays messages plus schemas, and the
-    measured pre-route values remain as ``admitted*``.
-    """
-    serving_schema = int(admission.get('toolSchemaTokens') or 0)
-    local_schema = admitted_local_schema if type(admitted_local_schema) is int else 0
-    sent_serving = (-(-sent_local_schema * serving_schema // local_schema)
-                    if local_schema > 0 else sent_local_schema)
-    restated = dict(admission)
-    restated['admittedToolSchemaTokens'] = serving_schema
-    restated['admittedTotalTokens'] = int(admission.get('totalTokens') or 0)
-    restated['toolSchemaTokens'] = sent_serving
-    restated['totalTokens'] = int(admission.get('messageTokens') or 0) + sent_serving
+    """The admission record restated for the tool schemas actually sent."""
+    private_fields = {k: v for k, v in admission.items() if str(k).startswith('_')}
+    public_fields = {k: v for k, v in admission.items() if not str(k).startswith('_')}
+    restated = _rust_bridge.call(
+        'admission_sent_prompt',
+        {
+            'admission': public_fields,
+            'admitted_local_schema': admitted_local_schema if type(admitted_local_schema) is int else None,
+            'sent_local_schema': int(sent_local_schema),
+        },
+    )
+    restated.update(private_fields)
     return restated
 
 
@@ -202,24 +199,19 @@ def _record(
     target: int,
     measurement: dict[str, Any],
     action: str,
+    **extra: Any,
 ) -> None:
-    # Object identities authorize reuse only during the immediately following
-    # body build. They are never task/audit evidence, even though their counts
-    # contain no prompt text.
-    public_measurement = {
-        key: value
-        for key, value in measurement.items()
-        if not str(key).startswith('_')
-    }
-    evidence = {
-        **(task.get('_contextBudgetDecision') or {}),
-        'round': int(round_num) + 1,
+    public_measurement = {k: v for k, v in measurement.items() if not str(k).startswith('_')}
+    evidence = dict(_rust_bridge.call('admission_build_evidence', {
+        'budget_decision': task.get('_contextBudgetDecision') or None,
+        'round_num': int(round_num),
         'stage': stage,
         'action': action,
-        'hardCeilingTokens': int(hard_ceiling),
-        'targetTokens': int(target),
-        **public_measurement,
-    }
+        'hard_ceiling': int(hard_ceiling),
+        'target': int(target),
+        'measurement': public_measurement,
+        'extra': dict(extra) if extra else None,
+    }))
     history = task.setdefault('_promptAdmissionHistory', [])
     if isinstance(history, list):
         history.append(evidence)
@@ -238,6 +230,56 @@ def _record(
         )
     except Exception as exc:
         logger.debug('[PromptAdmission] audit failed: %s', exc)
+
+
+def _compact_pricing_tier_before_dispatch(
+    messages: list[dict[str, Any]],
+    task: dict[str, Any],
+    *,
+    round_num: int,
+    measurement: dict[str, Any],
+    pricing_target: int,
+    measure,
+) -> bool:
+    """Run the ordinary semantic L2 because the final prompt crossed a tier.
+
+    The proactive per-round gate runs before inbox, attachment and final tool
+    surface injections, so only this final measurement sees the complete
+    request. The compaction itself is the unchanged L2 path: same source plan,
+    summary model, archive and receipt, with the same preservation ratio the
+    proactive pricing-tier trigger uses. A failed attempt changes nothing; the
+    caller keeps the physical admission ceiling and the next round retries.
+    """
+    preserve_budget = max(8_000, int(pricing_target * _PRESERVE_BUDGET_RATIO))
+    reason = str(_rust_bridge.call('admission_format_reason', {
+        'kind': 'pricing_tier',
+        'total_tokens': int(measurement['totalTokens']),
+        'message_tokens': int(measurement['messageTokens']),
+        'schema_tokens': int(measurement['toolSchemaTokens']),
+        'target': int(pricing_target),
+        'window': None,
+    }))
+    compacted = force_compact_if_needed(
+        messages,
+        task=task,
+        preserve_budget_tokens=preserve_budget,
+        force=True,
+        _compaction_trigger='pricing_tier',
+        _compaction_reason=reason,
+        _compaction_round=round_num,
+        _measurement_out={
+            'gate_tokens': int(measurement['totalTokens']),
+            'message_tokens': int(measurement['messageTokens']),
+            'message_count': int(measurement['messageCount']),
+        },
+        _dispatch_prompt_target=pricing_target,
+        _dispatch_prompt_measure=measure,
+        _result_meta={},
+    )
+    if compacted:
+        recompose_context_after_compaction(messages, task=task)
+        task['_lastCompactionRound'] = int(round_num)
+    return bool(compacted)
 
 
 def enforce_dispatch_prompt_limit(
@@ -268,7 +310,14 @@ def enforce_dispatch_prompt_limit(
     )
     hard_ceiling, target = _resolved_ceiling(
         task, round_num=round_num, input_tokens=before['totalTokens'])
-    if before['totalTokens'] <= target:
+    pricing_target = (
+        _pricing_tier_compaction_ceiling(task, model=model)
+        if pricing_tier_dispatch_guard_enabled() else 0)
+    pricing_action = ''
+    if (0 < pricing_target < target
+            and pricing_target < before['totalTokens'] <= target
+            and task.get('_pricingTierDispatchGuardRound') != int(round_num)):
+        task['_pricingTierDispatchGuardRound'] = int(round_num)
         _record(
             task,
             round_num=round_num,
@@ -276,7 +325,61 @@ def enforce_dispatch_prompt_limit(
             hard_ceiling=hard_ceiling,
             target=target,
             measurement=before,
-            action='admit',
+            action='pricing_tier_compaction',
+            pricingTargetTokens=pricing_target,
+        )
+        # Mirror the proactive tier trigger: deterministic pressure L1 first,
+        # then the same semantic L2 only when the zero-LLM pass cannot reach
+        # the boundary. Both paths preserve the physical admission ceiling.
+        from lib.tasks_pkg.compaction._pressure import try_pressure_l1
+        if try_pressure_l1(
+                messages, task, target_tokens=pricing_target,
+                total_tokens=before['totalTokens'],
+                schema_tokens=int(before.get('toolSchemaTokens') or 0),
+                mandatory=False, round_num=round_num,
+                measure=lambda candidate: _measure(
+                    candidate, tools, task, model=model,
+                    precomputed_tool_schema_tokens=before.get(
+                        '_toolSchemaLocalTokens'))['totalTokens']):
+            pricing_action = 'pricing_tier_l1'
+        elif _compact_pricing_tier_before_dispatch(
+                messages, task, round_num=round_num, measurement=before,
+                pricing_target=pricing_target,
+                measure=lambda candidate: _measure(
+                    candidate, tools, task, model=model,
+                    precomputed_tool_schema_tokens=before.get(
+                        '_toolSchemaLocalTokens'))['totalTokens']):
+            pricing_action = 'pricing_tier_l2'
+        else:
+            pricing_action = 'pricing_tier_failed'
+        if task.get('aborted'):
+            from lib.tasks_pkg.compaction._summary_budget import cancel_summary_attempt
+            cancel_summary_attempt(task)
+            raise AbortedError(
+                'Owner stopped prompt admission after pricing-tier compaction')
+        refresh_turn_requirements(messages, task=task, model=model)
+        restore_checklist_context(messages, task=task, model=model)
+        before = _measure(
+            messages, tools, task, model=model,
+            precomputed_tool_schema_tokens=before.get(
+                '_toolSchemaLocalTokens'))
+        hard_ceiling, target = _resolved_ceiling(
+            task, round_num=round_num, input_tokens=before['totalTokens'])
+    if before['totalTokens'] <= target:
+        action = 'admit'
+        if pricing_action:
+            action = ('pricing_tier_insufficient_admit'
+                      if before['totalTokens'] > pricing_target
+                      else f'{pricing_action}_admit')
+        _record(
+            task,
+            round_num=round_num,
+            stage='initial',
+            hard_ceiling=hard_ceiling,
+            target=target,
+            measurement=before,
+            action=action,
+            **({'pricingTargetTokens': pricing_target} if pricing_action else {}),
         )
         return before
 
@@ -367,16 +470,19 @@ def enforce_dispatch_prompt_limit(
                 'contextWindowTokens'),
         )
     compaction_meta: dict[str, Any] = {}
-    reason = (
-        f'final rendered prompt {before["totalTokens"]:,} tokens exceeds '
-        f'{target:,}-token admission target '
-        f'(messages {before["messageTokens"]:,} + tool schemas {before["toolSchemaTokens"]:,})')
     window = (task.get('_contextBudgetDecision') or {}).get('contextWindowTokens')
-    if type(window) is int and window > 0:
-        reason += (f'; route window {window:,}, '
-                   f'output/safety headroom {max(0, window - target):,}')
-    reason += ('; local pre-dispatch safeguard. Row totals estimate the full '
-               'request; the archived snapshot counts messages only.')
+    reason = str(_rust_bridge.call('admission_format_reason', {
+        'kind': 'dispatch_guard',
+        'total_tokens': int(before['totalTokens']),
+        'message_tokens': int(before['messageTokens']),
+        'schema_tokens': int(before['toolSchemaTokens']),
+        'target': int(target),
+        'window': window if type(window) is int and window > 0 else None,
+    }))
+    # A proven provider price boundary is tighter than the physical window;
+    # plan the safety rewrite to land below it in the same summary pass.
+    dispatch_target = (pricing_target
+                       if 0 < pricing_target < target else target)
     compacted = force_compact_if_needed(
         messages,
         task=task,
@@ -392,7 +498,7 @@ def enforce_dispatch_prompt_limit(
         # of surfacing a fatal ContextCompactionError.  Scoped to this pass —
         # proactive economic compaction keeps its summary-only discipline.
         _allow_head_truncate_fallback=True,
-        _dispatch_prompt_target=target,
+        _dispatch_prompt_target=dispatch_target,
         _dispatch_prompt_measure=lambda candidate: _measure(
             candidate, tools, task, model=model,
             precomputed_tool_schema_tokens=before.get('_toolSchemaLocalTokens'))['totalTokens'],
@@ -446,100 +552,41 @@ def enforce_dispatch_prompt_limit(
         or compaction_meta.get('summaryRejectionReason')
         or ''
     ).strip()
-    if not compacted and local_failure:
-        # A failed summary is not automatically fatal: when the uncompacted
-        # prompt still PHYSICALLY fits the model window (prompt + this
-        # round's max_tokens), proceed this round and let the per-round
-        # pipeline retry compaction on the next one. Endpoint-load transport
-        # errors on the summary call are transient — killing the task with
-        # tens of thousands of tokens of window headroom left (TB2.1 v10: 6
-        # trials died at 128K of a 200K window on a summary transport_error)
-        # forfeits otherwise-healthy work for a retryable failure. The fatal
-        # path below stays for prompts that genuinely cannot fit.
-        decision = task.get('_contextBudgetDecision') or {}
-        _context_limit = decision.get('contextWindowTokens', 0)
-        _round_max_tokens = decision.get('resolvedOutputTokens', 0)
-        _safety = decision.get('windowSafetyTokens', 0)
-        _fits = (
-            type(_context_limit) is int and _context_limit > 0
-            and type(_round_max_tokens) is int and _round_max_tokens > 0
-            and type(_safety) is int
-            and after_summary['totalTokens'] <= min(hard_ceiling, _safety)
-            and after_summary['totalTokens'] + _round_max_tokens <= _context_limit
-        )
-        if _fits:
-            logger.warning(
-                '[Admission] summary failed (%s) but prompt (%d tokens) + '
-                'max_tokens (%d) still fits the %d-token window — '
-                'proceeding uncompacted; compaction retries next round',
-                local_failure, after_summary['totalTokens'],
-                _round_max_tokens, _context_limit)
-            _record(
-                task,
-                round_num=round_num,
-                stage='after_summary',
-                hard_ceiling=hard_ceiling,
-                target=target,
-                measurement=after_summary,
-                action='defer_compaction_physical_fit',
-            )
-            return after_summary
-        if credential_cause is not None and local_failure == 'summary_credentials_unavailable':
-            _record(
-                task,
-                round_num=round_num,
-                stage='after_summary',
-                hard_ceiling=hard_ceiling,
-                target=target,
-                measurement=after_summary,
-                action='refuse_summary_credentials',
-            )
-            # Reuse the existing typed vocabulary and envelope recovery action.
-            # Only issued current evidence reconstructs the direct cause; no
-            # prompt, source reference or original exception message is retained.
-            raise LocalRequestPreparationError(
-                'Local prompt admission refused: summary credentials are '
-                'unavailable and required context remains over the prompt '
-                'ceiling. No main-provider request was sent.',
-                stage='prompt_admission_summary',
-            ) from credential_cause
+    verdict = _rust_bridge.call('admission_post_summary_decision', {
+        'compacted': bool(compacted),
+        'local_failure': local_failure,
+        'has_credential_cause': credential_cause is not None,
+        'total_tokens': int(after_summary['totalTokens']),
+        'message_tokens': int(after_summary['messageTokens']),
+        'schema_tokens': int(after_summary['toolSchemaTokens']),
+        'hard_ceiling': int(hard_ceiling),
+        'decision': task.get('_contextBudgetDecision') or None,
+    })
+    outcome = verdict['outcome']
+    if outcome == 'defer_physical_fit':
+        logger.warning(
+            '[Admission] summary failed (%s) but prompt (%d tokens) + '
+            'max_tokens (%d) still fits the %d-token window — '
+            'proceeding uncompacted; compaction retries next round',
+            local_failure, after_summary['totalTokens'],
+            int(verdict['roundMaxTokens']), int(verdict['contextLimit']))
         _record(
-            task,
-            round_num=round_num,
-            stage='after_summary',
-            hard_ceiling=hard_ceiling,
-            target=target,
-            measurement=after_summary,
-            action='refuse_compaction_error',
+            task, round_num=round_num, stage='after_summary',
+            hard_ceiling=hard_ceiling, target=target,
+            measurement=after_summary, action=str(verdict['action']),
         )
-        raise ContextCompactionError(
-            'Automatic context compaction failed locally before provider '
-            f'dispatch ({local_failure}); the prompt remains '
-            f'{after_summary["totalTokens"]:,} tokens. No main-provider '
-            'request was sent.',
-            reason=local_failure,
-        )
-
-    # A generation-level economic guard must not silently destroy durable
-    # history when the semantic summary failed.  Deterministic head truncation
-    # remains reserved for the separate reactive correctness path after a real
-    # provider/window rejection.
+        return after_summary
     _record(
-        task,
-        round_num=round_num,
-        stage='after_summary',
-        hard_ceiling=hard_ceiling,
-        target=target,
-        measurement=after_summary,
-        action='refuse_summary_failed',
+        task, round_num=round_num, stage='after_summary',
+        hard_ceiling=hard_ceiling, target=target,
+        measurement=after_summary, action=str(verdict['action']),
     )
+    if outcome == 'refuse_credentials':
+        raise LocalRequestPreparationError(
+            str(verdict['message']), stage='prompt_admission_summary',
+        ) from credential_cause
     raise ContextCompactionError(
-        'Local prompt admission refused before dispatch: bounded semantic compaction '
-        'did not reduce required context below the local admission ceiling '
-        f'({after_summary["totalTokens"]:,} > {hard_ceiling:,} tokens; '
-        f'messages {after_summary["messageTokens"]:,}, tools '
-        f'{after_summary["toolSchemaTokens"]:,}). No main-provider request was sent.',
-        reason='insufficient_reduction',
+        str(verdict['message']), reason=str(verdict['reason']),
     )
 
 
@@ -547,4 +594,5 @@ __all__ = [
     'PromptAdmissionPlanInput',
     'enforce_dispatch_prompt_limit',
     'plan_dispatch_prompt_limit',
+    'pricing_tier_dispatch_guard_enabled',
 ]

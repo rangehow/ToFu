@@ -54,10 +54,16 @@ from copy import deepcopy
 from functools import lru_cache
 import hashlib
 import json
-import re
+import threading
 import time
 import uuid
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+from lib.conversations import _rust_bridge as _rb
 from lib.conversations.coordinator_reports import CONTRACT
 from lib.conversations.project_coordination import ProjectCoordinationRepository
 from lib.conversations.project_identity import normalize_project_path, project_channel_key
@@ -123,65 +129,77 @@ def _validator(definition):
                                  '$ref': '#/$defs/' + definition})
 
 
-def validate_progress(value, definition):
+# Schema validity is a pure function of (definition, exact JSON content).
+# Record only digests proven valid under the pinned CONTRACT; a fixed-size
+# bounded set prevents unbounded growth while skipping repeated 70-100ms
+# jsonschema walks over unchanged committed task boards on hot reads.
+_VALID_PROGRESS_DIGESTS_LOCK = threading.Lock()
+_VALID_PROGRESS_DIGESTS: dict[tuple[str, bytes], None] = {}
+_VALID_PROGRESS_DIGESTS_LIMIT = 512
+
+
+def _progress_canonical_digest(value) -> bytes | None:
+    if _orjson is None:
+        return None
+    try:
+        raw = _orjson.dumps(value, option=_orjson.OPT_SORT_KEYS)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def _is_plain_json_value(value) -> bool:
+    """Confirm value contains no tuples or non-str dict keys that jsonschema treats differently."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        t = type(current)
+        if t is str or t is int or t is float or t is bool or current is None:
+            continue
+        if t is list:
+            stack.extend(current)
+            continue
+        if t is dict:
+            for k, v in current.items():
+                if type(k) is not str:
+                    return False
+                stack.append(v)
+            continue
+        return False
+    return True
+
+
+def validate_progress(value, definition, *, decoded: bool = False):
+    digest = _progress_canonical_digest(value) if (decoded or _is_plain_json_value(value)) else None
+    if digest is not None:
+        key = (definition, digest)
+        if key in _VALID_PROGRESS_DIGESTS:
+            return value
     error = next(_validator(definition).iter_errors(value), None)
     if error is not None:
         where = '/'.join(str(part) for part in error.absolute_path)
         raise ValueError('Invalid task board' + (' at ' + where if where else '') + ': ' + error.message)
     # The exact strings must also be valid UTF-8 for durable storage.
-    json.dumps(value, ensure_ascii=False).encode('utf-8')
+    if digest is None:
+        json.dumps(value, ensure_ascii=False).encode('utf-8')
+    else:
+        key = (definition, digest)
+        with _VALID_PROGRESS_DIGESTS_LOCK:
+            if len(_VALID_PROGRESS_DIGESTS) >= _VALID_PROGRESS_DIGESTS_LIMIT:
+                _VALID_PROGRESS_DIGESTS.pop(next(iter(_VALID_PROGRESS_DIGESTS)))
+            _VALID_PROGRESS_DIGESTS[key] = None
     return value
-
-
-def _filled(value):
-    if isinstance(value, str):
-        return bool(value.strip())
-    return type(value) is int and value >= 1
 
 
 def blocker_problem(blocker):
     """What a typed blocker is missing, or None when its kind's payload is complete."""
-    if not isinstance(blocker, dict):
-        return 'is not a typed blocker object'
-    kind = blocker.get('kind')
-    if kind not in BLOCKER_PAYLOADS:
-        return ('names no known blocker kind; use exactly one of ' + ', '.join(BLOCKER_PAYLOADS))
-    missing = [name for name in BLOCKER_PAYLOADS[kind] if not _filled(blocker.get(name))]
-    if missing:
-        return ('is ' + kind + ' without ' + ' and '.join(missing) + '; '
-                + _BLOCKER_PAYLOAD_HINTS[kind])
-    if kind == 'needs_external_resource':
-        owner_action = _filled(blocker.get('ownerAction'))
-        unavailable = blocker.get('unavailable') is True
-        if owner_action and unavailable:
-            return ('is needs_external_resource with both ownerAction and unavailable; state exactly one: '
-                    'the owner\'s action, or the limit that stays unverified')
-        if not owner_action and not unavailable:
-            return ('is needs_external_resource without ownerAction or unavailable; '
-                    + _BLOCKER_PAYLOAD_HINTS[kind])
-        if unavailable and not _filled(blocker.get('limit')):
-            return ('is needs_external_resource unavailable without limit; state what stays unverified because '
-                    'the resource cannot be obtained now')
-    return None
+    return _rb.invoke('progress', 'blocker_problem',
+        blocker=blocker, blocker_payloads={k: list(v) for k, v in BLOCKER_PAYLOADS.items()},
+    )
 
 
 def check_blockers(tasks, previous, assignment_problem, *, require_pending=True):
-    """Refuse a write that creates or changes a row whose wait cannot be verified.
-
-    ``previous`` holds the tasks the board already showed: a row carried through
-    byte-identical is legacy, accepted before this rule, and the read projection
-    flags it idle instead of refusing the board that still shows it. Every row
-    this write introduces or changes must validate a blocker it carries; a
-    pending row's ``active_dispatch`` must name an assignment ``assignment_problem``
-    finds running (it returns why it is not, or None). A ``blocked_by_dependency``
-    row passes the same check with its pinned grant revision, so a fictional,
-    foreign, re-granted or already settled assignment cannot be a wait.
-
-    ``require_pending`` asks a new or changed pending row for a blocker. The
-    checklist projection cannot name one (todo_write has no blocker field), so a
-    pending checklist item is accepted and flagged idle instead: it claims no
-    wait that could be unverifiable.
-    """
+    """Refuse a write that creates or changes a row whose wait cannot be verified."""
     for task in tasks:
         if task in previous:
             continue
@@ -210,97 +228,51 @@ def check_blockers(tasks, previous, assignment_problem, *, require_pending=True)
 
 
 def _generic_action(action):
-    # Only pure filler is generic: text in another script is a real action, not an empty one.
-    words = re.findall(r"[a-z']+", action.lower())
-    return bool(words) and all(word in _NON_ACTION_WORDS for word in words)
+    return bool(_rb.call('progress', {'action': 'generic_action', 'text': action}))
 
 
 def task_is_limit(task):
-    """Whether a row states a terminal limit: its external resource cannot be obtained now.
-
-    A limit is reported as what stays unverified, never as a wait and never as
-    idle: no owner action and no dispatch would end it.
-    """
-    blocker = task.get('blocker') or {}
-    return blocker.get('kind') == 'needs_external_resource' and blocker.get('unavailable') is True
+    """Whether a row states a terminal limit: its external resource cannot be obtained now."""
+    return bool(_rb.call('progress', {'action': 'task_is_limit', 'task': task}))
 
 
 def task_is_idle(task, running_assignment_ids=(), dependency_phases=None):
-    """Whether a pending row is parked: nothing acts on it and nothing concrete would start.
-
-    It names no active dispatch, no live dependency and no next action a Worker
-    could start now (an absent or generic one). A dependency whose assignment
-    already settled is not a live wait: ``dependency_phases`` is the evidence
-    read's ``assignmentId -> phase`` map, and a missing entry (unread evidence)
-    never flags a row. A typed external resource or owner question is a
-    specific, checkable wait and is never idle; an unavailable resource is a
-    terminal limit, also never idle. Only the projection reads this; rows and
-    statuses are never changed for it.
-    """
-    if task.get('status') != 'pending':
-        return False
-    blocker = task.get('blocker')
-    if not blocker:
-        return True
-    kind = blocker.get('kind')
-    if kind == 'active_dispatch':
-        return blocker.get('assignmentId') not in running_assignment_ids
-    if kind == 'blocked_by_dependency':
-        return (dependency_phases or {}).get(blocker.get('assignmentId')) in _DEAD_DEPENDENCY_PHASES
-    if kind == 'next_action':
-        return _generic_action(blocker.get('action') or '')
-    return False
+    """Whether a pending row is parked: nothing acts on it and nothing concrete would start."""
+    return bool(_rb.invoke('progress', 'task_is_idle',
+        task=task, running_assignment_ids=list(running_assignment_ids),
+        dependency_phases=dict(dependency_phases or {}),
+    ))
 
 
 def idle_task_keys(head, running_assignment_ids=(), dependency_phases=None):
     """Keys of the pending rows ``task_is_idle`` flags, in board order."""
-    return [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
-            if task_is_idle(task, running_assignment_ids, dependency_phases)]
+    return _rb.invoke('progress', 'idle_task_keys',
+        tasks=head['board']['tasks'], keys=board_task_keys(head),
+        running_assignment_ids=list(running_assignment_ids), dependency_phases=dict(dependency_phases or {}),
+    )
 
 
 def _reconcile_work_phases(work, projected):
     """Do not publish conflicting positive phases for one assignment in one read."""
     if projected is None:
         return False
-    groups = [work] + list(work.get('additionalRequests') or [])
-    work_rows = [row for group in groups for row in group.get('rows') or ()]
-    phases = {row['assignmentId']: row['phase'] for row in work_rows}
-    rows, _, _ = projected
-    conflicts = {row['assignmentId'] for row in rows
-                 if row.get('assignmentId') in phases and row['status'] in _OPEN_TASK_STATUSES
-                 and row['phase'] != 'unknown' and phases[row['assignmentId']] != 'unknown'
-                 and row['phase'] != phases[row['assignmentId']]}
-    for row in work_rows:
-        if row['assignmentId'] in conflicts:
-            row['phase'] = 'unknown'
-    for row in rows:
-        if row.get('assignmentId') in conflicts and row['status'] in _OPEN_TASK_STATUSES:
-            row['phase'] = 'unknown'
-            row.pop('conversationId', None)
-            row.pop('lastEvidenceAt', None)
-    return bool(conflicts)
+    res = _rb.invoke('progress', 'reconcile_work_phases', work=work, projected_rows=projected[0])
+    work.clear()
+    work.update(res['work'])
+    if res['projected_rows'] is not None:
+        projected[0][:] = res['projected_rows']
+    return bool(res['changed'])
 
 
 def _idle_evidence_inputs(head, work, projected):
     """Absence from a partial evidence page is never proof that a Worker ended."""
-    groups = [work] + list(work.get('additionalRequests') or [])
-    rows = [row for group in groups for row in group.get('rows') or ()]
-    if projected is not None:
-        rows.extend(row for row in projected[0] if row.get('assignmentId'))
-    phases = {}
-    for row in rows:
-        phases.setdefault(row['assignmentId'], set()).add(row['phase'])
-    blockers = {(task.get('blocker') or {}).get('assignmentId') for task in head['board']['tasks']
-                if (task.get('blocker') or {}).get('kind') == 'active_dispatch'}
-    running = {identity for identity in blockers if identity not in phases
-               or not phases[identity].issubset(_DEAD_DEPENDENCY_PHASES)}
-    settled = {identity: next(iter(values)) for identity, values in phases.items()
-               if values and values.issubset(_DEAD_DEPENDENCY_PHASES)}
-    return running, settled
+    res = _rb.invoke('progress', 'idle_evidence_inputs',
+        head=head, work=work, projected_rows=projected[0] if projected is not None else None,
+    )
+    return set(res['running_assignment_ids']), res['dependency_phases']
 
 
 def validate_board_call(arguments):
-    # Name a missing blocker payload before the schema's union reports it vaguely.
     tasks, changes = arguments.get('tasks') or (), arguments.get('changes') or ()
     for row in [*tasks, *changes]:
         if not isinstance(row, dict) or not row.get('blocker'):
@@ -322,71 +294,26 @@ def validate_board_call(arguments):
 
 def board_from_update(previous, arguments):
     """Materialize a validated write, preserving every omitted task and field in a patch."""
-    if 'tasks' in arguments:
-        return {'summary': arguments['summary'], 'tasks': arguments['tasks']}
-    if previous is None and 'summary' not in arguments:
-        raise ValueError('summary is required to create the first task board')
-    tasks = list(previous['tasks']) if previous else []
-    positions = {}
-    for index, task in enumerate(tasks):
-        title = task['title']
-        positions[title] = None if title in positions else index
-    seen = set()
-    for change in arguments['changes']:
-        title = change['title']
-        if title in seen:
-            raise ValueError(f'specify one change per title: {title!r}')
-        seen.add(title)
-        if title not in positions:
-            if 'status' not in change:
-                raise ValueError(f'new task {title!r} needs status; to edit a task, use its exact title')
-            tasks.append({key: value for key, value in change.items() if key != 'reason' or value is not None})
-        else:
-            index = positions[title]
-            if index is None:
-                raise ValueError(f'title {title!r} is ambiguous; use a complete replacement to distinguish the tasks')
-            old = tasks[index]
-            updated = {**old, **change}
-            if updated.get('reason') is None or ('reason' not in change and updated['status'] != old['status']):
-                updated.pop('reason', None)
-            # A blocker describes the current status: a status change clears an old one.
-            if updated.get('blocker') is None or ('blocker' not in change and updated['status'] != old['status']):
-                updated.pop('blocker', None)
-            tasks[index] = updated
-    return {'summary': arguments['summary'] if 'summary' in arguments else previous['summary'],
-            'tasks': tasks}
+    return _rb.invoke('progress', 'board_from_update', previous=previous, arguments=arguments)
 
 
 def board_texts(board):
-    """The board's own texts in order, each once: the summary, then each task's title, note and status reason."""
-    texts = [board['summary']]
-    for task in board['tasks']:
-        texts.append(task['title'])
-        texts.extend(task[field] for field in ('progress', 'reason') if field in task)
-    return list(dict.fromkeys(texts))
+    """The board's own texts in order, each once."""
+    return _rb.call('progress', {'action': 'board_texts', 'board': board})
 
 
 def _stored_translations(value, target):
     """``{source: text}`` of a head value's translation when it is in ``target``."""
-    stored = value.get('translation')
-    if not stored or stored['target'] != target:
-        return {}
-    return {entry['source']: entry['text'] for entry in stored['texts']}
+    return _rb.invoke('progress', 'stored_translations', value=value, target=target)
 
 
 def _translation(target, translations, board):
     """``translations`` of ``board``'s texts in board order; None when there is none."""
-    texts = [{'source': text, 'text': translations[text]}
-             for text in board_texts(board) if text in translations]
-    return {'target': target, 'texts': texts} if texts else None
+    return _rb.invoke('progress', 'build_translation', target=target, translations=dict(translations), board=board)
 
 
 def board_task_keys(head):
-    """History identity of each board task, in board order.
-
-    A head written before task history has no ``taskKeys``; each title's first
-    identity is then the key its history record starts (``title_key``).
-    """
+    """History identity of each board task, in board order."""
     keys = head.get('taskKeys')
     if keys is not None:
         return list(keys)
@@ -395,52 +322,17 @@ def board_task_keys(head):
 
 
 def _head_key(owner, project):
-    digest = hashlib.sha256(json.dumps(project, ensure_ascii=False).encode()).hexdigest()
-    return str(owner) + ':' + digest
+    return _rb.invoke('progress', 'head_key', owner=int(owner), project=project)
 
 
 def plan_from_board(board):
     """The board as a checklist: its tasks in order without dropped ones; the summary explains it."""
-    return {'todos': [{'content': task['title'], 'status': task['status']}
-                      for task in board['tasks'] if task['status'] != 'cancelled'],
-            'explanation': board['summary']}
+    return _rb.call('progress', {'action': 'plan_from_board', 'board': board})
 
 
 def board_from_plan(previous, todos, explanation):
-    """The board request a checklist write leaves; None when there is neither a board nor a plan.
-
-    Each item becomes a task, and ValueError names the first one a board task
-    cannot be. A task keeps its note while its title and status stay the same,
-    and its ``due`` while its title stays: a commitment survives a checklist
-    rewrite (docs/PROJECT_COORDINATION.md "Commitments on the task board").
-    The summary stays; a first board takes ``explanation`` when it fits on one
-    line, else the title of its first item in progress, else of its first item.
-    """
-    notes = {(task['title'], task['status']): task
-             for task in (previous or {}).get('tasks', ())}
-    dues = {task['title']: task['due'] for task in (previous or {}).get('tasks', ()) if 'due' in task}
-    tasks = []
-    for number, item in enumerate(todos, 1):
-        title, status = item['content'], item['status']
-        if status not in _PLAN_STATUSES:
-            raise ValueError(f'item {number} is {status}, which no task-board status shows: keep it '
-                             'pending and name what it waits for in reason with update_task_progress')
-        if '\n' in title or '\r' in title:
-            raise ValueError(f'item {number} spans several lines; a task-board task is one line')
-        task = {'title': title, 'status': status}
-        earlier = notes.get((title, status), {})
-        task.update({field: earlier[field] for field in ('progress', 'reason', 'blocker') if field in earlier})
-        if title in dues:
-            task['due'] = dues[title]
-        tasks.append(task)
-    if previous is not None:
-        return {'summary': previous['summary'], 'tasks': tasks}
-    if not tasks:
-        return None
-    line = ' '.join(explanation.split())
-    summary = line or next(
-        (task['title'] for task in tasks if task['status'] == 'in_progress'), tasks[0]['title'])
-    return {'summary': summary, 'tasks': tasks}
+    """The board request a checklist write leaves; None when there is neither a board nor a plan."""
+    return _rb.invoke('progress', 'board_from_plan', previous=previous, todos=list(todos), explanation=explanation)
 
 
 class ProgressWriteUnconfirmed(StorageError):
@@ -514,7 +406,7 @@ class CoordinatorTaskProgress:
         if row is None:
             return None
         try:
-            validate_progress(row['value'], 'progressHead')
+            validate_progress(row['value'], 'progressHead', decoded=True)
             scope = row['value']['scope']
             if scope['owner'] != self.owner or scope['projectPath'] != self.project:
                 raise ValueError('Wrong task board owner/project')
@@ -618,20 +510,11 @@ class CoordinatorTaskProgress:
         except StorageError as error:
             raise ValueError(f'assignment {assignment_id!r} could not be read ({error.code}); read '
                              'get_project_assignment and name a running one') from error
-        request, grant = assignment.get('request') or {}, assignment.get('grant') or {}
-        if (request.get('projectPath') != self.project or request.get('coordinatorId') != scope['coordinatorId']
-                or grant.get('owner') != self.owner
-                or grant.get('bindingRevision') != scope['bindingRevision']):
-            return 'belongs to another Coordinator, project or binding revision'
-        if grant.get('revoked'):
-            return 'is revoked'
-        if revision is not None and grant.get('revision') != revision:
-            return ('is at revision ' + str(grant.get('revision')) + ', not the pinned revision '
-                    + str(revision))
-        status = (assignment.get('execution') or {}).get('status')
-        if status not in ACTIVE_ASSIGNMENT_STATUSES:
-            return 'is not running (status ' + str(status or 'not started') + ')'
-        return None
+        return _rb.invoke(
+            'conversations_ext', 'assignment_problem_check',
+            assignment=assignment, project=self.project, owner=int(self.owner),
+            scope=scope, revision=revision, active_statuses=sorted(ACTIVE_ASSIGNMENT_STATUSES),
+        )
 
     def read_for_coordinator(self, scope, *, title=None):
         """Read the actual board of this tool's binding, never a newer binding's data."""
@@ -795,9 +678,7 @@ class CoordinatorTaskProgress:
         if request is None:
             return None, None
         validate_progress(request, 'progressRequest')
-        for task in request['tasks']:
-            if 'reason' in task and task['status'] not in _REASON_STATUSES:
-                raise ValueError(f"task {task['title']!r}: reason is only for pending (a note beside its blocker) or cancelled (why it stopped)")
+        _rb.call('progress', {'action': 'check_task_reasons', 'tasks': request['tasks']})
         if previous and previous['summary'] == request['summary'] and previous['tasks'] == request['tasks']:
             return current, None
         now_seconds = self.clock()
@@ -850,18 +731,13 @@ class CoordinatorTaskProgress:
             row = self._head()
             if row is None or row['value']['scope'] != scope:
                 return False
-            head = deepcopy(row['value'])
-            receipts = {item['title']: item for item in head.get('commitments', ())}
-            for due in commitments:
-                receipt = receipts.get(due['title'])
-                if receipt is None or receipt['state'] != 'open' or receipt['dueAt'] != due['dueAt']:
-                    continue
-                if receipt.get('wake', {}).get('dueAt') == due['dueAt']:
-                    continue
-                receipt['wake'] = {'dueAt': due['dueAt'], 'at': now, 'via': via,
-                                   'commandId': command_id, 'disposition': disposition}
-            if head == row['value']:
+            res = _rb.invoke('progress', 'mark_commitments_woken_pure',
+                head=row['value'], commitments=list(commitments), now_ms=now, via=via, command_id=command_id,
+                disposition=disposition,
+            )
+            if not res['changed']:
                 return False
+            head = res['head']
             validate_progress(head, 'progressHead')
             try:
                 self.client(write=True).command('record.put', {
@@ -906,23 +782,11 @@ class CoordinatorTaskProgress:
             row = self._head()
             if row is None or row['value']['scope'] != scope:
                 return False
-            board = row['value']['board']
-            merged = _stored_translations(row['value'], target)
-            for source, text in texts.items():
-                normalized = ' '.join(text.split())
-                if normalized:
-                    merged[source] = normalized
-            translation = _translation(target, merged, board)
-            if translation == row['value'].get('translation'):
+            head = _rb.invoke('progress', 'attach_board_translation_pure',
+                current_head=row['value'], scope=scope, target=target, texts=dict(texts),
+            )
+            if head is None:
                 return False
-            head = {'scope': scope, 'board': board}
-            if translation:
-                head['translation'] = translation
-            if row['value'].get('commitments'):
-                head['commitments'] = deepcopy(row['value']['commitments'])
-            for field in ('taskKeys', 'historyDelta'):
-                if field in row['value']:
-                    head[field] = deepcopy(row['value'][field])
             validate_progress(head, 'progressHead')
             try:
                 self.client(write=True).command('record.put', {
@@ -1248,13 +1112,49 @@ def _open_task_key(progress, scope, title):
     return matches[0] if len(matches) == 1 else None
 
 
-def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bindings=None, dispatch=None):
-    """Bind the delegation's row to its Worker through the typed ``active_dispatch`` blocker.
+def _replaceable_delegation_blocker(progress, scope, blocker):
+    """Whether starting a Worker for a row may replace its existing blocker.
 
-    Best effort after the grant exists. A failure leaves the row linked by the
-    assignment's ``boardTaskKeys`` (still visible while the request is read) but
-    without the durable task-history link, so the delegation itself is never
-    failed for it. A row that already carries a blocker is left as written.
+    Unblocked rows, ``next_action`` rows, and rows pointing at a dead
+    ``active_dispatch`` or dead ``blocked_by_dependency`` are bound to the new
+    Worker. A live ``active_dispatch``/dependency or an explicit owner/external
+    wait is preserved untouched.
+    """
+    if not isinstance(blocker, dict) or not blocker:
+        return True
+    kind = blocker.get('kind')
+    if kind == 'next_action':
+        return True
+    if kind == 'active_dispatch':
+        old_id = blocker.get('assignmentId')
+        if not isinstance(old_id, str) or not old_id:
+            return True
+        try:
+            return progress._assignment_problem(scope, old_id) is not None
+        except ValueError:
+            return False
+    if kind == 'blocked_by_dependency':
+        old_id, revision = blocker.get('assignmentId'), blocker.get('revision')
+        if not isinstance(old_id, str) or not old_id:
+            return True
+        try:
+            return progress._assignment_problem(scope, old_id, revision=revision) is not None
+        except ValueError:
+            return False
+    return False
+
+
+def assign_delegation_task(task, scope, title, assignment_id, *, task_keys=None,
+                           client=None, bindings=None, dispatch=None):
+    """Bind the delegation's row(s) to its Worker through the typed ``active_dispatch`` blocker.
+
+    Best effort after the grant exists. Matches open board rows by exact
+    ``task_keys`` when supplied (falling back to unique ``title``), promoting
+    eligible rows to ``in_progress`` with ``active_dispatch``. A failure leaves
+    the row linked by the assignment's ``boardTaskKeys`` (still visible while
+    the request is read) so the delegation itself is never failed for it. Rows
+    with a live ``active_dispatch``/dependency or explicit owner/external wait
+    are left as written.
     """
     from lib.tools.todo import adopt_todo_projection, todo_lock
     starting = _starting_assignment_ids(task, scope)
@@ -1264,15 +1164,21 @@ def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bi
         current, _, head = progress.current()
         if current != scope or head is None:
             return False
-        matches = [row for row in head['board']['tasks']
-                   if row['title'] == title and row['status'] in _OPEN_TASK_STATUSES]
-        if len(matches) != 1 or matches[0].get('blocker'):
+        tasks = head['board']['tasks']
+        candidates = _rb.invoke(
+            'conversations_ext', 'delegation_task_candidates',
+            tasks=tasks, keys=board_task_keys(head),
+            task_keys=list(task_keys) if task_keys else None,
+            title=title, assignment_id=assignment_id,
+        )
+        target_blocker = {'kind': 'active_dispatch', 'assignmentId': assignment_id}
+        changes = [{'title': row['title'], 'status': 'in_progress', 'blocker': target_blocker}
+                   for row in candidates if _replaceable_delegation_blocker(progress, scope, row.get('blocker'))]
+        if not changes:
             return False
         with todo_lock(task):
-            published = _translate(task, scope, lambda target: progress.publish(scope, {
-                'changes': [{'title': title, 'blocker': {'kind': 'active_dispatch',
-                                                        'assignmentId': assignment_id}}]},
-                translation_target=target))
+            published = _translate(task, scope, lambda target: progress.publish(
+                scope, {'changes': changes}, translation_target=target))
             if published['changed']:
                 plan = plan_from_board(published['board'])
                 adopt_todo_projection(task, plan['todos'], plan['explanation'],

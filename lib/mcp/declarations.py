@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import json
 
-from lib.agent_core.tool_errors import MCPDeclarationError
+from lib.storage_contracts.tool_errors import MCPDeclarationError
 
 MAX_DECLARATION_BYTES = 256 * 1024
 MAX_DECLARATIONS = 128

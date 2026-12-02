@@ -14,8 +14,17 @@ from typing import Any
 import math
 import time
 from lib.log import clear_log_context, get_logger, set_req_id
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
+
+
+def _policy_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else {'__nonfinite__': True}
+    return {'__invalid__': True}
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,17 +41,12 @@ class InvocationPolicy:
         return self.parent_task_id is not None
 
     def validate(self) -> None:
-        if (type(self.timeout_seconds) not in (int, float)
-                or not math.isfinite(self.timeout_seconds) or self.timeout_seconds < 0):
-            raise ValueError('Invocation timeout must be finite and nonnegative')
-        if self.max_429_attempts is not None and (
-                type(self.max_429_attempts) is not int or not 1 <= self.max_429_attempts <= 4096):
-            raise ValueError('Invocation provider retry allowance must be 1..4096')
-        if self.parent_task_id is not None and (
-                not isinstance(self.parent_task_id, str) or not self.parent_task_id.strip()):
-            raise ValueError('Invocation creator identity must be a nonempty string')
-        if type(self.kickoff) is not bool:
-            raise ValueError('Invocation kickoff policy must be boolean')
+        _bridge.call('execution_and_rounds.validate_invocation_policy', {
+            'parent_task_id': _policy_json_value(self.parent_task_id),
+            'kickoff': _policy_json_value(self.kickoff),
+            'timeout_seconds': _policy_json_value(self.timeout_seconds),
+            'max_429_attempts': _policy_json_value(self.max_429_attempts),
+        })
 
     @classmethod
     def child(cls, parent_task_id: str, *, timeout_seconds: float = 0,

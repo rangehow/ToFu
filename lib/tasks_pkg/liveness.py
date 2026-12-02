@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass
 
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.explained_wait import explained_wait
 
 logger = get_logger(__name__)
@@ -98,60 +99,41 @@ def silence_origin(task: dict) -> float:
 
 
 def judge(task: dict, now: float, threshold: float, *, commands=None) -> Verdict:
-    """Judge one running task's silence at wall time ``now``; never mutates it.
-
-    ``commands`` are ``(pid, own silence)`` per live foreground command; omitted,
-    they are read from the task's command registry.
-    """
+    """Judge one running task's silence at wall time ``now``; never mutates it."""
     reason = explained_wait(task, now)
     if reason:
-        return Verdict('explained', reason)
-    origin = silence_origin(task)
-    created = task.get('created_at', now)
-    event_silent = now - max(task.get('_t_last_event', created), origin)
-    dispatch_silent = now - max(task.get('_dispatch_heartbeat', created), origin)
-    silent = max(0.0, min(event_silent, dispatch_silent))
-    if commands is None:
-        from lib.project_mod.foreground_command_slots import foreground_command_silences
-        commands = foreground_command_silences(task, now)
-    if commands:
-        commands = [(pid, min(silence, now - origin)) for pid, silence in commands]
-        return _command_ladder(task, commands, now, threshold,
-                               event_silent, dispatch_silent, silent)
-    if event_silent < threshold or dispatch_silent < threshold:
-        return Verdict('alive', silent_seconds=silent)
-    return Verdict('wedged', silent_seconds=silent)
-
-
-def _command_ladder(task, commands, now, threshold, event_silent, dispatch_silent,
-                    silent) -> Verdict:
-    """Judge per command: concurrent rounds can run several in one task.
-
-    Each command keeps its own output clock, so a chatty sibling cannot hide a
-    silent one and the interrupt names the silent pid
-    (docs/contracts/TOOL_EXECUTION_POLICY.md, "Concurrent tool rounds").
-    """
-    pending = task.get('_cmd_interrupt')
-    if isinstance(pending, dict) and (
-            pending.get('pid') is None
-            or pending.get('pid') in {pid for pid, _silence in commands}):
-        issued_at = pending.get('ts', now)
-        try:
-            issued_at = float(issued_at)
-        except (ValueError, TypeError) as error:
-            logger.debug('[Liveness] bad _cmd_interrupt ts (%s) — treating as fresh', error)
-            issued_at = now
-        if (now - issued_at >= command_interrupt_grace_seconds()
-                and event_silent >= threshold and dispatch_silent >= threshold):
-            return Verdict('wedged', silent_seconds=silent)
-        return Verdict('alive', silent_seconds=silent)
-    if dispatch_silent < threshold:
-        return Verdict('alive', silent_seconds=silent)
-    overdue = [(silence, pid) for pid, silence in commands if silence >= threshold]
-    if not overdue:
-        return Verdict('alive', silent_seconds=silent)
-    silence, pid = max(overdue, key=lambda row: row[0])
-    return Verdict('interrupt', silent_seconds=silent, pid=pid, command_silence=silence)
+        res = _bridge.call('execution_and_rounds.judge_liveness', {
+            'explained_reason': str(reason),
+            'now': float(now),
+            'threshold': float(threshold),
+        })
+    else:
+        origin = silence_origin(task)
+        created = task.get('created_at', now)
+        if commands is None:
+            from lib.project_mod.foreground_command_slots import foreground_command_silences
+            commands = foreground_command_silences(task, now)
+        cmd_list = [[pid, float(sil)] for pid, sil in (commands or ())]
+        pending = task.get('_cmd_interrupt')
+        res = _bridge.call('execution_and_rounds.judge_liveness', {
+            'explained_reason': '',
+            'now': float(now),
+            'threshold': float(threshold),
+            'origin': float(origin),
+            'created': float(created),
+            'last_event': float(task.get('_t_last_event', created)),
+            'dispatch_heartbeat': float(task.get('_dispatch_heartbeat', created)),
+            'commands': cmd_list,
+            'cmd_interrupt': pending if isinstance(pending, dict) else None,
+            'interrupt_grace': float(command_interrupt_grace_seconds()),
+        })
+    return Verdict(
+        state=res['state'],
+        reason=res['reason'],
+        silent_seconds=float(res['silent_seconds']),
+        pid=res['pid'],
+        command_silence=float(res['command_silence']),
+    )
 
 
 def is_wedged(task: dict, *, now: float | None = None,

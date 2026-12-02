@@ -37,6 +37,9 @@ enum Behaviour {
     Answer,
     Hang,
     DieOnce,
+    DieThenTimeout,
+    DieThenPeerError,
+    PeerError,
     Die,
 }
 
@@ -72,16 +75,39 @@ impl Session for FakeSession {
                 *self.behaviour.lock().unwrap() = Behaviour::Answer;
                 Err(CallError::Transport("Connection closed".into()))
             }
+            Behaviour::DieThenTimeout => {
+                *self.behaviour.lock().unwrap() = Behaviour::Hang;
+                Err(CallError::Transport("Connection closed".into()))
+            }
+            Behaviour::DieThenPeerError => {
+                *self.behaviour.lock().unwrap() = Behaviour::PeerError;
+                Err(CallError::Transport("Connection closed".into()))
+            }
+            Behaviour::PeerError => Err(CallError::Peer {
+                code: -32602,
+                message: "Correct the query.".into(),
+            }),
             Behaviour::Die => Err(CallError::Transport("Connection closed".into())),
         }
     }
     async fn close(&self) {}
 }
 
+type OnConnect = Arc<Mutex<Option<Box<dyn FnMut() -> Result<Vec<Value>, String> + Send>>>>;
+
 struct FakeConnector {
     sent: Sent,
     behaviour: Arc<Mutex<Behaviour>>,
     connects: AtomicUsize,
+    on_connect: OnConnect,
+}
+
+fn default_tools() -> Vec<Value> {
+    ["submit_job", "confirm_rerun", "catalog_write", "write"]
+        .iter()
+        .map(|n| tool(n, false))
+        .chain(["get_job"].iter().map(|n| tool(n, true)))
+        .collect()
 }
 
 fn tool(name: &str, read_only: bool) -> Value {
@@ -101,16 +127,16 @@ impl Connector for FakeConnector {
         _owner: Option<u64>,
     ) -> Result<Connected, String> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        let tools = match self.on_connect.lock().unwrap().as_mut() {
+            Some(hook) => hook()?,
+            None => default_tools(),
+        };
         Ok(Connected {
             session: Arc::new(FakeSession {
                 sent: self.sent.clone(),
                 behaviour: self.behaviour.clone(),
             }),
-            tools: ["submit_job", "confirm_rerun", "catalog_write", "write"]
-                .iter()
-                .map(|n| tool(n, false))
-                .chain(["get_job"].iter().map(|n| tool(n, true)))
-                .collect(),
+            tools,
             catalog_version: String::new(),
             server_name: "fake".into(),
             server_version: "1".into(),
@@ -160,6 +186,7 @@ impl Scene {
             sent: Arc::default(),
             behaviour: Arc::new(Mutex::new(Behaviour::Answer)),
             connects: AtomicUsize::new(0),
+            on_connect: Arc::default(),
         });
         let bridge = Bridge::new(Some(1), connector.clone(), hooks.clone());
         bridge
@@ -631,4 +658,201 @@ async fn a_parked_server_wakes_on_the_next_call() {
     scene.bridge.park("other").await;
     sent_ok(scene.call("mcp__other__get_job", json!({})).await);
     assert_eq!(scene.connector.connects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn reconnect_rechecks_the_original_read_declaration_before_replay() {
+    struct StoredConfig(Mutex<Option<Value>>);
+
+    #[async_trait]
+    impl tofu_mcp::callback::BindingCalls for StoredConfig {
+        async fn ask(&self, method: &str, _params: Value) -> Result<Value, CallError> {
+            match method {
+                "mcp.config_rows" => {
+                    Ok(self.0.lock().unwrap().clone().unwrap_or_else(|| json!({})))
+                }
+                other => Err(CallError::Unavailable(format!("no handler for {other}"))),
+            }
+        }
+    }
+
+    for change in ["permission", "schema", "removed", "disabled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("router").join("HOPE_QUEUE_POLICY.json");
+        let hooks = Arc::new(RecordingHooks {
+            policy,
+            ..Default::default()
+        });
+        let connector = Arc::new(FakeConnector {
+            sent: Arc::default(),
+            behaviour: Arc::new(Mutex::new(Behaviour::Answer)),
+            connects: AtomicUsize::new(0),
+            on_connect: Arc::default(),
+        });
+        let stored = Arc::new(StoredConfig(Mutex::new(None)));
+        let bridge =
+            Arc::new(Bridge::new(Some(1), connector.clone(), hooks).with_binding(stored.clone()));
+        bridge
+            .connect_server("other", json!({"command": "other-mcp", "timeout": 60}))
+            .await
+            .unwrap();
+        *connector.behaviour.lock().unwrap() = Behaviour::DieOnce;
+        let on_connect = connector.on_connect.clone();
+        if change == "permission" {
+            *on_connect.lock().unwrap() = Some(Box::new(|| Ok(vec![tool("get_job", false)])));
+        } else if change == "schema" {
+            *on_connect.lock().unwrap() = Some(Box::new(|| {
+                Ok(vec![json!({
+                    "name": "get_job",
+                    "inputSchema": {"type": "object", "properties": {"other": {"type": "string"}}},
+                    "annotations": {"readOnlyHint": true},
+                })])
+            }));
+        } else if change == "removed" {
+            *on_connect.lock().unwrap() = Some(Box::new(|| Ok(vec![tool("write", false)])));
+        } else {
+            *stored.0.lock().unwrap() = Some(json!({
+                "other": {"command": "other-mcp", "timeout": 60, "disabled_tools": ["get_job"]}
+            }));
+        }
+        let err = bridge
+            .call_tool("mcp__other__get_job", json!({}), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.is_transport_dead(), "{change}: {err}");
+        assert_eq!(
+            connector.sent.lock().unwrap().len(),
+            1,
+            "{change}: changed read must not replay"
+        );
+        assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn owner_cancellation_during_reconnect_prevents_replay() {
+    let scene = Scene::new(None, "other", "other-mcp").await;
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::DieOnce;
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    *scene.connector.on_connect.lock().unwrap() = Some(Box::new(move || {
+        trigger.cancel();
+        Ok(default_tools())
+    }));
+    let err = scene
+        .bridge
+        .call_tool(
+            "mcp__other__get_job",
+            json!({}),
+            CallOptions {
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), "cancelled");
+    assert_eq!(scene.sent(), 1);
+    assert_eq!(scene.connector.connects.load(Ordering::SeqCst), 2);
+    assert!(
+        !scene
+            .hooks
+            .audit
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(e, _)| e == "mcp_call_timeout"),
+        "cancellation during reconnect must not count as a call timeout"
+    );
+}
+
+#[tokio::test]
+async fn retried_read_settles_health_once_without_a_third_execution() {
+    // 1. Replayed read times out: streak bumps once, no 3rd execution.
+    let scene = Scene::new(None, "other", "other-mcp").await;
+    let timed = || CallOptions {
+        timeout_override: Some(1),
+        ..Default::default()
+    };
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::Hang;
+    assert!(scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap_err()
+        .is_call_timeout());
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::DieThenTimeout;
+    assert!(scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap_err()
+        .is_call_timeout());
+    assert_eq!(
+        scene.sent(),
+        3,
+        "1 initial timeout + 1 dead + 1 replayed timeout"
+    );
+    assert_eq!(scene.connector.connects.load(Ordering::SeqCst), 2);
+    // One more timeout hits the streak of 3 and activates degraded fast-fail.
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::Hang;
+    assert!(scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap_err()
+        .is_call_timeout());
+    let degraded = scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap();
+    assert!(degraded.text().contains("is degraded"));
+
+    // 2. Replayed read receives a peer protocol error: streak resets, no 3rd execution.
+    let scene = Scene::new(None, "other", "other-mcp").await;
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::Hang;
+    for _ in 0..2 {
+        assert!(scene
+            .bridge
+            .call_tool("mcp__other__get_job", json!({}), timed())
+            .await
+            .unwrap_err()
+            .is_call_timeout());
+    }
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::DieThenPeerError;
+    let err = scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap_err();
+    assert!(err.is_peer_answered());
+    assert_eq!(scene.sent(), 4, "2 prior timeouts + 1 dead + 1 peer error");
+    // Streak was cleared, so one more timeout does NOT trip degraded gate.
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::Hang;
+    assert!(scene
+        .bridge
+        .call_tool("mcp__other__get_job", json!({}), timed())
+        .await
+        .unwrap_err()
+        .is_call_timeout());
+    *scene.connector.behaviour.lock().unwrap() = Behaviour::Answer;
+    sent_ok(scene.call("mcp__other__get_job", json!({})).await);
+}
+
+#[tokio::test]
+async fn failed_refresh_keeps_the_original_transport_failure() {
+    for tool_name in ["mcp__other__write", "mcp__other__get_job"] {
+        let scene = Scene::new(None, "other", "other-mcp").await;
+        *scene.connector.behaviour.lock().unwrap() = Behaviour::Die;
+        *scene.connector.on_connect.lock().unwrap() =
+            Some(Box::new(|| Err("server still down".into())));
+        let err = scene.call(tool_name, json!({})).await.unwrap_err();
+        assert!(err.is_transport_dead(), "{tool_name}: {err}");
+        assert!(
+            err.message().contains("Connection closed"),
+            "{tool_name}: {err}"
+        );
+        assert_eq!(scene.sent(), 1, "{tool_name}");
+    }
 }

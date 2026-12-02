@@ -1,17 +1,11 @@
-"""Owned native execution/visibility binding over the shared tool policy.
-
-prepared_execution_tools freezes task authority plus declared local gateway
-contracts. NativeToolProjection borrows RootLoopRequest/executor and prepares
-the final model-visible surface off the serving loop, joining cancellation.
-No second tool handler, registry, pool, storage or model loop is created.
-"""
+"""Owned native execution/visibility binding over the shared tool policy."""
 import asyncio
 from contextvars import copy_context
 import json
 
 from lib.agent_core.native_process import _joined
-
 from lib.log import get_logger, task_log_tag
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -35,15 +29,9 @@ def prepared_execution_tools(task, visible):
             if name in declared and name not in names:
                 tools.append(tool)
                 names.add(name)
-    # Visibility may already contain the shared discovery gateway. Accept only
-    # canonical gateways declared by ordinary assembly, never arbitrary names
-    # from the visible projection or an empty execution authority.
     if any(item['function']['name'] not in names for item in visible):
         raise ValueError('native visible tools are outside task execution authority')
     if tools:
-        # Attaching gateways selects strict document-based ingestion. Explicit
-        # prepared callers may not have run full ROOT assembly; their declared
-        # execution surface must cross the same canonical contract adapter.
         documents = task.setdefault('_toolContractDocumentsByName', {})
         if not isinstance(documents, dict):
             raise ValueError('native prepared execution contracts must be a mapping')
@@ -62,7 +50,7 @@ class NativeToolProjection:
     def _check(self):
         task = self.request.task
         if (task.get('id') != self.task_id or type(task.get('_userId')) is not int
-                or task['_userId'] != self.owner or task.get('status') not in {'pending','running'}):
+                or task['_userId'] != self.owner or task.get('status') not in {'pending', 'running'}):
             raise ValueError('native wire preparation ownership changed')
         if task['abort_event'].is_set():
             raise asyncio.CancelledError
@@ -75,41 +63,31 @@ class NativeToolProjection:
         from lib.tasks_pkg.orchestrator._tool_request_metadata import attach_tool_request_metadata
         from lib.llm.tool_wire import project_tool_wire
         from lib.llm.route_features import native_route_tool_profile
+        from lib.tools.gateway import GATEWAY_TOOL_NAMES
         body = dict(template, tools=self.request.tool_list or [])
-        attach_tool_request_metadata(task, body, self.request.messages if messages is None else messages, self.request.tool_list or [],
-            model=metadata['logical_model'], round_num=round_num, tid=task_log_tag(self.task_id))
+        attach_tool_request_metadata(task, body, self.request.messages if messages is None else messages,
+            self.request.tool_list or [], model=metadata['logical_model'], round_num=round_num,
+            tid=task_log_tag(self.task_id))
         project_tool_wire(body, api_protocol=metadata['protocol'], base_url=metadata['base_url'],
-            oauth='codex' if metadata.get('credential_kind')=='oauth' else '',
+            oauth='codex' if metadata.get('credential_kind') == 'oauth' else '',
             responses_profile=metadata.get('responses_profile') or 'compatible',
             inference_profile=native_route_tool_profile(metadata['inference_profile']))
         self._check()
-        tools = body.get('tools') or []
-        from lib.tools.gateway import GATEWAY_TOOL_NAMES
-        if any(tool.get('type')!='function'
-               or ((tool.get('function') or {}).get('name') not in catalog
-                   and (tool.get('function') or {}).get('name') not in GATEWAY_TOOL_NAMES)
-               for tool in tools):
-            raise ValueError('native wire projection requires declared function tools')
-        # Native consumes portable JSON functions until its stream and replay
-        # implement custom calls; even a pre-marked source stays private.
-        return [{**tool, 'function': {key: value for key, value in tool['function'].items()
-                                     if key != 'x-tofu-freeform'}}
-                if 'x-tofu-freeform' in tool['function'] else tool for tool in tools]
+        return _bridge.call('lifecycle_and_delivery.native_validate_and_strip_wire_tools', {
+            'tools': list(body.get('tools') or ()),
+            'catalog_names': list(catalog),
+            'gateway_names': sorted(GATEWAY_TOOL_NAMES),
+        }, sanitize=True)
 
     def project(self, metadata, template, catalog, messages, round_num):
         """Called by the owned context worker after injection and admission."""
-        return self._prepare(metadata,template,catalog,messages,round_num)
+        return self._prepare(metadata, template, catalog, messages, round_num)
 
     def __call__(self, metadata, template, catalog, messages, round_num):
         return self.project(metadata, template, catalog, messages, round_num)
 
     @staticmethod
     def catalog_for_projection(catalog):
-        """This built-in visibility observer consumes declared names only.
-
-        Preserve constant-time membership; full argument/permission contracts
-        remain with the gateway and native execution configuration.
-        """
         return dict.fromkeys(catalog)
 
     async def prepare(self, metadata, template, catalog):
@@ -125,5 +103,4 @@ class NativeToolProjection:
                 await _joined(future)
             except BaseException as diagnostic_error:
                 logger.debug('prepare failure handled: %s', type(diagnostic_error).__name__)
-                pass
             raise

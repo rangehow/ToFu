@@ -12,7 +12,7 @@ import hashlib
 import json
 import uuid
 
-from lib.agent_core.model_context_revision import model_context_revision
+from lib.storage_contracts.model_context_revision import model_context_revision
 
 
 from lib.storage.errors import StorageError

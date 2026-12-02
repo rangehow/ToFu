@@ -54,10 +54,22 @@ class TestToolTimeoutBreakerWireParity:
         assert "reason='tool_timeout'" in src
         assert "EventType.ROUND_END" in src
 
-    def test_body_sets_exit_reason_format(self):
-        src = inspect.getsource(
-            _tool_timeout_breaker.handle_tool_timeout_circuit_breaker)
-        assert "consecutive_tool_timeouts_" in src
+    def test_body_sets_exit_reason_format(self, monkeypatch):
+        from pathlib import Path
+        rust_src = (
+            Path(__file__).resolve().parents[2]
+            / 'packages/tofu-tasks-runtime/src/orchestrator/leaves.rs'
+        ).read_text()
+        assert "consecutive_tool_timeouts_" in rust_src
+        events = []
+        monkeypatch.setattr(_tool_timeout_breaker, 'append_event', lambda _t, ev: events.append(ev))
+        rs = SimpleNamespace(consecutive_tool_timeouts=2, exit_reason=None, model='m')
+        task = {'convId': 'c'}
+        assert _tool_timeout_breaker.handle_tool_timeout_circuit_breaker(
+            task, rs, round_num=0, tid='deadbeef',
+            tool_timed_out=True, max_consecutive_tool_timeouts=3) is True
+        assert rs.exit_reason == 'consecutive_tool_timeouts_3'
+        assert events and events[-1].get('reason') == 'tool_timeout'
 
 class TestRunTaskDelegation:
     def test_run_task_delegates_to_helper(self):

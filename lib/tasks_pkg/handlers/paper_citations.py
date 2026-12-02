@@ -19,43 +19,25 @@ from lib.tasks_pkg.executor import _build_simple_meta, _finalize_tool_round
 from lib.tasks_pkg.executor import tool_registry
 from lib.tasks_pkg.handlers.paper_build import _conv_id, _resolve_document
 from lib.tasks_pkg.manager._registry import task_user_id
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tools.paper_citations import PAPER_CITATION_TOOL_NAMES
 
 logger = get_logger(__name__)
 
-_LISTED_SEARCH_ROWS = 12
-_LISTED_AUDIT_ROWS = 16
-
-_STATUS_LABEL = {
-    'verified': '✓ 已核实',
-    'mismatch': '✗ 元数据不符',
-    'not_found': '✗ 疑似幻觉（OpenAlex 未找到）',
-    'retracted': '⚠ 已撤稿',
-    'skipped': '– 跳过',
-}
-
 
 def _error_text(exc) -> str:
-    if isinstance(exc, StorageError):
-        return '引用存储暂不可用（%s）：%s' % (exc.code, exc)
-    hints = {
-        'citation_backend': '文献服务（OpenAlex/Crossref）暂不可用，请稍后重试。',
-        'citation_cursor': '请使用上次审计返回的 cursor；重新开始时省略该参数。',
-        'citation_source_changed': '文稿或文献表已变化，请省略 cursor 从头核验新版本。',
-        'citation_query': '请检查标识符或检索词（DOI / OpenAlex ID / arXiv ID）。',
-        'citation_not_found': '该标识符在公开索引中不存在；请用 '
-                              'paper_cite_search 重新检索真实文献。',
-        'invalid_key': '引用键仅允许字母数字与 :_./-，最长 64 字符。',
-        'anchor_not_found': '锚点未命中：请提供在文件中出现的原文片段。',
-        'anchor_ambiguous': '锚点不唯一：请提供更长的原文片段。',
-        'bib_limit': '.bib 已达上限（4096 条 / 4 MiB）；请拆分子库。',
-        'bibtex_invalid': '获取到的 BibTeX 无法解析，请重试或换用 DOI。',
-        'source_path': '目标路径不可用或不在会话项目内。',
-        'source_limit': '源文件超出读取预算。',
-        'write_failed': '日志化写入失败；修改未生效，可重试。',
-    }
-    return '无法完成引用操作：%s。%s' % (
-        exc, hints.get(getattr(exc, 'code', ''), ''))
+    return str(
+        _rust_bridge.call(
+            'handlers.paper_error_text',
+            {
+                'domain': 'citations',
+                'is_storage': isinstance(exc, StorageError),
+                'code': str(getattr(exc, 'code', '') or ''),
+                'message': str(exc),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _search_verdict(fn_args) -> tuple[str, str]:
@@ -63,23 +45,14 @@ def _search_verdict(fn_args) -> tuple[str, str]:
     if not query:
         return '请提供检索关键词（query 参数），例如论文标题或作者+主题。', 'error'
     works = citations.search_works(query, limit=fn_args.get('limit') or 8)
-    if not works:
-        return ('未检索到匹配文献（OpenAlex）。请更换关键词重试；'
-                '严禁凭空编造参考文献。'), 'done'
-    lines = ['检索到 %d 篇真实文献（OpenAlex）：' % len(works)]
-    for work in works[:_LISTED_SEARCH_ROWS]:
-        authors = '、'.join(work['authors'][:3]) or '未知作者'
-        flags = '　⚠ 已撤稿！禁止引用' if work['is_retracted'] else ''
-        lines.append(
-            '  - `%s` %s（%s，%s，被引 %d）%s\n'
-            '    作者：%s；DOI：`%s`；OpenAlex：`%s`'
-            % (work['bibtex_key'], work['title'] or '(无标题)',
-               work['year'] or '?', work['venue'] or '未知出处',
-               work['cited_by_count'], flags, authors,
-               work['doi'] or '无', work['openalex_id'] or '无'))
-    lines.append('用 paper_cite_insert 并传入所选文献的 doi 插入引用；'
-                 '键名建议用列出的 bibtex_key。绝不要手写参考文献条目。')
-    return '\n'.join(lines), 'done'
+    content = str(
+        _rust_bridge.call(
+            'handlers.paper_citations_format_search',
+            {'works': list(works or ())},
+            sanitize=True,
+        )
+    )
+    return content, 'done'
 
 
 def _insert_verdict(base: str, main_file: str, fn_args, task,
@@ -136,79 +109,10 @@ def _insert_verdict(base: str, main_file: str, fn_args, task,
 
 def _audit_verdict(base: str, main_file: str, *, cursor: str = '') -> tuple[str, str]:
     report = citations.audit_document(base, main_file=main_file, cursor=cursor)
-    if not report['bib_files'] and not report['tex_files']:
-        return '文档根目录下没有 .tex/.bib 文件可审计。', 'error'
-    rows = report['verifications']
-    counts = {name: 0 for name in _STATUS_LABEL}
-    coverage = report['coverage']
-    for row in rows:
-        counts[row['status']] = counts.get(row['status'], 0) + 1
-    lines = ['引用审计：%d 个 .bib 文件 / %d 条条目，%d 个 .tex 文件。'
-             % (len(report['bib_files']), report['entries_total'],
-                len(report['tex_files'])),
-             'OpenAlex 核验：已核实 %d，元数据不符 %d，疑似幻觉 %d，已撤稿 %d，'
-             '跳过 %d。' % (counts.get('verified', 0), counts.get('mismatch', 0),
-                          counts.get('not_found', 0), counts.get('retracted', 0),
-                          counts.get('skipped', 0))]
-    lines.append('本批范围：[%d, %d) / %d；source_digest: %s'
-                 % (coverage['start'], coverage['end'], report['entries_total'], report['source_digest']))
-    if report['next_cursor']:
-        lines.append('继续核验：再次调用 paper_citation_audit，沿用 path，传入 cursor。'
-                     '\nnext_cursor: %s' % report['next_cursor'])
-    if report['retry_cursor']:
-        lines.append('本批有未核验条目，服务恢复后用此 cursor 重试本批。'
-                     '\nretry_cursor: %s' % report['retry_cursor'])
-    shown = 0
-    for row in rows:
-        if row['status'] == 'verified' and len(rows) > _LISTED_AUDIT_ROWS:
-            continue
-        evidence = row.get('evidence') or {}
-        detail = ''
-        if row['status'] in ('mismatch', 'retracted'):
-            detail = '（匹配到：%s，%s，相似度 %.2f）' % (
-                str(evidence.get('matched_title') or '?')[:80],
-                evidence.get('matched_year') or '?',
-                float(evidence.get('similarity') or 0.0))
-        elif row['status'] == 'skipped' and row.get('note'):
-            detail = '（%s）' % row['note'][:80]
-        lines.append('  %s `%s`%s'
-                     % (_STATUS_LABEL.get(row['status'], row['status']),
-                        row['key'], detail))
-        shown += 1
-        if shown >= _LISTED_AUDIT_ROWS:
-            lines.append('  …其余 %d 条从略' % (len(rows) - shown))
-            break
-    if report['duplicates']:
-        lines.append('✗ 重复键：%s' % '、'.join(
-            '`%s`' % key for key in report['duplicates'][:8]))
-    if report['undefined']:
-        lines.append('✗ 未定义引用（.bib 中无条目）：%s' % '、'.join(
-            '`%s`' % key for key in report['undefined'][:8]))
-    if report['unused']:
-        lines.append('注意：%d 条条目从未被引用（如 %s）。'
-                     % (len(report['unused']),
-                        '、'.join('`%s`' % k for k in report['unused'][:4])))
-    problems = (counts.get('mismatch', 0) + counts.get('not_found', 0)
-                + counts.get('retracted', 0) + len(report['duplicates'])
-                + len(report['undefined']))
-    if problems:
-        lines.append('请逐条处理上述问题：疑似幻觉条目必须用 paper_cite_search '
-                     '+ paper_cite_insert 换成真实文献；撤稿文献禁止引用。'
-                     '修复后运行 paper_build 复验。')
-        return '\n'.join(lines), 'error'
-    if not report['entries_total']:
-        lines.append('没有可进行外部核验的文献条目；此结果不确认论文的引用充分性或真实性。')
-        return '\n'.join(lines), 'done'
-    if not coverage['complete']:
-        lines.append('引用核验未完成：本批跳过 %d 条，后续待核验 %d 条。'
-                     '当前结果仅覆盖本批；请继续 next_cursor，并补齐 retry_cursor，'
-                     '汇总同一 source_digest 下所有批次的结果后再判断整篇引用。'
-                     '到达末页不证明先前批次已通过；paper_build 只能检查编译。'
-                     % (counts['skipped'], coverage['remaining']))
-        return '\n'.join(lines), 'done'
-    lines.append('全部已核验条目均为真实文献。投稿/提交前可用 paper_build '
-                 '做最终编译验证。')
-    return '\n'.join(lines), 'done'
+    res = _rust_bridge.call(
+        'handlers.paper_citations_format_audit', {'report': report}, sanitize=True
+    )
+    return str(res['content']), str(res['status'])
 
 
 @tool_registry.tool_set(

@@ -1,35 +1,14 @@
-"""Credential-source outage routing shared by the dispatch retry loops.
+"""Credential-source outage routing shared by dispatch retry loops (Rust-backed)."""
 
-Responsibility: ``LocalRequestPreparationError(provider_reached=False)`` caused
-by ``SubscriptionCredentialUnavailableError`` (unreadable source) or
-``SubscriptionLoginRequiredError`` (missing/expired sign-in) proves that one
-credential source could not issue a bearer before provider ingress. Unlike a
-deterministic body-construction failure, an eligible slot that does not share
-that source can still serve the unchanged request under the same model/pin
-constraints. Only unreadable transient sources earn same-source retries, which
-live in the task layer's credential recovery, not here.
-
-Entry point: ``CredentialOutageRouting``, one instance per dispatch call. It
-owns the request-local exclusion of every slot sharing the failed source (same
-key, owner-scoped credential id, or outbound OAuth resolver) and the learned,
-owner-scoped cooldown in ``lib.model_routing.health.owner_health_registry``.
-Only a request by a slot's own positive routing owner learns, consults or
-clears that slot's fact; an ownerless request speaks for no owner.
-A learned cooldown only demotes: the cooled credential is still tried when no
-other eligible slot remains, so its typed error (and the shared credential
-recovery that depends on it) is never replaced by a no-slot error.
-
-Dependencies: the dispatcher slot pool and ``lib.model_routing.health``.
-"""
 from __future__ import annotations
 
+from lib.llm_dispatch import _rust_bridge as _bridge
 from lib.log import get_logger
 
 logger = get_logger(__name__)
 
 
 def credential_source_outage(error):
-    """Return the typed cause when ``error`` is a proven-unsent credential-source outage."""
     from lib.llm.llm_errors import (
         LocalRequestPreparationError, SubscriptionCredentialUnavailableError,
         SubscriptionLoginRequiredError)
@@ -46,34 +25,25 @@ def _bound_account_id(slot) -> str:
     return getattr(binding, 'account_id', '') or ''
 
 
+def _cred_slot_info(slot) -> dict:
+    return {
+        'key_name': str(getattr(slot, 'key_name', '') or ''),
+        'oauth': str(getattr(slot, 'oauth', '') or ''),
+        'bound_account_id': _bound_account_id(slot),
+        'route_credential_id': str(getattr(slot, 'route_credential_id', '') or ''),
+        'routing_owner_user_id': int(getattr(slot, 'routing_owner_user_id', 0) or 0),
+        'routing_tenant_id': str(getattr(slot, 'routing_tenant_id', '') or ''),
+    }
+
+
 def _shares_credential_source(slot, failed) -> bool:
-    if slot.key_name == failed.key_name:
-        return True
-    if bool(failed.oauth) and slot.oauth == failed.oauth:
-        failed_account = _bound_account_id(failed)
-        slot_account = _bound_account_id(slot)
-        if failed_account and slot_account:
-            # Distinct account generations issue distinct bearers; one
-            # account's outage says nothing about its siblings.
-            return (failed_account == slot_account
-                    and slot.routing_owner_user_id == failed.routing_owner_user_id
-                    and slot.routing_tenant_id == failed.routing_tenant_id)
-        if failed_account or slot_account:
-            # A bound generation and the legacy single-login resolver are
-            # different sources even under one credential row.
-            return False
-    if (failed.route_credential_id
-            and slot.route_credential_id == failed.route_credential_id
-            and slot.routing_owner_user_id == failed.routing_owner_user_id
-            and slot.routing_tenant_id == failed.routing_tenant_id):
-        return True
-    # Within one request every unbound slot of a subscription kind resolves
-    # its bearer through the same outbound login resolver for the owner.
-    return bool(failed.oauth) and slot.oauth == failed.oauth
+    return bool(_bridge.call('outage_credential_shares_source', {
+        'slot': _cred_slot_info(slot),
+        'failed': _cred_slot_info(failed),
+    }))
 
 
 def _requesting_owner(owner_user_id):
-    """Positive requesting owner id, or None for an ownerless request."""
     from lib.identity import require_user_id
     try:
         return require_user_id(owner_user_id, context='credential outage routing')
@@ -82,12 +52,6 @@ def _requesting_owner(owner_user_id):
 
 
 def _learned_credential(slot, owner):
-    """Owner-scoped credential identity, or None when health is unattributable.
-
-    Subscription slots of every owner share one outbound resolver, so an
-    ownerless failure attributed to each slot's owner would cool every owner's
-    credential at once. A request never teaches another owner's table either.
-    """
     if (owner is None or slot.routing_owner_user_id != owner
             or not slot.route_credential_id):
         return None
@@ -95,7 +59,6 @@ def _learned_credential(slot, owner):
 
 
 def _learned_account(slot, owner):
-    """Owner-scoped bound account identity, or None for unbound slots."""
     account_id = _bound_account_id(slot)
     if owner is None or slot.routing_owner_user_id != owner or not account_id:
         return None
@@ -144,18 +107,12 @@ class CredentialOutageRouting:
         return cooled
 
     def retry_cooled(self) -> bool:
-        """Re-admit learned-cooled slots once no other eligible slot remains."""
         if not self.cooled_keys:
             return False
         self.cooled_keys.clear()
         return True
 
     def absorb(self, error, slot, *, log_prefix='') -> bool:
-        """Exclude and learn a proven-unsent credential-source outage.
-
-        Returns False for every other failure; the caller then surfaces the
-        error unchanged.
-        """
         cause = credential_source_outage(error)
         if cause is None:
             return False
@@ -167,22 +124,21 @@ class CredentialOutageRouting:
             reason, source = 'sign_in_required', slot.oauth or 'subscription'
         else:
             reason, source = cause.reason, cause.credential_source
-        sharing = [candidate for candidate in self._slots()
-                   if _shares_credential_source(candidate, slot)]
-        keys = {candidate.key_name for candidate in sharing} | {slot.key_name}
+
+        impact = _bridge.call('outage_credential_impact', {
+            'failed': _cred_slot_info(slot),
+            'pool': [_cred_slot_info(c) for c in self._slots()],
+            'owner': self._owner,
+        })
+        keys = set(impact.get('keys') or ())
         self.failed_keys |= keys
         self.cooled_keys -= keys
         scope = classify_failure(kind=CREDENTIAL_SOURCE_UNAVAILABLE)
-        learned_accounts = {_learned_account(candidate, self._owner)
-                            for candidate in (slot, *sharing)} - {None}
-        for owner, tenant, account_id, provider in learned_accounts:
+        for owner, tenant, account_id, provider in impact.get('learned_accounts') or ():
             owner_health_registry(owner, tenant).record_failure(
                 HealthTarget('subscription_account', account_id, provider),
                 reason=f'{CREDENTIAL_SOURCE_UNAVAILABLE}:{reason}')
-        learned = {_learned_credential(candidate, self._owner)
-                   for candidate in (slot, *sharing)
-                   if _learned_account(candidate, self._owner) is None} - {None}
-        for owner, tenant, credential_id in learned:
+        for owner, tenant, credential_id in impact.get('learned_credentials') or ():
             owner_health_registry(owner, tenant).record_failure(
                 HealthTarget(scope, credential_id),
                 reason=f'{CREDENTIAL_SOURCE_UNAVAILABLE}:{reason}')
@@ -193,7 +149,6 @@ class CredentialOutageRouting:
         return True
 
     def note_success(self, slot) -> None:
-        """A verified provider success proves the slot's credential source healthy."""
         from lib.model_routing.health import (
             HealthTarget, existing_owner_health_registry, owner_health_learned)
         if not owner_health_learned():

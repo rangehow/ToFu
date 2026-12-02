@@ -977,3 +977,53 @@ fn a_stop_ends_a_wait_for_admission() {
     });
     drop(held);
 }
+
+#[test]
+fn shard_directory_barriers_respect_foreground_share_admission() {
+    let mut graph = TestGraph::new();
+    let root = graph.tree("share-barrier", 2, 2, 2);
+    let untyped = closed();
+    let stop = AtomicBool::new(false);
+    let (vfs, store) = destination();
+    vfs.allow_concurrent_file_publication().unwrap();
+    let share = ForegroundShare::starting_at(1, false);
+    // Hold the sole admitted slot so even a shard directory sync must wait
+    // until foreground pressure releases or stop fires.
+    let held = share.enter(&stop, "backup copy stopping").unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let graph = &graph;
+        let store = &store;
+        let untyped = &untyped;
+        let stop = &stop;
+        let share = &share;
+        scope.spawn(move || {
+            let outcome = copy_graph(
+                &GraphCopy {
+                    graph,
+                    destination: store,
+                    present: PresentBlocks::Closed { untyped },
+                    record_untyped: None,
+                    stop,
+                    progress: None,
+                    share: Some(share),
+                },
+                vec![root],
+            );
+            let _ = done_tx.send(outcome.map(|o| o.metrics.directory_barriers));
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(40))
+                .is_err(),
+            "copy must wait on foreground share admission"
+        );
+        drop(held);
+        let barriers = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(barriers > 0);
+    });
+    assert_closed(&graph, &store);
+}

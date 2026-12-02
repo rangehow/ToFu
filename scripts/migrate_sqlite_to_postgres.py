@@ -39,8 +39,8 @@ except ModuleNotFoundError as exc:  # direct ``python scripts/...`` execution
         raise
     import migrate_pg_to_sqlite as _reverse_migrator
 
-from lib.storage_authority_sql import offline_maintenance as _SQLITE_TOOLING
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from lib.storage.tofudb_migration import offline_maintenance as _SQLITE_TOOLING
+from lib.storage.tofudb_migration.sql_schema import SCHEMA_VERSION
 
 
 _MIGRATION_LOCK_NAMESPACE = 'tofu.storage'
@@ -253,7 +253,7 @@ def open_sqlite_snapshot(path: Path) -> Iterator[SQLiteSnapshot]:
 
 @contextmanager
 def _project_lease(data_dir: Path):
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
 
     lease = ProjectLease(
         data_dir,
@@ -321,14 +321,13 @@ def sequence_setval_state(maximum: Any) -> tuple[int, bool]:
 
 
 class PsycopgMigrationTarget:
-    """Thin offline adapter that reuses Sidecar session/schema authorities."""
+    """Thin offline adapter for PostgreSQL migration targets."""
 
     def __init__(self, dsn: str, connect_timeout: int) -> None:
         import psycopg
         from psycopg import sql
         from psycopg.rows import dict_row
         from psycopg.types.json import Json, Jsonb
-        from lib.storage_authority_sql.adapters.postgres import PostgresSession
 
         self._psycopg = psycopg
         self._sql = sql
@@ -341,34 +340,58 @@ class PsycopgMigrationTarget:
             application_name='tofu-sqlite-to-postgres-migration',
             connect_timeout=connect_timeout,
         )
-        self.session = PostgresSession(self.connection)
 
     def acquire_migration_lock(self) -> None:
         with self.connection.cursor() as cursor:
             cursor.execute('SET LOCAL statement_timeout = 0')
             cursor.execute('SET LOCAL idle_in_transaction_session_timeout = 0')
             cursor.execute('SET LOCAL lock_timeout = 5000')
-        # Match the one-shot schema Job's lock first, then own the data import.
-        self.session.lock_key(_MIGRATION_LOCK_NAMESPACE, _SCHEMA_LOCK_KEY)
-        self.session.lock_key(_MIGRATION_LOCK_NAMESPACE, _MIGRATION_LOCK_KEY)
+            # Match the one-shot schema Job's lock first, then own the data import.
+            cursor.execute(
+                'SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s)) AS locked',
+                (_MIGRATION_LOCK_NAMESPACE, _SCHEMA_LOCK_KEY),
+            )
+            cursor.execute(
+                'SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s)) AS locked',
+                (_MIGRATION_LOCK_NAMESPACE, _MIGRATION_LOCK_KEY),
+            )
 
     def validate_schema_version(self) -> int:
-        from lib.storage_authority_sql.schema import validate_schema_version
-
-        return validate_schema_version(self.session)
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT meta_value FROM storage_meta WHERE meta_key=%s',
+                ('schema_version',),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise MigrationRefused('PostgreSQL storage schema version is missing')
+        try:
+            version = int(row['meta_value'])
+        except (TypeError, ValueError) as exc:
+            raise MigrationRefused('PostgreSQL storage schema version is invalid') from exc
+        if version != SCHEMA_VERSION:
+            raise MigrationRefused(
+                f'PostgreSQL schema version {version} does not match expected {SCHEMA_VERSION}'
+            )
+        return version
 
     def table_names(self) -> list[str]:
-        rows = self.session.fetch_all(
-            "SELECT tablename AS name FROM pg_tables "
-            "WHERE schemaname='public' ORDER BY tablename")
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT tablename AS name FROM pg_tables "
+                "WHERE schemaname='public' ORDER BY tablename"
+            )
+            rows = cursor.fetchall()
         return [str(row['name']) for row in rows]
 
     def column_specs(self, table: str) -> list[ColumnSpec]:
-        rows = self.session.fetch_all(
-            'SELECT column_name, udt_name FROM information_schema.columns '
-            'WHERE table_schema=? AND table_name=? ORDER BY ordinal_position',
-            ('public', table),
-        )
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT column_name, udt_name FROM information_schema.columns '
+                'WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position',
+                ('public', table),
+            )
+            rows = cursor.fetchall()
         return [
             ColumnSpec(str(row['column_name']), str(row['udt_name']))
             for row in rows
@@ -385,12 +408,16 @@ class PsycopgMigrationTarget:
         return int(row['count'])
 
     def metadata_rows(self) -> list[tuple[str, str]]:
-        rows = self.session.fetch_all(
-            'SELECT meta_key, meta_value FROM storage_meta ORDER BY meta_key')
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT meta_key, meta_value FROM storage_meta ORDER BY meta_key'
+            )
+            rows = cursor.fetchall()
         return [(str(row['meta_key']), str(row['meta_value'])) for row in rows]
 
     def prepare_metadata_import(self) -> None:
-        self.session.execute('DELETE FROM storage_meta')
+        with self.connection.cursor() as cursor:
+            cursor.execute('DELETE FROM storage_meta')
 
     def _adapt_value(self, value: Any, column: ColumnSpec) -> Any:
         if value is None:

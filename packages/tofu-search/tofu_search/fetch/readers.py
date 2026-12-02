@@ -1,70 +1,51 @@
-"""tofu_search.fetch.readers — Site-specific "reader" handlers.
-
-A *reader* turns a URL that the anonymous HTTP/Playwright pipeline cannot
-usefully extract (JS-only social apps, login walls) into a clean text block by
-hitting a public, no-login data endpoint instead of scraping the page shell.
-
-This is the middle tier of the fetch policy:
-
-    skip (never fetch)  →  reader-handled (public text endpoint)  →  normal fetch
-
-Design mirrors :mod:`tofu_search.providers`: an extensible registry (domain →
-handler), NOT an if/else chain, so new sites are added by registering another
-:class:`SiteReader`. A reader ``matches`` a URL and ``read`` returns extracted
-text or ``None`` (miss → the caller falls through to the normal pipeline / skip
-policy). Readers own only their public data endpoint; they reuse
-:func:`tofu_search.http_client.http_get` for transport — no duplicated request
-logic.
-
-The first reader is :class:`TwitterReader`, which reads a tweet/status URL via
-the Twitter syndication endpoint (``cdn.syndication.twimg.com/tweet-result``).
-That endpoint requires no login; its ``token`` query param is not
-server-validated (a random string works), but we generate the canonical token
-(Vercel react-tweet's algorithm) for forward-compatibility.
-"""
+"""tofu_search.fetch.readers — Site-specific public-endpoint readers (Rust-backed)."""
 
 from __future__ import annotations
 
-import collections
-import math
-import re
+import os
 import threading
 from typing import List, Optional
 
+from tofu_search._native_kernels import (
+    format_github_item,
+    format_hn_thread,
+    format_openalex_work,
+    format_stackexchange_qa,
+    format_wikipedia_extract,
+)
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.http_client import http_get
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
 
+_API_READER_UA = 'TofuSearch/0.12 (+https://github.com/tofu-search)'
+_API_HEADERS = {'User-Agent': _API_READER_UA, 'Accept': 'application/json'}
+
 __all__ = [
     'SiteReader',
     'TwitterReader',
+    'WikipediaReader',
+    'StackExchangeReader',
+    'HackerNewsReader',
+    'GitHubApiReader',
+    'OpenAlexPaperReader',
     'register_reader',
     'get_reader',
     'get_readers',
 ]
 
 
-# ═══════════════════════════════════════════════════════
-#  Reader interface + registry
-# ═══════════════════════════════════════════════════════
-
 class SiteReader:
-    """Base class for a site-specific public-endpoint reader.
-
-    Subclass and override :meth:`matches` and :meth:`read`. A reader must be
-    cheap to construct and thread-safe (readers are shared process-wide).
-    """
+    """Base class for a site-specific public-endpoint reader."""
 
     name = 'base'
 
     def matches(self, url: str) -> bool:
-        """Return True when this reader can handle ``url``."""
         return False
 
     def read(self, url: str, *, max_chars: Optional[int] = None,
              timeout: int = 15) -> Optional[str]:
-        """Return extracted text for ``url``, or None on any miss/failure."""
         return None
 
 
@@ -73,24 +54,17 @@ _readers: List[SiteReader] = []
 
 
 def register_reader(reader: SiteReader) -> None:
-    """Append a reader to the registry (first-match-wins on lookup)."""
     with _lock:
         _readers.append(reader)
     logger.info('[Reader] registered %s', getattr(reader, 'name', reader))
 
 
 def get_readers() -> List[SiteReader]:
-    """Return a snapshot of the registered readers."""
     with _lock:
         return list(_readers)
 
 
 def get_reader(url: str) -> Optional[SiteReader]:
-    """Return the first registered reader whose ``matches(url)`` is True.
-
-    Defended: a reader whose ``matches`` raises is skipped (logged at debug),
-    so a buggy reader degrades to the normal pipeline rather than crashing it.
-    """
     for reader in get_readers():
         try:
             if reader.matches(url):
@@ -101,21 +75,8 @@ def get_reader(url: str) -> Optional[SiteReader]:
     return None
 
 
-# ═══════════════════════════════════════════════════════
-#  Twitter / X syndication reader
-# ═══════════════════════════════════════════════════════
-
 _SYNDICATION_URL = 'https://cdn.syndication.twimg.com/tweet-result'
 
-# x.com / twitter.com status URL → tweet id. Accepts www./mobile. subdomains,
-# /<user>/status/<id> and /i/web/status/<id> shapes, trailing junk tolerated.
-_STATUS_RE = re.compile(
-    r'^https?://(?:[\w-]+\.)*(?:twitter|x)\.com/'
-    r'(?:[^/]+/status|i/web/status)/(?P<id>\d+)',
-    re.IGNORECASE,
-)
-
-# The feature flags react-tweet sends; the endpoint wants them present.
 _FEATURES = ';'.join([
     'tfw_timeline_list:',
     'tfw_follower_count_sunset:true',
@@ -135,117 +96,43 @@ _FEATURES = ';'.join([
 
 
 def _js_number_to_string(val: float, radix: int) -> str:
-    """Port of V8's ``Number.prototype.toString(radix)`` (ES5 §9.8.1).
-
-    Needed to reproduce Vercel react-tweet's token generator byte-for-byte.
-    Adapted from yt-dlp's ``jsinterp.js_number_to_string`` (Unlicense).
-    """
-    if math.isnan(val):
-        return 'NaN'
-    if val == 0:
-        return '0'
-    if math.isinf(val):
-        return '-Infinity' if val < 0 else 'Infinity'
-
-    ALPHABET = b'0123456789abcdefghijklmnopqrstuvwxyz.-'
-
-    result: collections.deque = collections.deque()
-    sign = val < 0
-    val = abs(val)
-    fraction, integer = math.modf(val)
-    delta = max(math.nextafter(.0, math.inf), math.ulp(val) / 2)
-
-    if fraction >= delta:
-        result.append(-2)  # '.'
-    while fraction >= delta:
-        delta *= radix
-        fraction, digit = math.modf(fraction * radix)
-        result.append(int(digit))
-        needs_rounding = fraction > 0.5 or (fraction == 0.5 and int(digit) & 1)
-        if needs_rounding and fraction + delta > 1:
-            for index in reversed(range(1, len(result))):
-                if result[index] + 1 < radix:
-                    result[index] += 1
-                    break
-                result.pop()
-            else:
-                integer += 1
-            break
-
-    integer, digit = divmod(int(integer), radix)
-    result.appendleft(digit)
-    while integer > 0:
-        integer, digit = divmod(integer, radix)
-        result.appendleft(digit)
-
-    if sign:
-        result.appendleft(-1)  # '-'
-
-    return bytes(ALPHABET[d] for d in result).decode('ascii')
+    return _rb.call('readers', {
+        'action': 'js_number_to_string',
+        'val': float(val),
+        'radix': int(radix),
+    })
 
 
 def _syndication_token(tweet_id: str) -> str:
-    """Reproduce ``((id/1e15)*PI).toString(36).replace(/(0+|\\.)/g,'')``."""
-    raw = _js_number_to_string((int(tweet_id) / 1e15) * math.pi, 36)
-    return raw.translate(str.maketrans(dict.fromkeys('0.')))
+    return _rb.call('readers', {
+        'action': 'syndication_token',
+        'tweet_id': str(tweet_id),
+    })
 
 
 def extract_tweet_id(url: str) -> Optional[str]:
-    """Return the numeric tweet id from a status URL, or None if not one.
-
-    A non-status x.com/twitter.com URL (home, profile, /search) returns None,
-    so it falls through to the normal skip/fetch policy.
-    """
-    m = _STATUS_RE.match(url or '')
-    return m.group('id') if m else None
-
-
-def _format_one(tweet: dict) -> str:
-    """Format a single tweet dict (author line + body) — no nested tweets."""
-    user = tweet.get('user') or {}
-    name = (user.get('name') or '').strip()
-    screen = (user.get('screen_name') or '').strip()
-    created = (tweet.get('created_at') or '').strip()
-    text = (tweet.get('text') or '').strip()
-
-    who = name
-    if screen:
-        who = f'{name} (@{screen})' if name else f'@{screen}'
-    header = who or 'Unknown author'
-    if created:
-        header = f'{header} · {created}'
-    return f'{header}\n\n{text}'.strip()
+    return _rb.call('readers', {
+        'action': 'extract_tweet_id',
+        'url': url or '',
+    })
 
 
 def parse_tweet_result(data: dict, url: str = '') -> Optional[str]:
-    """Turn a ``tweet-result`` JSON payload into a clean text block.
-
-    Handles tombstones (deleted) and empty (not-found) payloads → None. Inlines
-    a parent (reply-to) or quoted tweet when present, since the syndication
-    endpoint embeds them. Pure function — unit-tested against fixtures.
-    """
     if not isinstance(data, dict) or not data:
         return None
-    typename = data.get('__typename')
-    if typename == 'TweetTombstone':
-        logger.debug('[Reader:twitter] tombstone (deleted/unavailable) — %s', url[:80])
-        return None
-    # A valid tweet payload has text; guard against unexpected shapes.
-    if not (data.get('text') or data.get('user')):
-        logger.debug('[Reader:twitter] payload has no tweet text — %s', url[:80])
-        return None
+    out = _rb.call('readers', {
+        'action': 'parse_tweet_result',
+        'data': data,
+    }, sanitize=True, strict=False)
+    if out is None:
+        logger.debug('[Reader:twitter] tombstone/empty — %s', url[:80])
+    return out
 
-    parts = [_format_one(data)]
 
-    parent = data.get('parent')
-    if isinstance(parent, dict) and parent.get('text'):
-        parts.append('— In reply to —\n' + _format_one(parent))
-
-    quoted = data.get('quoted_tweet')
-    if isinstance(quoted, dict) and quoted.get('text'):
-        parts.append('— Quoting —\n' + _format_one(quoted))
-
-    return '\n\n'.join(parts).strip() or None
+def _truncate_reader_text(text: str, max_chars: Optional[int]) -> str:
+    if max_chars and len(text) > max_chars:
+        return text[:max_chars] + '\n[…truncated]'
+    return text
 
 
 class TwitterReader(SiteReader):
@@ -291,19 +178,240 @@ class TwitterReader(SiteReader):
             return None
         logger.info('[Reader:twitter] HIT id=%s (%d chars) — %s',
                     tweet_id, len(text), url[:80])
-        if max_chars and len(text) > max_chars:
-            return text[:max_chars] + '\n[…truncated]'
-        return text
+        return _truncate_reader_text(text, max_chars)
+
+
+class WikipediaReader(SiteReader):
+    """Read Wikipedia articles via the official MediaWiki extracts API."""
+
+    name = 'wikipedia'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str]]:
+        row = _rb.call('readers', {'action': 'parse_wikipedia_url', 'url': url or ''})
+        return (row[0], row[1]) if row else None
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        lang, title = parsed
+        api_url = f'https://{lang}.wikipedia.org/w/api.php'
+        params = {
+            'action': 'query',
+            'prop': 'extracts',
+            'explaintext': '1',
+            'redirects': '1',
+            'format': 'json',
+            'titles': title.replace('_', ' '),
+        }
+        try:
+            resp = http_get(api_url, params=params, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:wikipedia] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            logger.debug('[Reader:wikipedia] HTTP %d — %s', resp.status_code, url[:80])
+            return None
+        text = format_wikipedia_extract(resp.text, url)
+        if not text:
+            return None
+        logger.info('[Reader:wikipedia] HIT %s:%s (%d chars)', lang, title[:60], len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+class StackExchangeReader(SiteReader):
+    """Read Stack Overflow / Stack Exchange Q&A via the official v2.3 API."""
+
+    name = 'stackexchange'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str]]:
+        row = _rb.call('readers', {'action': 'parse_stackexchange_url', 'url': url or ''})
+        return (row[0], row[1]) if row else None
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        site, qid = parsed
+        base_url = f'https://api.stackexchange.com/2.3/questions/{qid}'
+        q_params = {'site': site, 'filter': 'withbody'}
+        a_params = {'site': site, 'order': 'desc', 'sort': 'votes',
+                    'pagesize': '5', 'filter': 'withbody'}
+        try:
+            q_resp = http_get(base_url, params=q_params, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:stackexchange] request failed %s: %s', url[:80], e)
+            return None
+        if not q_resp.ok:
+            return None
+        answers_text = ''
+        try:
+            a_resp = http_get(f'{base_url}/answers', params=a_params,
+                              headers=_API_HEADERS, timeout=timeout)
+            if a_resp.ok:
+                answers_text = a_resp.text
+        except Exception:
+            answers_text = ''
+        text = format_stackexchange_qa(q_resp.text, answers_text)
+        if not text:
+            return None
+        logger.info('[Reader:stackexchange] HIT %s/%s (%d chars)', site, qid, len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+class HackerNewsReader(SiteReader):
+    """Read Hacker News discussions via Algolia HN API (with Firebase fallback)."""
+
+    name = 'hackernews'
+
+    @staticmethod
+    def _extract_id(url: str) -> Optional[str]:
+        return _rb.call('readers', {'action': 'extract_hn_id', 'url': url or ''})
+
+    def matches(self, url: str) -> bool:
+        return self._extract_id(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        item_id = self._extract_id(url)
+        if not item_id:
+            return None
+        try:
+            resp = http_get(f'https://hn.algolia.com/api/v1/items/{item_id}',
+                            headers=_API_HEADERS, timeout=timeout)
+            if resp.ok:
+                text = format_hn_thread(resp.text, [])
+                if text:
+                    logger.info('[Reader:hackernews] HIT algolia id=%s (%d chars)',
+                                item_id, len(text))
+                    return _truncate_reader_text(text, max_chars)
+        except Exception as e:
+            logger.debug('[Reader:hackernews] algolia failed id=%s: %s', item_id, e)
+        try:
+            resp = http_get(f'https://hacker-news.firebaseio.com/v0/item/{item_id}.json',
+                            headers=_API_HEADERS, timeout=timeout)
+            if resp.ok:
+                text = format_hn_thread(resp.text, [])
+                if text:
+                    logger.info('[Reader:hackernews] HIT firebase id=%s (%d chars)',
+                                item_id, len(text))
+                    return _truncate_reader_text(text, max_chars)
+        except Exception as e:
+            logger.debug('[Reader:hackernews] firebase failed id=%s: %s', item_id, e)
+        return None
+
+
+class GitHubApiReader(SiteReader):
+    """Read GitHub issues, pull requests, and release notes via api.github.com."""
+
+    name = 'github_api'
+
+    @staticmethod
+    def _parse_url(url: str) -> Optional[tuple[str, str, str, str]]:
+        row = _rb.call('readers', {'action': 'parse_github_api_url', 'url': url or ''})
+        return (row[0], row[1], row[2], row[3]) if row else None
+
+    def matches(self, url: str) -> bool:
+        return self._parse_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        parsed = self._parse_url(url)
+        if not parsed:
+            return None
+        owner, repo, kind, ref = parsed
+        headers = {**_API_HEADERS, 'Accept': 'application/vnd.github+json'}
+        token = (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or '').strip()
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        if kind == 'release':
+            api_url = f'https://api.github.com/repos/{owner}/{repo}/releases/tags/{ref}'
+            comments_url = ''
+        else:
+            api_url = f'https://api.github.com/repos/{owner}/{repo}/issues/{ref}'
+            comments_url = f'{api_url}/comments'
+        try:
+            resp = http_get(api_url, headers=headers, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:github_api] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            return None
+        comments_text = ''
+        if comments_url:
+            try:
+                c_resp = http_get(comments_url, params={'per_page': '10'},
+                                  headers=headers, timeout=timeout)
+                if c_resp.ok:
+                    comments_text = c_resp.text
+            except Exception:
+                comments_text = ''
+        text = format_github_item(resp.text, comments_text, kind)
+        if not text:
+            return None
+        logger.info('[Reader:github_api] HIT %s/%s %s/%s (%d chars)',
+                    owner, repo, kind, ref, len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+class OpenAlexPaperReader(SiteReader):
+    """Read DOI and OpenAlex paper links via the keyless OpenAlex Works API."""
+
+    name = 'openalex'
+
+    @staticmethod
+    def _api_url(url: str) -> Optional[str]:
+        return _rb.call('readers', {'action': 'openalex_paper_api_url', 'url': url or ''})
+
+    def matches(self, url: str) -> bool:
+        return self._api_url(url) is not None
+
+    def read(self, url: str, *, max_chars: Optional[int] = None,
+             timeout: int = 15) -> Optional[str]:
+        api_url = self._api_url(url)
+        if not api_url:
+            return None
+        try:
+            resp = http_get(api_url, headers=_API_HEADERS, timeout=timeout)
+        except Exception as e:
+            logger.debug('[Reader:openalex] request failed %s: %s', url[:80], e)
+            return None
+        if not resp.ok:
+            return None
+        text = format_openalex_work(resp.text)
+        if not text:
+            return None
+        logger.info('[Reader:openalex] HIT %s (%d chars)', url[:80], len(text))
+        return _truncate_reader_text(text, max_chars)
+
+
+_DEFAULT_READER_CLASSES = (
+    TwitterReader,
+    WikipediaReader,
+    StackExchangeReader,
+    HackerNewsReader,
+    GitHubApiReader,
+    OpenAlexPaperReader,
+)
 
 
 def install_default_readers() -> None:
     """Register the built-in readers exactly once (idempotent)."""
     with _lock:
-        if any(isinstance(r, TwitterReader) for r in _readers):
-            return
-    register_reader(TwitterReader())
+        existing = {type(r) for r in _readers}
+        missing = [cls for cls in _DEFAULT_READER_CLASSES if cls not in existing]
+    for cls in missing:
+        register_reader(cls())
 
 
-# Register built-ins on import — a bare `import tofu_search` unlocks the
-# reader tier with no host wiring required.
 install_default_readers()

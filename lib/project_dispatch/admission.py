@@ -20,6 +20,7 @@ from lib.identity import PrincipalContext
 from lib.llm.llm_errors import AbortedError, ToolAdmissionRefused
 from lib.log import get_logger
 from lib.tools.execution_timing import timing_phase
+from . import _rust_bridge
 
 KEY = '_projectDispatchAdmission'
 # A Coordinator follow-up's witness: the settled attempt whose association it continues.
@@ -190,12 +191,8 @@ def profile_for(assignment):
 
 
 def asks_human(profile):
-    """Only a Coordinator continuation whose issued policy froze ask_human may ask.
-
-    The Coordinator conversation is the human's channel, so its questions reach
-    a reader even without an attending request. Older policies never gain this.
-    """
-    return profile['mode'] == 'coordinator' and 'ask_human' in profile['tools']
+    """Only a Coordinator continuation whose issued policy froze ask_human may ask."""
+    return _rust_bridge.call('pd_adm_asks_human', {'profile': profile})
 
 
 def requires_isolated_workspace(task):
@@ -290,46 +287,30 @@ def owned_workspace(task, binding=None):
     with timing_phase('dispatch_authority'):
         row = find_workspace(project_root, work_id, user_id=binding['owner'])
     cfg = task.get('config') or {}
-    if (not isinstance(row, dict) or row.get('user_id') != binding['owner']
-            or row.get('task_id') != work_id or row.get('project_root') != project_root
-            or row.get('state') == 'discarded' or row.get('workspace_path') != cfg.get('projectPath')
-            or row.get('workspace_path') == project_root
-            or not any(item.get('canonicalRoot') == project_root
-                       and item.get('workspacePath') == row.get('workspace_path')
-                       and item.get('workId') == work_id
-                       for item in execution_repositories(task))):
+    if not _rust_bridge.call(
+        'pd_adm_check_owned_workspace',
+        {
+            'row': row if isinstance(row, dict) else None,
+            'owner': binding['owner'],
+            'work_id': work_id,
+            'project_root': project_root,
+            'cfg_project_path': cfg.get('projectPath'),
+            'exec_repos': list(execution_repositories(task)),
+        },
+        sanitize=True,
+    ):
         raise ToolAdmissionRefused('File execution requires its registered owned isolated worktree')
     return row
 
 
 class WorkerWorkspaceUnavailable(ValueError):
-    """The project root cannot host the isolated Git checkout every worker needs.
-
-    The refusal stays true until the human acts, so it carries its own
-    Coordinator recovery instead of the generic retry advice. ``code`` and
-    ``details`` (the owner's question for ``ambiguous_project_root``) reach the
-    Coordinator in its tool result.
-    """
+    """The project root cannot host the isolated Git checkout every worker needs."""
     execution_started = False
-    _RECOVERY = {
-        'ambiguous_project_root': (
-            'No worker was created and nothing was written into the folder. Only the owner '
-            'can answer this: ask them the question in details (recommended answer: shared) '
-            'and report it as a blocker; once Tofu has prepared the folder with their answer, '
-            'delegate again. Delegating before that fails the same way.'),
-        'volume_stalled': (
-            'No worker was created. The project folder\'s storage stopped responding while Tofu '
-            'prepared it; delegate again once it responds, and preparation resumes where it '
-            'stopped. If it keeps stalling, report the blocker to the human.'),
-    }
 
     def __init__(self, message: str, *, code: str = 'unsupported_root', details: dict | None = None):
         super().__init__(message)
         self.code, self.details = code, details
-        self.recovery = self._RECOVERY.get(code, (
-            'No worker was created. Delegating again fails the same way until the human '
-            'changes the project root; report this blocker and its remedy to the human '
-            'instead of retrying.'))
+        self.recovery = _rust_bridge.call('pd_adm_workspace_unavailable_recovery', {'code': code})
 
 
 def require_isolated_worker_root(project_path, *, cancel=None, progress=None):
@@ -356,40 +337,30 @@ REQUEST_ROUTE_FIELDS = ('modelRef', 'preferredProviderId', 'routing', 'preset', 
 
 
 def request_selection(binding, assignment, *, model, composer_route):
-    """Selections a Coordinator continuation keeps from its accepted human request.
-
-    The continuation resumes that request's conversation and model view. Admitted
-    from the grant alone it ran under another route and replay policy, so every
-    alternation with a human Turn rebuilt the whole history. Experiment blocks
-    are copied normalized (the grant owns ``tools``). The current composer
-    route wins; otherwise only the exact accepted model's route is inherited.
-    """
+    """Selections a Coordinator continuation keeps from its accepted human request."""
     from lib.context_experiment_flags import normalize_context_experiment_flags
     request = assignment['request']
-    # validate() already fenced this exact source attempt of the delegation.
     accepted = repository_for(binding).accepted_attempt_config(request['delegation']['attemptId'])
-    selection = {key: deepcopy(accepted[key]) for key in REQUEST_SELECTION_FIELDS if key in accepted}
-    selection.update((block, value) for block, value in
-                     normalize_context_experiment_flags(accepted).items() if block != 'tools')
-    if composer_route:
-        return {**selection, **composer_route}
-    route = accepted.get('modelRef')
-    if (route.get('model_id') if isinstance(route, dict) else accepted.get('model')) == model:
-        selection.update((key, deepcopy(accepted[key])) for key in REQUEST_ROUTE_FIELDS if key in accepted)
-    return selection
+    return _rust_bridge.call(
+        'pd_adm_request_selection',
+        {
+            'accepted': accepted,
+            'normalized_flags': normalize_context_experiment_flags(accepted),
+            'model': model,
+            'composer_route': composer_route,
+        },
+        sanitize=True,
+    )
 
 
 def execution_limits(assignment):
     """Absent request dimensions are unbounded; earlier records keep their values."""
-    budget = assignment['request']['budget']
-    return {'max_tokens': budget.get('maxTokens'), 'max_tool_calls': profile_for(assignment).get('maxToolCalls'),
-            'deadline': budget.get('deadline')}
+    return _rust_bridge.call('pd_adm_execution_limits', {'assignment': assignment})
 
 
 def unbounded_dispatch(assignment):
     """Project/Coordinator grants issued without ceilings record usage, never refuse it."""
-    return profile_for(assignment)['mode'] in ('project', 'coordinator') and all(
-        value is None for value in execution_limits(assignment).values())
+    return _rust_bridge.call('pd_adm_unbounded_dispatch', {'assignment': assignment})
 
 
 @dataclass(frozen=True)
@@ -440,34 +411,28 @@ class TrustedDispatch:
         config = public_execution_fields(config)
 
         profile = profile_for(assignment)
-        if profile['mode'] in ('project', 'coordinator'):
-            config = deepcopy(assignment['request']['delegation']['policy']['config'])
-        config.update({KEY: deepcopy(self.binding),
-            WORKSPACE_TASK_KEY: self.task_id,
-            '_turnPrincipalTenantId': self.binding['tenant'] or '',
-            'canonicalProjectPath': self.binding['projectPath'], 'projectPath': self.binding['projectPath'],
-            'projectPaths': [], 'readOnlyPaths': [self.binding['projectPath']] if profile['mode'] == 'consult' else [],
-            'model': assignment['request']['model'], 'executionLimits': execution_limits(assignment),
-            'planMode': False, 'autopilot': False, 'activeFlow': '', 'humanGuidanceEnabled': asks_human(profile),
-            'autoTranslate': False})
+        config = _rust_bridge.call('pd_adm_build_capture_config', {
+            'base_config': config, 'binding': self.binding, 'assignment': assignment,
+            'profile': profile, 'task_id': self.task_id,
+            'execution_limits': execution_limits(assignment),
+            'asks_human': bool(asks_human(profile)),
+            'admission_key': KEY, 'workspace_task_key': WORKSPACE_TASK_KEY,
+        }, sanitize=True)
         coordinator = profile['mode'] == 'coordinator'
         if coordinator or profile['mode'] == 'project':
-            # The next attempt uses the owned selection without rewriting the
-            # grant, checkout, account or any previously accepted attempt.
+            coord_id = None if coordinator else assignment['request'].get('coordinatorId')
             composer_route = apply_session_policy(recipient, config, owner=owner,
-                                                  use_composer_model=coordinator)
+                                                  use_composer_model=coordinator,
+                                                  coordinator_id=coord_id)
             if coordinator:
                 selection = request_selection(self.binding, assignment, model=config['model'],
                                               composer_route=composer_route)
                 config = {**selection, **config}
-        if self.follows is not None:
-            config[FOLLOW_UP_KEY] = deepcopy(self.follows['source'])
-        if profile['mode'] != 'project':
-            config['tools'] = {**config.get('tools', {}), 'programmaticCalling': 'off'}
-        if profile['mode'] not in ('project', 'coordinator'):
-            config.update(searchEnabled=False, fetchEnabled=False, codeExecEnabled=False,
-                          browserEnabled=False, desktopEnabled=False)
-        return config
+        return _rust_bridge.call('pd_adm_finalize_capture_config', {
+            'config': config, 'mode': profile['mode'],
+            'follows_source': self.follows['source'] if self.follows is not None else None,
+            'follow_up_key': FOLLOW_UP_KEY,
+        }, sanitize=True)
 
     def bind_execution(self, turn_id, attempt_id):
         execution = self.validated()['execution'] or {}
@@ -532,11 +497,11 @@ def turn_dispatch(conversation_id, turn, accepted_config, *, user_id):
     carried = accepted_config.get(KEY) if isinstance(accepted_config, Mapping) else None
     if isinstance(carried, Mapping):
         return TrustedDispatch(deepcopy(dict(carried)))
-    prefix, suffix = DISPATCH_OUTPUT_PRESENTATION
     presentation = turn.get('presentationId') if isinstance(turn, Mapping) else None
-    if (not isinstance(presentation, str) or not presentation.startswith(prefix)
-            or not presentation.endswith(suffix)
-            or len(presentation) <= len(prefix) + len(suffix)):
+    assignment_id = _rust_bridge.call('pd_adm_parse_presentation', {
+        'presentation': presentation if isinstance(presentation, str) else None,
+    })
+    if assignment_id is None:
         return None
     from lib.conversations.project_identity import normalize_project_path
     from lib.conversations.repository import ConversationRepository
@@ -549,7 +514,6 @@ def turn_dispatch(conversation_id, turn, accepted_config, *, user_id):
     if not isinstance(project, str) or not project.strip():
         return None
     repository = ProjectDispatchRepository(user_id, normalize_project_path(project.strip()))
-    assignment_id = presentation[len(prefix):-len(suffix)]
     # Absence means an ordinary Turn; every read failure still propagates.
     assignment = next((row for row in repository.list() if row['id'] == assignment_id), None)
     execution = (assignment or {}).get('execution') or {}
@@ -580,50 +544,31 @@ def restore_dispatch_identity(config, *, task=None):
 
 
 def _restored_identity(config, *, task=None, admission=None):
-    """The restored identity plus the assignment row its one live validation returned.
-
-    With ``admission`` the row and the registered workspace are that admission's;
-    only the config fences below run again.
-    """
+    """The restored identity plus the assignment row its one live validation returned."""
     binding = config.get(KEY)
     if not isinstance(binding, dict):
         raise PermissionError('Malformed project dispatch authorization')
     assignment = (repository_for(binding).validate(binding) if admission is None
                   else admission.assignment)
-    runtime_path = config.get('projectPath')
-    profile = profile_for(assignment)
-    if (config.get('_turnOwnerUserId') != binding['owner']
-            or config.get('_turnPrincipalTenantId', '') != (binding['tenant'] or '')
-            or config.get('projectPaths') != []
-            or config.get('readOnlyPaths') != ([binding['projectPath']] if profile['mode'] == 'consult' else [])
-            or config.get('canonicalProjectPath') != binding['projectPath']
-            or config.get('executionLimits') != execution_limits(assignment)
-            or not _model_admitted(config, assignment)
-            or config.get('autopilot') is not False or config.get('planMode') is not False
-            or config.get('activeFlow') or config.get('humanGuidanceEnabled') is not asks_human(profile)
-            or config.get('autoTranslate') is not False
-            or '_conversationExecutionIdentity' in config):
-        raise PermissionError('Project dispatch config differs from its accepted grant')
-    if runtime_path != binding['projectPath']:
-        if task is None or profile['mode'] not in ('files', 'project'):
-            raise PermissionError('Project dispatch project path differs from its accepted grant')
+    verdict = _rust_bridge.call(
+        'pd_adm_validate_restored_config',
+        {
+            'config': config,
+            'binding': binding,
+            'assignment': assignment,
+            'model_admitted': bool(_model_admitted(config, assignment)),
+            'has_task': task is not None,
+            'reasoning_fields': list(REASONING_FIELDS),
+        },
+        sanitize=True,
+    )
+    if not verdict['ok']:
+        raise PermissionError(verdict['error'])
+    if verdict['needOwnedWorkspace']:
         if admission is None:
             owned_workspace(task, binding)
         else:
             admission.registered_workspace(task)
-    if profile['mode'] in ('project', 'coordinator'):
-        original = assignment['request']['delegation']['policy']['config']
-        # humanGuidanceEnabled is fenced exactly above: the shared policy config
-        # disables it for Workers, while a Coordinator continuation may ask.
-        # Thinking is the conversation's model view (apply_session_policy), not a capability.
-        for key, value in original.items():
-            if (key not in ('tools', 'humanGuidanceEnabled', *REASONING_FIELDS)
-                    and config.get(key) != value):
-                raise PermissionError('Project worker capability policy changed after admission')
-        expected = (original.get('tools', {}) if profile['mode'] == 'project'
-                    else {**original.get('tools', {}), 'programmaticCalling': 'off'})
-        if config.get('tools', {}) != expected:
-            raise PermissionError('Project worker programmatic policy changed after admission')
     return principal_for(binding), False, assignment
 
 
@@ -666,9 +611,15 @@ def is_file_dispatch_task(task, *, admission=None):
 
 def is_dispatch_task(task):
     payload = task.get('_principalContext') or {}
-    return (KEY in (task.get('config') or {}) or '_projectDispatchBinding' in task
-            or isinstance(payload, dict) and payload.get('kind') == 'system'
-            and str(payload.get('subject_id', '')).startswith('project-dispatch:'))
+    return _rust_bridge.call(
+        'pd_adm_is_dispatch_task',
+        {
+            'has_key_in_config': KEY in (task.get('config') or {}),
+            'has_binding_on_task': '_projectDispatchBinding' in task,
+            'principal_payload': payload if isinstance(payload, dict) else None,
+        },
+        sanitize=True,
+    )
 
 
 def validate_task(task, *, require_account=True, admission=None):
@@ -740,39 +691,41 @@ def _validated_binding(task, *, require_account, admission=None):
     # is restored from storage (the 2026-11-13 04:28 calls); it keeps its own cause.
     if task.get('aborted'):
         raise DispatchTaskInterrupted(task.get('_abort_reason'))
-    execution = assignment['execution']
-    if (execution is None or task.get('_turnId') != execution['turnId']
-            or task.get('_attemptId') != execution['attemptId']):
-        raise AbortedError('Project dispatch execution does not match its immutable birth association')
-    if task.get('_principalContext') != principal.to_payload():
-        raise DispatchIdentityMismatch(
-            'principal', 'the task principal differs from the principal its grant admitted')
-    if task.get('_attended') is not attended:
-        raise DispatchIdentityMismatch(
-            'attended', f'the task is attended={task.get("_attended")!r}, its grant admits '
-                        f'attended={attended!r}')
-    if task.get('convId') != config[KEY]['recipientId']:
-        raise DispatchIdentityMismatch(
-            'recipient', f'the task runs in conversation {task.get("convId")!r}, not its grant '
-                         f'recipient {config[KEY]["recipientId"]!r}')
-    if task.get('_parentTaskId'):
-        raise DispatchIdentityMismatch(
-            'parent_task', f'a child task (parent {task["_parentTaskId"]!r}) holds no grant of its '
-                           'own; only the bound Worker task does')
-    # An admission validated its bound executor live (admit_dispatch requires the account).
-    if require_account and admission is None:
+    attempt = None
+    check_attempt = bool(require_account and admission is None and assignment['execution'] is not None)
+    if check_attempt:
+        execution = assignment['execution']
         repository = repository_for(config[KEY])
         if repository.attempt_get is None:
             from lib.turn_lifecycle import get_attempt
             attempt = get_attempt(execution['attemptId'], user_id=config[KEY]['owner'])
         else:
             attempt = repository.attempt_get(execution['attemptId'], user_id=config[KEY]['owner'])
-        if (not isinstance(attempt, dict) or attempt.get('taskId') != task.get('id')
-                or attempt.get('attemptId') != execution['attemptId']
-                or attempt.get('turnId') != execution['turnId']
-                or attempt.get('conversationId') != config[KEY]['recipientId']
-                or attempt.get('status') not in ('pending', 'running')):
-            raise AbortedError('Project dispatch physical task is not the current bound executor')
+    verdict = _rust_bridge.call(
+        'pd_adm_validate_task_binding',
+        {
+            'task_fields': {
+                'id': task.get('id'),
+                '_turnId': task.get('_turnId'),
+                '_attemptId': task.get('_attemptId'),
+                '_principalContext': task.get('_principalContext'),
+                '_attended': task.get('_attended'),
+                'convId': task.get('convId'),
+                '_parentTaskId': task.get('_parentTaskId'),
+            },
+            'principal_payload': principal.to_payload(),
+            'attended': bool(attended),
+            'binding': config[KEY],
+            'assignment': assignment,
+            'attempt': attempt if isinstance(attempt, dict) else None,
+            'check_attempt': check_attempt,
+        },
+        sanitize=True,
+    )
+    if not verdict['ok']:
+        if verdict['errorKind'] == 'mismatch':
+            raise DispatchIdentityMismatch(verdict['mismatchKind'], verdict['message'])
+        raise AbortedError(verdict['message'])
     if require_account and (task.get('_executionBudget') is None
             or id(task['_executionBudget']) != task.get('_projectDispatchAccountId')):
         raise AbortedError('Project dispatch requires its bound conserved execution account')
@@ -833,10 +786,9 @@ def bind_account(task):
     config = task.get('config') or {}
     follow_up = config.get(FOLLOW_UP_KEY) if not config.get('_resumeSource') else None
     resume = config.get('_resumeSource') or follow_up or {}
-    account_nonce = next((row['account_nonce'] for row in assigned.get('modelAttempts', [])
-                          if row.get('account_nonce')), None) if resume else None
-    if account_nonce is None and resume:
-        account_nonce = (assigned.get('toolReservations') or {}).get('accountNonce')
+    account_nonce = _rust_bridge.call('pd_adm_select_account_nonce', {
+        'assigned': assigned, 'is_resume': bool(resume),
+    }, sanitize=True)
     if account_nonce is None:
         import uuid
         account_nonce = uuid.uuid4().hex
@@ -850,28 +802,30 @@ def bind_account(task):
     if continued:
         from lib.turn_lifecycle import LIVE_ATTEMPT_STATUSES
         predecessor = repository_for(binding).get_attempt(resume['attemptId'])
-        if (not isinstance(predecessor, Mapping)
-                or predecessor.get('attemptId') != resume['attemptId']
-                or predecessor.get('taskId') != resume.get('taskId')
-                or predecessor.get('turnId') != (resume.get('turnId') if follow_up else execution.get('turnId'))
-                or predecessor.get('conversationId') != assigned['request']['recipientId']
-                or not predecessor.get('status') or predecessor['status'] in LIVE_ATTEMPT_STATUSES
-                or predecessor.get('status') != resume.get('status')):
-            raise AbortedError('Project dispatch %s source differs from its settled predecessor'
-                               % ('follow-up' if follow_up else 'resume'))
+        try:
+            _rust_bridge.call(
+                'pd_adm_check_continued_predecessor',
+                {
+                    'predecessor': dict(predecessor) if isinstance(predecessor, Mapping) else None,
+                    'resume': resume,
+                    'execution': execution,
+                    'recipient_id': assigned['request']['recipientId'],
+                    'is_follow_up': bool(follow_up),
+                    'live_statuses': list(LIVE_ATTEMPT_STATUSES),
+                },
+                sanitize=True,
+            )
+        except ValueError as err:
+            raise AbortedError(str(err)) from None
         task['_interruptedToolEffects'] = settle_interrupted_tools(task, binding, work_id, assigned,
                                                                    fold=not limited)
 
     def observe_reservation(event):
-        # A reservation only advances a usage counter and precedes no effect
-        # of its own: the tool intent that follows is the effect fence (intent
-        # CAS plus one live validation), so the reservation validates nothing.
         def record(row):
-            counter = row['toolReservations']
-            if (counter['rootTaskId'] != work_id or counter['accountNonce'] != account_nonce
-                    or event['reservation_ordinal'] not in (counter['count'], counter['count'] + 1)):
-                raise AbortedError('Worker tool reservation differs from its physical occurrence')
-            counter['count'] = event['reservation_ordinal']
+            row['toolReservations']['count'] = _rust_bridge.call('pd_adm_advance_reservation', {
+                'counter': row['toolReservations'], 'work_id': work_id,
+                'account_nonce': account_nonce, 'reservation_ordinal': event['reservation_ordinal'],
+            })
         wait_for_dispatch(task,
             lambda: repository_for(binding).mutate(binding['assignmentId'], record),
             label='project dispatch tool reservation')
@@ -879,12 +833,10 @@ def bind_account(task):
     reservations = 0
     if shared_id:
         def register_counter(row):
-            counter = {'rootTaskId': work_id, 'accountNonce': account_nonce, 'count': 0}
-            stored = row.get('toolReservations')
-            if stored is None:
-                row['toolReservations'] = counter
-            elif stored != counter and not (continued and {**stored, 'count': 0} == counter):
-                raise AbortedError('Worker tool reservations cannot be replenished')
+            row['toolReservations'] = _rust_bridge.call('pd_adm_check_reservation_counter', {
+                'stored': row.get('toolReservations'), 'work_id': work_id,
+                'account_nonce': account_nonce, 'continued': bool(continued),
+            })
         registered = wait_for_dispatch(task,
             lambda: repository_for(binding).mutate(binding['assignmentId'], register_counter),
             label='project dispatch reservation account')
@@ -900,26 +852,26 @@ def bind_account(task):
         # the intent's wait is still refused before the provider sees the request.
         decided = admit_dispatch(task) if event['phase'] == 'dispatch_intent' else None
         def record(assignment):
-            from .accounting import record_model_event, fold_settled_models, folded_model_event
-            if folded_model_event(assignment, event):
-                return assignment
-            if event['phase'] == 'dispatch_intent' and (assignment['grant']['revoked']
-                    or assignment['grant']['revision'] != binding['revision']):
-                from .repository import DispatchGrantRevoked
-                raise DispatchGrantRevoked('Project dispatch revocation refuses a new request')
-            attempts = assignment['modelAttempts']
-            if event['phase'] == 'dispatch_intent' and limited and event not in attempts:
-                # Earlier finite grants keep their recorded ceiling.
-                # An exact intent replay after a lost ACK is not a new request.
-                policy = assignment['request']['budget']
-                if (len(attempts) >= policy['maxModelRequests']
-                        or sum(row['reported_tokens'] for row in attempts) + event['reserved_tokens'] > policy['maxTokens']
-                        or any(not row['usage_complete'] and row['root_task_id'] == event['root_task_id']
-                               and row['phase'] != 'dispatch_intent' for row in attempts)):
-                    raise AbortedError('Model allowance exhausted or prior consumption is unconfirmed')
-            record_model_event(attempts, event)
-            if not limited:
-                fold_settled_models(assignment)
+            from .accounting import _retained
+            res = _rust_bridge.call(
+                'pd_adm_record_model_occurrence',
+                {
+                    'assignment': assignment,
+                    'event': event,
+                    'binding_revision': binding['revision'],
+                    'limited': bool(limited),
+                    'retained': int(_retained()),
+                },
+            )
+            if not res['ok']:
+                if res['errorKind'] == 'revoked':
+                    from .repository import DispatchGrantRevoked
+                    raise DispatchGrantRevoked(res['message'])
+                if res['errorKind'] == 'aborted':
+                    raise AbortedError(res['message'])
+                raise ValueError(res['message'])
+            assignment.clear()
+            assignment.update(res['assignment'])
             return assignment
         try:
             wait_for_dispatch(task,
@@ -960,48 +912,33 @@ def bind_account(task):
                     'tool_call_id', 'tool_name', 'phase')}
         selected.update(root_task_id=work_id, account_nonce=account_nonce)
         def record(row):
-            from .accounting import UNKNOWN_TOOL_PHASES, fold_settled_tools, folded_tool_event
+            from .accounting import _retained
+            from .repository import CONTRACT
             from .scope import granted_tools
-            if folded_tool_event(row, selected):
-                return row
             profile = profile_for(row)
-            attempts = row.setdefault('toolAttempts', [])
-            old = next((item for item in attempts if item['root_task_id'] == selected['root_task_id']
-                        and item['tool_ordinal'] == selected['tool_ordinal']), None)
-            if old is not None:
-                if (old['account_nonce'] != account_nonce or any(old[key] != selected[key]
-                        for key in ('task_id', 'tool_call_id', 'tool_name'))):
-                    raise AbortedError('Tool settlement belongs to another immutable account occurrence')
-                # An unknown-effect settlement yields to the occurrence's own outcome.
-                if old['phase'] not in ('intent', *UNKNOWN_TOOL_PHASES) and old != selected:
-                    raise AbortedError('Tool occurrence is already terminal')
-                old.update(deepcopy(selected))
-            elif selected['phase'] == 'intent':
-                # Exact invalidation of the shared admission, keyed to this
-                # authoritative row: no intent is recorded under a revised grant.
-                if row['grant']['revoked'] or row['grant']['revision'] != binding['revision']:
-                    raise DispatchGrantRevoked(
-                        f'Grant revoked (assignment {row["id"]}, Coordinator conversation '
-                        f'{row["request"]["coordinatorId"]})')
-                # Distinct refusals: a Coordinator must not read an unconfirmed
-                # effect as a call budget (none exists unless maxToolCalls is set).
-                if selected['tool_name'] not in granted_tools(profile, assignment=row):
-                    raise AbortedError(f"Tool {selected['tool_name']!r} is not in this Worker's grant")
-                if profile.get('maxToolCalls') is not None and len(attempts) >= profile['maxToolCalls']:
-                    raise AbortedError(f"Tool call limit reached: maxToolCalls={profile['maxToolCalls']}")
-                blocking = next((item for item in attempts if item['root_task_id'] != selected['root_task_id']
-                                 or item['phase'] == 'intent' and not (
-                                     profile['mode'] in ('project', 'coordinator')
-                                     and item['account_nonce'] == account_nonce
-                                     and item['tool_ordinal'] in active_tools)), None)
-                if blocking is not None:
-                    raise UnconfirmedToolEffect(blocking)
-                attempts.append(deepcopy(selected))
-            elif selected['phase'] != 'not_entered':
-                raise AbortedError('Cannot settle an unrecorded tool occurrence')
-            if not limited:
-                from .repository import CONTRACT
-                fold_settled_tools(row, CONTRACT['terminalToolPhases'])
+            res = _rust_bridge.call(
+                'pd_adm_record_tool_occurrence',
+                {
+                    'row': row,
+                    'selected': selected,
+                    'binding_revision': binding['revision'],
+                    'account_nonce': account_nonce,
+                    'granted_tools': list(granted_tools(profile, assignment=row)) if selected['phase'] == 'intent' else [],
+                    'active_tools': list(active_tools),
+                    'limited': bool(limited),
+                    'terminal_tool_phases': list(CONTRACT['terminalToolPhases']),
+                    'retained': int(_retained()),
+                },
+            )
+            if not res['ok']:
+                kind = res['errorKind']
+                if kind == 'revoked':
+                    raise DispatchGrantRevoked(res['message'])
+                if kind == 'unconfirmed':
+                    raise UnconfirmedToolEffect(res['blocking'])
+                raise AbortedError(res['message'])
+            row.clear()
+            row.update(res['row'])
             return row
         try:
             wait_for_dispatch(task,
@@ -1033,12 +970,8 @@ def bind_account(task):
         repeatable_tool_admission=None if limited else (lambda _actor: validate_task(task)))
     if continued:
         tokens, _, complete = holder_consumption(assigned)
-        ordinal = max([0, *[row['attempt_ordinal'] for row in assigned.get('modelAttempts', [])],
-                       *assigned.get('settledModelUsage', {}).get('watermarks', {}).values()])
-        tool_ordinal = max([0, *[row['tool_ordinal'] for row in assigned.get('toolAttempts', [])],
-                            *assigned.get('settledToolUsage', {}).get('watermarks', {}).values()])
-        # An account with no recorded occurrence has nothing to continue; it
-        # starts like a first attempt, so a finite legacy cap is not refused.
+        wm = _rust_bridge.call('pd_adm_continuation_watermarks', {'assigned': assigned})
+        ordinal, tool_ordinal = wm['ordinal'], wm['tool_ordinal']
         if tokens or ordinal or tool_ordinal or reservations or not complete:
             budget.restore_model_account(
                 root_task_id=task['id'], consumed_tokens=tokens,
@@ -1058,17 +991,10 @@ class UnconfirmedToolEffect(AbortedError):
 
 def unconfirmed_effect_message(row, turn_id, *, repeatable_exempt):
     """The fence refusal: the exact occurrence and how to settle it."""
-    from .accounting import tool_operation_id
-    operation = tool_operation_id(row)
-    target = f'operation_id={operation}' + (f', turn_id={turn_id}' if turn_id else '')
-    return ('Prior tool effect remains unconfirmed (not a call budget): %s #%d %s phase=%s; '
-            'its completion was never durably recorded, so further effects are refused. '
-            'operation_id=%s turn_id=%s. Verify what that call changed, then call '
-            'inspect_tool_effect(%s) to acknowledge its unknown outcome; continuing the Turn '
-            'also settles it%s.'
-            % (row['tool_name'], row['tool_ordinal'], row['tool_call_id'], row['phase'], operation,
-               turn_id or 'unknown', target,
-               '. Read-only and idempotent calls are not fenced' if repeatable_exempt else ''))
+    return _rust_bridge.call(
+        'pd_adm_unconfirmed_effect_message',
+        {'row': row, 'turn_id': turn_id, 'repeatable_exempt': bool(repeatable_exempt)},
+    )
 
 
 def _producing_turn(task, binding, row):
@@ -1087,13 +1013,8 @@ def _producing_turn(task, binding, row):
 
 
 def settle_interrupted_tools(task, binding, work_id, assigned, *, fold):
-    """Settle the earlier attempts' open tool intents as interrupted, effect unknown.
-
-    Runs once when an attempt continues the account, before it admits any call,
-    so every open intent belongs to a settled predecessor. Returns the settled
-    calls for the model's notice; none were assumed to have taken effect.
-    """
-    from .accounting import INTERRUPTED_TOOL_PHASE, fold_settled_tools, tool_operation_id
+    """Settle the earlier attempts' open tool intents as interrupted, effect unknown."""
+    from .accounting import _retained
     from .repository import CONTRACT
     if not any(item['phase'] == 'intent' for item in assigned.get('toolAttempts', [])):
         return []
@@ -1101,14 +1022,19 @@ def settle_interrupted_tools(task, binding, work_id, assigned, *, fold):
 
     def settle(row):
         settled.clear()
-        for item in row.get('toolAttempts', []):
-            if item['phase'] == 'intent' and item['root_task_id'] == work_id:
-                item['phase'] = INTERRUPTED_TOOL_PHASE
-                settled.append({'tool_name': item['tool_name'], 'tool_call_id': item['tool_call_id'],
-                                'tool_ordinal': item['tool_ordinal'],
-                                'operation_id': tool_operation_id(item)})
-        if settled and fold:
-            fold_settled_tools(row, CONTRACT['terminalToolPhases'])
+        res = _rust_bridge.call(
+            'pd_adm_settle_interrupted_tools',
+            {
+                'row': row,
+                'work_id': work_id,
+                'fold': bool(fold),
+                'terminal_tool_phases': list(CONTRACT['terminalToolPhases']),
+                'retained': int(_retained()),
+            },
+        )
+        row.clear()
+        row.update(res['row'])
+        settled.extend(res['settled'])
         return row
     wait_for_dispatch(task,
         lambda: repository_for(binding).mutate(binding['assignmentId'], settle),
@@ -1121,37 +1047,31 @@ def settle_interrupted_tools(task, binding, work_id, assigned, *, fold):
 
 
 def acknowledge_tool_effect(task, operation_id):
-    """Record the Worker's acknowledgement of one unknown effect in its own ledger.
-
-    Returns the acknowledged occurrence, or ``None`` when ``operation_id`` names
-    no unknown occurrence of this task's assignment. Acknowledging again changes
-    nothing; a later real outcome of the same occurrence still replaces it.
-    """
+    """Record the Worker's acknowledgement of one unknown effect in its own ledger."""
     if not is_dispatch_task(task):
         return None
-    from .accounting import ACKNOWLEDGED_TOOL_PHASE, UNKNOWN_TOOL_PHASES, tool_operation_id
     binding = validate_task(task)
     repository = repository_for(binding)
-
-    def unknown(row):
-        return next((item for item in row.get('toolAttempts', [])
-                     if (item['phase'] == 'intent' or item['phase'] in UNKNOWN_TOOL_PHASES)
-                     and tool_operation_id(item) == operation_id), None)
-    current = unknown(reread_on_contention(task, lambda: repository.read(binding['assignmentId']),
-                                           label='project dispatch tool ledger', effect_free=True))
-    if current is None:
+    initial = reread_on_contention(task, lambda: repository.read(binding['assignmentId']),
+                                   label='project dispatch tool ledger', effect_free=True)
+    probe = _rust_bridge.call(
+        'pd_adm_acknowledge_tool_effect', {'row': initial, 'operation_id': operation_id}
+    )
+    if not probe['found']:
         return None
-    if current['phase'] != 'intent':
-        return deepcopy(current)
+    if not probe['mutated']:
+        return probe['item']
     acknowledged = []
 
     def acknowledge(row):
         acknowledged.clear()
-        item = unknown(row)
-        if item is not None:
-            if item['phase'] == 'intent':
-                item['phase'] = ACKNOWLEDGED_TOOL_PHASE
-            acknowledged.append(deepcopy(item))
+        res = _rust_bridge.call(
+            'pd_adm_acknowledge_tool_effect', {'row': row, 'operation_id': operation_id}
+        )
+        if res['found']:
+            row.clear()
+            row.update(res['row'])
+            acknowledged.append(res['item'])
         return row
     wait_for_dispatch(task,
         lambda: repository.mutate(binding['assignmentId'], acknowledge),

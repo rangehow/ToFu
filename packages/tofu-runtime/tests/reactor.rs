@@ -1,6 +1,9 @@
 //! Real demand workers and shutdown quiescence for the shared native reactor.
 use std::{
-    sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -14,7 +17,9 @@ impl Gate {
     }
 }
 impl Drop for Gate {
-    fn drop(&mut self) { self.release(); }
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 #[test]
@@ -27,13 +32,19 @@ fn independent_blocking_demand_starts_and_shutdown_joins_running_workers() {
     let (arrived, arrivals) = mpsc::channel();
     let started = Instant::now();
     for _ in 0..COUNT {
-        let (gate, active, completed, arrived) =
-            (gate.0.clone(), active.clone(), completed.clone(), arrived.clone());
+        let (gate, active, completed, arrived) = (
+            gate.0.clone(),
+            active.clone(),
+            completed.clone(),
+            arrived.clone(),
+        );
         runtime.spawn_blocking(move || {
             active.fetch_add(1, Ordering::AcqRel);
             arrived.send(()).unwrap();
             let (lock, wake) = &*gate;
-            let _guard = wake.wait_while(lock.lock().unwrap(), |released| !*released).unwrap();
+            let _guard = wake
+                .wait_while(lock.lock().unwrap(), |released| !*released)
+                .unwrap();
             active.fetch_sub(1, Ordering::AcqRel);
             completed.fetch_add(1, Ordering::AcqRel);
         });
@@ -53,7 +64,9 @@ fn independent_blocking_demand_starts_and_shutdown_joins_running_workers() {
         closed.send(()).unwrap();
     });
     close_started.recv_timeout(Duration::from_secs(5)).unwrap();
-    let remained_owned = close_finished.recv_timeout(Duration::from_millis(50)).is_err();
+    let remained_owned = close_finished
+        .recv_timeout(Duration::from_millis(50))
+        .is_err();
     gate.release();
     let joined = close_finished.recv_timeout(Duration::from_secs(5));
     closer.join().unwrap();

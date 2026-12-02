@@ -1,11 +1,9 @@
-"""Semantic Turn revision shared by execution evidence and durable continuation.
+"""Compatibility export for the neutral model-context revision contract.
 
-This value projection has no repository or storage dependency. Stores publish
-modelContextRevision; readers of older/private rows derive the same value.
+The single definition is :mod:`lib.storage_contracts.model_context_revision`;
+this historical execution path re-exports the same function.
 """
 
+from lib.storage_contracts.model_context_revision import model_context_revision
 
-def model_context_revision(row):
-    if 'modelContextRevision' in row:
-        return row['modelContextRevision']
-    return int(row.get('projectionRevision') or 0) - int(row.get('_modelContextDisplayOffset') or 0)
+__all__ = ['model_context_revision']

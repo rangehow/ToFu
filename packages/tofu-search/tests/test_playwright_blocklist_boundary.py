@@ -294,7 +294,7 @@ def test_another_calls_ban_does_not_override_this_call(monkeypatch):
 
 
 @pytest.mark.unit
-def test_call_binding_snapshots_policy_without_changing_custom_or_pdf_kinds(monkeypatch):
+def test_call_binding_snapshots_policy_and_gates_custom_kinds(monkeypatch):
     import contextvars
     from tofu_search.config import get_config
 
@@ -310,8 +310,15 @@ def test_call_binding_snapshots_policy_without_changing_custom_or_pdf_kinds(monk
         pool.submit_task('fetch', ('https://allowed.example.test', 5, 0))
         config.skip_domains.add('late-change.example.test')
     assert submitted[0].run(get_config).skip_domains == set()
+    # pdf_render is self-contained and aborts every request, so it remains
+    # available under a ban. A custom kind is default-deny: without an explicit
+    # policy_guard it cannot start while the bound policy is nonempty.
     with bind_call_config(config):
         pool.submit_task('pdf_render', {'html': '<p>self-contained</p>'})
+        with pytest.raises(PlaywrightPolicyRefusal):
+            pool.submit_task('registered_custom', {})
+    assert len(submitted) == 2
+    with bind_call_config(config_with()):
         pool.submit_task('registered_custom', {})
     assert len(submitted) == 3
 

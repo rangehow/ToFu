@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from lib.storage import StorageSupervisor
-from lib.storage_authority_sql.cli import main
+from scripts.storagectl import main
 
 pytestmark = pytest.mark.api
 
@@ -47,10 +47,13 @@ def test_supervisor_ignores_inherited_sql_candidate(tmp_path, inherited_sql_cand
             pid = supervisor.status()['pid']
             assert pid is not None
             proc = Path('/proc') / str(pid)
-            assert (proc / 'exe').resolve(strict=True) == Path(sys.executable).resolve(strict=True)
+            expected = supervisor._resolve_sql_authority_command('sqlite')
+            assert (proc / 'exe').resolve(strict=True) == Path(expected[0]).resolve(strict=True)
             assert (proc / 'cmdline').read_bytes().split(b'\0')[:-1] == [
-                os.fsencode(sys.executable), b'-m', b'lib.storage_authority_sql',
+                os.fsencode(part) for part in expected
             ]
+            assert os.fsencode(os.environ['TOFU_TEST_SQL_AUTHORITY_BIN']) not in (
+                proc / 'cmdline').read_bytes().split(b'\0')
 
 
 def test_maintenance_ignores_inherited_sql_candidate(tmp_path, inherited_sql_candidate, capsys):

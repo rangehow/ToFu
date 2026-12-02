@@ -763,4 +763,221 @@ this is not a whole-system cost or latency speedup claim. Source/build identitie
 counts and scope are retained in the
 `tofu_conversation_event_retirement_20261016.json`.
 
+## Interaction smoothness across chat, settings and world
+
+Problem: live Chromium profiles and client `browser.main_thread_stall` logs
+showed five recurring interaction bottlenecks on the main thread:
+1. CSS keyframes and transitions animated layout properties (`width` on
+   `.toast-progress` and `.w-loader i::before`, `left`/`margin-left` on
+   sheen/progress animations), forcing up to 60 full-page layouts/second even
+   while idle or typing.
+2. Synchronous Read/Write interleaving triggered forced layouts on chat resize
+   (`chrome-geometry.ts` reading scroll state after mutating `--input-area-h`),
+   typing (`composer-input.ts` unconditionally setting `height: auto` on every
+   keystroke), info-rail tracking (`info-rail.js`), toolbar reflow (`main.js`),
+   instant viewport scrolling (`conversation-viewport.ts` toggling inline
+   `scroll-behavior`), visibility checks (`turn-render-observations.ts`,
+   `mcp-settings-reads.ts`), and `#/world` mount (`world/app.ts` synchronous
+   `onResize()` / `syncInsets()`).
+3. Opening Settings blocked non-routing tabs (`search`, `network`, `advanced`,
+   `feishu`, `translate`) as `inert` for 5–7 s behind upstream subscription
+   catalog discovery, eagerly mounted all collapsed provider cards and hidden
+   model catalog rows (+4,859 DOM nodes), and left them attached after closing.
+4. Conversation switching repeated project-level coordination reads
+   (`coordination`, `reports`, `progress`), duplicate cold `project/status`
+   enrichment, premature un-anchored `turns/rounds` reads before
+   `roundOwner > 0`, warm-revisit `turns/rounds` and task-presentation reads,
+   background-activity polls, and synchronous `hljs.highlightAuto()` scans for
+   code blocks whose explicit grammar was already being lazy-loaded.
+5. Non-startup utilities (`export-images.ts`, `preference-actions.ts`) sat in
+   the eager startup bundle, and lazy feature chunks began downloading only on
+   `click` rather than on pointer/focus intent.
+
+Decision: structural fixes only (no tuning parameters, TTLs, or debounce
+intervals):
+- Replace layout-animating keyframes/transitions with GPU-composited
+  `transform: scaleX / translateX` (`14-toasts.css`, `01-message-surfaces.css`,
+  `05-paper-report-media.css`, `03-paper-reader-responsive.css`,
+  `27-world-office.css`) and migrate `14-toasts.css` to strict design tokens.
+- Enforce Read-before-Write and skip no-op writes in `chrome-geometry.ts`,
+  `composer-input.ts`, `conversation-viewport.ts` (native
+  `scrollTo({ behavior: 'instant' })`), `info-rail.js`, `main.js`
+  (`_reflowToolbar` signature gate), `turn-render-observations.ts`,
+  `mcp-settings-reads.ts` (DOM class check instead of `offsetParent`),
+  `world/app.ts` (initial `ResizeObserver` delivery + hidden-panel inset
+  short-circuit), and `office-game/engine/stage.ts`.
+- Unlock non-routing Settings panels as soon as `loadServerConfig` resolves
+  while preserving `subscription_discovery_first` and save readiness gates
+  (`core-panel.ts`), skip hidden Models tab DOM builds (`model-catalog-tab.ts`),
+  lazily hydrate collapsed `<details class="stg-provider-card-v2">` bodies on
+  `toggle` (`provider_render.js`, `reasoning-editor.ts`), use O(1) maps in
+  `provider-request-names.ts`, lazy-load MCP icon images (`settings/mcp.js`),
+  and clear heavy provider/model DOM trees in `closeSettings()`
+  (`save-export.ts`).
+- Reuse push-epoch-validated project coordination reads for non-Coordinator
+  same-project switches (`presence.js`), deduplicate unchanged cold
+  `project/status` enrichment (`project_state.js`), gate `roundDirectoryKey()`
+  on `hasRoundDirectoryOwner` (`conversation-sync.ts`, `turn-runtime.ts`) and
+  retain revision-matched directory snapshots (`round-directory-navigation.ts`)
+  and settled task presentations (`task-time-presentations.ts`), refresh
+  background activity view without polling on conversation switch
+  (`background-activity.js`, `main_conv_lifecycle.js`), and skip synchronous
+  `highlightAuto()` when an explicit grammar is being lazy-loaded
+  (`markdown/code-blocks.ts`).
+- Lazy-load `export-images.ts` and `preference-actions.ts` off the startup
+  bundle (`main.ts` stays at 626.1 KiB gzip under the 628 KiB ceiling) and warm
+  lazy domain chunks on explicit `pointerenter` / `focusin` intent without
+  blanket idle preloading (`application.ts`).
+
+Alternatives rejected: timed caches or debounce intervals (add tuning
+hyperparameters and stale windows); skipping Coordinator chat fresh reads on
+entry (breaks messaging-app unread semantics); bypassing `subscription_discovery_first`
+for routing reads (violates Settings load lifecycle).
+
+Paired read-only live A/B comparison on 2026-12-01 (headless Chromium against
+live `127.0.0.1:15000` via `readonly_proxy.mjs`, baseline `main` `1e8baa0a` vs
+candidate `--frontend-dir` + `static/styles.css` overlay):
+
+| Scenario / Metric | Baseline (`main`) | Candidate | Delta |
+|---|---:|---:|---:|
+| Idle `#/chat` (3 s) — layouts / style recalcs | 165 / 177 | 7 / 43 | -95.8% / -75.7% |
+| Composer typing (43 chars) — layouts / layout ms / script ms | 197 / 26.5 / 844 | 49 / 15.4 / 556 | -75.1% / -41.8% / -34.1% |
+| Cold conv switch (3× ToFu project) — avg layouts / API reqs | 51.7 / 42 | 30.3 / 28 | -41.4% / -33.3% |
+| Warm conv switch (3× ToFu project) — avg layouts / layout ms / API reqs | 33.3 / 20.1 / 21 | 10.3 / 12.4 / 12 | -69.1% / -38.3% / -42.9% |
+| Settings open — Search/Config interactive time | 7,224 ms | 441 ms | -93.9% (16.4×) |
+| Settings open — DOM nodes added / retained after close | +4,859 / 10,768 | +507 / 6,564 | -89.6% / -39.0% |
+| Settings `api` (Providers) tab — layout ms (count) | 187.1 ms (7) | 37.5 ms (2) | -79.9% (5.0×) |
+| Settings `advanced` / `preferences` tab — layouts | 14 / 10 | 3 / 4 | -78.6% / -60.0% |
+| `#/world` cold boot — layouts / style recalcs / script ms | 39 / 102 / 368 | 19 / 55 / 229 | -51.3% / -46.1% / -37.7% |
+| `#/world` 2 s idle — layouts / layout ms | 64 / 17.8 ms | 26 / 7.5 ms | -59.4% / -58.1% |
+
+Specs: `conversation-viewport.test.ts`, `round-directory-navigation.test.ts`,
+`task-time-presentations.test.ts`, `project-coordination-surface.test.ts`,
+`project-coordination-entry.test.ts`, `world/app.test.ts`,
+`tests/application_interactions.test.cjs`, `tests/markdown-rendering.test.cjs`,
+`tests/frontend/test_settings_load_lifecycle.py`,
+`tests/frontend/test_settings_mcp_reads.py`,
+`tests/model_routing/test_model_catalog_tab.py`, and provider/visual browser
+regression suites.
+
+## Settings sub-page, OAuth accounting and progress validation latency
+
+Problem: even after the main-thread smoothness pass, opening Settings and
+clicking through sub-pages (`Providers`, `Presets`, `Subscription / Usage`,
+`Messaging`, `Skills`, `MCP`, `Tools`, `Preferences`, `Speech`, `Knowledge`)
+still stalled for seconds on real workspaces (802 conversations, 86,616 API
+rounds, 3 OpenCode Go accounts, Bailian Token Plan, Codex OAuth, and a 162 KiB
+coordinator progress board):
+1. Backend OAuth & subscription endpoints repeated expensive work on every
+   request:
+   - `load_provider_templates()` re-read and normalized all 53 JSON templates
+     from disk on every call (~35 ms), and `SubscriptionAccounts.directory()`
+     invoked `account_provider_for_subscription()` repeatedly while scanning
+     offerings in O(N×M) without `token_snapshot()` (~320 ms CPU per
+     `/api/v4/oauth/subscriptions` request).
+   - `load_subscription_usage()` and `load_account_usage()` rescanned all 802
+     conversations (86k+ `apiRounds`) from scratch on every `/api/v4/oauth/usage`
+     call, importing `observed_usage_totals` and formatting `time.strftime(gmtime)`
+     inside the inner loop (~1.2–1.4 s CPU; 3.5–10 s under live contention).
+   - `load_plan_quotas()` and `refresh_plan_supplies()` /
+     `refresh_subscription_catalogs()` probed upstream accounts sequentially,
+     compounding RTT across accounts and delaying `/api/v4/oauth/status` and
+     `/api/v4/oauth/usage/quotas`.
+   - `validate_progress()` ran `Draft202012Validator` three times per
+     `/api/v4/project/coordination/progress` read on the full 162 KiB task
+     board (~68 ms × 3 = ~204 ms CPU).
+2. Frontend Settings reads queued and flashed unnecessarily:
+   - `openSettings()` launched secondary OAuth/CatPaw reads ahead of
+     `loadServerConfig()`'s microtask-dispatched fetch, contending for
+     HTTP/1.1 connection slots.
+   - Reopening Settings wiped `#stgProviderList`, `#stgModelCatalog`,
+     `#stgPresetTable`, `#mcpCatalogGrid`, `#toolsInvBody`, `#prefsStatus`,
+     and `#sttStatusBanner` back to `"正在加载..."` despite staged client data.
+   - Visiting `Messaging` issued a duplicate `/api/v4/server-config` fetch,
+     `Skills` serialized `catalog()` and global `list()` behind
+     `/api/v4/project/recent`, and `Knowledge` began downloading its lazy
+     presenter chunk only on click.
+
+Decision: structural concurrency, exact invalidation witnesses, and
+zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
+- **Stat-witness template/feed caches** (`lib/provider/provider_template_recipes.py`,
+  `lib/provider/provider_template_feed.py`): cache parsed templates/feeds keyed
+  by exact filesystem `(name, st_mtime_ns, st_size, st_ino)` witnesses and
+  return fresh clones (`orjson.loads` with `copy.deepcopy` fallback).
+- **Single-pass indexed OAuth directory & request authority snapshot**
+  (`lib/oauth/accounts.py`, `routes/api_v1/oauth_accounts.py`): pre-index
+  accounts/accesses/credentials/connections/offerings in one O(N) pass inside
+  `token_snapshot()`, derive account namespace directly from the subscription
+  spec, and share one `ModelRoutingRepository().get(boundary)` read per
+  request via a ContextVar when using the concrete `SubscriptionAccounts`.
+- **Per-conversation compiled usage cache & fast date key**
+  (`lib/oauth/account_usage.py`): hoist `observed_usage_totals`, memoize
+  UTC day index `(at // 86_400_000)`, compile per-conversation summaries keyed
+  by exact conversation metadata witness, and reuse an exact-witness merged
+  result (`cache_identity is` check) with a receipt-disjointness fast path and
+  exact tuple-level fallback on cross-conversation receipt collisions.
+- **Parallel upstream OAuth/plan probes** (`lib/provider/plan_quota.py`,
+  `lib/provider/opencode_go_usage.py`, `lib/provider/command_code_usage.py`,
+  `lib/provider/subscription_catalog.py`, `lib/oauth/plan_accounts.py`,
+  `routes/api_v1/oauth.py`): wrap `oauth_status()` in `token_snapshot()` and
+  fan out independent provider/account upstream probes via `ThreadPoolExecutor`
+  while keeping authority CAS reconciliation sequential and deterministic.
+- **Canonical-digest progress validation fixed point**
+  (`lib/conversations/coordinator_progress.py`,
+  `lib/project_dispatch/repository.py`): memoize valid progress documents by
+  canonical `orjson.dumps(..., OPT_SORT_KEYS)` `blake2b` digest (guarded by
+  `_is_plain_json_value` when `decoded=False`, `decoded=True` for JSON-decoded
+  reads).
+- **Frontend Settings session reuse, FIFO priority, parallel Skills & zero-spinner reopen**
+  (`frontend/src/features/settings/server-config-reader.ts`, `core-panel.ts`,
+  `knowledge-tab.ts`, `tools-inventory.ts`, `speech.ts`,
+  `frontend/src/features/skills/panel.ts`,
+  `frontend/src/features/memory/preferences.ts`,
+  `frontend/src/runtime/sections/settings/mcp.js`): retain the settled
+  `CoreServerConfig` per `SettingsReadSession` (`{force: true}` for explicit
+  post-OAuth refresh), dispatch `loadServerConfig` and
+  `refreshSubscriptionCatalogs` ahead of secondary OAuth/CatPaw reads,
+  parallelize `skillProjects()`, `catalog()`, and global `list()` in Skills,
+  preload `knowledge-presenters` on `pointerover`/`focusin` over the Knowledge
+  tab, and project staged data immediately on reopen while fresh reads
+  reconcile in place (keeping `settingsTab_preset` `inert` until authoritative
+  config/routing settles).
+
+Alternatives rejected: timed/TTL caches for OAuth usage or templates (can serve
+stale account state after writes); skipping authoritative Settings re-reads on
+reopen (risks stale routing or presets); eager preloading of all lazy tabs on
+modal open (wastes bandwidth and CPU for unused tabs).
+
+Paired A/B measurements on 2026-12-01 (backend microbenchmarks on the live
+802-conversation / 86,616-round workspace & 162 KiB board; frontend headless
+Chromium against live `127.0.0.1:15000` via `readonly_proxy.mjs`):
+
+| Benchmark / Metric | Baseline (`main`) | Candidate | Speedup / Delta |
+|---|---:|---:|---:|
+| `load_provider_templates()` (53 templates) | 35.09 ms | 4.36 ms | 8.0× |
+| `SubscriptionAccounts.directory()` (`/oauth/subscriptions`) | 319.79 ms | 1.17 ms | 273.3× |
+| `load_subscription_usage()` (802 convs / 86k rows, 0 changed) | 1,241.01 ms | 0.81 ms | 1,532× |
+| `load_subscription_usage()` (802 convs / 86k rows, 1 conv changed) | 1,229.86 ms | 24.81 ms | 49.6× |
+| `load_account_usage()` (802 convs / 86k rows) | 495.59 ms | 12.99 ms | 38.2× |
+| `load_plan_quotas()` (3 accounts, 300 ms RTT) | 907.08 ms | 321.74 ms | 2.82× |
+| `refresh_plan_supplies()` (2 plans, 400 ms RTT) | 855.77 ms | 438.59 ms | 1.95× |
+| `validate_progress()` (real 162 KiB board, 3×/read) | 68.08 ms | 0.77 ms | 88.4× |
+| Warm-reopen Settings loading spinners (6 sub-pages) | 3 | 0 | -100% |
+| Duplicate `/api/v4/server-config` on Messaging tab | 1 | 0 | -100% |
+| Skills `catalog` start lag after `project/recent` | 9.6 ms | 0.3 ms | parallel |
+| Knowledge chunk download on hover before click | 0 (on click) | 1 (on hover) | preloaded |
+
+Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
+(44 files, 314 tests); `tests/frontend/test_settings_load_lifecycle.py`,
+`test_settings_tab_activation.py`, `test_settings_mcp_reads.py`,
+`test_settings_import_oauth_lifecycle.py`,
+`test_settings_plan_accounts_browser.py`, `test_frontend_skills_panel_design.py`,
+`test_frontend_tools_panel.py`; `tests/providers/test_provider_template_recipes.py`,
+`test_provider_template_feed.py`, `test_plan_quota.py`,
+`test_opencode_go_usage.py`, `test_command_code_usage.py`,
+`test_subscription_catalog_baseline.py`, `test_speech_routing_lifecycle.py`;
+`tests/api/test_oauth_accounts_api.py`, `test_oauth_usage_api.py`;
+`tests/oauth/test_account_usage_records.py`,
+`tests/project_mod/test_coordinator_progress.py`.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

@@ -133,3 +133,174 @@ def test_filter_batch_legacy_idle_hint(monkeypatch):
     items = [(f"https://e{i}.com", "x" * 5000) for i in range(25)]
     cf.filter_web_contents_batch(items, query="q")
     assert captured["max_workers"] == 8  # reuse hint, no active-call ceiling
+
+
+def test_stock_falls_over_from_query1_to_query2(monkeypatch):
+    from tofu_search.search.vertical import stock as stock_mod
+    seen_urls = []
+
+    def fake_get(url, **kw):
+        seen_urls.append(url)
+        if 'query1.finance.yahoo.com' in url:
+            return FakeResp(429)
+        return FakeResp(200, {
+            'chart': {'result': [{
+                'meta': {
+                    'symbol': 'AAPL', 'currency': 'USD', 'exchangeName': 'NMS',
+                    'longName': 'Apple Inc.', 'regularMarketPrice': 225.5,
+                    'previousClose': 220.0,
+                },
+                'indicators': {'quote': [{'close': [225.5]}]},
+                'timestamp': [1733011200],
+            }]},
+        })
+
+    monkeypatch.setattr(base, "http_get", fake_get)
+    out = stock_mod.search('AAPL', {})
+    assert out is not None
+    assert out['source'] == 'Yahoo Finance'
+    assert 'Apple Inc.' in out['content']
+    assert len(seen_urls) == 2
+    assert 'query1.finance.yahoo.com' in seen_urls[0]
+    assert 'query2.finance.yahoo.com' in seen_urls[1]
+
+
+def test_arxiv_uses_https_endpoint(monkeypatch):
+    from tofu_search.search.vertical import arxiv as arxiv_mod
+    seen_urls = []
+
+    class _AtomResp:
+        ok = True
+        status_code = 200
+        text = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<feed xmlns="http://www.w3.org/2005/Atom">'
+            '<entry>'
+            '<id>http://arxiv.org/abs/1706.03762v7</id>'
+            '<title>Attention Is All You Need</title>'
+            '<summary>Transformer architecture.</summary>'
+            '<published>2017-06-12T00:00:00Z</published>'
+            '<author><name>Ashish Vaswani</name></author>'
+            '</entry></feed>'
+        )
+
+    def fake_get(url, **kw):
+        seen_urls.append(url)
+        return _AtomResp()
+
+    monkeypatch.setattr(base, "http_get", fake_get)
+    out = arxiv_mod.search('1706.03762', {})
+    assert out is not None
+    assert seen_urls == ['https://export.arxiv.org/api/query']
+
+
+def test_academic_verticals_fall_back_to_openalex(monkeypatch):
+    import json
+    from tofu_search.search.vertical import arxiv as arxiv_mod
+    from tofu_search.search.vertical import doi as doi_mod
+    from tofu_search.search.vertical import semantic_scholar as s2_mod
+
+    work = {
+        'id': 'https://openalex.org/W2626778328',
+        'display_name': 'Attention Is All You Need',
+        'publication_year': 2017,
+        'cited_by_count': 120000,
+        'doi': 'https://doi.org/10.48550/arXiv.1706.03762',
+        'abstract_inverted_index': {'Attention': [0], 'wins.': [1]},
+    }
+
+    class _Resp:
+        def __init__(self, status, payload=None):
+            self.status_code = status
+            self._payload = payload
+            self.text = json.dumps(payload) if payload is not None else ''
+
+        @property
+        def ok(self):
+            return 200 <= self.status_code < 300
+
+        def json(self):
+            return self._payload or {}
+
+    def fake_get(url, **kw):
+        if 'api.openalex.org/works/https://doi.org/' in url:
+            return _Resp(200, work)
+        if 'api.openalex.org/works' in url:
+            return _Resp(200, {'results': [work]})
+        return _Resp(429)
+
+    monkeypatch.setattr(base, 'http_get', fake_get)
+    monkeypatch.setattr(base.time, 'sleep', lambda _s: None)
+
+    a = arxiv_mod.search('1706.03762', {})
+    assert a and a['source'] == 'OpenAlex (arXiv fallback)' and 'Attention wins.' in a['content']
+
+    d = doi_mod.search('10.48550/arXiv.1706.03762', {})
+    assert d and d['source'] == 'OpenAlex' and 'Attention Is All You Need' in d['content']
+
+    s = s2_mod.search('Attention Is All You Need', {'mode': 'related'})
+    assert s and s['source'] == 'OpenAlex' and s['items'][0]['arxiv_id'] == '1706.03762'
+
+
+def test_news_reference_and_code_free_text_verticals(monkeypatch):
+    import json
+    from tofu_search.search.vertical import search_vertical_domain
+
+    rss = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+        '<item><title>AI Search Breakthrough</title>'
+        '<link>https://news.example/ai-search</link>'
+        '<description>Keyless news feed.</description>'
+        '<pubDate>Tue, 01 Dec 2026 09:00:00 GMT</pubDate><source>Wire</source></item>'
+        '</channel></rss>'
+    )
+
+    class _Resp:
+        def __init__(self, text='', payload=None):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload) if payload is not None else text
+
+        @property
+        def ok(self):
+            return True
+
+        def json(self):
+            return self._payload or {}
+
+    def fake_get(url, **kw):
+        if 'news.google.com' in url or 'bing.com/news' in url:
+            return _Resp(text=rss)
+        if 'wikipedia.org/w/api.php' in url:
+            if (kw.get('params') or {}).get('list') == 'search':
+                return _Resp(payload={'query': {'search': [
+                    {'title': 'Retrieval-augmented generation', 'snippet': 'RAG combines search.'},
+                ]}})
+            return _Resp(payload={'query': {'pages': {'1': {
+                'title': 'Retrieval-augmented generation',
+                'extract': 'RAG improves factual grounding.',
+            }}}})
+        if 'api.github.com/search/repositories' in url:
+            return _Resp(payload={'items': [
+                {'full_name': 'vllm-project/vllm', 'html_url': 'https://github.com/vllm-project/vllm',
+                 'stargazers_count': 50000, 'language': 'Python', 'description': 'Fast LLM serving'},
+            ]})
+        if 'api.stackexchange.com/2.3/search/advanced' in url:
+            return _Resp(payload={'items': [
+                {'title': 'How does asyncio TaskGroup cancel tasks?',
+                 'link': 'https://stackoverflow.com/questions/12345/taskgroup',
+                 'score': 42, 'answer_count': 3, 'is_answered': True, 'tags': ['python']},
+            ]})
+        return _Resp(payload={})
+
+    monkeypatch.setattr(base, 'http_get', fake_get)
+
+    news_res = search_vertical_domain('news', 'AI search')
+    assert news_res and news_res['items'][0]['url'] == 'https://news.example/ai-search'
+
+    ref_res = search_vertical_domain('reference', 'Retrieval-augmented generation')
+    assert ref_res and 'RAG improves factual grounding.' in ref_res['content']
+
+    code_res = search_vertical_domain('code', 'Python asyncio TaskGroup cancellation')
+    assert code_res and any('vllm-project/vllm' in it['title'] for it in code_res['items'])
+    assert any('stackoverflow.com/questions/12345' in it['url'] for it in code_res['items'])

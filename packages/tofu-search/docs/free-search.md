@@ -551,3 +551,56 @@ failure propagation, private-detail exclusion and successful recovery;
 the host's native callback tests verify actual tool-result delivery and secret
 exclusion. No new network call, retry policy, dependency or resident state is
 introduced.
+
+## Retrieval reliability, keyless APIs & depth controls (2026-12-01)
+
+**Problems observed live:**
+1. Sending `mkt=zh-CN&setlang=zh-hans` to Bing without `ensearch=1` routes to
+   Bing's domestic China index, which silently truncates multi-token queries to
+   the first token and drops foreign `site:` scopes.
+2. `fetch_url` ran blocking `socket.getaddrinfo` twice per request (`_should_fetch`
+   and `_SSRFGuardAdapter.send`) and blocked GFW-poisoned RFC 4380 Teredo AAAA
+   records (`2001::/32`) on external hostnames, causing 25 s timeouts on
+   Wikipedia and false `ssrf_blocked` refusals on Hacker News.
+3. `api.marginalia.nu` retired (10 s read timeouts); `export.arxiv.org` over
+   plain `http://` failed while `https://` succeeded; Yahoo Finance `query1`
+   rate-limited while `query2` answered; `searxng.py` forced `proxies=` even
+   under Tofu's managed transport and capped self-hosted instances at 2.0 s;
+   browser search fallback only parsed DuckDuckGo HTML.
+4. High-value public documentation/Q&A sites (Wikipedia, Stack Overflow,
+   Hacker News, GitHub Issues/PRs/Releases, DOI/OpenAlex papers) failed HTML
+   scraping with 403/429/SSRF while their official keyless JSON/RSS APIs answer
+   in ~1–2 s with a compliant User-Agent.
+5. Agents had no cheap snippet-only scan mode or on-demand 1-hop deepening on
+   `web_search`, and no zero-LLM-cost lexical focused read on `fetch_url`.
+
+**Decisions:**
+- Send Bing's protocol flag `ensearch=1` for `mkt=zh-CN`; migrate Marginalia to
+  `https://api2.marginalia-search.com/search` (`API-Key` header, optional
+  `TOFU_SEARCH_MARGINALIA_API_KEY`); omit explicit `proxies=` in `searxng.py`
+  when managed transport owns routing and allow up to 8 s for self-hosted
+  `searxng_url`; fall back to Bing International HTML in `browser_fallback.py`
+  when DDG HTML parses to 0 results; switch arXiv to HTTPS with OpenAlex
+  fallback across `arxiv`, `doi`, and `semantic_scholar`; add `query2` failover
+  for Yahoo Finance.
+- Scope SSRF hostname memoization per fetch call (`verified_host_scope()`) so
+  the initial host is resolved once while redirect targets still resolve
+  freshly, and ignore RFC 4380 Teredo (`2001::/32`) only on DNS-resolved
+  hostnames (never literal IPs or private/loopback/RFC-6598/metadata ranges).
+- Author structured API & RSS/Atom parsers/formatters in Rust
+  (`rust/src/json_lite.rs`, `rust/src/structured.rs`), register 5 keyless
+  official API readers (`WikipediaReader`, `StackExchangeReader`,
+  `HackerNewsReader`, `GitHubApiReader`, `OpenAlexPaperReader`), add keyless
+  `news` (Google/Bing News RSS) and `reference` (Wikipedia EN/ZH) vertical
+  domains, and upgrade `code` vertical with `crates.io` + free-text GitHub and
+  Stack Overflow search.
+- Expose `depth` (`scan|standard|deep`) on `web_search`, zero-LLM-cost lexical
+  `query` on `fetch_url` (retaining full lossless source as artifact), and
+  cross-query verbatim-body deduplication in batch `web_search` previews.
+- Ship read-only diagnostic `debug/inspect_search_health.py`.
+
+**Alternatives rejected:** solving or bypassing CAPTCHAs/Anubis PoW on dead
+public SearXNG mirrors; disabling SSRF checks behind proxies; relaxing
+`max_chars=0` preview-cache isolation (would risk stale truncated previews for
+direct full-source reads); authoring new backend parsers in Python instead of
+Rust.

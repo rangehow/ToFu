@@ -1,0 +1,3004 @@
+//! Integration tests for the native Rust HTTP domain router (`routes/mod.rs`)
+//! covering `GET`/`HEAD` `/api/v4/meta`, `/api/v4/auth/mode`,
+//! `/api/v4/conversations`, `/api/v4/conversations/{id}`,
+//! `/api/v4/conversations/{id}/turns/rounds`,
+//! `/api/v4/conversations/{id}/turns/history`, and
+//! `/api/v4/conversations/{id}/turns/{turnId}` — plus auth/scope/owner
+//! isolation, RFC 7807 vs native error envelopes, conditional ETag/304, and
+//! clean upstream proxy pass-through for non-native routes.
+
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tofu_front_host::auth::AuthContext;
+use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
+use tofu_front_host::conversation_sse::{encode_cursor, ReplayPosition};
+use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
+use tofu_front_host::{serve, Config, FrontHost};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const EPOCH_A: &str = "0123456789abcdef";
+const DIGEST_5: &str = "0000000000000005";
+const DIGEST_6: &str = "0000000000000006";
+
+#[derive(Clone, Debug)]
+struct RecordedQuery {
+    operation: String,
+    payload: Map<String, Value>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct RecordedCommand {
+    operation: String,
+    payload: Map<String, Value>,
+    command_id: Option<String>,
+}
+
+type ScriptedReply = Result<Value, RouteStorageError>;
+type OwnerConvScripts = Mutex<HashMap<(i64, String), VecDeque<ScriptedReply>>>;
+type OpScripts = Mutex<HashMap<String, VecDeque<ScriptedReply>>>;
+
+struct MockApiStore {
+    has_any_key: Mutex<bool>,
+    conversations: Mutex<HashMap<(i64, String), Value>>,
+    turns: Mutex<HashMap<(i64, String, String), Value>>,
+    busy_rows: Mutex<Vec<Value>>,
+    round_directories: OwnerConvScripts,
+    turn_pages: OwnerConvScripts,
+    records: Mutex<HashMap<(String, String), (Value, i64)>>,
+    tenant_users: Mutex<HashMap<String, Value>>,
+    credentials: Mutex<HashMap<(i64, String, String), Value>>,
+    scheduled_tasks: Mutex<HashMap<(i64, String), Value>>,
+    poll_logs: Mutex<HashMap<(i64, String), Vec<Value>>>,
+    timers: Mutex<HashMap<(i64, String), Value>>,
+    timer_poll_logs: Mutex<HashMap<(i64, String), Vec<Value>>>,
+    model_routing: Mutex<HashMap<(i64, String), Value>>,
+    diagnostics: Mutex<HashMap<(i64, String), Value>>,
+    overrides: OpScripts,
+    queries: Mutex<Vec<RecordedQuery>>,
+    commands: Mutex<Vec<RecordedCommand>>,
+}
+
+impl MockApiStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            has_any_key: Mutex::new(false),
+            conversations: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+            busy_rows: Mutex::new(Vec::new()),
+            round_directories: Mutex::new(HashMap::new()),
+            turn_pages: Mutex::new(HashMap::new()),
+            records: Mutex::new(HashMap::new()),
+            tenant_users: Mutex::new(HashMap::new()),
+            credentials: Mutex::new(HashMap::new()),
+            scheduled_tasks: Mutex::new(HashMap::new()),
+            poll_logs: Mutex::new(HashMap::new()),
+            timers: Mutex::new(HashMap::new()),
+            timer_poll_logs: Mutex::new(HashMap::new()),
+            model_routing: Mutex::new(HashMap::new()),
+            diagnostics: Mutex::new(HashMap::new()),
+            overrides: Mutex::new(HashMap::new()),
+            queries: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn seed_conversation(&self, user_id: i64, conv_id: &str, doc: Value) {
+        self.conversations
+            .lock()
+            .unwrap()
+            .insert((user_id, conv_id.to_owned()), doc);
+    }
+
+    fn seed_turn(&self, user_id: i64, conv_id: &str, turn_id: &str, turn: Value) {
+        self.turns
+            .lock()
+            .unwrap()
+            .insert((user_id, conv_id.to_owned(), turn_id.to_owned()), turn);
+    }
+
+    fn seed_record(&self, namespace: &str, key: &str, value: Value, version: i64) {
+        self.records
+            .lock()
+            .unwrap()
+            .insert((namespace.to_owned(), key.to_owned()), (value, version));
+    }
+
+    fn seed_tenant_user(&self, user_id: &str, row: Value) {
+        self.tenant_users
+            .lock()
+            .unwrap()
+            .insert(user_id.to_owned(), row);
+    }
+
+    fn seed_scheduled_task(&self, user_id: i64, task_id: &str, row: Value) {
+        self.scheduled_tasks
+            .lock()
+            .unwrap()
+            .insert((user_id, task_id.to_owned()), row);
+    }
+
+    fn seed_poll_log(&self, user_id: i64, task_id: &str, entries: Vec<Value>) {
+        self.poll_logs
+            .lock()
+            .unwrap()
+            .insert((user_id, task_id.to_owned()), entries);
+    }
+
+    fn seed_timer(&self, user_id: i64, timer_id: &str, row: Value) {
+        self.timers
+            .lock()
+            .unwrap()
+            .insert((user_id, timer_id.to_owned()), row);
+    }
+
+    fn seed_timer_poll_log(&self, user_id: i64, timer_id: &str, entries: Vec<Value>) {
+        self.timer_poll_logs
+            .lock()
+            .unwrap()
+            .insert((user_id, timer_id.to_owned()), entries);
+    }
+
+    fn seed_model_routing(&self, owner_user_id: i64, tenant_id: &str, row: Value) {
+        self.model_routing
+            .lock()
+            .unwrap()
+            .insert((owner_user_id, tenant_id.to_owned()), row);
+    }
+
+    fn seed_diagnostic(&self, user_id: i64, conv_id: &str, row: Value) {
+        self.diagnostics
+            .lock()
+            .unwrap()
+            .insert((user_id, conv_id.to_owned()), row);
+    }
+
+    fn recorded_commands(&self) -> Vec<RecordedCommand> {
+        self.commands.lock().unwrap().clone()
+    }
+
+    fn push_override(&self, op: &str, outcome: Result<Value, RouteStorageError>) {
+        self.overrides
+            .lock()
+            .unwrap()
+            .entry(op.to_owned())
+            .or_default()
+            .push_back(outcome);
+    }
+
+    fn push_round_directory(
+        &self,
+        user_id: i64,
+        conv_id: &str,
+        outcome: Result<Value, RouteStorageError>,
+    ) {
+        self.round_directories
+            .lock()
+            .unwrap()
+            .entry((user_id, conv_id.to_owned()))
+            .or_default()
+            .push_back(outcome);
+    }
+
+    fn push_turn_page(
+        &self,
+        user_id: i64,
+        conv_id: &str,
+        outcome: Result<Value, RouteStorageError>,
+    ) {
+        self.turn_pages
+            .lock()
+            .unwrap()
+            .entry((user_id, conv_id.to_owned()))
+            .or_default()
+            .push_back(outcome);
+    }
+
+    fn recorded_queries(&self) -> Vec<RecordedQuery> {
+        self.queries.lock().unwrap().clone()
+    }
+}
+
+impl ApiStoragePort for MockApiStore {
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        self.queries.lock().unwrap().push(RecordedQuery {
+            operation: operation.to_owned(),
+            payload: payload.clone(),
+        });
+        if let Some(next) = self
+            .overrides
+            .lock()
+            .unwrap()
+            .get_mut(operation)
+            .and_then(VecDeque::pop_front)
+        {
+            return next;
+        }
+        match operation {
+            "credential.exists" => Ok(json!({ "exists": *self.has_any_key.lock().unwrap() })),
+            "worker_job.active.list" => Ok(Value::Array(self.busy_rows.lock().unwrap().clone())),
+            "conversation.list" => {
+                let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let folder_id = payload.get("folder_id").and_then(Value::as_str);
+                let before_updated_at = payload.get("before_updated_at").and_then(Value::as_i64);
+                let before_id = payload
+                    .get("before_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut rows: Vec<Value> = self
+                    .conversations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((owner, _), _)| *owner == user_id)
+                    .map(|(_, doc)| doc.clone())
+                    .filter(|doc| match folder_id {
+                        None => true,
+                        Some(want) => {
+                            doc["metadata"]["settings"]["folderId"].as_str() == Some(want)
+                        }
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    let au = a["metadata"]["updated_at"].as_i64().unwrap_or(0);
+                    let bu = b["metadata"]["updated_at"].as_i64().unwrap_or(0);
+                    let ai = a["metadata"]["id"].as_str().unwrap_or("");
+                    let bi = b["metadata"]["id"].as_str().unwrap_or("");
+                    bu.cmp(&au).then_with(|| bi.cmp(ai))
+                });
+                let total_count = rows.len() as i64;
+                if let Some(before) = before_updated_at {
+                    rows.retain(|doc| {
+                        let u = doc["metadata"]["updated_at"].as_i64().unwrap_or(0);
+                        let id = doc["metadata"]["id"].as_str().unwrap_or("");
+                        u < before || (u == before && !before_id.is_empty() && id < before_id)
+                    });
+                }
+                let has_more = rows.len() > limit;
+                rows.truncate(limit);
+                let items: Vec<Value> = rows
+                    .into_iter()
+                    .map(|doc| json!({"metadata": doc["metadata"], "messages": []}))
+                    .collect();
+                Ok(json!({
+                    "items": items,
+                    "total_count": total_count,
+                    "has_more": has_more,
+                }))
+            }
+            "conversation.get" => {
+                let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let conv_id = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                let Some(doc) = self
+                    .conversations
+                    .lock()
+                    .unwrap()
+                    .get(&(user_id, conv_id.to_owned()))
+                    .cloned()
+                else {
+                    return Ok(Value::Null);
+                };
+                if let Some(window) = payload.get("message_window").and_then(Value::as_i64) {
+                    let all_msgs = doc["messages"].as_array().cloned().unwrap_or_default();
+                    let total = all_msgs.len() as i64;
+                    let end = payload
+                        .get("before_sequence")
+                        .and_then(Value::as_i64)
+                        .map(|b| b.clamp(0, total))
+                        .unwrap_or(total);
+                    let start = (end - window).max(0);
+                    let slice = all_msgs[start as usize..end as usize].to_vec();
+                    return Ok(json!({
+                        "metadata": doc["metadata"],
+                        "messages": slice,
+                        "message_page": {
+                            "start": start,
+                            "end": end,
+                            "total_count": total,
+                        }
+                    }));
+                }
+                Ok(doc)
+            }
+            "turn.get" => {
+                let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let turn_id = payload.get("turn_id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .get(&(user_id, conv_id.to_owned(), turn_id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "turn.sync.round_directory" => {
+                let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(next) = self
+                    .round_directories
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(user_id, conv_id.to_owned()))
+                    .and_then(VecDeque::pop_front)
+                {
+                    return next;
+                }
+                Ok(Value::Null)
+            }
+            "turn.sync.page" => {
+                let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(next) = self
+                    .turn_pages
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(user_id, conv_id.to_owned()))
+                    .and_then(VecDeque::pop_front)
+                {
+                    return next;
+                }
+                Ok(Value::Null)
+            }
+            "record.get" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_owned(), key.to_owned()))
+                    .map(|(val, ver)| json!({"value": val, "version": ver}))
+                    .unwrap_or(Value::Null))
+            }
+            "tenant.user.get" => {
+                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .tenant_users
+                    .lock()
+                    .unwrap()
+                    .get(uid)
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "tenant.user.list" => {
+                let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mut rows: Vec<Value> = self
+                    .tenant_users
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|r| {
+                        status.is_empty() || r.get("status").and_then(Value::as_str) == Some(status)
+                    })
+                    .cloned()
+                    .collect();
+                rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                let page: Vec<Value> = rows.into_iter().skip(offset).take(limit).collect();
+                Ok(Value::Array(page))
+            }
+            "credential.list" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut rows: Vec<Value> = self
+                    .credentials
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((o, t, _), _)| *o == owner && t == tenant)
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                Ok(Value::Array(rows))
+            }
+            "credential.get" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cid = payload
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(self
+                    .credentials
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tenant.to_owned(), cid.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "scheduler.task.list" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let enabled_only = payload
+                    .get("enabled_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut rows: Vec<Value> = self
+                    .scheduled_tasks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((o, _), row)| {
+                        *o == owner
+                            && (!enabled_only
+                                || row.get("enabled").and_then(Value::as_bool).unwrap_or(false))
+                    })
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                Ok(Value::Array(rows))
+            }
+            "scheduler.task.get" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .scheduled_tasks
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "scheduler.poll.log" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
+                let mut rows = self
+                    .poll_logs
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid.to_owned()))
+                    .cloned()
+                    .unwrap_or_default();
+                rows.truncate(limit);
+                Ok(Value::Array(rows))
+            }
+            "timer.list" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let mut rows: Vec<Value> = self
+                    .timers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((o, _), _)| *o == owner)
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                Ok(Value::Array(rows))
+            }
+            "timer.history" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let has = self.timers.lock().unwrap().keys().any(|(o, _)| *o == owner);
+                Ok(Value::Bool(has))
+            }
+            "timer.active.count" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let count = self
+                    .timers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((o, _), r)| {
+                        *o == owner && r.get("status").and_then(Value::as_str) == Some("active")
+                    })
+                    .count() as i64;
+                Ok(Value::from(count))
+            }
+            "timer.get" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload
+                    .get("timer_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(self
+                    .timers
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "timer.poll.log" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload
+                    .get("timer_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let mut rows = self
+                    .timer_poll_logs
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid.to_owned()))
+                    .cloned()
+                    .unwrap_or_default();
+                rows.truncate(limit);
+                Ok(Value::Array(rows))
+            }
+            "model_routing.get" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(self
+                    .model_routing
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tenant.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "conversation.diagnostic" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let conv_id = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, conv_id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            other => Err(RouteStorageError::new(
+                "unknown_operation",
+                format!("unexpected op {other}"),
+                false,
+                None,
+                None,
+            )),
+        }
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        self.commands.lock().unwrap().push(RecordedCommand {
+            operation: operation.to_owned(),
+            payload: payload.clone(),
+            command_id: command_id.map(str::to_owned),
+        });
+        if let Some(next) = self
+            .overrides
+            .lock()
+            .unwrap()
+            .get_mut(operation)
+            .and_then(VecDeque::pop_front)
+        {
+            return next;
+        }
+        match operation {
+            "record.put" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let expected = payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let value = payload.get("value").cloned().unwrap_or(Value::Null);
+                let mut records = self.records.lock().unwrap();
+                let current_ver = records
+                    .get(&(ns.clone(), key.clone()))
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0);
+                if current_ver != expected {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version conflict",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next_ver = current_ver + 1;
+                records.insert((ns, key), (value, next_ver));
+                Ok(json!({"version": next_ver}))
+            }
+            "tenant.user.set_role" => {
+                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
+                let role = payload
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user");
+                let mut users = self.tenant_users.lock().unwrap();
+                let Some(row) = users.get_mut(uid) else {
+                    return Ok(Value::Null);
+                };
+                row["role"] = Value::String(role.to_owned());
+                Ok(row.clone())
+            }
+            "tenant.user.set_status" => {
+                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
+                let status = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                let mut users = self.tenant_users.lock().unwrap();
+                let Some(row) = users.get_mut(uid) else {
+                    return Ok(Value::Null);
+                };
+                row["status"] = Value::String(status.to_owned());
+                Ok(row.clone())
+            }
+            "credential.create" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let cid = payload
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let row = json!({
+                    "account_user_id": payload.get("account_user_id").cloned().unwrap_or(json!("")),
+                    "created_at": payload.get("created_at").cloned().unwrap_or(json!(0.0)),
+                    "disabled": false,
+                    "expires_at": payload.get("expires_at").cloned().unwrap_or(Value::Null),
+                    "id": cid,
+                    "last_used_at": Value::Null,
+                    "metadata": payload.get("metadata").cloned().unwrap_or(json!({})),
+                    "name": payload.get("name").cloned().unwrap_or(json!("")),
+                    "owner_user_id": owner,
+                    "prefix": payload.get("prefix").cloned().unwrap_or(json!("")),
+                    "rate_limit_rpm": payload.get("rate_limit_rpm").cloned().unwrap_or(json!(0)),
+                    "rate_limit_tpd": payload.get("rate_limit_tpd").cloned().unwrap_or(json!(0)),
+                    "scopes": payload.get("scopes").cloned().unwrap_or(json!([])),
+                    "tenant_id": tenant,
+                });
+                self.credentials
+                    .lock()
+                    .unwrap()
+                    .insert((owner, tenant, cid), row.clone());
+                Ok(row)
+            }
+            "credential.update" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let cid = payload
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut creds = self.credentials.lock().unwrap();
+                let Some(row) = creds.get_mut(&(owner, tenant, cid)) else {
+                    return Ok(Value::Null);
+                };
+                if let Some(updates) = payload.get("updates").and_then(Value::as_object) {
+                    if let Some(obj) = row.as_object_mut() {
+                        for (k, v) in updates {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Ok(row.clone())
+            }
+            "credential.revoke" => {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let cid = payload
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let removed = self
+                    .credentials
+                    .lock()
+                    .unwrap()
+                    .remove(&(owner, tenant, cid));
+                match removed {
+                    Some(row) => Ok(json!({
+                        "revoked": true,
+                        "metadata": row.get("metadata").cloned().unwrap_or(json!({})),
+                    })),
+                    None => Ok(json!({"revoked": false, "metadata": {}})),
+                }
+            }
+            "scheduler.task.update" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut tasks = self.scheduled_tasks.lock().unwrap();
+                let Some(row) = tasks.get_mut(&(owner, tid)) else {
+                    return Ok(json!({"changed": false}));
+                };
+                if let Some(obj) = row.as_object_mut() {
+                    for (k, v) in payload {
+                        if k != "task_id" && k != "user_id" {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Ok(json!({"changed": true}))
+            }
+            "scheduler.task.delete" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let deleted = self
+                    .scheduled_tasks
+                    .lock()
+                    .unwrap()
+                    .remove(&(owner, tid))
+                    .is_some();
+                Ok(json!({"deleted": deleted}))
+            }
+            other => Err(RouteStorageError::new(
+                "unknown_operation",
+                format!("unexpected command {other}"),
+                false,
+                None,
+                None,
+            )),
+        }
+    }
+}
+
+struct TokenMapValidator {
+    tokens: HashMap<String, AuthContext>,
+}
+
+impl CredentialValidator for TokenMapValidator {
+    fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+        Ok(self.tokens.get(token).cloned())
+    }
+}
+
+fn auth_ctx(owner_user_id: i64, scopes: &[&str]) -> AuthContext {
+    AuthContext {
+        key_id: format!("k-{owner_user_id}"),
+        name: format!("user-{owner_user_id}"),
+        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
+        owner_user_id: Some(owner_user_id),
+        account_user_id: String::new(),
+        tenant_id: None,
+    }
+    .validate()
+    .unwrap()
+}
+
+async fn start_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = json!({"proxied": true, "requestLine": first_line}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, hits, handle)
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    upstream_hits: Arc<AtomicUsize>,
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+    _upstream: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_host(
+    store: Arc<MockApiStore>,
+    mode: AuthMode,
+    tokens: HashMap<String, AuthContext>,
+) -> TestServer {
+    spawn_host_with_dirs(store, mode, tokens, None, None).await
+}
+
+async fn spawn_host_with_dirs(
+    store: Arc<MockApiStore>,
+    mode: AuthMode,
+    tokens: HashMap<String, AuthContext>,
+    data_dir: Option<PathBuf>,
+    project_root: Option<PathBuf>,
+) -> TestServer {
+    let (upstream_addr, upstream_hits, upstream_handle) = start_upstream().await;
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{upstream_addr}").parse().unwrap(),
+        static_root: PathBuf::from("/nonexistent-static"),
+        index_file: PathBuf::from("/nonexistent-index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    };
+    let validator = Arc::new(TokenMapValidator { tokens });
+    let gate = Arc::new(AuthGate::with_policy(validator, mode, false));
+    let mut routes = NativeRoutes::with_store(store)
+        .with_auth_mode_provider(Arc::new(move || AuthModeState {
+            mode,
+            since: 0.0,
+            set_by: if mode == AuthMode::Open {
+                "default".to_owned()
+            } else {
+                "env".to_owned()
+            },
+            source: if mode == AuthMode::Open {
+                "default"
+            } else {
+                "env"
+            },
+        }))
+        .with_server_build("0.19.4-test");
+    if let Some(dir) = data_dir {
+        routes = routes.with_data_dir(dir);
+    }
+    if let Some(root) = project_root {
+        routes = routes.with_project_root(root);
+    }
+    let host = FrontHost::new(config)
+        .unwrap()
+        .with_auth(gate)
+        .with_native_routes(routes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, shutdown_rx).await;
+    });
+    TestServer {
+        addr,
+        upstream_hits,
+        _shutdown: shutdown_tx,
+        _upstream: upstream_handle,
+    }
+}
+
+struct HttpReply {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpReply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "invalid json ({err}): {:?}",
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+}
+
+async fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)]) -> HttpReply {
+    send_body(addr, method, target, headers, b"").await
+}
+
+async fn send_body(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpReply {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        raw.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("\r\n");
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut bytes),
+    )
+    .await
+    .expect("response timeout")
+    .unwrap();
+    let split = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing header separator");
+    let head = String::from_utf8_lossy(&bytes[..split]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut map = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    HttpReply {
+        status,
+        headers: map,
+        body: bytes[split + 4..].to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn meta_and_auth_mode_serve_natively_with_exact_contract_and_conditional_304() {
+    let store = MockApiStore::new();
+    *store.has_any_key.lock().unwrap() = true;
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, HashMap::new()).await;
+
+    // GET /api/v4/meta is public even in private mode and matches exact field order.
+    let meta = send(
+        server.addr,
+        "GET",
+        "/api/v4/meta",
+        &[("X-Request-ID", "meta-req-1")],
+    )
+    .await;
+    assert_eq!(meta.status, 200);
+    assert_eq!(
+        meta.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        meta.headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert_eq!(
+        meta.headers.get("x-request-id").map(String::as_str),
+        Some("meta-req-1")
+    );
+    let meta_text = String::from_utf8(meta.body.clone()).unwrap();
+    let expected_schema = tofu_storage_client::contract::contract().storage_schema_version;
+    let expected_prefix = format!(
+        "{{\"data\":{{\"apiMajor\":4,\"schemaVersion\":{expected_schema},\"serverBuild\":\"0.19.4-test\",\"minDesktopBuild\":\"0.16.0\",\"minAndroidBuild\":17}},\"meta\":{{\"requestId\":\"meta-req-1\",\"serverTimeMs\":"
+    );
+    assert!(
+        meta_text.starts_with(&expected_prefix),
+        "unexpected meta wire bytes: {meta_text}"
+    );
+
+    // HEAD /api/v4/meta keeps Content-Length and returns empty body.
+    let head_meta = send(
+        server.addr,
+        "HEAD",
+        "/api/v4/meta",
+        &[("X-Request-ID", "meta-req-1")],
+    )
+    .await;
+    assert_eq!(head_meta.status, 200);
+    assert!(head_meta.body.is_empty());
+    assert_eq!(
+        head_meta.headers.get("content-length"),
+        meta.headers.get("content-length")
+    );
+
+    // GET /api/v4/auth/mode is public in private mode and checks credential.exists.
+    let auth_mode = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("X-Request-ID", "mode-req-1")],
+    )
+    .await;
+    assert_eq!(auth_mode.status, 200);
+    assert_eq!(
+        auth_mode.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        auth_mode.headers.get("cache-control").map(String::as_str),
+        Some("private, no-cache")
+    );
+    let etag = auth_mode.headers.get("etag").expect("weak etag").clone();
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let auth_body = auth_mode.json();
+    assert_eq!(auth_body["data"]["mode"], "private");
+    assert_eq!(auth_body["data"]["env_locked"], true);
+    assert_eq!(auth_body["data"]["has_any_key"], true);
+    assert_eq!(auth_body["data"]["source"], "env");
+    assert_eq!(auth_body["data"]["set_by"], "env");
+    assert_eq!(
+        auth_body["data"]["modes"],
+        json!(["multi-user", "open", "private"])
+    );
+    assert_eq!(auth_body["meta"]["requestId"], "mode-req-1");
+    // Exact float formatting: `"since":0.0`.
+    assert!(
+        String::from_utf8_lossy(&auth_mode.body).contains("\"since\":0.0"),
+        "{}",
+        String::from_utf8_lossy(&auth_mode.body)
+    );
+
+    // Conditional revalidation answers 304.
+    let not_mod = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("If-None-Match", &etag), ("X-Request-ID", "mode-req-2")],
+    )
+    .await;
+    assert_eq!(not_mod.status, 304);
+    assert!(not_mod.body.is_empty());
+    assert_eq!(not_mod.headers.get("etag"), Some(&etag));
+    assert_eq!(
+        not_mod.headers.get("cache-control").map(String::as_str),
+        Some("private, no-cache")
+    );
+
+    // Storage failure on /api/v4/auth/mode returns RFC 7807 503.
+    store.push_override(
+        "credential.exists",
+        Err(RouteStorageError::new(
+            "database_unavailable",
+            "down",
+            true,
+            Some(500),
+            None,
+        )),
+    );
+    let err_resp = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("X-Request-ID", "mode-err")],
+    )
+    .await;
+    assert_eq!(err_resp.status, 503);
+    assert_eq!(
+        err_resp.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    assert_eq!(err_resp.json()["code"], "storage_unavailable");
+
+    // Zero hits reached upstream Python!
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn conversations_list_and_get_enforce_owner_isolation_pagination_etag_and_rfc7807() {
+    let store = MockApiStore::new();
+    store.seed_conversation(
+        1,
+        "c-old",
+        json!({
+            "metadata": {
+                "id": "c-old",
+                "title": "Old chat",
+                "msg_count": 2,
+                "created_at": 100,
+                "updated_at": 200,
+                "settings": {"folderId": "work", "model": "m1", "_mcpWireDeclarations": "secret", "_portableImport": true},
+                "rev": 2
+            },
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+        }),
+    );
+    store.seed_conversation(
+        1,
+        "c-new",
+        json!({
+            "metadata": {
+                "id": "c-new",
+                "title": "New chat",
+                "msg_count": 1,
+                "created_at": 300,
+                "updated_at": 400,
+                "settings": {"folderId": "work", "pinned": true, "model": "m2"},
+                "rev": 5
+            },
+            "messages": [{"role": "user", "content": "latest"}]
+        }),
+    );
+    store.seed_conversation(
+        2,
+        "c-other-owner",
+        json!({
+            "metadata": {
+                "id": "c-other-owner",
+                "title": "Tenant 2 secret",
+                "msg_count": 1,
+                "created_at": 500,
+                "updated_at": 600,
+                "settings": {},
+                "rev": 1
+            },
+            "messages": [{"role": "user", "content": "private"}]
+        }),
+    );
+    *store.busy_rows.lock().unwrap() = vec![json!({
+        "taskId": "task-1",
+        "userId": 1,
+        "taskKind": "conversation-attempt",
+        "conversationId": "c-new",
+        "status": "running",
+        "createdAtMs": 1000
+    })];
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["conversations", "chat"]),
+    );
+    tokens.insert("tofu_live_usage_only".to_owned(), auth_ctx(1, &["usage"]));
+
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. Unauthenticated -> 401 RFC 7807.
+    let unauth = send(server.addr, "GET", "/api/v4/conversations", &[]).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(
+        unauth.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+
+    // 2. Wrong scope -> 403 RFC 7807.
+    let forbidden = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations",
+        &[("Authorization", "Bearer tofu_live_usage_only")],
+    )
+    .await;
+    assert_eq!(forbidden.status, 403);
+    assert_eq!(forbidden.json()["code"], "permission_denied");
+
+    // 3. `full=1` -> 400 RFC 7807.
+    let full_err = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations?full=1",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("X-Request-ID", "bad-full"),
+        ],
+    )
+    .await;
+    assert_eq!(full_err.status, 400);
+    assert_eq!(
+        full_err.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    assert_eq!(full_err.json()["code"], "bad_request");
+
+    // 4. Paginated list for owner 1 (`limit=1`).
+    let page1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations?limit=1&folderId=work",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("X-Request-ID", "list-1"),
+        ],
+    )
+    .await;
+    assert_eq!(page1.status, 200);
+    assert_eq!(
+        page1.headers.get("cache-control").map(String::as_str),
+        Some("private, max-age=5")
+    );
+    assert_eq!(
+        page1.headers.get("x-total-count").map(String::as_str),
+        Some("2")
+    );
+    let list_etag = page1.headers.get("etag").expect("strong etag").clone();
+    assert!(list_etag.starts_with('"') && !list_etag.starts_with("W/"));
+    let p1 = page1.json();
+    assert_eq!(p1["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["data"]["items"][0]["id"], "c-new");
+    assert_eq!(p1["data"]["items"][0]["busy"], true);
+    // Sidebar filters out non-catalog settings like `model` and private keys.
+    assert_eq!(
+        p1["data"]["items"][0]["settings"],
+        json!({"folderId": "work", "pinned": true})
+    );
+    assert_eq!(p1["data"]["page"]["hasMore"], true);
+    assert_eq!(p1["data"]["page"]["totalCount"], 2);
+    assert_eq!(p1["data"]["page"]["nextBefore"], 400);
+    assert_eq!(p1["data"]["page"]["nextBeforeId"], "c-new");
+
+    // Strong ETag revalidation returns 304.
+    let list_304 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations?limit=1&folderId=work",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("If-None-Match", &list_etag),
+        ],
+    )
+    .await;
+    assert_eq!(list_304.status, 304);
+
+    // Cursor page 2 returns `c-old` with private keys stripped.
+    let page2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations?limit=1&folderId=work&before=400&before_id=c-new",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(page2.status, 200);
+    let p2 = page2.json();
+    assert_eq!(p2["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["data"]["items"][0]["id"], "c-old");
+    assert!(p2["data"]["items"][0].get("busy").is_none());
+    assert_eq!(
+        p2["data"]["items"][0]["settings"],
+        json!({"folderId": "work"})
+    );
+    assert_eq!(p2["data"]["page"]["hasMore"], false);
+
+    // 5. GET single conversation: owner 1 sees full settings minus private keys.
+    let conv_get = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-old",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("X-Request-ID", "get-1"),
+        ],
+    )
+    .await;
+    assert_eq!(conv_get.status, 200);
+    assert_eq!(
+        conv_get.headers.get("cache-control").map(String::as_str),
+        Some("private, no-cache")
+    );
+    let g1 = conv_get.json();
+    assert_eq!(g1["data"]["id"], "c-old");
+    assert_eq!(g1["data"]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        g1["data"]["settings"],
+        json!({"folderId": "work", "model": "m1"})
+    );
+
+    // 6. Owner isolation: owner 1 CANNOT read owner 2's conversation -> 404 RFC 7807.
+    let cross_owner = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-other-owner",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("X-Request-ID", "cross-1"),
+        ],
+    )
+    .await;
+    assert_eq!(cross_owner.status, 404);
+    assert_eq!(
+        cross_owner.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    assert_eq!(cross_owner.json()["code"], "not_found");
+    assert_eq!(cross_owner.json()["detail"], "Conversation not found");
+    assert_eq!(
+        cross_owner.json()["instance"],
+        "/api/v4/conversations/c-other-owner"
+    );
+
+    // Owner 2 CAN read their own conversation.
+    let own2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-other-owner",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(own2.status, 200);
+    assert_eq!(own2.json()["data"]["title"], "Tenant 2 secret");
+
+    // 7. Complete-read fallback on `database_resource_exhausted` stitches windows.
+    store.push_override(
+        "conversation.get",
+        Err(RouteStorageError::new(
+            "database_resource_exhausted",
+            "frame too big",
+            false,
+            None,
+            Some("conversation.get".to_owned()),
+        )),
+    );
+    let stitched = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-old",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(stitched.status, 200);
+    assert_eq!(
+        stitched.json()["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // All of the above served natively with ZERO upstream hits!
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_routes_proxy() {
+    let store = MockApiStore::new();
+    store.seed_turn(
+        1,
+        "conv-1",
+        "turn-1",
+        json!({
+            "turnId": "turn-1",
+            "conversationId": "conv-1",
+            "laneId": "main",
+            "ordinal": 0,
+            "actor": "human",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {
+                "content": "hello world",
+                "lastRoundUsage": {
+                    "inputTokens": 5,
+                    "subscriptionProvider": "strip-me"
+                }
+            }
+        }),
+    );
+    store.seed_turn(
+        1,
+        "conv-1",
+        "turn-legacy",
+        json!({
+            "turnId": "turn-legacy",
+            "conversationId": "conv-1",
+            "laneId": "main",
+            "ordinal": 1,
+            "actor": "assistant",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {
+                "content": "legacy",
+                "_legacyOverlayKey": "must-proxy-to-python"
+            }
+        }),
+    );
+    // Round directory: first response stale at head 6, second succeeds at head 6.
+    // Storage omits `ok`, which the HTTP handler synthesizes (`ok: true`) to
+    // match `lib/api_response.py:api_prevalidated_payload`.
+    store.push_round_directory(
+        1,
+        "conv-1",
+        Ok(json!({
+            "conversationId": "conv-1",
+            "laneId": "main",
+            "syncSeq": 6,
+            "stale": true,
+            "totalRounds": 1,
+            "offset": 0,
+            "entries": []
+        })),
+    );
+    store.push_round_directory(
+        1,
+        "conv-1",
+        Ok(json!({
+            "conversationId": "conv-1",
+            "laneId": "main",
+            "syncSeq": 6,
+            "stale": false,
+            "totalRounds": 1,
+            "offset": 0,
+            "entries": [{"turnId": "turn-1", "actor": "human", "ordinal": 0, "roundNumber": 1}]
+        })),
+    );
+    // Turn history page.
+    store.push_turn_page(
+        1,
+        "conv-1",
+        Ok(json!({
+            "conversationRevision": 3,
+            "syncSequence": 6,
+            "authorityEpoch": EPOCH_A,
+            "headDigest": DIGEST_6,
+            "anchorDigest": DIGEST_5,
+            "laneId": "main",
+            "beforeOrdinal": 1,
+            "nextBeforeOrdinal": null,
+            "hasMore": false,
+            "totalTurns": 1,
+            "turns": [{
+                "turnId": "turn-1",
+                "actor": "human",
+                "status": "completed",
+                "projectionRevision": 1,
+                "projection": {"content": "hello world"}
+            }],
+            "attempts": []
+        })),
+    );
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["conversations", "chat"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. GET single turn (`turn-1`) serves natively with `Cache-Control: private, no-store`.
+    let turn_ok = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/turn-1",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("X-Request-ID", "turn-ok"),
+        ],
+    )
+    .await;
+    assert_eq!(turn_ok.status, 200);
+    assert_eq!(
+        turn_ok.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
+    let tb = turn_ok.json();
+    assert_eq!(tb["ok"], true);
+    assert_eq!(tb["contract"], "tofu.conversation-sync.turn-read/v1");
+    assert_eq!(tb["turn"]["presentationId"], "turn-1");
+    assert_eq!(
+        tb["turn"]["projection"]["segments"][0]["blockId"],
+        "text:terminal"
+    );
+    assert!(tb["turn"]["projection"]["lastRoundUsage"]
+        .get("subscriptionProvider")
+        .is_none());
+
+    // Wrong owner gets 404 native JSON (not RFC 7807).
+    let turn_404 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/turn-1",
+        &[
+            ("Authorization", "Bearer tofu_live_owner2"),
+            ("X-Request-ID", "turn-nf"),
+        ],
+    )
+    .await;
+    assert_eq!(turn_404.status, 404);
+    assert_eq!(
+        turn_404.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(turn_404.json()["ok"], false);
+    assert_eq!(turn_404.json()["error"], "Conversation Turn not found");
+
+    // 2. GET turns/rounds retries stale head and answers natively.
+    let rounds = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/rounds?laneId=main&syncSeq=5",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(rounds.status, 200);
+    assert_eq!(rounds.json()["ok"], true);
+    assert_eq!(rounds.json()["syncSeq"], 6);
+    assert_eq!(rounds.json()["entries"][0]["turnId"], "turn-1");
+
+    // 3. GET turns/history verifies lineage cursor and returns `c2` cursor natively.
+    let cursor = encode_cursor(
+        "conv-1",
+        1,
+        &ReplayPosition {
+            sequence: 5,
+            epoch: EPOCH_A.to_owned(),
+            digest: DIGEST_5.to_owned(),
+        },
+    )
+    .unwrap();
+    let history = send(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&cursor={cursor}"
+        ),
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(history.status, 200);
+    let hb = history.json();
+    assert_eq!(hb["contract"], "tofu.conversation-sync.turn-page/v1");
+    assert_eq!(hb["syncSeq"], 6);
+    assert_eq!(
+        hb["turns"][0]["projection"]["segments"][0]["blockId"],
+        "text:terminal"
+    );
+    assert!(hb["cursor"].as_str().unwrap().starts_with("c2."));
+
+    // 4. GET /api/v4/conversations/conv-1/turns is 405 (only POST exists in contract).
+    let method_405 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(method_405.status, 405);
+    assert_eq!(method_405.json()["code"], "method_not_allowed");
+
+    // Zero upstream hits before testing explicit proxy fall-throughs!
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Reserved static single-segment routes, DELETE, refs, and legacy turn proxy cleanly!
+    for (method, path) in [
+        ("GET", "/api/v4/conversations/pending-resume"),
+        ("GET", "/api/v4/conversations/conv-1/export?format=text"),
+        ("POST", "/api/v4/conversations/conv-1/generate-title"),
+        (
+            "GET",
+            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&segmentPayload=refs",
+        ),
+        ("GET", "/api/v4/conversations/conv-1/turns/turn-legacy"),
+    ] {
+        let resp = send(
+            server.addr,
+            method,
+            path,
+            &[("Authorization", "Bearer tofu_live_owner1")],
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{method} {path}");
+        assert_eq!(
+            resp.headers.get("x-proxied-by").map(String::as_str),
+            Some("upstream"),
+            "{method} {path} should have proxied"
+        );
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 5);
+
+    // Verify every storage query carried an explicit owner_user_id.
+    let queries = store.recorded_queries();
+    assert!(!queries.is_empty());
+    for q in queries {
+        if q.operation != "credential.exists" {
+            let uid = q
+                .payload
+                .get("user_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            assert!(uid > 0, "missing explicit user_id on {}", q.operation);
+        }
+    }
+}
+
+fn unique_scratch_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "tofu-native-routes-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
+    let store = MockApiStore::new();
+    store.seed_tenant_user(
+        "usr_alice",
+        json!({
+            "id": "usr_alice",
+            "owner_user_id": 11,
+            "email": "alice@example.test",
+            "display_name": "Alice",
+            "role": "user",
+            "status": "active",
+            "created_at": 1_700_000_000,
+            "last_login_at": 1_700_000_100,
+            "email_verified": true,
+            "metadata": {}
+        }),
+    );
+
+    let mut alice_ctx = auth_ctx(11, &["conversations"]);
+    alice_ctx.account_user_id = "usr_alice".to_owned();
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["conversations"]),
+    );
+    tokens.insert("tofu_live_alice".to_owned(), alice_ctx);
+    tokens.insert("tofu_admin_root".to_owned(), auth_ctx(1, &["admin"]));
+
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. GET /api/v4/users/me unauthenticated -> {authenticated: false, ownerId: null, user: null}.
+    let anon = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/me",
+        &[("X-Request-ID", "me-anon")],
+    )
+    .await;
+    assert_eq!(anon.status, 200);
+    assert_eq!(anon.json()["data"]["authenticated"], false);
+    assert_eq!(anon.json()["data"]["ownerId"], Value::Null);
+    assert_eq!(anon.json()["data"]["user"], Value::Null);
+    let etag = anon.headers.get("etag").unwrap().clone();
+    let anon_304 = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/me",
+        &[("If-None-Match", &etag)],
+    )
+    .await;
+    assert_eq!(anon_304.status, 304);
+    let anon_head = send(server.addr, "HEAD", "/api/v4/users/me", &[]).await;
+    assert_eq!(anon_head.status, 200);
+    assert!(anon_head.body.is_empty());
+
+    // 2. GET /api/v4/users/me with tenant account resolves tenant.user.get.
+    let alice_me = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/me",
+        &[("Authorization", "Bearer tofu_live_alice")],
+    )
+    .await;
+    assert_eq!(alice_me.status, 200);
+    let ab = alice_me.json();
+    assert_eq!(ab["data"]["authenticated"], true);
+    assert_eq!(ab["data"]["ownerId"], 11);
+    assert_eq!(ab["data"]["user"]["id"], "usr_alice");
+    assert_eq!(ab["data"]["user"]["owner_id"], 11);
+    assert_eq!(ab["data"]["user"]["email"], "alice@example.test");
+
+    // 3. UI language read -> init (POST) -> idempotent init -> CAS update (PUT) -> conflict (409).
+    let read0 = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/me/ui-language",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(read0.status, 200);
+    assert_eq!(
+        read0.json()["data"],
+        json!({"language": null, "ownerId": 1, "revision": 0})
+    );
+
+    let init1 = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"zh"}"#,
+    )
+    .await;
+    assert_eq!(init1.status, 200);
+    assert_eq!(
+        init1.json()["data"],
+        json!({"language": "zh", "ownerId": 1, "revision": 1})
+    );
+    assert!(!init1.headers.contains_key("etag"));
+
+    // Second POST wins existing value without bumping revision.
+    let init2 = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"en"}"#,
+    )
+    .await;
+    assert_eq!(init2.status, 200);
+    assert_eq!(
+        init2.json()["data"],
+        json!({"language": "zh", "ownerId": 1, "revision": 1})
+    );
+
+    // Owner 2 isolation: sees its own empty mirror.
+    let owner2_read = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/me/ui-language",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(owner2_read.status, 200);
+    assert_eq!(
+        owner2_read.json()["data"],
+        json!({"language": null, "ownerId": 2, "revision": 0})
+    );
+
+    // PUT CAS update revision 1 -> 2.
+    let put_ok = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"en","expectedRevision":1}"#,
+    )
+    .await;
+    assert_eq!(put_ok.status, 200);
+    assert_eq!(
+        put_ok.json()["data"],
+        json!({"language": "en", "ownerId": 1, "revision": 2})
+    );
+
+    // Stale revision -> 409 RFC 7807 conflict.
+    let put_conflict = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"zh","expectedRevision":1}"#,
+    )
+    .await;
+    assert_eq!(put_conflict.status, 409);
+    assert_eq!(
+        put_conflict.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    assert_eq!(put_conflict.json()["code"], "conflict");
+    assert_eq!(put_conflict.json()["detail"], "database_conflict");
+
+    // Validation failures: mismatched owner -> 403, invalid language -> 400, unknown field -> 400.
+    let wrong_owner = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":2,"language":"en"}"#,
+    )
+    .await;
+    assert_eq!(wrong_owner.status, 403);
+    assert_eq!(wrong_owner.json()["detail"], "Authenticated owner changed");
+
+    let bad_lang = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"zz"}"#,
+    )
+    .await;
+    assert_eq!(bad_lang.status, 400);
+    assert_eq!(bad_lang.json()["detail"], "Unsupported UI language");
+
+    let extra_field = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/me/ui-language",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"expectedOwnerId":1,"language":"en","bogus":true}"#,
+    )
+    .await;
+    assert_eq!(extra_field.status, 400);
+    assert_eq!(extra_field.json()["detail"], "Unexpected field(s): bogus");
+
+    // 4. Admin users list / get / patch + 403 non-admin + 404 missing.
+    let non_admin_list = send(
+        server.addr,
+        "GET",
+        "/api/v4/users",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(non_admin_list.status, 403);
+
+    let list_ok = send(
+        server.addr,
+        "GET",
+        "/api/v4/users?limit=10&offset=0&status=active",
+        &[("Authorization", "Bearer tofu_admin_root")],
+    )
+    .await;
+    assert_eq!(list_ok.status, 200);
+    assert_eq!(list_ok.json()["data"]["users"].as_array().unwrap().len(), 1);
+
+    let bad_status = send(
+        server.addr,
+        "GET",
+        "/api/v4/users?status=bogus",
+        &[("Authorization", "Bearer tofu_admin_root")],
+    )
+    .await;
+    assert_eq!(bad_status.status, 400);
+
+    let get_missing = send(
+        server.addr,
+        "GET",
+        "/api/v4/users/usr_missing",
+        &[("Authorization", "Bearer tofu_admin_root")],
+    )
+    .await;
+    assert_eq!(get_missing.status, 404);
+
+    let patch_ok = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/users/usr_alice",
+        &[
+            ("Authorization", "Bearer tofu_admin_root"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"role":"admin","status":"suspended"}"#,
+    )
+    .await;
+    assert_eq!(patch_ok.status, 200);
+    assert_eq!(patch_ok.json()["data"]["role"], "admin");
+    assert_eq!(patch_ok.json()["data"]["status"], "suspended");
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Login/signup/logout/create-user are now native in Wave 6 (`users.rs` 12/12);
+    // verify `POST /api/v4/users/login` validates natively without touching upstream.
+    let login_native = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"","password":""}"#,
+    )
+    .await;
+    assert_eq!(login_native.status, 400);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn credentials_api_keys_full_crud_and_owner_isolation() {
+    let store = MockApiStore::new();
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_admin_owner1".to_owned(), auth_ctx(1, &["admin"]));
+    tokens.insert("tofu_admin_owner2".to_owned(), auth_ctx(2, &["admin"]));
+    tokens.insert("tofu_live_chat".to_owned(), auth_ctx(1, &["chat"]));
+
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. GET /api/v4/keys/whoami unauthenticated & authenticated.
+    let who_anon = send(server.addr, "GET", "/api/v4/keys/whoami", &[]).await;
+    assert_eq!(who_anon.status, 200);
+    assert_eq!(who_anon.json()["data"], json!({"authenticated": false}));
+
+    let who_auth = send(
+        server.addr,
+        "GET",
+        "/api/v4/keys/whoami",
+        &[("Authorization", "Bearer tofu_live_chat")],
+    )
+    .await;
+    assert_eq!(who_auth.status, 200);
+    assert_eq!(who_auth.json()["data"]["authenticated"], true);
+    assert_eq!(who_auth.json()["data"]["owner_id"], 1);
+    assert_eq!(who_auth.json()["data"]["scopes"], json!(["chat"]));
+
+    // Non-admin rejected by AuthGate on /api/v4/keys.
+    let forbidden = send(
+        server.addr,
+        "GET",
+        "/api/v4/keys",
+        &[("Authorization", "Bearer tofu_live_chat")],
+    )
+    .await;
+    assert_eq!(forbidden.status, 403);
+
+    // 2. POST /api/v4/keys mints `tofu_live_` key with SHA-256 hash stored.
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/keys",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"CI runner","scopes":["chat","conversations"],"rate_limit_rpm":120}"#,
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let cb = created.json();
+    let token = cb["data"]["token"].as_str().unwrap().to_owned();
+    let key_id = cb["data"]["key"]["id"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("tofu_live_"));
+    assert_eq!(token.len(), "tofu_live_".len() + 32);
+    assert!(key_id.starts_with("k_"));
+    assert_eq!(cb["data"]["key"]["prefix"].as_str().unwrap(), &token[..16]);
+
+    // Verify stored command carried SHA-256 hash and NEVER plaintext.
+    let cmds = store.recorded_commands();
+    let create_cmd = cmds
+        .iter()
+        .find(|c| c.operation == "credential.create")
+        .unwrap();
+    let stored_hash = create_cmd.payload["secret_hash"].as_str().unwrap();
+    assert_eq!(stored_hash.len(), 64);
+    assert_ne!(stored_hash, token);
+    assert!(!serde_json::to_string(&create_cmd.payload)
+        .unwrap()
+        .contains(&token));
+
+    // Mint an admin key (`tofu_admin_` prefix).
+    let created_admin = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/keys",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"Ops admin","scopes":[],"admin":true}"#,
+    )
+    .await;
+    assert_eq!(created_admin.status, 201);
+    assert!(created_admin.json()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .starts_with("tofu_admin_"));
+
+    // Validation errors: unknown scope, empty scopes without admin, unknown field.
+    let bad_scope = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/keys",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"Bad","scopes":["nope"]}"#,
+    )
+    .await;
+    assert_eq!(bad_scope.status, 400);
+    assert_eq!(bad_scope.json()["detail"], "Unknown scopes: nope");
+
+    let no_scope = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/keys",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"Empty","scopes":[]}"#,
+    )
+    .await;
+    assert_eq!(no_scope.status, 400);
+
+    // 3. GET list + GET single + HEAD + 304 + cross-owner 404 isolation.
+    let list1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/keys",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(list1.status, 200);
+    assert_eq!(list1.json()["data"]["keys"].as_array().unwrap().len(), 2);
+
+    let list2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/keys",
+        &[("Authorization", "Bearer tofu_admin_owner2")],
+    )
+    .await;
+    assert_eq!(list2.status, 200);
+    assert_eq!(list2.json()["data"]["keys"].as_array().unwrap().len(), 0);
+
+    let get_own = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/keys/{key_id}"),
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(get_own.status, 200);
+    assert_eq!(get_own.json()["data"]["key"]["id"], key_id);
+
+    let get_other = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/keys/{key_id}"),
+        &[("Authorization", "Bearer tofu_admin_owner2")],
+    )
+    .await;
+    assert_eq!(get_other.status, 404);
+    assert_eq!(get_other.json()["detail"], "Key not found");
+
+    // 4. PATCH update (cannot escalate non-admin key to admin; empty patch -> 400).
+    let empty_patch = send_body(
+        server.addr,
+        "PATCH",
+        &format!("/api/v4/keys/{key_id}"),
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(empty_patch.status, 400);
+
+    let patched = send_body(
+        server.addr,
+        "PATCH",
+        &format!("/api/v4/keys/{key_id}"),
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"CI renamed","scopes":["chat","admin"],"disabled":true}"#,
+    )
+    .await;
+    assert_eq!(patched.status, 200);
+    assert_eq!(patched.json()["data"]["key"]["name"], "CI renamed");
+    assert_eq!(patched.json()["data"]["key"]["disabled"], true);
+    // Non-admin key cannot gain `admin` via PATCH!
+    assert_eq!(patched.json()["data"]["key"]["scopes"], json!(["chat"]));
+
+    // 5. DELETE revoke + repeat DELETE 404.
+    let del1 = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/keys/{key_id}"),
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(del1.status, 200);
+    assert_eq!(del1.json()["data"]["revoked"], key_id);
+
+    let del2 = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/keys/{key_id}"),
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(del2.status, 404);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) are now
+    // native in Wave 6 and validate required fields without hitting upstream.
+    let vault_native = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(vault_native.status, 400);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
+    let store = MockApiStore::new();
+    let data_dir = unique_scratch_dir("folders");
+    let config_dir = data_dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let folders_json = json!([
+        {
+            "id": "f_legacy",
+            "name": "Legacy Personal",
+            "color": "#123456",
+            "collapsed": false,
+            "order": 0,
+            "projectPath": "/legacy/root"
+        },
+        {
+            "id": "f_owner1",
+            "name": "Project A",
+            "color": "javascript:bad",
+            "collapsed": true,
+            "order": 1,
+            "projectPaths": ["/repo/a", "/repo/b", "/repo/a"],
+            "readOnlyPaths": ["/repo/b", "/not-in-roots"],
+            "revision": 3,
+            "ownerUserId": 1
+        },
+        {
+            "id": "f_owner2",
+            "name": "Tenant Two Secret",
+            "color": "#fff",
+            "collapsed": false,
+            "order": 0,
+            "projectPaths": ["/tenant2"],
+            "readOnlyPaths": [],
+            "revision": 1,
+            "ownerUserId": 2
+        }
+    ]);
+    std::fs::write(
+        config_dir.join("folders.json"),
+        serde_json::to_vec(&folders_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["conversations"]),
+    );
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        None,
+    )
+    .await;
+
+    let res1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(res1.status, 200);
+    let items1 = res1.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(items1.len(), 2);
+    assert_eq!(items1[0]["id"], "f_legacy");
+    assert_eq!(items1[0]["projectPaths"], json!(["/legacy/root"]));
+    assert_eq!(items1[0]["revision"], 0);
+    assert_eq!(items1[1]["id"], "f_owner1");
+    assert_eq!(items1[1]["color"], "");
+    assert_eq!(items1[1]["projectPaths"], json!(["/repo/a", "/repo/b"]));
+    assert_eq!(items1[1]["readOnlyPaths"], json!(["/repo/b"]));
+    assert!(items1[1].get("ownerUserId").is_none());
+
+    // Conditional 304 + HEAD.
+    let etag = res1.headers.get("etag").unwrap().clone();
+    let r304 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("If-None-Match", &etag),
+        ],
+    )
+    .await;
+    assert_eq!(r304.status, 304);
+    let head = send(
+        server.addr,
+        "HEAD",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+
+    // Owner 2 isolation.
+    let res2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(res2.status, 200);
+    let items2 = res2.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["id"], "f_owner2");
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Folder mutations with non-empty projectPath fall through to Python
+    // (`ProjectLifecycle._ensure_project_router`); plain folder mutations are
+    // handled natively in Wave 6D (see `tests/native_routes_wave3.rs`).
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/api/v4/folders",
+            br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#.as_slice(),
+        ),
+        (
+            "PUT",
+            "/api/v4/folders/f_owner1",
+            br#"{"projectPath":"/tmp/proj-b"}"#.as_slice(),
+        ),
+    ] {
+        let resp = send_body(
+            server.addr,
+            method,
+            path,
+            &[
+                ("Authorization", "Bearer tofu_live_owner1"),
+                ("Content-Type", "application/json"),
+            ],
+            payload,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{method} {path}");
+        assert_eq!(
+            resp.headers.get("x-proxied-by").map(String::as_str),
+            Some("upstream")
+        );
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
+    let store = MockApiStore::new();
+    let data_dir = unique_scratch_dir("memory-data");
+    let project_root = unique_scratch_dir("memory-proj");
+    std::fs::create_dir_all(data_dir.join("memories").join("global")).unwrap();
+    std::fs::create_dir_all(project_root.join(".tofu").join("memories")).unwrap();
+
+    std::fs::write(
+        data_dir.join("memories").join("global").join("global_note.md"),
+        "---\nname: Global Note\ndescription: Global description\nenabled: true\ntags: [ops, rust]\n---\n\nGlobal markdown body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join(".tofu").join("memories").join("proj_note.md"),
+        "---\nname: Project Note\ndescription: Project description\nenabled: true\ntags: [local]\n---\n\nProject markdown body.\n",
+    )
+    .unwrap();
+
+    store.seed_conversation(
+        1,
+        "conv-wf",
+        json!({"metadata": {"id": "conv-wf", "title": "WF"}, "messages": []}),
+    );
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_live_owner1".to_owned(), auth_ctx(1, &["chat"]));
+    tokens.insert("tofu_live_owner2".to_owned(), auth_ctx(2, &["chat"]));
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        Some(project_root.clone()),
+    )
+    .await;
+
+    // 1. GET /api/v4/memory (all, scope=global, scope=project, summary=1).
+    let list_all = send(
+        server.addr,
+        "GET",
+        "/api/v4/memory",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(list_all.status, 200);
+    let mems = list_all.json()["data"]["memories"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(mems.len(), 2);
+    assert_eq!(mems[0]["id"], "global_note");
+    assert_eq!(mems[0]["scope"], "global");
+    assert_eq!(mems[0]["body"], "Global markdown body.");
+    assert!(mems[0].get("filepath").is_none());
+    assert_eq!(mems[1]["id"], "proj_note");
+    assert_eq!(mems[1]["scope"], "project");
+
+    let list_summary = send(
+        server.addr,
+        "GET",
+        "/api/v4/memory?scope=global&summary=1",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(list_summary.status, 200);
+    let smems = list_summary.json()["data"]["memories"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(smems.len(), 1);
+    assert!(smems[0].get("body").is_none());
+
+    // 2. GET /api/v4/memory/{id} found + 404.
+    let get_one = send(
+        server.addr,
+        "GET",
+        "/api/v4/memory/proj_note",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(get_one.status, 200);
+    assert_eq!(get_one.json()["data"]["name"], "Project Note");
+    assert_eq!(get_one.json()["data"]["body"], "Project markdown body.");
+
+    let get_missing = send(
+        server.addr,
+        "GET",
+        "/api/v4/memory/does-not-exist",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(get_missing.status, 404);
+    assert_eq!(get_missing.json()["detail"], "Memory not found");
+
+    // 3. GET /api/v4/conversations/{id}/working-facts: empty -> populated -> cross-owner 404.
+    let wf_empty = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-wf/working-facts",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(wf_empty.status, 200);
+    assert_eq!(wf_empty.json()["data"]["revision"], 0);
+    assert_eq!(wf_empty.json()["data"]["facts"], json!([]));
+
+    let wf_foreign = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-wf/working-facts",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(wf_foreign.status, 404);
+    assert_eq!(wf_foreign.json()["detail"], "not_found");
+
+    // Seed a working-facts record with a fact-only dependency chain.
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"[1,null,\"conv-wf\"]");
+    let wf_key = hex::encode(hasher.finalize());
+    store.seed_record(
+        "working_facts_v1",
+        &wf_key,
+        json!({
+            "owner": 1,
+            "tenant": null,
+            "conversationId": "conv-wf",
+            "facts": {
+                "wf_1": {
+                    "id": "wf_1",
+                    "revision": 1,
+                    "text": "Owner rule",
+                    "kind": "owner_assertion",
+                    "sources": [],
+                    "active": true,
+                    "actor": "owner"
+                },
+                "wf_2": {
+                    "id": "wf_2",
+                    "revision": 1,
+                    "text": "Derived claim",
+                    "kind": "derived",
+                    "sources": [{"kind": "fact", "id": "wf_1", "version": 1}],
+                    "active": true,
+                    "actor": "agent"
+                }
+            }
+        }),
+        2,
+    );
+    let wf_pop = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-wf/working-facts",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(wf_pop.status, 200);
+    assert_eq!(wf_pop.json()["data"]["revision"], 2);
+    let facts = wf_pop.json()["data"]["facts"].as_array().unwrap().clone();
+    assert_eq!(facts.len(), 2);
+    let wf1 = facts.iter().find(|f| f["id"] == "wf_1").unwrap();
+    let wf2 = facts.iter().find(|f| f["id"] == "wf_2").unwrap();
+    assert_eq!(wf1["status"], "owner_asserted");
+    assert_eq!(wf2["status"], "needs_review");
+    assert_eq!(wf2["sourceStates"], json!(["owner_asserted"]));
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Turn-provenance owner-memory lookup (`?conversation_id=`) falls through cleanly.
+    let post_mem = send(
+        server.addr,
+        "GET",
+        "/api/v4/owner-memory/any_item?conversation_id=conv-1",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(post_mem.status, 200);
+    assert_eq!(
+        post_mem.headers.get("x-proxied-by").map(String::as_str),
+        Some("upstream")
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+#[tokio::test]
+async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
+    let store = MockApiStore::new();
+    store.seed_scheduled_task(
+        1,
+        "task_agent",
+        json!({
+            "id": "task_agent",
+            "user_id": 1,
+            "name": "Watch CI",
+            "schedule": "*/15 * * * *",
+            "command": "check status",
+            "task_type": "agent",
+            "enabled": true,
+            "tools_config": {"search": true},
+            "poll_count": 4,
+            "execution_count": 1,
+            "last_poll_decision": "skip",
+            "last_poll_reason": "quiet",
+            "last_poll_at": "2026-12-01T10:00:00",
+            "last_execution_at": "2026-12-01T09:00:00",
+            "last_execution_status": "running",
+            "last_execution_task_id": "exec-99",
+            "target_conv_id": "conv-1",
+            "max_executions": 5
+        }),
+    );
+    store.seed_scheduled_task(
+        1,
+        "task_disabled",
+        json!({
+            "id": "task_disabled",
+            "user_id": 1,
+            "name": "Paused job",
+            "schedule": "once:2027-01-01 00:00",
+            "command": "echo hi",
+            "task_type": "prompt",
+            "enabled": false,
+            "tools_config": "{}"
+        }),
+    );
+    store.seed_scheduled_task(
+        2,
+        "task_other",
+        json!({
+            "id": "task_other",
+            "user_id": 2,
+            "name": "Owner 2 task",
+            "schedule": "0 9 * * *",
+            "command": "hi",
+            "task_type": "prompt",
+            "enabled": true,
+            "tools_config": "{}"
+        }),
+    );
+    store.seed_poll_log(
+        1,
+        "task_agent",
+        vec![
+            json!({"decision": "skip", "reason": "r1"}),
+            json!({"decision": "act", "reason": "r2"}),
+        ],
+    );
+    store.seed_timer(
+        1,
+        "tmr_1",
+        json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1"}),
+    );
+    store.seed_timer_poll_log(1, "tmr_1", vec![json!({"decision": "wait"})]);
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_admin_owner1".to_owned(), auth_ctx(1, &["admin"]));
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["conversations"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. List enabled-only vs include_disabled=true.
+    let list_en = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(list_en.status, 200);
+    let tasks = list_en.json()["data"]["tasks"].as_array().unwrap().clone();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], "task_agent");
+    assert_eq!(tasks[0]["schedule_human"], "every 15 minutes");
+    assert!(tasks[0]["next_run"].as_str().is_some());
+    assert_eq!(tasks[0]["tools_config"], "{\"search\": true}");
+
+    let list_all = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks?include_disabled=true",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(list_all.status, 200);
+    let tasks_all = list_all.json()["data"]["tasks"].as_array().unwrap().clone();
+    assert_eq!(tasks_all.len(), 2);
+    let paused = tasks_all
+        .iter()
+        .find(|t| t["id"] == "task_disabled")
+        .unwrap();
+    assert_eq!(paused["next_run"], Value::Null);
+    assert_eq!(paused["schedule_human"], "once at 2027-01-01 00:00");
+
+    // 2. Get task + cross-owner 404.
+    let get_ok = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks/task_agent",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(get_ok.status, 200);
+    assert_eq!(get_ok.json()["data"]["task"]["id"], "task_agent");
+
+    let get_foreign = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks/task_agent",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(get_foreign.status, 404);
+    assert_eq!(get_foreign.json()["detail"], "Task not found");
+
+    // 3. Poll log & proactive status.
+    let plog = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks/task_agent/poll-log?limit=1",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(plog.status, 200);
+    assert_eq!(plog.json()["data"]["poll_log"].as_array().unwrap().len(), 1);
+
+    let pstat = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/proactive/status",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(pstat.status, 200);
+    assert_eq!(pstat.json()["data"]["proactive"]["total"], 1);
+    assert_eq!(pstat.json()["data"]["proactive"]["active"], 1);
+    assert_eq!(pstat.json()["data"]["proactive"]["executing"], 1);
+
+    // 4. Pause / resume / delete task (admin scope + 404).
+    let pause = send(
+        server.addr,
+        "POST",
+        "/api/v4/scheduler/tasks/task_agent/pause",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(pause.status, 200);
+
+    let resume = send(
+        server.addr,
+        "POST",
+        "/api/v4/scheduler/tasks/task_agent/resume",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(resume.status, 200);
+
+    let del = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/scheduler/tasks/task_disabled",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(del.status, 200);
+
+    let del_again = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/scheduler/tasks/task_disabled",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(del_again.status, 404);
+
+    // 5. Timers list (summary + full) & status (+ cross-owner 404).
+    let tsum = send(
+        server.addr,
+        "GET",
+        "/api/v4/timer/list?summary=1",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(tsum.status, 200);
+    assert_eq!(
+        tsum.json()["data"],
+        json!({"active_count": 1, "has_timers": true})
+    );
+
+    let tlist = send(
+        server.addr,
+        "GET",
+        "/api/v4/timer/list",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(tlist.status, 200);
+    assert_eq!(tlist.json()["data"]["timers"].as_array().unwrap().len(), 1);
+
+    let tstat = send(
+        server.addr,
+        "GET",
+        "/api/v4/timer/tmr_1/status",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(tstat.status, 200);
+    assert_eq!(tstat.json()["data"]["timer"]["id"], "tmr_1");
+    assert_eq!(
+        tstat.json()["data"]["poll_log"].as_array().unwrap().len(),
+        1
+    );
+
+    let tstat_other = send(
+        server.addr,
+        "GET",
+        "/api/v4/timer/tmr_1/status",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(tstat_other.status, 404);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 6. History (in-process log), trigger, and timer cancel stay proxied.
+    for (method, path) in [
+        ("GET", "/api/v4/scheduler/tasks/task_agent/history"),
+        ("POST", "/api/v4/scheduler/tasks/task_agent/trigger"),
+        ("POST", "/api/v4/timer/tmr_1/cancel"),
+    ] {
+        let resp = send(
+            server.addr,
+            method,
+            path,
+            &[("Authorization", "Bearer tofu_admin_owner1")],
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{method} {path}");
+        assert_eq!(
+            resp.headers.get("x-proxied-by").map(String::as_str),
+            Some("upstream")
+        );
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_isolation() {
+    let store = MockApiStore::new();
+    // Owner 1 has a seeded model-routing aggregate with providers (and models,
+    // so `/api/v4/providers` and `/api/v4/providers/{id}` serve natively while
+    // `/api/v4/model-routing` falls back for populated model enrichment!).
+    store.seed_model_routing(
+        1,
+        "",
+        json!({
+            "revision": 4,
+            "updated_at": 1700000000.0,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "revision": 4,
+                "creators": [],
+                "models": [{"creator_id": "openai", "model_id": "gpt-5"}],
+                "providers": [{"provider_id": "openai", "display_name": "OpenAI"}],
+                "provider_accesses": [{"provider_access_id": "pa_1", "provider_id": "openai"}],
+                "connections": [{"connection_id": "c_1", "provider_access_id": "pa_1", "base_url": "https://api.openai.com/v1"}],
+                "credentials": [{"credential_id": "cr_1", "provider_access_id": "pa_1", "key_hint": "sk-****1234"}],
+                "offerings": [{"offering_id": "o_1", "provider_access_id": "pa_1"}],
+                "deployments": [{"deployment_id": "d_1", "offering_id": "o_1", "connection_id": "c_1"}]
+            }
+        }),
+    );
+    store.seed_diagnostic(
+        1,
+        "conv-diag",
+        json!({"kind": "header", "conversationId": "conv-diag", "revision": 5, "turnCount": 2}),
+    );
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["providers", "conversations"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["providers", "conversations"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    // 1. Owner 2 (unconfigured) gets empty model-routing v2 authority natively!
+    let mr2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/model-routing",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(mr2.status, 200);
+    assert_eq!(mr2.json()["data"]["revision"], 0);
+    assert_eq!(mr2.json()["data"]["metadata_inheritance_supported"], true);
+    assert_eq!(
+        mr2.json()["data"]["model_routing"]["contract_version"],
+        "tofu.model-routing/v2"
+    );
+    assert_eq!(mr2.json()["data"]["reasoning_controls"], json!([]));
+
+    // 2. Owner 1 lists providers & fetches single provider natively!
+    let provs1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(provs1.status, 200);
+    assert_eq!(provs1.json()["data"]["revision"], 4);
+    assert_eq!(
+        provs1.json()["data"]["providers"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        provs1.json()["data"]["providers"][0]["provider"]["provider_id"],
+        "openai"
+    );
+
+    let prov_one = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers/openai",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(prov_one.status, 200);
+    assert_eq!(
+        prov_one.json()["data"]["provider"]["connections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(prov_one.json()["data"]["revision"], 4);
+
+    // Cross-owner isolation: owner 2 gets 404 on owner 1's provider.
+    let prov_other = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers/openai",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(prov_other.status, 404);
+    assert_eq!(prov_other.json()["detail"], "Provider not found");
+
+    // 3. Conversation diagnostic read: happy path, validation errors, 404, 503.
+    let diag_ok = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-diag/diagnostic?kind=header",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(diag_ok.status, 200);
+    assert_eq!(diag_ok.json()["data"]["revision"], 5);
+
+    let diag_bad = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-diag/diagnostic?kind=turn",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(diag_bad.status, 400);
+    assert_eq!(
+        diag_bad.json()["detail"],
+        "revision and index are required for turn/chunk reads"
+    );
+
+    let diag_other = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-diag/diagnostic",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(diag_other.status, 404);
+    assert_eq!(
+        diag_other.json()["code"],
+        "diagnostic_conversation_not_found"
+    );
+
+    store.push_override(
+        "conversation.diagnostic",
+        Err(RouteStorageError::new(
+            "unknown_operation",
+            "unsupported",
+            false,
+            None,
+            None,
+        )),
+    );
+    let diag_503 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-diag/diagnostic",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(diag_503.status, 503);
+    assert_eq!(diag_503.json()["code"], "diagnostic_upgrade_required");
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Populated `/api/v4/model-routing`, `/api/v4/providers/templates`,
+    //    `PUT /api/v4/model-routing`, and `PATCH /api/v4/conversations/{id}/settings` proxy cleanly.
+    for (method, path) in [
+        ("GET", "/api/v4/model-routing"),
+        ("GET", "/api/v4/providers/templates"),
+        ("PUT", "/api/v4/model-routing"),
+        ("POST", "/api/v4/providers"),
+    ] {
+        let resp = send_body(
+            server.addr,
+            method,
+            path,
+            &[
+                ("Authorization", "Bearer tofu_live_owner1"),
+                ("Content-Type", "application/json"),
+            ],
+            b"{}",
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{method} {path}");
+        assert_eq!(
+            resp.headers.get("x-proxied-by").map(String::as_str),
+            Some("upstream"),
+            "{method} {path} should proxy"
+        );
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 4);
+}

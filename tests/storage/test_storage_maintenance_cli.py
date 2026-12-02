@@ -14,18 +14,27 @@ import time
 import pytest
 
 from lib.storage import StorageSupervisor
-from lib.storage_authority_sql import cli as cli_module
-from lib.storage_authority_sql import fastpath
-from lib.storage_authority_sql.cli import main
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from tests.support.rust_sql_authority import SCHEMA_VERSION
+import scripts.storagectl as cli_module
+from scripts.storagectl import main
 
 
 pytestmark = pytest.mark.unit
 
 
+_SHADOW_DIRNAME = 'fastpath-shadow'
+_SNAPSHOT_NAME = 'snapshot.sqlite3'
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(payload, separators=(',', ':'), sort_keys=True), encoding='utf-8')
+
+
 def test_backup_commands_share_the_launch_probed_timeout(monkeypatch):
+    import runtime_guards
+
     monkeypatch.setattr(
-        cli_module, 'storage_backup_timeout_seconds', lambda: 21_600)
+        runtime_guards, 'storage_backup_timeout_seconds', lambda: 21_600)
 
     assert cli_module._maintenance_timeout_seconds('backup') == 21_600
     assert cli_module._maintenance_timeout_seconds('baseline') == 3600
@@ -149,9 +158,9 @@ def test_retire_fastpath_materializes_shadow_and_preserves_rollback(
     connection.commit()
     connection.close()
 
-    shadow_dir = data_dir / fastpath.SHADOW_DIRNAME
+    shadow_dir = data_dir / _SHADOW_DIRNAME
     shadow_dir.mkdir()
-    snapshot, _shadow_wal = fastpath.shadow_paths(shadow_dir)
+    snapshot = shadow_dir / _SNAPSHOT_NAME
     connection = sqlite3.connect(snapshot)
     connection.execute(
         'CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, '
@@ -162,16 +171,16 @@ def test_retire_fastpath_materializes_shadow_and_preserves_rollback(
     connection.execute("INSERT INTO items VALUES ('current')")
     connection.commit()
     connection.close()
-    fastpath.write_shadow_manifest(shadow_dir, {
+    _write_json(shadow_dir / 'manifest.json', {
         'format': 'tofu.fastpath-shadow.v1',
         'generation': 9,
         'authority_uuid': 'shadow-current',
         'snapshot_bytes': snapshot.stat().st_size,
         'wal_shipped_bytes': 0,
     })
-    (shadow_dir / f'{fastpath.SNAPSHOT_NAME}.rebase-tmp').write_bytes(
+    (shadow_dir / f'{_SNAPSHOT_NAME}.rebase-tmp').write_bytes(
         b'incomplete-rebase')
-    (shadow_dir / f'{fastpath.SNAPSHOT_NAME}.rebase-state.json').write_text(
+    (shadow_dir / f'{_SNAPSHOT_NAME}.rebase-state.json').write_text(
         '{}', encoding='utf-8')
 
     assert main([
@@ -192,12 +201,12 @@ def test_retire_fastpath_materializes_shadow_and_preserves_rollback(
     assert connection.execute('SELECT value FROM items').fetchone() == ('old',)
     connection.close()
     retired_shadow = tmp_path / result['retired_shadow']
-    assert (retired_shadow / fastpath.SNAPSHOT_NAME).is_file()
+    assert (retired_shadow / _SNAPSHOT_NAME).is_file()
     assert result['reclaimed_private_bytes'] == len(b'incomplete-rebase') + 2
     assert not (retired_shadow /
-                f'{fastpath.SNAPSHOT_NAME}.rebase-tmp').exists()
+                f'{_SNAPSHOT_NAME}.rebase-tmp').exists()
     assert not (retired_shadow /
-                f'{fastpath.SNAPSHOT_NAME}.rebase-state.json').exists()
+                f'{_SNAPSHOT_NAME}.rebase-state.json').exists()
 
 
 def test_retire_fastpath_prefers_verified_local_crash_tail(
@@ -214,9 +223,9 @@ def test_retire_fastpath_prefers_verified_local_crash_tail(
     connection.commit()
     connection.close()
 
-    shadow_dir = data_dir / fastpath.SHADOW_DIRNAME
+    shadow_dir = data_dir / _SHADOW_DIRNAME
     shadow_dir.mkdir()
-    snapshot, _shadow_wal = fastpath.shadow_paths(shadow_dir)
+    snapshot = shadow_dir / _SNAPSHOT_NAME
     connection = sqlite3.connect(snapshot)
     connection.execute(
         'CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, '
@@ -227,7 +236,7 @@ def test_retire_fastpath_prefers_verified_local_crash_tail(
     connection.execute("INSERT INTO items VALUES ('shadow')")
     connection.commit()
     connection.close()
-    fastpath.write_shadow_manifest(shadow_dir, {
+    _write_json(shadow_dir / 'manifest.json', {
         'format': 'tofu.fastpath-shadow.v1',
         'generation': 4,
         'authority_uuid': 'shared-lineage',
@@ -248,7 +257,7 @@ def test_retire_fastpath_prefers_verified_local_crash_tail(
     connection.execute("INSERT INTO items VALUES ('local-tail')")
     connection.commit()
     connection.close()
-    fastpath.write_local_manifest(local_dir, {
+    _write_json(local_dir / 'tofu-fastpath.json', {
         'authority_uuid': 'shared-lineage',
         'shadow_dir': str(shadow_dir),
     })
@@ -287,71 +296,6 @@ def test_cutover_check_reports_static_debt_and_live_owners_as_json(
     assert report['static_boundary']['files'] == ['lib/business.py']
     assert report['ownership']['quiescent'] is False
     assert report['ownership']['owners'][0]['active'] is True
-
-
-def test_cli_backup_verification_deadline_classification():
-    """Offline verification maps an expired deadline, nothing else."""
-
-    class _FakeTarget:
-        def __init__(self, result=None, error=None):
-            self.result = result
-            self.error = error
-
-        def execute(self, _sql):
-            if self.error is not None:
-                raise self.error
-            return self
-
-        def fetchone(self):
-            return (self.result,)
-
-    interrupted = sqlite3.OperationalError('interrupted')
-    with pytest.raises(RuntimeError, match='verification deadline expired'):
-        cli_module._verify_backup_integrity(
-            _FakeTarget(error=interrupted), time.monotonic() - 1)
-    with pytest.raises(sqlite3.OperationalError):
-        cli_module._verify_backup_integrity(
-            _FakeTarget(error=interrupted), time.monotonic() + 60)
-    with pytest.raises(RuntimeError, match='integrity_check'):
-        cli_module._verify_backup_integrity(
-            _FakeTarget(result='corrupt page'), time.monotonic() + 60)
-    cli_module._verify_backup_integrity(
-        _FakeTarget(result='ok'), time.monotonic() + 60)
-
-
-def test_cli_backup_verification_abort_cleans_artifacts_and_releases_lease(
-        tmp_path: Path, monkeypatch, capsys):
-    """An interrupted offline verification must not wedge the CLI lease."""
-    data = tmp_path / 'data'
-    data.mkdir()
-    authority = data / 'tofu.db'
-    connection = sqlite3.connect(authority)
-    connection.execute('CREATE TABLE legacy_items(id INTEGER PRIMARY KEY, value TEXT)')
-    connection.execute('INSERT INTO legacy_items(value) VALUES (?)', ('kept',))
-    connection.commit()
-    connection.close()
-
-    def _always_interrupt_target(path, _deadline_at):
-        target_connection = sqlite3.connect(path, isolation_level=None)
-        # Every-instruction cadence: deterministic even for a tiny copy.
-        target_connection.set_progress_handler(lambda: 1, 1)
-        return target_connection
-
-    monkeypatch.setattr(
-        cli_module, '_open_backup_target', _always_interrupt_target)
-
-    base = ['--backend', 'sqlite', '--project-root', str(tmp_path)]
-    assert main([*base, 'backup']) == 2
-    failure = json.loads(capsys.readouterr().err)
-    assert failure['ok'] is False
-    assert failure['error'] == 'OperationalError'
-    assert not list((data / 'backups').glob('*.tmp-*'))
-    assert not list((data / 'backups').glob('storage-sqlite-*'))
-
-    # The offline-maintenance lease was released: the next command runs.
-    assert main([*base, 'baseline']) == 0
-    baseline = json.loads(capsys.readouterr().out)
-    assert baseline['table_count'] == 1
 
 
 def test_sqlite_cli_backup_and_baseline_are_offline_and_non_migrating(
@@ -419,3 +363,200 @@ def test_scheduler_migration_command_is_retired(
     assert raised.value.code == 2
     assert "invalid choice: 'migrate-scheduled-tasks'" in (
         capsys.readouterr().err)
+
+
+def test_storagectl_delegates_all_nine_sqlite_commands_to_rust_and_fails_closed(
+        tmp_path: Path, monkeypatch, capsys):
+    import lib.storage.supervisor as supervisor_mod
+    import scripts.storagectl as storagectl
+
+    fake_bin = tmp_path / 'bin' / 'tofu-sql-authority'
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    fake_bin.chmod(0o755)
+
+    captured_rust: list[list[str]] = []
+    captured_non_rust: list[tuple[str, str]] = []
+
+    class _Done:
+        def __init__(self, stdout: str, stderr: str = '', returncode: int = 0):
+            self.stdout = stdout
+            self.stderr = stderr
+            self.returncode = returncode
+
+    def fake_run(cmd, **_kwargs):
+        captured_rust.append(list(cmd))
+        return _Done(json.dumps({'ok': True, 'via': 'rust', 'subcommand': cmd[1]}) + '\n')
+
+    def fake_non_rust(args, _project_root, backend):
+        captured_non_rust.append((backend, args.command))
+        return {'ok': True, 'via': 'non-rust', 'backend': backend, 'command': args.command}
+
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: str(fake_bin))
+    monkeypatch.setattr(storagectl.subprocess, 'run', fake_run)
+    monkeypatch.setattr(storagectl, '_run_non_rust_maintenance', fake_non_rust)
+    monkeypatch.delenv('TOFU_STORAGE_CONNECTION_FILE', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+
+    backup_file = tmp_path / 'data' / 'backups' / 'b.sqlite3'
+    cases = [
+        (['status'], [str(fake_bin), 'status', '--root', str(tmp_path.resolve()), '--json']),
+        (['preflight'], [str(fake_bin), 'preflight', '--root', str(tmp_path.resolve()), '--json']),
+        (['backup'], [str(fake_bin), 'backup', '--root', str(tmp_path.resolve()), '--json']),
+        (['baseline'], [str(fake_bin), 'baseline', '--root', str(tmp_path.resolve()), '--json']),
+        (['integrity-check'], [str(fake_bin), 'integrity-check', '--root', str(tmp_path.resolve()), '--json']),
+        (
+            ['restore', str(backup_file), '--confirm'],
+            [str(fake_bin), 'restore', '--root', str(tmp_path.resolve()),
+             '--backup', str(backup_file.resolve()), '--confirm', '--json'],
+        ),
+        (
+            ['retire-fastpath', '--confirm'],
+            [str(fake_bin), 'retire-fastpath', '--root', str(tmp_path.resolve()), '--confirm', '--json'],
+        ),
+        (['cutover-check'], [str(fake_bin), 'cutover-check', '--root', str(tmp_path.resolve()), '--json']),
+        (
+            ['handoff', '--target-host', 'h2', '--force', '--reason', 'drill'],
+            [str(fake_bin), 'handoff', '--root', str(tmp_path.resolve()),
+             '--target-host', 'h2', '--force', '--reason', 'drill', '--json'],
+        ),
+    ]
+    base = ['--backend', 'sqlite', '--project-root', str(tmp_path)]
+    for sub_args, expected_cmd in cases:
+        captured_rust.clear()
+        assert storagectl.main([*base, *sub_args]) == 0
+        assert captured_rust == [expected_cmd]
+        assert json.loads(capsys.readouterr().out)['via'] == 'rust'
+
+    # PostgreSQL routes to the non-Rust path.
+    assert storagectl.main(['--backend', 'postgres', '--project-root', str(tmp_path), 'status']) == 0
+    assert json.loads(capsys.readouterr().out)['via'] == 'non-rust'
+    assert captured_non_rust == [('postgres', 'status')]
+
+    # Absent binary fails closed for SQLite (never reads TOFU_TEST_SQL_AUTHORITY_BIN or Python fallback).
+    monkeypatch.setenv('TOFU_TEST_SQL_AUTHORITY_BIN', str(fake_bin))
+    monkeypatch.setattr(supervisor_mod, '_resolve_sql_authority_binary', lambda: None)
+    captured_rust.clear()
+    assert storagectl.main([*base, 'status']) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err['ok'] is False
+    assert 'tofu-sql-authority' in err['message']
+    assert captured_rust == []
+
+
+def test_storagectl_executes_all_nine_sqlite_maintenance_commands_via_rust(
+        tmp_path: Path, monkeypatch, capsys):
+    from lib.storage.supervisor import _resolve_sql_authority_binary
+    import scripts.storagectl as storagectl
+
+    if _resolve_sql_authority_binary() is None:
+        pytest.skip('compiled tofu-sql-authority binary not on PATH or release dir')
+
+    monkeypatch.setenv('TOFU_STORAGE_SQLITE_READ_POOL', '1')
+    monkeypatch.delenv('TOFU_STORAGE_CONNECTION_FILE', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_NATIVE_CHECKPOINT', raising=False)
+    monkeypatch.delenv('TOFU_STORAGE_FASTPATH', raising=False)
+
+    # 1. status & 2. preflight on fresh project root
+    fresh = tmp_path / 'fresh'
+    base_fresh = ['--backend', 'sqlite', '--project-root', str(fresh)]
+    assert storagectl.main([*base_fresh, 'status']) == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload['backend'] == 'sqlite'
+    assert status_payload['authority_implementation'] == 'rust'
+    assert status_payload['ready'] is True
+
+    assert storagectl.main([*base_fresh, 'preflight']) == 0
+    preflight_payload = json.loads(capsys.readouterr().out)
+    assert preflight_payload['atomic_replace'] is True
+    assert preflight_payload['file_lock'] is True
+
+    # 3. baseline, 4. integrity-check, 5. backup, 6. restore on legacy non-migrated DB
+    offline = tmp_path / 'offline'
+    (offline / 'data').mkdir(parents=True)
+    db_path = offline / 'data' / 'tofu.db'
+    conn = sqlite3.connect(db_path)
+    conn.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT)')
+    conn.execute("INSERT INTO items(val) VALUES ('before')")
+    conn.commit()
+    conn.close()
+
+    base_off = ['--backend', 'sqlite', '--project-root', str(offline)]
+    assert storagectl.main([*base_off, 'baseline']) == 0
+    baseline_out = json.loads(capsys.readouterr().out)
+    assert baseline_out['table_count'] == 1
+    assert baseline_out['row_count'] == 1
+    assert baseline_out['schema_versions'] == {'application': None, 'storage': None}
+
+    assert storagectl.main([*base_off, 'integrity-check']) == 0
+    integrity_out = json.loads(capsys.readouterr().out)
+    assert integrity_out['ok'] is True
+    assert integrity_out['result'] == 'ok'
+
+    assert storagectl.main([*base_off, 'backup']) == 0
+    backup_out = json.loads(capsys.readouterr().out)
+    backup_file = offline / backup_out['backup']
+    manifest_file = offline / backup_out['manifest']
+    assert backup_file.is_file()
+    assert json.loads(manifest_file.read_text(encoding='utf-8'))['source_mode'] == 'offline-exclusive'
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE items SET val = 'after'")
+    conn.commit()
+    conn.close()
+
+    assert storagectl.main([*base_off, 'restore', str(backup_file), '--confirm']) == 0
+    restore_out = json.loads(capsys.readouterr().out)
+    assert restore_out['ok'] is True
+    assert restore_out['previous'].startswith('data/backups/pre-restore-')
+    conn = sqlite3.connect(db_path)
+    assert conn.execute('SELECT val FROM items').fetchone() == ('before',)
+    conn.close()
+
+    # 7. retire-fastpath via Rust
+    fp_root = tmp_path / 'fastpath'
+    fp_data = fp_root / 'data'
+    fp_data.mkdir(parents=True)
+    shadow_dir = fp_data / _SHADOW_DIRNAME
+    shadow_dir.mkdir()
+    snapshot = shadow_dir / _SNAPSHOT_NAME
+    conn = sqlite3.connect(snapshot)
+    conn.execute('CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)')
+    conn.execute("INSERT INTO storage_meta VALUES ('authority_uuid', 'rust-retire-uuid')")
+    conn.execute('CREATE TABLE items(val TEXT NOT NULL)')
+    conn.execute("INSERT INTO items VALUES ('shadow-truth')")
+    conn.commit()
+    conn.close()
+    _write_json(shadow_dir / 'manifest.json', {
+        'format': 'tofu.fastpath-shadow.v1',
+        'generation': 3,
+        'authority_uuid': 'rust-retire-uuid',
+        'snapshot_bytes': snapshot.stat().st_size,
+        'wal_shipped_bytes': 0,
+    })
+
+    assert storagectl.main([
+        '--backend', 'sqlite', '--project-root', str(fp_root),
+        'retire-fastpath', '--confirm',
+    ]) == 0
+    retire_out = json.loads(capsys.readouterr().out)
+    assert retire_out['ok'] is True
+    assert retire_out['generation'] == 3
+    assert retire_out['source'] == 'durable_shadow'
+    conn = sqlite3.connect(fp_data / 'tofu.db')
+    assert conn.execute('SELECT val FROM items').fetchone() == ('shadow-truth',)
+    conn.close()
+
+    # 8. cutover-check & 9. handoff via Rust
+    assert storagectl.main([*base_off, 'cutover-check']) == 0
+    cutover_out = json.loads(capsys.readouterr().out)
+    assert cutover_out['ready'] is True
+    assert cutover_out['static_boundary']['violation_count'] == 0
+
+    assert storagectl.main([
+        *base_off, 'handoff', '--target-host', 'peer-host', '--force', '--reason', 'rust cli test',
+    ]) == 0
+    handoff_out = json.loads(capsys.readouterr().out)
+    assert handoff_out['ok'] is True
+    assert handoff_out['handoff']['target_host'] == 'peer-host'
+    assert handoff_out['handoff']['forced'] is True

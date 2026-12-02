@@ -69,17 +69,15 @@ def _signature(path: Path | None):
     return stat.st_mtime_ns, stat.st_size
 
 
-def _dedupe(paths) -> list[str]:
-    seen, result = set(), []
-    for value in paths or ():
-        if not isinstance(value, str) or not value:
-            continue
-        key = _resolved(value)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(value)
-    return result
+def _dedupe(paths, *, excluded=()) -> list[str]:
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    pairs = [[v, _resolved(v)] for v in (paths or ()) if isinstance(v, str) and v]
+    if not pairs:
+        return []
+    return list(_bridge.call(
+        'delivery_and_events.dedupe_resolved_pairs',
+        {'pairs': pairs, 'excluded_resolved': sorted(excluded)},
+    ))
 
 
 def _apply(task: dict, cfg: dict, *, canonical: Path, root: Path,
@@ -87,15 +85,18 @@ def _apply(task: dict, cfg: dict, *, canonical: Path, root: Path,
     from lib.tasks_pkg.workspace_delivery import execution_root_key
 
     root_text, canonical_text = str(root), str(canonical)
+    previous = task.get(_BINDING_KEY) or {}
+    leaving = {_resolved(previous['root'])} if previous.get('root') else set()
+    excluded = {_resolved(root), _resolved(canonical)} | leaving
     extras = _dedupe([
         canonical_text,
         *[value for value in (cfg.get('projectPaths') or [])
-          if _resolved(value) not in {_resolved(root), _resolved(canonical)}],
+          if _resolved(value) not in excluded],
     ])
     readonly = _dedupe([
         canonical_text,
         *[value for value in (cfg.get('readOnlyPaths') or [])
-          if _resolved(value) != _resolved(canonical)],
+          if _resolved(value) not in {_resolved(canonical)} | leaving],
     ])
     policy = build_root_policy(root_text, extras, readonly)
     cfg['projectPath'] = root_text
@@ -121,7 +122,7 @@ def _apply_canonical(task: dict, cfg: dict) -> dict:
     if not canonical or not canonical.is_dir():
         task.pop(_BINDING_KEY, None)
         return cfg
-    root = _resolved(current.get('root'))
+    root = _resolved(current.get('root')) if current.get('root') else ''
     canonical_text = str(canonical)
     extras = _dedupe([
         value for value in (cfg.get('projectPaths') or [])
@@ -141,6 +142,13 @@ def _apply_canonical(task: dict, cfg: dict) -> dict:
     register_root_policy(execution_root_key(task), policy)
     task.pop(_BINDING_KEY, None)
     return cfg
+
+
+def _needs_canonical(task: dict, cfg: dict) -> bool:
+    """Whether TASK's current root is a lane binding or a vanished path."""
+    current = str(cfg.get('projectPath') or '')
+    return (bool(task.get(_BINDING_KEY)) or not current
+            or not Path(current).expanduser().is_dir())
 
 
 def restore_task_binding(task: dict, cfg: dict | None = None, *,
@@ -171,11 +179,18 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
         if path is not None and path.exists():
             clear_binding(canonical, conversation)
             task[_SIGNATURE_KEY] = _signature(path)
-        if task.get(_BINDING_KEY):
+        if _needs_canonical(task, cfg):
             return _apply_canonical(task, cfg)
         return cfg
     current = _resolved(cfg.get('projectPath'))
-    if current not in {_resolved(canonical), _resolved(binding.root)}:
+    rebindable = {_resolved(canonical), _resolved(binding.root)}
+    previous = task.get(_BINDING_KEY) or {}
+    if (previous.get('root') and previous.get('canonical')
+            and _resolved(previous['canonical']) == _resolved(canonical)):
+        # A lane command may bind this same conversation to a new lane; the
+        # task's current root is then the lane it is moving away from.
+        rebindable.add(_resolved(previous['root']))
+    if current not in rebindable:
         # This task is executing in another checkout (for example a platform
         # Worker's task checkout); a conversation record never rebinds it.
         return cfg
@@ -190,7 +205,7 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
         logger.info('[WorkspaceBinding] retiring stale lane record for %s', canonical)
         clear_binding(canonical, conversation)
         task[_SIGNATURE_KEY] = _signature(path)
-        if task.get(_BINDING_KEY):
+        if _needs_canonical(task, cfg):
             return _apply_canonical(task, cfg)
         return cfg
     return _apply(task, cfg, canonical=canonical, root=binding.root,

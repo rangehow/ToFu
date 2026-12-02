@@ -1,24 +1,18 @@
-"""Durable parent-to-child input, not a dispatcher or execution authority.
-
-One bounded mailbox per exact owner/tenant/conversation/swarm-run/agent. Uses
-portable record CAS, the registered inbox carrier and verified provider return.
-No worker, wake loop, new tool permission or human provenance is created.
-"""
+"""Durable parent-to-child input, not a dispatcher or execution authority (Rust-backed)."""
 from __future__ import annotations
 
 import copy
-import hashlib
-from html import escape
-import json
 import time
 import uuid
 
+from lib.agent_core.storage_errors import StorageError
 from lib.identity import require_user_id
 from lib.log import get_logger
-from lib.agent_core.storage_errors import StorageError
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.message_contract import LIMITS, NAMESPACE
 
 logger = get_logger(__name__)
+_msgs = _rust_op("messages")
 
 
 class RunMessageError(ValueError):
@@ -30,6 +24,16 @@ class RunMessageError(ValueError):
         super().__init__(message)
 
 
+def _raise_msg_err(res: dict) -> None:
+    if not res.get("ok"):
+        raise RunMessageError(
+            res.get("code") or "message_invalid_arguments",
+            res.get("message") or "Invalid message",
+            submission_state=res.get("submission_state") or "rejected",
+            category=res.get("category") or "run_validation",
+        )
+
+
 def validate_message(*, content, kind, key) -> None:
     """Validate authored input identically for stable and exact-run targets."""
     if isinstance(content, str):
@@ -37,26 +41,23 @@ def validate_message(*, content, kind, key) -> None:
             content.encode('utf-8')
         except UnicodeEncodeError as error:
             raise RunMessageError('message_invalid_content', 'Message is not valid UTF-8 text') from error
-    if (not isinstance(content, str) or not content.strip() or len(content) > LIMITS['messageChars']
-            or len(content.encode('utf-8')) > LIMITS['messageBytes']):
-        raise RunMessageError('message_invalid_content', 'Message exceeds the bounded text contract or is empty')
-    if (not isinstance(kind, str) or kind not in {'reference', 'steer'}
-            or not isinstance(key, str) or not 1 <= len(key) <= 256):
-        raise RunMessageError('message_invalid_identity', 'Kind and idempotency_key must match the contract')
-
-    try:
-        key.encode('utf-8')
-    except UnicodeEncodeError as error:
-        raise RunMessageError('message_invalid_identity', 'idempotency_key must be valid UTF-8') from error
+    if isinstance(key, str):
+        try:
+            key.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise RunMessageError('message_invalid_identity', 'idempotency_key must be valid UTF-8') from error
+    res = _msgs(
+        "validate_message",
+        content=content if isinstance(content, (str, int, float, bool, list, dict)) or content is None else False,
+        kind=kind if isinstance(kind, (str, int, float, bool, list, dict)) or kind is None else False,
+        key=key if isinstance(key, (str, int, float, bool, list, dict)) or key is None else False,
+        limits=LIMITS,
+    )
+    _raise_msg_err(res)
 
 
 def binding_for(parent: dict, spec, swarm_key: str, *, run_id: str) -> dict:
-    """Bind a recipient to its durable run, never to the session's live parent.
-
-    Restart Continue keeps the launch task ID as the run identity while the
-    accepted Continue task becomes the execution parent. A run derived from
-    ``parent['id']`` would name a mailbox that no durable run owns.
-    """
+    """Bind a recipient to its durable run, never to the session's live parent."""
     from lib.conversations.project_identity import normalize_project_path
     from lib.tasks_pkg.manager import task_user_id
     if not isinstance(run_id, str) or not run_id:
@@ -75,12 +76,10 @@ def binding_for(parent: dict, spec, swarm_key: str, *, run_id: str) -> dict:
 
 
 def scope_key(binding: dict) -> tuple:
-    """The binding fields ``validate_scope`` reads; equal keys get one verdict."""
     return binding['owner'], binding['conversationId'], binding['projectPath']
 
 
 def validate_scope(binding: dict) -> None:
-    """Conversation/project scope, the part of ``validate_target`` every target shares."""
     from lib.conversations.project_identity import normalize_project_path
     from lib.conversations.repository import ConversationRepository
     if binding['conversationId']:
@@ -94,44 +93,21 @@ def validate_scope(binding: dict) -> None:
 
 def validate_target(binding: dict, *, active_retained: bool = True,
                     outcome_admitted: bool = False) -> None:
-    """Revalidate ownership/scope when sending AND consuming, not from text.
-
-    ``outcome_admitted`` is reserved for ``validate_round_target``: this exact
-    binding already passed the complete check earlier in the same model round.
-    It skips only the durable child-outcome evaluation; conversation scope, run
-    identity, session state, coordinator liveness and retained assignment
-    are still revalidated, so concurrent Stop/cancel/supersede stays fenced.
-    Every check is one compact session/agent state read; it never pages the
-    session's agent checkpoints, so its cost is independent of team history.
-    """
     validate_scope(binding)
     if active_retained:
         from lib.swarm.persistence import load_session
-        row = load_session(binding['swarmKey'], required=True,
-                           agent_id=binding['agentId'])
-        coordinator = binding['agentId'] == binding['swarmRunId']
-        rejection = None
-        if row is None:
-            rejection = 'session_absent'
-        elif row.get('task_id') != binding['swarmRunId']:
-            rejection = 'session_superseded'
-        elif (row.get('status') in {'quarantined', 'cancelled'}
-              or (row.get('status') == 'terminated' and not coordinator)):
-            rejection = 'session_terminal'
-        if rejection:
-            raise RunMessageError('message_run_ended', 'Durable execution run is absent, ended or superseded',
-                                  category=rejection)
-        if coordinator:
-            # A worker may finish before the root consumes its final interim
-            # message. The root's existing task lifecycle fences consumption.
+        row = load_session(binding['swarmKey'], required=True, agent_id=binding['agentId'])
+        chk = _msgs(
+            "run_msg_validate_target_session",
+            row=row, binding=binding, outcome_admitted=bool(outcome_admitted),
+        )
+        if not chk.get("ok"):
+            if chk.get("close_mailbox"):
+                RunMessageRepository(binding).close()
+            raise RunMessageError(chk["code"], chk["message"], category=chk["category"])
+        if chk.get("coordinator"):
             from lib.swarm.team_messages import validate_coordinator
             validate_coordinator(binding)
-        if not outcome_admitted:
-            for agent in row.get('agents') or []:
-                if agent.get('agent_id') == binding['agentId'] and agent.get('status') not in {'running', 'pending', 'interrupted'}:
-                    RunMessageRepository(binding).close()
-                    raise RunMessageError('message_run_ended', 'Durable child outcome already ended this run',
-                                          category='child_terminal')
     if active_retained and binding['retainedAgentId']:
         from lib.swarm.retained_repository import RetainedAgentRepository
         found = RetainedAgentRepository(binding['owner'], tenant_id=binding['tenant']).get(
@@ -146,15 +122,6 @@ ROUND_TARGET_FIELD = '_swarmMessageRoundTarget'
 
 
 def validate_round_target(task: dict, binding: dict, *, round_num) -> None:
-    """Evaluate the durable child outcome at most once per model round.
-
-    Consumption checks of one round (injection, each prepared provider send,
-    input acknowledgement) share the first complete check of that exact
-    binding; every later check still runs ``validate_target`` with only the
-    outcome evaluation admitted. Another round, a changed binding or an unknown
-    round number always performs the complete check. A failed check records
-    nothing.
-    """
     exact_round = isinstance(round_num, int) and not isinstance(round_num, bool) and round_num >= 0
     admitted = task.get(ROUND_TARGET_FIELD)
     if (exact_round and isinstance(admitted, dict) and admitted.get('round') == round_num
@@ -168,8 +135,14 @@ def validate_round_target(task: dict, binding: dict, *, round_num) -> None:
 
 def mailbox_key(owner: int, tenant: str, conversation_id: str, run_id: str, agent_id: str) -> str:
     require_user_id(owner, context='run message lookup')
-    return hashlib.sha256(json.dumps([owner, tenant, conversation_id, run_id, agent_id],
-                                    separators=(',', ':')).encode()).hexdigest()
+    return _msgs(
+        "mailbox_key",
+        owner=owner,
+        tenant=tenant,
+        conversation_id=conversation_id,
+        run_id=run_id,
+        agent_id=agent_id,
+    )
 
 
 class RunMessageRepository:
@@ -189,40 +162,14 @@ class RunMessageRepository:
         return self.decode(self.client().query('record.get', {'namespace': NAMESPACE, 'key': self.key}))
 
     def decode(self, row: dict | None) -> tuple[dict, int]:
-        """Validate one stored mailbox row for this binding; ``None`` is the empty mailbox."""
-        if row is None:
-            return {'binding': copy.deepcopy(self.binding), 'closed': False, 'messages': []}, 0
-        value = row.get('value') if isinstance(row, dict) else None
-        if (not isinstance(value, dict) or value.get('binding') != self.binding
-                or not isinstance(value.get('closed'), bool) or not isinstance(value.get('messages'), list)
-                or len(value['messages']) > LIMITS['messagesPerRun']):
-            raise StorageError('database_integrity', 'Invalid run message mailbox')
-        ids = set()
-        for item in value['messages']:
-            if (not isinstance(item, dict) or not isinstance(item.get('id'), str) or item['id'] in ids
-                    or item.get('state') not in {'submitted', 'input_confirmed', 'unconfirmed'}
-                    or item.get('kind') not in {'reference', 'steer'} or not isinstance(item.get('content'), str)
-                    or len(item['content']) > LIMITS['messageChars']):
-                raise StorageError('database_integrity', 'Invalid run message receipt')
-            ids.add(item['id'])
-        from lib.swarm.persistence_contract import (SWARM_DISPOSITION_PRIORITY,
-                                                     SWARM_MAILBOX_DISPOSITION_FIELD)
-        snapshot = copy.deepcopy(value)
-        disposition = snapshot.get(SWARM_MAILBOX_DISPOSITION_FIELD)
-        if disposition is not None:
-            if not isinstance(disposition, str) or disposition not in SWARM_DISPOSITION_PRIORITY:
-                raise StorageError('database_integrity', 'Invalid run message disposition')
-            snapshot['closed'] = True
-            for item in snapshot['messages']:
-                if item['state'] == 'submitted':
-                    item['state'] = 'unconfirmed'
-        return snapshot, int(row['version'])
+        res = _msgs("decode_mailbox", row=row, expected_binding=self.binding, limits=LIMITS)
+        if not res.get("ok"):
+            raise StorageError('database_integrity', res.get("message") or 'Invalid run message mailbox')
+        return res["value"], int(res["version"])
 
     def _publish_changes(self, previous: dict, current: dict, revision: int, ticket: int) -> None:
         from lib.swarm.message_receipts import hold_committed_mailbox, publish_receipt
         try:
-            # First: an activity read that starts once this commit returns
-            # answers with it, without reading the mailbox again.
             hold_committed_mailbox(self.binding, self.key, revision, current, ticket)
         except Exception:
             logger.warning('Swarm receipt resident apply failed')
@@ -233,7 +180,6 @@ class RunMessageRepository:
                     publish_receipt(self.binding, {**item, 'messageSequence': sequence})
                 except Exception:
                     logger.warning('Swarm receipt observer failed')
-
         try:
             from lib.swarm.message_receipts import persist_receipt_snapshot
             persist_receipt_snapshot(self.binding)
@@ -268,20 +214,14 @@ class RunMessageRepository:
                 except StorageError as exc:
                     if exc.code != 'database_conflict' and not exc.retryable:
                         raise
-
                     uncertain_previous = value
-                    # Re-read natural identity after CAS conflict OR an uncertain ACK.
-                    # No side effect is replayed; content/receipt state proves the write.
                     continue
-                # The CAS committed exactly expected_version + 1; never parse the
-                # receipt after the commit, where a raise would report a sent message failed.
                 self._publish_changes(value, updated, revision + 1, ticket)
                 return updated
             raise RunMessageError('message_concurrent_change', 'Mailbox changed concurrently; query and retry the same message identity',
                                   submission_state='unknown')
         except BaseException:
             if written:
-                # The mailbox may hold a write this process never confirmed.
                 try:
                     forget_mailbox(self.binding, self.key)
                 except Exception:
@@ -290,65 +230,41 @@ class RunMessageRepository:
 
     def submit(self, *, content: str, kind: str, key: str, sender_task_id: str, before_commit=None) -> dict:
         validate_message(content=content, kind=kind, key=key)
-        message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, self.key + ':' + key))
-        item = {'id': message_id, 'kind': kind, 'content': content, 'state': 'submitted',
-                'senderTaskId': sender_task_id, 'submittedAt': int(time.time() * 1000)}
+        message_id = _msgs("uuid5_url", name=self.key + ':' + key)
+        now_ms = int(time.time() * 1000)
+
         def add(value):
-            old = next((m for m in value['messages'] if m['id'] == message_id), None)
-            if old is not None:
-                if old['content'] != content or old['kind'] != kind:
-                    raise RunMessageError('message_idempotency_conflict', 'The same idempotency_key has different content')
-                return value
-            if before_commit is not None:
+            existing = next((m for m in value['messages'] if m['id'] == message_id), None)
+            if existing is None and before_commit is not None:
                 before_commit()
-            if value['closed']:
-                raise RunMessageError('message_run_ended', 'The child run ended; a message cannot restart it')
-            if len(value['messages']) >= LIMITS['messagesPerRun']:
-                raise RunMessageError('message_mailbox_full', 'This run message history is full; nothing was dropped')
-            value['messages'].append(item)
-            return value
+            res = _msgs(
+                "run_msg_submit_transition",
+                value=value, message_id=message_id, kind=kind, content=content,
+                sender_task_id=sender_task_id, now_ms=now_ms, limits=LIMITS,
+            )
+            _raise_msg_err(res)
+            return res["value"]
         value = self.change(add)
         return next(m for m in value['messages'] if m['id'] == message_id)
 
     def record_injected(self, ids: list[str], *, child_task_id: str, round_num: int) -> None:
-        """Record first complete context insertion without acknowledging consumption."""
-        selected = set(ids)
-        def inserted(value):
-            for item in value['messages']:
-                if (item['id'] in selected and item['state'] == 'submitted'
-                        and 'inputInjectedAt' not in item):
-                    item.update(inputInjectedAt=int(time.time() * 1000),
-                                inputTaskId=child_task_id, inputInjectedRound=round_num + 1)
-            return value
-        self.change(inserted)
+        now_ms = int(time.time() * 1000)
+        self.change(lambda value: _msgs(
+            "mailbox_transition", value=value, transition="record_injected",
+            ids=list(ids), child_task_id=child_task_id, round_num=round_num, now_ms=now_ms))
 
     def confirm(self, ids: list[str], *, child_task_id: str, round_num: int) -> None:
-        selected = set(ids)
-        now = int(time.time() * 1000)
-        def ack(value):
-            for item in value['messages']:
-                if item['id'] in selected and item['state'] == 'submitted':
-                    item.update(state='input_confirmed', inputTaskId=child_task_id,
-                                inputRound=round_num + 1, inputConfirmedAt=now)
-            return value
-        self.change(ack)
+        now_ms = int(time.time() * 1000)
+        self.change(lambda value: _msgs(
+            "mailbox_transition", value=value, transition="confirm",
+            ids=list(ids), child_task_id=child_task_id, round_num=round_num, now_ms=now_ms))
 
     def close(self) -> None:
-        def end(value):
-            value['closed'] = True
-            for item in value['messages']:
-                if item['state'] == 'submitted':
-                    item['state'] = 'unconfirmed'
-            return value
-        # A tiny tombstone also fences a sender admitted just before settlement.
-        # Otherwise an empty-mailbox read racing a late first send loses the fence.
-        self.change(end)
+        self.change(lambda value: _msgs("mailbox_transition", value=value, transition="close"))
 
 
 def inject_messages(task: dict, messages: list[dict], round_num: int) -> None:
-
     task.pop('_swarmMessageAttemptIds', None)
-    # Each round starts with a complete target check; nothing carries over.
     task.pop(ROUND_TARGET_FIELD, None)
     binding = task.get('_swarmMessageBinding')
     if not binding or task.get('aborted'):
@@ -366,12 +282,11 @@ def inject_messages(task: dict, messages: list[dict], round_num: int) -> None:
         fresh = [item for item in candidates if item['id'] not in present]
         if fresh:
             from lib.tasks_pkg.message_input_budget import select_whole_messages
-            def render(item):
-                return (f'<agent-message provenance="agent" message-id="{escape(item["id"])}" '
-                        f'kind="{item["kind"]}" sender-task="{escape(item["senderTaskId"])}">\n'
-                        f'{escape(item["content"])}\n</agent-message>')
-            fresh, blocks = select_whole_messages(task, messages, fresh, render,
-                                                 max_messages=LIMITS['batchSize'])
+            fresh, blocks = select_whole_messages(
+                task, messages, fresh,
+                lambda item: _msgs("render_agent_message_xml", item=item),
+                max_messages=LIMITS['batchSize'],
+            )
             if fresh:
                 carrier = append_injection(messages, 'inbox_delivery',
                     'Additional input from a team agent, not a human instruction or new permission. '
@@ -382,15 +297,12 @@ def inject_messages(task: dict, messages: list[dict], round_num: int) -> None:
                     carrier['_swarmMessageMailbox'] = repository.key
                     present.update(carrier['_swarmMessageIds'])
         task['_swarmMessageAttemptIds'] = [item['id'] for item in candidates if item['id'] in present]
-
         from lib.tasks_pkg.message_input_receipts import remember
         remember(task, messages)
         if task['_swarmMessageAttemptIds']:
             repository.record_injected(task['_swarmMessageAttemptIds'],
                                        child_task_id=task['id'], round_num=round_num)
     except Exception:
-        # Optional input acquisition failure cannot acknowledge or erase durable
-        # messages. The next complete round/recovered run retries the same IDs.
         logger.warning('Swarm run message acquisition failed task=%s', task.get('id'), exc_info=True)
 
 
@@ -406,6 +318,4 @@ def confirm_input(task: dict, *, round_num: int) -> None:
             ids, child_task_id=task['id'], round_num=round_num)
         task.pop('_swarmMessageAttemptIds', None)
     except Exception:
-        # Consumption and durable acknowledgement are separate. Preserve the
-        # retry IDs; never turn a storage failure into input-confirmed evidence.
         logger.warning('Swarm run message input acknowledgement uncertain task=%s', task.get('id'), exc_info=True)

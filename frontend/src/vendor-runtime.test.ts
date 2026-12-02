@@ -3,7 +3,13 @@
 import artifactSource from '../../static/vendor/katex/katex.min.js?raw';
 import lock from '../../package-lock.json';
 import { describe, expect, it } from 'vitest';
-import { loadKatex, type KatexModule } from './vendor-runtime';
+import {
+  canEnsureHljsLanguage,
+  ensureHljsLanguage,
+  hljs,
+  loadKatex,
+  type KatexModule,
+} from './vendor-runtime';
 
 function artifactKatex(): KatexModule {
   const sandbox = {} as { katex: KatexModule };
@@ -27,5 +33,13 @@ describe('math dependency delivery', () => {
     host.innerHTML = renderer.renderToString('\\href{javascript:alert(1)}{untrusted}', options);
     expect(host.querySelector('[href^="javascript:"]')).toBeNull();
     expect(host.textContent).toContain('untrusted');
+  });
+});
+
+describe('highlight.js lazy grammar delivery', () => {
+  it('registers sql on demand without taxing the eager startup graph', async () => {
+    expect(canEnsureHljsLanguage('sql')).toBe(true);
+    expect(await ensureHljsLanguage('sql')).toBe(true);
+    expect(hljs.getLanguage('sql')).toBeDefined();
   });
 });

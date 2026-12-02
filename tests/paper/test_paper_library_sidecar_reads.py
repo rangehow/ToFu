@@ -94,38 +94,3 @@ def test_podcast_fallback_requests_only_its_prompt_source_ceiling(monkeypatch):
             'max_text_chars': 40_000,
         }),
     ]
-
-
-def test_existence_projection_does_not_scan_or_select_paper_text():
-    from lib.storage_authority_sql.operations_pkg._papers import (
-        _paper_library_identity,
-    )
-
-    class _Session:
-        def __init__(self):
-            self.sql = ''
-            self.args = ()
-
-        def fetch_one(self, sql, args):
-            self.sql = sql
-            self.args = args
-            return {
-                'title': 'Paper',
-                'arxiv_id': '',
-                'parsed_text': '',
-                'parsed_text_length': 0,
-            }
-
-    session = _Session()
-    result = _paper_library_identity(session, {
-        'user_id': 7,
-        'paper_hash': 'a' * 32,
-        'max_text_chars': 0,
-        'include_text_length': False,
-    })
-
-    assert result['parsed_text'] == ''
-    assert result['parsed_text_length'] == 0
-    assert 'substr(' not in session.sql.lower()
-    assert 'length(' not in session.sql.lower()
-    assert session.args == (7, 'a' * 32)

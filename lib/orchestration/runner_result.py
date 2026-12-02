@@ -1,4 +1,4 @@
-"""Typed result contract for orchestration agent-runner ports."""
+"""Typed result contract for orchestration agent-runner ports (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias
 
-from lib.log import get_logger
-from lib.orchestration.tool_usage import (
-    OrchestrationToolUsage,
-    classify_orchestration_tool_usage,
-)
-
-logger = get_logger(__name__)
+from lib.orchestration._rust_bridge import call as _rust_call
+from lib.orchestration.tool_usage import OrchestrationToolUsage
 
 
 @dataclass(frozen=True)
@@ -27,7 +22,6 @@ class OrchestrationModelRoute:
 
     @property
     def switched(self) -> bool:
-        """Whether role routing changed the model selected by the user."""
         return bool(
             self.selected_model
             and self.resolved_model
@@ -35,7 +29,6 @@ class OrchestrationModelRoute:
         )
 
     def to_projection(self) -> dict[str, str]:
-        """Return the public camelCase projection carried by events/Turns."""
         return {
             'selectedModel': self.selected_model,
             'resolvedModel': self.resolved_model,
@@ -57,12 +50,7 @@ class OrchestrationAgentResult:
         default_factory=OrchestrationModelRoute)
     tool_usage: OrchestrationToolUsage = field(
         default_factory=OrchestrationToolUsage)
-    # Bounded display rows (args brief, result preview, error) recorded by the
-    # SubAgent substrate — one dict per dispatched call, already capped by the
-    # swarm presentation budget. The chat adapter projects these into the
-    # settled turn's toolRounds so goal-mode turns show what their tools did.
     tool_log: tuple = ()
-    # Canonical invocation output; legacy extension runners may omit it.
     output_projection: dict = field(default_factory=dict)
 
 
@@ -75,94 +63,80 @@ class OrchestrationAgentRunnerPort(Protocol):
     """Structural callable port used by the graph interpreter."""
 
     def __call__(
-        self,
-        node: dict,
-        context: str,
-        iteration: int,
+        self, node: dict, context: str, iteration: int,
     ) -> AgentRunnerResultLike: ...
 
 
-def _tool_log_rows(value: Any) -> tuple:
-    if not isinstance(value, (list, tuple)):
-        return ()
-    return tuple(dict(row) for row in value if isinstance(row, Mapping))
-
-
-def _text(value: Any) -> str:
-    if value is None:
-        return ''
-    try:
-        return str(value)
-    except Exception as exc:
-        logger.debug('[Orchestration] result value is not stringable (%s): %s',
-                     type(value).__name__, exc)
-        return ''
+def _safe_mapping(value: Any) -> Any:
+    if isinstance(value, OrchestrationModelRoute):
+        return value.to_projection()
+    if isinstance(value, Mapping):
+        out = {}
+        for k, v in value.items():
+            try:
+                out[str(k)] = (
+                    v.to_projection() if isinstance(v, OrchestrationModelRoute)
+                    else _safe_mapping(v) if isinstance(v, Mapping)
+                    else v
+                )
+            except Exception:
+                out[str(k)] = ''
+        return out
+    return value
 
 
 def normalize_orchestration_model_route(value: Any) -> OrchestrationModelRoute:
     """Normalize one trusted runner route without accepting arbitrary shape."""
     if isinstance(value, OrchestrationModelRoute):
         return value
-    if not isinstance(value, Mapping):
-        return OrchestrationModelRoute()
-    selected_model = _text(
-        value.get('selectedModel') or value.get('selected_model'))
-    resolved_model = _text(
-        value.get('resolvedModel') or value.get('resolved_model'))
-    kind = _text(value.get('kind'))
-    if kind not in {'selected', 'role_tier'}:
-        kind = 'role_tier' if (
-            selected_model and resolved_model
-            and selected_model != resolved_model
-        ) else 'selected'
-    return OrchestrationModelRoute(
-        selected_model=selected_model,
-        resolved_model=resolved_model,
-        role=_text(value.get('role')),
-        tier=_text(value.get('tier')),
-        kind=kind,
-    )
+    res = _rust_call('runtime.normalize_model_route', {
+        'value': _safe_mapping(value) if isinstance(value, Mapping) else None,
+    })
+    return OrchestrationModelRoute(**res)
 
 
 def normalize_orchestration_agent_result(
     value: AgentRunnerResultLike | Any,
 ) -> OrchestrationAgentResult:
-    """Normalize typed and legacy Mapping results at one compatibility seam.
-
-    ``None`` retains the historic empty-success behavior used by minimal test
-    and extension runners. Any other unsupported top-level shape becomes an
-    explicit failed node instead of crashing later on a scattered ``.get``.
-    """
+    """Normalize typed and legacy Mapping results at one compatibility seam."""
     if isinstance(value, OrchestrationAgentResult):
         return value
     if value is None:
         return OrchestrationAgentResult()
     if not isinstance(value, Mapping):
-        return OrchestrationAgentResult(
-            status='failed',
-            error='invalid agent runner result: expected a mapping or '
-                  f'OrchestrationAgentResult, got {type(value).__name__}',
-        )
+        res = _rust_call('runtime.normalize_agent_result', {
+            'value': 0, 'raw_type_name': type(value).__name__,
+        })
+    else:
+        safe = {}
+        for k, v in value.items():
+            if k in ('output', 'status', 'error', 'thinking') and v is not None:
+                try:
+                    safe[k] = str(v)
+                except Exception:
+                    safe[k] = ''
+            else:
+                safe[k] = _safe_mapping(v)
+        res = _rust_call('runtime.normalize_agent_result', {'value': safe})
+    usage = res['tool_usage']
     return OrchestrationAgentResult(
-        output=_text(value.get('output')),
-        status=_text(value.get('status')) or 'completed',
-        error=_text(value.get('error')),
-        thinking=_text(value.get('thinking')),
-        model_route=normalize_orchestration_model_route(
-            value.get('modelRoute') or value.get('model_route')),
-        tool_usage=classify_orchestration_tool_usage(value),
-        tool_log=_tool_log_rows(
-            value.get('tool_log') or value.get('toolLog')),
-        output_projection=(dict(value['output_projection'])
-                           if isinstance(value.get('output_projection'), Mapping) else {}),
+        output=res['output'],
+        status=res['status'],
+        error=res['error'],
+        thinking=res['thinking'],
+        model_route=OrchestrationModelRoute(**res['model_route']),
+        tool_usage=OrchestrationToolUsage(
+            state_changing_tools=tuple(usage['state_changing_tools']),
+            exploratory_tools=tuple(usage['exploratory_tools']),
+            reported=bool(usage['reported']),
+        ),
+        tool_log=tuple(res['tool_log']),
+        output_projection=dict(res['output_projection']),
     )
 
 
 __all__ = [
-    'AgentRunnerResultLike',
-    'OrchestrationAgentResult',
-    'OrchestrationModelRoute',
-    'OrchestrationAgentRunnerPort',
-    'normalize_orchestration_agent_result',
-    'normalize_orchestration_model_route',
+    'AgentRunnerResultLike', 'OrchestrationAgentResult',
+    'OrchestrationModelRoute', 'OrchestrationAgentRunnerPort',
+    'normalize_orchestration_agent_result', 'normalize_orchestration_model_route',
 ]

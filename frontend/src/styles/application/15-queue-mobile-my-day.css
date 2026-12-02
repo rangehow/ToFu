@@ -859,6 +859,8 @@
   /* --- Modals: full screen on mobile --- */
   .modal{padding:var(--space-4);padding-bottom:calc(16px + env(safe-area-inset-bottom,0px));width:100%;max-width:100%;max-height:var(--vh100,100dvh);height:var(--vh100,100dvh);border-radius:0;border:none}
   .modal-overlay.open{align-items:stretch}
+  .modal-overlay.open:has(.ob-modal){align-items:center;padding:var(--space-4)}
+  .ob-modal{height:auto;max-height:calc(var(--vh100,100dvh) - var(--space-8));width:100%;max-width:100%;border-radius:var(--s-radius-lg)}
   .modal h3{font-size:var(--font-size-xl);margin-bottom:var(--space-4)}
   .modal .modal-actions{flex-wrap:wrap}
   .modal .btn{padding:var(--space-3) var(--space-5);font-size:var(--font-size-lg);flex:1;min-width:0}

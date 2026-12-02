@@ -71,18 +71,12 @@ def cancel_task(task_id: str, *, user_id: int,
         logger.debug('cancel_task failure handled: %s', type(exc).__name__)
         persistence_error = exc
 
-    # A conversation-scoped swarm may originate in an earlier, normally
-    # completed turn. Signal it now rather than waiting for this turn's
-    # finalizer or for an await_agents call to bridge the new parent.
     from lib.swarm.integration import get_active_session, swarm_key_for
 
     session = get_active_session(swarm_key_for(task))
     if session is not None and session.user_id == owner_user_id:
         session.abort()
 
-    # Synchronous, signal-only callbacks: no joins, provider/network waits or
-    # terminal settlement here. Resource owners perform bounded cleanup in
-    # their workers. Never run callbacks under TaskRuntime's authority lock.
     callbacks, callback_errors = cancel_task_contexts(task)
     if callback_errors:
         logger.warning(

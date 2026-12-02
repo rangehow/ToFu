@@ -1,0 +1,418 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   SHELL POLISH — Calm Editorial Chrome (strict token-only, zero [data-theme])
+   Responsibility: quiet topbar & system status popover, cohesive borderless
+   sidebar rhythm, focused welcome hero, clean empty-chat composer, and light
+   reading hierarchy. All color/spacing values flow from 00-design-tokens.css.
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 1. Calm Topbar & System Status Popover ────────────────────────────── */
+.topbar {
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+  background: var(--bg-primary);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+.topbar-title {
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+.topbar-tools {
+  gap: var(--space-1);
+}
+.topbar-tool-btn {
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+.topbar-tool-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: transparent;
+}
+.topbar-tool-btn[aria-current="page"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+/* Quiet system status trigger + popover (consolidates RTT, Optimizer & Debug) */
+.topbar-status-menu {
+  position: relative;
+  flex-shrink: 0;
+}
+.topbar-status-trigger {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+.topbar-status-trigger::-webkit-details-marker { display: none; }
+.topbar-status-trigger:hover,
+.topbar-status-menu[open] > .topbar-status-trigger {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+.topbar-status-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.topbar-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.topbar-status-menu:has(#netLatencyBadge[data-state="good"]) .topbar-status-dot {
+  background: var(--success-text);
+}
+.topbar-status-menu:has(#netLatencyBadge[data-state="ok"]) .topbar-status-dot {
+  background: var(--warning-text);
+}
+.topbar-status-menu:has(#netLatencyBadge[data-state="poor"]) .topbar-status-dot,
+.topbar-status-menu:has(#netLatencyBadge[data-state="offline"]) .topbar-status-dot {
+  background: var(--error-text);
+}
+.topbar-status-popover {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  z-index: var(--z-dropdown);
+  min-width: 220px;
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  background: var(--surface-elevated);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-popover);
+}
+.topbar-status-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.topbar-status-popover .net-latency-badge,
+.topbar-status-popover .optimizer-badge {
+  width: 100%;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  margin: 0;
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+  justify-content: flex-start;
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0;
+}
+.topbar-status-popover .optimizer-badge:hover,
+.topbar-status-popover .topbar-status-debug-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.topbar-status-popover .topbar-status-debug-btn {
+  width: 100%;
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  justify-content: flex-start;
+  gap: var(--space-2);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+}
+
+/* ── 2. Cohesive Borderless-First Sidebar ──────────────────────────────── */
+.sidebar-header {
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+.sidebar-action-row {
+  padding: var(--space-3) var(--space-3) var(--space-1);
+}
+.new-chat-btn {
+  min-height: var(--control-h-md);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  border: var(--control-edge-inset) solid var(--border);
+  box-shadow: var(--s-shadow-xs);
+  font-weight: var(--weight-semibold);
+}
+.new-chat-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+}
+.folder-quickadd {
+  margin: var(--space-1) var(--space-3) var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  min-height: var(--control-h-sm);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  justify-content: flex-start;
+  box-shadow: none;
+}
+.folder-quickadd:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: transparent;
+}
+.sidebar-devices-pill {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-top: var(--control-edge-inset) solid var(--border-light);
+  border-radius: 0;
+  background: transparent;
+}
+.sidebar-devices-pill:hover {
+  background: var(--bg-hover);
+}
+.sidebar-devices-pill[aria-current="page"] {
+  background: var(--accent-subtle);
+  border-top-color: var(--border);
+}
+
+/* ── 3. Focused Editorial Welcome Screen ───────────────────────────────── */
+.welcome {
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-4);
+  animation: none;
+}
+.feature-pills {
+  gap: var(--space-1) var(--space-3);
+  margin-top: var(--space-2);
+  max-width: 520px;
+}
+.feature-pill {
+  padding: var(--space-1) 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-tertiary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-regular);
+  gap: var(--space-1);
+}
+.feature-pill:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  transform: none;
+  box-shadow: none;
+}
+.welcome-browser-install {
+  max-width: var(--conversation-reading-measure);
+  width: 100%;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border: var(--control-edge-inset) solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  box-shadow: none;
+  gap: var(--space-3);
+}
+.welcome-browser-install__copy strong {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.welcome-browser-install__copy span {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.welcome-browser-install .ui-btn.welcome-browser-install__action {
+  height: var(--control-h-sm);
+  padding: 0 var(--space-3);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  border-radius: var(--radius-xs);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  border: var(--control-edge-inset) solid var(--border);
+  box-shadow: none;
+}
+.welcome-browser-install .ui-btn.welcome-browser-install__action:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
+.conv-status-strip:has(#projectBar[data-active="false"]):has(#turnNav[data-empty="true"]):not(:has(.bg-activity-chip:not([style*="none"]):not([hidden]))) {
+  display: none;
+}
+.input-area .input-box {
+  border-color: var(--border);
+  border-radius: var(--s-radius-lg);
+  box-shadow: var(--shadow-card);
+}
+.input-area .input-box:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
+  box-shadow: var(--focus-ring), var(--shadow-card);
+}
+.input-actions .attach-btn,
+.input-actions .preset-toggle,
+.input-actions .submenu-trigger,
+.input-actions .search-mode-toggle {
+  min-height: var(--control-h-sm);
+  border-radius: var(--radius-xs);
+}
+.send-btn {
+  min-width: var(--control-h-md);
+  height: var(--control-h-md);
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.send-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+/* ── 5. Conversation Reading Micro-Polish ──────────────────────────────── */
+.message.user-msg .message-content,
+.message.user .message-content {
+  border-color: var(--border-light);
+  box-shadow: none;
+}
+.conversation-surface .message:not(.user-msg) .md-content > :is(h1, h2, h3):first-child {
+  margin-top: var(--space-0);
+}
+.md-content :not(pre) > code {
+  border-radius: var(--radius-xs);
+}
+.message .message-actions {
+  margin-top: var(--space-1);
+  gap: var(--space-1);
+}
+.message .msg-action-btn {
+  border-radius: var(--radius-xs);
+  color: var(--text-tertiary);
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.message .msg-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+@media (hover: hover) {
+  .message .message-actions {
+    opacity: 0.35;
+    transition: opacity var(--motion-fast) var(--ease-standard);
+  }
+  .message:hover .message-actions,
+  .message:focus-within .message-actions {
+    opacity: 1;
+  }
+}
+
+/* ── 6. Calm Token-Unified Log Clean Banner ────────────────────────────── */
+.log-clean-banner {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-panel);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius);
+}
+.log-clean-banner-info {
+  color: var(--text-secondary);
+}
+.log-clean-banner-info strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-tag {
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  border: var(--control-edge-inset) solid var(--border-light);
+  color: var(--text-secondary);
+}
+.log-clean-btn {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+}
+.log-clean-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+}
+.log-clean-btn.apply {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-btn.apply:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+.log-clean-btn.ai-compress {
+  background: var(--accent-subtle);
+  border-color: var(--border);
+  color: var(--accent);
+}
+.log-clean-btn.ai-compress:hover {
+  border-color: var(--accent);
+}
+.log-clean-btn.dismiss {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-tertiary);
+}
+.log-clean-btn.dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: transparent;
+}
+
+/* ── 7. Mobile Composer Control Harmony ────────────────────────────────── */
+@media (max-width: 768px) {
+  .input-area .input-actions .attach-btn,
+  .input-area .input-actions .mobile-more-btn,
+  .input-area .input-actions .preset-toggle,
+  .input-area .input-actions .search-mode-toggle,
+  .input-area .input-actions .send-btn {
+    border-radius: var(--radius-sm);
+  }
+  .welcome-browser-install {
+    padding: var(--space-3);
+  }
+}

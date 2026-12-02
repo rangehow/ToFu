@@ -47,6 +47,11 @@ struct RestoreRequest {
     checkpoint_sequence: u64,
     projection_json: String,
     updated_at_ms: u64,
+    /// Operator repair: replace a divergent existing snapshot instead of
+    /// failing closed. Ordinary migration restore keeps its insert-or-match
+    /// contract.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +184,7 @@ fn read_snapshot(
         checkpoint_sequence,
         projection_json,
         updated_at_ms,
+        replace: false,
     }))
 }
 
@@ -194,7 +200,19 @@ fn restore(
         if snapshot_value(&existing) == snapshot_value(&request) {
             return Ok(false);
         }
-        return Err(snapshot_conflict());
+        if !request.replace {
+            return Err(snapshot_conflict());
+        }
+        if existing.updated_at_ms != request.updated_at_ms {
+            database.entity_delete(
+                transaction,
+                updated_index_key(
+                    transaction,
+                    &request.project_key,
+                    existing.updated_at_ms,
+                )?,
+            )?;
+        }
     }
     let projection: Value = serde_json::from_str(&request.projection_json)
         .map_err(|_| invalid_input("project brain projection is not valid JSON"))?;

@@ -172,10 +172,22 @@ export function initFulltextTab(force = false): void {
           variant: 'secondary',
           onClick: () => {
             if (!exportUrl) return;
-            const anchor = document.createElement('a');
-            anchor.href = exportUrl;
-            anchor.download = `paper-${(hash || paperId).slice(0, 8)}-${selected}.pdf`;
-            anchor.click();
+            const downloadUrl = exportUrl;
+            const filename = `paper-${(hash || paperId).slice(0, 8)}-${selected}.pdf`;
+            void import('../licensing/upgrade-gate').then(({ runStudioExportGate }) =>
+              runStudioExportGate({
+                kind: 'pdf_translation',
+                feature: 'pdf_relayout_full_export',
+                title: filename,
+                pages: pages || undefined,
+                onProceed: () => {
+                  const anchor = document.createElement('a');
+                  anchor.href = downloadUrl;
+                  anchor.download = filename;
+                  anchor.click();
+                },
+              }),
+            );
           },
         }),
       );

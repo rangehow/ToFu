@@ -1,48 +1,36 @@
-"""Optional task consumption limits at the shared loop admission boundaries.
+"""Optional task consumption limits at the shared loop admission boundaries (Rust-backed)."""
 
-Entry point: execution_limit_reason. Dependencies: canonical usage accounting.
-Limits stop future dispatch; one in-flight model call can exceed the remaining
-reported-token budget. Individual tool invocations are admitted atomically,
-including streaming and nested gateway dispatch.
-"""
 from __future__ import annotations
 
+import threading
 import time
+from typing import Any
+
 from lib.cost import merge_usage_totals, normalize_usage
 
 
 def validate_execution_limits(limits) -> None:
-    """Absent object or null dimensions are unbounded; numeric zero denies all.
-
-    All keys remain required on a supplied object to reject malformed policies.
-    """
-    if limits is None:
-        return
-    import math
-    if not isinstance(limits, dict):
-        raise ValueError('executionLimits must be an object')
-    for key in ('max_tokens', 'max_tool_calls'):
-        if key not in limits or (limits[key] is not None and
-                                 (type(limits[key]) is not int or limits[key] < 0)):
-            raise ValueError(f'executionLimits.{key} must be null or a nonnegative integer')
-    deadline = limits.get('deadline')
-    if 'deadline' not in limits or (deadline is not None and
-            (type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline < 0)):
-        raise ValueError('executionLimits.deadline must be null or a finite nonnegative timestamp')
+    """Absent object or null dimensions are unbounded; numeric zero denies all."""
+    try:
+        from lib.agent_core import _rust_bridge
+    except ModuleNotFoundError:
+        from pathlib import Path
+        import sys
+        root = str(Path.cwd())
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from lib.agent_core import _rust_bridge
+    _rust_bridge.call('limits_validate', {'limits': limits})
 
 
-def with_run_deadline(limits, deadline: float) -> dict:
+def with_run_deadline(limits: Any, deadline: float) -> dict[str, Any]:
     """Intersect caller authorization with the run's original absolute expiry."""
-    validate_execution_limits(limits)
-    merged = dict(limits) if limits is not None else {
-        'max_tokens': None, 'max_tool_calls': None, 'deadline': None}
-    validate_execution_limits({**merged, 'deadline': deadline})
-    if merged['deadline'] is None or deadline < merged['deadline']:
-        merged['deadline'] = deadline
-    return merged
+    from lib.agent_core import _rust_bridge
+    return _rust_bridge.call('limits_with_run_deadline', {'limits': limits, 'deadline': deadline})
 
 
 def execution_limit_reason(task: dict, *, pending_tools: int = 0) -> str | None:
+    from lib.agent_core import _rust_bridge
     budget = task.get('_executionBudget')
     if budget is not None:
         reason = budget.reason(pending_tools=pending_tools)
@@ -52,44 +40,40 @@ def execution_limit_reason(task: dict, *, pending_tools: int = 0) -> str | None:
     limits = (task.get('config') or {}).get('executionLimits')
     if not isinstance(limits, dict):
         return None
-    # ``_swarmChildUsage`` folds completed sub-agents into the same envelope
-    # (lib/swarm/integration/_tools.py); unbounded tasks never carry it.
-    usage = normalize_usage(merge_usage_totals(
-        task.get('usage'), task.get('_swarmChildUsage')))
+    usage = normalize_usage(merge_usage_totals(task.get('usage'), task.get('_swarmChildUsage')))
     calls = budget.tool_calls_for_control(task) if budget is not None else task.get('_executionToolsAdmitted', 0)
-    reason = None
-    if limits['deadline'] is not None and time.time() >= limits['deadline']:
-        reason = 'execution_deadline_exceeded'
-    elif limits['max_tokens'] is not None and usage['input'] + usage['output'] >= limits['max_tokens']:
-        reason = 'execution_token_budget_exhausted'
-    elif pending_tools and limits['max_tool_calls'] is not None and calls + pending_tools > limits['max_tool_calls']:
-        reason = 'execution_tool_budget_exhausted'
+    reason = _rust_bridge.call(
+        'limits_evaluate_local_reason',
+        {
+            'limits': limits,
+            'usage_total_tokens': int(usage['input'] + usage['output']),
+            'tool_calls_admitted': int(calls),
+            'pending_tools': int(pending_tools),
+            'now_s': time.time(),
+        },
+    )
     if reason:
         task['_executionLimitReason'] = reason
     return reason
 
 
 def count_tool_calls(task: dict) -> int:
-    """Count current per-call receipts and legacy grouped receipts once."""
-    count = 0
-    ids = set()
-    for row in task.get('toolRounds') or []:
-        if not isinstance(row, dict):
-            continue
-        if isinstance(row.get('tool_calls'), list):
-            count += len(row['tool_calls'])
-        elif row.get('toolName') or row.get('toolCallId'):
-            call_id = row.get('toolCallId')
-            if not call_id or call_id not in ids:
-                count += 1
-            if call_id:
-                ids.add(call_id)
-    return count
+    """Count current per-call receipts and legacy grouped receipts once via Rust."""
+    from lib.agent_core import _rust_bridge
+    rounds = [
+        {
+            k: row[k]
+            for k in ('tool_calls', 'toolName', 'toolCallId')
+            if k in row
+        }
+        for row in (task.get('toolRounds') or [])
+        if isinstance(row, dict)
+    ]
+    return int(_rust_bridge.call('limits_count_tool_calls', {'tool_rounds': rounds}, sanitize=True))
 
 
 def admit_tool_execution(task: dict) -> str | None:
     """Atomic per-call admission, including streaming and nested gateway lanes."""
-    import threading
     limits = (task.get('config') or {}).get('executionLimits')
     budget = task.get('_executionBudget')
     if not isinstance(limits, dict) and budget is None:
@@ -98,8 +82,12 @@ def admit_tool_execution(task: dict) -> str | None:
     with lock:
         reason = execution_limit_reason(task)
         admitted = task.get('_executionToolsAdmitted', 0)
-        if (not reason and isinstance(limits,dict) and limits['max_tool_calls'] is not None
-                and admitted >= limits['max_tool_calls']):
+        if (
+            not reason
+            and isinstance(limits, dict)
+            and limits['max_tool_calls'] is not None
+            and admitted >= limits['max_tool_calls']
+        ):
             reason = 'execution_tool_budget_exhausted'
         budget = task.get('_executionBudget')
         if not reason and budget is not None:

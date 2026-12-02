@@ -27,7 +27,7 @@ def semantic_authority(request, tmp_path, monkeypatch):
             monkeypatch.setenv("TOFU_STORAGE_PG_WRITE_POOL", "2")
         command = None
         if request.param == 'sqlite' and os.environ.get('TOFU_TEST_SQL_AUTHORITY_BIN'):
-            from tests.storage_authority_sql.test_rust_sql_authority_differential import rust_authority_binary
+            from tests.support.rust_sql_authority import rust_authority_binary
             command = (str(rust_authority_binary()), 'serve')
         supervisor = StorageSupervisor(project_root=tmp_path, backend=request.param,
                                        sql_authority_command=command)

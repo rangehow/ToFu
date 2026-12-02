@@ -20,13 +20,13 @@ inventory ``lib.vite_assets`` validates against) and its ``serverctl.py``.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -37,15 +37,10 @@ OPERATION = 'post-landing frontend refresh'
 
 
 def changed_authoring_inputs(checkout: Path, paths) -> list[str]:
-    """The landed ``paths`` that the checkout's published Vite graph is built from."""
-    try:
-        inventory = json.loads((checkout / AUTHORING_INPUTS).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return []
-    config = set(inventory.get('configPaths') or ())
-    suffixes = tuple(inventory.get('sourceSuffixes') or ())
-    return [path for path in paths if path in config or path == AUTHORING_INPUTS
-            or (path.startswith(SOURCE_ROOT) and path.lower().endswith(suffixes))]
+    """The landed ``paths`` that the checkout's published Vite graph is built from (Rust)."""
+    return _rust_bridge.call('fr_changed_authoring_inputs', {
+        'checkout': str(checkout), 'paths': [str(p) for p in paths],
+    })
 
 
 def refresh_after_landing(checkout, paths) -> subprocess.Popen | None:

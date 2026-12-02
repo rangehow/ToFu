@@ -1,0 +1,2930 @@
+//! Native Rust HTTP domain router for `tofu-front-host` (Phase 1 + Phase 5
+//! Strangler Highway).
+//!
+//! Responsibility: mount native Rust API v4 domain handlers directly inside
+//! [`FrontHost`](crate::FrontHost) AFTER [`AuthGate`](crate::storage_auth::AuthGate)
+//! and BEFORE [`FrontHost::proxy`], backed by the shared
+//! [`StorageV2Client`](tofu_storage_client::StorageV2Client). Every Phase 5
+//! domain cutover registers its module in [`NativeRoutes::handle`] without
+//! touching the transport, auth, or proxy layers.
+//!
+//! Entry points: [`ApiStoragePort`], [`NativeRoutes`], [`RouteStorageError`].
+//!
+//! Invariants:
+//! - Fail-closed tenant isolation: every owner-scoped route takes its explicit
+//!   `owner_user_id` from the validated [`AuthContext`] and returns `401` if
+//!   absent or non-positive; no route ever falls back to a default user id.
+//! - Exact wire parity with Python: `{data, meta}` success envelopes,
+//!   conditional `ETag`/`If-None-Match` (`304 Not Modified`), `Cache-Control`,
+//!   RFC 7807 `application/problem+json` error envelopes on projected v4 routes,
+//!   and native `tofu.conversation-sync/v3` JSON envelopes on conversation-sync
+//!   routes.
+//! - Non-blocking async boundary: synchronous `StorageV2Client` RPCs run via
+//!   `tokio::task::spawn_blocking`.
+
+pub mod activity;
+pub mod adapter;
+pub mod agents;
+pub mod artifacts;
+pub mod auth_sources;
+pub mod automations;
+pub mod billing;
+pub mod browser;
+pub mod capabilities;
+pub mod channels;
+pub mod client_support;
+pub mod config_surface;
+pub mod conversations;
+pub mod credentials;
+pub mod daily_report;
+pub(crate) mod deflate;
+pub mod devices;
+pub mod dispatch;
+pub(crate) mod fernet;
+pub mod folders;
+pub mod knowledge;
+pub mod licensing;
+pub mod local_serve;
+pub mod logs;
+pub mod mcp;
+pub mod media;
+pub mod memory;
+pub mod meta;
+pub mod mobile;
+pub mod model_intelligence;
+pub mod model_routing;
+pub mod motion;
+pub mod myday;
+pub mod oauth;
+pub mod oauth_accounts;
+pub mod optimizer;
+pub mod orchestrations;
+pub mod paper;
+pub mod projects;
+pub mod proof;
+pub mod providers;
+pub mod research;
+pub mod router;
+pub mod scheduler;
+pub mod site_packs;
+pub mod skills;
+pub mod slides;
+pub mod swarm;
+pub mod tasks;
+pub mod translate;
+pub mod turn_review;
+pub mod uploads;
+pub mod usage;
+pub mod user_context;
+pub mod users;
+pub mod webhooks;
+
+use crate::auth::AuthContext;
+use crate::auth_mode::{AuthMode, AuthModeState};
+use crate::conversation_sse::ConversationWakeBroker;
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    RETRY_AFTER,
+};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_front_push::hub::PushHub;
+use tofu_storage_client::{StorageError, StorageV2Client};
+
+const VERSION_FILE: &str = include_str!("../../../../../VERSION");
+const SQL_FRAME_TOO_LARGE_MESSAGE: &str = "response frame exceeds maximum size";
+
+/// Typed storage failure surfaced by [`ApiStoragePort`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteStorageError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
+    pub operation_id: Option<String>,
+}
+
+impl RouteStorageError {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+        retry_after_ms: Option<u64>,
+        operation_id: Option<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+            retry_after_ms,
+            operation_id,
+        }
+    }
+
+    pub fn from_storage_error(error: StorageError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
+            retry_after_ms: error.retry_after_ms,
+            operation_id: (!error.operation_id.is_empty()).then_some(error.operation_id),
+        }
+    }
+
+    /// Mirror `lib/agent_core/storage_errors.py:http_status_for_storage_error`.
+    pub fn http_status(&self) -> StatusCode {
+        match self.code.as_str() {
+            "database_not_found" => StatusCode::NOT_FOUND,
+            "database_invalid_payload" => StatusCode::BAD_REQUEST,
+            "database_unsupported" => StatusCode::UNPROCESSABLE_ENTITY,
+            "storage_payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+            "database_forbidden" => StatusCode::FORBIDDEN,
+            "database_conflict"
+            | "conversation_authority_conflict"
+            | "turn_projection_stale"
+            | "turn_in_progress"
+            | "turn_parent_invalid"
+            | "turn_lane_advanced"
+            | "turn_superseded_by_human"
+            | "turn_later_turns_unacknowledged"
+            | "turn_later_turns_changed" => StatusCode::CONFLICT,
+            "database_busy" | "database_unavailable" | "database_timeout" => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Mirror `lib/agent_core/storage_errors.py:is_resource_bound_refusal`.
+    pub fn is_resource_bound_refusal(&self) -> bool {
+        self.code == "database_resource_exhausted"
+            || (self.code == "database_unavailable"
+                && self.message == "database_resource_exhausted")
+            || (self.code == "database_protocol_error"
+                && self.message.contains(SQL_FRAME_TOO_LARGE_MESSAGE))
+    }
+}
+
+/// Storage port backing native HTTP domain routes. Production uses
+/// [`StorageV2ApiPort`] over the host's shared `StorageV2Client`; tests inject
+/// deterministic in-memory stores.
+pub trait ApiStoragePort: Send + Sync {
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError>;
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError>;
+}
+
+struct StorageV2ApiPort {
+    client: Arc<StorageV2Client>,
+}
+
+impl ApiStoragePort for StorageV2ApiPort {
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        self.client
+            .query(operation, Some(payload), None, None)
+            .map_err(RouteStorageError::from_storage_error)
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        self.client
+            .command(operation, Some(payload), command_id, None)
+            .map_err(RouteStorageError::from_storage_error)
+    }
+}
+
+const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
+const BROWSER_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
+const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
+const DAILY_REPORT_GENERATE_WINDOW_MS: u64 = 600_000;
+const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
+const OAUTH_FLOW_LIVENESS_WINDOW_MS: u64 = 1_800_000;
+const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
+const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
+
+/// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
+pub struct NativeRoutes {
+    store: Arc<dyn ApiStoragePort>,
+    auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
+    server_build: String,
+    data_dir_override: Option<PathBuf>,
+    logs_dir_override: Option<PathBuf>,
+    uploads_dir_override: Option<PathBuf>,
+    project_root_override: Option<PathBuf>,
+    last_desktop_poll_ms: AtomicU64,
+    last_browser_poll_ms: AtomicU64,
+    last_browser_poll_attempt_ms: AtomicU64,
+    last_mcp_activity_ms: AtomicU64,
+    last_daily_report_generate_ms: AtomicU64,
+    last_probe_cells_start_ms: AtomicU64,
+    last_vlm_parse_start_ms: AtomicU64,
+    last_oauth_accounts_cmd_ms: AtomicU64,
+    last_db_migration_mutation_ms: AtomicU64,
+    last_paper_translate_start_ms: AtomicU64,
+    last_paper_report_start_ms: AtomicU64,
+    last_paper_podcast_start_ms: AtomicU64,
+    last_paper_qa_start_ms: AtomicU64,
+    last_paper_recommend_start_ms: AtomicU64,
+    last_paper_deepen_start_ms: AtomicU64,
+    last_motion_start_ms: AtomicU64,
+    last_orch_run_start_ms: AtomicU64,
+    last_execution_activity_ms: AtomicU64,
+    last_proxied_api_traffic_ms: AtomicU64,
+    push_hub: Option<Arc<PushHub>>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
+}
+
+impl NativeRoutes {
+    pub fn with_storage_client(client: Arc<StorageV2Client>) -> Arc<Self> {
+        Self::with_store(Arc::new(StorageV2ApiPort { client }))
+    }
+
+    pub fn with_store(store: Arc<dyn ApiStoragePort>) -> Arc<Self> {
+        let server_build = VERSION_FILE.trim();
+        let server_build = if server_build.is_empty() {
+            "0.0.0-dev".to_owned()
+        } else {
+            server_build.to_owned()
+        };
+        Arc::new(Self {
+            store,
+            auth_mode_provider: Arc::new(AuthMode::current_state),
+            server_build,
+            data_dir_override: None,
+            logs_dir_override: None,
+            uploads_dir_override: None,
+            project_root_override: None,
+            last_desktop_poll_ms: AtomicU64::new(0),
+            last_browser_poll_ms: AtomicU64::new(0),
+            last_browser_poll_attempt_ms: AtomicU64::new(0),
+            last_mcp_activity_ms: AtomicU64::new(0),
+            last_daily_report_generate_ms: AtomicU64::new(0),
+            last_probe_cells_start_ms: AtomicU64::new(0),
+            last_vlm_parse_start_ms: AtomicU64::new(0),
+            last_oauth_accounts_cmd_ms: AtomicU64::new(0),
+            last_db_migration_mutation_ms: AtomicU64::new(0),
+            last_paper_translate_start_ms: AtomicU64::new(0),
+            last_paper_report_start_ms: AtomicU64::new(0),
+            last_paper_podcast_start_ms: AtomicU64::new(0),
+            last_paper_qa_start_ms: AtomicU64::new(0),
+            last_paper_recommend_start_ms: AtomicU64::new(0),
+            last_paper_deepen_start_ms: AtomicU64::new(0),
+            last_motion_start_ms: AtomicU64::new(0),
+            last_orch_run_start_ms: AtomicU64::new(0),
+            last_execution_activity_ms: AtomicU64::new(0),
+            last_proxied_api_traffic_ms: AtomicU64::new(0),
+            push_hub: None,
+            wake_broker: None,
+            license_store: OnceLock::new(),
+        })
+    }
+
+    /// Attach the native `/api/push` hub so native write mutations broadcast
+    /// `conv_changed` / `folders_changed` wake hints to live push sockets.
+    pub fn with_push_hub(mut self: Arc<Self>, hub: Arc<PushHub>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("push hub attaches before NativeRoutes is shared")
+            .push_hub = Some(hub);
+        self
+    }
+
+    /// Attach the native conversation SSE wake broker so native conversation
+    /// mutations immediately wake active `/api/v4/conversation-events` streams.
+    pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("wake broker attaches before NativeRoutes is shared")
+            .wake_broker = Some(broker);
+        self
+    }
+
+    /// Override the auth-mode state provider (used by deterministic tests).
+    pub fn with_auth_mode_provider(
+        mut self: Arc<Self>,
+        provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("auth mode provider attaches before NativeRoutes is shared")
+            .auth_mode_provider = provider;
+        self
+    }
+
+    /// Override the reported `serverBuild` string (used by deterministic tests).
+    pub fn with_server_build(mut self: Arc<Self>, server_build: impl Into<String>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("server build attaches before NativeRoutes is shared")
+            .server_build = server_build.into();
+        self
+    }
+
+    /// Override the resolved `data/` directory (used by deterministic tests).
+    pub fn with_data_dir(mut self: Arc<Self>, data_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("data dir attaches before NativeRoutes is shared")
+            .data_dir_override = Some(data_dir.into());
+        self
+    }
+
+    /// Attach a preconfigured commercial license store (used by deterministic tests).
+    pub fn with_license_store(
+        self: Arc<Self>,
+        store: Arc<tofu_licensing::LicenseStore>,
+    ) -> Arc<Self> {
+        let _ = self.license_store.set(store);
+        self
+    }
+
+    pub(crate) fn license_store(&self) -> &Arc<tofu_licensing::LicenseStore> {
+        self.license_store
+            .get_or_init(|| Arc::new(tofu_licensing::LicenseStore::from_env(self.data_dir())))
+    }
+
+    /// Override the resolved `logs/` directory (used by deterministic tests).
+    pub fn with_logs_dir(mut self: Arc<Self>, logs_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("logs dir attaches before NativeRoutes is shared")
+            .logs_dir_override = Some(logs_dir.into());
+        self
+    }
+
+    /// Override the resolved `uploads/` directory (used by deterministic tests).
+    pub fn with_uploads_dir(mut self: Arc<Self>, uploads_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("uploads dir attaches before NativeRoutes is shared")
+            .uploads_dir_override = Some(uploads_dir.into());
+        self
+    }
+
+    /// Override the default project root for memory lookups (used by tests).
+    pub fn with_project_root(mut self: Arc<Self>, root: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("project root attaches before NativeRoutes is shared")
+            .project_root_override = Some(root.into());
+        self
+    }
+
+    pub(crate) fn auth_mode_state(&self) -> AuthModeState {
+        (self.auth_mode_provider)()
+    }
+
+    pub(crate) fn server_build(&self) -> &str {
+        &self.server_build
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.data_dir_override
+            .clone()
+            .unwrap_or_else(crate::auth_mode::data_dir)
+    }
+
+    pub(crate) fn logs_dir(&self) -> PathBuf {
+        self.logs_dir_override.clone().unwrap_or_else(|| {
+            let data = self.data_dir();
+            data.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+        })
+    }
+
+    pub(crate) fn uploads_dir(&self) -> PathBuf {
+        self.uploads_dir_override.clone().unwrap_or_else(|| {
+            let data = self.data_dir();
+            data.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("uploads")
+        })
+    }
+
+    pub(crate) fn config_dir(&self) -> PathBuf {
+        self.data_dir().join("config")
+    }
+
+    pub(crate) fn project_root(&self) -> PathBuf {
+        self.project_root_override
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// Record that a desktop bridge long-poll (`POST /api/desktop/poll`) was
+    /// proxied to Python, activating the live-presence proxy window for
+    /// `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`.
+    pub fn note_desktop_poll(&self) {
+        self.last_desktop_poll_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_desktop_poll(&self) -> bool {
+        let last = self.last_desktop_poll_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_browser_poll(&self) {
+        self.last_browser_poll_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_browser_poll(&self) -> bool {
+        let last = self.last_browser_poll_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= BROWSER_POLL_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_mcp_bridge_activity(&self) {
+        self.last_mcp_activity_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_mcp_activity(&self) -> bool {
+        let last = self.last_mcp_activity_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= MCP_ACTIVITY_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_daily_report_generate(&self) {
+        self.last_daily_report_generate_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_daily_report_generate(&self) -> bool {
+        let last = self.last_daily_report_generate_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= DAILY_REPORT_GENERATE_WINDOW_MS
+    }
+
+    pub fn note_probe_cells_start(&self) {
+        self.last_probe_cells_start_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_probe_cells_start(&self) -> bool {
+        let last = self.last_probe_cells_start_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= PROBE_CELLS_START_WINDOW_MS
+    }
+
+    pub(crate) fn has_ever_seen_desktop_poll(&self) -> bool {
+        self.last_desktop_poll_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_browser_poll_attempt(&self) {
+        self.last_browser_poll_attempt_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_ever_seen_browser_poll_attempt(&self) -> bool {
+        self.last_browser_poll_attempt_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_vlm_parse_start(&self) {
+        self.last_vlm_parse_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_vlm_parse_start(&self) -> bool {
+        self.last_vlm_parse_start_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_oauth_accounts_command(&self) {
+        self.last_oauth_accounts_cmd_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_oauth_accounts_command(&self) -> bool {
+        let last = self.last_oauth_accounts_cmd_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        (now_millis().max(0) as u64).saturating_sub(last) <= OAUTH_FLOW_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_database_migration_mutation(&self) {
+        self.last_db_migration_mutation_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_database_migration_mutation(&self) -> bool {
+        self.last_db_migration_mutation_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_paper_translate_start(&self) {
+        self.last_paper_translate_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_translate_start(&self) -> bool {
+        let last = self.last_paper_translate_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_report_start(&self) {
+        self.last_paper_report_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_report_start(&self) -> bool {
+        let last = self.last_paper_report_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_podcast_start(&self) {
+        self.last_paper_podcast_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_podcast_start(&self) -> bool {
+        let last = self.last_paper_podcast_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_qa_start(&self) {
+        self.last_paper_qa_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_qa_start(&self) -> bool {
+        let last = self.last_paper_qa_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_recommend_start(&self) {
+        self.last_paper_recommend_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_recommend_start(&self) -> bool {
+        let last = self.last_paper_recommend_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last)
+                <= PAPER_RECOMMEND_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_deepen_start(&self) {
+        self.last_paper_deepen_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_deepen_start(&self) -> bool {
+        let last = self.last_paper_deepen_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_motion_start(&self) {
+        self.last_motion_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_motion_start(&self) -> bool {
+        let last = self.last_motion_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_orch_run_start(&self) {
+        self.last_orch_run_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_orch_run_start(&self) -> bool {
+        let last = self.last_orch_run_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_execution_activity(&self) {
+        self.last_execution_activity_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_execution_activity(&self) -> bool {
+        self.last_execution_activity_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_proxied_api_traffic(&self) {
+        self.last_proxied_api_traffic_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_proxied_api_traffic(&self) -> bool {
+        self.last_proxied_api_traffic_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn notify_devices_changed(&self, owner_user_id: i64) {
+        if let Some(hub) = &self.push_hub {
+            let rev = now_millis();
+            let text = format!(
+                "{{\"type\":\"devices.changed\",\"userId\":{owner_user_id},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__devices__\"}}"
+            );
+            hub.deliver(
+                "notify",
+                "__devices__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
+    pub(crate) fn notify_model_routing_changed(&self, owner_user_id: i64) {
+        if let Some(hub) = &self.push_hub {
+            let rev = now_millis();
+            let text = format!(
+                "{{\"type\":\"model_routing.changed\",\"userId\":{owner_user_id},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__model_routing__\"}}"
+            );
+            hub.deliver(
+                "notify",
+                "__model_routing__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
+    /// Best-effort push wake + SSE wake after a committed conversation mutation
+    /// (mirrors `lib/conversations/change_notifications.py:notify_conv_changed`).
+    pub(crate) fn notify_conv_changed(
+        &self,
+        owner_user_id: i64,
+        conv_id: &str,
+        rev: Option<i64>,
+        deleted: bool,
+    ) {
+        if let Some(broker) = &self.wake_broker {
+            broker.wake(owner_user_id, conv_id, None);
+        }
+        if let Some(hub) = &self.push_hub {
+            let kind = if deleted {
+                "conv_deleted"
+            } else {
+                "conv_changed"
+            };
+            if let (Ok(kind_json), Ok(conv_json)) =
+                (serde_json::to_string(kind), serde_json::to_string(conv_id))
+            {
+                let text = match rev {
+                    Some(r) => format!(
+                        "{{\"type\":{kind_json},\"convId\":{conv_json},\"userId\":{owner_user_id},\"rev\":{r},\"channel\":\"notify\",\"taskId\":{conv_json}}}"
+                    ),
+                    None => format!(
+                        "{{\"type\":{kind_json},\"convId\":{conv_json},\"userId\":{owner_user_id},\"channel\":\"notify\",\"taskId\":{conv_json}}}"
+                    ),
+                };
+                hub.deliver(
+                    "notify",
+                    conv_id,
+                    &owner_user_id.to_string(),
+                    None,
+                    Arc::from(text),
+                );
+            }
+        }
+    }
+
+    /// Best-effort push wake on the `"project"` channel
+    /// (mirrors `lib/conversations/project_identity.py:project_channel_key` + `push_event`).
+    pub(crate) fn notify_project_push(
+        &self,
+        owner_user_id: i64,
+        project_key: &str,
+        payload: &Value,
+    ) {
+        let Some(hub) = &self.push_hub else {
+            return;
+        };
+        let task_key = project_channel_key(project_key);
+        if task_key.is_empty() {
+            return;
+        }
+        let mut obj = payload.as_object().cloned().unwrap_or_default();
+        obj.entry("channel".to_owned())
+            .or_insert_with(|| Value::String("project".to_owned()));
+        obj.entry("taskId".to_owned())
+            .or_insert_with(|| Value::String(task_key.clone()));
+        let Ok(text) = serde_json::to_string(&Value::Object(obj)) else {
+            return;
+        };
+        hub.deliver(
+            "project",
+            &task_key,
+            &owner_user_id.to_string(),
+            None,
+            Arc::from(text),
+        );
+    }
+
+    /// Best-effort push wake after a committed folder mutation
+    /// (mirrors `routes/api_v1/folders.py:_notify_folders_changed`).
+    pub(crate) fn notify_folders_changed(
+        &self,
+        owner_user_id: i64,
+        deleted_folder_id: Option<&str>,
+    ) {
+        if let Some(hub) = &self.push_hub {
+            let text = match deleted_folder_id {
+                Some(fid) => {
+                    let Ok(fid_json) = serde_json::to_string(fid) else {
+                        return;
+                    };
+                    format!(
+                        "{{\"type\":\"folders_changed\",\"userId\":{owner_user_id},\"deletedFolderId\":{fid_json},\"channel\":\"notify\",\"taskId\":\"__folders__\"}}"
+                    )
+                }
+                None => format!(
+                    "{{\"type\":\"folders_changed\",\"userId\":{owner_user_id},\"channel\":\"notify\",\"taskId\":\"__folders__\"}}"
+                ),
+            };
+            hub.deliver(
+                "notify",
+                "__folders__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
+    pub(crate) async fn query(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.query(operation, &payload))
+            .await
+            .map_err(|error| {
+                RouteStorageError::new(
+                    "database_unavailable",
+                    format!("storage worker task failed: {error}"),
+                    true,
+                    Some(100),
+                    None,
+                )
+            })?
+    }
+
+    pub(crate) async fn command(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+        command_id: Option<String>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            store.command(operation, &payload, command_id.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
+    }
+
+    /// Whether `NativeRoutes` owns this non-GET/HEAD mutation path natively.
+    ///
+    /// Only claimed mutation paths have their JSON body collected by
+    /// [`FrontHost::handle`](crate::FrontHost::handle); every other mutation
+    /// keeps streaming untouched straight to [`FrontHost::proxy`].
+    pub fn claims_mutation(&self, method: &Method, path: &str) -> bool {
+        users::claims_mutation(method, path)
+            || credentials::claims_mutation(method, path)
+            || folders::claims_mutation(method, path)
+            || memory::claims_mutation(method, path)
+            || scheduler::claims_mutation(method, path)
+            || conversations::claims_mutation(method, path)
+            || tasks::claims_mutation(method, path)
+            || projects::claims_mutation(method, path)
+            || swarm::claims_mutation(method, path)
+            || knowledge::claims_mutation(method, path)
+            || billing::claims_mutation(method, path)
+            || licensing::claims_mutation(method, path)
+            || devices::claims_mutation(method, path)
+            || channels::claims_mutation(method, path)
+            || automations::claims_mutation(method, path)
+            || orchestrations::claims_mutation(method, path)
+            || router::claims_mutation(method, path)
+            || artifacts::claims_mutation(method, path)
+            || paper::claims_mutation(method, path)
+            || myday::claims_mutation(method, path)
+            || optimizer::claims_mutation(method, path)
+            || daily_report::claims_mutation(method, path)
+            || webhooks::claims_mutation(method, path)
+            || browser::claims_mutation(method, path)
+            || oauth::claims_mutation(method, path)
+            || motion::claims_mutation(method, path)
+            || media::claims_mutation(method, path)
+            || mobile::claims_mutation(method, path)
+            || config_surface::claims_mutation(method, path)
+            || logs::claims_mutation(method, path)
+            || skills::claims_mutation(method, path)
+            || site_packs::claims_mutation(method, path)
+            || auth_sources::claims_mutation(method, path)
+            || mcp::claims_mutation(method, path)
+            || client_support::claims_mutation(method, path)
+            || turn_review::claims_mutation(method, path)
+            || proof::claims_mutation(method, path)
+            || providers::claims_mutation(method, path)
+            || agents::claims_mutation(method, path)
+            || user_context::claims_mutation(method, path)
+            || model_intelligence::claims_mutation(method, path)
+            || adapter::claims_mutation(method, path)
+            || uploads::claims_mutation(method, path)
+    }
+
+    /// Dispatch a request to the first matching native domain module.
+    ///
+    /// Returns `None` for any route still owned by the upstream Python
+    /// application so [`FrontHost::handle`](crate::FrontHost::handle) proxies
+    /// it transparently.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: Bytes,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Option<Response<BoxBody>> {
+        self.handle_with_peer(
+            method, path, query, headers, body, None, principal, request_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_with_peer(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: Bytes,
+        peer_ip: Option<std::net::IpAddr>,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Option<Response<BoxBody>> {
+        if let Some(response) = meta::handle(self, method, path, headers, request_id).await {
+            return Some(response);
+        }
+        if let Some(response) = users::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            credentials::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            folders::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = memory::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = user_context::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            scheduler::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            model_routing::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = conversations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            tasks::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = projects::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            swarm::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = knowledge::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = billing::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = licensing::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = devices::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = channels::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = automations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = orchestrations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = router::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = artifacts::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = paper::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            myday::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = optimizer::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            daily_report::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            webhooks::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = browser::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            oauth::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            slides::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = motion::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            media::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = mobile::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = config_surface::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            research::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = logs::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = skills::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            capabilities::handle(self, method, path, query, headers, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            uploads::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            translate::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = adapter::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            providers::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            site_packs::handle(self, method, path, headers, &body, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            auth_sources::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = mcp::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            client_support::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            turn_review::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            proof::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = agents::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            oauth_accounts::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            usage::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            activity::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            local_serve::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            model_intelligence::handle(self, method, path, headers, &body, principal, request_id)
+                .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            dispatch::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        None
+    }
+}
+
+pub(crate) fn is_split_execution() -> bool {
+    std::env::var("TOFU_PROCESS_ROLE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("api"))
+}
+
+pub(crate) fn is_personal_deployment() -> bool {
+    let mode = std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default();
+    let trimmed = mode.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("personal")
+}
+
+// ── Shared wire & protocol helpers ────────────────────────────────────
+
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Cryptographically secure random lowercase hex string (`2 * byte_len` chars)
+/// sourced directly from the OS CSPRNG (`/dev/urandom`).
+pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; byte_len];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("CSPRNG unavailable: {error}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("CSPRNG read failed: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+pub(crate) fn sha256_hex(value: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value);
+    hex::encode(hasher.finalize())
+}
+
+/// Pure safe-Rust FIPS 180-4 SHA-1 hex digest (lowercase 40 hex chars).
+/// Used for `project_channel_key` (`sha1(normalized_path)[:16]`), matching
+/// `lib/conversations/project_identity.py` with zero extra Cargo crates.
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (idx, word) in w.iter_mut().take(16).enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Mirror `lib/conversations/project_identity.py:project_channel_key`.
+pub(crate) fn project_channel_key(project_path: &str) -> String {
+    let normalized = normalize_project_path(project_path);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    sha1_hex(normalized.as_bytes())[..16].to_owned()
+}
+
+/// Percent-encode a string matching Python `urllib.parse.quote(s, safe="")`.
+pub(crate) fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Guess MIME type from filename extension (matching Python `mimetypes.guess_type`
+/// for common document/media/archive types served by native file routes).
+pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "txt" | "log" | "md" | "markdown" | "rst" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "json" | "jsonl" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "srt" => "application/x-subrip",
+        "vtt" => "text/vtt",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "apk" => "application/vnd.android.package-archive",
+        "exe" => "application/vnd.microsoft.portable-executable",
+        "msi" => "application/x-msi",
+        "dmg" => "application/x-apple-diskimage",
+        "deb" => "application/vnd.debian.binary-package",
+        "rpm" => "application/x-rpm",
+        "appimage" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve a local file via `static_http::serve_file_result` with conditional
+/// ETag/Last-Modified (`304`) and Range (`206`/`416`) support, attaching extra
+/// response headers and returning RFC 7807 `404`/`500` on failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_conditional_file(
+    method: &Method,
+    request_headers: &HeaderMap,
+    file: &Path,
+    content_type: &str,
+    cache_control: &'static str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    not_found_detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let options = crate::static_http::StaticOptions {
+        content_type: Some(ct),
+        cache_control,
+        is_font: false,
+        advertise_accept_ranges: true,
+    };
+    match crate::static_http::serve_file_result(method, request_headers, file, options).await {
+        Ok(mut response) => {
+            for (name, value) in extra_headers {
+                response.headers_mut().insert(name.clone(), value.clone());
+            }
+            response
+        }
+        Err(StatusCode::NOT_FOUND) => v4_not_found(method, not_found_detail, instance, request_id),
+        Err(_) => v4_internal_error(method, "Internal server error", instance, request_id),
+    }
+}
+
+/// Format an HTTP `Content-Disposition: attachment; filename="..."` header
+/// sanitized against CR/LF/quote injection.
+pub(crate) fn attachment_content_disposition(download_name: &str) -> HeaderValue {
+    let safe: String = download_name
+        .chars()
+        .filter(|&c| {
+            c >= ' ' && c != '\x7f' && c != '"' && c != '\\' && c != '/' && c != '\r' && c != '\n'
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "download"
+    } else {
+        safe.as_str()
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+/// Extract explicit `owner_user_id` from the validated principal.
+/// Never falls back to personal user id `1`.
+pub(crate) fn require_owner_id(principal: Option<&AuthContext>) -> Option<i64> {
+    principal
+        .and_then(|context| context.owner_user_id)
+        .filter(|owner| *owner > 0)
+}
+
+pub(crate) fn tenant_id_str(principal: Option<&AuthContext>) -> String {
+    principal
+        .and_then(|context| context.tenant_id.as_deref())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == name {
+            return Some(value.into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+pub(crate) fn is_strict_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64(),
+        _ => None,
+    }
+}
+
+/// Mirror `lib/conversations/project_identity.py:normalize_project_path`:
+/// strip trailing `/` and `\`.
+pub(crate) fn normalize_project_path(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).to_owned()
+}
+
+/// Resolve symlinks on the longest existing ancestor and append remaining
+/// components lexically, matching Python `os.path.realpath` even when leaf
+/// directories do not exist yet.
+pub(crate) fn resolve_realpath_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cursor = parent;
+    }
+    normalized
+}
+
+/// Percent-decode a multi-segment path capture (e.g. Flask `<path:thread_key>`),
+/// allowing `/` while rejecting empty strings, NUL bytes, and invalid UTF-8.
+pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Derive a deterministic per-request command id matching
+/// `routes/conversations.py:_idempotency_key`.
+pub(crate) fn http_idempotency_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    resource_id: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> String {
+    let supplied = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| (!request_id.is_empty()).then_some(request_id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| random_hex(16).unwrap_or_else(|_| format!("{}", now_millis())));
+    let material = format!("{operation}\0{owner_user_id}\0{resource_id}\0{supplied}");
+    format!("http:{}", sha256_hex(material.as_bytes()))
+}
+
+fn file_mutex_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = resolve_realpath_lexical(path);
+    let mut guard = table.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+#[derive(Debug)]
+pub(crate) enum JsonFileError<E> {
+    Io(String),
+    Corrupt(String),
+    Mutator(E),
+}
+
+/// Atomically read-modify-write a JSON file serialized per canonical path,
+/// writing via a unique sibling temp file (`0o600` on Unix) + `sync_all` +
+/// atomic `rename`. Mirrors `lib/json_store.py:update_json_atomic`.
+pub(crate) fn update_json_file_atomic<F, T, E>(
+    path: &Path,
+    default: Value,
+    strict: bool,
+    mutator: F,
+) -> Result<T, JsonFileError<E>>
+where
+    F: FnOnce(Value) -> Result<(Option<Value>, T), E>,
+{
+    let lock = file_mutex_for(path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(val) => val,
+            Err(err) if strict => {
+                return Err(JsonFileError::Corrupt(format!("corrupt JSON file: {err}")));
+            }
+            Err(_) => default,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => default,
+        Err(err) => return Err(JsonFileError::Io(err.to_string())),
+    };
+
+    let (next_opt, output) = mutator(current).map_err(JsonFileError::Mutator)?;
+    let Some(next) = next_opt else {
+        return Ok(output);
+    };
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| JsonFileError::Io(e.to_string()))?;
+    }
+    let encoded = serde_json::to_vec_pretty(&next)
+        .map_err(|e| JsonFileError::Io(format!("JSON encode failed: {e}")))?;
+    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(JsonFileError::Io(err.to_string()));
+    }
+    Ok(output)
+}
+
+pub(crate) fn v4_envelope_json(data_json: &str, request_id: &str, server_time_ms: i64) -> String {
+    let rid = if request_id.is_empty() {
+        "unassigned"
+    } else {
+        request_id
+    };
+    let rid_json = serde_json::to_string(rid).unwrap_or_else(|_| "\"unassigned\"".to_owned());
+    format!(
+        "{{\"data\":{data_json},\"meta\":{{\"requestId\":{rid_json},\"serverTimeMs\":{server_time_ms}}}}}"
+    )
+}
+
+/// Build a JSON response with `Content-Type: application/json`, exact
+/// `Content-Length`, and empty wire body for `HEAD`.
+pub(crate) fn json_bytes_response(
+    method: &Method,
+    status: StatusCode,
+    bytes: Vec<u8>,
+    cache_control: Option<&str>,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
+    let len = bytes.len();
+    let body = if method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(cc) = cache_control {
+        if let Ok(value) = HeaderValue::from_str(cc) {
+            response.headers_mut().insert(CACHE_CONTROL, value);
+        }
+    }
+    for (name, value) in extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+    response
+}
+
+/// Recursively sort every JSON object's keys in UTF-8/code-point order so wire
+/// output and ETag digests match Quart's `DefaultJSONProvider(sort_keys=True)`
+/// even when workspace feature unification enables `serde_json/preserve_order`.
+pub(crate) fn sort_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::with_capacity(map.len());
+            for key in keys {
+                sorted.insert(key.clone(), sort_json_value(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
+/// `PATCH`/`DELETE` and `201 Created`) matching `lib/api_v4.py:translate_v4_envelope`:
+/// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
+/// without setting `ETag` or `Cache-Control`.
+pub(crate) fn v4_json_response(
+    method: &Method,
+    status: StatusCode,
+    data: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_json_response_with_headers(method, status, data, request_id, None, &[])
+}
+
+pub(crate) fn v4_json_response_with_headers(
+    method: &Method,
+    status: StatusCode,
+    data: &Value,
+    request_id: &str,
+    cache_control: Option<&str>,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
+    let sorted_data = sort_json_value(data);
+    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
+    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    json_bytes_response(method, status, body, cache_control, extra_headers)
+}
+
+/// Escape every non-ASCII code point in a JSON string using lowercase `\uXXXX`
+/// (and UTF-16 surrogate pairs for code points above `U+FFFF`), matching
+/// Python's `json.dumps(..., ensure_ascii=True)` used by Quart's
+/// `DefaultJSONProvider` when hashing the pre-envelope `api_ok(...)` payload
+/// for weak ETag derivation.
+pub(crate) fn escape_json_ascii(json: &str) -> String {
+    if json.is_ascii() {
+        return json.to_owned();
+    }
+    let mut out = String::with_capacity(json.len() + 32);
+    for ch in json.chars() {
+        let cp = ch as u32;
+        if cp <= 0x7f {
+            out.push(ch);
+        } else if cp <= 0xffff {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{cp:04x}");
+        } else {
+            use std::fmt::Write;
+            let adjusted = cp - 0x1_0000;
+            let hi = 0xd800 + (adjusted >> 10);
+            let lo = 0xdc00 + (adjusted & 0x3ff);
+            let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
+        }
+    }
+    out
+}
+
+/// Build a projected API v4 conditional GET/HEAD response matching
+/// `lib/api_v4.py:translate_v4_envelope`:
+/// - derives weak ETag `W/"<sha256[:32]>"` from the pre-envelope `api_ok(data)`
+///   JSON representation (`{"ok":true,...}\n` in recursively sorted-key compact
+///   ASCII wire order, matching Quart `jsonify` before `success_envelope` strips `ok`);
+/// - sets `Cache-Control: private, no-cache`;
+/// - wraps `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`.
+pub(crate) fn v4_conditional_read_response(
+    method: &Method,
+    headers: &HeaderMap,
+    data: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let sorted_data = sort_json_value(data);
+    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
+    let pre_envelope = match &sorted_data {
+        Value::Object(map) => {
+            let mut with_ok = map.clone();
+            with_ok.entry("ok".to_owned()).or_insert(Value::Bool(true));
+            sort_json_value(&Value::Object(with_ok))
+        }
+        other => other.clone(),
+    };
+    let pre_envelope_json =
+        serde_json::to_string(&pre_envelope).unwrap_or_else(|_| data_json.clone());
+    let pre_envelope_ascii = escape_json_ascii(&pre_envelope_json);
+    let mut hasher = Sha256::new();
+    hasher.update(pre_envelope_ascii.as_bytes());
+    hasher.update(b"\n");
+    let digest = hex::encode(hasher.finalize());
+    let tag = &digest[..32];
+    let weak_etag = format!("W/\"{tag}\"");
+    if if_none_match_matches(headers, tag, true) {
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(value) = HeaderValue::from_str(&weak_etag) {
+            response.headers_mut().insert(ETAG, value);
+        }
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        return response;
+    }
+    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    let mut extra = Vec::with_capacity(1);
+    if let Ok(value) = HeaderValue::from_str(&weak_etag) {
+        extra.push((ETAG, value));
+    }
+    json_bytes_response(
+        method,
+        StatusCode::OK,
+        body,
+        Some("private, no-cache"),
+        &extra,
+    )
+}
+
+/// Emit an RFC 7807 `application/problem+json` response matching
+/// `lib/api_v4.py:problem_response`.
+pub(crate) fn v4_problem(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut response =
+        crate::v4_problem_response(status, code, title, detail, instance, request_id);
+    if method == Method::HEAD {
+        *response.body_mut() = full_body(Bytes::new());
+    }
+    response
+}
+
+pub(crate) fn v4_status_title(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "Bad request",
+        StatusCode::UNAUTHORIZED => "Authentication required",
+        StatusCode::FORBIDDEN => "Permission denied",
+        StatusCode::NOT_FOUND => "Resource not found",
+        StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
+        StatusCode::CONFLICT => "Conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "Payload too large",
+        StatusCode::UPGRADE_REQUIRED => "API client upgrade required",
+        StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded",
+        StatusCode::INTERNAL_SERVER_ERROR => "Internal server error",
+        StatusCode::SERVICE_UNAVAILABLE => "Service unavailable",
+        _ => "HTTP error",
+    }
+}
+
+pub(crate) fn v4_bad_request(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "Bad request",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_forbidden(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+        "Permission denied",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_not_found(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "Resource not found",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_unauthorized(
+    method: &Method,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Authentication required",
+        "Authentication required",
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_problem_with_code(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        status,
+        code,
+        v4_status_title(status),
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_conflict(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::CONFLICT,
+        "conflict",
+        "Conflict",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_internal_error(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "Internal server error",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_service_unavailable(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Service unavailable",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_payload_too_large(
+    method: &Method,
+    max_bytes: usize,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let detail = format!(
+        "Payload too large (max {:.1} MB)",
+        max_bytes as f64 / (1024.0 * 1024.0)
+    );
+    v4_problem(
+        method,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "Payload too large",
+        &detail,
+        instance,
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v4_problem_with_headers(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
+    let mut response = v4_problem(method, status, code, title, detail, instance, request_id);
+    for (name, value) in extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+    response
+}
+
+/// Map a [`RouteStorageError`] to an RFC 7807 response on projected v4 routes
+/// (mirroring `routes/common.py:_db_safe` + `lib/api_response.py:_v4_error_response`
+/// + `lib/http_transport/error_handlers.py:handle_uncaught`).
+pub(crate) fn v4_storage_problem(
+    method: &Method,
+    error: &RouteStorageError,
+    instance: &str,
+    request_id: &str,
+    db_safe: bool,
+) -> Response<BoxBody> {
+    let status = error.http_status();
+    if db_safe && status == StatusCode::CONFLICT {
+        return v4_problem(
+            method,
+            status,
+            "conflict",
+            "Conflict",
+            &error.code,
+            instance,
+            request_id,
+        );
+    }
+    if db_safe && status == StatusCode::SERVICE_UNAVAILABLE {
+        return v4_problem(
+            method,
+            status,
+            "service_unavailable",
+            "Service unavailable",
+            &error.code,
+            instance,
+            request_id,
+        );
+    }
+    v4_problem(
+        method,
+        status,
+        "storage_unavailable",
+        "Storage request failed",
+        "The storage authority could not complete this request.",
+        instance,
+        request_id,
+    )
+}
+
+// ── Request JSON body parsing (mirrors `lib/request_parser.py`) ───────
+
+fn request_is_json(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
+
+/// Parse a request JSON body into an object map, mirroring
+/// `lib/request_parser.py:parse_body`.
+pub(crate) fn parse_json_body(
+    body: &[u8],
+    headers: &HeaderMap,
+    force: bool,
+    strict: bool,
+    exact: Option<&[&str]>,
+) -> Result<Map<String, Value>, String> {
+    let trimmed = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|start| &body[start..])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    if !force && !request_is_json(headers) {
+        if strict {
+            return Err("Request body contains malformed JSON".to_owned());
+        }
+        return Ok(Map::new());
+    }
+    let parsed: Value = match serde_json::from_slice(trimmed) {
+        Ok(value) => value,
+        Err(_) if !strict => return Ok(Map::new()),
+        Err(_) => return Err("Request body contains malformed JSON".to_owned()),
+    };
+    let map = match parsed {
+        Value::Null => Map::new(),
+        Value::Object(map) => map,
+        _ => return Err("Request body must be a JSON object".to_owned()),
+    };
+    if let Some(allowed) = exact {
+        let allowed_set: BTreeSet<&str> = allowed.iter().copied().collect();
+        let unknown: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !allowed_set.contains(key))
+            .collect();
+        if !unknown.is_empty() {
+            let mut sorted = unknown;
+            sorted.sort_unstable();
+            return Err(format!("Unexpected field(s): {}", sorted.join(", ")));
+        }
+    }
+    Ok(map)
+}
+
+pub(crate) fn require_str(
+    body: &Map<String, Value>,
+    field: &str,
+    max_len: Option<usize>,
+) -> Result<String, String> {
+    let Some(val) = body.get(field) else {
+        return Err(format!("{field} is required"));
+    };
+    if val.is_null() {
+        return Err(format!("{field} is required"));
+    }
+    let Some(text) = val.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} is required"));
+    }
+    if let Some(limit) = max_len {
+        if trimmed.chars().count() > limit {
+            return Err(format!("{field} too long (max {limit} chars)"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn optional_str(
+    body: &Map<String, Value>,
+    field: &str,
+    default: &str,
+    max_len: Option<usize>,
+) -> Result<String, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default.to_owned());
+    };
+    if val.is_null() {
+        return Ok(default.to_owned());
+    }
+    let Some(text) = val.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    let trimmed = text.trim();
+    if let Some(limit) = max_len {
+        if trimmed.chars().count() > limit {
+            return Err(format!("{field} too long (max {limit} chars)"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn coerce_int(val: &Value, field: &str) -> Result<i64, String> {
+    match val {
+        Value::Bool(_) => Err(format!("{field} must be an integer")),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                Ok(i)
+            } else if let Some(f) = num.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    Ok(f as i64)
+                } else {
+                    Err(format!("{field} must be an integer"))
+                }
+            } else {
+                Err(format!("{field} must be an integer"))
+            }
+        }
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("{field} must be an integer")),
+        _ => Err(format!("{field} must be an integer")),
+    }
+}
+
+pub(crate) fn optional_int(
+    body: &Map<String, Value>,
+    field: &str,
+    default: Option<i64>,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Result<Option<i64>, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    let n = coerce_int(val, field)?;
+    if let Some(lo) = min {
+        if n < lo {
+            return Err(format!("{field} must be >= {lo}"));
+        }
+    }
+    if let Some(hi) = max {
+        if n > hi {
+            return Err(format!("{field} must be <= {hi}"));
+        }
+    }
+    Ok(Some(n))
+}
+
+pub(crate) fn optional_bool(
+    body: &Map<String, Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    match val {
+        Value::Bool(b) => Ok(*b),
+        Value::Number(n) => Ok(n.as_f64().is_some_and(|v| v != 0.0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" | "" => Ok(false),
+            _ => Err(format!("{field} must be a boolean")),
+        },
+        _ => Err(format!("{field} must be a boolean")),
+    }
+}
+
+pub(crate) fn optional_list_str(
+    body: &Map<String, Value>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    let Some(val) = body.get(field) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("{field} must be a list"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(format!("{field}[{idx}] must be a str"));
+        };
+        out.push(text.to_owned());
+    }
+    Ok(out)
+}
+
+// ── Native conversation-sync/v3 error helpers ─────────────────────────
+
+/// Native `tofu.conversation-sync/v3` error JSON matching
+/// `lib/api_response.py` on `NativeContractBlueprint` (sorted keys + trailing `\n`).
+pub(crate) fn native_error_response(
+    method: &Method,
+    status: StatusCode,
+    error: &str,
+    field: Option<&str>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut body = Map::new();
+    body.insert("error".to_owned(), Value::String(error.to_owned()));
+    if let Some(field) = field {
+        body.insert("field".to_owned(), Value::String(field.to_owned()));
+    }
+    body.insert("ok".to_owned(), Value::Bool(false));
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    json_bytes_response(method, status, bytes, None, &[])
+}
+
+/// Native `tofu.conversation-sync/v3` storage failure mapping matching
+/// `routes/conversation_turn_errors.py:storage_failure_response`.
+pub(crate) fn native_storage_error_response(
+    method: &Method,
+    error: &RouteStorageError,
+    operation: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let status = error.http_status();
+    let retry_after_ms = error.retry_after_ms.unwrap_or(0);
+    let mut body = Map::new();
+    body.insert("ok".to_owned(), Value::Bool(false));
+    body.insert(
+        "operationId".to_owned(),
+        error
+            .operation_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    body.insert("retryAfterMs".to_owned(), Value::from(retry_after_ms));
+    body.insert("storageCode".to_owned(), Value::String(error.code.clone()));
+
+    let mut extra_headers = Vec::new();
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => {
+            let retry_after_s = std::cmp::max(1, retry_after_ms.saturating_add(999) / 1000);
+            body.insert("retryAfter".to_owned(), Value::from(retry_after_s));
+            body.insert(
+                "error".to_owned(),
+                serde_json::json!({
+                    "context": operation,
+                    "detail": format!(
+                        "数据库暂时无法完成请求，请稍后重试。 / Storage temporarily unavailable; retry shortly.\n{}",
+                        error.message
+                    ),
+                    "extensions": {
+                        "operationId": error.operation_id,
+                        "storageCode": error.code,
+                    },
+                    "kind": "storage_unavailable",
+                    "retryable": error.retryable,
+                    "source": "storage",
+                }),
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after_s.to_string()) {
+                extra_headers.push((RETRY_AFTER, value));
+            }
+        }
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+            body.insert("error".to_owned(), Value::String(error.message.clone()));
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            body.insert(
+                "error".to_owned(),
+                Value::String(
+                    "This turn is too large to save. Remove a large inline attachment and retry."
+                        .to_owned(),
+                ),
+            );
+        }
+        _ => {
+            body.insert(
+                "error".to_owned(),
+                serde_json::json!({
+                    "context": operation,
+                    "detail": error.message,
+                    "extensions": {
+                        "operationId": error.operation_id,
+                        "storageCode": error.code,
+                    },
+                    "kind": "internal",
+                    "retryable": false,
+                    "source": "storage",
+                }),
+            );
+        }
+    }
+    let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    json_bytes_response(method, status, bytes, None, &extra_headers)
+}
+
+/// Evaluate `If-None-Match` against `bare_tag` (the unquoted token).
+/// When `weak` is `true`, weak comparison (`W/"tag"` == `"tag"`) is used;
+/// when `weak` is `false`, strong comparison (`"tag"` only, matching Werkzeug
+/// `etag in request.if_none_match`) is used.
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, bare_tag: &str, weak: bool) -> bool {
+    for value in headers.get_all(IF_NONE_MATCH) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for raw_candidate in text.split(',') {
+            let candidate = raw_candidate.trim();
+            if candidate == "*" {
+                return true;
+            }
+            let (is_weak, quoted) = if let Some(rest) = candidate.strip_prefix("W/") {
+                (true, rest.trim())
+            } else {
+                (false, candidate)
+            };
+            if !weak && is_weak {
+                continue;
+            }
+            if let Some(inner) = quoted
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                if inner == bare_tag {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Percent-decode a single path segment, rejecting invalid UTF-8, NUL bytes,
+/// and encoded slashes.
+pub(crate) fn percent_decode_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') || decoded.contains('/') {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+// ── Pure-Rust local time & RFC 8536 TZif reader (no `unsafe`) ─────────
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CivilDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub microsecond: u32,
+    /// Python `datetime.weekday()`: Monday = 0 .. Sunday = 6.
+    pub weekday: i32,
+}
+
+impl CivilDateTime {
+    pub fn format_iso_no_micros(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    pub fn format_iso(&self) -> String {
+        if self.microsecond == 0 {
+            self.format_iso_no_micros()
+        } else {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+                self.year,
+                self.month,
+                self.day,
+                self.hour,
+                self.minute,
+                self.second,
+                self.microsecond
+            )
+        }
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
+pub(crate) fn civil_from_unix_secs(local_secs: i64, microsecond: u32) -> CivilDateTime {
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // 1970-01-01 was Thursday (Python weekday = 3).
+    let weekday = (days + 3).rem_euclid(7) as i32;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = (y + i64::from(month <= 2)) as i32;
+
+    CivilDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        weekday,
+    }
+}
+
+pub(crate) fn unix_secs_from_civil(dt: &CivilDateTime) -> i64 {
+    let y = i64::from(dt.year) - i64::from(dt.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(dt.month);
+    let d = u64::from(dt.day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    days * 86_400 + i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second)
+}
+
+/// Resolve the local timezone's UTC offset (seconds east of UTC) at `unix_secs`
+/// by reading `TZ` or `/etc/localtime` (RFC 8536 TZif). Falls back to UTC (`0`)
+/// if no timezone data is available.
+pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> i64 {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim();
+        if !tz.is_empty() {
+            if tz.eq_ignore_ascii_case("UTC")
+                || tz.eq_ignore_ascii_case("GMT")
+                || tz == "UTC0"
+                || tz == "GMT0"
+            {
+                return 0;
+            }
+            let spec = tz.strip_prefix(':').unwrap_or(tz);
+            let candidate = if Path::new(spec).is_absolute() {
+                PathBuf::from(spec)
+            } else {
+                PathBuf::from("/usr/share/zoneinfo").join(spec)
+            };
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
+                    return offset;
+                }
+            }
+            if let Some(offset) = parse_simple_posix_tz_offset(spec) {
+                return offset;
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read("/etc/localtime") {
+        if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
+            return offset;
+        }
+    }
+    0
+}
+
+fn parse_simple_posix_tz_offset(spec: &str) -> Option<i64> {
+    // Handle fixed POSIX TZ strings without DST rules like `CST-8` or `EST+5:00`.
+    let mut chars = spec.chars().peekable();
+    if chars.peek() == Some(&'<') {
+        chars.next();
+        for ch in chars.by_ref() {
+            if ch == '>' {
+                break;
+            }
+        }
+    } else {
+        while chars.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+            chars.next();
+        }
+    }
+    let rest: String = chars.collect();
+    if rest.is_empty() || rest.contains(',') {
+        return None;
+    }
+    // POSIX TZ sign is inverted: negative means east of UTC (`CST-8` == +08:00).
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('-') {
+        (1i64, r)
+    } else if let Some(r) = rest.strip_prefix('+') {
+        (-1i64, r)
+    } else {
+        (-1i64, rest.as_str())
+    };
+    let mut parts = digits.split(':');
+    let hours: i64 = parts.next()?.parse().ok()?;
+    let mins: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+    let secs: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + mins * 60 + secs))
+}
+
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_be_i32(data: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_be_bytes(slice))
+}
+
+fn read_be_i64(data: &[u8], offset: usize) -> Option<i64> {
+    let slice: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
+    Some(i64::from_be_bytes(slice))
+}
+
+fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<i64> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let isutcnt = read_be_u32(data, 20)? as usize;
+    let isstdcnt = read_be_u32(data, 24)? as usize;
+    let leapcnt = read_be_u32(data, 28)? as usize;
+    let timecnt = read_be_u32(data, 32)? as usize;
+    let typecnt = read_be_u32(data, 36)? as usize;
+    let charcnt = read_be_u32(data, 40)? as usize;
+
+    let (base, is_64, timecnt, typecnt) = if version >= b'2' {
+        let v1_body = timecnt
+            .checked_mul(5)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        let h2 = 44usize.checked_add(v1_body)?;
+        if data.get(h2..h2 + 4) != Some(b"TZif") || data.len() < h2 + 44 {
+            return None;
+        }
+        let t2 = read_be_u32(data, h2 + 32)? as usize;
+        let ty2 = read_be_u32(data, h2 + 36)? as usize;
+        (h2 + 44, true, t2, ty2)
+    } else {
+        (44, false, timecnt, typecnt)
+    };
+
+    if typecnt == 0 {
+        return None;
+    }
+    let time_size = if is_64 { 8 } else { 4 };
+    let transitions_bytes = timecnt.checked_mul(time_size)?;
+    let types_offset = base.checked_add(transitions_bytes)?;
+    let ttinfo_offset = types_offset.checked_add(timecnt)?;
+    if data.len() < ttinfo_offset.checked_add(typecnt.checked_mul(6)?)? {
+        return None;
+    }
+
+    let type_index = if timecnt == 0 {
+        0usize
+    } else {
+        // Binary search for the last transition <= unix_secs.
+        let mut lo = 0usize;
+        let mut hi = timecnt;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ts = if is_64 {
+                read_be_i64(data, base + mid * 8)?
+            } else {
+                i64::from(read_be_i32(data, base + mid * 4)?)
+            };
+            if ts <= unix_secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            0usize
+        } else {
+            usize::from(*data.get(types_offset + lo - 1)?)
+        }
+    };
+    if type_index >= typecnt {
+        return None;
+    }
+    let gmtoff = read_be_i32(data, ttinfo_offset + type_index * 6)?;
+    Some(i64::from(gmtoff))
+}
+
+pub(crate) fn local_now() -> CivilDateTime {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_secs = duration.as_secs() as i64;
+    let micros = duration.subsec_micros();
+    let offset = local_utc_offset_seconds(unix_secs);
+    civil_from_unix_secs(unix_secs.saturating_add(offset), micros)
+}
+
+pub(crate) fn local_iso_now() -> String {
+    local_now().format_iso()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_handles_weak_strong_and_star() {
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("W/\"abc123\""));
+        assert!(if_none_match_matches(&headers, "abc123", true));
+        assert!(!if_none_match_matches(&headers, "abc123", false));
+
+        headers.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_static("\"xyz\", \"abc123\""),
+        );
+        assert!(if_none_match_matches(&headers, "abc123", true));
+        assert!(if_none_match_matches(&headers, "abc123", false));
+
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_matches(&headers, "anything", false));
+    }
+
+    #[test]
+    fn percent_decode_segment_rejects_slashes_and_nul() {
+        assert_eq!(percent_decode_segment("conv-123"), Some("conv-123".into()));
+        assert_eq!(percent_decode_segment("a%20b"), Some("a b".into()));
+        assert_eq!(percent_decode_segment("a%2Fb"), None);
+        assert_eq!(percent_decode_segment("a%00b"), None);
+        assert_eq!(percent_decode_segment(""), None);
+    }
+
+    #[test]
+    fn storage_error_status_mapping_matches_python() {
+        let err = |code: &str| RouteStorageError::new(code, "m", false, None, None);
+        assert_eq!(
+            err("database_not_found").http_status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            err("database_invalid_payload").http_status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(err("database_conflict").http_status(), StatusCode::CONFLICT);
+        assert_eq!(
+            err("database_unavailable").http_status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            err("database_internal").http_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn civil_datetime_round_trip_and_weekday_match_python() {
+        // 2026-11-30 09:30:00 is a Monday (weekday = 0).
+        let dt = CivilDateTime {
+            year: 2026,
+            month: 11,
+            day: 30,
+            hour: 9,
+            minute: 30,
+            second: 0,
+            microsecond: 0,
+            weekday: 0,
+        };
+        let secs = unix_secs_from_civil(&dt);
+        let back = civil_from_unix_secs(secs, 0);
+        assert_eq!(back, dt);
+        assert_eq!(back.format_iso_no_micros(), "2026-11-30T09:30:00");
+
+        // 1970-01-01 00:00:00 is a Thursday (weekday = 3).
+        let epoch = civil_from_unix_secs(0, 0);
+        assert_eq!(epoch.year, 1970);
+        assert_eq!(epoch.month, 1);
+        assert_eq!(epoch.day, 1);
+        assert_eq!(epoch.weekday, 3);
+    }
+
+    #[test]
+    fn posix_tz_offset_parser_handles_east_and_west() {
+        assert_eq!(parse_simple_posix_tz_offset("CST-8"), Some(28_800));
+        assert_eq!(parse_simple_posix_tz_offset("EST+5"), Some(-18_000));
+        assert_eq!(parse_simple_posix_tz_offset("IST-5:30"), Some(19_800));
+    }
+
+    #[test]
+    fn parse_json_body_enforces_exact_and_type_checks() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let ok = parse_json_body(br#"{"name":"a"}"#, &headers, false, false, Some(&["name"]));
+        assert!(ok.is_ok());
+
+        let unknown = parse_json_body(
+            br#"{"name":"a","extra":1,"bad":2}"#,
+            &headers,
+            false,
+            false,
+            Some(&["name"]),
+        );
+        assert_eq!(unknown.unwrap_err(), "Unexpected field(s): bad, extra");
+
+        let array = parse_json_body(b"[1,2]", &headers, false, false, None);
+        assert_eq!(array.unwrap_err(), "Request body must be a JSON object");
+
+        let empty = parse_json_body(b"", &headers, false, false, Some(&["name"]));
+        assert_eq!(empty.unwrap(), Map::new());
+    }
+
+    #[test]
+    fn sha1_hex_and_project_channel_key_match_python() {
+        // Known FIPS 180-4 test vectors.
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        // `project_channel_key('/tmp/demo/')` normalizes trailing slash and
+        // returns the first 16 hex chars of SHA-1 (matching `lib/conversations/project_identity.py`).
+        let key_a = project_channel_key("/tmp/demo");
+        let key_b = project_channel_key("/tmp/demo/");
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a, sha1_hex(b"/tmp/demo")[..16]);
+    }
+}

@@ -61,33 +61,44 @@ def test_trim_metadata_reuses_live_sanitizer_and_preserves_visible_fields():
     assert '_wire_bytes' in meta['apiRounds'][0]['usage'], 'input must not mutate'
 
 
-def test_sidecar_projection_sanitizes_text_metadata_and_indexes_experiment():
-    from lib.storage_authority_sql.operations_pkg._records import (
-        _project_task_result_experiment,
-    )
+def test_sidecar_projection_sanitizes_text_metadata_and_indexes_experiment(tmp_path):
+    from tests.support.rust_sql_authority import rust_sql_authority
 
     meta = _fat_meta()
     meta['costExperiment'] = {'experimentId': 'exp-42'}
     value = {'metadata': json.dumps(meta), 'status': 'done'}
-    clean_value = _project_task_result_experiment(value)
-    clean_meta = json.loads(clean_value['metadata'])
+    with rust_sql_authority(tmp_path / 'trim-done') as supervisor:
+        supervisor.client.command(
+            'record.put',
+            {'namespace': 'task_results', 'key': 'trim-done-1', 'value': value},
+            'trim-done-1',
+        )
+        stored = supervisor.client.query(
+            'record.get', {'namespace': 'task_results', 'key': 'trim-done-1'},
+        )['value']
+    clean_meta = json.loads(stored['metadata'])
 
-    assert clean_value['cost_experiment_id'] == 'exp-42'
+    assert stored['cost_experiment_id'] == 'exp-42'
     assert not any(
         key.startswith('_wire_')
         for key in clean_meta['apiRounds'][0]['usage']
     )
     assert '_wire_bytes' in meta['apiRounds'][0]['usage']
-    assert clean_value is not value
 
 
-def test_sidecar_projection_also_guards_running_checkpoints():
-    from lib.storage_authority_sql.operations_pkg._records import (
-        _project_task_result_experiment,
-    )
+def test_sidecar_projection_also_guards_running_checkpoints(tmp_path):
+    from tests.support.rust_sql_authority import rust_sql_authority
 
     value = {'metadata': _fat_meta(), 'status': 'running'}
-    clean_value = _project_task_result_experiment(value)
-    usage = clean_value['metadata']['apiRounds'][0]['usage']
+    with rust_sql_authority(tmp_path / 'trim-running') as supervisor:
+        supervisor.client.command(
+            'record.put',
+            {'namespace': 'task_results', 'key': 'trim-running-1', 'value': value},
+            'trim-running-1',
+        )
+        stored = supervisor.client.query(
+            'record.get', {'namespace': 'task_results', 'key': 'trim-running-1'},
+        )['value']
+    usage = stored['metadata']['apiRounds'][0]['usage']
     assert not any(key.startswith('_wire_') for key in usage)
-    assert clean_value['status'] == 'running'
+    assert stored['status'] == 'running'

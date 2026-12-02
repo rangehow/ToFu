@@ -20,6 +20,26 @@ from typing import Any
 
 import orjson
 
+try:
+    import tofu_turn_lifecycle as _native
+except ImportError:
+    _native = None
+
+from lib.conversations import _rust_bridge as _rb
+
+
+def _json_safe(value: Any) -> Any:
+    """Project nested Python mappings/sequences to JSON-safe values for Rust CLI RPC."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {k: _json_safe(v) for k, v in value.items() if isinstance(k, str)}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [_json_safe(item) for item in value]
+    return None
+
 from lib.agent_core.events import interaction_types
 from lib.error_envelope import BadRequest, make_envelope, normalize_envelope
 from lib.conversation_sync.dispatch_contract import (
@@ -114,6 +134,7 @@ _PROJECTION_PROVENANCE_FIELDS = (
     ('_mcpLoginHint', 'mcpLoginHint'),
     ('_mcpToolsDelta', 'mcpToolsDelta'),
     ('_projectPathChange', 'projectPathChange'),
+    ('_toolCatalogDelta', 'toolCatalogDelta'),
     ('_preferencesApplied', 'preferencesApplied'),
     ('_preferencesLearned', 'preferencesLearned'),
     ('_relatedConversations', 'relatedConversations'),
@@ -311,23 +332,6 @@ def _structural_fold_clear(attempt_id: str) -> None:
         _structural_last_fold.pop(attempt_id, None)
 
 
-def _delta_text_fields(task: dict[str, Any],
-                       previous: dict[str, Any]) -> tuple[str, str]:
-    """Cumulative content/thinking for a DELTA-class write.
-
-    Mirrors the content/thinking rules of ``_task_projection`` without the
-    structural fold (no toolRounds / segments / usage recomputation).
-    """
-    owns_visible_run_turns = bool(task.get('_turnVisibleRunTurnIds'))
-    # Same content rule as ``_task_projection`` — see its contentPrefix note.
-    content = (previous.get('content', '') if owns_visible_run_turns else
-               (task.get('content') or ''))
-    thinking = (previous.get('thinking', '') if owns_visible_run_turns else
-                (task.get('thinking') if task.get('thinking') is not None
-                 else previous.get('thinking', '')))
-    return content, thinking
-
-
 @dataclass
 class LifecycleConflict(RuntimeError):
     code: str
@@ -465,7 +469,15 @@ def create_turn_pair(conversation_id: str, *, command_id: str,
             raise LifecycleConflict(
                 'invalid_parent_turn', str(exc)) from exc
         if exc.code == 'turn_lane_advanced':
-            raise LifecycleConflict('lane_advanced', str(exc)) from exc
+            latest = None
+            try:
+                latest = next((row for row, _attempt in _lane_turns_newest_first(
+                    conversation_id, lane_id, user_id=user_id, limit=1)), None)
+            except Exception:
+                logger.debug(
+                    'Could not hydrate lane-advanced turn conv=%s',
+                    conversation_id, exc_info=True)
+            raise LifecycleConflict('lane_advanced', str(exc), latest) from exc
         if exc.code == 'turn_superseded_by_human':
             raise LifecycleConflict('superseded_by_human', str(exc)) from exc
         if exc.code == 'database_conflict':
@@ -837,14 +849,6 @@ def announce_related_turns(
 _LATER_TURN_PREVIEW_CHARS = 160
 
 
-def _later_turn_preview(projection: Any) -> str:
-    content = projection.get('content') if isinstance(projection, Mapping) else None
-    if not isinstance(content, str):
-        return ''
-    first_line = next((line.strip() for line in content.splitlines() if line.strip()), '')
-    return first_line[:_LATER_TURN_PREVIEW_CHARS]
-
-
 def later_turn_closure(conversation_id: str, turn_id: str, *,
                        user_id: Any) -> dict[str, Any]:
     """Every Turn a regenerate of ``turn_id`` would discard.
@@ -885,21 +889,7 @@ def later_turn_closure(conversation_id: str, turn_id: str, *,
                 conversation_id, lane_id, user_id=user_id,
                 limit=_TURN_PAGE_DEFAULT_LIMIT):
             collect(row)
-    rows.sort(key=lambda row: (int(row.get('createdAt') or 0),
-                               str(row.get('laneId')), int(row['ordinal'])))
-    return {
-        'count': len(rows),
-        'turnIds': [str(row['turnId']) for row in rows],
-        'turns': [{
-            'turnId': str(row['turnId']),
-            'laneId': str(row['laneId']),
-            'actor': str(row['actor']),
-            'kind': str(row.get('kind') or ''),
-            'status': str(row.get('status') or ''),
-            'createdAt': int(row.get('createdAt') or 0),
-            'preview': _later_turn_preview(row.get('projection')),
-        } for row in rows],
-    }
+    return _rb.invoke('projection', 'format_later_turn_closure', rows=_json_safe(rows))
 
 
 def create_attempt(conversation_id: str, turn_id: str, *, command_id: str,
@@ -1155,201 +1145,6 @@ def fail_start(attempt_id: str, error: Any, *, user_id: Any,
     record_task_event(task, {'type': 'error', 'error': error})
 
 
-def _projection_injection_records(records: Any, channel: str) -> Any:
-    """Copy a display-only injection lane and assign durable block identity.
-
-    Task dictionaries remain executor-owned and are never mutated here.  The
-    projection boundary is the first shared authority seen by reconnects and
-    every frontend, so it is also the only safe place to repair legacy records
-    that predate ``blockId``.  Duplicate producer IDs are disambiguated in
-    lane order instead of leaving DOM identity up to a renderer.
-    """
-    if not isinstance(records, list):
-        return records
-    claimed_ids: dict[str, int] = {}
-    projected_records: list[Any] = []
-    for record in records:
-        if not isinstance(record, dict):
-            projected_records.append(record)
-            continue
-        projected = dict(record)
-        round_value = projected.get('round')
-        round_token = (str(round_value) if isinstance(round_value, int)
-                       and not isinstance(round_value, bool)
-                       and round_value >= 0 else 'unknown')
-        declared_id = projected.get('blockId')
-        preferred_id = (declared_id.strip()
-                        if isinstance(declared_id, str) and declared_id.strip()
-                        else f'injection:{channel}:round-{round_token}')
-        occurrence = claimed_ids.get(preferred_id, 0) + 1
-        claimed_ids[preferred_id] = occurrence
-        projected['blockId'] = (preferred_id if occurrence == 1
-                                else f'{preferred_id}~{occurrence}')
-        projected_records.append(projected)
-    return projected_records
-
-
-def _merge_user_steer_records(previous: Any, local: Any) -> Any:
-    """Fold confirmed steer delivery into its accepted pending card.
-
-    A steer is committed to the Turn before its executor is woken. Its
-    confirmation appears later in the worker's sidecar; replacing the entire
-    lane with that sidecar loses other accepted (still pending) messages, while
-    blindly concatenating renders one steer twice. Stable blockId is the only
-    identity; never deduplicate by message text or by round number. A record's
-    ``author`` comes only from ``turn.steer.commit``: executor copies never
-    replace or add one.
-    """
-    if not isinstance(local, list):
-        return local
-    old = previous if isinstance(previous, list) else []
-    result = [dict(item) if isinstance(item, dict) else item for item in old]
-    index_by_id = {
-        item['blockId']: index for index, item in enumerate(result)
-        if isinstance(item, dict) and isinstance(item.get('blockId'), str)
-        and item['blockId']
-    }
-    for item in local:
-        if not isinstance(item, dict):
-            result.append(item)
-            continue
-        item = {key: value for key, value in item.items() if key != 'author'}
-        block_id = item.get('blockId')
-        if not isinstance(block_id, str) or not block_id:
-            result.append(item)
-            continue
-        index = index_by_id.get(block_id)
-        if index is None:
-            index_by_id[block_id] = len(result)
-            result.append(item)
-        else:
-            current_state = result[index].get('deliveryState')
-            next_state = item.get('deliveryState')
-            # A stale executor snapshot cannot demote a confirmed delivery or
-            # an already queued next-Turn fallback. Both resolve 'pending'.
-            if current_state in {'delivered', 'queued'} and next_state == 'pending':
-                continue
-            if current_state in {'delivered', 'queued'} and next_state in {'delivered', 'queued'} and current_state != next_state:
-                continue
-            result[index] = {**result[index], **item}
-    return result
-
-
-def projection_with_committed_steer_authors(projection: Any, authority: Any) -> Any:
-    """Keep every stored steer ``author`` through a whole-projection client edit.
-
-    Authors are written only by ``turn.steer.commit``; an edit can neither add
-    one nor change one, so a client cannot mint a forwardable owner message.
-    """
-    records = projection.get('_userSteerInjects') if isinstance(projection, Mapping) else None
-    if not isinstance(records, list):
-        return projection
-    stored = authority.get('_userSteerInjects') if isinstance(authority, Mapping) else None
-    authors = {record['blockId']: record['author'] for record in stored or ()
-               if isinstance(record, Mapping) and isinstance(record.get('blockId'), str)
-               and 'author' in record} if isinstance(stored, list) else {}
-    kept, changed = [], False
-    for record in records:
-        if isinstance(record, Mapping):
-            author = authors.get(record.get('blockId')) if isinstance(record.get('blockId'), str) else None
-            if author is None and 'author' in record:
-                record = {key: value for key, value in record.items() if key != 'author'}
-                changed = True
-            elif author is not None and record.get('author') != author:
-                record = {**record, 'author': author}
-                changed = True
-        kept.append(record)
-    return {**projection, '_userSteerInjects': kept} if changed else projection
-
-
-def _projection_provenance(task: dict[str, Any], previous: Any) -> Any:
-    provenance = dict(previous) if isinstance(previous, dict) else {}
-    for source, target in _PROJECTION_PROVENANCE_FIELDS:
-        if task.get(source) is not None:
-            value = task[source]
-            if isinstance(value, dict):
-                provenance[target] = dict(value)
-            elif isinstance(value, list):
-                provenance[target] = [
-                    dict(item) if isinstance(item, dict) else item
-                    for item in value
-                ]
-            else:
-                provenance[target] = value
-    if len(provenance) <= (1 if provenance.get('blockId') else 0):
-        return previous
-    provenance['blockId'] = 'provenance'
-    return provenance
-
-
-def _file_changes_block(
-    task_id: str,
-    projection: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Derive the stable ``fileChanges`` block from a projection's file list.
-
-    Shared by ``_task_projection`` (live/terminal fold) and
-    ``apply_commit_round_file_changes`` (post-settlement fold) so both paths
-    produce the identical block identity, count rule, and undo/redo state
-    carry-over.
-    """
-    modified_file_list = projection.get('modifiedFileList')
-    if not isinstance(modified_file_list, list):
-        return None
-    modified_file_count = projection.get('modifiedFiles')
-    if (not isinstance(modified_file_count, int)
-            or isinstance(modified_file_count, bool)
-            or modified_file_count < 0):
-        modified_file_count = 0
-    previous_file_changes = projection.get('fileChanges')
-    previous_file_changes = (
-        previous_file_changes
-        if isinstance(previous_file_changes, dict) else {}
-    )
-    next_files = [dict(item) if isinstance(item, dict) else item
-                  for item in modified_file_list]
-    from lib.conversation_sync.file_change_policy import local_undo_available
-    truncated = bool(projection.get('modifiedFilesTruncated'))
-    same_operation = bool(
-        task_id
-        and previous_file_changes.get('taskId') == task_id
-        and previous_file_changes.get('files') == next_files
-    )
-    file_changes = {
-        'blockId': 'file-changes',
-        **({'taskId': task_id} if task_id else {}),
-        'count': max(modified_file_count, len(modified_file_list)),
-        'state': 'applied',
-        'files': next_files,
-        **({'undoAvailable': False} if not local_undo_available(next_files, truncated=truncated) else {}),
-        **({'truncated': True} if truncated else {}),
-    }
-    if same_operation:
-        for key in ('state', 'commandId', 'error', 'effect'):
-            if key in previous_file_changes:
-                file_changes[key] = previous_file_changes[key]
-    return file_changes
-
-
-def _is_batch_item_progress(event):
-    """A per-item receipt is structural, not a discardable progress tick."""
-    return (event.get('type') == 'tool_progress'
-            and any(key in event for key in ('batchItem', 'batchDone', 'batchTotal', 'batchOk')))
-
-
-def task_event_projection_is_progress(event):
-    """The projection owner alone classifies shareable progress snapshots.
-
-    A ``tool_progress`` frame carrying ``status`` is a row lifecycle
-    transition (queued -> running), not output progress: it re-folds
-    ``toolRounds`` and is never coalesced away.
-    """
-    if event.get('type') == 'tool_progress' and (
-            event.get('status') or _is_batch_item_progress(event)):
-        return False
-    return event.get('type') in _COALESCIBLE_EVENT_KINDS
-
-
 def capture_task_projection_source(task, event, *, previous_source=None):
     """Freeze only projection inputs, excluding context, sockets and locks.
 
@@ -1393,58 +1188,9 @@ def _segment_without_round_mirror(segment):
     return segment
 
 
-def _trimmed_tool_rounds(rows):
-    return [trim_tool_round_copy(row) for row in rows]
-
-
-def _segments_without_round_mirror(segments):
-    # Stable-segment normalization drops every segment's ``_round`` mirror
-    # (the sibling toolRounds own it) and never reads it.
-    return [_segment_without_round_mirror(segment) for segment in segments]
-
-
-def _same_rows(rows):
-    return rows
-
-
 # The task's previous capture memo of each history list (``derive_rows``).
 # Terminal persistence releases it with the other projection fields.
 _PROJECTION_ROWS_KEY = '_projectionCaptureRows'
-
-
-def _derive_history_rows(task, values):
-    """Replace the history lists of ``values`` by their derived rows.
-
-    Returns the detach plans (``{id(rows): memo}``) of the derived lists and
-    keeps each list's memo on the task for its next capture.
-    """
-    memos = task.get(_PROJECTION_ROWS_KEY) or {}
-    next_memos, plans = {}, {}
-
-    def derive(field, derive_field, weigh=None):
-        rows, memo = derive_rows(values[field], derive_field, memos.get(field), weigh=weigh)
-        values[field] = rows
-        next_memos[field] = plans[id(rows)] = memo
-        return rows, memo
-
-    if isinstance(values.get('apiRounds'), list) and values['apiRounds']:
-        derive('apiRounds', sanitize_api_rounds_for_persist)
-    # Terminal persistence releases a conversation attempt's history lists to
-    # None (the settled Turn owns them); a late frame keeps them released.
-    if isinstance(values.get('toolRounds'), list):
-        rows, memo = derive('toolRounds', _trimmed_tool_rounds, tool_round_payload_chars)
-        compacted = compact_tool_rounds_for_frame_budget(rows, payload_chars=memo.weight + sum(
-            tool_round_payload_chars(rows[position]) for position in memo.live))
-        if compacted is not rows:
-            del plans[id(rows)]
-            values['toolRounds'] = compacted
-    if isinstance(values.get('segments'), list):
-        derive('segments', _segments_without_round_mirror)
-    for field in ('_timingStatusHistory', '_checkpointToolRounds', INJECTED_NOTES_FIELD):
-        if isinstance(values.get(field), list) and values[field]:
-            derive(field, _same_rows)
-    task[_PROJECTION_ROWS_KEY] = next_memos
-    return plans
 
 
 def _capture_task_projection_snapshot(
@@ -1499,260 +1245,29 @@ _BATCH_TERMINAL_ROUND_STATUSES = frozenset({
 })
 
 
-def _batch_round_key(row):
-    """A round is never identified by a label or a recycled ordinal alone."""
-    if not isinstance(row, Mapping):
-        return None
-    attempt = row.get('attemptId') or row.get('_attemptId') or ''
-    task_id = row.get('taskId') or row.get('_taskId') or ''
-    call = row.get('toolCallId') or ''
-    number = row.get('roundNum')
-    if not isinstance(attempt, str) or not isinstance(task_id, str) or not isinstance(call, str):
-        return None
-    if not call and type(number) is not int:
-        return None
-    return attempt, task_id, call, number if type(number) is int else None
-
-
-def _batch_progress_target(rows, task, event):
-    """Select a unique occurrence owned by this executor, or refuse to guess."""
-    attempt = task.get('_attemptId') or task.get('attemptId') or ''
-    task_id = task.get('id') or task.get('taskId') or ''
-    if event.get('attemptId') and event['attemptId'] != attempt:
-        return None
-    if event.get('taskId') and event['taskId'] != task_id:
-        return None
-    call = event.get('toolCallId') or ''
-    number = event.get('roundNum')
-    if not isinstance(call, str) or (not call and type(number) is not int):
-        return None
-    matches = [index for index, row in enumerate(rows)
-               if isinstance(row, Mapping)
-               and (row.get('attemptId') or row.get('_attemptId') or '') == attempt
-               and (row.get('taskId') or row.get('_taskId') or '') == task_id
-               and (not call or row.get('toolCallId') == call)
-               and (type(number) is not int or row.get('roundNum') == number)]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _merge_batch_progress(rows, previous_rows, task, event):
-    """Carry committed receipts into fresh task snapshots and fold one item.
-
-    ``batchDone`` is the producer's unique completion ordinal, not the item
-    label. Retain only failed ordinals while the occurrence can receive more
-    frames; their distinct count is exact across reordering and replay.
-    """
-    old = {}
-    for row in previous_rows if isinstance(previous_rows, list) else ():
-        key = _batch_round_key(row)
-        if key is not None:
-            old.setdefault(key, []).append(row)
-    current_keys = {}
-    for index, row in enumerate(rows):
-        key = _batch_round_key(row)
-        if key is not None:
-            current_keys.setdefault(key, []).append(index)
-    result = list(rows)
-    terminal = bool(event and event.get('type') in _TERMINAL_EVENTS)
-    for key, positions in current_keys.items():
-        if len(positions) != 1 or len(old.get(key, ())) != 1:
-            continue
-        index = positions[0]
-        previous = old[key][0]
-        if not any(field in previous for field in _BATCH_PROGRESS_FIELDS):
-            # Old rounds have no batch fields, but a stale status-bearing
-            # item must still never replace their already settled result.
-            if (event and _is_batch_item_progress(event)
-                    and previous.get('status') in _BATCH_TERMINAL_ROUND_STATUSES
-                    and result[index].get('status') not in _BATCH_TERMINAL_ROUND_STATUSES):
-                result[index] = dict(previous)
-            continue
-        row = dict(result[index])
-        # Preserve the actual tool result if a late frame carries an older
-        # source snapshot after this occurrence was already settled.
-        if (previous.get('status') in _BATCH_TERMINAL_ROUND_STATUSES
-                and row.get('status') not in _BATCH_TERMINAL_ROUND_STATUSES):
-            row = dict(previous)
-        for field in _BATCH_PROGRESS_FIELDS:
-            if field in previous:
-                row[field] = previous[field]
-        if terminal or row.get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
-            row.pop('_batchFailedOrdinals', None)
-        result[index] = row
-    if not event or not _is_batch_item_progress(event) or task.get('aborted'):
-        return result
-    total, ordinal = event.get('batchTotal'), event.get('batchDone')
-    if (type(total) is not int or type(ordinal) is not int
-            or total < 1 or ordinal < 1 or ordinal > total):
-        return result
-    index = _batch_progress_target(result, task, event)
-    if index is None:
-        return result
-    row = dict(result[index])
-    if row.get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
-        return result
-    if '_batchTotal' in row and row['_batchTotal'] != total:
-        return result
-    row['_batchTotal'] = total
-    done = row.get('_batchDone')
-    row['_batchDone'] = max(done if type(done) is int else 0, ordinal)
-    if event.get('batchOk') is False:
-        failed = row.get('_batchFailedOrdinals')
-        if isinstance(failed, str):
-            try:
-                failed = orjson.loads(failed)
-            except orjson.JSONDecodeError:
-                failed = None
-        ordinals = {value for value in failed if type(value) is int and 1 <= value <= total} \
-            if isinstance(failed, list) else set()
-        ordinals.add(ordinal)
-        # One JSON string charges the existing tool-round byte proxy and gets
-        # one patch set even when an out-of-order ordinal inserts at the head;
-        # an integer array generated an unbounded operation per shifted item.
-        row['_batchFailedOrdinals'] = orjson.dumps(sorted(ordinals)).decode('ascii')
-        prior_failed = row.get('_batchFailed')
-        row['_batchFailed'] = max(prior_failed if type(prior_failed) is int else 0, len(ordinals))
-    result[index] = row
-    return result
-
-
-def _task_projection(
-    task: dict[str, Any],
-    previous: dict[str, Any],
-    raw_event: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    projection = dict(previous)
-    cfg = task.get('config') or {}
-    # Flow phases commit their visible rows independently through
-    # ``sync_visible_run_turns``.  Later orchestration bookkeeping events must
-    # not fold the aggregate task buffer back over the first phase's bubble.
-    # The per-node flow_iteration reset clears task['thinking'] as well, so
-    # the first turn's committed thinking needs the same guard as content.
-    owns_visible_run_turns = bool(task.get('_turnVisibleRunTurnIds'))
-    # cfg['contentPrefix'] is deliberately NOT a fallback here: it is a
-    # one-time display seed applied to task['content'] at resume hydration
-    # (apply_resume_state). Falling back to it re-projects the interrupted
-    # attempt's stale prose whenever _discard_pretool_prose empties the
-    # accumulator mid-run — the resumed turn then shows the old blob as its
-    # terminal answer until finalize (conv mto8xq9we7xc6o, 2026-09-05).
-    content = (projection.get('content', '') if owns_visible_run_turns else
-               (task.get('content') or ''))
-    checkpoint_rounds = (task.get('_checkpointToolRounds')
-                         or cfg.get('checkpointToolRounds') or [])
-    attempt_id = task.get('_attemptId') or task.get('attemptId') or ''
-    task_id = task.get('id') or task.get('taskId') or ''
-    # A Turn can outlive several executors. Preserve checkpoint ownership and
-    # stamp unowned fresh rounds before the durable projection boundary.
-    # Delegated producer stamps remain intact; display attempts are not their
-    # execution identity. Logical counters continue from the retained frontier;
-    # historical local-counter rows keep their exact producer scope.
-    merged_rounds = tool_rounds_with_execution_identity(
-        checkpoint_rounds, attempt_id='', task_id='',
-    ) + tool_rounds_with_execution_identity(
-        task.get('toolRounds') or [],
-        attempt_id=attempt_id,
-        task_id=task_id if attempt_id else '',
-        overwrite=bool(attempt_id),
+def _finish_task_projection(projection, task, previous, raw_event):
+    attempt_id = task.get("_attemptId") or task.get("attemptId") or ""
+    from lib.background_command_projection import background_command_injection_record
+    bg_receipt = (
+        background_command_injection_record(raw_event, attempt_id=str(attempt_id))
+        if raw_event and raw_event.get('type') == 'background_command_inject'
+        else None
     )
-    if owns_visible_run_turns:
-        merged_rounds = previous.get('toolRounds') or []
-    projected_rounds = [trim_tool_round_copy(item) for item in merged_rounds]
-    previous_batch_rounds = previous.get('toolRounds')
-    if (raw_event and _is_batch_item_progress(raw_event) and raw_event.get('status')
-            and isinstance(previous_batch_rounds, list)):
-        # The last item may carry the tool's terminal status in the same
-        # frame. Fold its receipt while the committed occurrence is still
-        # active, then transfer its counters to the settled source row.
-        previous_batch_rounds = _merge_batch_progress(
-            previous_batch_rounds, previous_batch_rounds, task, raw_event)
-    projected_rounds = _merge_batch_progress(
-        projected_rounds, previous_batch_rounds, task, raw_event)
-    # Keep the durable document below one storage frame: without this cap a
-    # long tool-heavy turn grows past the wire limit and every authoritative
-    # write starts failing closed (task mtdx825fjmhmx5: 379 rejected frames).
-    projected_rounds = compact_tool_rounds_for_frame_budget(projected_rounds)
-    projection.update({
-        'content': content,
-        'thinking': (projection.get('thinking', '') if owns_visible_run_turns
-                     else (task.get('thinking')
-                           if task.get('thinking') is not None
-                           else projection.get('thinking', ''))),
-        'toolRounds': projected_rounds,
-    })
-
-    # New executors always own this field. Its presence intentionally clears
-    # stale images on regenerate, while checkpoint/continue initialization
-    # preserves prior refs before appending new MCP result images.
-    if task.get('_mcpImages') is not None:
-        projection['images'] = list(task.get('_mcpImages') or [])
-    for source, target in _PROJECTION_TASK_FIELDS:
-        if owns_visible_run_turns and source in {
-            'segments', 'modifiedFiles', 'modifiedFileList', 'modifiedFilesTruncated', 'todoState',
-        }:
-            continue
-        if task.get(source) is not None:
-            projection[target] = task[source]
-    if not owns_visible_run_turns and task.get('_todoState'):
-        from lib.tools.todo import public_todo_state
-        projection['todoState'] = public_todo_state(task['_todoState'])
-    # Display-only injection records are copied and normalized independently:
-    # unlike content/tool facts, their stable render identity is part of the
-    # projection contract and must survive hydration.  Normalize previous
-    # projections too so the next event upgrades rows written before blockId.
-    for source, target, channel in _PROJECTION_INJECTION_LANES:
-        records = (task[source] if task.get(source) is not None
-                   else projection.get(target))
-        if source == '_bgCommandInjects' and (
-                records is not None or previous.get(target) is not None
-                or (raw_event and raw_event.get('type') == 'background_command_inject')):
-            # A lost commit ACK can leave the executor behind durable receipt
-            # state. Never let its older sidecar erase a committed delivery.
-            committed = _projection_injection_records(previous.get(target), channel)
-            local = _projection_injection_records(records, channel)
-            records = list(committed) if isinstance(committed, list) else []
-            known = {item['blockId'] for item in records
-                     if isinstance(item, dict) and item.get('blockId')}
-            for item in local if isinstance(local, list) else []:
-                if not isinstance(item, dict) or item.get('blockId') not in known:
-                    records.append(item)
-            if raw_event and raw_event.get('type') == 'background_command_inject':
-                from lib.background_command_projection import background_command_injection_record
-                receipt = background_command_injection_record(
-                    raw_event, attempt_id=str(attempt_id))
-                records = [item for item in records if not isinstance(item, dict)
-                           or item.get('blockId') != receipt['blockId']]
-                records.append(receipt)
-        if source == '_userSteerInjects' and records is not None:
-            records = _merge_user_steer_records(previous.get(target), records)
-        if records is not None:
-            projection[target] = _projection_injection_records(records, channel)
-    provenance = _projection_provenance(task, projection.get('provenance'))
-    if provenance is not None:
-        projection['provenance'] = provenance
-    # The legacy counter/list remain readable during migration, but the
-    # renderer consumes one explicit, stable content block.  Derive it at the
-    # projection authority so every client sees the same identity and list.
-    file_changes = _file_changes_block(str(task.get('id') or ''), projection)
-    if file_changes is not None:
-        projection['fileChanges'] = file_changes
-    # Per-round usage breakdown. The context-health gauge's "last round
-    # prompt" reading is only honest when per-round usage survives a reload;
-    # without it the frontend can only divide the turn's ACCUMULATED bill by
-    # one and presents the whole turn's cost as a single prompt
-    # (2026-08-20 fake "1.3M / 1.1M = 100%" reading on a ~170k prompt).
-    # Sanitize like the legacy persist path so ``_wire_*`` diagnostics never
-    # reach durable rows (measured GiB-class bloat in round_usage storage).
+    task_slice = {
+        'id': str(task.get('id') or ''),
+        **{src: task[src] for src, _, _ in _PROJECTION_INJECTION_LANES if src in task},
+        **{src: task[src] for src, _ in _PROJECTION_PROVENANCE_FIELDS if src in task},
+    }
+    projection = _rb.invoke(
+        'projection', 'task_projection_tail_pure',
+        projection=_json_safe(projection), task=_json_safe(task_slice),
+        previous=_json_safe(previous), raw_event=_json_safe(raw_event), bg_receipt=_json_safe(bg_receipt),
+    )
     if task.get('apiRounds'):
-        projection['apiRounds'] = sanitize_api_rounds_for_persist(
-            task['apiRounds'])
+        projection['apiRounds'] = sanitize_api_rounds_for_persist(task['apiRounds'])
+
     # Authoritative settled-cost snapshot: ONE top-level total the finish
     # footer / cost popover read; apiRounds stays the per-round ledger.
-    # Mirrors the done-event stamp in orchestrator/_finalize so live and
-    # reload paths sum each API round under its own model/provider/tier.
-    # Without this fold a reloaded projection carried usage but no cost, and
-    # the footer fell back to a client-side batch lookup whose async landing
-    # was diffed away by the surface footer compare (2026-08-29,
-    # mtd9ci53zq3xfm: no hover cost breakdown after reload).
     projection.pop('cost', None)
     if projection.get('usage') or projection.get('apiRounds'):
         try:
@@ -1764,7 +1279,6 @@ def _task_projection(
             _settled_cost = fold_stored_quotes(rounds, usage=projection.get('usage'), model=model, provider=provider)
             if (rounds and not has_receipt_evidence(rounds)
                     and task.get('_nativeFrozenCostProjection') is not True):
-                # Old, unstamped live rows retain their display estimate.
                 _settled_cost = compute_api_rounds_cost(
                     rounds, fallback_model_id=model, fallback_provider_id=provider)
             if not rounds and task.get('_nativeFrozenCostProjection') is not True:
@@ -1775,14 +1289,7 @@ def _task_projection(
             logger.debug('[TurnLifecycle] settled-cost fold failed: %s',
                          _cost_exc)
     if raw_event is not None:
-        # Runtime events remain the canonical facts.  The public Turn owns one
-        # bounded, replay-safe presentation projection so a refresh preserves
-        # exactly when a tool was isolated, a model switched, or an error
-        # occurred without putting any of those diagnostics into LLM context.
         from lib.turn_activity_timeline import fold_activity_timeline
-        # Per-item labels/detail can contain a raw query or URL (including
-        # credentials). The existing task event owns that payload; newly
-        # structural item frames must not copy it into the Turn timeline.
         timeline_event = ({key: value for key, value in raw_event.items()
                            if key not in ('batchItem', 'detail')}
                           if _is_batch_item_progress(raw_event) else raw_event)
@@ -1790,14 +1297,8 @@ def _task_projection(
             projection.get('activityTimeline'), timeline_event, task,
         )
         if activity_timeline is not None:
-            # Later folds replace rows instead of editing them: share them.
             activity_timeline['entries'] = settle_items(activity_timeline['entries'])
             projection['activityTimeline'] = activity_timeline
-    # The live status remains transient for rendering, but its bounded history
-    # is durable diagnostic evidence. Provider-ingress isolation may keep an
-    # individual phase frame memory-local; this cumulative projection crosses
-    # the next authoritative boundary and prevents that user-visible prompt
-    # from disappearing from postmortem analysis.
     from lib.tasks_pkg.turn_trace import project_running_trace_status
     projection = project_running_trace_status(projection, task)
     return projection_with_stable_segments(
@@ -1809,41 +1310,12 @@ def _task_projection(
 
 
 def automatic_recovery_blocker(error: Any) -> dict[str, Any] | None:
-    """Return typed evidence that replay cannot resolve a terminal failure.
-
-    ``retryable`` permits an eventual caller-initiated retry, not an immediate
-    unattended retry. Keep this policy shared by settlement and swarm wakes;
-    never infer authority from human/model prose.
-    """
+    """Return typed evidence that replay cannot resolve a terminal failure."""
     if not isinstance(error, Mapping):
         return None
     from lib.tool_results.tool_rejection import tool_rejection_descriptor
-
-    rejection = tool_rejection_descriptor(error)
-    if rejection and rejection.get('kind') == 'git_guard':
-        return {
-            'kind': 'git_guard',
-            'condition': rejection.get('condition') or 'git_guard_condition_changed',
-            'retryPolicy': {'mode': 'after_condition_change', 'automatic': False},
-        }
-    policy = error.get('retryPolicy')
-    if isinstance(policy, Mapping) and policy.get('automatic') is False:
-        return dict(error)
-    # A request that cannot be represented will fail before model execution;
-    # completed children do not change its protocol or continuity constraints.
-    protocol_failure = (
-        error.get('context') == 'request-prepare'
-        and any(str(error.get(field) or '').startswith('protocol_conversion:')
-                for field in ('detail', 'raw', 'code'))
-    )
-    if (protocol_failure or error.get('autoRetryExhausted')
-            or (error.get('retryable') is False
-                and error.get('code') != 'task_start_failed')):
-        return {
-            **error,
-            'retryPolicy': {'mode': 'manual', 'automatic': False},
-        }
-    return None
+    return _rb.invoke('projection', 'automatic_recovery_blocker',
+                      error=_json_safe(error), rejection=_json_safe(tool_rejection_descriptor(error)))
 
 
 def _settlement(task: dict[str, Any], raw_event: dict[str, Any],
@@ -1853,201 +1325,68 @@ def _settlement(task: dict[str, Any], raw_event: dict[str, Any],
     raw_error = raw_event.get('error') or task.get('error')
     stream_state = terminal_evidence.stream_state
     verdict = derive_turn_verdict(terminal_evidence)
-    status = verdict.status.value
-    outcome = verdict.outcome.value
-    cause = verdict.cause
+    status, outcome, cause = verdict.status.value, verdict.outcome.value, verdict.cause
     error = None
     if status == 'failed' or (status == 'interrupted' and raw_error):
         error = normalize_envelope(
-            raw_error,
-            context='turn-settlement',
-            source='turn-lifecycle',
-            require_complete=True,
-        )
+            raw_error, context='turn-settlement', source='turn-lifecycle', require_complete=True)
         if error is None:
-            # A terminal error frame without its payload is itself a contract
-            # failure. Persist an actionable envelope here at the authority
-            # boundary so neither snapshots nor reconnect replay can degrade
-            # to the opaque policy cause ``generation_error``.
-            detail = str(
-                dispatch_authority_stop_detail(
-                    cause, str(task.get('_abortReasonDetail') or ''))
-                if cause in DISPATCH_AUTHORITY_ABORT_REASONS
-                else raw_event.get('detail')
-                or raw_event.get('content')
-                or finish
-                or 'Terminal generation event contained no error detail.'
-            )[:300]
-            model = str(
-                task.get('model') or (task.get('config') or {}).get('model') or '')
-            stream_error_kind = (
-                cause
-                if cause in DISPATCH_AUTHORITY_ABORT_REASONS
-                else str(finish)
-                if finish in {'premature_close', 'abnormal_stop'}
-                else 'premature_close'
-                if cause == 'provider_stream_error'
-                else 'storage_fence'
-                if cause == 'internal_fence_abort'
-                else 'internal'
-                if cause == 'completion_evidence_missing'
-                else 'generic'
+            is_abort = cause in DISPATCH_AUTHORITY_ABORT_REASONS
+            stop_detail = (str(dispatch_authority_stop_detail(cause, str(task.get('_abortReasonDetail') or '')))
+                           if is_abort else '')
+            fb = _rb.invoke(
+                'projection', 'settlement_fallback_error',
+                cause=cause, finish=str(finish or ''), is_dispatch_authority_abort=is_abort,
+                dispatch_stop_detail=stop_detail, raw_event_detail=_json_safe(raw_event.get('detail')),
+                raw_event_content=_json_safe(raw_event.get('content')),
+                model=str(task.get('model') or (task.get('config') or {}).get('model') or ''),
             )
             error = make_envelope(
-                stream_error_kind,
-                detail=detail, model=model,
-                context='turn-settlement', source='turn-lifecycle',
-                raw=detail,
-            )
+                fb['kind'], detail=fb['detail'], model=fb['model'],
+                context='turn-settlement', source='turn-lifecycle', raw=fb['detail'])
     if status == 'truncated' and cause in CONTENT_FILTER_CAUSES:
-        # A content-filter outcome stays truncated, so adapters keep their
-        # ``200 finish_reason=content_filter``, yet carries the typed
-        # explanation its producer stamped beside the task error channel.
         stamped = task.get(CONTENT_FILTER_SETTLEMENT_KEY)
         error = normalize_envelope(
             stamped.get('error') if isinstance(stamped, Mapping) else None,
-            context='turn-settlement',
-            source='turn-lifecycle',
-            require_complete=True,
-        )
+            context='turn-settlement', source='turn-lifecycle', require_complete=True)
     blocker = automatic_recovery_blocker(raw_error)
     if error is not None and blocker is not None:
         error['retryPolicy'] = dict(blocker['retryPolicy'])
         error['autoRetryExhausted'] = True
         if blocker.get('condition'):
             error['condition'] = blocker['condition']
-    options: list[dict[str, Any]] = []
-    checkpoint_prefix = scan_replayable_tool_round_prefix(
-        projection.get('toolRounds') or [])
-    # A resume restores the checkpoint's accounting as well as its progress.
-    # Every conversation turn (chat, Goal Mode, Flow) keeps going when a
-    # receipt is missing: its shared account records the paid lower bound and
-    # only an explicit finite cap stops it (`_unknownUsagePolicy`), so a
-    # refusal that account recorded (`source: execution-budget`) cannot recur
-    # on resume and advertising the resume is honest. Other producers of the
-    # same kind (the native model account, delegated swarm recovery) refuse
-    # independently of that policy; offering a resume they would refuse again
-    # is the dead control this gate exists to prevent.
-    usage_unconfirmed = (error is not None
-                         and error.get('kind') == 'execution_token_usage_unknown'
-                         and error.get('source') != 'execution-budget')
-    resumable = (status in {'interrupted', 'truncated', 'failed'}
-                 and not usage_unconfirmed)
-    # Every resume rewinds the unfinished tail and resends from the last
-    # complete message, never a prefill: Claude 4.6+ and Gemini 3.6+ reject a
-    # trailing assistant turn and OpenAI-style APIs answer it as a new message.
-    # A prose tail therefore needs the checkpoint boundary, which moves it into
-    # ``rolledBack``; ``continue`` only covers a prose-free tail.
-    content_tail = bool(projection.get('content'))
-    # No one stopped a restart's work (quiesce, dead or storage-fenced
-    # worker), so it resumes even before it produced anything, as with a model
-    # that does not stream its reasoning; unlike regenerate, continue keeps
-    # the lane's later Turns. A failed Turn or an owner's Stop that produced
-    # nothing keeps regenerate alone: the same request. A cut call (the scan's
-    # blocked round) is not nothing: continuing from the input has the model
-    # issue it again and repeat a side effect recovery could not confirm, so
-    # that Turn keeps its held settlement.
-    # A lead's hold is the same kind of pause (PAUSE_SETTLEMENT_CAUSES).
-    restart_interrupted = (status == 'interrupted' and cause in PAUSE_SETTLEMENT_CAUSES
-                           and checkpoint_prefix.blocked_position is None)
-    if (resumable and not content_tail
-            and (checkpoint_prefix.rounds or projection.get('thinking')
-                 or restart_interrupted)):
-        # The replayed checkpoint prefix is the wire continuity and the write
-        # boundary preserves the interrupted thinking tail as a rolled-back
-        # block. Offering only checkpoint_resume here would force a needless
-        # projection rewrite.
-        options.append({
-            'operation': 'continue',
-            'anchor': {'type': 'replay_only', 'contentChars': 0},
-        })
-    if resumable and (checkpoint_prefix.rounds or content_tail):
-        # Retention is wider than replay: the durable projection keeps every
-        # pre-gap row (display carriers included) so a resume never erases
-        # rendered history; only discarded provider-attempt artifacts are
-        # filtered.  Replay still uses ``checkpoint_prefix`` alone.
-        kept_boundary, retained_positions = checkpoint_retention_positions(
-            projection.get('toolRounds') or [], checkpoint_prefix)
-        options.append({
-            'operation': 'checkpoint_resume',
-            'anchor': {
-                'type': 'tool_checkpoint',
-                # ``keptToolRounds`` is the raw retention boundary (all rows
-                # before the first causal gap).  Positions are the semantic
-                # authority: they omit only discarded provider-attempt
-                # artifacts.
-                'keptToolRounds': kept_boundary,
-                'replayableToolRounds': len(checkpoint_prefix.rounds),
-                'retainedToolRoundPositions': retained_positions,
-                # Terminal lanes restart empty: the attempt-creation
-                # boundary moves the interrupted content/thinking tail into
-                # ``projection.rolledBack`` instead of seeding it back. A
-                # checkpoint resume regenerates the tail on the wire, so a
-                # seed would display text the model never produced and then
-                # wipe it.
-                'content': '', 'thinking': '', 'segments': [],
-            },
-        })
-    # A late ask_human answer also restarts from the checkpoint, so it shares
-    # the same unknown-usage fence as the resumes above.
-    if (resumable and checkpoint_prefix.blocked_position is not None
-            and checkpoint_prefix.blocked_reason == 'missing_tool_result'):
-        raw_rounds = projection.get('toolRounds') or []
-        gap_round = (
-            raw_rounds[checkpoint_prefix.blocked_position]
-            if checkpoint_prefix.blocked_position < len(raw_rounds) else None
-        )
-        # A turn that died while blocked on ask_human persists the question
-        # round with no result. Offer the late-answer resume: the user can
-        # still complete THAT tool call and continue the loop from it,
-        # instead of letting a plain continue amputate the question and
-        # making the model re-ask.
-        if (isinstance(gap_round, Mapping)
-                and gap_round.get('toolName') == 'ask_human'
-                and gap_round.get('status') == 'awaiting_human'
-                and isinstance(gap_round.get('guidanceId'), str)
-                and gap_round['guidanceId']):
-            kept_boundary, retained_positions = checkpoint_retention_positions(
-                raw_rounds, checkpoint_prefix)
-            options.append({
-                'operation': 'answer_guidance',
-                'anchor': {
-                    'type': 'human_guidance',
-                    'guidanceId': gap_round['guidanceId'],
-                    'toolCallId': str(gap_round.get('toolCallId') or ''),
-                    'question': str(gap_round.get('guidanceQuestion') or ''),
-                    'responseType': str(gap_round.get('guidanceType') or 'free_text'),
-                    'roundPosition': checkpoint_prefix.blocked_position,
-                    'keptToolRounds': kept_boundary,
-                    'retainedToolRoundPositions': retained_positions,
-                },
-            })
-    options.append({'operation': 'regenerate', 'anchor': {'type': 'turn_start'}})
+    raw_rounds = projection.get('toolRounds') or []
+    checkpoint_prefix = scan_replayable_tool_round_prefix(raw_rounds)
+    kept_boundary, retained_positions = (
+        checkpoint_retention_positions(raw_rounds, checkpoint_prefix)
+        if (checkpoint_prefix.rounds or projection.get('content')
+            or (checkpoint_prefix.blocked_position is not None
+                and checkpoint_prefix.blocked_reason == 'missing_tool_result'))
+        else (None, None)
+    )
+    gap_round = (
+        raw_rounds[checkpoint_prefix.blocked_position]
+        if (checkpoint_prefix.blocked_position is not None
+            and checkpoint_prefix.blocked_position < len(raw_rounds))
+        else None
+    )
     if error is not None:
-        # Backstop: EVERY durable failure record carries structured
-        # attribution (round / tool / phase) when any execution context is
-        # known, even if the failing seam did not stamp its own.
         error = ensure_failure_attribution(error, task, projection=projection)
-    settlement = {
-        'outcome': outcome,
-        'cause': cause,
-        'evidence': verdict.evidence.value,
-        'streamState': stream_state.value if stream_state is not None else None,
-        'providerFinishReason': finish or None,
-        'error': error,
-        'resumeOptions': options,
-    }
-    retry_chain = turn_retry_chain(task)
-    if retry_chain:
-        # Cross-attempt traceability for transparent whole-turn auto-retries:
-        # attempt N's discarded error is linked to the retry decisions that
-        # followed it, so a settled turn never shows an orphaned failure.
-        settlement['retryChain'] = retry_chain
-    if task.get('_nextAttemptId'):
-        settlement['continuation'] = {
-            'turnId': task.get('_nextTurnId') or '',
-            'attemptId': task['_nextAttemptId'],
-        }
+    settlement = _rb.invoke(
+        'projection', 'build_settlement_payload',
+        status=status, outcome=outcome, cause=cause, evidence=verdict.evidence.value,
+        stream_state=stream_state.value if stream_state is not None else None,
+        finish_reason=finish or None, error=_json_safe(error),
+        content_tail=bool(projection.get('content')), has_thinking=bool(projection.get('thinking')),
+        is_pause_cause=cause in PAUSE_SETTLEMENT_CAUSES,
+        replayable_rounds_len=len(checkpoint_prefix.rounds),
+        blocked_position=checkpoint_prefix.blocked_position,
+        blocked_reason=checkpoint_prefix.blocked_reason, gap_round=_json_safe(gap_round),
+        kept_boundary=kept_boundary, retained_positions=retained_positions,
+        retry_chain=_json_safe(turn_retry_chain(task)),
+        next_turn_id=str(task.get('_nextTurnId') or ''),
+        next_attempt_id=str(task.get('_nextAttemptId') or ''),
+    )
     return status, settlement
 
 
@@ -2188,189 +1527,43 @@ def _oversize_circuit_open(task: dict[str, Any]) -> bool:
     return time.monotonic() < retry_at
 
 
-def _frame_projection(
-    source: dict[str, Any],
-    previous: dict[str, Any],
-    raw_event: dict[str, Any],
-    *,
-    slim: bool,
-    oversize_circuit_open: bool,
-    segments_stable: bool,
-    actor: str,
-) -> tuple[bool, dict[str, Any], dict[str, Any]]:
-    """Return ``(slim, patch baseline, projection)`` for one Turn event frame."""
-    if _is_batch_item_progress(raw_event):
-        if source.get('aborted'):
-            if not segments_stable:
-                previous = projection_with_stable_segments(
-                    previous, actor=actor, status='running')
-            # Cancellation wins even if a late producer includes a status
-            # transition in the same frame. Never reopen its tool result.
-            return False, previous, previous
-        # Item receipts must not be coalesced or made text-only, even while
-        # the existing oversized-full-projection circuit is open. Patch the
-        # already committed occurrence rather than re-sending a large history.
-        rows = previous.get('toolRounds') or []
-        target = _batch_progress_target(rows, source, raw_event)
-        if target is not None and rows[target].get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
-            if not segments_stable:
-                previous = projection_with_stable_segments(
-                    previous, actor=actor, status='running')
-            return False, previous, previous
-        if not raw_event.get('status') and target is not None:
-            if not segments_stable:
-                previous = projection_with_stable_segments(
-                    previous, actor=actor, status='running')
-                rows = previous.get('toolRounds') or []
-            projection = dict(previous)
-            projection['toolRounds'] = _merge_batch_progress(rows, rows, source, raw_event)
-            projection['content'], projection['thinking'] = _delta_text_fields(source, previous)
-            projection = projection_with_stable_segments(
-                projection, actor=actor, status='running')
-            return False, previous, projection
-        # If a prior oversized tool-start never projected the row, try the
-        # ordinary structural fold rather than silently losing the item.
-        slim = False
-    if slim and not oversize_circuit_open:
-        content, thinking = _delta_text_fields(source, previous)
-        if ((content and not previous.get('content'))
-                or (thinking and not previous.get('thinking'))):
-            # The first nonempty channel creates a structural render block.
-            # Later tokens can patch only cumulative text; skipping this
-            # boundary leaves reasoning invisible until an unrelated tool.
-            slim = False
-    if slim:
-        content, thinking = _delta_text_fields(source, previous)
-        return True, previous, {'content': content, 'thinking': thinking}
-    if not segments_stable:
-        # Text appends retain the committed structural shape. Repair its
-        # mirrors once when a structural/terminal patch needs the stable
-        # baseline that the authority independently derives under CAS.
-        previous = projection_with_stable_segments(
-            previous, actor=actor, status='running')
-    return False, previous, _task_projection(source, previous, raw_event)
-
-
-def _projection_update_event_payload(
-    phase: Any,
-    event_kind: str,
-    raw_event: dict[str, Any],
-    task_event: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    """Attempt-event payload of one ``projection_updated`` frame."""
-    event_payload = {'phase': phase, 'updateKind': event_kind}
-    if event_kind in _DEBUG_EVIDENCE_EVENTS:
-        # Diagnostic evidence never folds into the projection; replay of the
-        # attempt stream re-delivers it. It is durable once: when this
-        # transaction also commits the frame's task-event row and that row
-        # outlives conversation replay, the attempt event names the row and
-        # replay resolves it (docs/STORAGE_EVENT_REPLAY.md, "Diagnostic
-        # evidence is stored once"). Otherwise the frame rides inline.
-        reference = _carried_evidence_reference(event_kind, task_event)
-        if reference is None:
-            event_payload['event'] = raw_event
-        else:
-            event_payload[ATTEMPT_EVIDENCE_REFERENCE_KEY] = reference
-    return event_payload
-
-
-def _carried_evidence_reference(
-    event_kind: str, task_event: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
-    if event_kind not in STRUCTURAL_EVENT_TYPES or not isinstance(task_event, Mapping):
-        return None
-    task_id, sequence = task_event.get('task_id'), task_event.get('sequence')
-    if (not isinstance(task_event.get('event'), Mapping) or not isinstance(task_id, str)
-            or not task_id or type(sequence) is not int or sequence < 0):
-        return None
-    return {'taskId': task_id, 'sequence': sequence}
-
-
-def _frame_projection_patch(
-    previous: dict[str, Any],
-    projection: dict[str, Any],
-    *,
-    slim: bool,
-    base_revision: int,
-) -> dict[str, Any]:
-    """Command fields that move one frame from ``base_revision`` to the next."""
-    if slim:
-        # Revision-fenced text patches carry only the new suffix. The
-        # authority preserves its exact structural baseline; no segment
-        # normalization is implied by a text-only update.
-        return {'projection_patch': build_projection_patch(
-            {field: previous[field] for field in ('content', 'thinking')
-             if field in previous},
-            projection,
-            base_revision=base_revision,
-            target_revision=base_revision + 1,
-        )}
-    # ``_task_projection`` and the terminal boundary both return a canonical
-    # stable-segment document.  This private evidence lets the Sidecar reuse
-    # that exact revision without re-normalizing it on the next structural
-    # event; older producers omit it and safely fall back.
-    return {
-        'projection_patch': build_projection_patch(
-            previous,
-            projection,
-            base_revision=base_revision,
-            target_revision=base_revision + 1,
-        ),
-        'projection_segments_stable': True,
-    }
-
-
-def _is_frame_overflow_error(exc: 'StorageError') -> bool:
-    """Both deterministic fences that make one authoritative frame unwritable.
-
-    ``storage_payload_too_large`` is the sidecar payload cap; the 64 MiB wire
-    frame cap (lib/storage/protocol.py::MAX_FRAME_BYTES) is enforced by the
-    client encoder before the command leaves the process, surfacing as a
-    ``database_protocol_error`` whose message names the frame limit. Retrying
-    either shape with the same projection can never succeed.
-    """
-    if exc.code == 'storage_payload_too_large':
-        return True
-    return (exc.code == 'database_protocol_error'
-            and 'frame exceeds the size limit' in str(exc).lower())
-
-
 # packages/tofu-db/src/turn.rs::validate_settleable_turn_size refuses a
 # non-terminal event whose reconstructed Turn would consume the reserve that
-# keeps the Turn's terminal settlement admissible. Domain bounds travel as
-# their literal (src/resource_exhaustion.rs); the SQL authority has no such
-# reserve and never sends it.
+# keeps the Turn's terminal settlement admissible.
 _SETTLEABLE_BUDGET_REFUSAL = 'Turn reconstructed state exceeds its settleable snapshot budget'
 
 
+def _is_frame_overflow_error(exc: 'StorageError') -> bool:
+    return bool(_rb.invoke('projection', 'is_frame_overflow_error',
+                           code=str(getattr(exc, 'code', '')), message=str(exc)))
+
+
 def _is_settleable_budget_refusal(exc: 'StorageError') -> bool:
-    return (exc.code == 'database_resource_exhausted'
-            and exc.message == _SETTLEABLE_BUDGET_REFUSAL)
+    return bool(_rb.invoke('projection', 'is_settleable_budget_refusal',
+                           code=str(getattr(exc, 'code', '')), message=str(getattr(exc, 'message', ''))))
 
 
 def _refused_frame_is_loggable(exc: 'StorageError', raw_event: Mapping[str, Any],
                                task_event: Mapping[str, Any] | None) -> bool:
-    """A settleable-budget refusal of a carried frame that queues in a FIFO.
-
-    Barrier frames (terminal, interaction, receipt, effect) keep their own
-    transaction and fail to their producer; they never wedge a FIFO head.
-    """
-    if not _is_settleable_budget_refusal(exc) or task_event is None:
-        return False
     from lib.tasks_pkg.event_delivery import is_barrier_event
-    return not is_barrier_event(raw_event)
+    return bool(_rb.invoke(
+        'projection', 'refused_frame_is_loggable',
+        code=str(getattr(exc, 'code', '')), message=str(getattr(exc, 'message', '')),
+        has_task_event=task_event is not None, barrier=bool(is_barrier_event(raw_event)),
+    ))
+
+
+def _stamp_task_abort(task: dict[str, Any], reason: str) -> bool:
+    if task.get('aborted'):
+        return False
+    task['aborted'] = True
+    task['_abort_timestamp'] = time.time()
+    task['_abort_reason'] = reason
+    return True
 
 
 def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
                                  event_kind: str) -> None:
-    """Plant the cooperative abort triple when even a text-only frame is
-    unwritable, so the worker stops emitting events nothing can persist.
-
-    Same stamp contract as the stale-attempt fence (``aborted`` +
-    ``_abort_timestamp`` + ``_abort_reason``); a prior user abort must never
-    be clobbered. The turn itself settles via the normal reaper lane — no
-    write path can record a terminal frame bigger than the wire cap.
-    """
     if task.get('aborted'):
         return
     logger.error('[TurnLifecycle] unwritable frame for task=%s attempt=%s '
@@ -2378,9 +1571,7 @@ def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
                  str(task.get('id') or '?'), str(attempt_id or '?'),
                  event_kind)
     try:
-        task['aborted'] = True
-        task['_abort_timestamp'] = time.time()
-        task['_abort_reason'] = 'storage_frame_overflow'
+        _stamp_task_abort(task, 'storage_frame_overflow')
         abort_event = task.get('abort_event')
         if abort_event is not None:
             abort_event.set()
@@ -2392,14 +1583,6 @@ def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
 def _signal_authority_integrity_abort(task: dict[str, Any], attempt_id: str,
                                       event_kind: str,
                                       *, detail: str = '') -> None:
-    """Stop work after a deterministic corruption fence rejects authority.
-
-    Retrying ``database_integrity`` on every stream/tool event cannot recover
-    the Turn and previously let an invisible worker spend model rounds while
-    thousands of durable-before-visible frames were withheld. The normal
-    recovery/reaper boundary owns settlement; this signal only stops further
-    expensive execution.
-    """
     if task.get('aborted'):
         return
     logger.error(
@@ -2410,9 +1593,7 @@ def _signal_authority_integrity_abort(task: dict[str, Any], attempt_id: str,
         detail or 'no authority diagnostic',
     )
     try:
-        task['aborted'] = True
-        task['_abort_timestamp'] = time.time()
-        task['_abort_reason'] = 'storage_authority_integrity'
+        _stamp_task_abort(task, 'storage_authority_integrity')
         abort_event = task.get('abort_event')
         if abort_event is not None:
             abort_event.set()
@@ -2633,69 +1814,6 @@ def _task_projection_critical_section(task: dict[str, Any]) -> Iterator[None]:
     with defer_committed_events(order):
         with _task_projection_state_lock(task):
             yield
-
-
-def _task_projection_state(
-    task: dict[str, Any], attempt_id: str, user_id: int,
-) -> dict[str, Any] | None:
-    """Return the validated last-applied Turn state for this executor."""
-    state = task.get(_TURN_PROJECTION_STATE_KEY)
-    if not isinstance(state, dict):
-        return None
-    revision = state.get('projectionRevision')
-    projection = state.get('projection')
-    if (state.get('attemptId') != attempt_id
-            or state.get('userId') != user_id
-            or not isinstance(revision, int) or isinstance(revision, bool)
-            or revision < 0 or not isinstance(projection, dict)
-            or not isinstance(state.get('segmentsStable', True), bool)):
-        return None
-    task_turn_id = str(task.get('_turnId') or '')
-    if task_turn_id and state.get('turnId') != task_turn_id:
-        return None
-    return state
-
-
-def executor_written_steers(task: Mapping[str, Any]) -> tuple[int, list[Any]] | None:
-    """The Turn revision this executor last wrote and that write's steer records.
-
-    ``lib.tasks_pkg.committed_steers`` compares it with the Turn's metadata
-    revision: equal means no other writer committed a steer since. The state is
-    replaced, never mutated, so a reader needs no projection lock.
-    """
-    state = task.get(_TURN_PROJECTION_STATE_KEY)
-    if not isinstance(state, dict) or state.get('attemptId') != task.get('_attemptId'):
-        return None
-    revision, projection = state.get('projectionRevision'), state.get('projection')
-    if (not isinstance(revision, int) or isinstance(revision, bool)
-            or not isinstance(projection, dict)):
-        return None
-    records = projection.get('_userSteerInjects')
-    return revision, list(records) if isinstance(records, list) else []
-
-
-def _remember_task_projection_state(
-    task: dict[str, Any],
-    *,
-    attempt_id: str,
-    user_id: int,
-    turn: Mapping[str, Any],
-    projection: dict[str, Any],
-    projection_revision: int,
-    segments_stable: bool = True,
-) -> None:
-    """Retain one bounded live baseline and its segment-normalization fence."""
-    task[_TURN_PROJECTION_STATE_KEY] = {
-        'attemptId': attempt_id,
-        'userId': user_id,
-        'conversationId': str(
-            turn.get('conversationId') or task.get('convId') or ''),
-        'turnId': str(turn.get('turnId') or task.get('_turnId') or ''),
-        'actor': str(turn.get('actor') or task.get('_turnActor') or 'assistant'),
-        'projectionRevision': projection_revision,
-        'projection': projection,
-        'segmentsStable': segments_stable,
-    }
 
 
 def record_task_event(task: dict[str, Any], raw_event: dict[str, Any],
@@ -3460,28 +2578,16 @@ def _record_task_events_locked(task: dict[str, Any], entries: list[TaskEventBatc
             entry.task_event = carrier
     from lib.agent_core import storage_event_policy
     budget = storage_event_policy.resolve_storage_event_budget()
-    batch_supported = True
-    # Split only the refused interval. A large first event may need a commit
-    # of its own; that is no evidence that the small suffix must also do so.
-    # The stack holds references to existing entries, never new event copies.
-    intervals = [entries]
-    while intervals:
-        pending = [entry for entry in intervals[-1] if entry.outcome is None]
-        if not pending:
-            intervals.pop()
-            continue
-        if batch_supported:
-            committed, batch_supported, refused_size = _record_task_event_chunk(
-                task, pending, attempt_id, budget, live_flow=live_flow)
-            if refused_size is not None:
-                half = refused_size // 2
-                intervals[-1:] = [part for part in (
-                    pending[refused_size:], pending[half:refused_size], pending[:half]) if part]
-                continue
-        else:
-            committed = _record_task_events_per_event(task, pending, live_flow=live_flow)
-        if not committed:
-            break
+
+    def chunk(pending):
+        return _record_task_event_chunk(
+            task, pending, attempt_id, budget, live_flow=live_flow)
+
+    def per_event(pending):
+        return _record_task_events_per_event(
+            task, pending, live_flow=live_flow)
+
+    _drive_task_event_batches(entries, chunk, per_event)
     return [entry.outcome or False for entry in entries]
 
 
@@ -3500,14 +2606,6 @@ def _record_task_events_per_event(task: dict[str, Any], entries: list[TaskEventB
     return True
 
 
-def _authority_lacks_turn_event_batch(exc: StorageError) -> bool:
-    """An older native engine or SQL authority predates the batch command."""
-    return (exc.code in ('unknown_operation', 'operation_not_implemented')
-            or (exc.code == 'database_internal' and str(exc) == 'unknown_operation')
-            or (exc.code == 'database_protocol_error'
-                and str(exc) == 'Unknown storage operation'))
-
-
 def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchEntry],
                              attempt_id: str, budget: Any, *, live_flow: bool,
                              allow_rebase: bool = True) -> tuple[bool, bool, int | None]:
@@ -3524,9 +2622,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
     from lib.tasks_pkg.manager._registry import task_user_id
     user_id = task_user_id(task)
     marker = task.pop(_TURN_EVENT_BATCH_UNKNOWN_KEY, None)
-    if (marker is not None and marker['attemptId'] == attempt_id
-            and marker['sequences'] == [entry.sequence for entry in pending[:len(marker['sequences'])]]):
-        unknown = pending[:len(marker['sequences'])]
+    marker_prefix = _unknown_batch_prefix_length(
+        marker, attempt_id, [entry.sequence for entry in pending])
+    if marker_prefix is not None:
+        unknown = pending[:marker_prefix]
         task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = marker
         if _task_event_rows_durable(task['id'], unknown):
             task.pop(_TURN_EVENT_BATCH_UNKNOWN_KEY, None)
@@ -3557,29 +2656,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
             projection_revision=int(turn.get('projectionRevision') or 0))
         state = _task_projection_state(task, attempt_id, user_id)
     revision = state['projectionRevision']
-    previous = state['projection']
-    segments_stable = state.get('segmentsStable', True) is not False
-    fold_due = _structural_fold_due(attempt_id)
-    chunk: list[_PreparedBatchEntry] = []
-    rows = wire_bytes = 0
-    for entry in pending:
-        prepared = _prepare_task_event_batch_entry(
-            task, entry, attempt_id=attempt_id, user_id=user_id, actor=state['actor'],
-            previous=previous, segments_stable=segments_stable,
-            revision=revision + len(chunk), fold_due=fold_due, live_flow=live_flow)
-        if chunk and (rows + prepared.rows > budget.batch_max_events
-                      or wire_bytes + prepared.wire_bytes > budget.batch_max_bytes):
-            break
-        chunk.append(prepared)
-        rows += prepared.rows
-        wire_bytes += prepared.wire_bytes
-        previous, segments_stable = prepared.applied_projection, not prepared.slim
-        if not prepared.slim:
-            # The sequential path stamps the fold after this commit.
-            fold_due = _structural_record_min_interval_s() <= 0
+    chunk, progress, structural = _plan_task_event_batch_chunk(
+        task, pending, attempt_id, user_id, state['actor'], state,
+        budget, _structural_fold_due(attempt_id), live_flow)
     entries = [prepared.entry for prepared in chunk]
-    progress = any(prepared.progress for prepared in chunk)
-    structural = any(not prepared.slim for prepared in chunk)
     command_id = (
         f'turn-event-batch:{attempt_id}:{_now_ms()}'
         f':{entries[0].sequence}-{entries[-1].sequence}:revision:{revision}'
@@ -3592,19 +2672,20 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 {'entries': b'[' + b','.join(prepared.wire for prepared in chunk) + b']'}),
             command_id, priority='event')
     except StorageError as exc:
-        if exc.code not in _BATCH_DEFINITIVE_REFUSALS and not exc.request_not_dispatched:
+        action = _classify_batch_error(exc, len(chunk), allow_rebase)
+        if action == 'unknown':
             task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = _unknown_batch_outcome(
                 attempt_id, state, chunk, revision, progress, structural)
             raise
-        if exc.code == 'database_resource_exhausted':
-            if len(chunk) > 1:
-                return False, True, len(chunk)
+        if action == 'bisect':
+            return False, True, len(chunk)
+        if action == 'per_event':
             # A lone refused entry follows the single-event rules: a Turn at
             # its settleable ceiling keeps the rows in the attempt event log.
             return _record_task_events_per_event(task, entries, live_flow=live_flow), True, None
-        if _authority_lacks_turn_event_batch(exc):
+        if action == 'per_event_unsupported':
             return _record_task_events_per_event(task, entries, live_flow=live_flow), False, None
-        if exc.code == 'turn_projection_stale':
+        if action in ('stale', 'stale_rebase'):
             task.pop(_TURN_PROJECTION_STATE_KEY, None)
             if _task_event_rows_durable(task['id'], entries):
                 # An earlier unknown outcome committed exactly these rows; the
@@ -3612,17 +2693,17 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 _finish_task_event_chunk(task, attempt_id, entries, progress, structural)
                 return True, True, None
             task['_turnProjectionRebasePending'] = attempt_id
-            if not allow_rebase:
+            if action == 'stale_rebase':
                 raise ProjectionRebaseRequired(
                     exc.code, exc.message, retryable=True,
                     operation_id=exc.operation_id) from exc
             return _record_task_event_chunk(task, pending, attempt_id, budget,
                                             live_flow=live_flow, allow_rebase=False)
-        if exc.code == 'database_integrity':
+        if action == 'integrity':
             _signal_authority_integrity_abort(
                 task, attempt_id, 'turn_event_batch', detail=str(exc)[:300])
             raise
-        if exc.code in ('database_protocol_error', 'storage_payload_too_large'):
+        if action == 'per_event_refused':
             logger.warning(
                 '[TurnLifecycle] turn event batch refused task=%s attempt=%s '
                 'events=%d reason=%s; recording them one by one',
@@ -3634,11 +2715,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
         task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = _unknown_batch_outcome(
             attempt_id, state, chunk, revision, progress, structural)
         raise
-    if (not isinstance(result, list) or len(result) != len(chunk)
-            or not all(isinstance(item, Mapping) for item in result)):
-        raise StorageError('database_protocol_error',
-                           'Storage did not confirm every batched turn event')
-    if not any(item.get('applied') for item in result):
+    outcome, reason = _validate_batch_result(result, chunk, revision)
+    if outcome == 'error':
+        raise StorageError('database_protocol_error', reason)
+    if outcome == 'rejected':
         task.pop(_TURN_PROJECTION_STATE_KEY, None)
         try:
             latest_attempt = get_attempt(attempt_id, user_id=user_id)
@@ -3648,13 +2728,6 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 or latest_attempt.get('status') not in LIVE_ATTEMPT_STATUSES):
             _signal_stale_attempt_abort(task, attempt_id, 'event-record-rejected')
         return False, True, None
-    for offset, (prepared, item) in enumerate(zip(chunk, result)):
-        count = item.get('task_event_count')
-        if (item.get('applied') is not True or item.get('task_event') is None
-                or item.get('projection_revision') != revision + offset + 1
-                or type(count) is not int or count != prepared.rows):
-            raise StorageError('database_protocol_error',
-                               'Storage did not confirm the complete turn event batch')
     _remember_task_projection_state(
         task, attempt_id=attempt_id, user_id=user_id,
         turn={'conversationId': state['conversationId'], 'turnId': state['turnId'],
@@ -3664,74 +2737,6 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
         segments_stable=not chunk[-1].slim)
     _finish_task_event_chunk(task, attempt_id, entries, progress, structural)
     return True, True, None
-
-
-def _prepare_task_event_batch_entry(
-    task: dict[str, Any], entry: TaskEventBatchEntry, *, attempt_id: str, user_id: int,
-    actor: str, previous: dict[str, Any], segments_stable: bool, revision: int,
-    fold_due: bool, live_flow: bool,
-) -> _PreparedBatchEntry:
-    """Build the ordinary record of one frame on top of ``revision``."""
-    raw_event = entry.raw_event
-    source = (task if live_flow or entry.projection_source is None
-              else entry.projection_source)
-    if source is not task:
-        source['_activityLastLlmRound'] = task.get('_activityLastLlmRound', 0)
-    event_kind = str(raw_event.get('type') or 'projection')
-    oversize_circuit_open = _oversize_circuit_open(task)
-    slim, baseline, projection = _frame_projection(
-        source, previous, raw_event,
-        slim=oversize_circuit_open or (
-            task_event_projection_is_progress(raw_event) and not fold_due),
-        oversize_circuit_open=oversize_circuit_open,
-        segments_stable=segments_stable, actor=actor)
-    if source is not task and '_activityLastLlmRound' in source:
-        task['_activityLastLlmRound'] = source['_activityLastLlmRound']
-    encoding = _CommandEncoding()
-    payload = {
-        'attempt_id': attempt_id, 'user_id': user_id,
-        'task_id': str(task.get('id') or ''),
-        'terminal': False, 'status': 'running', 'settlement': {}, 'error': {},
-        'event_type': 'projection_updated',
-        'event_payload': _projection_update_event_payload(
-            source.get('phase'), event_kind, raw_event, entry.task_event),
-        'now': _now_ms(),
-        **_frame_projection_patch(baseline, projection, slim=slim,
-                                  base_revision=revision),
-    }
-    from lib.tasks_pkg.worker_binding import publication_arguments
-    payload.update(publication_arguments(task))
-    if task.get('_flowRootAttemptId'):
-        payload['flow_root_attempt_id'] = task['_flowRootAttemptId']
-    payload['task_event'] = entry.task_event
-    frozen = encoding.frozen(payload)
-    applied = projection
-    if slim:
-        applied = dict(baseline)
-        applied['content'] = projection['content']
-        applied['thinking'] = projection['thinking']
-    return _PreparedBatchEntry(
-        entry=entry, payload=frozen, applied_projection=applied, slim=slim,
-        progress=task_event_projection_is_progress(raw_event),
-        rows=1 + len(entry.task_event.get('preceding_events') or ()),
-        wire=encode_json_value(frozen.wire_body()))
-
-
-def _unknown_batch_outcome(attempt_id: str, state: dict[str, Any],
-                           chunk: list[_PreparedBatchEntry], revision: int,
-                           progress: bool, structural: bool) -> dict[str, Any]:
-    """What a proven commit of this unacknowledged chunk must remember."""
-    return {
-        'attemptId': attempt_id,
-        'sequences': [prepared.entry.sequence for prepared in chunk],
-        'turn': {'conversationId': state['conversationId'], 'turnId': state['turnId'],
-                 'actor': state['actor']},
-        'revision': revision + len(chunk),
-        'projection': chunk[-1].applied_projection,
-        'segmentsStable': not chunk[-1].slim,
-        'progress': progress,
-        'structural': structural,
-    }
 
 
 def _finish_task_event_chunk(task: dict[str, Any], attempt_id: str,
@@ -3747,37 +2752,6 @@ def _finish_task_event_chunk(task: dict[str, Any], attempt_id: str,
         _structural_fold_stamp(attempt_id)
         task.pop('_turnProjectionOversizeRetryAt', None)
         task.pop('_turnProjectionOversizeCount', None)
-
-
-def _task_event_rows_durable(task_id: str, entries: list[TaskEventBatchEntry]) -> bool:
-    """Reconcile one unacknowledged batch against its exact durable rows.
-
-    True when every carried row is present and identical, False when none
-    is. Anything else is not this batch's all-or-nothing commit and fails
-    closed rather than rebasing over foreign or partial state.
-    """
-    from lib.event_envelope import stamp_event_format_envelope
-    from lib.storage.protocol import canonical_json
-    from lib.task_replay.persistence_projection import project_event_usage_for_storage
-    from lib.tasks_pkg.event_log import read_events
-    expected = {}
-    for entry in entries:
-        for row in [*(entry.task_event.get('preceding_events') or ()), entry.task_event]:
-            expected[int(row['sequence'])] = canonical_json(stamp_event_format_envelope(
-                project_event_usage_for_storage(row['event'])))
-    first, last = min(expected), max(expected)
-    stored = {
-        int(row['event_id']): canonical_json(row['payload'])
-        for row in read_events(task_id, since_event_id=first - 1,
-                               limit=last - first + 1, raise_on_error=True)
-        if int(row['event_id']) in expected
-    }
-    if not stored:
-        return False
-    if stored == expected:
-        return True
-    raise StorageError('database_conflict',
-                       'Turn event batch is partially durable; refusing to rebase it')
 
 
 def sync_visible_run_turns(task: dict[str, Any], messages: list[dict[str, Any]],
@@ -4676,57 +3650,36 @@ def build_api_messages(
             turns = client.query('turn.list', {
                 'conversation_id': conversation_id, 'user_id': owner_user_id})
         read_details['turns'] = len(turns)
-    target = next((item for item in turns if item['turnId'] == turn_id), None)
-    if target is None:
+    slim_turns = [
+        {
+            'turnId': item.get('turnId'),
+            'laneId': item.get('laneId'),
+            'parentTurnId': item.get('parentTurnId'),
+            'ordinal': item.get('ordinal'),
+            'projection': (
+                {
+                    k: item['projection'][k]
+                    for k in ('planExecution', 'usageRecovery')
+                    if k in item['projection']
+                }
+                if isinstance(item.get('projection'), Mapping)
+                else None
+            ),
+        }
+        for item in turns
+    ]
+    selection = _rb.invoke('projection', 'select_turn_context_indices', turns=_json_safe(slim_turns), turn_id=turn_id)
+    if selection is None:
         return None
-    lane_id = target.get('laneId') or 'main'
-    direct_parent = next(
-        (item for item in turns
-         if item['turnId'] == target.get('parentTurnId')),
-        None,
-    )
-    parent_projection = (
-        direct_parent.get('projection')
-        if isinstance(direct_parent, dict) else None
-    )
-    plan_execution = (
-        parent_projection.get('planExecution')
-        if isinstance(parent_projection, dict) else None
-    )
-    usage_recovery = (
-        parent_projection.get('usageRecovery')
-        if isinstance(parent_projection, dict) else None
-    )
-    if isinstance(usage_recovery, dict) and allow_model_replay:
-        # Confirmation creates a fresh execution, not replay authority for the
-        # rejected request. A cold read retains the original objective/tool
-        # evidence rather than restoring an earlier opaque working context.
+    has_usage_recovery = bool(selection.get('hasUsageRecovery'))
+    if has_usage_recovery and allow_model_replay:
         return build_api_messages(conversation_id, turn_id, config,
             user_id=owner_user_id, allow_model_replay=False,
             observe_stage=observe_stage)
-    if (isinstance(plan_execution, dict)
-            and plan_execution.get('contextMode') == 'fresh'):
-        # Fresh execution is a model-context boundary, not a destructive
-        # history mutation. Keep the exact accepted handoff plus the empty
-        # target turn; workspace/system constraints are composed normally.
-        selected = [direct_parent, target]
+    if selection.get('planFresh'):
         context = None
-    else:
-        selected = []
-        if lane_id != 'main':
-            lane_rows = [item for item in turns if item.get('laneId') == lane_id]
-            parent_id = lane_rows[0].get('parentTurnId') if lane_rows else None
-            parent = next(
-                (item for item in turns if item['turnId'] == parent_id), None)
-            if parent is not None:
-                selected.extend(
-                    item for item in turns
-                    if item.get('laneId') == parent.get('laneId', 'main')
-                    and item['ordinal'] <= parent['ordinal'])
-        selected.extend(
-            item for item in turns
-            if item.get('laneId') == lane_id
-            and item['ordinal'] <= target['ordinal'])
+    selected = [turns[idx] for idx in selection['indices']]
+    usage_recovery = {} if has_usage_recovery else None
     rebuild_details: dict[str, Any] = {}
     with stage('rebuild', rebuild_details):
         from lib.tasks_pkg.model_replay import restore_prefix
@@ -5029,3 +3982,478 @@ def accept_live_guidance_answer(conversation_id: str, turn_id: str, *,
         if exc.code == 'database_conflict':
             raise LifecycleConflict(exc.code, str(exc)) from exc
         raise
+
+def _delta_text_fields(task, previous):
+    task_slice = (
+        {'_turnVisibleRunTurnIds': bool(task.get('_turnVisibleRunTurnIds')),
+         **{k: _json_safe(task[k]) for k in ('content', 'thinking') if k in task}}
+        if isinstance(task, Mapping) else {}
+    )
+    prev_slice = (
+        {k: _json_safe(previous[k]) for k in ('content', 'thinking') if k in previous}
+        if isinstance(previous, Mapping) else {}
+    )
+    res = _rb.invoke('projection', 'delta_text_fields', task=task_slice, previous=prev_slice)
+    return res['content'], res['thinking']
+
+
+def _later_turn_preview(projection):
+    proj = {'content': _json_safe(projection.get('content'))} if isinstance(projection, Mapping) else None
+    return _rb.invoke('projection', 'later_turn_preview', projection=proj)
+
+
+def _projection_injection_records(records, channel):
+    if not isinstance(records, list):
+        return records
+    return _rb.invoke('projection', 'projection_injection_records',
+                      records=_json_safe(records), channel=str(channel))
+
+
+def _projection_provenance(task, previous):
+    task_slice = {src: _json_safe(task[src]) for src, _ in _PROJECTION_PROVENANCE_FIELDS
+                  if isinstance(task, Mapping) and src in task}
+    res = _rb.invoke('projection', 'projection_provenance',
+                     task=task_slice, previous=_json_safe(previous))
+    return res['provenance'] if res['has_provenance'] else previous
+
+
+def _is_batch_item_progress(event):
+    if not isinstance(event, Mapping):
+        return False
+    return bool(_rb.invoke('projection', 'is_batch_item_progress', event=_json_safe(event)))
+
+
+def task_event_projection_is_progress(event):
+    if not isinstance(event, Mapping):
+        return False
+    return bool(_rb.invoke('projection', 'task_event_projection_is_progress', event=_json_safe(event)))
+
+
+def _merge_user_steer_records(previous, local):
+    if not isinstance(local, list):
+        return local
+    return _rb.invoke('projection', 'merge_user_steer_records',
+                      previous=_json_safe(previous), local=_json_safe(local))
+
+
+def projection_with_committed_steer_authors(projection, authority):
+    if not isinstance(projection, Mapping) or not isinstance(projection.get('_userSteerInjects'), list):
+        return projection
+    auth_slice = ({'_userSteerInjects': _json_safe(authority.get('_userSteerInjects'))}
+                  if isinstance(authority, Mapping) else None)
+    res = _rb.invoke('projection', 'projection_with_committed_steer_authors',
+                     projection={'_userSteerInjects': _json_safe(projection['_userSteerInjects'])},
+                     authority=auth_slice)
+    if not res['changed']:
+        return projection
+    return {**projection, '_userSteerInjects': res['projection']['_userSteerInjects']}
+
+
+def _file_changes_block(task_id, projection):
+    if not isinstance(projection, Mapping):
+        return None
+    proj_slice = {k: _json_safe(projection[k])
+                  for k in ('modifiedFileList', 'modifiedFiles', 'modifiedFilesTruncated', 'fileChanges')
+                  if k in projection}
+    return _rb.invoke('projection', 'file_changes_block', task_id=str(task_id or ''), projection=proj_slice)
+
+
+def _batch_round_key(row):
+    if not isinstance(row, Mapping):
+        return None
+    res = _rb.invoke('projection', 'batch_round_key', row=_json_safe(row))
+    return tuple(res) if res is not None else None
+
+
+def _batch_progress_target(rows, task, event):
+    if not isinstance(rows, list) or not isinstance(task, Mapping) or not isinstance(event, Mapping):
+        return None
+    task_slice = {k: task[k] for k in ('_attemptId', 'attemptId', 'id', 'taskId') if k in task}
+    return _rb.invoke('projection', 'batch_progress_target',
+                      rows=_json_safe(rows), task=_json_safe(task_slice), event=_json_safe(event))
+
+
+def _merge_batch_progress(rows, previous_rows, task, event):
+    task_slice = {k: task[k] for k in ('_attemptId', 'attemptId', 'id', 'taskId', 'aborted')
+                  if isinstance(task, Mapping) and k in task}
+    return _rb.invoke('projection', 'merge_batch_progress',
+                      rows=_json_safe(rows), previous_rows=_json_safe(previous_rows),
+                      task=_json_safe(task_slice), event=_json_safe(event))
+
+
+_TRIM_TOOL_ROUND_DEFAULT = trim_tool_round_copy
+_SEGMENT_WITHOUT_ROUND_DEFAULT = _segment_without_round_mirror
+_TRANSIENT_TRIM_FIELDS = ('_partialOutput', '_partialOutputTotalChars', '_partialOutputTruncated')
+
+
+def _row_needs_trim(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    if '_toolResultPublicationClosed' in row:
+        return True
+    return row.get('status') == 'done' and any(field in row for field in _TRANSIENT_TRIM_FIELDS)
+
+
+def _trimmed_tool_rounds(rows):
+    if trim_tool_round_copy is not _TRIM_TOOL_ROUND_DEFAULT:
+        return [trim_tool_round_copy(row) for row in rows]
+    out, dirty_indices, dirty_rows = [], [], []
+    for idx, row in enumerate(rows):
+        if type(row) is SettledDict:
+            out.append(trim_tool_round_copy(row))
+        elif _row_needs_trim(row):
+            dirty_indices.append(idx)
+            dirty_rows.append(_json_safe(row))
+            out.append(None)
+        else:
+            out.append(row)
+    if dirty_rows:
+        for idx, new_row in zip(dirty_indices, _rb.invoke('projection', 'trimmed_tool_rounds', rows=dirty_rows)):
+            orig = rows[idx]
+            out[idx] = {k: orig[k] for k in orig if k in new_row} if isinstance(orig, dict) and isinstance(new_row, dict) else new_row
+    return out
+
+
+def _segments_without_round_mirror(segments):
+    if _segment_without_round_mirror is not _SEGMENT_WITHOUT_ROUND_DEFAULT:
+        return [_segment_without_round_mirror(segment) for segment in segments]
+    out, dirty_indices, dirty_segs = [], [], []
+    for idx, seg in enumerate(segments):
+        if type(seg) is SettledDict:
+            out.append(_segment_without_round_mirror(seg))
+        elif isinstance(seg, dict) and '_round' in seg:
+            dirty_indices.append(idx)
+            dirty_segs.append({k: None for k in seg})
+            out.append(None)
+        else:
+            out.append(seg)
+    if dirty_segs:
+        for idx, new_seg in zip(dirty_indices, _rb.invoke('projection', 'segments_without_round_mirror', segments=dirty_segs)):
+            orig = segments[idx]
+            out[idx] = {k: orig[k] for k in orig if k in new_seg}
+    return out
+
+
+def _same_rows(rows):
+    return rows
+
+
+def _derive_history_rows(task, values):
+    memos = task.get(_PROJECTION_ROWS_KEY) or {}
+    next_memos, plans = {}, {}
+
+    def derive(field, derive_field, weigh=None):
+        rows, memo = derive_rows(values[field], derive_field, memos.get(field), weigh=weigh)
+        values[field] = rows
+        next_memos[field] = plans[id(rows)] = memo
+        return rows, memo
+
+    if isinstance(values.get('apiRounds'), list) and values['apiRounds']:
+        derive('apiRounds', sanitize_api_rounds_for_persist)
+    if isinstance(values.get('toolRounds'), list):
+        rows, memo = derive('toolRounds', _trimmed_tool_rounds, tool_round_payload_chars)
+        compacted = compact_tool_rounds_for_frame_budget(rows, payload_chars=memo.weight + sum(
+            tool_round_payload_chars(rows[position]) for position in memo.live))
+        if compacted is not rows:
+            del plans[id(rows)]
+            values['toolRounds'] = compacted
+    if isinstance(values.get('segments'), list):
+        derive('segments', _segments_without_round_mirror)
+    for field in ('_timingStatusHistory', '_checkpointToolRounds', INJECTED_NOTES_FIELD):
+        if isinstance(values.get(field), list) and values[field]:
+            derive(field, _same_rows)
+    task[_PROJECTION_ROWS_KEY] = next_memos
+    return plans
+
+
+def _task_projection(task, previous, raw_event=None):
+    owns_visible_run_turns = bool(task.get('_turnVisibleRunTurnIds'))
+    cfg = task.get('config') or {}
+    checkpoint_rounds = task.get('_checkpointToolRounds') or cfg.get('checkpointToolRounds') or []
+    attempt_id = task.get('_attemptId') or task.get('attemptId') or ''
+    task_id = task.get('id') or task.get('taskId') or ''
+    merged_rounds = (
+        previous.get('toolRounds') or [] if owns_visible_run_turns
+        else tool_rounds_with_execution_identity(checkpoint_rounds, attempt_id='', task_id='')
+        + tool_rounds_with_execution_identity(
+            task.get('toolRounds') or [], attempt_id=attempt_id,
+            task_id=task_id if attempt_id else '', overwrite=bool(attempt_id))
+    )
+    from lib.tools.todo import public_todo_state
+    task_base_keys = {'_turnVisibleRunTurnIds', 'content', 'thinking', '_mcpImages',
+                      '_attemptId', 'attemptId', 'id', 'taskId', 'aborted',
+                      *(src for src, _ in _PROJECTION_TASK_FIELDS)}
+    projection = _rb.invoke(
+        'projection', 'task_projection_base_pure',
+        task=_json_safe({k: task[k] for k in task_base_keys if k in task}),
+        previous=_json_safe(previous), raw_event=_json_safe(raw_event),
+        owns_visible_run_turns=owns_visible_run_turns,
+        trimmed_merged_rounds=_json_safe(_trimmed_tool_rounds(merged_rounds)),
+    )
+    projection['toolRounds'] = compact_tool_rounds_for_frame_budget(projection['toolRounds'])
+    if not owns_visible_run_turns and task.get('_todoState'):
+        projection['todoState'] = public_todo_state(task['_todoState'])
+    return _finish_task_projection(projection, task, previous, raw_event)
+
+
+def _carried_evidence_reference(event_kind, task_event):
+    return _rb.invoke('projection', 'carried_evidence_reference', event_kind=str(event_kind),
+                      task_event=_json_safe(task_event), structural_types=sorted(STRUCTURAL_EVENT_TYPES))
+
+
+def _projection_update_event_payload(phase, event_kind, raw_event, task_event):
+    res = _rb.invoke(
+        'projection', 'projection_update_event_payload',
+        phase=_json_safe(phase), event_kind=str(event_kind),
+        raw_event=_json_safe(raw_event), task_event=_json_safe(task_event),
+        debug_events=sorted(_DEBUG_EVIDENCE_EVENTS),
+        structural_types=sorted(STRUCTURAL_EVENT_TYPES),
+        reference_key=ATTEMPT_EVIDENCE_REFERENCE_KEY,
+    )
+    if 'phase' in res and phase is not None:
+        res['phase'] = phase
+    return res
+
+
+def _frame_projection_patch(previous, projection, *, slim, base_revision):
+    if slim:
+        return {'projection_patch': build_projection_patch(
+            {field: previous[field] for field in ('content', 'thinking') if field in previous},
+            projection, base_revision=base_revision, target_revision=base_revision + 1)}
+    return {
+        'projection_patch': build_projection_patch(
+            previous, projection, base_revision=base_revision, target_revision=base_revision + 1),
+        'projection_segments_stable': True,
+    }
+
+
+def _frame_projection(source, previous, raw_event, *, slim,
+                      oversize_circuit_open, segments_stable, actor):
+    src_slice = {k: source[k] for k in ('aborted', '_attemptId', 'attemptId', 'id', 'taskId',
+                                        '_turnVisibleRunTurnIds', 'content', 'thinking') if k in source}
+    prev_slice = {k: previous[k] for k in ('toolRounds', 'content', 'thinking') if k in previous}
+    plan = _rb.invoke(
+        'projection', 'frame_projection_plan',
+        source=_json_safe(src_slice), previous=_json_safe(prev_slice),
+        raw_event=_json_safe(raw_event), slim=bool(slim),
+        oversize_circuit_open=bool(oversize_circuit_open),
+    )
+    mode = plan['mode']
+    if mode == 'noop':
+        if not segments_stable:
+            previous = projection_with_stable_segments(previous, actor=actor, status='running')
+        return False, previous, previous
+    if mode == 'batch_patch':
+        if not segments_stable:
+            previous = projection_with_stable_segments(previous, actor=actor, status='running')
+        rows = previous.get('toolRounds') or []
+        projection = dict(previous)
+        projection['toolRounds'] = _merge_batch_progress(rows, rows, source, raw_event)
+        projection['content'], projection['thinking'] = _delta_text_fields(source, previous)
+        return False, previous, projection_with_stable_segments(projection, actor=actor, status='running')
+    if mode == 'slim':
+        return True, previous, plan['projection']
+    if not segments_stable:
+        previous = projection_with_stable_segments(previous, actor=actor, status='running')
+    return False, previous, _task_projection(source, previous, raw_event)
+
+
+def _prepare_task_event_batch_entry(
+        task, entry, *, attempt_id, user_id, actor, previous, segments_stable,
+        revision, fold_due, live_flow):
+    from lib.tasks_pkg.worker_binding import publication_arguments
+    raw_event = entry.raw_event
+    source = task if live_flow or entry.projection_source is None else entry.projection_source
+    if source is not task:
+        source['_activityLastLlmRound'] = task.get('_activityLastLlmRound', 0)
+    event_kind = str(raw_event.get('type') or 'projection')
+    oversize_circuit_open = _oversize_circuit_open(task)
+    is_progress = task_event_projection_is_progress(raw_event)
+    slim, baseline, projection = _frame_projection(
+        source, previous, raw_event,
+        slim=oversize_circuit_open or (is_progress and not fold_due),
+        oversize_circuit_open=oversize_circuit_open,
+        segments_stable=segments_stable, actor=actor)
+    if source is not task and '_activityLastLlmRound' in source:
+        task['_activityLastLlmRound'] = source['_activityLastLlmRound']
+    payload = {
+        'attempt_id': attempt_id, 'user_id': int(user_id), 'task_id': str(task.get('id') or ''),
+        'terminal': False, 'status': 'running', 'settlement': {}, 'error': {},
+        'event_type': 'projection_updated',
+        'event_payload': _projection_update_event_payload(
+            source.get('phase'), event_kind, raw_event, entry.task_event),
+        'now': _now_ms(),
+        **_frame_projection_patch(baseline, projection, slim=slim, base_revision=revision),
+    }
+    payload.update(publication_arguments(task))
+    if task.get('_flowRootAttemptId'):
+        payload['flow_root_attempt_id'] = task['_flowRootAttemptId']
+    payload['task_event'] = entry.task_event
+    frozen = _CommandEncoding().frozen(payload)
+    applied = ({**baseline, 'content': projection['content'], 'thinking': projection['thinking']}
+               if slim else projection)
+    return _PreparedBatchEntry(
+        entry=entry, payload=frozen, applied_projection=applied, slim=slim,
+        progress=is_progress, rows=1 + len(entry.task_event.get('preceding_events') or ()),
+        wire=encode_json_value(frozen.wire_body()))
+
+
+def _authority_lacks_turn_event_batch(exc: StorageError) -> bool:
+    return bool(_rb.invoke('batch', 'authority_lacks_turn_event_batch',
+                           code=str(getattr(exc, 'code', '')), message=str(exc)))
+
+
+def _unknown_batch_prefix_length(marker, attempt_id, pending_sequences):
+    return _rb.invoke('batch', 'unknown_batch_prefix_length', marker=_json_safe(marker),
+                      attempt_id=str(attempt_id), pending_sequences=_json_safe(pending_sequences))
+
+
+def _unknown_batch_outcome(attempt_id, state, chunk, revision, progress, structural):
+    if not chunk:
+        raise IndexError('list index out of range')
+    meta = _rb.invoke(
+        'batch', 'unknown_batch_outcome_meta',
+        attempt_id=str(attempt_id),
+        state={k: state.get(k) for k in ('conversationId', 'turnId', 'actor')},
+        sequences=[prepared.entry.sequence for prepared in chunk],
+        revision=int(revision), last_slim=bool(chunk[-1].slim),
+        progress=bool(progress), structural=bool(structural),
+    )
+    meta['projection'] = chunk[-1].applied_projection
+    return meta
+
+
+def _classify_batch_error(exc: StorageError, chunk_len: int, allow_rebase: bool) -> str:
+    return _rb.invoke(
+        'batch', 'classify_batch_error',
+        code=str(getattr(exc, 'code', '')), message=str(exc),
+        request_not_dispatched=getattr(exc, 'request_not_dispatched', False) is True,
+        chunk_len=int(chunk_len), allow_rebase=bool(allow_rebase),
+    )
+
+
+def _validate_batch_result(result, chunk, revision):
+    res = _rb.invoke('batch', 'validate_batch_result', result=_json_safe(result),
+                     chunk_rows=[int(p.rows) for p in chunk], revision=int(revision))
+    return res['status'], res['reason']
+
+
+def _plan_task_event_batch_chunk(task, pending, attempt_id, user_id, actor,
+                                 state, budget, fold_due, live_flow):
+    previous = state['projection']
+    segments_stable = state.get('segmentsStable', True) is not False
+    chunk, rows, wire_bytes = [], 0, 0
+    for entry in pending:
+        prepared = _prepare_task_event_batch_entry(
+            task, entry, attempt_id=attempt_id, user_id=user_id, actor=actor,
+            previous=previous, segments_stable=segments_stable,
+            revision=state['projectionRevision'] + len(chunk),
+            fold_due=fold_due, live_flow=live_flow)
+        if chunk and (rows + prepared.rows > budget.batch_max_events
+                      or wire_bytes + prepared.wire_bytes > budget.batch_max_bytes):
+            break
+        chunk.append(prepared)
+        rows += prepared.rows
+        wire_bytes += prepared.wire_bytes
+        previous, segments_stable = prepared.applied_projection, not prepared.slim
+        if not prepared.slim:
+            fold_due = _structural_record_min_interval_s() <= 0
+    return (chunk, any(p.progress for p in chunk), any(not p.slim for p in chunk))
+
+
+def _task_event_rows_durable(task_id, entries):
+    from lib.event_envelope import stamp_event_format_envelope
+    from lib.storage.protocol import canonical_json
+    from lib.task_replay.persistence_projection import project_event_usage_for_storage
+    from lib.tasks_pkg.event_log import read_events
+    if not entries:
+        raise ValueError('expected at least one batch entry')
+    expected, seqs = {}, []
+    for entry in entries:
+        for row in [*(entry.task_event.get('preceding_events') or ()), entry.task_event]:
+            seq = int(row['sequence'])
+            seqs.append(seq)
+            raw = canonical_json(stamp_event_format_envelope(project_event_usage_for_storage(row['event'])))
+            expected[str(seq)] = raw.decode('utf-8') if isinstance(raw, (bytes, bytearray)) else str(raw)
+    first, last = min(seqs), max(seqs)
+    stored = {}
+    for row in read_events(task_id, since_event_id=first - 1, limit=last - first + 1, raise_on_error=True):
+        key = str(int(row['event_id']))
+        if key in expected:
+            raw = canonical_json(row['payload'])
+            stored[key] = raw.decode('utf-8') if isinstance(raw, (bytes, bytearray)) else str(raw)
+    res = _rb.invoke('batch', 'compare_durable_rows', expected=expected, stored=stored)
+    if res['status'] == 'conflict':
+        raise StorageError('database_conflict', res['reason'])
+    return res['status'] == 'durable'
+
+
+def _drive_task_event_batches(entries, chunk, per_event):
+    batch_supported, intervals = True, [entries]
+    while intervals:
+        pending = [entry for entry in intervals[-1] if entry.outcome is None]
+        if not pending:
+            intervals.pop()
+            continue
+        if batch_supported:
+            committed, batch_supported, refused_size = chunk(pending)
+            if refused_size is not None:
+                slices = _rb.invoke('batch', 'bisect_batch_slices',
+                                    pending_len=len(pending), refused_size=int(refused_size))
+                intervals[-1:] = [pending[start:end] for start, end in slices]
+                continue
+        else:
+            committed = per_event(pending)
+        if not committed:
+            break
+
+
+def _task_projection_state(task, attempt_id, user_id):
+    state = task.get(_TURN_PROJECTION_STATE_KEY) if isinstance(task, Mapping) else None
+    if not isinstance(state, dict):
+        return None
+    valid = _rb.invoke(
+        'projection', 'validate_task_projection_state',
+        state={
+            'attemptId': _json_safe(state.get('attemptId')),
+            'userId': _json_safe(state.get('userId')),
+            'projectionRevision': _json_safe(state.get('projectionRevision')),
+            'projection': {} if isinstance(state.get('projection'), dict) else _json_safe(state.get('projection')),
+            'segmentsStable': _json_safe(state.get('segmentsStable', True)),
+            'turnId': _json_safe(state.get('turnId')),
+        },
+        attempt_id=str(attempt_id), user_id=int(user_id), task_turn_id=str(task.get('_turnId') or ''),
+    )
+    return state if valid else None
+
+
+def executor_written_steers(task):
+    state = task.get(_TURN_PROJECTION_STATE_KEY) if isinstance(task, Mapping) else None
+    state_slice = None
+    if isinstance(state, dict):
+        proj = state.get('projection')
+        state_slice = {
+            'attemptId': _json_safe(state.get('attemptId')),
+            'projectionRevision': _json_safe(state.get('projectionRevision')),
+            'projection': ({'_userSteerInjects': _json_safe(proj.get('_userSteerInjects'))}
+                           if isinstance(proj, dict) else _json_safe(proj)),
+        }
+    res = _rb.invoke(
+        'projection', 'executor_written_steers',
+        task={'_attemptId': _json_safe(task.get('_attemptId')) if isinstance(task, Mapping) else None,
+              '_turnProjectionState': state_slice},
+    )
+    return (res['revision'], res['records']) if res is not None else None
+
+
+def _remember_task_projection_state(task, *, attempt_id, user_id, turn,
+                                    projection, projection_revision, segments_stable=True):
+    meta = _rb.invoke(
+        'projection', 'build_projection_state_meta',
+        task={k: _json_safe(task.get(k)) for k in ('convId', '_turnId', '_turnActor')},
+        turn={k: _json_safe(turn.get(k)) for k in ('conversationId', 'turnId', 'actor')},
+        attempt_id=str(attempt_id), user_id=int(user_id),
+        projection_revision=int(projection_revision), segments_stable=bool(segments_stable),
+    )
+    meta['projection'] = projection
+    task[_TURN_PROJECTION_STATE_KEY] = meta

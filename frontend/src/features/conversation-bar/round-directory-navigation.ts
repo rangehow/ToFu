@@ -79,6 +79,15 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
     else if (next !== null) void readPage(next);
   }
   const ranks = new Map<string, number>();
+  // Revision-keyed directory snapshots for warm revisits: invalidated whenever
+  // the conversation's authoritative replica head / revision changes.
+  const snapshots = new Map<string, {
+    version: string;
+    total: number;
+    entries: ConversationRoundEntry[];
+    page: number;
+    ranks: Map<string, number>;
+  }>();
   const current = (id: string, token: number): boolean => !disposed && id === conversationId && token === generation;
   const present = (id: string, token: number): boolean => !disposed && id === conversationId && token === session;
 
@@ -101,6 +110,7 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
     titled(previous, t('conversationBar.previousTurn'));
     titled(next, t('conversationBar.nextTurn'));
     disable(position, !conversationId || total === 0);
+    setStableAttribute(host, 'data-empty', (!conversationId || total === null || total === 0) ? 'true' : 'false');
     titled(position, t('conversationBar.jumpToTurn'));
     setStableAttribute(host, 'aria-busy', String(busy));
     setStableText(first, t('conversationBar.firstTurn')); setStableText(last, t('conversationBar.lastTurn'));
@@ -175,6 +185,15 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
       if (refreshAnchor) activeRound = ranks.get(activeId) ?? null;
       else if (activeId && activeRound !== null) ranks.set(activeId, activeRound);
       if (failure === 'read') failure = null;
+      if (total !== null) {
+        snapshots.set(id, {
+          version,
+          total,
+          entries: [...entries],
+          page,
+          ranks: new Map(ranks),
+        });
+      }
     } catch { if (current(id, token) && failure !== 'jump') failure = 'read'; }
     finally {
       if (current(id, token) && refreshAnchor && activeRound === null && activeId && queued === null) queued = page;
@@ -234,7 +253,9 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
     update(id, nextState) {
       if (disposed) return;
       const switched = id !== conversationId;
-      const nextVersion = `${id}:${ports.directoryKey?.(id) ?? nextState?.conversationRevision ?? ''}`;
+      const directoryKey = ports.directoryKey ? ports.directoryKey(id) : undefined;
+      const revisionKey = directoryKey !== undefined ? directoryKey : String(nextState?.conversationRevision ?? '');
+      const nextVersion = `${id}:${revisionKey}`;
       state = nextState;
       if (switched || nextVersion !== version) {
         /* A replica head advance is not a new directory. Streaming commits one
@@ -255,7 +276,23 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
           activeId = [...(state?.laneOrder.main ?? [])].reverse().find(turnId =>
             ['human', 'critic', 'virtual_user'].includes(state?.turnsById[turnId]?.actor ?? '')) ?? '';
         }
-        if (id) void readPage(switched ? 0 : page);
+        const cached = switched && revisionKey !== '' ? snapshots.get(id) : undefined;
+        if (cached && cached.version === nextVersion) {
+          total = cached.total;
+          entries = [...cached.entries];
+          page = cached.page;
+          ranks.clear();
+          for (const [turnId, round] of cached.ranks) ranks.set(turnId, round);
+          activeRound = (activeId ? ranks.get(activeId) : undefined) ?? (total > 0 && !activeId ? total : null);
+          if (id && activeRound === null && total > 0) void readPage(page);
+        } else if (id) {
+          // On a cold conversation before its sync coordinator has hydrated a
+          // round directory revision, wait for the hydrated commit instead of
+          // issuing a premature un-anchored directory read that hydration will
+          // immediately supersede.
+          const awaitingHydration = ports.directoryKey !== undefined && directoryKey === '' && !activeId;
+          if (!awaitingHydration) void readPage(switched ? 0 : page);
+        }
       }
       paint();
     },
@@ -274,7 +311,7 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
       }
     },
     destroy() {
-      disposed = true; generation++; session++; disclosure.destroy(); ranks.clear(); entries = []; state = null;
+      disposed = true; generation++; session++; disclosure.destroy(); ranks.clear(); snapshots.clear(); entries = []; state = null;
       previous.removeEventListener('click', onPrevious); next.removeEventListener('click', onNext);
       position.removeEventListener('click', onPosition); panel.removeEventListener('click', onPanel); form.removeEventListener('submit', onSubmit);
       host.replaceChildren();

@@ -426,13 +426,22 @@ mod tests {
 }
 
 pub(crate) fn casefold(text: &str) -> String {
-    if text.is_ascii() {return text.to_ascii_lowercase();}
-    let mut folded=String::with_capacity(text.len());
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(text.len());
     for character in text.chars() {
-        if character.is_ascii() {folded.push(character.to_ascii_lowercase());continue;}
-        if let Ok(index)=contract::CASEFOLD.binary_search_by_key(&(character as u32),|entry|entry.0) {
+        if character.is_ascii() {
+            folded.push(character.to_ascii_lowercase());
+            continue;
+        }
+        if let Ok(index) =
+            contract::CASEFOLD.binary_search_by_key(&(character as u32), |entry| entry.0)
+        {
             folded.push_str(contract::CASEFOLD[index].1);
-        } else {folded.push(character);}
+        } else {
+            folded.push(character);
+        }
     }
     folded
 }

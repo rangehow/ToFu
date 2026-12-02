@@ -6,8 +6,8 @@ import orjson
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.operations_pkg._common import _dump, _load
-from lib.storage_authority_sql.projection_codec import (
+from tests.support.rust_sql_authority import dump_json_doc as _dump, load_json_doc as _load
+from lib.storage.tofudb_migration.codecs import (
     ProjectionCodecError,
     STORAGE_PROJECTION_CODEC_KEY,
     STORAGE_PROJECTION_MAX_HYDRATION_RATIO,
@@ -158,17 +158,3 @@ def test_projection_sequence_compacts_archives_and_hydrates_shared_values():
     ) == stored
     with pytest.raises(ProjectionCodecError):
         encode_projection_sequence_for_storage(stored)
-
-
-def test_archived_conversation_codec_corruption_is_storage_integrity():
-    from lib.storage_authority_sql.operations_pkg._conversations import (
-        _archived_conversation_messages,
-    )
-
-    stored = encode_projection_sequence_for_storage([_projection()])
-    stored[0][STORAGE_PROJECTION_CODEC_KEY]["version"] = 99
-
-    with pytest.raises(StorageError) as raised:
-        _archived_conversation_messages(orjson.dumps(stored))
-
-    assert raised.value.code == "database_integrity"

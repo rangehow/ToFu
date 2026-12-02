@@ -1,7 +1,8 @@
 //! Strict canonical model-facing text/image blocks; schemas derive from stdio.
 //! Validation borrows payloads and never fetches, resolves or serializes media.
 use crate::execution_contract::{
-    NATIVE_IMAGE_BLOCK_KEYS, NATIVE_IMAGE_DETAILS, NATIVE_IMAGE_SOURCE_KEYS, NATIVE_IMAGE_URL_MIN_CHARS, NATIVE_TEXT_BLOCK_KEYS,
+    NATIVE_IMAGE_BLOCK_KEYS, NATIVE_IMAGE_DETAILS, NATIVE_IMAGE_SOURCE_KEYS,
+    NATIVE_IMAGE_URL_MIN_CHARS, NATIVE_TEXT_BLOCK_KEYS,
 };
 use serde_json::Value;
 #[derive(Debug, PartialEq, Eq)]
@@ -21,10 +22,10 @@ pub fn validate(value: &Value) -> Result<(), InvalidContent> {
             Some("image_url") if keys(object, NATIVE_IMAGE_BLOCK_KEYS) => {
                 let image = block["image_url"].as_object().ok_or(InvalidContent)?;
                 if !keys(image, NATIVE_IMAGE_SOURCE_KEYS)
-                    || !image
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.chars().take(NATIVE_IMAGE_URL_MIN_CHARS).count() >= NATIVE_IMAGE_URL_MIN_CHARS)
+                    || !image.get("url").and_then(Value::as_str).is_some_and(|s| {
+                        s.chars().take(NATIVE_IMAGE_URL_MIN_CHARS).count()
+                            >= NATIVE_IMAGE_URL_MIN_CHARS
+                    })
                     || image.get("detail").is_some_and(|v| {
                         !v.as_str()
                             .is_some_and(|s| NATIVE_IMAGE_DETAILS.contains(&s))

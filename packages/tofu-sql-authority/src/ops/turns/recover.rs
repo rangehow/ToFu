@@ -31,7 +31,8 @@ const INTERRUPTED_WRITE_MESSAGE: &str = "The producing executor was retired befo
 fn projection_hydration_byte_upper_bound(value: &SqlValue) -> i64 {
     let (length, has_codec) = match value {
         SqlValue::Null => return 0,
-        SqlValue::Blob(bytes) => (
+        SqlValue::Bool(flag) => (if *flag { 4 } else { 5 }, false),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => (
             bytes.len(),
             bytes.windows(STORAGE_PROJECTION_CODEC_KEY.len()).any(|w| w == STORAGE_PROJECTION_CODEC_KEY.as_bytes()),
         ),
@@ -242,10 +243,19 @@ pub fn turn_recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         Value::Array(items) => items.iter().filter(|item| truthy(item)).map(python_str).collect(),
         _ => BTreeSet::new(),
     };
+    let include_conversation_attempts = payload.get("include_conversation_attempts") == Some(&Value::Bool(true));
     let mut sql = String::from(
-        "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,t.projection_revision,t.projection_checkpoint_revision,t.projection_materialized_revision,t.projection_patch_count,t.projection_patch_bytes,cp.projection_bytes AS projection_checkpoint_bytes FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.current_attempt_id=a.attempt_id LEFT JOIN storage_turn_projection_checkpoints cp ON cp.turn_id=t.turn_id AND cp.conversation_id=t.conversation_id AND cp.user_id=t.user_id AND cp.attempt_id=t.current_attempt_id AND cp.projection_revision=t.projection_checkpoint_revision WHERE a.status IN ('pending','running') AND COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%'",
+        "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,t.projection_revision,t.projection_checkpoint_revision,t.projection_materialized_revision,t.projection_patch_count,t.projection_patch_bytes,cp.projection_bytes AS projection_checkpoint_bytes FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.current_attempt_id=a.attempt_id LEFT JOIN storage_turn_projection_checkpoints cp ON cp.turn_id=t.turn_id AND cp.conversation_id=t.conversation_id AND cp.user_id=t.user_id AND cp.attempt_id=t.current_attempt_id AND cp.projection_revision=t.projection_checkpoint_revision WHERE a.status IN ('pending','running')",
     );
     let mut args = Vec::new();
+    if !include_conversation_attempts {
+        sql.push_str(" AND (COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%' OR ");
+        sql.push_str(super::core::FINISHED_ATTEMPT_SQL);
+        sql.push(')');
+        for state in super::core::WORKER_TERMINAL_STATES {
+            args.push(SqlValue::from(state));
+        }
+    }
     if let Some(created_before_ms) = created_before_ms {
         sql.push_str(" AND a.created_at < ?");
         args.push(SqlValue::Integer(created_before_ms));

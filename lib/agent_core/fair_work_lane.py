@@ -1,22 +1,7 @@
-"""Demand-driven owner-scoped background execution.
-
-Responsibility
---------------
-Own a lifecycle-bound process-local queue whose pending jobs are selected round-robin
-across explicit owners. Worker threads start lazily and retire after a bounded
-idle interval. Domain task lifecycle, retries, and durable state stay outside.
-
-Entry points
-------------
-``OwnerFairWorkLane.submit_task`` accepts an explicit job and owner identity,
-with optional attended-work placement at the front of only that owner's queue;
-``cancel_task`` removes work only while it is queued; ``snapshot`` exposes
-lifecycle evidence without owner or job identifiers.
-"""
+"""Demand-driven owner-scoped background execution (Rust-backed round-robin scheduler)."""
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -24,6 +9,7 @@ import threading
 import time
 from typing import Any
 
+from lib.agent_core import _rust_bridge
 from lib.log import get_logger
 from lib.observability import (
     observe_executor_queue_wait,
@@ -32,12 +18,10 @@ from lib.observability import (
     record_executor_rejection,
 )
 
-
 logger = get_logger(__name__)
 
 
 def _observe(function, *args, **kwargs) -> None:
-    """Metrics cannot own admission, future settlement or cleanup."""
     try:
         function(*args, **kwargs)
     except Exception as error:
@@ -47,16 +31,13 @@ def _observe(function, *args, **kwargs) -> None:
 @dataclass(slots=True)
 class _WorkItem:
     job_id: str
-    owner_key: Hashable
     future: Future[Any]
     function: Callable[[], Any]
     queued_at: float
-    started: bool = False
-    cancel_notification_claimed: bool = False
 
 
 class OwnerFairWorkLane:
-    """A lazy demand-driven lane with round-robin pending-owner selection."""
+    """Lazy demand-driven lane backed by pure-Rust round-robin `FairLaneState`."""
 
     def __init__(
         self,
@@ -67,34 +48,32 @@ class OwnerFairWorkLane:
         thread_name_prefix: str,
         metric_pool: str,
     ) -> None:
-        if max_workers <= 0:
-            raise ValueError('max_workers must be positive')
-        if queue_capacity < 0:
-            raise ValueError('queue_capacity cannot be negative')
-        if idle_seconds < 0:
-            raise ValueError('idle_seconds cannot be negative')
+        created = _rust_bridge.call(
+            'fair_lane_new',
+            {'max_workers': int(max_workers), 'queue_capacity': int(queue_capacity), 'idle_seconds': float(idle_seconds)},
+        )
+        self._handle: int = int(created['handle'])
         self.max_workers = int(max_workers)
-        self.queue_capacity = 0  # Legacy argument cannot limit admission.
+        self.queue_capacity = 0
         self.idle_seconds = float(idle_seconds)
         self.thread_name_prefix = str(thread_name_prefix or 'tofu-fair-work')
         self.metric_pool = str(metric_pool or 'fair-work')
-
         self._condition = threading.Condition(threading.RLock())
-        self._pending_by_owner: dict[Hashable, deque[_WorkItem]] = {}
-        self._owner_cycle: deque[Hashable] = deque()
-        self._pending_count = 0
         self._jobs_by_id: dict[str, _WorkItem] = {}
         self._running_ids: set[str] = set()
         self._threads: set[threading.Thread] = set()
         self._thread_serial = 0
-        self._active = 0
-        self._accepted = 0
-        self._rejected = 0
-        self._cancelled = 0
-        self._retired = 0
-        self._peak_pending = 0
-        self._shutdown = False
         self._publish_locked()
+
+    def __del__(self) -> None:
+        handle = getattr(self, '_handle', 0)
+        bridge = globals().get('_rust_bridge')
+        if handle and bridge is not None:
+            self._handle = 0
+            bridge.queue_drop('fair_lane_drop', {'handle': handle})
+
+    def _state(self) -> dict[str, Any]:
+        return _rust_bridge.call('fair_lane_state', {'handle': self._handle, 'resident_threads': len(self._threads)})
 
     def submit_task(
         self,
@@ -104,12 +83,6 @@ class OwnerFairWorkLane:
         *,
         front_of_owner_queue: bool = False,
     ) -> Future[Any]:
-        """Admit one uniquely addressed job without blocking the producer.
-
-        ``front_of_owner_queue`` prioritizes attended work only among pending
-        jobs for the same owner. The owner itself retains one position in the
-        round-robin cycle, so this cannot buy extra service ahead of peers.
-        """
         normalized_job_id = str(job_id or '')
         if not normalized_job_id:
             raise ValueError('job_id must be non-empty')
@@ -124,52 +97,33 @@ class OwnerFairWorkLane:
         if not isinstance(front_of_owner_queue, bool):
             raise TypeError('front_of_owner_queue must be boolean')
 
+        owner_tag = f'{type(owner_key).__qualname__}:{owner_key!r}'
         future: Future[Any] = Future()
-        item = _WorkItem(
-            job_id=normalized_job_id,
-            owner_key=owner_key,
-            future=future,
-            function=function,
-            queued_at=time.monotonic(),
-        )
+        now = time.monotonic()
+        item = _WorkItem(job_id=normalized_job_id, future=future, function=function, queued_at=now)
         with self._condition:
-            if self._shutdown:
-                _observe(record_executor_rejection, self.metric_pool, reason='shutdown')
-                raise RuntimeError('cannot submit after lane shutdown')
-            if normalized_job_id in self._jobs_by_id:
-                _observe(record_executor_rejection, self.metric_pool, reason='duplicate')
-                raise RuntimeError(
-                    f'work lane job already scheduled: {normalized_job_id}')
-
-            owner_queue = self._pending_by_owner.get(owner_key)
-            if owner_queue is None:
-                owner_queue = deque()
-                self._pending_by_owner[owner_key] = owner_queue
-                self._owner_cycle.append(owner_key)
-            if front_of_owner_queue:
-                owner_queue.appendleft(item)
-            else:
-                owner_queue.append(item)
-            self._pending_count += 1
+            res = _rust_bridge.call(
+                'fair_lane_submit',
+                {
+                    'handle': self._handle,
+                    'job_id': normalized_job_id,
+                    'owner_key': owner_tag,
+                    'front_of_owner_queue': front_of_owner_queue,
+                    'queued_at': now,
+                },
+            )
+            if not res['ok']:
+                _observe(record_executor_rejection, self.metric_pool, reason=res['reason'])
+                raise RuntimeError(res['error'])
             self._jobs_by_id[normalized_job_id] = item
-            self._accepted += 1
-            self._peak_pending = max(self._peak_pending, self._pending_count)
-            future.add_done_callback(
-                lambda completed, queued=item: self._forget_cancelled(
-                    queued, completed))
+            future.add_done_callback(lambda completed, jid=normalized_job_id: self._forget_cancelled(jid, completed))
             try:
                 self._ensure_workers_locked()
             except BaseException:
-                # Thread.start() can fail under a host PID/thread ceiling.
-                # Roll the just-admitted item back while this lock still keeps
-                # any successfully started peer from observing it.
-                self._remove_pending_locked(item)
+                _rust_bridge.call('fair_lane_rollback', {'handle': self._handle, 'job_id': normalized_job_id})
                 self._jobs_by_id.pop(normalized_job_id, None)
-                self._accepted = max(0, self._accepted - 1)
                 future.cancel()
-                self._rejected += 1
-                _observe(record_executor_rejection,
-                    self.metric_pool, reason='worker_start_failed')
+                _observe(record_executor_rejection, self.metric_pool, reason='worker_start_failed')
                 self._publish_locked()
                 self._condition.notify_all()
                 raise
@@ -178,53 +132,27 @@ class OwnerFairWorkLane:
         return future
 
     def cancel_task(self, job_id: str) -> bool:
-        """Cancel and remove one job only while it is still pending."""
+        jid = str(job_id or '')
         with self._condition:
-            item = self._jobs_by_id.get(str(job_id or ''))
-            if item is None or item.started:
+            res = _rust_bridge.call('fair_lane_cancel', {'handle': self._handle, 'job_id': jid})
+            if not res['cancelled']:
                 return False
-            if not self._remove_pending_locked(item):
-                return False
-            self._jobs_by_id.pop(item.job_id, None)
-            self._cancelled += 1
+            item = self._jobs_by_id.pop(jid, None)
             self._publish_locked()
             self._condition.notify_all()
-        # Future callbacks are arbitrary caller code. The queue is already
-        # detached, so cancellation cannot race this item into a worker.
-        return item.future.cancel()
+        return item.future.cancel() if item is not None else False
 
     def snapshot(self) -> dict[str, int | float | bool]:
-        """Return resource/fairness counters without identity labels."""
         with self._condition:
-            return {
-                'workers': max(self.max_workers, self._active + self._pending_count),
-                'idleReuseWorkers': self.max_workers,
-                'queueCapacity': self.queue_capacity,
-                'idleSeconds': self.idle_seconds,
-                'active': self._active,
-                'queued': self._pending_count,
-                'queuedOwners': len(self._pending_by_owner),
-                'residentThreads': len(self._threads),
-                'accepted': self._accepted,
-                'rejected': self._rejected,
-                'cancelled': self._cancelled,
-                'retiredThreads': self._retired,
-                'peakQueued': self._peak_pending,
-                'shutdown': self._shutdown,
-            }
+            return _rust_bridge.call('fair_lane_snapshot', {'handle': self._handle, 'resident_threads': len(self._threads)})
 
     def shutdown(self, *, wait: bool = True, cancel_pending: bool = False) -> None:
-        """Reject new work and optionally cancel every still-pending job."""
         cancelled_items: list[_WorkItem] = []
         with self._condition:
-            self._shutdown = True
-            if cancel_pending:
-                pending = tuple(self._jobs_by_id.values())
-                for item in pending:
-                    if item.started or not self._remove_pending_locked(item):
-                        continue
-                    self._jobs_by_id.pop(item.job_id, None)
-                    self._cancelled += 1
+            res = _rust_bridge.call('fair_lane_shutdown', {'handle': self._handle, 'cancel_pending': bool(cancel_pending)})
+            for jid in res['cancelled_ids']:
+                item = self._jobs_by_id.pop(jid, None)
+                if item is not None:
                     cancelled_items.append(item)
             threads = tuple(self._threads)
             self._publish_locked()
@@ -237,56 +165,22 @@ class OwnerFairWorkLane:
                 if thread is not current:
                     thread.join()
 
-    def _remove_pending_locked(self, item: _WorkItem) -> bool:
-        owner_queue = self._pending_by_owner.get(item.owner_key)
-        if owner_queue is None:
-            return False
-        try:
-            owner_queue.remove(item)
-        except ValueError:
-            return False
-        self._pending_count = max(0, self._pending_count - 1)
-        if not owner_queue:
-            self._pending_by_owner.pop(item.owner_key, None)
-            try:
-                self._owner_cycle.remove(item.owner_key)
-            except ValueError:
-                pass
-        return True
-
-    def _forget_cancelled(self, item: _WorkItem, future: Future[Any]) -> None:
+    def _forget_cancelled(self, job_id: str, future: Future[Any]) -> None:
         if not future.cancelled():
             return
         with self._condition:
-            if item.started or item.cancel_notification_claimed:
-                return
-            item.cancel_notification_claimed = True
-            if (self._jobs_by_id.get(item.job_id) is item
-                    and self._remove_pending_locked(item)):
-                self._jobs_by_id.pop(item.job_id, None)
-                self._cancelled += 1
+            res = _rust_bridge.call('fair_lane_forget_cancelled', {'handle': self._handle, 'job_id': job_id})
+            if res['removed']:
+                self._jobs_by_id.pop(job_id, None)
                 self._publish_locked()
                 self._condition.notify_all()
-        # Removed items never reach a worker. Complete the Executor-side
-        # cancellation handshake here, before caller callbacks, so wait()
-        # and as_completed() observe cancellation as terminal.
         future.set_running_or_notify_cancel()
 
-    def _pop_next_locked(self) -> _WorkItem:
-        owner_key = self._owner_cycle.popleft()
-        owner_queue = self._pending_by_owner[owner_key]
-        item = owner_queue.popleft()
-        self._pending_count -= 1
-        if owner_queue:
-            self._owner_cycle.append(owner_key)
-        else:
-            self._pending_by_owner.pop(owner_key, None)
-        return item
-
     def _ensure_workers_locked(self) -> None:
-        if self._shutdown:
+        st = self._state()
+        if st['shutdown']:
             return
-        desired = self._active + self._pending_count
+        desired = int(st['desired_workers'])
         while len(self._threads) < desired:
             self._thread_serial += 1
             thread = threading.Thread(
@@ -307,37 +201,41 @@ class OwnerFairWorkLane:
         try:
             while True:
                 with self._condition:
-                    while self._pending_count == 0:
-                        # max_workers limits idle reuse, never live execution.
-                        if len(self._threads) - self._active > self.max_workers:
+                    while True:
+                        st = self._state()
+                        if st['pending_count'] > 0:
+                            break
+                        if st['should_retire_idle']:
                             retired_for_idle = True
                             return
-                        if self._shutdown:
+                        if st['shutdown']:
                             return
                         if self.idle_seconds <= 0:
                             self._condition.wait()
                             continue
                         notified = self._condition.wait(self.idle_seconds)
-                        if self._pending_count == 0 and not notified:
+                        if self._state()['pending_count'] == 0 and not notified:
                             retired_for_idle = True
                             return
-                    item = self._pop_next_locked()
+                    popped = _rust_bridge.call('fair_lane_pop_next', {'handle': self._handle})
+                    raw_jid = popped['job_id']
+                    if not isinstance(raw_jid, str):
+                        continue
+                    jid = raw_jid
+                    item = self._jobs_by_id.get(jid)
+                    if item is None:
+                        continue
                     if not item.future.set_running_or_notify_cancel():
-                        item.cancel_notification_claimed = True
-                        self._jobs_by_id.pop(item.job_id, None)
-                        self._cancelled += 1
+                        _rust_bridge.call('fair_lane_mark_started', {'handle': self._handle, 'job_id': jid, 'accepted': False})
+                        self._jobs_by_id.pop(jid, None)
                         self._publish_locked()
                         item = None
                         continue
-                    item.started = True
-                    self._running_ids.add(item.job_id)
-                    self._active += 1
+                    _rust_bridge.call('fair_lane_mark_started', {'handle': self._handle, 'job_id': jid, 'accepted': True})
+                    self._running_ids.add(jid)
                     self._publish_locked()
 
-                _observe(observe_executor_queue_wait,
-                    self.metric_pool,
-                    time.monotonic() - item.queued_at,
-                )
+                _observe(observe_executor_queue_wait, self.metric_pool, time.monotonic() - item.queued_at)
                 result = None
                 try:
                     result = item.function()
@@ -349,35 +247,33 @@ class OwnerFairWorkLane:
                     with self._condition:
                         self._running_ids.discard(item.job_id)
                         self._jobs_by_id.pop(item.job_id, None)
-                        self._active = max(0, self._active - 1)
+                        _rust_bridge.call('fair_lane_mark_finished', {'handle': self._handle, 'job_id': item.job_id})
                         self._ensure_workers_locked()
                         self._publish_locked()
                         self._condition.notify_all()
-                    # Reusable idle carriers must not retain the previous
-                    # source closure, Future, output or callback cycle.
                     item = None
                     result = None
         finally:
             with self._condition:
                 self._threads.discard(current)
                 if retired_for_idle:
-                    self._retired += 1
+                    _rust_bridge.call('fair_lane_record_retirement', {'handle': self._handle})
                     _observe(record_executor_idle_retirement, self.metric_pool, 1)
-                if not self._shutdown:
+                if not self._state()['shutdown']:
                     self._ensure_workers_locked()
                 self._publish_locked()
                 self._condition.notify_all()
 
     def _publish_locked(self) -> None:
-        _observe(publish_executor_state,
+        pub = self._state()['publish']
+        _observe(
+            publish_executor_state,
             self.metric_pool,
-            workers=max(self.max_workers, self._active + self._pending_count),
-            queued=self._pending_count,
-            active=self._active,
-            resident_threads=len(self._threads),
+            workers=pub['workers'],
+            queued=pub['queued'],
+            active=pub['active'],
+            resident_threads=pub['resident_threads'],
         )
 
 
-__all__ = [
-    'OwnerFairWorkLane',
-]
+__all__ = ['OwnerFairWorkLane']

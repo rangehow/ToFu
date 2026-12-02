@@ -67,6 +67,40 @@ def test_slow_boot_stays_owned_then_reloads(frontend_visual_page):
     assert page.url.startswith('http://127.0.0.1:')
 
 
+def test_measured_profile_eases_progress_inside_a_slow_phase(frontend_visual_page):
+    """The bar advances on its previous-boot budget while the server still
+    reports one long phase, instead of jumping only when that phase ends."""
+    page = frontend_visual_page
+    profile = {'phase_total': 9, 'boot_to_ready_s': 12.0, 'phases': [
+        {'index': 1, 'key': 'frontend_assets', 'duration_s': 0.1},
+        {'index': 2, 'key': 'storage_boundary', 'duration_s': 0.1},
+        {'index': 3, 'key': 'storage_authority_sql', 'duration_s': 10.0},
+        {'index': 4, 'key': 'model_routing', 'duration_s': 0.1},
+        {'index': 5, 'key': 'storage_recovery', 'duration_s': 0.1},
+        {'index': 6, 'key': 'critical_imports', 'duration_s': 0.1},
+        {'index': 7, 'key': 'background_workers', 'duration_s': 0.1},
+        {'index': 8, 'key': 'optional_services', 'duration_s': 0.1},
+        {'index': 9, 'key': 'readiness', 'duration_s': 1.3},
+    ]}
+    payload = {'ok': True, 'bootId': 'old', 'boot': {'status': 'ready'},
+               'bootProfile': profile}
+    page.route('**/api/health', lambda route: route.fulfill(json=payload))
+    mount_restart(page)
+    page.evaluate('restartServer()')
+    payload.update(bootId='new', boot={'status': 'running', 'phaseTotal': 9,
+        'currentPhase': {'index': 3, 'key': 'storage_authority_sql',
+                         'label': 'Storage sidecar configuration'}})
+    page.wait_for_function(
+        "document.getElementById('updRestartPhase').textContent.includes('Storage sidecar configuration')")
+    first = int(page.locator('#updRestartPct').inner_text().rstrip('%'))
+    page.evaluate('clockAdvance += 5000')
+    page.wait_for_function(
+        f"parseInt(document.getElementById('updRestartPct').textContent) > {first}")
+    eased = int(page.locator('#updRestartPct').inner_text().rstrip('%'))
+    assert first < eased < 96
+    page.evaluate('_restartStopTimers(); cancelAnimationFrame(_restartRaf)')
+
+
 def test_failed_boot_retries_phase_without_another_restart(frontend_visual_page):
     page = frontend_visual_page
     payload = {'ok':True,'bootId':'existing','boot':{'status':'running','phaseTotal':9,
@@ -110,9 +144,11 @@ def test_missing_replacement_waits_without_claiming_readiness(frontend_visual_pa
     page.evaluate('restartServer()')
     offline = True
     page.evaluate('clockAdvance = 3254000')
-    page.wait_for_function("document.getElementById('updRestartPhase').textContent.includes('update.phase.bind')")
+    page.wait_for_function("document.getElementById('updRestartPhase').textContent.includes('Binding the port')")
     assert 'update.phase.readiness' not in page.locator('#updRestartCard').inner_text()
-    assert page.locator('#updRestartPct').inner_text() == '20%'
+    # The bind band may ease, but it must never claim a later boot phase.
+    pct = int(page.locator('#updRestartPct').inner_text().rstrip('%'))
+    assert 20 <= pct < 50
     assert page.locator('#updateRestartNowBtn').is_disabled()
     page.locator('#updRestartCard').screenshot(path='/tmp/tofu-restart-no-listener.png')
     assert page.evaluate('restartPosts') == 1

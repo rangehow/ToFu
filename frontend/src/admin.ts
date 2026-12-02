@@ -2,6 +2,7 @@ import { installActionRegistry, type ActionCallable } from './action-registry';
 import { apiTransport } from './api/transport';
 import { setLanguage, t } from './i18n';
 import * as relayAdmin from './admin/relay-admin.js';
+import { mountStudioAdminConsole } from './admin/studio-console';
 
 const adminActions = relayAdmin as unknown as Record<string, unknown>;
 
@@ -29,6 +30,12 @@ async function start(): Promise<void> {
     });
   }
   await relayAdmin.bootAdmin();
+  const studioHost = document.getElementById('studioOwnerConsole');
+  if (studioHost) {
+    const consoleCtrl = mountStudioAdminConsole(studioHost);
+    const ok = await consoleCtrl.refresh();
+    studioHost.style.display = ok ? '' : 'none';
+  }
   window.dispatchEvent(new CustomEvent('tofu:app-ready', {
     detail: { version: 3, entry: 'admin' },
   }));

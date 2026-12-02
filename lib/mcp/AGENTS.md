@@ -7,7 +7,10 @@ capability discovery, and normalized tool/resource results. Tool visibility and
 execution policy remain in `lib/tools/` and the task gateway.
 
 Configuration lives in `config.py` under explicit owner files. `client/_state.py`
-owns the lifecycle-bound owner bridge registry; only bootstrap may migrate legacy shared
+owns the lifecycle-bound owner bridge registry, backed solely by the Rust
+`tofu-mcp-host` binary (`packages/tofu-mcp`, bound via `rust_host.py`;
+`local_bridge()` fails closed with `RustHostError` if no binary is installed —
+there is no Python fallback bridge); only bootstrap may migrate legacy shared
 configuration. `project_names.py` owns the bounded owner-scoped presentation cache;
 its contract is in `docs/modules/tools_execution.md`. `HandlerResolver` owns dynamic dispatch; do not patch global lookup.
 `bridge_relay.py` makes the execution host the only MCP owner of the execution

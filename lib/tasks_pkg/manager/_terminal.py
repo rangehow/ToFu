@@ -16,6 +16,7 @@ from typing import Any
 from lib.agent_core.events import EventType, build_event
 from lib.error_envelope import make_envelope, normalize_envelope
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 _TERMINAL_STATUSES = frozenset({'done', 'error', 'aborted', 'interrupted'})
@@ -149,36 +150,46 @@ def stamp_chat_task_terminal(
     finish_reason: str,
     flow_reason: str = '',
 ) -> bool:
-    """Atomically stamp terminal facts without allowing terminal rewrites.
-
-    Returns ``True`` only for the first terminal transition. Repeating the
-    same transition merely heals missing timestamp/phase fields; attempting
-    to replace one terminal outcome with another is rejected unchanged.
-    """
+    """Atomically stamp terminal facts without allowing terminal rewrites."""
     current = str(task.get('status') or '')
-    stamped = bool(task.get('_chat_terminal_stamped'))
-    if current in _TERMINAL_STATUSES and current != status:
-        logger.warning(
-            '[Task %s] rejected terminal rewrite %s -> %s',
-            (task.get('id') or '?'), current, status,
-        )
-        return False
-    first = not stamped
-    if stamped and task.get('finishReason') not in (None, '', finish_reason):
-        logger.warning(
-            '[Task %s] rejected finish-reason rewrite %s -> %s',
-            (task.get('id') or '?'), task.get('finishReason'), finish_reason,
-        )
+    existing_fr = task.get('finishReason')
+    verdict = _rust_bridge.call(
+        'manager.evaluate_terminal_stamp',
+        {
+            'current_status': current,
+            'already_stamped': bool(task.get('_chat_terminal_stamped')),
+            'existing_finish_reason': (
+                str(existing_fr) if existing_fr not in (None, '') else None
+            ),
+            'target_status': str(status or ''),
+            'target_finish_reason': str(finish_reason or ''),
+            'flow_reason': str(flow_reason or ''),
+            'has_flow_mode': bool(task.get('flow_mode')),
+            'has_flow_phase_key': '_flow_phase' in task,
+        },
+        sanitize=True,
+    )
+    if not verdict.get('accepted'):
+        if verdict.get('rejectKind') == 'status_rewrite':
+            logger.warning(
+                '[Task %s] rejected terminal rewrite %s -> %s',
+                (task.get('id') or '?'), current, status,
+            )
+        else:
+            logger.warning(
+                '[Task %s] rejected finish-reason rewrite %s -> %s',
+                (task.get('id') or '?'), existing_fr, finish_reason,
+            )
         return False
     task['status'] = status
     task['finishReason'] = finish_reason
     task['_chat_terminal_stamped'] = True
     if not task.get('finished_at'):
         task['finished_at'] = time.time()
-    if flow_reason or task.get('flow_mode') or '_flow_phase' in task:
+    if verdict.get('setFlow'):
         task['_flow_phase'] = 'done'
-        task['_flow_stop_reason'] = flow_reason or finish_reason
-    return first
+        task['_flow_stop_reason'] = verdict['flowStopReason']
+    return bool(verdict.get('first'))
 
 
 def _publish_terminal_projections(
@@ -349,12 +360,6 @@ def reject_unstarted_chat_task(
     if session is not None:
         session.settle(ExecutionPhase.FAILED, cause=cause)
 
-    # ``finalize_chat_task_error`` deliberately treats persistence as
-    # best-effort for an already-running worker. Pre-spawn rejection is
-    # stricter: removing the registry record is safe only after Turn settlement
-    # and the terminal task-result row acknowledge. Otherwise retain the
-    # terminal task in memory so maintenance can retry instead of exposing a
-    # durable ``pending`` orphan after restart.
     task['_terminalPersistencePending'] = True
     from lib.tasks_pkg.manager._persist import persist_task_result
     persisted = False

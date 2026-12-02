@@ -18,8 +18,8 @@ Run:
 
 import json
 import os
+import subprocess
 import sys
-from unittest import mock
 
 import pytest
 
@@ -27,6 +27,19 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 sys.path.insert(0, _REPO_ROOT)
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _use_built_node(monkeypatch):
+    from lib.desktop_wire import node_protocol
+    from tests.support.tofu_node import node_binary as built_node_binary
+
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
 
 
 # ══════════════════════════════════════════════════════════
@@ -81,73 +94,70 @@ def test_merge_ignores_junk_existing_entries():
 
 
 # ══════════════════════════════════════════════════════════
-#  2. main() wiring + persistence (the load-bearing half)
+#  2. Rust tofu-node CLI wiring + persistence (the load-bearing half)
 # ══════════════════════════════════════════════════════════
 
-def _run_main(argv, cfg_path, monkeypatch):
-    """Invoke main() with run_agent stubbed out; returns the captured call."""
-    import lib.desktop_agent._run as ar
-    monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(cfg_path))
-    captured = {}
+def _run_node_cli(argv, cfg_path):
+    """Run the real Rust ``tofu-node`` CLI against an isolated config file."""
+    from tests.support.tofu_node import node_command
 
-    def _fake_run_agent(server, permissions, poll_interval=1.0,
-                        bridge_secret='', stop_event=None):
-        captured['server'] = server
-        captured['permissions'] = permissions
-
-    monkeypatch.setattr(ar, 'run_agent', _fake_run_agent)
-    ar.main([*argv, '--bridge-token', 'test-device-credential'])
-    return captured
+    env = dict(os.environ, TOFU_DESKTOP_CONFIG=str(cfg_path))
+    return subprocess.run(
+        node_command(*argv),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
-def test_main_persists_roots_to_config(tmp_path, monkeypatch):
+def test_main_persists_roots_to_config(tmp_path):
     cfg = tmp_path / 'agent.json'
     root = tmp_path / 'app'
     root.mkdir()
-    _run_main(['--server', 'http://x', '--root', f'app={root}'],
-              cfg, monkeypatch)
+    _run_node_cli(['--root', f'app={root}'], cfg)
     data = json.loads(cfg.read_text(encoding='utf-8'))
     assert data['share_roots'] == [{'name': 'app', 'path': str(root)}]
 
 
-def test_main_roots_survive_restart_without_flag(tmp_path, monkeypatch):
-    """PERSISTENCE proof — declare once, restart flagless, roots still there.
-    Goes RED the moment the save_config call is dropped (NEUTER-equivalent)."""
+def test_main_roots_survive_restart_without_flag(tmp_path):
+    """PERSISTENCE proof — declare once, restart flagless, roots still there."""
     cfg = tmp_path / 'agent.json'
     root = tmp_path / 'app'
     root.mkdir()
-    _run_main(['--server', 'http://x', '--root', f'app={root}'],
-              cfg, monkeypatch)
-    _run_main(['--server', 'http://x'], cfg, monkeypatch)  # no --root
+    _run_node_cli(['--root', f'app={root}'], cfg)
+    _run_node_cli([], cfg)  # no --root
     data = json.loads(cfg.read_text(encoding='utf-8'))
     assert data['share_roots'] == [{'name': 'app', 'path': str(root)}]
 
 
-def test_main_second_declaration_updates_not_duplicates(tmp_path, monkeypatch):
+def test_main_second_declaration_updates_not_duplicates(tmp_path):
     cfg = tmp_path / 'agent.json'
-    _run_main(['--server', 'http://x', '--root', 'app=/old'],
-              cfg, monkeypatch)
-    _run_main(['--server', 'http://x', '--root', 'app=/new'],
-              cfg, monkeypatch)
+    _run_node_cli(['--root', 'app=/old'], cfg)
+    _run_node_cli(['--root', 'app=/new'], cfg)
     data = json.loads(cfg.read_text(encoding='utf-8'))
     assert data['share_roots'] == [{'name': 'app', 'path': '/new'}]
 
 
-def test_main_malformed_root_exits_with_usage_error(tmp_path, monkeypatch):
-    import lib.desktop_agent._run as ar
-    monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
-    monkeypatch.setattr(ar, 'run_agent', lambda *a, **k: None)
-    with pytest.raises(SystemExit) as ei:
-        ar.main(['--server', 'http://x', '--root', 'garbage'])
-    assert ei.value.code == 2  # argparse usage error
+def test_main_malformed_root_exits_with_usage_error(tmp_path):
+    cfg = tmp_path / 'agent.json'
+    proc = _run_node_cli(['--root', 'garbage'], cfg)
+    assert proc.returncode == 2
     # Nothing may be persisted on a rejected declaration.
-    assert not (tmp_path / 'agent.json').exists()
+    assert not cfg.exists()
 
 
-def test_main_run_agent_still_called_and_perms_flow(tmp_path, monkeypatch):
-    captured = _run_main(['--server', 'http://x', '--allow-write',
-                          '--root', 'app=/tmp/anywhere'],
-                         tmp_path / 'agent.json', monkeypatch)
-    assert captured['server'] == 'http://x'
-    assert captured['permissions']['allow_write'] is True
-    assert captured['permissions']['allow_exec'] is False
+def test_main_run_agent_still_called_and_perms_flow(tmp_path):
+    from tests.support.tofu_node import LoopbackNode
+
+    root = tmp_path / 'app'
+    root.mkdir()
+    with LoopbackNode(
+        tmp_path,
+        flags=('--allow-write', '--root', f'app={root}'),
+    ) as node:
+        assert node.polls
+        agent = node.polls[-1]['agent']
+        assert agent['capabilities']['write'] is True
+        assert agent['capabilities']['exec'] is False
+        assert agent['share_roots'] == [{'name': 'app', 'path': str(root)}]

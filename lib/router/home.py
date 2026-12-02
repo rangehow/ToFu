@@ -29,6 +29,7 @@ import stat
 import subprocess
 import tempfile
 
+from lib.channels._rust_bridge import call as _rust
 from lib.conversations.project_identity import normalize_project_path
 from lib.identity import require_user_id
 from lib.log import get_logger
@@ -36,46 +37,20 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 
 ROUTER_HOME_DIRECTORY = 'router'
-_README = '''# Global Router home
-
-Tofu created this repository for one owner's Global Router (docs/ROUTER.md).
-Workers that the router delegates for non-project work, such as summaries,
-drafts and investigations, run in isolated worktrees of this repository, and
-their reviewed results are published here. Projects keep their own
-repositories; the router reaches them through their Project Routers.
-
-Do not store credentials here.
-
-## Owner resource registry
-
-`RESOURCES.md` is the owner-wide registry of GPUs, queues, keys and storage
-the owner can lend a project (docs/ROUTER.md R13). Leads read it through
-`list_project_leads`; a Router-home Worker reviews and publishes each update.
-It names resources and how to obtain them — never a secret value.
-'''
-_GITIGNORE = '''# Tofu Global Router home. Runtime, dependency and cache trees are never versioned.
-.tofu*/
-node_modules/
-__pycache__/
-.venv/
-'''
 
 
-_RESOURCES = '''# Owner resource registry
+def _seeds() -> dict[str, str]:
+    return _rust('router.misc.home.seeds', {})
 
-GPUs, queues, keys and storage the owner can lend a project. Leads read this
-file through `list_project_leads` (R13); a Router-home Worker reviews and
-publishes every update, including this seed. **Never store a secret here** —
-name the resource and how to obtain it, never its value.
 
-Every row names its source, when it was read and how. Re-read a source before
-planning work: capacity and authorization change without notice, and a dated
-observation is not a grant.
+_SEED_ATTRS = {'_README': 'readme', '_GITIGNORE': 'gitignore', '_RESOURCES': 'resources'}
 
-No resources are recorded yet. To add one, delegate a Router-home Worker: it
-edits this file with the resource, its source and read date, and how to
-obtain it, and its reviewed publication lands here.
-'''
+
+def __getattr__(name: str):
+    key = _SEED_ATTRS.get(name)
+    if key is not None:
+        return _seeds()[key]
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 class RouterHomeUnavailable(RuntimeError):
@@ -146,7 +121,7 @@ def _resources_seed() -> str:
         seed = directory / 'RESOURCES.md'
         if seed.is_file():
             return seed.read_text(encoding='utf-8')
-    return _RESOURCES
+    return _seeds()['resources']
 
 
 def _hope_queue_policy_seed() -> str:
@@ -219,8 +194,9 @@ def router_home_path(user_id: int) -> str:
     # concurrent `git init` runs race on template and config lock files.
     from lib.integration_control import _repo_lock
     with _repo_lock(home):
-        _write_once(os.path.join(home, 'README.md'), _README)
-        _write_once(os.path.join(home, '.gitignore'), _GITIGNORE)
+        seeds = _seeds()
+        _write_once(os.path.join(home, 'README.md'), seeds['readme'])
+        _write_once(os.path.join(home, '.gitignore'), seeds['gitignore'])
         _seed_owner_files(home)
         if not os.path.lexists(os.path.join(home, '.git')):
             initialized = _git(home, 'init', '-q')

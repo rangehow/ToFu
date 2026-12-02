@@ -30,6 +30,8 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
+from lib.project_mod import _rust_bridge
+
 _BOUND_COMMANDS = frozenset({'cleanup', 'new', 'restore', 'save', 'use'})
 
 
@@ -69,56 +71,38 @@ def _parser() -> argparse.ArgumentParser:
 
     commands.add_parser('list', help='show divergence and uncommitted files')
     commands.add_parser('queue', help='show durable landing intents')
+    green = commands.add_parser(
+        'green', help='show or advance asynchronous Green Spine verification status')
+    green.add_argument('--run', action='store_true',
+                       help='run one synchronous Green Spine verification pass now')
+    green.add_argument('--audit-worktrees', action='store_true',
+                       help='audit registered Git worktrees via native tofu-land')
+    green.add_argument('--prune-orphans', action='store_true',
+                       help='prune only provably safe missing/merged orphan worktrees')
+    green.add_argument('--json', action='store_true',
+                       help='print the full report as JSON')
     commands.add_parser('prepare-spare', help='prepare the next lane checkout')
     return parser
 
 
 def _format_lanes(rows: list[dict[str, Any]], bound: str = '') -> list[str]:
-    if not rows:
-        return ['no lanes']
-    lines = []
-    for row in rows:
-        checkout = row['checkout'] or (
-            f"(saved only; lane.py restore {row['branch']})")
-        landing = f" landing={row['landing']}" if row.get('landing') else ''
-        lines.append(
-            f"{'*' if bound and row['checkout'] == bound else ' '}"
-            f"{row['branch']}  ahead={row['ahead']} behind={row['behind']} "
-            f"uncommitted={row['uncommitted']} "
-            f"saved={row['savedWork'] or '-'}{landing}  {checkout}")
-    return lines
+    return _rust_bridge.call('lane_format_lanes', {'rows': list(rows), 'bound': bound})
 
 
 def _format_cleanup(result: dict[str, Any]) -> list[str]:
-    if result.get('busy'):
-        return ['lane cleanup: another sweep is running; nothing changed']
-    dry = bool(result.get('dryRun'))
-    lines = []
-    for item in result.get('cleaned') or ():
-        action = item.get('outcome') or 'cleaned'
-        lines.append(f"{'would clean' if dry else 'cleaned'} {item['branch']}: {action}")
-    for item in result.get('saved') or ():
-        where = item.get('checkout') or 'saved ref only'
-        kept = '; checkout kept' if item.get('kept') else ''
-        lines.append(
-            f"{'would save' if dry else 'saved'} {item['branch']} at "
-            f"{item.get('wip') or '?'} ({where}){kept}; restore with "
-            f"`lane.py restore {item['branch']}`")
-    for item in result.get('kept') or ():
-        extra = f" ({item['ahead']} ahead)" if item.get('ahead') else ''
-        lines.append(f"kept {item['branch']}: {item.get('reason')}{extra}")
-    return lines or ['lane cleanup: nothing to clean']
+    return _rust_bridge.call('lane_format_cleanup', {'result': result})
 
 
 def _conversation(environ: Mapping[str, str]) -> str:
-    return str(environ.get('TOFU_CONV_ID') or environ.get('TOFU_CONVERSATION_ID') or '')
+    return _rust_bridge.call('lane_cli_env_ids', {
+        'environ': {k: environ[k] for k in ('TOFU_CONV_ID', 'TOFU_CONVERSATION_ID') if k in environ},
+    })['conversation']
 
 
 def _user(environ: Mapping[str, str]) -> int:
-    try:
-        return max(0, int(environ.get('TOFU_USER_ID') or 0))
-    except (TypeError, ValueError):
-        return 0
+    return int(_rust_bridge.call('lane_cli_env_ids', {
+        'environ': {'TOFU_USER_ID': environ['TOFU_USER_ID']} if 'TOFU_USER_ID' in environ else {},
+    }, sanitize=True)['user_id'])
 
 
 def _bind(cwd: Path, checkout: Path, branch: str,
@@ -274,13 +258,20 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
     if args.command == 'queue':
         from lib.project_mod import merge_queue
         rows = merge_queue.queue_summary(cwd)
-        if not rows:
-            print('merge queue: empty')
-            return 0
-        for row in rows:
-            detail = (', '.join(row.get('paths') or ()) or row.get('error')
-                      or row.get('reason') or '-')
-            print(f"{row['state']:10} {row['branch']}  owner={row['owner'] or '-'}  {detail}")
+        for line in _rust_bridge.call('lane_format_queue', {'rows': rows}):
+            print(line)
+        return 0
+    if args.command == 'green':
+        from lib.project_mod import green_spine
+        audit = bool(args.audit_worktrees or args.prune_orphans)
+        payload = (green_spine.worktree_audit(cwd, prune=bool(args.prune_orphans)) if audit
+                   else (green_spine.run_once(cwd) if args.run else green_spine.status(cwd)))
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        else:
+            print(_rust_bridge.call('lane_cli_format_green', {
+                'payload': payload, 'audit_mode': audit, 'run_mode': bool(args.run),
+            }, sanitize=True))
         return 0
     if args.command == 'prepare-spare':
         print(lanes.prepare_spare(cwd))
@@ -291,7 +282,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
 def main(argv: list[str] | None = None, *, cwd: Any = None,
          environ: Mapping[str, str] | None = None) -> int:
     """Run one lane command; return 0 on success, 1 on a typed lane refusal."""
-    from lib.project_mod import lanes, merge_queue
+    from lib.project_mod import green_spine, lanes, merge_queue
 
     args = _parser().parse_args(argv)
     here = Path(cwd) if cwd is not None else Path.cwd()
@@ -302,7 +293,7 @@ def main(argv: list[str] | None = None, *, cwd: Any = None,
             if bound is not None:
                 raise lanes.BoundWorktreeError(bound)
         return _dispatch(args, here, lanes, env)
-    except (lanes.LaneError, merge_queue.MergeQueueError, OSError) as error:
+    except (lanes.LaneError, merge_queue.MergeQueueError, green_spine.GreenSpineError, OSError) as error:
         print(f'lane: {error}', file=sys.stderr)
         return 1
 

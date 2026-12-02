@@ -20,6 +20,7 @@ from pathlib import Path
 
 from lib.identity import PrincipalContext
 from lib.agent_core.model_context_revision import model_context_revision
+from . import _rust_bridge
 from .repository import CONTRACT, ProjectDispatchError, _validate_schema
 
 from lib.log import get_logger
@@ -87,25 +88,40 @@ def admit_worker_model(owner: int, model: str, *, tenant_id: str | None = None,
     return model
 
 
-def resolve_worker_model(repository, task, *, fallback='') -> str:
+def resolve_worker_model(repository, task, *, fallback='', tier='standard', role='worker') -> str:
     """Read the owned Coordinator selection at grant admission, not its running config.
 
-    A Worker override wins over the Coordinator's session override and composer
-    model. The grant records a logical model only, not the Coordinator's route.
+    Owner-configured role/tier overrides win in priority order:
+      - ``role == 'reviewer'``: ``reviewerModel`` → ``workerModel`` → Coordinator model
+      - ``tier == 'fast'``: ``fastWorkerModel`` → ``workerModel`` → Coordinator model
+      - default (``tier == 'standard'``): ``workerModel`` → Coordinator model
+    The grant records a logical model only, not the Coordinator's route. Models
+    never supply arbitrary model IDs; every tier resolves strictly from the
+    owner's route-admitted settings.
     """
-    from collections.abc import Mapping
-    from lib.conversations.project_coordination import WORKER_MODEL_SETTING
+    from lib.conversations.project_coordination import (
+        FAST_WORKER_MODEL_SETTING, REVIEWER_MODEL_SETTING, WORKER_MODEL_SETTING,
+    )
     from lib.conversations.session_model import SETTING
     from lib.tasks_pkg.coordinator_policy import coordinator_scope
     scope = coordinator_scope(task)
     if scope:
         settings = repository._conversation(scope['conversation_id'])
-        ref = settings.get('modelRef')
-        candidates = (settings.get(WORKER_MODEL_SETTING), settings.get(SETTING),
-                      ref.get('model_id') if isinstance(ref, Mapping) else None, settings.get('model'))
-        for model in candidates:
-            if isinstance(model, str) and model.strip():
-                return model.strip()
+        chosen = _rust_bridge.call(
+            'pd_del_resolve_model_candidates',
+            {
+                'settings': settings,
+                'tier': tier,
+                'role': role,
+                'worker_key': WORKER_MODEL_SETTING,
+                'fast_key': FAST_WORKER_MODEL_SETTING,
+                'reviewer_key': REVIEWER_MODEL_SETTING,
+                'session_key': SETTING,
+            },
+            sanitize=True,
+        )
+        if chosen:
+            return chosen
     model = owner_default_model(repository.owner) or fallback
     if not model:
         raise PermissionError('No Worker model: select a Coordinator model, configure its Worker model, '
@@ -133,7 +149,25 @@ def request_delegation(repository, task):
     return shared, prior
 
 
-def issued_worker_policy(repository, task, *, recorded=None):
+def allowed_worker_models(repository, task, *, fallback='', recorded=None,
+                          allow_tiers: bool = True) -> frozenset[str]:
+    """The set of owner-authorized Worker models for a Coordinator delegation.
+
+    Exact command replay allows only the originally recorded model. Fresh
+    delegations allow the standard Worker model plus owner-configured tier/role
+    models (``fastWorkerModel``, ``reviewerModel``); rework (``allow_tiers=False``)
+    restricts to the standard Worker model so failed fast-tier work escalates.
+    """
+    if recorded is not None:
+        return frozenset({recorded['model']})
+    models = {resolve_worker_model(repository, task, fallback=fallback, tier='standard')}
+    if allow_tiers:
+        models.add(resolve_worker_model(repository, task, fallback=fallback, tier='fast'))
+        models.add(resolve_worker_model(repository, task, fallback=fallback, role='reviewer'))
+    return frozenset(models)
+
+
+def issued_worker_policy(repository, task, *, recorded=None, tier='standard', role='worker'):
     """Resumed human attempts retain the first worker capability ceiling.
 
     The Workers' model is the owner's current choice: after a provider refusal
@@ -144,30 +178,22 @@ def issued_worker_policy(repository, task, *, recorded=None):
     if prior is None:
         issued = task['_coordinatorWorkerPolicy']
         model = recorded['model'] if recorded is not None else resolve_worker_model(
-            repository, task, fallback=issued.model or '')
+            repository, task, fallback=issued.model or '', tier=tier, role=role)
         return replace(issued, model=model)
-    request = prior['request']; policy = request['delegation']['policy']
-    controls = policy.get('continuation') or {}
-    servers = tuple(controls.get('workerMcpServers', request['profile'].get('mcpServers', ())))
-    # The Workers' model is the owner's current setting, not a replay of the
-    # value this request's earlier delegation pinned (the owner may have changed
-    # it after a provider refusal). Without a Coordinator scope there is no
-    # setting to resolve and the issued model stands.
+    p = _rust_bridge.call('pd_del_extract_prior_policy', {'prior': prior}, sanitize=True)
     model = recorded['model'] if recorded is not None else resolve_worker_model(
-        repository, task, fallback=request['model'])
-    # The first Worker's request records the Workers' model; continuation
-    # controls record the Coordinator's own model.
-    return CoordinatorWorkerPolicy(tuple(controls.get('workerTools', request['profile']['tools'])),
-        model, deepcopy(policy['config']), tuple(controls.get('tools', ())),
-        controls.get('model', request['model']), servers)
+        repository, task, fallback=p['fallback_model'], tier=tier, role=role)
+    return CoordinatorWorkerPolicy(
+        tuple(p['tools']), model, p['config'], tuple(p['coordinator_tools']),
+        p['coordinator_model'], tuple(p['mcp_servers']))
 
 
 def worker_profile(issued: CoordinatorWorkerPolicy) -> dict:
     """The ``project`` profile a Worker of this issued policy is granted."""
-    profile = {'mode': 'project', 'tools': list(issued.tools), 'readPaths': ['.'], 'writePaths': ['.']}
-    if issued.mcp_servers:
-        profile['mcpServers'] = list(issued.mcp_servers)
-    return profile
+    return _rust_bridge.call(
+        'pd_del_worker_profile',
+        {'tools': list(issued.tools), 'mcp_servers': list(issued.mcp_servers)},
+    )
 
 
 def worker_control(repository, task, row, *, session=False):
@@ -186,26 +212,33 @@ def worker_control(repository, task, row, *, session=False):
     principal, source, _ = source_for_task(repository, task, delegated=True)
     from .continuation import original_delegation, current_continuation
     origin = original_delegation(task, {}, repository=repository)
-    request = row['request']; delegation = request.get('delegation') or {}
-    if (request['coordinatorId'] != source['conversationId'] or request['profile']['mode'] != 'project'
-            or row['grant']['owner'] != repository.owner or row['grant']['tenant'] != principal.tenant_id):
-        raise PermissionError('Worker belongs to another Coordinator or owner')
+    needs_steer = _rust_bridge.call('pd_del_check_worker_control', {
+        'row': row, 'source': source, 'origin': origin, 'owner': repository.owner,
+        'tenant_id': principal.tenant_id, 'session': bool(session),
+        'is_continuation': current_continuation(task, require_account=True) is not None,
+    }, sanitize=True)
     repository.validate_grant_binding(row)
-    if not session and current_continuation(task, require_account=True) is not None and (
-            delegation.get('attemptId') != origin['attemptId'] or delegation.get('taskId') != origin['taskId']
-            or request['authorizationSource'] != source) and 'ownerDelegation' not in source and _steered_owner_source(
-                repository, task, {'conversationId': source['conversationId'], 'turnId': task.get('_turnId')}) is None:
+    if needs_steer and _steered_owner_source(
+            repository, task, {'conversationId': source['conversationId'], 'turnId': task.get('_turnId')}) is None:
         raise PermissionError('Automatic continuation may control only its original request workers')
     return origin
 
 
 def coordinator_control_record(task, scope, action, *, delegated=False, **target):
     """The ``coordinator_session_control`` audit fields of one Coordinator control call."""
-    return {'user_id': scope.get('user_id'), 'project_path': scope.get('project_path'),
-            'coordinator_conversation_id': scope.get('conversation_id'), 'coordinator_task_id': task.get('id'),
-            'coordinator_turn_id': task.get('_turnId'),
+    return _rust_bridge.call(
+        'pd_del_control_record',
+        {
+            'task_id': task.get('id'),
+            'turn_id': task.get('_turnId'),
             'principal_kind': (task.get('_principalContext') or {}).get('kind'),
-            'delegated': delegated, 'action': action, **target}
+            'scope': dict(scope),
+            'action': action,
+            'delegated': bool(delegated),
+            'target': target,
+        },
+        sanitize=True,
+    )
 
 
 def audited_coordinator_control(record, act, accepted=lambda result: {}):
@@ -225,46 +258,39 @@ def audited_coordinator_control(record, act, accepted=lambda result: {}):
 
 
 def capture_worker_policy(task, config, catalog, model, *, worker_model=None, enabled_mcp_servers=()):
-    """Called before the Coordinator's own planning-only tool projection.
-
-    ``model`` is the Coordinator's own model. ``worker_model`` pins the Workers'
-    model; omitted, the first delegation resolves it with resolve_worker_model.
-    ``enabled_mcp_servers`` are the servers the owner enabled for this Turn's
-    assembly; with the servers of the catalog's MCP tools they are the servers
-    the Workers are granted, connected yet or not.
-    """
+    """Called before the Coordinator's own planning-only tool projection."""
     from .continuation import current_continuation
     continuation = current_continuation(task)
     if continuation is not None:
         policy = continuation['request']['delegation']['policy']
         controls = policy['continuation']
-        # Grants issued before separate Worker models recorded one shared model.
         task['_coordinatorWorkerPolicy'] = CoordinatorWorkerPolicy(
             tuple(controls['workerTools']), controls.get('workerModel', controls['model']),
             deepcopy(policy['config']), tuple(controls['tools']), controls['model'],
             tuple(controls.get('workerMcpServers', ())))
         return
-    denied = set(CONTRACT['workerDeniedTools'])
-    # A Worker has the capabilities of an ordinary conversation of this human:
-    # the gateway's program action is admitted like any other tool, and its
-    # tool settings are the human's own, not the Coordinator role's.
-    names = tuple(sorted({'search_tools', 'execute', 'execute_tools', 'execute_program'} | {
-        item['function']['name'] for item in catalog if item['function']['name'] not in denied}))
-    keys = CONTRACT['$defs']['workerPolicy']['properties']['config']['properties']
-    selected = {key: deepcopy(config[key]) for key in keys if config.get(key) is not None}
     from lib.tasks_pkg.coordinator_policy import submitted_tool_settings
-    selected['tools'] = submitted_tool_settings(config)
-    selected.update(schedulerEnabled=False, humanGuidanceEnabled=False)
-    visible = {item['function']['name'] for item in catalog} | {'search_tools', 'execute_tools'}
-    # The record keeps the shape every release validates; it never decides a catalog. A
-    # continuation holds its request's catalog: scope.granted_tools derives it from the
-    # role its grant is bound to (docs/ROUTER.md R15).
-    controls = tuple(name for name in CONTRACT['continuationTools'] if name in visible)
-    from lib.mcp.types import parse_namespaced_name
-    servers = tuple(sorted(set(enabled_mcp_servers) | {
-        parsed[0] for parsed in map(parse_namespaced_name, names) if parsed is not None}))
+    captured = _rust_bridge.call(
+        'pd_del_capture_policy',
+        {
+            'catalog_names': [item['function']['name'] for item in catalog],
+            'config': config,
+            'denied_tools': list(CONTRACT['workerDeniedTools']),
+            'policy_config_keys': list(CONTRACT['$defs']['workerPolicy']['properties']['config']['properties']),
+            'continuation_tools': list(CONTRACT['continuationTools']),
+            'submitted_tools': submitted_tool_settings(config),
+            'enabled_mcp_servers': list(enabled_mcp_servers),
+        },
+        sanitize=True,
+    )
     task['_coordinatorWorkerPolicy'] = CoordinatorWorkerPolicy(
-        names, worker_model, selected, controls, model, servers)
+        tuple(captured['tools']),
+        worker_model,
+        captured['config'],
+        tuple(captured['coordinator_tools']),
+        model,
+        tuple(captured['mcp_servers']),
+    )
 
 
 def _active_scope(repository, task, *, for_budget):
@@ -376,14 +402,12 @@ def _source_for_task(repository, task, *, for_budget, issued, delegated=False):
         _refuse_read_only(repository, task)
     turn = repository.read_turn(scope['conversation_id'], task.get('_turnId'), projection=False)
     attempt = repository.get_attempt(task.get('_attemptId'))
-    live = ('pending', 'running', 'completed') if issued else ('pending', 'running')
-    if (not isinstance(turn, dict) or turn.get('actor') != 'assistant'
-            or turn.get('conversationId') != scope['conversation_id']
-            or turn.get('turnId') != task.get('_turnId')
-            or not isinstance(attempt, dict) or attempt.get('status') not in live
-            or attempt.get('attemptId') != task.get('_attemptId') or attempt.get('taskId') != task.get('id')
-            or attempt.get('turnId') != turn['turnId'] or attempt.get('conversationId') != turn['conversationId']):
-        raise PermissionError('Delegation source is not the current owned Coordinator attempt')
+    _rust_bridge.call('pd_del_validate_source_attempt', {
+        'scope_conv_id': scope['conversation_id'], 'turn_id': task.get('_turnId'),
+        'attempt_id': task.get('_attemptId'), 'task_id': task.get('id'),
+        'turn': turn if isinstance(turn, dict) else None,
+        'attempt': attempt if isinstance(attempt, dict) else None, 'issued': bool(issued),
+    }, sanitize=True)
     # The human-input fence (validate_human_source) checks this same read, projection included.
     human = repository.read_turn(scope['conversation_id'], turn.get('parentTurnId'))
     source = {'conversationId': scope['conversation_id'], 'turnId': human.get('turnId') if human else None,
@@ -422,23 +446,17 @@ def _steered_owner_source(repository, task, turn):
     """
     from lib.tasks_pkg.committed_steers import live_turn_steer_records
     from lib.turn_initiation import STEER_BLOCK_PREFIX, require_human_turn, steer_author_turn
-    local = [record for record in task.get('_userSteerInjects') or () if isinstance(record, Mapping)]
-    stored = [record for record in live_turn_steer_records(task) if isinstance(record, Mapping)]
-    states = {}
-    for record in stored + local:
-        states.setdefault(record.get('blockId'), set()).add(record.get('deliveryState'))
-    for record in stored + local:
-        steer_id, author = record.get('commandId'), record.get('author')
-        if (not isinstance(steer_id, str) or record.get('blockId') != STEER_BLOCK_PREFIX + steer_id
-                or (states[record['blockId']] & {'delivered', 'queued'}) != {'delivered'}
-                or not isinstance(author, Mapping)):
-            continue
+    records = [dict(r) for r in list(live_turn_steer_records(task)) + list(task.get('_userSteerInjects') or ())
+               if isinstance(r, Mapping)]
+    for cand in _rust_bridge.call('pd_del_filter_steered_candidates', {
+        'records': records, 'steer_block_prefix': STEER_BLOCK_PREFIX,
+    }, sanitize=True):
         try:
-            require_human_turn(steer_author_turn(author), user_id=repository.owner)
+            require_human_turn(steer_author_turn(cand['author']), user_id=repository.owner)
         except ValueError:
             continue
         return {'conversationId': turn['conversationId'], 'turnId': turn['turnId'],
-                'projectionRevision': 1, 'steerId': steer_id}
+                'projectionRevision': 1, 'steerId': cand['steer_id']}
     return None
 
 
@@ -448,12 +466,11 @@ OWNER_ANSWERS_KEY = '_ownerGuidanceAnswers'
 
 def answered_question(projection, guidance_id):
     """The owner's durable answer receipt of ask_human question ``guidance_id`` in a reply projection."""
-    for question in (projection or {}).get('toolRounds') or ():
-        if (isinstance(question, Mapping) and question.get('guidanceId') == guidance_id
-                and question.get('toolName') == 'ask_human' and question.get('guidanceAnswerCommandId')
-                and isinstance(question.get('guidanceResponse'), str) and question['guidanceResponse'].strip()):
-            return question
-    return None
+    return _rust_bridge.call(
+        'pd_del_answered_question',
+        {'projection': projection, 'guidance_id': str(guidance_id)},
+        sanitize=True,
+    )
 
 
 def _answered_owner_source(repository, task, turn, attempt):
@@ -507,16 +524,17 @@ def lead_source(repository, task, scope, turn, attempt, *, human=None):
         return None
     requester = router_requester(task, scope)
     gate.check_delegation(repository.owner, requester, LEAD_AUTHORITY)
-    target = {'kind': 'project_request', 'conversationId': turn['conversationId'], 'turnId': turn['turnId'],
-              'attemptId': attempt['attemptId'], 'path': repository.project}
+    p = _rust_bridge.call('pd_del_lead_source_payload', {
+        'conv_id': turn['conversationId'], 'turn_id': turn['turnId'],
+        'attempt_id': attempt['attemptId'], 'project': repository.project,
+        'human_turn_id': (human['turnId'] if isinstance(human, Mapping)
+                          and isinstance(human.get('turnId'), str) else None),
+        'words': LEAD_DELEGATION_WORDS,
+    })
     record, _ = gate.begin_delegated_action(
-        repository.owner, requester, scope=LEAD_AUTHORITY, key='lead-turn:' + attempt['attemptId'],
-        reason='A lead Turn without an owner message of its own acts on Workers under the owner\u2019s '
-               'delegation to every lead.',
-        trigger={'kind': 'owner_delegation', 'turnId': turn['turnId'], 'text': LEAD_DELEGATION_WORDS,
-                 **({'triggerTurnId': human['turnId']} if isinstance(human, Mapping)
-                    and isinstance(human.get('turnId'), str) else {})},
-        target=target, trigger_source=_input_source(human))
+        repository.owner, requester, scope=LEAD_AUTHORITY, key=p['key'],
+        reason=p['reason'], trigger=p['trigger'], target=p['target'],
+        trigger_source=_input_source(human))
     if getattr(_LEAD_ACT, 'used', None) is not None:
         _LEAD_ACT.used = (repository.owner, record['id'])
     return {'conversationId': turn['conversationId'], 'turnId': turn['turnId'], 'projectionRevision': 1,
@@ -567,22 +585,20 @@ def lead_act(action):
 
 
 def _nonhuman_request(human, refusal, delegation_refusal=None):
-    from lib.turn_initiation import INITIATOR_HUMAN, INITIATOR_UNKNOWN, resolve_turn_initiator
+    from lib.turn_initiation import resolve_turn_initiator
     from .repository import NonhumanRequest
     initiator = resolve_turn_initiator(human)
-    kind = ('nonhuman ' + initiator + ' input' if initiator not in (INITIATOR_HUMAN, INITIATOR_UNKNOWN)
-            else 'not the owner\u2019s own message')
     code = getattr(delegation_refusal, 'code', None)
-    if code is None or code == 'owner_delegation_not_granted':
-        delegation = 'the owner revoked the leads\u2019 standing delegation'
-    else:
-        # The delegation exists but could not be used now: name the gate's own cause.
-        delegation = (f'the owner\u2019s standing delegation to every lead could not be used: '
-                      f'{code}: {delegation_refusal}')
-    return NonhumanRequest(
-        f'This turn has no request of its own: its input is {kind} ({refusal}), no owner message '
-        f'has reached it, and {delegation}. It can read Workers, report, ask and update the board, but '
-        'it cannot delegate, continue, stop or cancel Workers.')
+    msg = _rust_bridge.call(
+        'pd_del_nonhuman_message',
+        {
+            'initiator': str(initiator or 'unknown'),
+            'refusal': str(refusal),
+            'delegation_code': code,
+            'delegation_msg': None if delegation_refusal is None else str(delegation_refusal),
+        },
+    )
+    return NonhumanRequest(msg)
 
 
 def policy_for_task(repository, task, attempt):
@@ -594,16 +610,13 @@ def policy_for_task(repository, task, attempt):
     shared, prior = request_delegation(repository, task)
     if prior is not None:
         return deepcopy(prior['request']['delegation']['policy'])
-    result = {'config': deepcopy(policy.config)}
-    if shared is not None:
-        result['requestBudgetId'] = shared['id']
-    if {'delegate_project_work', 'get_project_workers', 'finish_project_request', 'report_to_user'} <= set(policy.coordinator_tools):
-        # Legacy continuation controls are source policy, not a live selection.
-        result['continuation'] = {'version': 1, 'model': policy.coordinator_model,
-            'workerModel': policy.model or policy.coordinator_model, 'workerTools': list(policy.tools),
-            **({'workerMcpServers': list(policy.mcp_servers)} if policy.mcp_servers else {}),
-            'tools': list(policy.coordinator_tools),
-            'maxStalledTurns': CONTRACT['delegationDefaults']['maxStalledTurns']}
+    result = _rust_bridge.call('pd_del_build_policy', {
+        'config': policy.config, 'shared_id': shared['id'] if shared is not None else None,
+        'tools': list(policy.tools), 'coordinator_tools': list(policy.coordinator_tools),
+        'coordinator_model': policy.coordinator_model, 'model': policy.model,
+        'mcp_servers': list(policy.mcp_servers),
+        'max_stalled_turns': CONTRACT['delegationDefaults']['maxStalledTurns'],
+    }, sanitize=True)
     _validate_schema(result, 'workerPolicy')
     return result
 
@@ -624,27 +637,11 @@ def validate_source(repository, request, *, value=None):
     if request.get('profile', {}).get('mode') == 'coordinator':
         _validate_schema(delegation['policy'].get('continuation'), 'coordinatorContinuationPolicy')
         _validate_schema(request.get('coordinatorWake'), 'coordinatorWake')
-        controls = delegation['policy']['continuation']
-        if (request['coordinatorId'] != request['recipientId'] or request['model'] != controls['model']
-                or request['profile']['tools'] != controls['tools']):
-            raise PermissionError('Coordinator continuation differs from its original issued policy')
-    elif 'coordinatorWake' in request:
-        raise PermissionError('Worker cannot carry a Coordinator continuation')
     source = repository.read_turn(request['coordinatorId'], delegation['turnId'], projection=False)
     attempt = repository.get_attempt(delegation['attemptId'])
-    # A human input Turn is the delegating reply's parent; a steered owner
-    # message is inside that reply itself.
-    inside_reply = {'steerId', 'ownerDelegation', 'guidanceId'} & set(request['authorizationSource'])
-    authorized = (source.get('turnId') if inside_reply
-                  else source.get('parentTurnId')) if isinstance(source, dict) else None
-    if (not isinstance(source, dict) or source.get('actor') != 'assistant'
-            or source.get('conversationId') != request['coordinatorId']
-            or source.get('turnId') != delegation['turnId']
-            or authorized != request['authorizationSource']['turnId']
-            or not isinstance(attempt, dict) or attempt.get('taskId') != delegation['taskId']
-            or attempt.get('attemptId') != delegation['attemptId'] or attempt.get('turnId') != delegation['turnId']
-            or attempt.get('conversationId') != request['coordinatorId']):
-        raise PermissionError('Original Coordinator delegation source is unavailable')
+    _rust_bridge.call('pd_del_validate_source_structural', {
+        'request': request, 'source': source, 'attempt': attempt,
+    }, sanitize=True)
     policy = delegation['policy']
     if policy.get('requestBudgetId'):
         from .request_budget import validate_policy
@@ -671,16 +668,14 @@ _WORKER_INPUT_SOURCE_RE = re.compile(
 
 def worker_input_brief(text: str) -> str | None:
     """The brief of a ``worker_input`` envelope, else ``None``."""
-    match = None
-    for match in _WORKER_INPUT_SOURCE_RE.finditer(text):
-        pass
-    return None if match is None else text[:match.start()]
+    return _rust_bridge.call('pd_del_worker_input_brief', {'text': text})
 
 
 def worker_input_source(repository, request):
     """The source line of a delegated input, after checking the source is still the accepted one."""
     source = request['authorizationSource']
-    where = 'Turn ' + source['turnId']
+    turn = None
+    guidance_answered = False
     if 'steerId' in source:
         from lib.turn_initiation import steered_input_turn
         turn = repository.turn_get(source['conversationId'], source['turnId'], user_id=repository.owner)
@@ -688,26 +683,17 @@ def worker_input_source(repository, request):
             steered_input_turn(turn, source['steerId'])
         except ValueError as error:
             raise PermissionError('Original worker objective changed before dispatch') from error
-        where += ' (message ' + source['steerId'] + ' the owner sent while that reply ran)'
     elif 'guidanceId' in source:
         turn = repository.turn_get(source['conversationId'], source['turnId'], user_id=repository.owner)
-        if (not turn or turn.get('actor') != 'assistant' or turn.get('turnId') != source['turnId']
-                or answered_question(turn.get('projection'), source['guidanceId']) is None):
-            raise PermissionError('Original worker objective changed before dispatch')
-        where += ' (the owner\u2019s answer to question ' + source['guidanceId'] + ' that reply asked)'
+        guidance_answered = bool(turn and answered_question(turn.get('projection'), source['guidanceId']) is not None)
     elif 'ownerDelegation' in source:
         turn = repository.turn_get(source['conversationId'], source['turnId'], user_id=repository.owner,
                                    include_projection=False)
-        if not turn or turn.get('actor') != 'assistant' or turn.get('turnId') != source['turnId']:
-            raise PermissionError('Original worker objective changed before dispatch')
-        where += (' (the lead acted under the owner\u2019s delegation to every lead, audit record '
-                  + source['ownerDelegation'] + ')')
     else:
         turn = repository.turn_get(source['conversationId'], source['turnId'], user_id=repository.owner)
-        if (not turn or turn.get('actor') != 'human' or turn.get('turnId') != source['turnId']
-                or turn.get('projectionRevision') != source['projectionRevision']):
-            raise PermissionError('Original worker objective changed before dispatch')
-    return WORKER_INPUT_SOURCE_HEAD + source['conversationId'] + '; ' + where + WORKER_INPUT_SOURCE_TAIL
+    return _rust_bridge.call('pd_del_worker_input_source_format', {
+        'source': source, 'turn': turn, 'guidance_answered': guidance_answered,
+    }, sanitize=True)
 
 
 def worker_input(repository, request):
@@ -724,36 +710,24 @@ FOLLOW_UP_INPUT_HEADER = (
 
 def follow_up_input(instruction):
     """A Coordinator follow-up within the same assignment: delegated context, not authority."""
-    return FOLLOW_UP_INPUT_HEADER + instruction
+    return _rust_bridge.call('pd_del_follow_up_input', {'instruction': instruction})
 
 
 def follow_up_instruction(text: str) -> str | None:
     """The instruction of a ``follow_up_input`` envelope, else ``None``."""
-    return text[len(FOLLOW_UP_INPUT_HEADER):] if text.startswith(FOLLOW_UP_INPUT_HEADER) else None
+    return _rust_bridge.call('pd_del_follow_up_instruction', {'text': text})
 
 
 def successor_brief(predecessor, instruction, *, held_checkpoint=None):
-    """The brief of a new assignment that continues a final result in its conversation.
-
-    Only immutable facts enter it, so a retried follow-up replays the same delegation.
-    ``held_checkpoint`` is the accepted, pinned checkpoint whose delivery a conflict
-    holds or a superseding rework stopped: the successor merges it first, so its own landing
-    carries those changes. A conflict hold then settles as delivered by itself
-    (``task_delta_delivery.checkpoint_contained``); a reworked one is already closed.
-    """
-    held = '' if not held_checkpoint else (
-        'Its accepted checkpoint ' + held_checkpoint + ' did not land (a conflict with the shared '
-        'branch holds its delivery, or a rework review stopped it). First merge commit '
-        + held_checkpoint + ' into your '
-        'checkout, resolve each conflicted file keeping both sides\' intent (regenerate generated '
-        'outputs from the merged sources, never hand-merge them) and rerun the checks covering those '
-        'files; your landing then carries its changes (a conflict-held delivery settles as delivered '
-        'by itself, a reworked one is already closed).\n\n')
-    return ('Follow-up in this same conversation: a new assignment continuing assignment '
-            + predecessor['id'] + ', whose result is final (reviewed or delivered). You work in a '
-            'fresh isolated checkout of the current project branch, your working directory now: it '
-            'holds earlier work only where that work was delivered, and checkouts named earlier in '
-            'this conversation are no longer yours.\n\n' + held + instruction)
+    """The brief of a new assignment that continues a final result in its conversation."""
+    return _rust_bridge.call(
+        'pd_del_successor_brief',
+        {
+            'predecessor_id': predecessor['id'],
+            'instruction': instruction,
+            'held_checkpoint': held_checkpoint,
+        },
+    )
 
 
 class ReviewResultChanged(ProjectDispatchError):
@@ -769,15 +743,11 @@ class ReviewResultChanged(ProjectDispatchError):
     execution_started = False
 
     def __init__(self, requested, current, checkpoint_sha):
-        super().__init__(f'Review requires the exact current completed worker result: result_revision '
-                         f'{requested} is stale, the current result_revision is {current}')
-        self.details = {'requested_result_revision': requested, 'current_result_revision': current,
-                        'checkpoint_sha': checkpoint_sha}
-        self.recovery = (f'Nothing was recorded. The completed Worker result advanced to revision {current} '
-                         '(e.g. late background-command output). Re-read it with '
-                         'get_project_assignment if it may have changed, then repeat review_project_work '
-                         f'with result_revision={current}'
-                         + (f' and checkpoint_sha={checkpoint_sha}' if checkpoint_sha else '') + '.')
+        p = _rust_bridge.call('pd_del_review_changed_payload', {
+            'requested': requested, 'current': current, 'checkpoint_sha': checkpoint_sha,
+        })
+        super().__init__(p['message'])
+        self.details, self.recovery = p['details'], p['recovery']
 
 
 def _registered_checkpoint(repository, row):
@@ -792,28 +762,17 @@ def _registered_checkpoint(repository, row):
 
 
 def _superseding_rework(repository, row, attempt, recorded, review):
-    """A rework that supersedes the recorded accept or reject of the same result, else ``review``.
-
-    Audit 2026-11-18 #6: an immutable review forced a new, unlinked repair
-    assignment for every conflict or second thought. A rework of the same
-    result revision may replace an accept or reject whose result was not
-    delivered; it keeps the superseded judgment (``supersedes``) so the history
-    stays append-only, and ``rework_of`` (or a follow_up) then links the repair to
-    it. A rework stops a pinned publication: ``validate_publication`` admits only
-    an accept. A delivered result is final and keeps its review. Repeating the
-    same superseding rework returns the recorded one.
-    """
-    if review['decision'] != 'rework':
-        return review
-    if recorded.get('decision') == 'rework' and 'supersedes' in recorded:
-        return recorded if {key: value for key, value in recorded.items() if key != 'supersedes'} == review else review
-    if recorded.get('decision') not in ('accept', 'reject') or recorded.get('resultRevision') != review['resultRevision']:
-        return review
-    from .publication import delivery_final
-    if delivery_final(row, attempt, repository.get_workspace):
-        raise ValueError('This result was delivered, so its review is final; delegate a new repair '
-                         'assignment on the current branch')
-    return {**review, 'supersedes': deepcopy(recorded)}
+    """A rework that supersedes the recorded accept or reject of the same result, else ``review``."""
+    is_final = False
+    if (review['decision'] == 'rework'
+            and recorded.get('decision') in ('accept', 'reject')
+            and recorded.get('resultRevision') == review['resultRevision']):
+        from .publication import delivery_final
+        is_final = bool(delivery_final(row, attempt, repository.get_workspace))
+    return _rust_bridge.call(
+        'pd_del_superseding_rework',
+        {'recorded': recorded, 'review': review, 'delivery_is_final': is_final},
+    )
 
 
 def review_worker(repository, task, arguments):
@@ -829,13 +788,9 @@ def review_worker(repository, task, arguments):
         attempt = repository.get_attempt(execution.get('attemptId'))
         turn = repository.turn_get(row['request']['recipientId'], execution.get('turnId'),
                                    user_id=repository.owner, include_projection=False)
-        if (not attempt or not turn or attempt.get('status') != 'completed'
-                or attempt.get('attemptId') != execution.get('attemptId')
-                or attempt.get('turnId') != execution.get('turnId')
-                or attempt.get('conversationId') != row['request']['recipientId']
-                or turn.get('turnId') != execution.get('turnId') or turn.get('actor') != 'assistant'
-                or turn.get('conversationId') != row['request']['recipientId']):
-            raise ValueError('Review requires the exact current completed worker result')
+        _rust_bridge.call('pd_del_review_worker_validate_completed', {
+            'row': row, 'attempt': attempt, 'turn': turn,
+        }, sanitize=True)
         if model_context_revision(turn) != arguments['result_revision']:
             raise ReviewResultChanged(arguments['result_revision'], model_context_revision(turn),
                                       _registered_checkpoint(repository, row))
@@ -847,77 +802,42 @@ def review_worker(repository, task, arguments):
         if verdicts:
             review['acceptanceResults'] = verdicts
         checkpoint = arguments.get('checkpoint_sha')
-        old, recorded = row.get('publication'), row['review']
-        accepts = (bool(checkpoint) and recorded is not None and recorded.get('actor') == 'coordinator'
-                   and recorded.get('decision') == 'accept' and review['decision'] == 'accept')
-        if (accepts and old is not None and checkpoint == old['checkpointSha']
-                and review['resultRevision'] == recorded['resultRevision'] == old['resultRevision']):
-            # The pinned publication asked for again, e.g. by a restart-resumed
-            # attempt whose cut call had committed: the recorded judgment stands.
-            review = recorded
-        # The same execution can gain a later result revision after review
-        # (late background-command output). An accept is re-affirmed with its
-        # checkpoint at the current revision, which was verified above: a pinned
-        # one keeps its checkpoint, and one recorded without a pin keeps its
-        # note and gains the pin. Reviews recorded before result revisions
-        # excluded display-only updates hold a higher projection revision, so
-        # currency, not ordering, decides.
-        reaffirm = accepts and recorded != review and (
-            checkpoint == old['checkpointSha'] if old is not None else review['note'] == recorded['note'])
-        if recorded is not None and recorded != review and not reaffirm:
-            review = _superseding_rework(repository, row, attempt, recorded, review)
-        if recorded is not None and recorded != review and not reaffirm and 'supersedes' not in review:
-            if accepts and old is None:
-                from .publication import PublicationRefused
-                raise PublicationRefused(
-                    'the accepted review is immutable and this call changes its note',
-                    'Repeat review_project_work with decision=accept, the recorded note '
-                    '(get_project_assignment review.note), the current result_revision and checkpoint_sha.')
-            raise ValueError('Worker review is immutable: only decision=rework may supersede an accept or '
-                             'reject of this same result_revision before it is delivered; otherwise delegate '
-                             'a new repair assignment')
+        recorded = row['review']
+        delivery_is_final = False
+        if (recorded is not None and review['decision'] == 'rework'
+                and recorded.get('decision') in ('accept', 'reject')
+                and recorded.get('resultRevision') == review['resultRevision']):
+            from .publication import delivery_final
+            delivery_is_final = bool(delivery_final(row, attempt, repository.get_workspace))
+        workspace = project_root = work_id = None
         if checkpoint:
             project_root = str(Path(repository.project).expanduser().resolve())
             work_id = repository.workspace_task_id(row)
             workspace = repository.get_workspace(project_root, work_id, user_id=repository.owner)
-            if (not workspace or workspace.get('checkpoint_sha') != checkpoint
-                    or workspace.get('task_id') != work_id
-                    or workspace.get('user_id') != repository.owner or workspace.get('state') == 'discarded'
-                    or workspace.get('project_root') != project_root
-                    or (workspace.get('origin') or {}).get('_projectDispatchAdmission') != repository._admission(row)):
-                raise ValueError('Publication requires the exact registered worker checkpoint')
-            # Raised inside this CAS: an accept that cannot publish is never recorded.
-            from .publication import require_publishable
-            require_publishable(workspace, attempt.get('taskId') or '')
-            origin = row['request']['delegation']
-            publication = {'resultRevision': arguments['result_revision'], 'grantRevision': row['grant']['revision'],
-                'checkpointSha': checkpoint, 'subject': 'coordinator:' + origin['taskId'], 'requestedAt': repository.clock()}
-            if reaffirm:
-                old = None
-            if old is not None and any(old[key] != publication[key]
-                                      for key in ('resultRevision', 'grantRevision', 'checkpointSha')):
-                raise ValueError('Worker publication is immutable')
-            # Human steering may review earlier work. Keep publication anchored
-            # to that Worker's original grant, including when an authorized
-            # repeat review repairs an older receipt attributed to the reviewer.
-            row['publication'] = {**(old or publication), 'subject': publication['subject']}
-        row['review'] = review
+        decided = _rust_bridge.call('pd_del_review_worker_decide', {
+            'recorded': recorded, 'old_publication': row.get('publication'),
+            'checkpoint': checkpoint, 'review': review, 'delivery_is_final': delivery_is_final,
+            'workspace': workspace, 'work_id': work_id, 'owner': repository.owner,
+            'project_root': project_root, 'expected_admission': repository._admission(row),
+            'executor_task_id': attempt.get('taskId') or '',
+            'origin_task_id': row['request']['delegation']['taskId'],
+            'result_revision': arguments['result_revision'],
+            'grant_revision': row['grant']['revision'],
+            'now': repository.clock(),
+        }, sanitize=True)
+        if decided['publication'] is not None:
+            row['publication'] = decided['publication']
+        row['review'] = decided['review']
         return row
     return repository._change(record, selected=repository._assignment_selection(arguments['assignment_id']))
 
 
 def validate_delegation_policy(repository, value, request):
-    """Fence request identity and issued capabilities inside the grant CAS.
-
-    Legacy maxConcurrent values remain immutable receipt data, never admission
-    limits. Neither active Worker count nor local memory can refuse a grant.
-    """
+    """Fence request identity and issued capabilities inside the grant CAS."""
     delegation = request['delegation']
     from .request_budget import validate_policy
     validate_policy(repository, value, request)
-    for row in value['assignments']:
-        prior = row['request'].get('delegation')
-        if not prior or prior['attemptId'] != delegation['attemptId']:
-            continue
-        if prior != delegation:
-            raise ProjectDispatchError('Delegation source policy changed within one request')
+    _rust_bridge.call(
+        'pd_del_validate_policy_consistency',
+        {'assignments': value['assignments'], 'delegation': delegation},
+    )

@@ -2734,10 +2734,13 @@ Decision: a runtime-bound client (`lib/storage/v2_client.py`, and constant for
 constant its Rust counterpart `packages/tofu-storage-client`) waits out
 classified transient failures (`database_timeout`, `database_busy`,
 `database_unavailable`) of replay-safe calls — queries, and commands with their
-unchanged receipt identity — with no aggregate time window. Every replay keeps
-the full per-attempt wire deadline and the existing backoff: busy commands
-2 ms doubling to 250 ms; otherwise the server hint, then 0.5 s doubling to 8 s,
-jittered. Liveness comes only from existing supervision state: between attempts
+unchanged receipt identity — within the live-authority retry budget below.
+Every replay keeps the full per-attempt wire deadline and the existing backoff:
+busy commands 2 ms doubling to 250 ms; otherwise the server hint, then 0.5 s
+doubling to 8 s, jittered. The pure retry/deadline decision tables now have a Rust
+implementation in `packages/tofu-storage-client/src/policy.rs` with
+`tests/storage/test_storage_policy_native_parity.py`; Python remains the caller
+and the oracle. Liveness comes only from existing supervision state: between attempts
 the client pauses on `StorageRuntime._recover_client`, which returns the ready
 generation while the runtime reports its authority ready (including a starved
 attachment the external monitor keeps and a managed child not yet recycled),
@@ -2765,9 +2768,46 @@ reports `system.health` not ready once foreground contention passes its wedge
 threshold, so supervision recycles or detaches that authority and paused
 callers then fail.
 
+**Live-authority retry guardrail (owner decision 2026-12-01).** Problem: the
+unbounded live wait is correct for a brownout but, with no ceiling, one call
+can replay indefinitely while the runtime still calls the authority alive.
+The 2026-12-02 local log window around the 23:05–23:14 storm shows calls at
+38–40 attempts and 476–501 s that eventually succeeded; a pathological call
+would otherwise pin its thread and re-pay the whole per-attempt deadline
+forever. The after-window aggregate that motivated this audit (`286` retry
+lines, `database_unavailable` 157 / `database_timeout` 129, summed
+`waiting … so far` 1,714.8 s) is a sum of per-thread cumulative waits, not
+actual sleep: the same 286 lines carry only 41.9 s of scheduled pauses, and
+the largest single-call wait in that window is 34.1 s. Decision: a
+runtime-bound call stops before another replay that would take it past
+`_LIVE_AUTHORITY_RETRY_BUDGET_S` (600 s of elapsed call time). An attempt
+already in flight is never interrupted, so an authority that answers inside
+it still succeeds; the budget covers every observed recovery (the documented
+121.6 s authority hold and the 501.4 s worst successful replay) and only ends
+a genuinely pathological wait. The failure is a retryable `database_timeout`
+with `wire_code=retry_budget_exhausted` and a message naming the operation,
+attempt count, elapsed time, budget and last failure; the owning retry layer
+(`wait_for_persistence` and friends) can re-issue the same operation with its
+unchanged receipt identity, and the supervisor still owns liveness and
+restart, so recovery moves layers rather than disappearing. Set the constant
+to `None` to restore the pre-guardrail unbounded wait (code rollback seam; no
+environment variable or setting). Alternatives rejected: a 180 s cap would
+have failed the 476–501 s calls that actually succeeded in the observed
+storm; keeping the unbounded wait leaves a thread-pinning failure mode that
+no supervision verdict can distinguish from a starved authority; extending
+per-attempt deadlines would re-pay more work per replay without bounding the
+sum.
+
+Engines predating the `domain_resource_bound` split shed that deterministic
+per-request bound as a retryable `database_unavailable` whose whole message is
+`database_resource_exhausted`. The client now classifies that exact shape as
+non-retryable `database_resource_exhausted`, matching
+`lib/storage_contracts/errors.py::is_resource_bound_refusal`, so a bound that
+cannot change is never replayed.
+
 Bounded exceptions keep their attempt bound (`read_attempts`, or 16 for a busy
-command) and per-attempt deadlines, without a time window, because waiting
-there is unsafe: a client without a runtime (standalone tools and tests) has no
+command) and per-attempt deadlines, without the live-authority budget, because
+waiting there is unsafe: a client without a runtime (standalone tools and tests) has no
 liveness witness; `metrics()` observes the authority and must answer while it
 is slow (`health()` is already one attempt on its own lane); a call on a thread
 running an asyncio event loop would freeze the serving loop and is logged.

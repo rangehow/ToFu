@@ -59,8 +59,6 @@ function createCard() {
   actions.append(connect, cancel, logout, install, refresh);
   header.append(icon, name, method, status, actions);
 
-  const description = document.createElement('p');
-  description.className = 'oauth-provider-desc';
   const account = document.createElement('p');
   account.className = 'oauth-provider-desc';
   account.setAttribute('aria-live', 'polite');
@@ -73,14 +71,14 @@ function createCard() {
   browserHint.className = 'oauth-provider-desc';
   const setup = document.createElement('p');
   setup.className = 'oauth-provider-desc';
-  card.append(header, description, account, quota, installNotice, browserHint, setup);
-  return {card, icon, status, method, description, account, quota, installNotice,
+  card.append(header, account, quota, installNotice, browserHint, setup);
+  return {card, icon, status, method, account, quota, installNotice,
     browserHint, setup, connect, cancel, logout, install, refresh};
 }
 
 function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
-  const {card, status, method, description, account, quota, installNotice,
+  const {card, status, method, account, quota, installNotice,
     browserHint, setup, connect, cancel, logout, install, refresh} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
@@ -133,7 +131,6 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   }
   function translate() {
     method.textContent = t('settings.subscriptionAccountMethodCli');
-    description.textContent = t('settings.oauthAntigravityAccountDesc');
     browserHint.textContent = t('settings.oauthAntigravityBrowserHint');
     connect.textContent = t('settings.oauthAntigravityConnect');
     cancel.textContent = t('common.cancel');
@@ -200,6 +197,19 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       models = Array.isArray(result.models) ? result.models : [];
       if (action === 'login' && state === 'ready') next = 'verify';
       if (action === 'logout' && state === 'login_required') models = [];
+      if (action === 'verify' || action === 'logout' || (action === 'status' && state === 'ready' && models.length > 0)) {
+        window.dispatchEvent(new CustomEvent('tofu:ext-models', {
+          detail: {
+            runtime: 'acp',
+            subscription: 'antigravity',
+            label: 'Antigravity (CLI)',
+            brand: 'antigravity',
+            connected: state === 'ready',
+            refreshing: false,
+            models,
+          },
+        }));
+      }
     } catch {
       if (!current() || request?.signal.aborted) return;
       state = 'unavailable';
@@ -236,7 +246,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   scope.listen(logout, 'click', () => { void run('logout'); });
   setInstallNotice(null);
   translate();
-  panel.append(card);
+  panel.prepend(card);
   // Status is read-only: simply viewing the directory must not mutate the
   // owner's account binding. /verify runs when the detail is opened.
   void run('status');

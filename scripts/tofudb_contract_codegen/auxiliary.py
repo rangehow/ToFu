@@ -1,7 +1,6 @@
-"""Validate worker vocabulary and project automation documents.
-Entries: load_worker, automation_runtime, automation_catalog_json. Reads share the invocation input snapshot."""
+"""Validate worker and automation lifecycle vocabularies.
+Entries: load_worker, automation_runtime. Reads share the invocation input snapshot."""
 
-import json
 from .inputs import ContractInputs
 
 
@@ -10,7 +9,7 @@ def load_worker(inputs: ContractInputs) -> dict:
     states = document.get('states')
     terminals = document.get('terminalStates')
     if (document.get('format') != 'tofu.worker-job-lifecycle/v1' or not isinstance(states, list)
-            or len(states) != len(set(states)) or any(not isinstance(s,str) or not s.isidentifier() for s in states)
+            or len(states) != len(set(states)) or any(not isinstance(s, str) or not s.isidentifier() for s in states)
             or terminals != ['succeeded', 'failed', 'cancelled'] or not set(terminals) <= set(states)
             or document.get('claimableStates') != ['queued', 'suspended']):
         raise ValueError('invalid canonical worker lifecycle')
@@ -50,8 +49,3 @@ def automation_runtime(inputs: ContractInputs) -> dict:
                 or any(not isinstance(value, str) or not value.isidentifier() for value in values)):
             raise ValueError('Invalid automation lifecycle vocabulary')
     return document
-
-
-def automation_catalog_json(inputs: ContractInputs) -> str:
-    return json.dumps(inputs.contract('automation_actions_v1.json'),
-                      sort_keys=True,ensure_ascii=False,separators=(',', ':'))

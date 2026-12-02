@@ -9,6 +9,8 @@ from tofu_db._loopback import create_connection
 import threading
 import time
 import uuid
+
+import orjson
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,13 +21,18 @@ from lib.storage.errors import StorageError
 from lib.storage.frame_admission import FrameByteAdmission
 from lib.storage.commit_events import publish_committed_events, publish_committed_operation
 from lib.storage.protocol import (
-    PROTOCOL_VERSION, PipelinedFrames, encode_frame, recv_frame, send_frame, validate_operation,
-    wire_payload,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PipelinedFrames, encode_frame,
+    recv_frame, send_frame, validate_operation, wire_payload,
 )
 from lib.storage.retry_log import retry_log_throttle
 from lib.storage.session_pool import SessionPool
 
 logger = get_logger(__name__)
+
+try:
+    import tofu_event_log as _native
+except ImportError:  # source checkout / pure install: Python path below.
+    _native = None
 
 
 def _payload_owner(payload) -> int | None:
@@ -291,6 +298,48 @@ class StorageClient:
         )
         stop_at = time.monotonic() + (timeout + _SOCKET_GRACE_S) * attempts
         started_at = time.monotonic()
+        if _native is not None:
+            def attempt(index):
+                result = self._attempt(
+                    kind, operation, payload, timeout=timeout,
+                    command_id=command_id, priority=priority,
+                    cancellation=cancellation,
+                )
+                _record_rpc(kind, operation, started_at, 'success')
+                observe_storage_service(
+                    kind, operation, time.monotonic() - started_at)
+                return result
+
+            def sleep_retry(delay, index, total, code, error):
+                if retry_log_throttle().allow(f'v1:{kind}:{operation}'):
+                    logger.warning(
+                        '[StorageClient] retrying %s %s (attempt %d/%d) in '
+                        '%.2fs after %s: %s',
+                        kind, operation, index + 2, total, delay, code,
+                        str(error)[:160])
+                time.sleep(delay + random.uniform(0.0, min(0.025, delay)))
+
+            def on_retry(index, total, delay, code):
+                with self._transport_metrics_lock:
+                    self._pre_dispatch_command_retries += 1
+
+            def on_exhausted():
+                with self._transport_metrics_lock:
+                    self._pre_dispatch_command_retry_exhaustions += 1
+
+            def on_error(code):
+                _record_rpc(kind, operation, started_at, 'error', code)
+
+            def on_cancelled():
+                _record_rpc(kind, operation, started_at, 'cancelled')
+
+            return _native.run_storage_retry_loop(
+                kind, attempts, stop_at, attempt, time.monotonic,
+                sleep_retry,
+                lambda: (cancellation is not None
+                         and cancellation.cancelled),
+                on_retry, on_exhausted, on_error, on_cancelled,
+                StorageError, _RETRYABLE_CODES)
         for attempt in range(attempts):
             try:
                 result = self._attempt(
@@ -350,6 +399,13 @@ class StorageClient:
 
     def _request_frame(self, kind, operation, payload, *, timeout, command_id, priority,
                        deadline_unix_ms, pooled, request_id):
+        if _native is not None:
+            if deadline_unix_ms is None:
+                deadline_unix_ms = int((time.time() + timeout) * 1000)
+            return _native.build_storage_request_frame(
+                kind, operation, payload, self._token, command_id, priority,
+                deadline_unix_ms, bool(pooled), request_id, PROTOCOL_VERSION,
+                wire_payload)
         request: dict[str, Any] = {
             'protocol': PROTOCOL_VERSION,
             'request_id': request_id,
@@ -393,6 +449,50 @@ class StorageClient:
                                       command_id=command_id, priority=priority,
                                       deadline_unix_ms=deadline_unix_ms, pooled=pooled,
                                       request_id=request_id)
+        if _native is not None:
+            def exchange(request, wait):
+                if pooled:
+                    return self._pooled_exchange(
+                        request, wait, admit_response_frame)
+                with create_connection(
+                        self.endpoint, timeout=wait,
+                        cancellation=cancellation) as sock:
+                    with cancellation.bind(
+                            lambda: sock.shutdown(socket.SHUT_RDWR)):
+                        sock.settimeout(wait + _SOCKET_GRACE_S)
+                        send_frame(sock, request)
+                        return recv_frame(
+                            sock, before_payload=admit_response_frame)
+
+            try:
+                status, message, value, error_payload = (
+                    _native.storage_rpc_attempt(
+                        request, request_id, timeout, exchange,
+                        (TimeoutError, socket.timeout), PROTOCOL_VERSION))
+            finally:
+                if response_reservation is not None:
+                    response_reservation.close()
+            if status == 'timeout':
+                raise StorageError(
+                    'database_timeout', 'Storage request timed out', True, 50,
+                    request_id,
+                )
+            if status == 'unavailable':
+                raise StorageError(
+                    'database_unavailable', 'Storage sidecar is unavailable',
+                    True, 100, request_id,
+                )
+            if status == 'protocol':
+                raise StorageError(
+                    'database_protocol_error', message,
+                    operation_id=request_id,
+                )
+            if status == 'error':
+                classified = StorageError.from_payload(error_payload)
+                classified.operation_id = (
+                    classified.operation_id or request_id)
+                raise classified
+            return value
         try:
             if pooled:
                 response = self._pooled_exchange(
@@ -418,6 +518,21 @@ class StorageClient:
         finally:
             if response_reservation is not None:
                 response_reservation.close()
+        if _native is not None:
+            status, message, value, error_payload = (
+                _native.classify_storage_response(
+                    response, request_id, PROTOCOL_VERSION))
+            if status == 'protocol_error':
+                raise StorageError(
+                    'database_protocol_error', message,
+                    operation_id=request_id,
+                )
+            if status == 'error':
+                classified = StorageError.from_payload(error_payload)
+                classified.operation_id = (
+                    classified.operation_id or request_id)
+                raise classified
+            return value
         if response.get('protocol') != PROTOCOL_VERSION:
             raise StorageError(
                 'database_protocol_error', 'Storage protocol version mismatch',
@@ -453,6 +568,21 @@ class StorageClient:
         session = self._pool.acquire(timeout)
         reusable = False
         try:
+            if _native is not None:
+                status, message, response = _native.storage_socket_exchange(
+                    session.sock, encode_frame(request),
+                    timeout + _SOCKET_GRACE_S, MAX_FRAME_BYTES,
+                    admit_response_frame, orjson.loads)
+                if status == 'unavailable':
+                    raise StorageError(
+                        'database_unavailable', message, True, 100)
+                if status == 'protocol':
+                    raise StorageError('database_protocol_error', message)
+                policy = response.get('keep_alive')
+                if isinstance(policy, Mapping):
+                    self._adopt_idle_policy(policy)
+                    reusable = True
+                return response
             session.sock.settimeout(timeout + _SOCKET_GRACE_S)
             send_frame(session.sock, request)
             response = recv_frame(session.sock, before_payload=admit_response_frame)
@@ -599,6 +729,18 @@ class StorageClient:
             redact_known_credentials(payload, owner_user_id=_payload_owner(payload)),
             deadline=deadline, command_id=command_id, priority=priority,
         )
+        if _native is not None:
+            status, message, value, events = (
+                _native.parse_committed_command_result(
+                    result, 'storage.committed-events/v1'))
+            if status == 'error':
+                raise StorageError('database_protocol_error', message)
+            if status == 'plain':
+                publish_committed_operation(operation)
+                return value
+            publish_committed_events(events)
+            publish_committed_operation(operation)
+            return value
         if not isinstance(result, Mapping) or '_storageCommitContract' not in result:
             publish_committed_operation(operation)
             return result

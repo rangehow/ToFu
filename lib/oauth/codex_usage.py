@@ -1,57 +1,29 @@
 """Detect earned Codex usage-limit reset credits without scraping the TUI.
 
-OpenAI's Codex ``/usage`` screen formats a structured backend field:
-``rate_limit_reset_credits.available_count``.  This module owns that private
-control-plane read for Tofu's direct Codex OAuth account.
-
-Public entry points
--------------------
-``codex_usage_reset_status``
-    Non-blocking status projection used by the authenticated OAuth route.  A
-    missing or stale entry starts one daemon refresh and returns immediately.
-``refresh_codex_usage_reset``
-    Synchronous refresh used by the daemon and focused tests.
-``consume_codex_usage_reset``
-    The explicitly confirmed, idempotent redemption command.  One banked
-    credit is spent only through this function; its ``redeem_request_id``
-    is persisted before the upstream POST so an ambiguous retry reuses the
-    same idempotency key instead of risking a second spend.
-``clear_codex_usage_reset_cache``
-    Lifecycle cleanup for logout/account replacement.
-
-The private (0600), owner/account-scoped store retains complete observations
-and pending idempotency evidence without a row count quota. Expired unprotected
-observations reclaim on writes; pending records survive until explicit resolution
-or scoped lifecycle cleanup. No token or raw account identifier is stored.  A failed or
-shape-drifted request is always ``unknown``; it is never converted to zero.
-Ordinary quota-window ``resets_at`` timestamps are deliberately ignored because
-they describe scheduled rolling-window rollover, not an earned reset credit.
+Pure identity hashing, cache normalization/retention, credit detail parsing,
+status projection, idempotency-key selection, consume classification, and
+cache clear filtering execute in pure Rust via ``packages/tofu-oauth``. This
+module owns HTTP transport, file locks, daemon threads, and push publication.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
+import os
 import threading
 import time
-import datetime
-import uuid
 from typing import Any
 
 from lib.config_dir import config_path
-from lib.json_store import JsonStoreReadError, locked_path, read_json, write_json_atomic
+from lib.json_store import locked_path, read_json, write_json_atomic
 from lib.log import get_logger
+from lib.oauth._rust_bridge import call as call_rust
 from lib.oauth.identity_flight import identity_flight
 
 logger = get_logger(__name__)
 
 CODEX_USAGE_RESET_TTL_S = 30 * 60
 CODEX_USAGE_RESET_FAILURE_RETRY_S = 60
-# The same /usage GET also carries the structured ``rate_limit`` quota
-# windows rendered by Codex CLI ``/status``.  A status read whose cached
-# quota snapshot is older than this (or absent) triggers one quota-driven
-# refresh, so opening Settings shows live quota without a conversation.
 CODEX_USAGE_QUOTA_FRESH_S = 60
 CODEX_USAGE_RESET_TIMEOUT_S = 5
 CODEX_USAGE_RESET_DETAILS_TIMEOUT_S = 5
@@ -65,16 +37,6 @@ _STATUS_RECONCILE_RETRY_S = 5
 _MAX_AVAILABLE_COUNT = 100
 _MAX_DETAILS = 16
 _MAX_RESPONSE_BYTES = 1024 * 1024
-_MAX_TITLE_CHARS = 160
-_MAX_DESCRIPTION_CHARS = 400
-_PENDING_REDEEM_TTL_S = 24 * 60 * 60
-_OBSERVATION_RETENTION_S = 24 * 60 * 60
-_PENDING_REQUEST_ID_CHARS = 64
-# A 200 with one of these codes is a definitive no-spend outcome; any other
-# 2xx shape is ambiguous and the persisted idempotency record is retained.
-_CONSUME_SUCCESS_CODE = "reset"
-_CONSUME_DEFINITIVE_CODES = frozenset({"nothing_to_reset", "already_redeemed"})
-_HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 _state_lock = threading.Lock()
 _refreshing_keys: set[str] = set()
@@ -85,253 +47,67 @@ def _cache_path() -> str:
 
 
 def _fingerprint(namespace: str, value: str, length: int = 24) -> str:
-    digest = hashlib.sha256(
-        f"tofu:{namespace}:v1\0{value}".encode("utf-8")
-    ).hexdigest()
-    return digest[:length]
+    return call_rust("namespaced_fingerprint", {
+        "namespace": namespace,
+        "value": value,
+        "length": length,
+    })
 
 
 def _identity(stored: dict | None, owner_user_id: str = "") -> dict[str, str] | None:
-    account_id = str((stored or {}).get("account_id") or "").strip()
-    if not account_id:
-        return None
-    owner = str(owner_user_id or "legacy")
-    account_fingerprint = _fingerprint("codex-account", account_id)
-    owner_fingerprint = _fingerprint("owner", owner)
-    cache_key = _fingerprint(
-        "codex-usage-reset-cache", f"{owner_fingerprint}:{account_fingerprint}"
-    )
-    return {
-        "cache_key": cache_key,
-        "account_fingerprint": account_fingerprint,
-        "owner_fingerprint": owner_fingerprint,
-    }
+    return call_rust("codex_usage_identity", {
+        "stored": stored,
+        "owner_user_id": str(owner_user_id or ""),
+    })
 
 
 def _bounded_text(value: Any, limit: int) -> str:
-    if not isinstance(value, str):
-        return ""
-    return value.strip()[:limit]
-
-
-def _integer(value: Any, *, low: int = 0, high: int | None = None) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    if value < low or (high is not None and value > high):
-        return None
-    return value
-
-
-def _timestamp(value: Any) -> int | None:
-    parsed = _integer(value, low=1)
-    return parsed
+    return call_rust("bounded_text", {"value": value, "limit": int(limit)}, sanitize=True)
 
 
 def _normalise_entry(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    cache_key = str(raw.get("cache_key") or "")
-    account_fingerprint = str(raw.get("account_fingerprint") or "")
-    owner_fingerprint = str(raw.get("owner_fingerprint") or "")
-    if not (
-        len(cache_key) == 24
-        and len(account_fingerprint) == 24
-        and len(owner_fingerprint) == 24
-        and _HEX_RE.fullmatch(cache_key)
-        and _HEX_RE.fullmatch(account_fingerprint)
-        and _HEX_RE.fullmatch(owner_fingerprint)
-    ):
-        return None
-
-    state = str(raw.get("state") or "")
-    if state not in {"available", "none", "unknown"}:
-        return None
-    captured_at = _timestamp(raw.get("captured_at"))
-    if captured_at is None:
-        return None
-
-    available_count = raw.get("available_count")
-    if state == "available":
-        available_count = _integer(
-            available_count, low=1, high=_MAX_AVAILABLE_COUNT
-        )
-        if available_count is None:
-            return None
-    elif state == "none":
-        available_count = _integer(
-            available_count, low=0, high=_MAX_AVAILABLE_COUNT)
-        if available_count != 0:
-            return None
-    else:
-        available_count = None
-
-    entry: dict[str, Any] = {
-        "cache_key": cache_key,
-        "account_fingerprint": account_fingerprint,
-        "owner_fingerprint": owner_fingerprint,
-        "state": state,
-        "available_count": available_count,
-        "captured_at": captured_at,
-    }
-    for key in (
-        "availability_started_at",
-        "expires_at",
-        "refresh_failed_at",
-        "next_retry_at",
-    ):
-        value = _timestamp(raw.get(key))
-        if value is not None:
-            entry[key] = value
-    notification_key = str(raw.get("notification_key") or "")
-    credit_set_fingerprint = str(raw.get("credit_set_fingerprint") or "")
-    if notification_key and len(notification_key) == 24 and _HEX_RE.fullmatch(
-        notification_key
-    ):
-        entry["notification_key"] = notification_key
-    if credit_set_fingerprint and len(
-        credit_set_fingerprint
-    ) == 24 and _HEX_RE.fullmatch(credit_set_fingerprint):
-        entry["credit_set_fingerprint"] = credit_set_fingerprint
-    reason = str(raw.get("reason") or "")
-    if reason in {"not_reported", "refresh_failed"}:
-        entry["reason"] = reason
-    title = _bounded_text(raw.get("title"), _MAX_TITLE_CHARS)
-    description = _bounded_text(raw.get("description"), _MAX_DESCRIPTION_CHARS)
-    if title:
-        entry["title"] = title
-    if description:
-        entry["description"] = description
-    pending = raw.get("pending_redeem")
-    if isinstance(pending, dict):
-        pending_credit = _bounded_text(pending.get("credit_id"), 256)
-        pending_request = _bounded_text(
-            pending.get("redeem_request_id"), _PENDING_REQUEST_ID_CHARS)
-        pending_created = _timestamp(pending.get("created_at"))
-        if pending_credit and pending_request and pending_created is not None:
-            entry["pending_redeem"] = {
-                "credit_id": pending_credit,
-                "redeem_request_id": pending_request,
-                "created_at": pending_created,
-            }
-    return entry
+    return call_rust("normalise_usage_entry", {"raw": raw}, sanitize=True)
 
 
 def _read_entries(*, strict: bool = False) -> dict[str, dict[str, Any]]:
-    import os
     path = _cache_path()
     raw = read_json(path, default={}, strict=strict) or {}
-    if not isinstance(raw, dict) or raw.get("schema_version") != _CACHE_SCHEMA_VERSION:
-        if strict and os.path.exists(path):
-            raise JsonStoreReadError('Existing account evidence has an unsupported schema')
-        return {}
-    rows = raw.get("entries")
-    if not isinstance(rows, list):
-        if strict:
-            raise JsonStoreReadError('Existing account evidence is missing its row collection')
-        return {}
-    entries: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        entry = _normalise_entry(row)
-        if strict and (entry is None or (
-                isinstance(row, dict) and row.get('pending_redeem') is not None
-                and 'pending_redeem' not in entry)):
-            raise JsonStoreReadError('Existing account evidence contains an invalid identity or pending record')
-        if entry is not None:
-            entries[entry["cache_key"]] = entry
-    return entries
+    return call_rust("parse_usage_cache_document", {
+        "raw": raw,
+        "strict": bool(strict),
+        "file_exists": os.path.exists(path),
+    }, sanitize=True)
 
 
 def _entry_recency(entry: dict[str, Any]) -> int:
-    return max(
-        int(entry.get("captured_at") or 0),
-        int(entry.get("refresh_failed_at") or 0),
-    )
+    return int(call_rust("entry_recency", {"entry": entry}))
 
 
 def _retain_entry(entry: dict[str, Any], now: int) -> bool:
-    # A pending spend is user-command evidence, never disposable observation
-    # data. Its request-id reuse window is evaluated by redemption separately.
-    if entry.get('pending_redeem'):
-        return True
-    if entry.get('state') == 'available':
-        expiry = int(entry.get('expires_at') or 0)
-        return not expiry or expiry > now
-    return now - _entry_recency(entry) <= _OBSERVATION_RETENTION_S
+    return bool(call_rust("retain_usage_entry", {"entry": entry, "now": int(now)}))
 
 
 def _write_entries(entries: dict[str, dict[str, Any]], *, now: int | None = None) -> None:
-    # Only a refresh/command with an explicit observation clock reclaims stale
-    # reconstructible rows. Scoped logout performs only its requested removal.
-    rows = [entry for entry in entries.values()
-            if now is None or _retain_entry(entry, now)]
-    rows.sort(key=_entry_recency)
-    # Writers serialize on ``<cache>.write``; the cache's own lock is what a
-    # reader racing this replace consults (json_store "Consistent absence").
+    payload = call_rust("prepare_usage_entries_for_write", {
+        "entries": entries,
+        "now": int(now) if now is not None else None,
+    })
     path = _cache_path()
     with locked_path(path):
-        write_json_atomic(path,
-                          {'schema_version': _CACHE_SCHEMA_VERSION, 'entries': rows},
-                          mode=0o600)
+        write_json_atomic(path, payload, mode=0o600)
 
 
 def _parse_usage_available_count(payload: Any) -> int | None:
     """Return the structured earned-credit count, never a quota reset time."""
-    if not isinstance(payload, dict):
-        return None
-    summary = payload.get("rate_limit_reset_credits")
-    if not isinstance(summary, dict):
-        return None
-    return _integer(
-        summary.get("available_count"), low=0, high=_MAX_AVAILABLE_COUNT
-    )
+    return call_rust("parse_usage_available_count", {"payload": payload}, sanitize=True)
 
 
 def _parse_iso_timestamp(value: Any) -> int | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.datetime.fromisoformat(
-            text.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            return None
-        timestamp = int(parsed.astimezone(datetime.timezone.utc).timestamp())
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return timestamp if timestamp > 0 else None
+    return call_rust("parse_iso_timestamp", {"value": value}, sanitize=True)
 
 
 def _parse_credit_details(payload: Any) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict) or not isinstance(payload.get("credits"), list):
-        return []
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw in payload["credits"]:
-        if len(rows) >= _MAX_DETAILS:
-            break
-        if not isinstance(raw, dict):
-            continue
-        credit_id = _bounded_text(raw.get("id"), 256)
-        if not credit_id or credit_id in seen:
-            continue
-        if str(raw.get("status") or "").strip().lower() != "available":
-            continue
-        seen.add(credit_id)
-        row: dict[str, Any] = {"id": credit_id}
-        expires_at = _parse_iso_timestamp(raw.get("expires_at"))
-        if expires_at is not None:
-            row["expires_at"] = expires_at
-        title = _bounded_text(raw.get("title"), _MAX_TITLE_CHARS)
-        description = _bounded_text(
-            raw.get("description"), _MAX_DESCRIPTION_CHARS
-        )
-        if title:
-            row["title"] = title
-        if description:
-            row["description"] = description
-        rows.append(row)
-    rows.sort(key=lambda row: (row.get("expires_at") is None, row.get("expires_at", 0), row["id"]))
-    return rows
+    return call_rust("parse_credit_details", {"payload": payload}, sanitize=True)
 
 
 def _response_json(response: Any, *, label: str) -> dict[str, Any]:
@@ -352,9 +128,6 @@ def _authenticated_get(
 ) -> dict[str, Any]:
     from lib.oauth.outbound import resolve_oauth_request
 
-    # Control-plane GETs still use the sole Codex identity owner.  A stable,
-    # hashed conversation seed prevents random session/thread headers on every
-    # poll without exposing the owner/account cache key upstream.
     token, headers, _body = resolve_oauth_request(
         "codex", {"_conv_id": f"codex-usage-reset:{affinity_key}"}, None,
         user_id=user_id,
@@ -381,7 +154,6 @@ def _authenticated_get(
     return _response_json(response, label="usage" if url.endswith("/usage") else "reset-credit details")
 
 
-
 def _codex_usage_url() -> str:
     from lib.oauth.codex import CODEX_OAUTH_CONFIG
 
@@ -400,12 +172,10 @@ def _details_url() -> str:
 def _credit_set_fingerprint(
     account_fingerprint: str, details: list[dict[str, Any]]
 ) -> str:
-    ids = sorted({row["id"] for row in details if row.get("id")})
-    if not ids:
-        return ""
-    return _fingerprint(
-        "codex-reset-credit-set", f"{account_fingerprint}\0" + "\0".join(ids)
-    )
+    return call_rust("credit_set_fingerprint", {
+        "account_fingerprint": account_fingerprint,
+        "details": details,
+    })
 
 
 def _available_entry(
@@ -415,84 +185,28 @@ def _available_entry(
     previous: dict[str, Any] | None,
     now: int,
 ) -> dict[str, Any]:
-    current_credit_set = _credit_set_fingerprint(
-        identity["account_fingerprint"], details
-    )
-    previous_available = bool(
-        previous
-        and previous.get("state") == "available"
-        and previous.get("notification_key")
-    )
-    previous_credit_set = str((previous or {}).get("credit_set_fingerprint") or "")
-
-    reuse_previous = False
-    if previous_available:
-        if current_credit_set:
-            # The first successful detail read after a count-only read adopts
-            # the stable set fingerprint without re-notifying the same credit.
-            reuse_previous = not previous_credit_set or previous_credit_set == current_credit_set
-        else:
-            reuse_previous = previous.get("available_count") == available_count
-
-    if reuse_previous:
-        notification_key = str(previous["notification_key"])
-        availability_started_at = int(
-            previous.get("availability_started_at") or now
-        )
-    elif current_credit_set:
-        notification_key = current_credit_set
-        availability_started_at = now
-    else:
-        notification_key = _fingerprint(
-            "codex-reset-availability-epoch",
-            f"{identity['account_fingerprint']}:{available_count}:{now}",
-        )
-        availability_started_at = now
-
-    entry: dict[str, Any] = {
-        **identity,
-        "state": "available",
-        "available_count": available_count,
-        "captured_at": now,
-        "availability_started_at": availability_started_at,
-        "notification_key": notification_key,
-    }
-    if current_credit_set:
-        entry["credit_set_fingerprint"] = current_credit_set
-    elif previous_credit_set and reuse_previous:
-        entry["credit_set_fingerprint"] = previous_credit_set
-    if details:
-        first = details[0]
-        for key in ("title", "description", "expires_at"):
-            if first.get(key):
-                entry[key] = first[key]
-    return entry
+    return call_rust("build_available_entry", {
+        "identity": identity,
+        "available_count": int(available_count),
+        "details": details,
+        "previous": previous,
+        "now": int(now),
+    })
 
 
 def _unknown_entry(
     identity: dict[str, str], *, reason: str, now: int, retry_at: int
 ) -> dict[str, Any]:
-    return {
-        **identity,
-        "state": "unknown",
-        "available_count": None,
-        "captured_at": now,
+    return call_rust("build_unknown_entry", {
+        "identity": identity,
         "reason": reason,
-        "next_retry_at": retry_at,
-    }
+        "now": int(now),
+        "retry_at": int(retry_at),
+    })
 
 
 def _needs_refresh(entry: dict[str, Any] | None, now: int) -> bool:
-    if entry is None:
-        return True
-    retry_at = int(entry.get("next_retry_at") or 0)
-    if retry_at > now:
-        return False
-    if entry.get("reason") in {"not_reported", "refresh_failed"}:
-        return True
-    if entry.get("refresh_failed_at"):
-        return True
-    return now - int(entry.get("captured_at") or 0) > CODEX_USAGE_RESET_TTL_S
+    return bool(call_rust("usage_needs_refresh", {"entry": entry, "now": int(now)}))
 
 
 def _project(
@@ -502,54 +216,18 @@ def _project(
     refreshing: bool,
     missing_reason: str = "not_checked",
 ) -> dict[str, Any]:
-    if entry is None:
-        return {
-            "state": "unknown",
-            "available_count": None,
-            "source": "codex_usage_api",
-            "captured_at": None,
-            "stale": False,
-            "refreshing": refreshing,
-            "reason": missing_reason,
-        }
-    captured_at = int(entry.get("captured_at") or 0)
-    refresh_failed_at = int(entry.get("refresh_failed_at") or 0)
-    stale = entry.get("state") in {"available", "none"} and (
-        now - captured_at > CODEX_USAGE_RESET_TTL_S
-        or refresh_failed_at > captured_at
-    )
-    out: dict[str, Any] = {
-        "state": entry["state"],
-        "available_count": entry.get("available_count"),
-        "source": "codex_usage_api",
-        "captured_at": captured_at,
-        "age_seconds": max(0, now - captured_at),
-        "stale": stale,
-        "refreshing": refreshing,
-    }
-    for key in (
-        "notification_key",
-        "title",
-        "description",
-        "expires_at",
-        "reason",
-    ):
-        if entry.get(key) not in (None, ""):
-            out[key] = entry[key]
-    retry_at = int(entry.get("next_retry_at") or 0)
-    if retry_at > now:
-        out["retry_after_seconds"] = retry_at - now
-    return out
+    return call_rust("project_usage_reset", {
+        "entry": entry,
+        "now": int(now),
+        "refreshing": bool(refreshing),
+        "missing_reason": missing_reason,
+    })
 
 
 def refresh_codex_usage_reset(
     *, user_id: str = "", force: bool = False, now: float | None = None
 ) -> dict[str, Any]:
-    """Refresh one owner/account snapshot synchronously.
-
-    Callers normally use :func:`codex_usage_reset_status`; this function is
-    public for deterministic tests and explicit operator diagnostics.
-    """
+    """Refresh one owner/account snapshot synchronously."""
     from lib.oauth.token_store import load_token
 
     current_time = int(time.time() if now is None else now)
@@ -570,9 +248,6 @@ def refresh_codex_usage_reset(
             missing_reason="account_identity_unavailable",
         )
 
-    # Merge the same owner/account across serving processes, but never hold a
-    # global cache lock over network I/O. Different owners may refresh in
-    # parallel; the short read-modify-write section below preserves both rows.
     with identity_flight(_cache_path(), identity["cache_key"]):
         previous = _read_entries().get(identity["cache_key"])
         if not force and not _needs_refresh(previous, current_time):
@@ -609,8 +284,6 @@ def refresh_codex_usage_reset(
                         )
                     )
                 except Exception as detail_error:
-                    # Count-only data is sufficient for detection.  Details
-                    # enrich copy/deduplication but never suppress a true offer.
                     logger.debug(
                         "[CodexUsageReset] detail fetch failed; using count only: %s",
                         detail_error,
@@ -633,8 +306,6 @@ def refresh_codex_usage_reset(
                 record_codex_usage_snapshot(
                     usage_payload, cache_key="oauth_codex", now=current_time)
             except Exception as quota_error:
-                # Quota rides on the same GET as a best-effort projection; it
-                # must never fail the reset-credit refresh.
                 logger.debug(
                     "[CodexUsageReset] quota snapshot update failed: %s",
                     quota_error)
@@ -660,8 +331,6 @@ def refresh_codex_usage_reset(
             latest_entries = _read_entries(strict=True)
             pending = (latest_entries.get(identity["cache_key"]) or {}).get('pending_redeem')
             if isinstance(pending, dict):
-                # Refresh is observation, not resolution of an ambiguous spend.
-                # Re-read under the write lock so concurrent evidence survives.
                 entry['pending_redeem'] = dict(pending)
             latest_entries[identity["cache_key"]] = entry
             _write_entries(latest_entries, now=current_time)
@@ -681,12 +350,7 @@ def _authenticated_post(
     url: str, payload: dict[str, Any], *, timeout: float, user_id: str,
     affinity_key: str,
 ) -> Any:
-    """POST one JSON control-plane command as the sole Codex identity owner.
-
-    Mirrors :func:`_authenticated_get` routing (direct vs pinned desktop
-    egress agent) but returns the raw response so the caller can distinguish
-    definitive 4xx rejections from ambiguous transport/5xx outcomes.
-    """
+    """POST one JSON control-plane command as the sole Codex identity owner."""
     from lib.oauth.outbound import resolve_oauth_request
 
     token, headers, _body = resolve_oauth_request(
@@ -733,19 +397,12 @@ def _consume_payload(response: Any) -> tuple[int, dict[str, Any] | None]:
 def _redeem_request_id(
     entry: dict[str, Any] | None, credit_id: str, now: int
 ) -> str:
-    """Reuse the persisted idempotency key for an unresolved retry.
-
-    A retry only borrows the original request id when it targets the SAME
-    credit within the bounded window; anything else mints a fresh key.
-    """
-    pending = (entry or {}).get("pending_redeem")
-    if isinstance(pending, dict):
-        created = _timestamp(pending.get("created_at")) or 0
-        if (pending.get("credit_id") == credit_id
-                and isinstance(pending.get("redeem_request_id"), str)
-                and 0 <= now - created < _PENDING_REDEEM_TTL_S):
-            return pending["redeem_request_id"]
-    return str(uuid.uuid4())
+    """Reuse the persisted idempotency key for an unresolved retry."""
+    return call_rust("select_redeem_request_id", {
+        "entry": entry,
+        "credit_id": credit_id,
+        "now": int(now),
+    })
 
 
 def _write_pending_redeem(
@@ -757,9 +414,6 @@ def _write_pending_redeem(
         if entry is None:
             if pending is None:
                 return
-            # No projection row exists yet.  Idempotency persistence must
-            # not be skipped, so the record rides on a placeholder whose old
-            # captured_at keeps it immediately refresh-eligible.
             entry = {
                 **identity,
                 "state": "unknown",
@@ -797,13 +451,9 @@ def _consume_under_lock(
     if _identity(load_token("codex") or {}, user_id) != identity:
         return {"ok": False, "error": "account_changed"}
 
-    # Details arrive expiry-ascending, so the first row is the credit that
-    # would be lost soonest.
     credit_id = details[0]["id"]
     entry = _read_entries().get(identity["cache_key"])
     request_id = _redeem_request_id(entry, credit_id, now)
-    # Persist the idempotency key BEFORE the spend: a retry after an
-    # ambiguous outcome reuses it instead of risking a second credit.
     _write_pending_redeem(identity, {
         "credit_id": credit_id,
         "redeem_request_id": request_id,
@@ -825,50 +475,32 @@ def _consume_under_lock(
             "idempotency record retained: %s", error)
         return {"ok": False, "error": "unresolved"}
 
-    code = str((payload or {}).get("code") or "")
-    if status == 200 and code == _CONSUME_SUCCESS_CODE:
+    classified = call_rust("classify_consume_response", {
+        "status": status,
+        "payload": payload,
+    }, sanitize=True)
+    if classified["clear_pending"]:
         _write_pending_redeem(identity, None, now=now)
-        result: dict[str, Any] = {"ok": True, "code": code}
-        windows_reset = _integer(
-            (payload or {}).get("windows_reset"),
-            low=0, high=_MAX_AVAILABLE_COUNT)
-        if windows_reset is not None:
-            result["windows_reset"] = windows_reset
-        credit_body = (payload or {}).get("credit")
-        if isinstance(credit_body, dict):
-            redeemed_at = _bounded_text(credit_body.get("redeemed_at"), 64)
-            if redeemed_at:
-                result["redeemed_at"] = redeemed_at
+    result = classified["result"]
+    if result.get("ok"):
         logger.info(
             "[CodexUsageReset] reset credit consumed for owner/account %s",
             identity["cache_key"][:8])
-        return result
-    if status == 200 and code in _CONSUME_DEFINITIVE_CODES:
-        _write_pending_redeem(identity, None, now=now)
-        return {"ok": False, "error": code}
-    if 400 <= status < 500:
-        _write_pending_redeem(identity, None, now=now)
+    elif result.get("error") == "upstream_rejected":
         logger.info(
             "[CodexUsageReset] consume definitively rejected with HTTP %s",
             status)
-        return {"ok": False, "error": "upstream_rejected", "status": status}
-    logger.warning(
-        "[CodexUsageReset] consume outcome unresolved "
-        "(status=%s, code=%r); idempotency record retained", status, code)
-    return {"ok": False, "error": "unresolved"}
+    elif result.get("error") == "unresolved":
+        logger.warning(
+            "[CodexUsageReset] consume outcome unresolved "
+            "(status=%s); idempotency record retained", status)
+    return result
 
 
 def consume_codex_usage_reset(
     *, user_id: str = "", now: float | None = None
 ) -> dict[str, Any]:
-    """Redeem one banked reset credit as an explicitly confirmed command.
-
-    The owner/account singleflight lock serializes the spend with refreshes;
-    afterwards the cache is force-refreshed and the settled projection is
-    published so every surface reconciles immediately.  The returned dict
-    always carries ``ok`` plus a machine-readable ``error`` on failure and
-    the fresh ``reset_offer`` projection whenever the account was reachable.
-    """
+    """Redeem one banked reset credit as an explicitly confirmed command."""
     from lib.oauth.token_store import load_token
 
     current_time = int(time.time() if now is None else now)
@@ -892,6 +524,7 @@ def consume_codex_usage_reset(
     outcome["reset_offer"] = projection
     return outcome
 
+
 def _is_refreshing(cache_key: str) -> bool:
     with _state_lock:
         return cache_key in _refreshing_keys
@@ -900,13 +533,7 @@ def _is_refreshing(cache_key: str) -> bool:
 def _publish_codex_usage_reset_update(
     *, user_id: str, reset_offer: dict[str, Any]
 ) -> None:
-    """Publish one bounded owner-scoped completion projection, fail-soft.
-
-    The HTTP status read remains the durable reconciliation path.  This frame
-    only lets an already-connected browser consume the daemon's result without
-    issuing a second status request; lost frames converge through its bounded
-    fallback timer.
-    """
+    """Publish one bounded owner-scoped completion projection, fail-soft."""
     if not str(user_id or "").strip():
         return
     try:
@@ -924,7 +551,6 @@ def _publish_codex_usage_reset_update(
             user_id=user_id,
         )
     except Exception as error:
-        # Push is an optimization, never the authority for account state.
         logger.debug(
             "[CodexUsageReset] completion push failed; browser will reconcile: %s",
             error,
@@ -934,13 +560,7 @@ def _publish_codex_usage_reset_update(
 def trigger_codex_usage_reset_refresh(
     *, user_id: str = "", force: bool = False
 ) -> bool:
-    """Start one process-local daemon refresh for the current owner/account.
-
-    ``force=True`` bypasses the reset-credit entry freshness check inside
-    :func:`refresh_codex_usage_reset`; callers use it when a different
-    projection on the same GET (the quota snapshot) is due even though the
-    reset-credit entry itself is still fresh.
-    """
+    """Start one process-local daemon refresh for the current owner/account."""
     from lib.oauth.token_store import load_token
 
     identity = _identity(load_token("codex") or {}, user_id)
@@ -969,9 +589,6 @@ def trigger_codex_usage_reset_refresh(
                     "[CodexUsageReset] daemon refresh failed before projection: %s",
                     error,
                 )
-            # The identity claim remains live through completion publication;
-            # another request for this identity cannot duplicate the query
-            # while its receipt is still being published.
             if reset_offer is not None:
                 _publish_codex_usage_reset_update(
                     user_id=user_id,
@@ -1000,12 +617,7 @@ def codex_usage_reset_status(
     *, user_id: str = "", refresh_if_stale: bool = True,
     now: float | None = None, quota_refresh_due: bool = False,
 ) -> dict[str, Any]:
-    """Return a non-blocking ``available|none|unknown`` status projection.
-
-    ``quota_refresh_due`` marks the cached quota snapshot as missing or older
-    than :data:`CODEX_USAGE_QUOTA_FRESH_S`; one extra refresh is then allowed
-    once per freshness window even when the reset-credit entry is still fresh.
-    """
+    """Return a non-blocking ``available|none|unknown`` status projection."""
     from lib.oauth.token_store import load_token
 
     current_time = int(time.time() if now is None else now)
@@ -1039,11 +651,6 @@ def codex_usage_reset_status(
     refresh_needed = refresh_if_stale and (
         _needs_refresh(entry, current_time) or quota_due)
     if refresh_needed:
-        # A quota-driven trigger must reach the network even when the
-        # reset-credit entry is fresh: the daemon's inner freshness check
-        # would otherwise discard the one refresh this window allows, leaving
-        # a restarted process (empty in-memory quota cache) without a quota
-        # snapshot until the 30-minute entry TTL expires.
         trigger_codex_usage_reset_refresh(user_id=user_id, force=quota_due)
     projected = _project(
         entry,
@@ -1052,7 +659,6 @@ def codex_usage_reset_status(
     )
     if (refresh_needed and not projected["refreshing"]
             and "retry_after_seconds" not in projected):
-        # Covers an already-finished/changed projection, never admission pressure.
         projected["retry_after_seconds"] = _STATUS_RECONCILE_RETRY_S
     return projected
 
@@ -1064,35 +670,17 @@ def clear_codex_usage_reset_cache(
     """Remove explicitly selected rows; clearing everything requires opt-in."""
     if not str(account_id or "").strip() and owner_user_id is None and not clear_all:
         return 0
-    account_fingerprint = (
-        _fingerprint("codex-account", str(account_id).strip())
-        if str(account_id or "").strip()
-        else ""
-    )
-    owner_fingerprint = (
-        _fingerprint("owner", str(owner_user_id or "legacy"))
-        if owner_user_id is not None
-        else ""
-    )
     with locked_path(_cache_path() + ".write"):
         entries = _read_entries(strict=True)
-        kept: dict[str, dict[str, Any]] = {}
-        removed = 0
-        for key, entry in entries.items():
-            account_matches = (
-                not account_fingerprint
-                or entry.get("account_fingerprint") == account_fingerprint
-            )
-            owner_matches = (
-                not owner_fingerprint
-                or entry.get("owner_fingerprint") == owner_fingerprint
-            )
-            if account_matches and owner_matches:
-                removed += 1
-            else:
-                kept[key] = entry
+        res = call_rust("filter_clear_usage_entries", {
+            "entries": entries,
+            "account_id": str(account_id or ""),
+            "owner_user_id": None if owner_user_id is None else str(owner_user_id),
+            "clear_all": bool(clear_all),
+        })
+        removed = int(res["removed"])
         if removed:
-            _write_entries(kept)
+            _write_entries(res["kept"])
     return removed
 
 

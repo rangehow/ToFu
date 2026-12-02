@@ -25,6 +25,7 @@ import { createPanel, type PanelIdentity } from './panel';
 import type { OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
+import { mountWorldEmptySurface } from '../../surfaces/world-empty';
 
 export type ConversationDock = 'closed' | 'brief';
 /** What the world asks of the application shell; it never reaches into chat chrome itself. */
@@ -42,6 +43,12 @@ export interface WorldShell {
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
   dock(mode: ConversationDock): void;
   classic(): void;
+  /** Optional first-run Studio Launchpad actions rendered on a clean empty office floor. */
+  activateOffice?(): Promise<void> | void;
+  openPaper?(): void;
+  openSubscriptions?(): void;
+  openEdition?(): void;
+  readEditionTier?(): Promise<'community' | 'pro' | 'lab' | 'enterprise' | null>;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -90,7 +97,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     router: t('world.role.router'), watchdog: t('world.role.watchdog'), lead: team => t('world.role.lead', { team }),
   };
   const scene = createOffice({ open: target => open(target) });
-  const hud = createHud({ classic: () => shell.classic() });
+  const hud = createHud({ classic: () => shell.classic(), openEdition: shell.openEdition });
+  if (shell.readEditionTier) {
+    void shell.readEditionTier().then(tier => {
+      if (tier) hud.setEditionBadge(tier);
+    }).catch(() => {});
+  }
   const journals = createJournals(live.deliverables, schedule);
   const panel = createPanel({
     close: () => closePanel(),
@@ -110,14 +122,43 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   });
   const empty = document.createElement('div');
   empty.className = 'w-empty';
-  empty.hidden = true;
-  const emptyText = document.createElement('span');
-  emptyText.textContent = t('world.empty');
-  const emptyRetry = createButton({ label: t('world.brief.retry'), size: 'sm', variant: 'secondary',
-    onClick: () => live.retryDiscovery() });
-  emptyRetry.hidden = true;
-  emptyRetry.dataset.officeDiscoveryRetry = '';
-  empty.append(emptyText, emptyRetry);
+  let activatingOffice = false;
+  const emptyProps = (visible: boolean, loadFailed: boolean) => ({
+    visible,
+    loadFailed,
+    activating: activatingOffice,
+    eyebrow: t('world.title'),
+    title: t(loadFailed ? 'leadOffice.readFailed' : 'world.office.owner'),
+    description: t('world.empty'),
+    classicLabel: t('world.brief.openClassic'),
+    retryLabel: t('world.brief.retry'),
+    activateLabel: shell.activateOffice ? t('world.empty.activateOffice') : undefined,
+    activatingLabel: shell.activateOffice ? t('world.empty.activating') : undefined,
+    openPaperLabel: shell.openPaper ? t('world.empty.openPaper') : undefined,
+    connectSubsLabel: shell.openSubscriptions ? t('world.empty.connectSubs') : undefined,
+  });
+  const emptySurface = mountWorldEmptySurface(
+    empty,
+    emptyProps(false, false),
+    {
+      onClassic: () => shell.classic(),
+      onRetry: () => live.retryDiscovery(),
+      onActivate: shell.activateOffice
+        ? async () => {
+            activatingOffice = true;
+            emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            try {
+              await shell.activateOffice?.();
+            } finally {
+              activatingOffice = false;
+              emptySurface.update(emptyProps(Boolean(live.state.error), live.state.error === 'load-failed'));
+            }
+          }
+        : undefined,
+      onOpenPaper: shell.openPaper ? () => shell.openPaper?.() : undefined,
+      onConnectSubs: shell.openSubscriptions ? () => shell.openSubscriptions?.() : undefined,
+    },
+  );
   // The office's loading card: what share of its first reads has answered, over the already painted floor.
   const loader = document.createElement('div');
   loader.className = 'w-loader';
@@ -141,8 +182,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   /** The docked column lies over the right of the floor: the camera keeps its scale and frames what stays
    * visible. A column that covers the whole floor (narrow windows) hides it, so the view is left as it was. */
   function syncInsets() {
+    if (panel.head.hidden) {
+      scene.setInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+      return;
+    }
     const box = stage.getBoundingClientRect();
-    const edge = panel.head.hidden ? box.right : panel.head.getBoundingClientRect().left;
+    const edge = panel.head.getBoundingClientRect().left;
     scene.setInsets({ top: 0, right: edge > box.left ? Math.max(0, box.right - edge) : 0, bottom: 0, left: 0 });
   }
   function dock(mode: ConversationDock) {
@@ -377,23 +422,35 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       const count = t('world.loading.progress', { done, total });
       if (loaderCount.textContent !== count) loaderCount.textContent = count;
     }
-    empty.hidden = !live.state.error;
     const loadFailed = live.state.error === 'load-failed';
-    emptyText.textContent = t(loadFailed ? 'leadOffice.readFailed' : 'world.empty');
-    emptyRetry.hidden = !loadFailed;
+    emptySurface.update(emptyProps(Boolean(live.state.error), loadFailed));
   }
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over
   // the floor (the camera pans to the chosen person) and never rearranges the office.
-  const onResize = () => {
-    scene.resize(scene.element.clientWidth || window.innerWidth, scene.element.clientHeight || window.innerHeight);
+  const applyResize = (width: number, height: number) => {
+    scene.resize(width || window.innerWidth, height || window.innerHeight);
     syncInsets();
     schedule();
   };
-  window.addEventListener('resize', onResize);
-  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : undefined;
+  const onWindowResize = () => {
+    applyResize(scene.element.clientWidth, scene.element.clientHeight);
+  };
+  window.addEventListener('resize', onWindowResize);
+  const resizeObserver = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver(entries => {
+        const rect = entries[0]?.contentRect;
+        applyResize(rect?.width || scene.element.clientWidth, rect?.height || scene.element.clientHeight);
+      })
+    : undefined;
   resizeObserver?.observe(stage);
-  onResize();
+  if (resizeObserver) {
+    // ResizeObserver delivers the initial box before first paint without forcing
+    // a synchronous layout immediately after root.append().
+    schedule();
+  } else {
+    onWindowResize();
+  }
 
   function onKey(event: KeyboardEvent) {
     if (event.key !== 'Escape' || !panel.isOpen()) return;
@@ -408,11 +465,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   return {
     dispose() {
+      emptySurface.dispose();
       live.stop();
       journals.dispose();
       resizeObserver?.disconnect();
       scene.destroy();
-      window.removeEventListener('resize', onResize);
+      window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('keydown', onKey);
       window.clearInterval(minute);
       if (frame) cancelAnimationFrame(frame);

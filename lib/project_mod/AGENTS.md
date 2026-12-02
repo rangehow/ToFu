@@ -238,7 +238,7 @@ tree. Only the test files the merge can affect run (recorded
 runs decide), a record at the current tip answers its outcome without
 rerunning, and only a reproduced regression counts as `regressed`. `impact_recorder.py` (pytest plugin, `sys.monitoring` plus an audit
 hook) and `impact_selection.py` own the observations and selection policy;
-`lib/storage_authority_sql/impact_cache.py` owns their reconstructible cache
+`lib/project_mod/impact_cache.py` owns their reconstructible cache
 next to the warm merge checkout, keyed by the project interpreter, a canonical
 test environment (never the launching conversation's variables) and the
 recording semantics only — selection/orchestration edits must not invalidate
@@ -257,13 +257,21 @@ after a landing and before a new lane: a bound lane waits for release or
 bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
 row). `branch_landing.py` owns the landing command (`scripts/git_land.py` is its
 thin wrapper); `merge_queue.py` owns durable landing intents, condition-based
-retry, repair-Turn dispatch and the per-repository driver. A non-fast-forward
-landing verifies the merged result; a fast-forward uses the lane's verified
-tree. Contracts: "Landing verification", "Merge queue" and "Lanes" in
+retry, repair-Turn dispatch and the per-repository driver; `green_spine.py` is
+the thin Python boundary adapter over the Rust Green Spine authority
+(`packages/tofu-workspace/src/green_spine.rs`, CLI `tofu-land`,
+`refs/tofu/verified`, O(log N) bisect, object-only `mainline=1` auto-revert,
+and worktree orphan audit). Landing publishes fast by default (owner decision
+2026-11-30): merged-result tests are decoupled to the asynchronous Green Spine
+verifier, `--verify` opts into synchronous pre-publication verification, and
+only the delta-sized publication section holds the protected step. A
+fast-forward uses the lane's verified tree.
+Contracts: "Landing verification", "Merge queue" and "Lanes" in
 `docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
 `test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py`,
-`test_lane_sync.py`, `test_merge_queue.py` and both `test_git_land_*` suites.
+`test_lane_sync.py`, `test_merge_queue.py`, `test_green_spine.py` and both
+`test_git_land_*` suites.
 
 `task_spares.py` owns the prepared checkouts task workspaces take instead of
 checking out a whole tree, the recycling of retired task checkouts into them,
@@ -306,7 +314,7 @@ that can never publish recorded as its own (`delivery.disposable_checkpoints`). 
 to a size, age, count or identifier nobody proved. `disposable_checkpoints_or_persisted` is the
 evidence read: the live store, or the same `integration.status` rows read-only from the proven
 active SQLite authority when a standalone process holds no Sidecar client
-(`lib/storage_authority_sql/offline_integration.py`); it returns evidence only, never widens the
+(`lib/project_mod/offline_integration.py`); it returns evidence only, never widens the
 proof, and fails closed on a backend or authority it cannot prove. When neither source answers,
 `stale_residue.EvidenceUnavailable` makes the landing record a fingerprint-free wait (`retry=None`)
 that re-plans on the next pass; never turn an unreadable evidence source into a conflict hold or

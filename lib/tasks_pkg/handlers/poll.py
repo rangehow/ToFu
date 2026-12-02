@@ -27,14 +27,10 @@ from lib.tasks_pkg.executor import (
     _finalize_tool_round,
     tool_registry,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
-# A blocking poll costs no model request, so it may wait up to the poll tool's
-# declared cap, clamped below the stuck-task reaper (reaper_safe_wait_s). It
-# wakes on completion and ends early on Stop or on input waiting for this
-# turn's next round boundary (lib.tasks_pkg.wait_interruption). Command waits
-# are sliced so those checks stay prompt.
 _WAIT_SLICE_S = 1.0
 _WAIT_ENDED_EARLY = {
     'cancelled': 'Wait cancelled: the tool call ended; the command remains running.',
@@ -57,22 +53,11 @@ def _wait_ended_text(task: dict, ended_by: str) -> str:
 
 def _normalize_ids(fn_args: dict) -> list[str]:
     """Accept ``id`` / ``ids`` plus the legacy per-family key names."""
-    raw: list[str] = []
-    for key in ('id', 'command_id', 'agent_id', 'task_id'):
-        value = fn_args.get(key)
-        if isinstance(value, str) and value.strip():
-            raw.append(value.strip())
-    for key in ('ids', 'agent_ids', 'assignment_ids'):
-        values = fn_args.get(key)
-        if isinstance(values, list):
-            raw.extend(str(v).strip() for v in values if str(v or '').strip())
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in raw:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+    return list(
+        _rust_bridge.call(
+            'handlers.normalize_poll_ids', {'fn_args': fn_args}, sanitize=True
+        )
+    )
 
 
 def _poll_wait_cap_s() -> float:
@@ -82,13 +67,13 @@ def _poll_wait_cap_s() -> float:
 
 
 def _coerce_wait_s(fn_args: dict) -> float:
-    # ``timeout_seconds`` is the legacy await_agents / await_project_workers spelling.
-    value = fn_args.get('wait_s', fn_args.get('timeout_seconds', 0))
-    try:
-        requested = max(0.0, float(value or 0))
-    except (TypeError, ValueError):
-        return 0.0
-    return min(_poll_wait_cap_s(), requested) if requested else 0.0
+    return float(
+        _rust_bridge.call(
+            'handlers.coerce_wait_s',
+            {'fn_args': fn_args, 'cap_s': float(_poll_wait_cap_s())},
+            sanitize=True,
+        )
+    )
 
 
 def _wait_interruption(task: dict, polled=(), runtime_context=None):
@@ -170,24 +155,15 @@ def _refuse_foreign_handles(task: dict, fn_name: str, ids: list[str], user_id: A
     if not refused:
         return None
     from lib.tools.result_envelope import typed_tool_error
-    if fn_name == 'kill':
-        authority = ('stop only background commands (bg_* handles) it started '
-                     'itself; stopping other work is its coordinator\'s authority. '
-                     'Nothing was stopped.')
-    else:
-        authority = ('poll only background commands (bg_* handles) it started '
-                     'itself; waiting on another agent, task or command could '
-                     'deadlock its coordinator. Nothing was read or waited on.')
+    spec = _rust_bridge.call(
+        'handlers.build_poll_foreign_refusal',
+        {'fn_name': fn_name, 'refused': refused}, sanitize=True)
     tool_content = typed_tool_error(
-        'background_handle_not_owned', retryable=False,
-        message=(f'{fn_name} refused {", ".join(refused)}: a delegated worker '
-                 f'can {authority}'),
-        next_action=('Pass only bg_* ids from your own run_command(background=true) '
-                     'receipts; poll with no id lists them. Report any other handle '
-                     'in your final result for your coordinator.'),
+        spec['code'], retryable=bool(spec['retryable']),
+        message=spec['message'], next_action=spec['next_action'],
     ).to_model_text()
     meta = _build_simple_meta(
-        fn_name, tool_content, source='Kill' if fn_name == 'kill' else 'Poll',
+        fn_name, tool_content, source=spec['source'],
         title='Handle not owned', snippet=tool_content[:200], badge='error')
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tool_content
@@ -274,73 +250,72 @@ def _await_commands(ids: list[str], user_id: Any, deadline: float,
 
 def _format_command_section(info: dict, *, waited: bool,
                             delivery: str, ended_by: str = '', task: dict | None = None) -> str:
-    command_id = info['command_id']
-    if info['status'] == 'completed':
-        result_text = info['result'] or '(no output)'
-        return (f'== {command_id} (background command) ==\n'
-                f'completed (elapsed {info["elapsed_s"]}s):\n\n{result_text}')
-    admission = info.get('admission')
-    state = (f'not started (elapsed {info["elapsed_s"]}s): {admission}.' if admission
-             else f'still running (elapsed {info["elapsed_s"]}s).')
-    text = (f'== {command_id} (background command) ==\n'
-            f'{state} Command: {info["command"][:200]}')
-    if ended_by:
-        text += '\n\n' + _wait_ended_text(task or {}, ended_by)
-    elif waited:
+    wait_ended_text = _wait_ended_text(task or {}, ended_by) if ended_by else None
+    wait_cap_advice = None
+    if not ended_by and waited and info.get('status') != 'completed':
         from lib.tools.background_guidance import background_wait_cap_advice
-        text += '\n\nWait cap reached. ' + background_wait_cap_advice(
-            command_id, delivery=delivery)
-    return text
+        wait_cap_advice = background_wait_cap_advice(info['command_id'], delivery=delivery)
+    return str(
+        _rust_bridge.call(
+            'handlers.format_poll_command_section',
+            {
+                'info': info,
+                'waited': bool(waited),
+                'wait_ended_text': wait_ended_text,
+                'wait_cap_advice': wait_cap_advice,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _dashboard(task: dict, user_id: Any, scope: str | None = None) -> str:
     from lib.tasks_pkg.background_commands import list_background_commands
-    lines: list[str] = []
-    for cmd in list_background_commands(user_id=user_id, task_id=scope):
-        conv = f", conv {cmd['conv_id'][:8]}" if cmd.get('conv_id') else ''
-        lines.append(f"- {cmd['command_id']} [command, {cmd['status']}, "
-                     f"{cmd['elapsed_s']}s{conv}] {cmd['command'][:120]}")
-    if scope is not None:
-        return ('Background handles:\n' + '\n'.join(lines) if lines
-                else 'No background work is currently running.')
-    session = _swarm_session(task)
-    if session is not None:
-        try:
-            status = session.get_status() or {}
-        except Exception as _e:
-            logger.debug('probe swarm status failed: %s', _e)
-            status = {}
-        for agent_id, info in status.items():
-            if info.get('status') not in ('completed', 'failed', 'cancelled'):
-                lines.append(
-                    f"- {agent_id} [swarm agent, {info.get('status')}, "
-                    f"role={info.get('role')}] {info.get('objective', '')[:120]}")
-    uid = _user_int(task)
-    if uid is not None:
-        try:
-            from lib.tasks_pkg.manager.runtime import chat_task_runtime
-            for t in chat_task_runtime.snapshot_owned(user_id=uid):
-                if t.get('status') != 'running' or t.get('id') == task.get('id'):
-                    continue
-                elapsed = round(time.time() - t.get('created_at', time.time()))
-                lines.append(
-                    f"- {t['id']} [task, running {elapsed}s] "
-                    f"conversation {str(t.get('convId') or '?')[:12]}")
-        except Exception as exc:
-            logger.debug('[poll] task dashboard failed: %s', exc)
-    if not lines:
-        return 'No background work is currently running.'
-    return 'Background handles:\n' + '\n'.join(lines)
+    commands = list(list_background_commands(user_id=user_id, task_id=scope))
+    swarm_agents: list[dict] = []
+    tasks_list: list[dict] = []
+    if scope is None:
+        session = _swarm_session(task)
+        if session is not None:
+            try:
+                status = session.get_status() or {}
+            except Exception as _e:
+                logger.debug('probe swarm status failed: %s', _e)
+                status = {}
+            for agent_id, info in status.items():
+                row = dict(info) if isinstance(info, dict) else {}
+                row['agent_id'] = agent_id
+                swarm_agents.append(row)
+        uid = _user_int(task)
+        if uid is not None:
+            try:
+                from lib.tasks_pkg.manager.runtime import chat_task_runtime
+                now = time.time()
+                for t in chat_task_runtime.snapshot_owned(user_id=uid):
+                    if t.get('status') != 'running' or t.get('id') == task.get('id'):
+                        continue
+                    tasks_list.append({
+                        'id': t['id'],
+                        'elapsed': round(now - t.get('created_at', now)),
+                        'conv_id': str(t.get('convId') or '?'),
+                    })
+            except Exception as exc:
+                logger.debug('[poll] task dashboard failed: %s', exc)
+    return str(
+        _rust_bridge.call(
+            'handlers.format_poll_dashboard',
+            {
+                'commands': commands,
+                'swarm_agents': swarm_agents,
+                'tasks': tasks_list,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _durable_command_section(handle_id: str, task: dict) -> str | None:
-    """A bg_* handle this process does not know, answered from its durable evidence.
-
-    The registry is process-local, so a re-exec forgets every handle while the
-    conversation keeps the command's receipt (2026-11-12 09:07: "Unknown handle"
-    made a Worker rerun a finished command in the foreground). Reads only the
-    task's own conversation; claims no consumption, wait or kill authority.
-    """
+    """A bg_* handle this process does not know, answered from its durable evidence."""
     from lib.tasks_pkg.background_commands import (
         is_background_command_id, recorded_background_command,
     )
@@ -349,34 +324,29 @@ def _durable_command_section(handle_id: str, task: dict) -> str | None:
     uid = _user_int(task)
     if not is_background_command_id(handle_id) or not conv_id or uid is None:
         return None
-    header = f'== {handle_id} (background command) ==\n'
     from lib.message_queue import background_command_receipt
     from lib.storage.errors import StorageError
+    storage_error_code = None
+    receipt = None
+    record = None
     try:
         receipt = background_command_receipt(conv_id, handle_id, user_id=uid)
     except StorageError as exc:
-        return (header + 'not registered in this server process, and its durable receipt '
-                f'could not be read ({exc.code}). Poll it again; do not rerun it yet.')
-    if receipt is not None:
-        meta = receipt.get('backgroundCommand') or {}
-        state = str(meta.get('status') or 'completed')
-        if meta.get('exitCode') is not None:
-            state += f', exit code {meta["exitCode"]}'
-        return (header + f'{state}. The server restarted since this command started; '
-                'this is its durable completion receipt:\n\n' + receipt['payload']['text'])
-    record = recorded_background_command(handle_id, user_id=uid, conv_id=conv_id)
-    if record is not None:
-        state = (f'finished before a server restart (exit code {record["exit_code"]})'
-                 if record['exit_code'] is not None else
-                 'started before a server restart; it has not been reattached yet')
-        return (header + f'{state}. Startup recovery delivers its result into this '
-                'conversation once it settles the command\'s record. Poll again later; '
-                f'do not rerun it. Command: {record["command"][:200]}')
-    return (header + 'lost with a server restart: this server process does not know the '
-            'handle, and this conversation holds no durable receipt or record for it. Its '
-            'result was either delivered into this conversation earlier (look for its '
-            'completion notice) or lost with the restart, so its outcome is unknown. Check '
-            'what the command changed before running it again.')
+        storage_error_code = str(exc.code)
+    if storage_error_code is None and receipt is None:
+        record = recorded_background_command(handle_id, user_id=uid, conv_id=conv_id)
+    return str(
+        _rust_bridge.call(
+            'handlers.format_durable_command_section',
+            {
+                'handle_id': handle_id,
+                'storage_error_code': storage_error_code,
+                'receipt': receipt,
+                'record': record,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _await_swarm(swarm_ids: list[str], task: dict, mode: str,
@@ -503,9 +473,6 @@ def _handle_poll(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
             if durable is not None:
                 sections.append(durable)
                 continue
-            # Reuse the result-read authority, including its foreign-session
-            # fence. Recovery never waits/restarts or grants kill authority,
-            # and registered command/swarm/task handles never take this path.
             from lib.swarm.integration._tools import _resolve_one_agent_result
             recovered = _resolve_one_agent_result(
                 handle_id, task_id=task['id'], task=task)
@@ -570,42 +537,26 @@ def _handle_kill(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
     killed = 0
     for handle_id in ids:
         kind, payload = _route(handle_id, task, user_id, scope)
+        status, killed_ok, cancelled_pending = '', False, False
         if kind == 'command':
-            if payload['status'] == 'completed':
-                sections.append(f'{handle_id}: already finished.')
-            elif kill_background_command(handle_id, user_id=user_id, task_id=scope):
-                sections.append(
-                    f'{handle_id}: kill signalled (background command; '
-                    f'process tree receives SIGTERM then SIGKILL).')
-                killed += 1
-            else:
-                sections.append(f'{handle_id}: could not be killed.')
+            status = str(payload.get('status') or '')
+            if status != 'completed':
+                killed_ok = bool(kill_background_command(handle_id, user_id=user_id, task_id=scope))
         elif kind == 'swarm':
             session, info = payload
             status = str(info.get('status') or '')
-            if status in ('completed', 'failed', 'cancelled'):
-                sections.append(f'{handle_id}: already finished ({status}).')
-            elif status == 'pending' and session.cancel_pending_agent(handle_id):
-                sections.append(
-                    f'{handle_id}: cancelled before it started (swarm agent).')
-                killed += 1
-            elif status not in ('running', 'retrying'):
-                sections.append(
-                    f'{handle_id}: cannot kill — the agent is {status or "pending"}, '
-                    'not running. The whole swarm stops with the task\'s Stop.')
-            elif session.kill_agent(handle_id):
-                sections.append(f'{handle_id}: kill signalled (swarm agent).')
-                killed += 1
-            else:
-                sections.append(f'{handle_id}: could not be killed.')
-        elif kind == 'task':
-            sections.append(
-                f'{handle_id}: cannot kill a task in another conversation '
-                'from here — use that conversation\'s Stop control.')
-        else:
-            sections.append(
-                f'{handle_id}: unknown handle. Call poll with no arguments '
-                'to list what is running.')
+            if status == 'pending':
+                cancelled_pending = bool(session.cancel_pending_agent(handle_id))
+            elif status in ('running', 'retrying'):
+                killed_ok = bool(session.kill_agent(handle_id))
+        outcome = _rust_bridge.call(
+            'handlers.format_kill_handle_outcome',
+            {'handle_id': handle_id, 'kind': kind or '', 'status': status,
+             'killed_ok': killed_ok, 'cancelled_pending': cancelled_pending},
+            sanitize=True)
+        sections.append(outcome['line'])
+        if outcome.get('killed'):
+            killed += 1
 
     tool_content = '\n'.join(sections)
     meta = _build_simple_meta(

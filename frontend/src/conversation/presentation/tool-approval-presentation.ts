@@ -406,23 +406,38 @@ export function createToolApprovalPresentation(
     )}</div></div>`;
   }
 
-  function approvalButtonsHtml(approvalId: BoundedText): string {
+  function approvalButtonsHtml(approvalId: BoundedText, toolName = ''): string {
     const approveLabel = translatedHtml('toolApproval.approve');
     const rejectLabel = translatedHtml('toolApproval.reject');
+    const cleanTool = toolName.trim();
+    const canDisable = Boolean(
+      cleanTool
+      && cleanTool !== 'search_tools'
+      && cleanTool !== 'execute'
+      && cleanTool !== 'execute_tools'
+      && cleanTool !== 'execute_program',
+    );
+    const rejectDisableLabel = canDisable ? translatedHtml('toolApproval.rejectAndDisable') : '';
     if (approvalId.truncated) {
+      const disabledBlockBtn = canDisable
+        ? `\n           <button class="ptool-reject-disable-btn" type="button" disabled>${rejectDisableLabel}</button>`
+        : '';
       return `<div class="ptool-preview-limit">${translatedHtml(
         'toolApproval.approvalIdLimit',
         { n: APPROVAL_ID_UNITS },
       )}</div>
          <div class="ptool-approval-btns">
            <button class="ptool-approve-btn" type="button" disabled><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> ${approveLabel}</button>
-           <button class="ptool-reject-btn" type="button" disabled><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg> ${rejectLabel}</button>
+           <button class="ptool-reject-btn" type="button" disabled><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg> ${rejectLabel}</button>${disabledBlockBtn}
          </div>`;
     }
     const escapedId = escapeHtmlText(approvalId.value);
+    const disableBtnHtml = canDisable
+      ? `\n           <button class="ptool-reject-disable-btn" type="button" data-approval-id="${escapedId}" data-tool-name="${escapeHtmlText(cleanTool)}" data-tofu-action="event.stopPropagation();rejectAndDisableTool(this.dataset.approvalId,this.dataset.toolName)" title="${escapeHtmlText(translate('toolApproval.rejectAndDisableTitle', { tool: cleanTool }))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg> ${rejectDisableLabel}</button>`
+      : '';
     return `<div class="ptool-approval-btns">
            <button class="ptool-approve-btn" type="button" data-approval-id="${escapedId}" data-tofu-action="event.stopPropagation();resolveWriteApproval(this.dataset.approvalId,true)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> ${approveLabel}</button>
-           <button class="ptool-reject-btn" type="button" data-approval-id="${escapedId}" data-tofu-action="event.stopPropagation();resolveWriteApproval(this.dataset.approvalId,false)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg> ${rejectLabel}</button>
+           <button class="ptool-reject-btn" type="button" data-approval-id="${escapedId}" data-tofu-action="event.stopPropagation();resolveWriteApproval(this.dataset.approvalId,false)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg> ${rejectLabel}</button>${disableBtnHtml}
          </div>`;
   }
 
@@ -435,6 +450,7 @@ export function createToolApprovalPresentation(
     if (!rawApprovalId) return '';
 
     const approvalId = boundedText(rawApprovalId, APPROVAL_ID_UNITS);
+    const toolName = safeText(field(roundValue, 'toolName'));
     const metadata = record(field(roundValue, 'approvalMeta'));
     const detailHtml = renderRiskFields(metadata)
       || renderBatch(metadata)
@@ -451,7 +467,7 @@ export function createToolApprovalPresentation(
            )}</span>
          </div>
          ${detailHtml}
-         ${approvalButtonsHtml(approvalId)}
+         ${approvalButtonsHtml(approvalId, toolName)}
        </div>`;
   }
 

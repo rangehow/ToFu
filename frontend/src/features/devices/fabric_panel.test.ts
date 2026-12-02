@@ -1,0 +1,200 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
+import type { DevicesStore } from './live';
+import type { FabricSnapshot } from './model';
+
+function sampleFabric(): FabricSnapshot {
+  return {
+    available: true,
+    rev: 2,
+    config: {
+      home_roots: [],
+      ssh_hosts: [],
+      service_nodes: [],
+      grants: [],
+      workspaces: [],
+      services: [],
+      network_exports: [],
+      task_network_grants: [],
+      ssh_manifests: [],
+    },
+    graph: {
+      schema: 'tofu.resource-graph/v1',
+      home_id: 'home',
+      generated_at: 1000,
+      entities: [{ id: 'node:home', kind: 'node', label: 'ToFu Home' }],
+      edges: [],
+    },
+    resource_center: {
+      counts: {
+        nodes: 3,
+        nodes_online: 3,
+        resources: 4,
+        model_services: 1,
+        workspaces: 1,
+        services: 2,
+        network_exports: 1,
+        graph_entities: 9,
+        graph_edges: 12,
+      },
+      nodes: [
+        {
+          id: 'home',
+          name: 'ToFu Home',
+          online: true,
+          roles: ['home', 'control'],
+          labels: ['home'],
+          access: ['local'],
+          resources: [],
+          compute: { cpu_cores: 8, memory_gib: 32 },
+          runtimes: ['python 3.12', 'git 2.45'],
+          reachability: [],
+          shared_resources: [],
+          discovery_state: 'complete',
+        },
+        {
+          id: 'gpu-01',
+          name: 'GPU Server',
+          online: true,
+          roles: ['execution', 'model'],
+          labels: ['gpu', 'linux'],
+          access: ['native'],
+          resources: [{
+            id: 'gpu-01.llm',
+            kind: 'model_service',
+            name: 'local-llm',
+            health: 'healthy',
+            capabilities: ['model.invoke', 'model.serve'],
+          }],
+          compute: {
+            cpu_cores: 32,
+            memory_gib: 128,
+            accelerators: [{ kind: 'gpu', model: 'A100', count: 2, memory_gib_per_device: 80 }],
+          },
+          runtimes: ['python 3.12', 'cuda 12.4', 'docker 27.0'],
+          reachability: [
+            { target: 'registered:internal-api', state: 'reachable', evidence_source: 'real_request', observed_at: 1000 },
+            { target: 'registered:github', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
+          ],
+          shared_resources: [
+            { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'registered:github', bridge_kind: 'service_relay', authorized: true },
+          ],
+          discovery_state: 'complete',
+        },
+        {
+          id: 'backend-ssh',
+          name: 'Backend SSH',
+          online: true,
+          roles: ['execution', 'storage'],
+          labels: ['ssh'],
+          access: ['ssh'],
+          resources: [{
+            id: 'backend',
+            kind: 'workspace',
+            name: 'backend',
+            health: 'healthy',
+            capabilities: ['workspace.read', 'workspace.write'],
+            root: '/srv/backend',
+            filesystem_id: 'fs-backend',
+          }],
+          discovery_state: 'basic',
+        },
+      ],
+      workspaces: [{
+        id: 'myproject',
+        name: 'MyProject',
+        bindings: [
+          { alias: 'backend', node_id: 'backend-ssh', resource_id: 'backend', mode: 'read_write' },
+        ],
+      }],
+      services: [
+        { id: 'backend-api', node_id: 'backend-ssh', environment: 'development', health: 'healthy', revision: 'abc123', dependencies: ['inference-api'] },
+        { id: 'inference-api', node_id: 'gpu-01', environment: 'development', health: 'healthy', dependencies: [] },
+      ],
+      reachability_matrix: {
+        generated_at: 1000,
+        targets: ['registered:internal-api', 'registered:github'],
+        rows: [
+          {
+            node_id: 'gpu-01',
+            online: true,
+            cells: [
+              { target: 'registered:internal-api', state: 'reachable', evidence_source: 'real_request', observed_at: 1000 },
+              { target: 'registered:github', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
+            ],
+          },
+        ],
+      },
+      network_exports: [
+        { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'registered:github', bridge_kind: 'service_relay', authorized: true },
+      ],
+    },
+  };
+}
+
+afterEach(() => { document.body.replaceChildren(); });
+
+describe('Resource Center 2.0 panel', () => {
+  it('inspects node hardware, runtimes, reachability, tabs and triggers SSH discovery', async () => {
+    const discoverSshHost = vi.fn(async () => ({ rev: 3, manifest: {} }));
+    const saveFabricConfig = vi.fn(async () => sampleFabric());
+    const refresh = vi.fn(async () => {});
+    const store = {
+      client: { discoverSshHost, saveFabricConfig },
+      refresh,
+    } as unknown as DevicesStore;
+
+    const fabric = sampleFabric();
+    const state = createFabricPanelState();
+    const container = document.createElement('div');
+    document.body.append(container);
+    const mount = () => {
+      const panel = renderFabricPanel(fabric, store, state, mount);
+      container.replaceChildren(...(panel ? [panel] : []));
+    };
+    mount();
+
+    // Metrics show nodes, models, workspaces, services and resource graph counts.
+    expect(container.textContent).toContain('3/3');
+    expect(container.textContent).toContain('9 / 12');
+
+    // Click GPU Server to inspect hardware, runtimes, reachability and shared cluster resources.
+    container.querySelector<HTMLButtonElement>('[data-fabric-node="gpu-01"]')!.click();
+    expect(container.textContent).toContain('128 GiB');
+    expect(container.textContent).toContain('2× A100');
+    expect(container.textContent).toContain('cuda 12.4');
+    expect(container.textContent).toContain('registered:internal-api');
+    expect(container.textContent).toContain('overseas-b');
+
+    // Click SSH host and trigger Discover.
+    container.querySelector<HTMLButtonElement>('[data-fabric-node="backend-ssh"]')!.click();
+    container.querySelector<HTMLButtonElement>('[data-fabric-action="discover:backend-ssh"]')!.click();
+    await vi.waitFor(() => expect(discoverSshHost).toHaveBeenCalledWith('backend-ssh'));
+    expect(refresh).toHaveBeenCalled();
+
+    // Switch across Models, Workspaces, and Network & Services tabs.
+    container.querySelector<HTMLButtonElement>('[data-fabric-tab="models"]')!.click();
+    expect(container.textContent).toContain('local-llm');
+
+    container.querySelector<HTMLButtonElement>('[data-fabric-tab="workspaces"]')!.click();
+    expect(container.textContent).toContain('MyProject');
+    expect(container.textContent).toContain('backend/ → backend-ssh:backend');
+
+    container.querySelector<HTMLButtonElement>('[data-fabric-tab="network"]')!.click();
+    expect(container.querySelector('.devices-fabric__matrix')).not.toBeNull();
+    expect(container.textContent).toContain('backend-api');
+    expect(container.textContent).toContain('inference-api');
+  });
+
+  it('returns null when Resource Fabric binary is unavailable on an older Home', () => {
+    const store = { client: {}, refresh: vi.fn() } as unknown as DevicesStore;
+    const panel = renderFabricPanel(
+      { ...sampleFabric(), available: false, resource_center: null },
+      store,
+      createFabricPanelState(),
+      () => {},
+    );
+    expect(panel).toBeNull();
+  });
+});

@@ -5,7 +5,7 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { watchRestartPreparation } from '../features/settings/restart-preparation';
 import { dockRestartProgress, recordRestartDiagnostic, offerRestartReload } from '../features/settings/restart-progress-dock';
-import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartWaitNotice } from '../features/settings/restart-observation';
+import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartWaitNotice } from '../features/settings/restart-observation';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('utility-panels runtime dependency is unavailable: Api');
@@ -1134,6 +1134,15 @@ var _restartDone = false;
 var _restartNotice = '';
 var _restartUnreachableSince = 0;
 var _restartObservedBoot = null;
+// Previous boot's measured per-phase timings, captured before the restart.
+// They budget the bar through the phases this host actually runs instead of
+// assuming every phase takes an equal share.
+var _restartPreBootProfile = null;
+// The phase currently painted and when it was first observed, so the bar can
+// ease through its expected duration without predicting a later phase.
+var _restartPhaseKey = '';
+var _restartPhaseSince = 0;
+var _restartVisibilityHandler = null;
 // The server's bootId captured BEFORE we trigger the restart. The re-exec
 // mints a fresh bootId (os.execv keeps the PID + start-time, so bootId is the
 // only reliable 'a NEW process answered' signal). _restartCheckHealth only
@@ -1195,6 +1204,12 @@ function _restartObservePreparation(approvalId) {
 function _restartStopTimers() {
   if (_restartPreparationStop) _restartPreparationStop();
   _restartPreparationStop = null;
+  if (_restartVisibilityHandler) {
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', _restartVisibilityHandler);
+    }
+    _restartVisibilityHandler = null;
+  }
   if (_restartRaf !== null) cancelAnimationFrame(_restartRaf);
   if (_restartPoll !== null) clearInterval(_restartPoll);
   if (_restartPollStartTimer !== null) clearTimeout(_restartPollStartTimer);
@@ -1292,23 +1307,44 @@ function _restartDrainProgress(elapsed) {
     (1 - Math.exp(-Math.max(0, elapsed) / _RESTART_DRAIN_SOFT_S));
 }
 
+function _restartCurrentProgress(now) {
+  if (_restartAcceptedAt === 0) {
+    return { pct: _RESTART_PREPARE_FLOOR, key: 'prepare' };
+  }
+  if (_restartObservedBoot) {
+    const current = _restartObservedBoot.currentPhase;
+    if (current && current.key !== _restartPhaseKey) {
+      _restartPhaseKey = current.key;
+      _restartPhaseSince = now;
+    }
+    const phaseElapsedS = _restartPhaseSince > 0
+      ? Math.max(0, now - _restartPhaseSince) / 1000 : 0;
+    return restartPhaseProgress(_restartObservedBoot, {
+      profile: _restartPreBootProfile || _restartObservedBoot.bootProfile,
+      phaseElapsedS: phaseElapsedS,
+    }) || { pct: _RESTART_DRAIN_CAP, key: 'bind' };
+  }
+  if (_restartBootingAt > 0) {
+    return {
+      pct: restartBindProgress(
+        _restartPreBootProfile, Math.max(0, now - _restartBootingAt) / 1000),
+      key: 'bind',
+    };
+  }
+  return {
+    pct: _restartDrainProgress(Math.max(0, now - _restartAcceptedAt) / 1000),
+    key: 'shutdown',
+  };
+}
+
 /** Animation frame: paint preparation immediately, then the truthful
  *  accepted stages — 'shutdown' while the old process still answers, then
  *  the measured boot phases from the moment it actually disappears. */
 function _restartAnimate() {
   if (_restartDone) return;
-  const totalElapsed = Math.max(0, (Date.now() - _restartT0) / 1000);
-  var progress;
-  if (_restartAcceptedAt > 0) {
-    progress = _restartObservedBoot
-      ? (restartPhaseProgress(_restartObservedBoot) || { pct: _RESTART_DRAIN_CAP, key: 'bind' })
-      : _restartBootingAt > 0
-      ? { pct: _RESTART_DRAIN_CAP, key: 'bind' }
-      : { pct: _restartDrainProgress((Date.now() - _restartAcceptedAt) / 1000), key: 'shutdown' };
-  } else {
-    progress = { pct: _RESTART_PREPARE_FLOOR, key: 'prepare' };
-  }
-  _paintRestartProgress(progress, totalElapsed);
+  const now = Date.now();
+  const totalElapsed = Math.max(0, (now - _restartT0) / 1000);
+  _paintRestartProgress(_restartCurrentProgress(now), totalElapsed);
   _restartRaf = requestAnimationFrame(_restartAnimate);
 }
 
@@ -1321,6 +1357,9 @@ function _restartBeginExperience() {
   _restartNotice = '';
   _restartUnreachableSince = 0;
   _restartObservedBoot = null;
+  _restartPreBootProfile = null;
+  _restartPhaseKey = '';
+  _restartPhaseSince = 0;
   _restartT0 = Date.now();
   _restartPreparationSnapshot = null;
   _restartAcceptedAt = 0;
@@ -1336,6 +1375,19 @@ function _restartBeginExperience() {
   recordRestartDiagnostic(document.getElementById('updRestartCard'), t('update.restartPreparingTitle'));
   _restartSetControlsBusy(true);
   _restartBeginAvailabilityScope();
+  // A backgrounded tab throttles the poll interval; repaint and probe
+  // immediately when the operator returns instead of showing stale progress.
+  if (typeof document.addEventListener === 'function') {
+    _restartVisibilityHandler = function () {
+      if (document.visibilityState === 'visible' && _restartActive && !_restartDone) {
+        const now = Date.now();
+        _paintRestartProgress(_restartCurrentProgress(now),
+          Math.max(0, (now - _restartT0) / 1000));
+        void _restartCheckHealth();
+      }
+    };
+    document.addEventListener('visibilitychange', _restartVisibilityHandler);
+  }
   _restartRaf = requestAnimationFrame(_restartAnimate);
 }
 
@@ -1572,8 +1624,10 @@ async function restartServer(opts) {
   // old 'any ok' rule) — see _restartCheckHealth.
   _restartPreBootId = null;
   _restartPreFingerprint = null;
+  _restartPreBootProfile = null;
   try {
     const pre = await Api.health.info({ timeout: 4000 });
+    if (pre && pre.bootProfile) _restartPreBootProfile = pre.bootProfile;
     if (pre && pre.boot && pre.boot.status !== 'ready') {
       _restartPreBootId = null;
       if (pre.boot.status === 'failed') {
@@ -1783,7 +1837,7 @@ async function _lcDecide(btn, approved) {
     await _fireShutdown(id);
   } else {
     // The approved id rides into the standard restart flow (progress card,
-    // force-confirm on running tasks, health-poll, auto-reload).
+    // force-confirm on running tasks, health-poll, explicit reload).
     restartServer({ approvalId: id });
   }
 }
@@ -1802,7 +1856,12 @@ async function _restartCheckHealth() {
   try {
     info = await Api.health.info({ timeout: 4000 });
   } catch (e) {
-    info = null;
+    // A boot-gated 503 still carries the live phase projection in its body;
+    // keep it so the card advances instead of freezing at the bind band.
+    const boot = e && e.body && e.body.boot;
+    info = boot && typeof boot === 'object'
+      ? { ok: true, bootId: _restartPreBootId, boot: boot }
+      : null;
   } finally {
     if (attemptGeneration === _restartAttemptGeneration) {
       _restartHealthProbeActive = false;
@@ -1820,6 +1879,7 @@ async function _restartCheckHealth() {
   }
   if (verdict.kind === 'booting') {
     _restartObservedBoot = verdict.boot;
+    if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
     recordRestartDiagnostic(document.getElementById('updRestartCard'), verdict.boot);
     if (!_restartBootingAt) _restartBootingAt = Date.now();
   } else if (verdict.kind === 'unavailable' && !_restartBootingAt) {
@@ -1852,7 +1912,7 @@ function closeUpdateModal() {
   // has while the server is down (no live logs over the wire). Dismissing it —
   // via the × button or a backdrop click — would strand the user staring at a
   // dead page with no indication the restart is still in flight. Pin it open
-  // until the restart resolves (auto-reloads on success, or shows a timeout).
+  // until the restart resolves (offers reload on success, or shows a timeout).
   if (_restartActive) return;
   const modal = document.getElementById('updateModal');
   if (modal) modal.classList.remove('open');

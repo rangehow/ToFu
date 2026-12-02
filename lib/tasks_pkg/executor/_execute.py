@@ -22,6 +22,7 @@ from lib.tasks_pkg.executor._effects import (
     begin_tool_effect, finish_tool_effect, uncertain_effect_error, tool_exception_result,
     is_tool_cancellation,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tool_results.tool_round_status import FAILED_TOOL_ROUND_STATUSES
 
 logger = get_logger(__name__)
@@ -51,17 +52,16 @@ def _audit_direct_executor_outcome(task, round_entry, *, status=None):
     if not isinstance(round_entry, dict) or round_entry.get('_outcomeAuditOwner') == 'pipeline':
         return
     if status is None:
-        runtime_state = round_entry.get('_runtimeState')
-        status = round_entry.get('status')
-        if runtime_state == 'cancelled':
-            status = 'aborted'
-        elif status in FAILED_TOOL_ROUND_STATUSES:
-            pass
-        elif runtime_state == 'error':
-            status = 'error'
-        else:
-            if status in (None, 'queued', 'searching', 'executing'):
-                status = 'done'
+        status = str(
+            _rust_bridge.call(
+                'executor.resolve_direct_audit_status',
+                {
+                    'runtime_state': round_entry.get('_runtimeState'),
+                    'round_status': round_entry.get('status'),
+                },
+                sanitize=True,
+            )
+        )
     from lib.tasks_pkg.tool_call_outcome import audit_round_outcome
     audit_round_outcome(task, round_entry, status=status)
 
@@ -124,10 +124,6 @@ def _execute_admitted_tool_one(task, tc, fn_name, tc_id, fn_args, rn, round_entr
     try:
         limit_reason = admit_tool_execution(task)
     except BaseException as error:
-        # The reservation only advances a usage counter before the call's intent
-        # and every effect. A restart that cuts its write leaves this call
-        # unstarted, although the account can no longer prove its reservation
-        # count (drill admission-cut, window R, 2026-11-13).
         from lib.tasks_pkg.executor._effects import (
             is_tool_cancellation, paused_by_restart, restart_unstarted_result,
         )
@@ -137,10 +133,6 @@ def _execute_admitted_tool_one(task, tc, fn_name, tc_id, fn_args, rn, round_entr
             return tc_id, restart_unstarted_result(fn_name, task), False
         raise
     if limit_reason:
-        # The common budget admitted no handler. Publish that refusal as a
-        # terminal blocked result, never leave the optimistic round as done.
-        # The reason is the user-visible capability boundary; the model can
-        # proceed with independent work.
         if isinstance(round_entry, dict) and round_entry:
             round_entry.setdefault('query', fn_name)
             _finalize_tool_round(task, rn, round_entry,
@@ -174,10 +166,6 @@ def _execute_admitted_tool_one(task, tc, fn_name, tc_id, fn_args, rn, round_entr
         model_budget_admission(task)
         budget=task.get('_executionBudget')
     if budget is not None:
-        # A built-in's registered declaration decides its fence: gateway calls
-        # compile a conservative reconcile document, yet each inner call is
-        # fenced at its own entry. Dynamic MCP/custom tools use the request's
-        # reviewed contract, whose absence reconciles.
         from lib.tools.effect_recovery import effect_recovery_policy
         from lib.tools.registry import declared_effect_recovery
         fence_class=declared_effect_recovery(fn_name,default=None) or effect_recovery_policy(
@@ -219,8 +207,16 @@ def _execute_admitted_tool_one(task, tc, fn_name, tc_id, fn_args, rn, round_entr
 
 def _ledger_phase(round_entry, default):
     """A refusal proven before handler entry settles its occurrence as never entered."""
-    effect = (round_entry or {}).get('executionEffect')
-    return 'not_entered' if isinstance(effect, dict) and effect.get('state') == 'not_started' else default
+    return str(
+        _rust_bridge.call(
+            'executor.ledger_phase',
+            {
+                'effect': (round_entry or {}).get('executionEffect'),
+                'default_phase': default,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _dispatch_admitted_tool_one(
@@ -256,9 +252,6 @@ def _dispatch_admitted_tool_one(
             logger.warning('[Executor] tool_env.resolve failed for %s: %s',
                            fn_name, exc, exc_info=True)
     if handler is None:
-        # Dispatch through the resolver seam (D2/D3 isolation contract):
-        # registry fallback plus the owner-scoped MCP bridge fallback, never
-        # a monkey-patched global lookup.
         from lib.tasks_pkg.executor._resolver import resolver_for
         handler = resolver_for(task).lookup(fn_name, round_entry)
 
@@ -324,9 +317,6 @@ def _dispatch_admitted_tool_one(
         except Exception as exc:
             from lib.project_mod.run_command import CommandAdmissionRefusal
             if isinstance(exc, CommandAdmissionRefusal) and isinstance(round_entry, dict):
-                # A pre-execution write-scope refusal proves this process never
-                # ran the command. Correct the optimistic entry to not_started
-                # before finish_tool_effect would stamp it unknown.
                 effect = round_entry.get('executionEffect')
                 if isinstance(effect, dict) and effect.get('state') == 'entered':
                     round_entry['executionEffect'] = {**effect, 'state': 'not_started'}
@@ -362,10 +352,17 @@ def _dispatch_admitted_tool_one(
                              'for %s: %s', fn_name, exc)
         closed_status = (round_entry.get('status')
                          if round_entry.get('_toolResultPublicationClosed') else None)
-        state = ('cancelled' if context.cancellation_requested or verdict == 'aborted'
-                 or closed_status == 'aborted'
-                 else 'error' if verdict or closed_status in FAILED_TOOL_ROUND_STATUSES
-                 else 'done')
+        state = str(
+            _rust_bridge.call(
+                'executor.resolve_tool_terminal_state',
+                {
+                    'cancellation_requested': bool(context.cancellation_requested),
+                    'verdict': str(verdict or ''),
+                    'closed_status': str(closed_status or ''),
+                },
+                sanitize=True,
+            )
+        )
         context.settle_once(state)
         round_entry['_runtimeState'] = context.terminal_state
         return result
@@ -424,14 +421,20 @@ def _handler_error_result(task, fn_name, tc_id, fn_args, rn, round_entry, exc,
             logger.debug('[Executor] tool_error audit emit failed for %s: %s',
                          fn_name, text_value(audit_exc))
 
-    err_msg = (
-        f'Error: tool "{fn_name}" execution failed with '
-        f'{type(exc).__name__}: {error_detail}. '
-        f'Arguments received: {arg_preview}'
+    err_msg = str(
+        _rust_bridge.call(
+            'executor.resolve_tool_error_message',
+            {
+                'fn_name': str(fn_name or ''),
+                'exc_type': type(exc).__name__,
+                'error_detail': str(error_detail or ''),
+                'arg_preview': str(arg_preview or ''),
+                'terminal_status': str(terminal_status or ''),
+                'stopped_by': str(stopped_by or ''),
+            },
+            sanitize=True,
+        )
     )
-    if terminal_status == 'aborted':
-        err_msg = (f'Tool "{fn_name}" was interrupted by {stopped_by}.' if stopped_by
-                   else f'Tool "{fn_name}" was cancelled by its owner.')
     content = uncertain_effect_error(round_entry, err_msg)
     if isinstance(exc, _InvalidToolHandlerResult) and content == err_msg:
         from lib.tools.result_envelope import typed_tool_error

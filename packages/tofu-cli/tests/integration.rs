@@ -1,0 +1,1849 @@
+//! End-to-end Rust integration tests for the unified `tofu` binary:
+//! loopback mock supervisor HTTP protocol parity, live health/doctor probes,
+//! lock/storage-lease inspection, version inventory, log tailing, and
+//! fail-closed standalone binary dispatch.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+fn tofu_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tofu")
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("tofu-cli-int-{label}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    body: Value,
+}
+
+type Handler = Arc<dyn Fn(&RecordedRequest) -> (u16, Value) + Send + Sync>;
+
+struct MockHttpServer {
+    port: u16,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(b) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                    out.push(b);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_http_request(stream: &TcpStream) -> Option<RecordedRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let raw_target = parts.next()?.to_owned();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body_bytes).ok()?;
+    }
+    let body = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+    };
+    let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
+    let mut query = BTreeMap::new();
+    for pair in qs.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        query.insert(percent_decode(k), percent_decode(v));
+    }
+    Some(RecordedRequest {
+        method,
+        path: path.to_owned(),
+        query,
+        body,
+    })
+}
+
+impl MockHttpServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let recorded_bg = recorded.clone();
+        let stop_bg = stop.clone();
+        let handler: Handler = Arc::new(handler);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        if let Some(req) = read_http_request(&stream) {
+                            let (status, payload) = handler(&req);
+                            recorded_bg.lock().unwrap().push(req);
+                            let body = payload.to_string();
+                            let reply = format!(
+                                "HTTP/1.0 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            recorded,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn free_closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn init_fake_project(dir: &Path) {
+    fs::write(dir.join("server.py"), "# stub\n").unwrap();
+    fs::write(dir.join("stop.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(dir.join("VERSION"), "0.19.4\n").unwrap();
+    fs::create_dir_all(dir.join("data")).unwrap();
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("data/.keep"), b"").unwrap();
+}
+
+#[test]
+fn ctl_lifecycle_actions_match_supervisor_protocol() {
+    let project_dir = TempDir::new("ctl-proto");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+    let expected_fp_for_srv = expected_fp.clone();
+
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/status") => (
+            200,
+            json!({
+                "ok": true,
+                "desired": "running",
+                "observed": "running",
+                "running": true,
+                "liveness": true,
+                "health": true,
+                "ready": true,
+                "pid": 4242,
+                "port": 15432,
+                "scheme": "http",
+                "managerPid": 1111,
+                "supervisorVersion": "0.3.0",
+                "supervisorProtocolVersion": 1,
+                "supervisorSourceFingerprint": expected_fp_for_srv,
+            }),
+        ),
+        ("POST", "/start") => (
+            200,
+            json!({
+                "ok": true,
+                "observed": "running",
+                "running": true,
+                "liveness": true,
+                "ready": true,
+                "pid": 4242,
+                "port": 15999,
+                "alreadyRunning": false,
+            }),
+        ),
+        ("POST", "/stop") => (200, json!({"ok": true, "message": "stopped cleanly"})),
+        ("POST", "/restart") => (
+            200,
+            json!({
+                "ok": true,
+                "observed": "running",
+                "running": true,
+                "liveness": true,
+                "ready": true,
+                "pid": 5353,
+                "port": 15432,
+            }),
+        ),
+        ("POST", "/restart-deferred") => (
+            202,
+            json!({"ok": true, "accepted": true, "waitsForQuiescence": true, "maxWaitS": 3600.0}),
+        ),
+        ("POST", "/reload") => {
+            let sent = req
+                .body
+                .get("expectedFingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sent == expected_fp_for_srv {
+                (
+                    202,
+                    json!({"ok": true, "reloading": true, "sourceFingerprint": sent}),
+                )
+            } else {
+                (
+                    409,
+                    json!({
+                        "ok": false,
+                        "message": "Supervisor reload fingerprint does not match disk.",
+                        "expectedFingerprint": sent,
+                        "diskFingerprint": expected_fp_for_srv,
+                    }),
+                )
+            }
+        }
+        _ => (404, json!({"ok": false, "error": "not found"})),
+    });
+
+    let port_str = server.port.to_string();
+    let project_str = canonical.to_string_lossy().into_owned();
+
+    // 1. status --json
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "status",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["managerOnline"], json!(true));
+    assert_eq!(payload["ready"], json!(true));
+    assert_eq!(payload["pid"], json!(4242));
+    assert_eq!(payload["applicationUrl"], json!("http://localhost:15432"));
+
+    // 2. start --json -- --port 15999
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "start",
+            "--json",
+            "--",
+            "--port",
+            "15999",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(start_json["ok"], json!(true));
+
+    // 3. stop --json
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "stop",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stop_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stop_json["ok"], json!(true));
+    assert_eq!(stop_json["message"], json!("stopped cleanly"));
+
+    // 4. restart --json
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "restart",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let restart_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(restart_json["ok"], json!(true));
+    assert_eq!(restart_json["pid"], json!(5353));
+
+    // 5. restart --deferred --json
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "restart",
+            "--deferred",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let deferred_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(deferred_json["accepted"], json!(true));
+
+    // 6. reload --json (matching computed disk fingerprint)
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "reload",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let reload_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reload_json["ok"], json!(true));
+    assert_eq!(reload_json["reloading"], json!(true));
+    assert_eq!(reload_json["sourceFingerprint"], json!(expected_fp));
+
+    // 7. reload --json with mismatched fingerprint -> HTTP 409, exit 1
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "reload",
+            "--expected-fingerprint",
+            "deadbeef",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &port_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let conflict_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(conflict_json["ok"], json!(false));
+    assert_eq!(conflict_json["httpStatus"], json!(409));
+
+    // Verify exact recorded wire protocol requests
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 7);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, "/status");
+    assert_eq!(reqs[0].query.get("projectPath"), Some(&project_str));
+    assert_eq!(reqs[0].query.get("probe").map(String::as_str), Some("1"));
+
+    assert_eq!(reqs[1].method, "POST");
+    assert_eq!(reqs[1].path, "/start");
+    assert_eq!(reqs[1].body["projectPath"], json!(project_str));
+    assert_eq!(reqs[1].body["source"], json!("tofu-ctl"));
+    assert_eq!(reqs[1].body["serverArgs"], json!(["--port", "15999"]));
+    assert!(reqs[1].body["serverEnv"].is_object());
+
+    assert_eq!(reqs[2].method, "POST");
+    assert_eq!(reqs[2].path, "/stop");
+    assert_eq!(reqs[2].body["projectPath"], json!(project_str));
+
+    assert_eq!(reqs[3].method, "POST");
+    assert_eq!(reqs[3].path, "/restart");
+    assert_eq!(reqs[3].body["projectPath"], json!(project_str));
+
+    assert_eq!(reqs[4].method, "POST");
+    assert_eq!(reqs[4].path, "/restart-deferred");
+    assert!(reqs[4].body["requestedAt"].as_f64().is_some());
+
+    assert_eq!(reqs[5].method, "POST");
+    assert_eq!(reqs[5].path, "/reload");
+    assert_eq!(reqs[5].body["expectedFingerprint"], json!(expected_fp));
+}
+
+#[test]
+fn ctl_status_handles_offline_supervisor_and_403_allowlist_refusal() {
+    let project_dir = TempDir::new("ctl-offline");
+    init_fake_project(project_dir.path());
+    let project_str = fs::canonicalize(project_dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let closed_port = free_closed_port();
+
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "status",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed_port.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("PORT", free_closed_port().to_string())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["managerOnline"], json!(false));
+    assert_eq!(payload["observed"], json!("stopped"));
+    assert_eq!(payload["lastError"], json!("manager is not running"));
+    assert_eq!(payload["storageLease"]["held"], json!(false));
+
+    let refusing = MockHttpServer::start(|_| {
+        (
+            403,
+            json!({"ok": false, "error": "projectPath not in allow-list"}),
+        )
+    });
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "status",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &refusing.port.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refused["ok"], json!(false));
+    assert_eq!(refused["httpStatus"], json!(403));
+}
+
+#[test]
+fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
+    let project_dir = TempDir::new("doctor");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+
+    // Mock worker serving /api/health and /api/ready
+    let worker = MockHttpServer::start(|req| match req.path.as_str() {
+        "/api/health" => (
+            200,
+            json!({
+                "ok": true,
+                "version": "0.19.4",
+                "bootId": "boot-abc12345",
+                "pid": 9001,
+                "storage": {"ready": true, "backend": "tofudb", "state": "ready", "pid": 9002},
+            }),
+        ),
+        "/api/ready" => (
+            200,
+            json!({"ok": true, "ready": true, "pid": 9001, "state": "ready"}),
+        ),
+        _ => (404, json!({"ok": false})),
+    });
+
+    // Mock front-door serving /healthz
+    let front_door = MockHttpServer::start(|req| match req.path.as_str() {
+        "/healthz" => (200, json!({"ok": true, "service": "tofu-front-host"})),
+        _ => (404, json!({"ok": false})),
+    });
+
+    let worker_port = worker.port;
+    let fp_clone = fp.clone();
+    let supervisor = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/health" => (
+            200,
+            json!({
+                "ok": true,
+                "version": "0.3.0",
+                "protocolVersion": 1,
+                "managerPid": 7777,
+                "implementation": "rust",
+                "sourceFingerprint": fp_clone,
+            }),
+        ),
+        "/status" => (
+            200,
+            json!({
+                "ok": true,
+                "desired": "running",
+                "observed": "running",
+                "running": true,
+                "liveness": true,
+                "ready": true,
+                "pid": 9001,
+                "port": worker_port,
+                "supervisorVersion": "0.3.0",
+                "supervisorSourceFingerprint": fp_clone,
+            }),
+        ),
+        _ => (404, json!({"ok": false})),
+    });
+
+    // Write a stale .server.lock (PID 999999999 is not alive) and an unheld storage lock
+    fs::write(
+        canonical.join("data/.server.lock"),
+        format!("999999999@{}\n", tofu_manager::procfs::hostname()),
+    )
+    .unwrap();
+    fs::write(canonical.join("data/.storage-sidecar.lock"), b"").unwrap();
+
+    // 1. `tofu doctor --json`
+    let out = Command::new(tofu_bin())
+        .args([
+            "doctor",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &supervisor.port.to_string(),
+            "--port",
+            &worker.port.to_string(),
+            "--front-port",
+            &front_door.port.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["healthy"], json!(true));
+    assert_eq!(report["managerOnline"], json!(true));
+    assert_eq!(report["managerGeneration"]["current"], json!(true));
+    assert_eq!(report["server"]["apiHealth"]["ok"], json!(true));
+    assert_eq!(report["server"]["apiReady"]["ready"], json!(true));
+    assert_eq!(report["server"]["healthz"]["ok"], json!(true));
+    assert_eq!(
+        report["server"]["healthz"]["service"],
+        json!("tofu-front-host")
+    );
+    assert_eq!(report["lock"]["stale"], json!(true));
+    assert_eq!(report["storageLease"]["held"], json!(false));
+
+    let names: Vec<&str> = report["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    for expected in [
+        "tofu",
+        "tofu-manager",
+        "tofu-front-host",
+        "tofu-sql-authority",
+        "tofu-engine",
+        "tofu-mcp-host",
+        "tofu-channel-stdio-link",
+        "tofu-node",
+        "tofu-db",
+        "tofu-xtask",
+        "tofu-agent-runtime",
+        "tofu-fabric",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == json!("stale_server_lock")),
+        "expected stale_server_lock warning in {:?}",
+        report["findings"]
+    );
+
+    // 2. `tofu ctl health --json` against healthy server -> exit 0
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "health",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &supervisor.port.to_string(),
+            "--port",
+            &worker.port.to_string(),
+            "--front-port",
+            &front_door.port.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let health_report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(health_report["mode"], json!("health"));
+    assert_eq!(health_report["healthy"], json!(true));
+    assert_eq!(health_report["serverHealthy"], json!(true));
+
+    // 3. `tofu ctl health --json` against degraded storage -> exit 1
+    let degraded_worker = MockHttpServer::start(|_| {
+        (
+            200,
+            json!({
+                "ok": true,
+                "storage": {"ready": false, "state": "fenced", "last_error": "lease held"}
+            }),
+        )
+    });
+    let closed = free_closed_port();
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "health",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed.to_string(),
+            "--port",
+            &degraded_worker.port.to_string(),
+            "--front-port",
+            &closed.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let bad: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(bad["healthy"], json!(false));
+    assert!(bad["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == json!("storage_not_ready")));
+}
+
+#[test]
+fn version_json_reports_root_version_and_inventory() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let expected_version = fs::read_to_string(repo_root.join("VERSION"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let out = Command::new(tofu_bin())
+        .args([
+            "version",
+            "--project",
+            &repo_root.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["binary"], json!("tofu"));
+    assert_eq!(payload["crate"], json!("tofu-cli"));
+    assert_eq!(payload["version"], json!(expected_version));
+    assert_eq!(payload["supervisorProtocolVersion"], json!(1));
+    assert!(payload["binariesTotal"].as_u64().unwrap() >= 10);
+    assert!(payload["binariesFound"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn dispatch_fails_closed_when_missing_and_execs_when_present() {
+    let scratch = TempDir::new("dispatch");
+    init_fake_project(scratch.path());
+
+    // Missing `tofu-xtask` in isolated PATH and temp project -> fail closed (exit 127).
+    let missing = Command::new(tofu_bin())
+        .args(["xtask", "--help"])
+        .current_dir(scratch.path())
+        .env("TOFU_PROJECT_PATH", scratch.path())
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("tofu xtask"), "{stderr}");
+    assert!(stderr.contains("tofu-xtask"), "{stderr}");
+    assert!(stderr.contains("packages/tofu-xtask"), "{stderr}");
+
+    // Place a mock `tofu-xtask` executable under `<project>/target/release/tofu-xtask`.
+    let release_dir = scratch.path().join("target/release");
+    fs::create_dir_all(&release_dir).unwrap();
+    let fake_bin = release_dir.join("tofu-xtask");
+    fs::write(&fake_bin, "#!/bin/sh\nprintf 'exec-ok:%s\\n' \"$*\"\n").unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dispatched = Command::new(tofu_bin())
+        .args(["xtask", "alpha", "--beta"])
+        .current_dir(scratch.path())
+        .env("TOFU_PROJECT_PATH", scratch.path())
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        dispatched.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dispatched.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dispatched.stdout),
+        "exec-ok:alpha --beta\n"
+    );
+}
+
+#[test]
+fn ctl_logs_reads_bounded_tail_and_fails_closed_when_missing() {
+    let project_dir = TempDir::new("logs");
+    init_fake_project(project_dir.path());
+    let mut text = String::new();
+    for idx in 1..=25 {
+        text.push_str(&format!("line-{idx}\n"));
+    }
+    fs::write(project_dir.path().join("logs/server-console.log"), text).unwrap();
+
+    let closed_port = free_closed_port();
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "logs",
+            "-n",
+            "4",
+            "--project",
+            &project_dir.path().to_string_lossy(),
+            "--supervisor-port",
+            &closed_port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "line-22\nline-23\nline-24\nline-25\n"
+    );
+
+    let missing_mgr = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "logs",
+            "--manager",
+            "--project",
+            &project_dir.path().to_string_lossy(),
+            "--supervisor-port",
+            &closed_port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_mgr.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_mgr.stderr).contains("No manager log exists yet"));
+}
+
+#[test]
+fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
+    let project_dir = TempDir::new("start-wait");
+    init_fake_project(project_dir.path());
+    fs::write(
+        project_dir.path().join(".env"),
+        "PORT=15888\nBIND_HOST=127.0.0.1\nDATABASE_URL=secret-do-not-forward\n",
+    )
+    .unwrap();
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+
+    let poll_count = Arc::new(AtomicU64::new(0));
+    let poll_count_srv = poll_count.clone();
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/start") => (
+            200,
+            json!({
+                "ok": true,
+                "observed": "starting",
+                "running": true,
+                "liveness": false,
+                "ready": false,
+                "pid": 8080,
+                "port": 15888,
+            }),
+        ),
+        ("GET", "/status") => {
+            let n = poll_count_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "desired": "running",
+                        "observed": "starting",
+                        "running": true,
+                        "liveness": false,
+                        "ready": false,
+                        "pid": 8080,
+                        "port": 15888,
+                    }),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "desired": "running",
+                        "observed": "running",
+                        "running": true,
+                        "liveness": true,
+                        "ready": true,
+                        "pid": 8080,
+                        "port": 15888,
+                        "scheme": "http",
+                    }),
+                )
+            }
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "start",
+            "--wait",
+            "5",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &server.port.to_string(),
+            "--json",
+        ])
+        .env_remove("PORT")
+        .env_remove("BIND_HOST")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["ready"], json!(true));
+    assert_eq!(payload["observed"], json!("running"));
+    assert!(poll_count.load(Ordering::SeqCst) >= 2);
+
+    let reqs = server.requests();
+    let start_req = reqs.iter().find(|r| r.path == "/start").unwrap();
+    assert_eq!(start_req.body["serverEnv"]["PORT"], json!("15888"));
+    assert_eq!(start_req.body["serverEnv"]["BIND_HOST"], json!("127.0.0.1"));
+    assert!(start_req.body["serverEnv"].get("DATABASE_URL").is_none());
+}
+
+#[test]
+fn help_and_human_output_and_invalid_cli_arguments() {
+    let help = Command::new(tofu_bin()).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("tofu"));
+    assert!(help_text.contains("manager"));
+    assert!(help_text.contains("ctl"));
+    assert!(help_text.contains("doctor"));
+    assert!(help_text.contains("sql-authority"));
+
+    let ctl_help = Command::new(tofu_bin())
+        .args(["ctl", "--help"])
+        .output()
+        .unwrap();
+    assert!(ctl_help.status.success());
+    assert!(String::from_utf8_lossy(&ctl_help.stdout).contains("reload"));
+
+    let mgr_help = Command::new(tofu_bin())
+        .args(["manager", "--help"])
+        .output()
+        .unwrap();
+    assert!(mgr_help.status.success());
+
+    let human_ver = Command::new(tofu_bin()).arg("version").output().unwrap();
+    assert!(human_ver.status.success());
+    assert!(String::from_utf8_lossy(&human_ver.stdout).contains("tofu "));
+
+    let unknown = Command::new(tofu_bin())
+        .arg("nonexistent-command")
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+
+    let bad_port = Command::new(tofu_bin())
+        .args(["ctl", "status", "--supervisor-port", "99999"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_port.status.code(), Some(2));
+}
+
+#[test]
+fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
+    let project_dir = TempDir::new("ctl-ensure");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+
+    // 1. Foreign manager serving another project -> exit 2
+    let foreign = MockHttpServer::start(|req| match req.path.as_str() {
+        "/health" => (
+            200,
+            json!({"ok": true, "projects": ["/srv/other-tofu"], "managerPid": 99}),
+        ),
+        _ => (404, json!({"ok": false})),
+    });
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "ensure",
+            "--no-launch",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &foreign.port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("/srv/other-tofu"));
+
+    // 2. Stale fingerprint -> triggers POST /reload and waits for current generation
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let reloaded_srv = reloaded.clone();
+    let proj_srv = project_str.clone();
+    let fp_srv = expected_fp.clone();
+    let stale_mgr =
+        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => {
+                let fp = if reloaded_srv.load(Ordering::SeqCst) {
+                    fp_srv.as_str()
+                } else {
+                    "stale0000000"
+                };
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "projects": [proj_srv],
+                        "managerPid": 321,
+                        "sourceFingerprint": fp,
+                    }),
+                )
+            }
+            ("POST", "/reload") => {
+                reloaded_srv.store(true, Ordering::SeqCst);
+                (202, json!({"ok": true, "reloading": true}))
+            }
+            _ => (404, json!({"ok": false})),
+        });
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "ensure",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &stale_mgr.port.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let health: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(health["sourceFingerprint"], json!(expected_fp));
+    assert!(stale_mgr.requests().iter().any(|r| r.path == "/reload"));
+}
+
+#[test]
+fn ctl_install_recovery_dry_run_and_conflict_refusal() {
+    let project_dir = TempDir::new("ctl-install-rec");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+
+    let proj_srv = project_str.clone();
+    let fp_srv = fp.clone();
+    let conflict = Arc::new(AtomicBool::new(false));
+    let conflict_srv = conflict.clone();
+    let mgr = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/health" => (
+            200,
+            json!({"ok": true, "projects": [proj_srv], "managerPid": 707, "sourceFingerprint": fp_srv}),
+        ),
+        "/status" => {
+            if conflict_srv.load(Ordering::SeqCst) {
+                (
+                    200,
+                    json!({"ok": true, "observed": "conflict", "lastError": "external process on port"}),
+                )
+            } else {
+                (
+                    200,
+                    json!({"ok": true, "observed": "running", "running": true, "ready": true}),
+                )
+            }
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    // Dry-run succeeds and previews crontab lines
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "install-recovery",
+            "--dry-run",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["dryRun"], json!(true));
+    assert!(payload["crontabPreview"]
+        .as_str()
+        .unwrap()
+        .contains("# tofu_manager"));
+
+    // Legacy `install` alias warns and delegates
+    let legacy = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "install",
+            "--dry-run",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("install-recovery"));
+
+    // Conflict refuses with exit 1
+    conflict.store(true, Ordering::SeqCst);
+    let refused = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "install-recovery",
+            "--dry-run",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot take ownership safely"));
+}
+
+#[test]
+fn ctl_login_url_handles_open_private_and_token_permissions() {
+    let project_dir = TempDir::new("ctl-login");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    fs::write(canonical.join(".env"), "PORT=15432\nBIND_HOST=0.0.0.0\n").unwrap();
+
+    // 1. Open mode on loopback needs no token
+    let out = Command::new(tofu_bin())
+        .args(["ctl", "login-url", "--project", &project_str])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_AUTH_MODE", "open")
+        .env_remove("PORT")
+        .env_remove("TOFU_PUBLIC_URL")
+        .env_remove("TOFU_PUBLISHED_PORT")
+        .env_remove("TOFU_PUBLIC_HOST")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("no login token is required"), "{stdout}");
+    assert!(stdout.contains("http://localhost:15432"), "{stdout}");
+
+    // 2. Private mode without token -> exit 1
+    let missing = Command::new(tofu_bin())
+        .args(["ctl", "login-url", "--project", &project_str])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_AUTH_MODE", "private")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No recoverable first-run token"));
+
+    // 3. Broad permissions (0644) -> refused
+    let cfg_dir = canonical.join("data/config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let token_path = cfg_dir.join(".first_run_token");
+    fs::write(&token_path, "tofu_admin_tok123456\n").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let broad = Command::new(tofu_bin())
+        .args(["ctl", "login-url", "--project", &project_str])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_AUTH_MODE", "private")
+        .output()
+        .unwrap();
+    assert_eq!(broad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&broad.stderr).contains("chmod 600"));
+
+    // 4. Mode 0600 -> emits copyable URL
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ok = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "login-url",
+            "--project",
+            &project_str,
+            "--base-url",
+            "https://tofu.example.com",
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_AUTH_MODE", "private")
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(payload["ok"], json!(true));
+    assert_eq!(payload["tokenRequired"], json!(true));
+    assert_eq!(
+        payload["url"],
+        json!("https://tofu.example.com/?token=tofu_admin_tok123456")
+    );
+}
+
+#[test]
+fn ctl_support_bundle_redacts_secrets_and_enforces_exclusive_write() {
+    let project_dir = TempDir::new("ctl-bundle");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let closed_port = free_closed_port();
+
+    fs::write(
+        canonical.join(".env"),
+        "PORT=15555\nLLM_API_KEY=sk-supersecretkey99999\n",
+    )
+    .unwrap();
+    fs::write(
+        canonical.join("logs/server-console.log"),
+        "boot ok\nAuthorization: Bearer tofu_admin_secret777777\nnormal tail line\n",
+    )
+    .unwrap();
+
+    let out_file = project_dir.path().join("bundle.json");
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "support-bundle",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed_port.to_string(),
+            "--output",
+            &out_file.to_string_lossy(),
+            "--lines",
+            "10",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = fs::read_to_string(&out_file).unwrap();
+    assert!(!raw.contains("sk-supersecretkey99999"));
+    assert!(!raw.contains("tofu_admin_secret777777"));
+    let bundle: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(bundle["schema"], json!("tofu.support-bundle/v1"));
+    assert_eq!(bundle["privacy"]["credentialsRedacted"], json!(true));
+    assert!(bundle["logs"]["worker"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("normal tail line"));
+
+    // Refuses overwrite with exit 2
+    let dup = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "support-bundle",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed_port.to_string(),
+            "--output",
+            &out_file.to_string_lossy(),
+            "--no-logs",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("Refusing to overwrite"));
+}
+
+#[test]
+fn ctl_approval_gate_and_option_validation_on_live_stop_and_restart() {
+    let project_dir = TempDir::new("ctl-approval");
+    init_fake_project(project_dir.path());
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+
+    let server = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/status") => (
+            200,
+            json!({"ok": true, "running": true, "observed": "running", "ready": true, "pid": 4444, "port": 15000}),
+        ),
+        ("POST", "/stop") => (200, json!({"ok": true, "message": "stopped cleanly"})),
+        ("POST", "/restart") => (
+            200,
+            json!({"ok": true, "running": true, "observed": "running", "liveness": true, "ready": true, "pid": 5555, "port": 15000}),
+        ),
+        _ => (404, json!({"ok": false})),
+    });
+
+    // 1. Invalid server option fails closed (exit 2) without contacting manager
+    let bad_opt = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "start",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &server.port.to_string(),
+            "--",
+            "--port",
+            "70000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_opt.status.code(), Some(2));
+    assert!(server.requests().is_empty());
+
+    // 2. Non-interactive `stop -y --require-approval` against running worker -> exit 3 + pending request
+    let blocked = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "stop",
+            "-y",
+            "--require-approval",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &server.port.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env_remove("TOFU_LIFECYCLE_GATE_PASSED")
+        .env_remove("TOFU_RESTART_GATE_PASSED")
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(3));
+    let blocked_json: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["approvalRequired"], json!(true));
+    assert!(blocked_json["requestId"].as_str().is_some());
+    assert!(!server.requests().iter().any(|r| r.path == "/stop"));
+
+    // 3. Environment handoff passes gate and records audited pass
+    let allowed = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "restart",
+            "--require-approval",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &server.port.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_RESTART_GATE_PASSED", "1")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(server.requests().iter().any(|r| r.path == "/restart"));
+
+    // 4. --deploy-uncertified-engine non-interactive -> exit 2
+    let uncert = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "restart",
+            "--deploy-uncertified-engine",
+            "hotfix",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &server.port.to_string(),
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert_eq!(uncert.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&uncert.stderr).contains("interactive terminal"));
+}
+
+#[test]
+fn healthcheck_runtime_and_checkout_modes_end_to_end() {
+    let project_dir = TempDir::new("hc-e2e");
+    init_fake_project(project_dir.path());
+    fs::write(
+        project_dir.path().join("index.html"),
+        "<!doctype html><html><body><script src=\"static/app.js\"></script></body></html>",
+    )
+    .unwrap();
+    fs::create_dir_all(project_dir.path().join("static")).unwrap();
+    fs::write(
+        project_dir.path().join("static/app.js"),
+        "console.log('ok');\n",
+    )
+    .unwrap();
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+
+    // Custom HTTP server returning raw HTML on `/` and JSON on `/api/health`
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let storage_ok = Arc::new(AtomicBool::new(true));
+    let storage_ok_bg = storage_ok.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    if let Some(req) = read_http_request(&stream) {
+                        let (status, ct, body) = match req.path.as_str() {
+                            "/api/health" => {
+                                let ready = storage_ok_bg.load(Ordering::SeqCst);
+                                let payload = json!({
+                                    "ok": true,
+                                    "version": "0.19.4",
+                                    "bootId": "abc123def456",
+                                    "storage": {
+                                        "ready": ready,
+                                        "backend": "tofudb",
+                                        "state": if ready { "ready" } else { "restarting" },
+                                        "pid": 42,
+                                        "last_error": if ready { "" } else { "sidecar exited" },
+                                    },
+                                });
+                                (200, "application/json", payload.to_string())
+                            }
+                            "/" => (
+                                200,
+                                "text/html",
+                                "<html><head></head><body>tofu</body></html>".to_owned(),
+                            ),
+                            _ => (404, "application/json", "{\"ok\":false}".to_owned()),
+                        };
+                        let reply = format!(
+                            "HTTP/1.0 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Healthy runtime probe -> exit 0
+    let ok = Command::new(tofu_bin())
+        .args([
+            "healthcheck",
+            "--runtime",
+            "--port",
+            &port.to_string(),
+            "--project",
+            &project_str,
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(payload["healthy"], json!(true));
+    assert_eq!(payload["storageReady"], json!(true));
+    assert_eq!(payload["indexHtmlOk"], json!(true));
+
+    // 2. Unhealthy storage -> exit 1
+    storage_ok.store(false, Ordering::SeqCst);
+    let bad = Command::new(tofu_bin())
+        .args([
+            "healthcheck",
+            "--runtime",
+            "--port",
+            &port.to_string(),
+            "--project",
+            &project_str,
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("storage sidecar NOT ready"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = handle.join();
+
+    // 3. Checkout healthcheck mode -> exit 0 on clean tree, exit 1 on CDN leak
+    let closed = free_closed_port();
+    let checkout_ok = Command::new(tofu_bin())
+        .args([
+            "healthcheck",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed.to_string(),
+            "--port",
+            &closed.to_string(),
+            "--front-port",
+            &closed.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        checkout_ok.status.success(),
+        "stdout={}",
+        String::from_utf8_lossy(&checkout_ok.stdout)
+    );
+    let co_json: Value = serde_json::from_slice(&checkout_ok.stdout).unwrap();
+    assert_eq!(co_json["healthy"], json!(true));
+    assert_eq!(co_json["htmlAssets"]["ok"], json!(true));
+    assert_eq!(co_json["cdnLeaks"]["ok"], json!(true));
+
+    // Introduce CDN leak -> exit 1
+    fs::write(
+        canonical.join("index.html"),
+        "<html><script src=\"https://unpkg.com/bad.js\"></script></html>",
+    )
+    .unwrap();
+    let leak = Command::new(tofu_bin())
+        .args([
+            "healthcheck",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &closed.to_string(),
+            "--port",
+            &closed.to_string(),
+            "--front-port",
+            &closed.to_string(),
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert_eq!(leak.status.code(), Some(1));
+    let leak_json: Value = serde_json::from_slice(&leak.stdout).unwrap();
+    assert_eq!(leak_json["cdnLeaks"]["ok"], json!(false));
+}
+
+#[test]
+fn bootstrap_cli_help_version_validation_and_busy_port_refusal() {
+    let dir = TempDir::new("boot-cli");
+    fs::write(dir.path().join("VERSION"), "0.20.0-test\n").unwrap();
+
+    // --help exits 0 quickly
+    let help = Command::new(tofu_bin())
+        .args(["bootstrap", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("normal managed startup"));
+
+    // --version prints Tofu <VERSION>
+    let ver = Command::new(tofu_bin())
+        .args([
+            "bootstrap",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "Tofu 0.20.0-test"
+    );
+
+    // Server CLI options rejected with exit 2
+    let bad_opt = Command::new(tofu_bin())
+        .args(["bootstrap", "--port", "16000"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_opt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_opt.stderr)
+        .contains("server command-line options are not supported"));
+
+    // Invalid PORT rejected with exit 2
+    let bad_port = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .env("PORT", "not-a-port")
+        .output()
+        .unwrap();
+    assert_eq!(bad_port.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_port.stderr).contains("Invalid startup configuration"));
+
+    // Corrupt .env rejected with exit 2 without traceback
+    fs::write(dir.path().join(".env"), b"PORT=15000\n\xff").unwrap();
+    let bad_env = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_env.stderr).contains("Invalid project .env"));
+
+    // Busy configured port refuses implicit shift (exit 1)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = listener.local_addr().unwrap().port();
+    fs::write(
+        dir.path().join(".env"),
+        format!("BIND_HOST=127.0.0.1\nPORT={busy}\n"),
+    )
+    .unwrap();
+    let busy_res = Command::new(tofu_bin())
+        .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
+        .env_remove("PORT")
+        .env_remove("BIND_HOST")
+        .output()
+        .unwrap();
+    assert_eq!(busy_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&busy_res.stderr).contains("Refusing to switch ports implicitly")
+    );
+    drop(listener);
+}
+
+#[test]
+fn install_exec_tx_and_validate_pkgs_end_to_end() {
+    let dir = TempDir::new("install-e2e");
+    fs::write(
+        dir.path().join("requirements.txt"),
+        "requests>=2.31\nlxml>=5.3\n",
+    )
+    .unwrap();
+
+    // validate-pkgs accepts declared and rejects blocklisted/undeclared
+    let ok = Command::new(tofu_bin())
+        .args([
+            "install",
+            "validate-pkgs",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "requests>=2.31",
+            "charset-normalizer",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+
+    let bad = Command::new(tofu_bin())
+        .args([
+            "install",
+            "validate-pkgs",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "requests",
+            "conda:postgresql",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+
+    // install exec redacts secrets and enforces wall-clock timeout
+    let redacted = Command::new(tofu_bin())
+        .args([
+            "install",
+            "exec",
+            "--timeout",
+            "5",
+            "--",
+            "sh",
+            "-c",
+            "echo https://u:pass@example.test/?token=tok123 && echo $LLM_API_KEY",
+        ])
+        .env("LLM_API_KEY", "super-secret-xyz")
+        .output()
+        .unwrap();
+    assert!(redacted.status.success());
+    let out = String::from_utf8_lossy(&redacted.stdout);
+    assert!(!out.contains("pass"));
+    assert!(!out.contains("tok123"));
+    assert!(!out.contains("super-secret-xyz"));
+    assert!(out.contains("[redacted]"));
+
+    // install tx commit + discard
+    let prefix = dir.path().join(".tofu-envs/cand1");
+    fs::create_dir_all(&prefix).unwrap();
+    let py = prefix.join("python");
+    fs::write(&py, "#!/bin/sh\n").unwrap();
+    fs::write(dir.path().join(".env"), "OLD=1\n").unwrap();
+    fs::write(dir.path().join(".tofu-env.pending"), "NEW=2\n").unwrap();
+    fs::write(
+        dir.path().join(".tofu_env.pending.json"),
+        json!({"env_prefix": prefix.to_string_lossy(), "python": py.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+
+    let commit = Command::new(tofu_bin())
+        .args([
+            "install",
+            "tx",
+            "commit",
+            "--root",
+            &dir.path().to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".env")).unwrap(),
+        "NEW=2\n"
+    );
+
+    let stale = dir.path().join(".tofu-envs/cand2");
+    fs::create_dir_all(&stale).unwrap();
+    let discard = Command::new(tofu_bin())
+        .args([
+            "install",
+            "tx",
+            "discard",
+            "--root",
+            &dir.path().to_string_lossy(),
+            &stale.to_string_lossy(),
+            &prefix.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        discard.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discard.stderr)
+    );
+    assert!(!stale.exists());
+    assert!(prefix.is_dir());
+}
+
+#[test]
+fn status_page_cli_enforces_security_and_writes_private_dotenv() {
+    let dir = TempDir::new("status-page-cli");
+    let mut child = Command::new(tofu_bin())
+        .args([
+            "status-page",
+            "--project",
+            &dir.path().to_string_lossy(),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--skip-discovery",
+            "--empty-templates",
+            "--print-ready",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    assert_eq!(ready["host"], json!("127.0.0.1"));
+    let port = ready["port"].as_u64().unwrap() as u16;
+
+    // Cross-origin POST denied (403)
+    let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let req1 = format!(
+        "POST /bootstrap/save-config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.test\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"api_key\":\"ok\"}}"
+    );
+    s1.write_all(req1.as_bytes()).unwrap();
+    let mut r1 = String::new();
+    let _ = s1.read_to_string(&mut r1);
+    assert!(r1.starts_with("HTTP/1.1 403"), "{r1}");
+
+    // Same-origin valid POST writes 0600 .env
+    let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let body = r#"{"api_key":"rust-key","model":"gpt-test"}"#;
+    let req2 = format!(
+        "POST /bootstrap/save-config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s2.write_all(req2.as_bytes()).unwrap();
+    let mut r2 = String::new();
+    let _ = s2.read_to_string(&mut r2);
+    assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+    let env_path = dir.path().join(".env");
+    assert_eq!(
+        fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let content = fs::read_to_string(&env_path).unwrap();
+    assert!(content.contains("LLM_API_KEYS=rust-key"));
+    assert!(content.contains("LLM_MODEL=gpt-test"));
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

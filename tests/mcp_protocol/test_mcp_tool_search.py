@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 import lib.mcp.tool_search as tool_search
-from lib.mcp.client._bridge import MCPBridge, _MCPServerHandle
 from lib.mcp.tool_search import (
     build_catalog_index,
     canonical_schema_hash,
@@ -658,85 +657,6 @@ def test_ambiguous_fallback_normalizes_llm_and_hope_risk_vocabularies():
     ]
     assert not any(name.endswith(('__auth', '__mutating', '__write',
                                   '__destructive')) for name in names)
-
-class _FakeTool:
-    def __init__(self, name, *, meta=None):
-        self.name = name
-        self.description = name
-        self.inputSchema = {'type': 'object', 'properties': {}}
-        self.meta = meta or {}
-        self.annotations = SimpleNamespace(readOnlyHint=True)
-
-
-def test_bridge_snapshot_uses_server_version_hash_and_refresh_notification():
-    bridge = MCPBridge()
-    handle = _MCPServerHandle('xuecheng-mcp', {})
-    old_tool = _FakeTool('read_doc', meta={'aliases': ['学城']})
-    assert bridge._replace_server_catalog(
-        'xuecheng-mcp', handle, [old_tool], catalog_version='catalog-1')
-    assert not bridge._replace_server_catalog(
-        'xuecheng-mcp', handle, [old_tool], catalog_version='catalog-1')
-    fingerprint, projection = bridge.get_tool_catalog_projection()
-    repeated_fingerprint, repeated_projection = (
-        bridge.get_tool_catalog_projection())
-    assert repeated_fingerprint == fingerprint
-    assert repeated_projection is projection
-
-    snapshot = bridge.get_tool_catalog_snapshot()
-    expected_search_text = tool_search.catalog_search_text_by_name(snapshot)
-    search_text = bridge.get_tool_catalog_search_text_projection()
-    assert dict(search_text) == expected_search_text
-    assert bridge.get_tool_catalog_search_text_projection() is search_text
-    with pytest.raises(TypeError):
-        search_text['mcp__xuecheng-mcp__read_doc'] = 'mutated'
-    assert snapshot[0]['catalog_version'] == 'catalog-1'
-    assert snapshot[0]['schema_hash'].startswith('sha256:')
-    assert snapshot[0]['meta']['aliases'] == ['学城']
-    assert 'meta' not in snapshot[0]['openai_def']
-    snapshot[0]['tool_name'] = 'mutated-public-copy'
-    snapshot[0]['meta'] = {'aliases': ['mutated-public-copy']}
-    assert projection[0]['tool_name'] == 'read_doc'
-    assert projection[0]['meta']['aliases'] == ['学城']
-
-    new_tool = _FakeTool('update_doc', meta={
-        'requires': ['read_doc'], 'risk': 'write'})
-
-    class _Session:
-        async def list_tools(self):
-            return SimpleNamespace(tools=[old_tool, new_tool],
-                                   catalogVersion='catalog-2')
-
-    handle.session = _Session()
-    handle.tools_list_changed = True
-    asyncio.run(bridge._handle_server_message(
-        handle, {'method': 'notifications/tools/list_changed'}))
-    refreshed_fingerprint, refreshed_projection = (
-        bridge.get_tool_catalog_projection())
-    refreshed = bridge.get_tool_catalog_snapshot()
-    refreshed_search_text = bridge.get_tool_catalog_search_text_projection()
-    assert refreshed_fingerprint != fingerprint
-    assert refreshed_projection is not projection
-    assert refreshed_search_text is not search_text
-    assert dict(refreshed_search_text) == (
-        tool_search.catalog_search_text_by_name(refreshed))
-    assert {row['tool_name'] for row in refreshed} == {
-        'read_doc', 'update_doc'}
-    assert {row['catalog_version'] for row in refreshed} == {'catalog-2'}
-
-
-def test_bridge_disconnect_invalidates_cached_catalog_projection():
-    bridge = MCPBridge()
-    handle = _MCPServerHandle('docs', {})
-    assert bridge._replace_server_catalog(
-        'docs', handle, [_FakeTool('read')], catalog_version='catalog-1')
-    fingerprint, projection = bridge.get_tool_catalog_projection()
-
-    assert bridge._disconnect_one('docs')
-    empty_fingerprint, empty_projection = bridge.get_tool_catalog_projection()
-
-    assert projection
-    assert not empty_projection
-    assert empty_fingerprint != fingerprint
 
 
 def test_frozen_provider_wire_survives_unrelated_live_state_churn():

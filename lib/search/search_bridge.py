@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 import lib as _lib
 from lib.log import get_logger
+from lib.search import _rust_cli as _rc
 
 logger = get_logger(__name__)
 
@@ -112,18 +113,11 @@ def _store_private_hosts() -> set:
 
 
 def _env_csv(key: str) -> list:
-    """Parse a comma/whitespace-separated env var into a de-duped list.
-
-    Returns ``[]`` when unset or blank, which callers treat as "leave the
-    library default alone" rather than "set it to empty".
-    """
-    raw = (os.environ.get(key) or '').replace(',', ' ')
-    out = []
-    for tok in raw.split():
-        tok = tok.strip()
-        if tok and tok not in out:
-            out.append(tok)
-    return out
+    """Parse a comma/whitespace-separated env var into a de-duped list via Rust."""
+    return _rc.call('host_search', {
+        'action': 'parse_env_csv',
+        'raw': os.environ.get(key) or '',
+    })
 
 
 # ═══════════════════════════════════════════════════════
@@ -187,59 +181,27 @@ def _chatui_llm(messages, **kwargs):
     except ResponseReadTimeoutError as expiry:
         raise TimeoutError(str(expiry)) from expiry
     except ContentFilterError:
-        # The raw page text itself tripped the gateway's content policy.
-        # Returning it verbatim would re-trigger 450 in the main chat call,
-        # so emit a short placeholder instead (matches legacy behavior).
-        url = ''
-        for m in messages:
-            mc = m.get('content') or ''
-            hit = re.search(r'Source URL:\s*(\S+)', mc)
-            if hit:
-                url = hit.group(1)
-                break
+        info = _rc.call('host_search', {
+            'action': 'extract_450_placeholder',
+            'messages': list(messages or ()),
+        }, sanitize=True, strict=False)
         logger.info('[ContentFilter] SKIP (content policy 450) url=%s — '
-                    'placeholder returned', url_for_log(url))
-        return (f'[Page content from {url} was filtered by content policy. '
-                f'The page could not be processed by the LLM content filter.]')
+                    'placeholder returned', url_for_log(info['url']))
+        return info['text']
 
 
 # ═══════════════════════════════════════════════════════
 #  Browser seam — lib.browser extension
 # ═══════════════════════════════════════════════════════
 
-# Extensions the browser extension MUST NOT be handed: it fetches by opening a
-# real Chrome tab and scraping innerText/outerHTML, so a binary URL (PDF,
-# archive, media, Office doc) yields no extractable text AND makes Chrome's
-# download manager grab the file onto the USER's machine (the source-paper PDFs
-# that mysteriously appeared in Downloads). These are handled server-side
-# instead — PDFs via _extract_pdf_text, others simply reported as unfetchable.
-# NOTE: `.svg` is deliberately absent (it's text — extractable in-tab).
-_BROWSER_UNRENDERABLE_EXTS = (
-    '.pdf',
-    '.zip', '.tar', '.gz', '.tgz', '.rar', '.7z', '.bz2', '.xz',
-    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico',
-    '.mp4', '.mp3', '.wav', '.avi', '.mov', '.webm', '.mkv', '.flac', '.ogg',
-    '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-    '.exe', '.dmg', '.iso', '.apk', '.bin',
-    '.woff', '.woff2', '.ttf', '.otf', '.eot',
-)
-
-
 def _is_browser_unrenderable(url: str) -> bool:
-    """True when ``url`` points at a binary asset the extension can't render.
-
-    Opening such a URL in a browser tab downloads it to the user's machine
-    (Chrome's download manager) and returns no text, so these URLs must never
-    reach the browser *text/tab* fallback. They use server HTTP or the separate
-    browser-response → server-staging byte transport instead.
-    """
-    try:
-        path = urlparse(url).path.lower().rstrip('/')
-    except Exception as e:
-        logger.debug('[Bridge] unrenderable-URL parse failed for %s: %s',
-                     url_for_log(url), text_for_log(e))
+    """True when ``url`` points at a binary asset the extension can't render (Rust-backed)."""
+    if not isinstance(url, str) or not url:
         return False
-    return path.endswith(_BROWSER_UNRENDERABLE_EXTS)
+    return bool(_rc.call('host_search', {
+        'action': 'is_browser_unrenderable',
+        'url': url,
+    }))
 
 
 @contextmanager
@@ -557,6 +519,11 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
             logger.info('[Bridge] browser scrape SKIP (binary/PDF, would download to client) — %s',
                         url_for_log(url))
             return None
+        banned = self._blocked_url(url)
+        if banned:
+            logger.info('[Bridge] browser scrape refused by source ban %r — %s',
+                        banned, url_for_log(url))
+            return None
         try:
             from lib.browser.queue import send_browser_command
         except Exception as e:
@@ -610,7 +577,14 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
                     logger.warning('[Bridge] scrape cannot verify final tab URL for %s',
                                    url_for_log(url))
                     return None
-                authorize_script(current.get('url') or '')
+                final_url = current.get('url') or ''
+                final_banned = self._blocked_url(final_url)
+                if final_banned:
+                    logger.info('[Bridge] browser scrape final URL refused by '
+                                'source ban %r after transport — %s', final_banned,
+                                url_for_log(final_url))
+                    return None
+                authorize_script(final_url)
             for _ in range(max(0, int(scrolls))):
                 send_browser_command(
                     'scroll_page',

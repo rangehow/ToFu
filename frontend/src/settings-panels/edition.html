@@ -1,0 +1,101 @@
+<!-- Source: frontend/src/settings-panels/edition.html. Static delivery is generated; edit this source only. -->
+<div class="settings-tab-panel" id="settingsTab_edition">
+  <header class="ed-header">
+    <div>
+      <div class="ed-eyebrow" data-i18n="settings.editionEyebrow">TOFU STUDIO · 商业授权与版本</div>
+      <div class="settings-section-title" data-i18n="settings.editionTitle">版本与授权</div>
+      <p class="ed-subtitle" data-i18n="settings.editionSubtitle">离线 Ed25519 签名校验，自带订阅与 API Key 零算力加价，断网与实验室集群同样可用。</p>
+    </div>
+    <div id="edCurrencyToggle" class="ed-currency-switch" role="radiogroup" aria-label="Currency"></div>
+  </header>
+
+  <section class="ed-hero" id="edHeroCard" aria-live="polite">
+    <div class="ed-hero-top">
+      <div class="ed-hero-identity">
+        <span class="ed-hero-kicker" data-i18n="settings.editionCurrentPlan">当前版本</span>
+        <div class="ed-hero-tier-row">
+          <strong class="ed-hero-tier" id="edTierName">—</strong>
+          <span class="ed-seal" id="edStatusSeal"></span>
+        </div>
+        <p class="ed-hero-summary" id="edTierSummary"></p>
+      </div>
+      <div class="ed-hero-actions" id="edHeroActions"></div>
+    </div>
+    <dl class="ed-stats-strip" id="edStatsStrip"></dl>
+    <div class="ed-runway" id="edRunway" hidden>
+      <div class="ed-runway-track"><div class="ed-runway-fill" id="edRunwayFill"></div></div>
+      <span class="ed-runway-label" id="edRunwayLabel"></span>
+    </div>
+  </section>
+
+  <section class="ed-vault" id="edVaultCard">
+    <div class="ed-card-head">
+      <div>
+        <h3 class="ed-card-title" data-i18n="settings.editionVaultTitle">激活离线授权证书</h3>
+        <p class="ed-card-desc" data-i18n="settings.editionVaultDesc">粘贴由 ToFu Studio 签发的 Ed25519 离线授权码（tofu.license.v1.…），即时解锁无水印导出、多订阅溢出与跨机织网。</p>
+      </div>
+    </div>
+    <div class="ed-vault-input-row">
+      <textarea id="edTokenInput" class="ui-input ed-token-input" rows="2" spellcheck="false" autocomplete="off" data-i18n-placeholder="settings.editionTokenPlaceholder" placeholder="tofu.license.v1.<payload>.<signature>"></textarea>
+    </div>
+    <div class="ed-vault-footer">
+      <span class="ed-token-hint" id="edTokenHint" data-i18n="settings.editionOfflineGuarantee">所有校验均在本地 Rust 权威层完成，不上传未发表手稿或私有代码。</span>
+      <div class="ed-vault-controls" id="edVaultControls"></div>
+    </div>
+    <div class="ed-feedback" id="edFeedback" role="status" aria-live="polite" hidden></div>
+  </section>
+
+  <section class="ed-section">
+    <div class="ed-section-head">
+      <h3 class="ed-card-title" data-i18n="settings.editionPlansTitle">版本阶梯与透明定价</h3>
+      <span class="ed-section-note" data-i18n="settings.editionByokNote">BYOK 自带订阅 / Key，软件买断感与高透明度，零 Token 加价</span>
+    </div>
+    <div class="ed-plans-grid" id="edPlansGrid"></div>
+  </section>
+
+  <section class="ed-section">
+    <div class="ed-section-head">
+      <h3 class="ed-card-title" data-i18n="settings.editionMatrixTitle">实时能力权益矩阵</h3>
+      <span class="ed-section-note" id="edMatrixSource">Rust · tofu-licensing</span>
+    </div>
+    <div class="ed-matrix-grid" id="edMatrixGrid"></div>
+  </section>
+
+  <section class="ed-cockpit-grid">
+    <div class="ed-cockpit-card" id="edLedgerCard">
+      <div class="ed-card-head">
+        <div>
+          <h3 class="ed-card-title" data-i18n="settings.editionLedgerTitle">零幻觉交付账本与溯源证书</h3>
+          <p class="ed-card-desc" data-i18n="settings.editionLedgerDesc">每次论文、双语 PDF 与 PPT 导出均由 Rust 权威层写入防篡改 SHA-256 凭证。</p>
+        </div>
+        <div id="edCertAction"></div>
+      </div>
+      <dl class="ed-ledger-kpis" id="edLedgerKpis"></dl>
+      <div class="ed-receipts-list" id="edReceiptsList"></div>
+    </div>
+
+    <div class="ed-cockpit-card" id="edDevicesCard">
+      <div class="ed-card-head">
+        <div>
+          <h3 class="ed-card-title" data-i18n="settings.editionDevicesTitle">工作站席位管理</h3>
+          <p class="ed-card-desc" data-i18n="settings.editionDevicesDesc">实时查看并管理当前账号已激活的电脑与实验室 GPU 节点席位。</p>
+        </div>
+        <div id="edDeviceEnrollAction"></div>
+      </div>
+      <div class="ed-seat-meter" id="edSeatMeter"></div>
+      <div class="ed-devices-list" id="edDevicesList"></div>
+    </div>
+  </section>
+
+  <section class="ed-quote-card" id="edLabQuoteCard">
+    <div class="ed-card-head">
+      <div>
+        <span class="ed-eyebrow" data-i18n="settings.editionQuoteEyebrow">RESEARCH LAB · 课题组与高校采购</span>
+        <h3 class="ed-card-title" data-i18n="settings.editionQuoteTitle">课题组年度报价与报销说明生成器</h3>
+        <p class="ed-card-desc" data-i18n="settings.editionQuoteDesc">支持内网/离线 GPU 集群部署、全组共享模板与合规科研经费报销，一键生成双语正式报价单。</p>
+      </div>
+    </div>
+    <div class="ed-quote-controls" id="edQuoteControls"></div>
+    <div class="ed-quote-summary" id="edQuoteSummary"></div>
+  </section>
+</div>

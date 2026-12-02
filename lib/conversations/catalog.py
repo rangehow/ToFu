@@ -31,6 +31,7 @@ from typing import Any
 from runtime_guards import resolve_resource_budget
 
 from lib.burst_read_coalescer import BurstReadCoalescer
+from lib.conversations import _rust_bridge as _rb
 from lib.conversations.repository import ConversationRepository
 from lib.log import get_logger
 
@@ -86,26 +87,16 @@ def _query_key(
     order_by: str,
     settings_keys: list[str] | tuple[str, ...] | None,
 ) -> _MetadataQueryKey:
-    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
-        raise ValueError("user_id must be a positive integer")
-    if (
-        isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or not 0 <= limit <= 10_000
-    ):
-        raise ValueError("limit must be between 0 and 10000")
-    if not isinstance(order_by, str) or not order_by.strip():
-        raise ValueError("order_by is required")
-    normalized_keys = None
-    if settings_keys is not None:
-        if not all(isinstance(key, str) and key.strip() for key in settings_keys):
-            raise ValueError("settings_keys must contain non-empty strings")
-        normalized_keys = tuple(key.strip() for key in settings_keys)
+    res = _rb.invoke("diagnostic", "validate_catalog_query_key",
+        user_id=user_id, limit=limit, order_by=order_by,
+        settings_keys=list(settings_keys) if settings_keys is not None else None,
+    )
+    keys = res["settings_keys"]
     return _MetadataQueryKey(
-        user_id=user_id,
-        limit=limit,
-        order_by=order_by.strip(),
-        settings_keys=normalized_keys,
+        user_id=res["user_id"],
+        limit=res["limit"],
+        order_by=res["order_by"],
+        settings_keys=tuple(keys) if keys is not None else None,
     )
 
 
@@ -118,40 +109,18 @@ def _page_query_key(
     before_id: str,
     settings_keys: list[str] | tuple[str, ...] | None,
 ) -> _MetadataPageQueryKey:
-    base = _query_key(
-        user_id=user_id,
-        limit=limit,
-        order_by="updated_at_desc",
-        settings_keys=settings_keys,
+    res = _rb.invoke("diagnostic", "validate_catalog_page_args",
+        user_id=user_id, limit=limit, folder_id=folder_id, before_updated_at=before_updated_at,
+        before_id=before_id, settings_keys=list(settings_keys) if settings_keys is not None else None,
     )
-    if not 1 <= limit <= 1000:
-        raise ValueError("limit must be between 1 and 1000")
-    normalized_folder_id = None
-    if folder_id is not None:
-        if (
-            not isinstance(folder_id, str)
-            or not folder_id.strip()
-            or len(folder_id) > 512
-        ):
-            raise ValueError("folder_id must be a non-empty bounded string")
-        normalized_folder_id = folder_id.strip()
-    if before_updated_at is not None and (
-        isinstance(before_updated_at, bool)
-        or not isinstance(before_updated_at, int)
-        or before_updated_at < 0
-    ):
-        raise ValueError("before_updated_at must be a non-negative integer")
-    if not isinstance(before_id, str) or len(before_id) > 256:
-        raise ValueError("before_id must be a bounded string")
-    if before_updated_at is None and before_id:
-        raise ValueError("before_id requires before_updated_at")
+    keys = res["settings_keys"]
     return _MetadataPageQueryKey(
-        user_id=base.user_id,
-        limit=base.limit,
-        folder_id=normalized_folder_id,
-        before_updated_at=before_updated_at,
-        before_id=before_id,
-        settings_keys=base.settings_keys,
+        user_id=res["user_id"],
+        limit=res["limit"],
+        folder_id=res["folder_id"],
+        before_updated_at=res["before_updated_at"],
+        before_id=res["before_id"],
+        settings_keys=tuple(keys) if keys is not None else None,
     )
 
 

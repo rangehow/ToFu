@@ -27,7 +27,7 @@ afterEach(() => {
 const lookup = (translate: (key: never) => string, key: string) => translate(key as never);
 
 function stubCatalogs(messages: Record<string, Record<string, string>>, gates: Record<string, Promise<void>> = {}) {
-  const fetchMock = vi.fn(async (url: string) => {
+  const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     const language = Object.keys(messages).find((code) => url.includes(`/${code}.generated`));
     if (!language) throw new Error(`unexpected catalog URL ${url}`);
     await gates[language];
@@ -197,4 +197,55 @@ it('keeps the language options of an unchanged language in place', async () => {
 
   expect([...select.options]).toEqual(before);
   expect([...select.options].every((option, index) => option === before[index])).toBe(true);
+});
+
+it('fetches locale catalogs without force-cache so HTTP cache headers stay authoritative', async () => {
+  const fetchMock = stubCatalogs({ zh: { 'mobile.medium': '中' } });
+  const i18n = await import('./index');
+  await i18n.ready();
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const [, init] = fetchMock.mock.calls[0];
+  expect(init).toEqual({ credentials: 'same-origin' });
+  expect(init?.cache).not.toBe('force-cache');
+});
+
+it('recovers from a cached 404 or corrupt catalog body by retrying once with cache reload', async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce({ ok: false, status: 404, json: async () => { throw new Error('html'); } })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) });
+  vi.stubGlobal('fetch', fetchMock);
+
+  const i18n = await import('./index');
+  await i18n.ready();
+
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('中');
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fetchMock.mock.calls[0][1]).toEqual({ credentials: 'same-origin' });
+  expect(fetchMock.mock.calls[1][1]).toEqual({ cache: 'reload', credentials: 'same-origin' });
+
+  const corruptFetch = vi.fn()
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ 'mobile.medium': 'Medium' }) });
+  vi.stubGlobal('fetch', corruptFetch);
+
+  await i18n.setLanguage('en');
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('Medium');
+  expect(corruptFetch).toHaveBeenCalledTimes(2);
+  expect(corruptFetch.mock.calls[1][1]).toEqual({ cache: 'reload', credentials: 'same-origin' });
+});
+
+it('rejects when both initial and reload fetches fail and allows a subsequent retry', async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+    .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) });
+  vi.stubGlobal('fetch', fetchMock);
+
+  const i18n = await import('./index');
+  await expect(i18n.ready()).rejects.toThrow(/503/);
+  await i18n.ready();
+
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('中');
+  expect(fetchMock).toHaveBeenCalledTimes(3);
 });

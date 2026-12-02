@@ -1,18 +1,30 @@
-"""Per-user startup entries preserve arguments, preferences and old artifacts."""
+"""Per-user startup entries delegate to Rust ``tofu-node autostart``."""
+from __future__ import annotations
+
+import json
 import os
 from pathlib import Path
-import plistlib
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from desktop import autostart
+from lib.desktop_wire import node_protocol
+from tests.support.tofu_node import node_binary as built_node_binary
+from tests.support.tofu_node import node_command as built_node_command
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def desktop_home(tmp_path, monkeypatch):
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     monkeypatch.setattr(autostart, 'sys', SimpleNamespace(
@@ -20,16 +32,20 @@ def desktop_home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _linux_entry(home: Path) -> Path:
+    return home / 'config/autostart/tofu-agent.desktop'
+
+
 def test_linux_publish_reinstall_and_disable(desktop_home):
     assert autostart.supported() and not autostart.enabled()
     autostart.apply(True)
-    path = desktop_home / 'config/autostart/tofu-agent.desktop'
-    content = path.read_text()
+    path = _linux_entry(desktop_home)
+    content = path.read_text(encoding='utf-8')
     assert 'Exec="/opt/Tofu space/TofuRemote"' in content
     assert 'Terminal=false' in content
     assert path.stat().st_mode & 0o777 == 0o600
     autostart.apply(True)
-    assert path.read_text() == content
+    assert path.read_text(encoding='utf-8') == content
     assert autostart.enabled()
     autostart.apply(False)
     autostart.apply(False)
@@ -39,43 +55,36 @@ def test_linux_publish_reinstall_and_disable(desktop_home):
 def test_source_startup_launches_the_desktop_app(desktop_home, monkeypatch):
     monkeypatch.setattr(autostart.sys, 'frozen', False)
     autostart.apply(True)
-    assert '"-m" "desktop.launcher"' in autostart._entry_path().read_text()
+    assert '"-m" "desktop.launcher"' in _linux_entry(desktop_home).read_text(encoding='utf-8')
 
 
-def test_macos_launchagent_has_exact_argv(desktop_home, monkeypatch):
-    monkeypatch.setattr(autostart.sys, 'platform', 'darwin')
+def test_failed_publication_preserves_previous_entry(desktop_home):
     autostart.apply(True)
-    data = plistlib.loads(autostart._entry_path().read_bytes())
-    assert data['ProgramArguments'] == ['/opt/Tofu space/TofuRemote']
-    assert data['Label'] == autostart.LABEL and data['RunAtLoad'] is True
-    autostart.apply(False)
-    assert not autostart.enabled()
-
-
-def test_failed_publication_preserves_previous_entry(desktop_home, monkeypatch):
-    autostart.apply(True)
-    path = autostart._entry_path()
+    path = _linux_entry(desktop_home)
     old = path.read_bytes()
-    def fail(*args):
-        raise OSError('synthetic replace failure')
-    monkeypatch.setattr(autostart.os, 'replace', fail)
-    with pytest.raises(OSError):
-        autostart.apply(True)
+    path.parent.chmod(0o500)
+    try:
+        if os.geteuid() == 0:
+            pytest.skip('root ignores directory read-only mode')
+        with pytest.raises(OSError):
+            autostart.apply(True)
+    finally:
+        path.parent.chmod(0o700)
     assert path.read_bytes() == old
     assert list(path.parent.iterdir()) == [path]
 
 
 def test_symlink_and_relative_config_refused(desktop_home, monkeypatch):
-    target = autostart._entry_path()
+    target = _linux_entry(desktop_home)
     target.parent.mkdir(parents=True)
     other = desktop_home / 'unrelated'
-    other.write_text('keep')
+    other.write_text('keep', encoding='utf-8')
     target.symlink_to(other)
     with pytest.raises(ValueError, match='symlink'):
         autostart.apply(True)
     with pytest.raises(ValueError, match='symlink'):
         autostart.apply(False)
-    assert other.read_text() == 'keep'
+    assert other.read_text(encoding='utf-8') == 'keep'
     monkeypatch.setenv('XDG_CONFIG_HOME', 'relative')
     with pytest.raises(ValueError, match='absolute'):
         autostart.apply(True)
@@ -84,44 +93,53 @@ def test_symlink_and_relative_config_refused(desktop_home, monkeypatch):
 def test_desktop_exec_escapes_both_layers(desktop_home, monkeypatch):
     monkeypatch.setattr(autostart.sys, 'executable', '/opt/a$`"%\\b/TofuRemote')
     autostart.apply(True)
-    content = autostart._entry_path().read_text()
+    content = _linux_entry(desktop_home).read_text(encoding='utf-8')
     assert '\\\\$' in content and '\\\\`' in content and '\\\\"' in content
     assert '%%' in content and '\\\\\\\\b' in content
     monkeypatch.setattr(autostart.sys, 'executable', '/opt/invalid\npath')
     old = content
     with pytest.raises(ValueError, match='newline'):
         autostart.apply(True)
-    assert autostart._entry_path().read_text() == old
+    assert _linux_entry(desktop_home).read_text(encoding='utf-8') == old
 
 
-def test_windows_registry_startup_preserves_quoted_executable(desktop_home, monkeypatch):
-    import sys
-    values = {}
-    class Key:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-    def query(key, name):
-        if name not in values:
-            raise FileNotFoundError(name)
-        return values[name], 1
-    def delete(key, name):
-        if name not in values:
-            raise FileNotFoundError(name)
-        del values[name]
-    registry = SimpleNamespace(HKEY_CURRENT_USER=1, REG_SZ=1,
-        OpenKey=lambda *args: Key(), CreateKey=lambda *args: Key(), QueryValueEx=query,
-        SetValueEx=lambda key, name, reserved, kind, value: values.update({name: value}),
-        DeleteValue=delete)
-    monkeypatch.setitem(sys.modules, 'winreg', registry)
-    monkeypatch.setattr(autostart.sys, 'platform', 'win32')
-    monkeypatch.setattr(autostart.sys, 'executable', r'C:\Program Files\Tofu\TofuRemote.exe')
+def test_autostart_cli_json_status_enable_disable_round_trip(tmp_path):
+    env = dict(os.environ, HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path / 'xdg'))
+    status0 = subprocess.run(
+        built_node_command('autostart', '--status', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    data0 = json.loads(status0.stdout)
+    assert data0['supported'] is True and data0['enabled'] is False
+
+    enabled = subprocess.run(
+        built_node_command('autostart', '--enable', '--app-path', '/opt/Tofu/Tofu', '--cwd', '/opt/Tofu', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    data1 = json.loads(enabled.stdout)
+    assert data1['enabled'] is True
+    assert Path(data1['entry']).is_file()
+
+    disabled = subprocess.run(
+        built_node_command('autostart', '--disable', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    data2 = json.loads(disabled.stdout)
+    assert data2['enabled'] is False
+    assert not Path(data1['entry']).exists()
+
+
+def test_autostart_fails_closed_when_rust_binary_absent(desktop_home, monkeypatch):
+    monkeypatch.setattr(node_protocol, 'node_binary', lambda _explicit=None: None)
+    with pytest.raises(node_protocol.RustNodeBinaryError, match='packages/tofu-node'):
+        autostart.enabled()
+    with pytest.raises(node_protocol.RustNodeBinaryError, match='packages/tofu-node'):
+        autostart.apply(True)
+
+
+def test_autostart_unsupported_platform_refused(desktop_home, monkeypatch):
+    monkeypatch.setattr(autostart.sys, 'platform', 'freebsd14')
+    assert not autostart.supported()
     assert not autostart.enabled()
-    autostart.apply(True)
-    assert values['TofuAgent'] == r'"C:\Program Files\Tofu\TofuRemote.exe"'
-    assert autostart.enabled()
-    values['other-application'] = 'keep'
-    autostart.apply(False)
-    autostart.apply(False)
-    assert values == {'other-application': 'keep'}
+    with pytest.raises(ValueError, match='unsupported'):
+        autostart.apply(True)

@@ -1,24 +1,9 @@
-"""Global Router broadcast: one project message to every lead and running Worker (docs/ROUTER.md R13).
-
-Problem (independent lead audit, 2026-11-18, recommendation 4): one fix or
-workaround had to be relayed lead by lead with ``send_project_message``, and
-running Workers heard of it only after their own lead's next Turn.
-``broadcast_project_message`` submits one original to the current lead of each
-target project and to each of that project's running Workers through the
-same passive mailbox (``ProjectMailbox``): nonhuman context delivered at the
-recipient's next step, never a wake and never authority. Each lead also gets a
-report naming the Workers of its project that received it, so the owning lead
-is told what reached its Workers; ``audit.log`` records every broadcast
-(``router_broadcast``). Idempotent per recipient by the caller's key.
-
-Entry point: broadcast_project_message(task, scope, arguments).
-Dependencies: lib.conversations.project_messages, lib.router.projects.binding_page,
-lib.project_dispatch (history pages, worker summaries).
-"""
+"""Global Router broadcast: one project message to every lead and running Worker (Rust cutover)."""
 from __future__ import annotations
 
 import hashlib
 
+from lib.channels._rust_bridge import call as _rust
 from lib.log import audit_log
 
 from .contract import validate
@@ -41,14 +26,12 @@ def _project_paths(owner: int, client) -> list[str]:
 
 
 def _running_workers(owner: int, project: str) -> list[dict]:
-    """Every Worker of ``project`` whose execution has not ended, across all history pages."""
     from lib.project_dispatch.continuation import TERMINAL, worker_summaries
     from lib.project_dispatch.repository import ProjectDispatchRepository
     repository = ProjectDispatchRepository(owner, project)
     rows, cursor = [], None
     while True:
         page = repository.history_page(cursor)
-        # A revoked or reviewed Worker has nothing left to run.
         rows += [row for row in page['rows'] if not row['grant'].get('revoked') and not row.get('review')]
         cursor = page.get('olderCursor')
         if cursor is None:
@@ -100,17 +83,13 @@ def broadcast_project_message(task: dict, scope: dict, arguments: dict, *, clien
             continue
         lead = binding['conversationId']
         submit(project, lead, content, 'lead')
-        # The owning lead is told which of its Workers received it, in mailbox-sized reports.
-        header = 'The Global Router broadcast above also reached these running Workers of your project:'
-        lines = [f'- {worker["conversation_id"]} (assignment {worker["assignment_id"]})' for worker in workers]
-        part, report = 0, header
-        for line in lines:
-            if len(report) + 1 + len(line) > LIMITS['messageChars']:
-                submit(project, lead, report, 'lead_report', message_kind='report', suffix=f':workers:{part}')
-                part, report = part + 1, header
-            report += '\n' + line
-        if lines:
-            submit(project, lead, report, 'lead_report', message_kind='report', suffix=f':workers:{part}')
+        if workers:
+            reports = _rust('router.misc.broadcast.lead_worker_reports', {
+                'workers': workers, 'limit_chars': LIMITS['messageChars'],
+            })['reports']
+            for rep in reports:
+                submit(project, lead, rep['text'], 'lead_report',
+                       message_kind='report', suffix=f":workers:{rep['part']}")
     audit_log('router_broadcast', owner=owner, router=sender, turn=task.get('_turnId') or '',
               key=arguments['idempotency_key'], kind=kind, reason=arguments['reason'][:300],
               projects=len(projects), leads=sum(item['role'] == 'lead' for item in delivered),

@@ -166,9 +166,11 @@ def test_leaf_carries_arguments_write():
 def test_leaf_carries_occurrence_queue_pairing():
     """Duplicate provider ids must not collapse onto the first live call."""
     src = LEAF_PY.read_text()
-    assert 'live_by_id' in src and 'popleft()' in src, (
-        'sanitize_malformed_tool_call_args must pair duplicate ids by '
-        'occurrence queue')
+    rust_src = (ROOT / 'packages/tofu-tasks-runtime/src/orchestrator/leaves.rs').read_text()
+    assert 'orchestrator.plan_sanitize_tool_call_args' in src
+    assert 'live_by_id' in rust_src and 'pop_front()' in rust_src, (
+        'sanitize_malformed_tool_call_args Rust engine must pair duplicate ids '
+        'by occurrence queue')
 
 
 def test_leaf_carries_raw_args_log():
@@ -176,8 +178,10 @@ def test_leaf_carries_raw_args_log():
     600 chars) — that is the decisive evidence for
     concatenated-tool-name postmortems."""
     src = LEAF_PY.read_text()
-    assert 'bad_args[:600]' in src or "[:600]" in src, (
-        'sanitize_malformed_tool_call_args must keep the RAW args '
+    rust_src = (ROOT / 'packages/tofu-tasks-runtime/src/orchestrator/leaves.rs').read_text()
+    assert 'raw_preview' in src and 'raw malformed args' in src
+    assert '.take(600)' in rust_src, (
+        'sanitize_malformed_tool_call_args Rust engine must keep the RAW args '
         'truncation at 600 chars')
 
 

@@ -44,7 +44,7 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     browserEnabled: false, desktopEnabled: false, memoryEnabled: false,
     schedulerEnabled: false, autopilotEnabled: false, activeFlow: '',
     imageGenEnabled: false, imageGenMode: false, humanGuidanceEnabled: false,
-    autoTranslate: false};
+    disabledTools: [], autoTranslate: false};
   const ctx = {console, Promise, setTimeout: (fn, delay) => timers.push({fn, delay}), Date,
     ...settings, _igSelectedModel: '', _igSelectedProviderId: '', _igSelectedCount: 1,
     _igSelectedAspect: '1:1', _igSelectedResolution: '1K',
@@ -83,7 +83,7 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     ctx.activeConvId = 'outgoing';
   }
   for (const name of ['SearchMode', 'FetchEnabled', 'CodeExec', 'Browser', 'Desktop', 'Memory',
-    'AgentMode', 'Flow', 'ImageGenTool', 'ImageGen', 'HumanGuidance', 'AutoTranslate']) ctx[`_apply${name}UI`] = () => {};
+    'AgentMode', 'Flow', 'ImageGenTool', 'ImageGen', 'HumanGuidance', 'DisabledTools', 'AutoTranslate']) ctx[`_apply${name}UI`] = () => {};
   ctx._updateAutoApplyUI = () => {};
   let release;
   ctx.hydrateConversationRuntime = async () => {
@@ -95,8 +95,10 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     declarations('project_state.js', ['_hasProjectComposerDraft', '_conversationProjectController',
       '_restoreConvProject', '_enrichConvProjectContext', 'loadProjectStatus',
       '_saveConvProjectPath', 'clearProject']),
-    declarations('main.js', ['_conversationModelController', 'restoreConversationSettingsToComposer']),
-    declarations('main/main_conv_lifecycle.js', ['_projectConversationNavigation', 'loadConversation']),
+    declarations('main.js', ['_GATEWAY_TOOLS', '_normalizeDisabledToolRules',
+      '_conversationModelController', 'restoreConversationSettingsToComposer']),
+    declarations('main/main_conv_lifecycle.js', ['_conversationLoadFailureText',
+      '_projectConversationNavigation', 'loadConversation']),
   ].join('\n'), ctx);
   const listeners = new Map();
   typed('sidebar', 'frontend/src/application-shell/interactions').installSidebarInteractions(

@@ -36,7 +36,10 @@ fn both_directions_walk_beyond_retired_leaf_quota_and_find_tail() {
         };
         leaves.push(
             tree.store(
-                &Page::Leaf(vec![(key(index).0, EntityValue { version: 1, value })]),
+                &Page::Leaf(LeafPage::from_entries(vec![(
+                    key(index).0,
+                    EntityValue { version: 1, value },
+                )])),
                 &mut written,
             )
             .unwrap(),
@@ -46,17 +49,14 @@ fn both_directions_walk_beyond_retired_leaf_quota_and_find_tail() {
         .chunks(64)
         .map(|part| {
             tree.store(
-                &Page::Internal {
-                    level: 1,
-                    children: part.to_vec(),
-                },
+                &Page::Internal(InternalPage::from_children(1, part.to_vec())),
                 &mut written,
             )
             .unwrap()
         })
         .collect();
     let root = tree
-        .store(&Page::Internal { level: 2, children }, &mut written)
+        .store(&Page::Internal(InternalPage::from_children(2, children)), &mut written)
         .unwrap()
         .block_id;
     let started = std::time::Instant::now();

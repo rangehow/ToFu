@@ -16,6 +16,10 @@
       "guard": "packages/tofu-workspace/tests/workspace.rs"
     },
     {
+      "path": "contracts/commercial_entitlements_v1.schema.json",
+      "guard": "packages/tofu-licensing/src/lib.rs"
+    },
+    {
       "path": "contracts/context_lineage_v1.schema.json",
       "guard": "tests/context/test_context_lineage.py"
     },
@@ -86,6 +90,42 @@
     {
       "path": "contracts/desktop_node_registry_v1.schema.json",
       "guard": "tests/desktop/test_desktop_node_registry.py"
+    },
+    {
+      "path": "contracts/desktop_ui_strings_v1.json",
+      "guard": "tests/desktop/test_desktop_tray_i18n.py"
+    },
+    {
+      "path": "contracts/resource_fabric_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/distributed_workspace_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/service_resource_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/node_manifest_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/resource_graph_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/resource_capability_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/network_observation_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/network_service_export_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
     },
     {
       "path": "contracts/swarm_messages_v1.json",
@@ -506,6 +546,7 @@
     "docs/NATIVE_WORKSPACE_SERVICE.md",
     "docs/TOFU_GIT.md",
     "docs/AGENT_LIFECYCLE.md",
+    "docs/AGENT_RUNTIME_UNIFICATION.md",
     "docs/NATIVE_IMAGE_ADMISSION.md",
     "docs/NATIVE_FLOW_CONTROL.md",
     "docs/CONTINUOUS_DELIVERY.md",
@@ -561,6 +602,8 @@
     "docs/TOFUDB_PUBLICATION_LATENCY.md",
     "docs/SITE_PACKS.md",
     "docs/PUBLIC_CORE.md",
+    "docs/COMMERCIALIZATION.md",
+    "docs/OPENSOURCE_RELEASE.md",
     "docs/RUN_CONTINUITY.md",
     "docs/RESOURCE_CONTROL.md",
     "docs/TOFUDB_JSON_MATERIALIZATION.md",
@@ -597,6 +640,7 @@
     "docs/modules/production.md",
     "docs/modules/project_integration.md",
     "docs/modules/remote_execution.md",
+    "docs/modules/resource_fabric.md",
     "docs/modules/scheduling_ops.md",
     "docs/modules/skills.md",
     "docs/modules/task_engine.md",

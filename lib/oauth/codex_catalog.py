@@ -1,11 +1,9 @@
 """Dynamic ChatGPT subscription model catalogue.
 
-Codex CLI does not build its ``/model`` picker from the public
-``GET /v1/models`` API.  It reads the authenticated ChatGPT Codex catalogue,
-caches the last good response, and refreshes it in the background.  This
-module gives Tofu's managed ``oauth_codex`` provider the same lifecycle while
-keeping the static table in :mod:`lib.oauth.outbound` as the cold-start
-fallback.
+Pure model normalization, registration evidence evaluation, catalog status
+projection, and refresh backoff scheduling execute in pure Rust via
+``packages/tofu-oauth``. This module owns HTTP fetching, on-disk caching,
+and the background refresher thread.
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ from urllib.parse import urlencode
 from lib.config_dir import config_path
 from lib.json_store import locked_path, read_json, write_json_atomic
 from lib.log import get_logger
+from lib.oauth._rust_bridge import call as call_rust
 from lib.oauth.codex_version import codex_client_version
 
 if TYPE_CHECKING:
@@ -45,8 +44,9 @@ _worker_thread = None
 _worker_started = False
 _last_error = ''
 
-_staged_catalog = threading.local()  # visible only to the provisioning thread
-_pending_catalog: dict | None = None  # guarded by _refresh_lock
+_staged_catalog = threading.local()
+_pending_catalog: dict | None = None
+
 
 def _cache_path() -> str:
     return config_path('oauth', 'codex_models_cache.json')
@@ -67,78 +67,7 @@ def _account_fingerprint(stored: dict | None = None) -> str:
 
 def _normalise_models(payload: dict) -> list[dict]:
     """Validate and retain the model fields consumed by Tofu's projection."""
-    raw_models = payload.get('models') if isinstance(payload, dict) else None
-    if not isinstance(raw_models, list):
-        raise ValueError('Codex model catalogue has no models array')
-
-    if len(raw_models) > 2000:
-        raise ValueError('Codex model catalogue exceeds model budget')
-
-    rows = []
-    seen = set()
-    for index, raw in enumerate(raw_models):
-        if not isinstance(raw, dict):
-            continue
-        slug = str(raw.get('slug') or '').strip()
-        if not slug or slug in seen:
-            continue
-        seen.add(slug)
-
-        modalities = []
-        for modality in raw.get('input_modalities') or []:
-            modality = str(modality or '').strip().lower()
-            if modality and modality not in modalities:
-                modalities.append(modality)
-        if not modalities:
-            modalities = ['text']
-
-        reasoning_levels = []
-        for level in raw.get('supported_reasoning_levels') or []:
-            if not isinstance(level, dict):
-                continue
-            effort = str(level.get('effort') or '').strip().lower()
-            if not effort or any(x['effort'] == effort
-                                 for x in reasoning_levels):
-                continue
-            item = {'effort': effort}
-            description = str(level.get('description') or '').strip()
-            if description:
-                item['description'] = description
-            reasoning_levels.append(item)
-
-            if len(reasoning_levels) > 32:
-                raise ValueError('Codex reasoning levels exceed profile budget')
-
-        try:
-            priority = int(raw.get('priority', index))
-        except (TypeError, ValueError) as exc:
-            logger.debug('[CodexCatalog] invalid priority for %s: %s', slug, exc)
-            priority = index
-        visibility = str(raw.get('visibility') or 'list').strip().lower()
-        rows.append({
-            'slug': slug,
-            'display_name': str(raw.get('display_name') or slug).strip(),
-            'description': str(raw.get('description') or '').strip(),
-            'visibility': 'list' if visibility == 'list' else 'hide',
-            'priority': priority,
-            'supported_in_api': bool(raw.get('supported_in_api', False)),
-            'default_reasoning_level': str(
-                raw.get('default_reasoning_level') or '').strip().lower(),
-            'supported_reasoning_levels': reasoning_levels,
-            'input_modalities': modalities,
-        })
-        from lib.model_routing.offering_metadata import declared_context_window
-        window = declared_context_window(raw)
-        rows[-1]['inherited_model_fields'] = list(raw.get('inherited_model_fields', []))
-        if window is not None:
-            rows[-1]['context_window'] = window
-        elif 'context_window' not in rows[-1]['inherited_model_fields']:
-            rows[-1]['inherited_model_fields'].append('context_window')
-
-    if not rows:
-        raise ValueError('Codex model catalogue is empty after validation')
-    rows.sort(key=lambda row: (row['priority'], row['slug']))
-    return rows
+    return call_rust('normalise_codex_models', {'payload': payload}, sanitize=True)
 
 
 def _read_cache(*, current_account: bool = True) -> dict:
@@ -149,12 +78,6 @@ def _read_cache(*, current_account: bool = True) -> dict:
     if current_account:
         wanted = _account_fingerprint()
         cached_account = str(cached.get('account_fingerprint') or '')
-        # Reject only on a REAL account switch (both fingerprints known and
-        # different). An EMPTY current fingerprint means the token is
-        # expired/cleared/unreadable — auth is temporarily down, the account
-        # did not change. Zeroing the catalogue there collapses the provider
-        # to the static table and hides the subscription's real models for
-        # the whole outage; degrading to the stale cache keeps them visible.
         if wanted and cached_account and wanted != cached_account:
             return {}
         if not wanted and cached_account:
@@ -166,7 +89,6 @@ def _read_cache(*, current_account: bool = True) -> dict:
         return {}
     out = dict(cached)
     out['models'] = models
-    # Client upgrades invalidate freshness, not admitted account capabilities.
     out['client_version_stale'] = (
         cached.get('client_version') != codex_client_version())
     if account_degraded:
@@ -183,7 +105,6 @@ def _cache_age(cache: dict) -> float:
 
 
 def _provider_models(rows: list[dict]) -> list[dict]:
-
     from lib.model_routing.inference import profile_from_metadata
     models = []
     for row in rows:
@@ -198,28 +119,21 @@ def _provider_models(rows: list[dict]) -> list[dict]:
             capabilities.append('thinking')
 
         profile_metadata = dict(row)
-        # This catalog is supplied by the Responses subscription adapter;
-        # the ladder alone is not an executable reasoning contract.
         if levels:
             profile_metadata['thinking_format'] = 'reasoning_effort'
         if levels and row.get('default_reasoning_level') not in levels:
-            # Retain the raw default below, but do not activate a rung the
-            # supplier's own supported list excludes.
             profile_metadata.pop('default_reasoning_level', None)
         models.append({
             'model_id': row['slug'],
             'display_name': row.get('display_name') or row['slug'],
             'description': row.get('description') or '',
             'capabilities': capabilities,
-            # The frontend currently uses this field as its thinking-capable
-            # bit, despite the historical name.
             'thinking_default': bool(levels),
             'catalog_visibility': row.get('visibility') or 'hide',
             'catalog_priority': row.get('priority', 0),
             'supported_in_api': bool(row.get('supported_in_api', False)),
             'default_reasoning_level': row.get('default_reasoning_level') or '',
             'supported_reasoning_levels': levels,
-
             'inference_profile': profile_from_metadata(profile_metadata, source='provider_catalog'),
         })
         if 'context_window' in row:
@@ -259,16 +173,19 @@ class _CatalogFetch:
 
 
 def _registration_evidence(payload, rows, fingerprint, boundary, observed_revision):
-    # Display tolerates malformed or duplicate rows; a lossy projection
-    # cannot establish novelty or a complete baseline.
-    if not fingerprint or len(payload['models']) != len(rows):
-        return None
-    if any(not isinstance(row.get('slug'), str) or row['slug'] != row['slug'].strip()
-           for row in payload['models']):
+    ev = call_rust('evaluate_registration_evidence', {
+        'payload': payload,
+        'rows': rows,
+        'fingerprint': fingerprint or '',
+    }, sanitize=True)
+    if ev is None:
         return None
     return CodexRegistrationEvidence(
-        boundary, observed_revision, fingerprint, frozenset(row['slug'] for row in rows),
-        frozenset(row['slug'] for row in payload['models'] if row.get('visibility') == 'list'),
+        boundary,
+        observed_revision,
+        ev['account_fingerprint'],
+        frozenset(ev['wires']),
+        frozenset(ev['visible_wires']),
     )
 
 
@@ -276,8 +193,6 @@ def _registration_owner_supported(boundary) -> bool:
     from lib.identity import PERSONAL_USER_ID
     from runtime_guards import load_deployment_configuration
 
-    # TODO(enterprise): use an owner-scoped OAuth store before enabling this
-    # in distributed deployments. The present credential source is global.
     return (boundary is not None and boundary.owner_user_id == PERSONAL_USER_ID
             and not boundary.tenant_id and load_deployment_configuration().mode == 'personal')
 
@@ -307,10 +222,8 @@ def _fetch_catalog(cache: dict, *, user_id: str = '',
                    client_version: str | None = None, boundary=None,
                    observed_revision: int | None = None, account_binding=None,
                    account_repository=None) -> _CatalogFetch:
-    from lib.oauth.codex import account_fingerprint, codex_access_token_account_id
+    from lib.oauth.codex import CODEX_OAUTH_CONFIG, account_fingerprint, codex_access_token_account_id
     from lib.oauth.outbound import resolve_oauth_request
-
-    from lib.oauth.codex import CODEX_OAUTH_CONFIG
     from lib.desktop import egress as _eg
 
     endpoint = f"{CODEX_OAUTH_CONFIG['api_base'].rstrip('/')}/models"
@@ -382,8 +295,6 @@ def _fetch_catalog(cache: dict, *, user_id: str = '',
     if (route == 'direct' and observed_revision is not None
             and (_registration_owner_supported(boundary) or (account_binding is not None
                 and account_binding.boundary == boundary)) and user_id == str(boundary.owner_user_id)):
-        # Use the same exact bearer account as outbound grant enforcement.
-        # Display still accepts responses that cannot establish entitlement.
         if account_id and codex_access_token_account_id(token) == account_id:
             evidence = _registration_evidence(
                 payload, rows, account_fingerprint(account_id), boundary, observed_revision)
@@ -418,12 +329,7 @@ def _provision_from_best_available(*, boundary=None) -> bool:
 
 def _admit_catalog(rows: list[dict], etag: str, fingerprint: str,
                    *, client_version: str, boundary=None, evidence=None) -> bool:
-    """Publish fetched rows only after strict model-routing admission.
-
-    A failed attempt keeps the old on-disk catalog (and its ETag) intact.
-    The thread-local candidate is exposed only to the synchronous v2
-    provisioning path; readers and concurrent refreshes see last-good data.
-    """
+    """Publish fetched rows only after strict model-routing admission."""
     from lib.oauth.token_store import load_token
 
     if not fingerprint or _account_fingerprint(load_token('codex') or {}) != fingerprint:
@@ -435,9 +341,6 @@ def _admit_catalog(rows: list[dict], etag: str, fingerprint: str,
     finally:
         del _staged_catalog.rows
         del _staged_catalog.evidence
-    # A logout can complete during the CAS; never write a new cache for a
-    # credential that is no longer current. The logout path deprovisions the
-    # provider after deleting the token, so it wins a concurrent admission.
     if _account_fingerprint(load_token('codex') or {}) != fingerprint:
         raise RuntimeError('Codex account changed during catalog admission')
     _write_cache(rows, etag, fingerprint, client_version=client_version)
@@ -445,23 +348,13 @@ def _admit_catalog(rows: list[dict], etag: str, fingerprint: str,
 
 
 def _refresh_access_token_if_due(stored: dict, *, user_id: str) -> None:
-    """Keep an idle subscription alive; never attempt terminal re-login.
-
-    The request path remains the sole OAuth refresh authority. Catalog
-    polling merely reaches it before token expiry even when a local cache is
-    fresh or a remote catalog fetch will fail for unrelated reasons.
-    """
-    import math
+    """Keep an idle subscription alive; never attempt terminal re-login."""
     from lib.oauth.codex import _TOKEN_REFRESH_BUFFER, codex_get_valid_token
 
     if not stored.get('refresh_token') or stored.get('refresh_invalidated_at'):
         return
-    try:
-        expires_at = float(stored.get('expire') or 0)
-    except (TypeError, ValueError, OverflowError):
-        return
-    if math.isfinite(expires_at) and expires_at > 0 and (expires_at - time.time()
-                                                          <= _TOKEN_REFRESH_BUFFER):
+    expires_at = call_rust('safe_expiry_f64', {'value': stored.get('expire')})
+    if expires_at > 0 and (expires_at - time.time() <= _TOKEN_REFRESH_BUFFER):
         codex_get_valid_token(user_id=user_id)
 
 
@@ -478,18 +371,11 @@ def _registration_requires_catalog(authority, cache, token):
         return False
     from lib.oauth.codex import account_fingerprint
 
-    fingerprint = account_fingerprint(token.get('account_id'))
-    wires = {row['slug'] for row in cache.get('models', ())}
-    histories = [row for row in authority.document.get('codex_seen_history', ())
-                 if row['complete'] and row['account_fingerprint'] == fingerprint]
-    if any(not wires <= set(row['wire_model_ids']) for row in histories):
-        return True
-    pending = {wire for row in histories for wire in row['pending_wire_model_ids']}
-    # A registry CAS (not only background research) may have completed a
-    # pending identity while the provider ETag stayed unchanged.
-    return bool(pending) and any(
-        model['creator_id'] == 'openai' and model['model_id'] in pending
-        and model.get('registration_state') == 'ready' for model in authority.document['models'])
+    return bool(call_rust('registration_requires_catalog', {
+        'document': authority.document,
+        'cache_models': list(cache.get('models') or ()),
+        'fingerprint': account_fingerprint(token.get('account_id')),
+    }))
 
 
 def refresh_codex_model_catalog(*, force: bool = False,
@@ -512,7 +398,6 @@ def refresh_codex_model_catalog(*, force: bool = False,
         global _pending_catalog
         cache = _read_cache()
         _refresh_access_token_if_due(stored, user_id=user_id)
-        # A sign-in may have replaced the account while we waited on this lock.
         current = load_token('codex') or {}
         fingerprint = _account_fingerprint(current)
         if (not current.get('access_token') or
@@ -542,7 +427,6 @@ def refresh_codex_model_catalog(*, force: bool = False,
                             not_modified=True, catalog_changed=False)
             else:
                 previous_rows = list(cache.get('models') or [])
-                # The resolver can advance while the request or admission runs.
                 client_version = codex_client_version()
                 authority = _registration_authority(boundary)
                 validate_cache = (not require_full_response
@@ -553,8 +437,6 @@ def refresh_codex_model_catalog(*, force: bool = False,
                     observed_revision=authority.revision if authority is not None else None)
                 rows, etag, not_modified = fetched.rows, fetched.etag, fetched.not_modified
                 catalog_changed = rows != previous_rows
-                # Do not publish a response fetched for a logged-out or
-                # replaced account. This check is after the network wait.
                 latest = load_token('codex') or {}
                 if (not latest.get('access_token')
                         or _account_fingerprint(latest) != fingerprint
@@ -597,8 +479,6 @@ def refresh_codex_model_catalog(*, force: bool = False,
         except Exception as exc:
             with _state_lock:
                 _last_error = str(exc)[:300]
-            # A stale last-good cache remains authoritative; if this is the
-            # first fetch, provisioning falls back to outbound's static table.
             if _pending_catalog is None:
                 try:
                     _provision_from_best_available(boundary=boundary)
@@ -613,20 +493,13 @@ def refresh_codex_model_catalog(*, force: bool = False,
 
 def codex_catalog_status() -> dict:
     cache = _read_cache()
-    rows = cache.get('models') or []
     with _state_lock:
         error = _last_error
-    return {
-        'catalog_source': 'remote_cache' if rows else 'static_fallback',
-        'catalog_updated_at': cache.get('fetched_at') if rows else None,
-        'catalog_stale': bool(rows and (cache.get('client_version_stale')
-                                      or _cache_age(cache) > CODEX_CATALOG_TTL_S)),
-        'catalog_etag': cache.get('etag', '') if rows else '',
-        'catalog_model_count': len(rows),
-        'catalog_visible_model_count': sum(
-            1 for row in rows if row.get('visibility') == 'list'),
-        'catalog_error': error,
-    }
+    return call_rust('codex_catalog_status', {
+        'cache': cache,
+        'now': time.time(),
+        'last_error': error,
+    }, sanitize=True)
 
 
 def _next_refresh_interval(
@@ -636,42 +509,23 @@ def _next_refresh_interval(
     explicit_wake: bool = False,
 ) -> float:
     """Back off stable/error polling; recover fast after a real change."""
-    if result.get('skipped') == 'not_authenticated':
-        return float(CODEX_CATALOG_MAX_REFRESH_INTERVAL_S)
-    if explicit_wake or result.get('catalog_changed'):
-        return float(CODEX_CATALOG_REFRESH_INTERVAL_S)
-
-    if not result.get('ok'):
-        return float(min(900, max(CODEX_CATALOG_REFRESH_INTERVAL_S, current) * 2))
-    return float(min(
-        CODEX_CATALOG_MAX_REFRESH_INTERVAL_S,
-        max(CODEX_CATALOG_REFRESH_INTERVAL_S, current) * 2,
-    ))
+    return float(call_rust('next_refresh_interval', {
+        'current': float(current),
+        'result': result if isinstance(result, dict) else {},
+        'explicit_wake': bool(explicit_wake),
+    }))
 
 
 def _token_refresh_poll_interval(interval: float) -> float:
-    """Wake the existing worker before token expiry, even after stable 304s.
-
-    Refresh stays at the OAuth singleflight boundary in _fetch_catalog; this
-    only caps the next poll. A revoked/missing refresh token never creates a
-    new login, a tight loop, or a second background service.
-    """
-    import math
-    from lib.oauth.codex import _TOKEN_REFRESH_BUFFER
+    """Wake the existing worker before token expiry, even after stable 304s."""
     from lib.oauth.token_store import load_token
 
     stored = load_token('codex') or {}
-    if (not stored.get('access_token') or not stored.get('refresh_token')
-            or stored.get('refresh_invalidated_at')):
-        return interval
-    try:
-        expires_at = float(stored.get('expire') or 0)
-    except (TypeError, ValueError, OverflowError):
-        return interval
-    if not math.isfinite(expires_at) or expires_at <= 0:
-        return interval
-    return min(interval, max(CODEX_CATALOG_REFRESH_INTERVAL_S,
-                             expires_at - time.time() - _TOKEN_REFRESH_BUFFER))
+    return float(call_rust('token_refresh_poll_interval', {
+        'interval': float(interval),
+        'stored': stored,
+        'now': time.time(),
+    }, sanitize=True))
 
 
 def _research_registrations(boundary) -> dict:
@@ -691,7 +545,6 @@ def _research_registrations(boundary) -> dict:
         logger.debug('[CodexCatalog] registration research: %s', report)
         return report
     except Exception as exc:
-        # Optional research cannot stop last-good catalog/token polling.
         logger.warning('[CodexCatalog] registration research unavailable (%s)', type(exc).__name__)
         return {'status': 'unavailable'}
 
@@ -701,14 +554,13 @@ def _worker_loop(*, force_initial: bool = False, boundary=None,
     global _worker_started, _worker_thread
     interval = float(CODEX_CATALOG_REFRESH_INTERVAL_S)
     next_research = 0.0
+
     def research_if_due(result):
         nonlocal next_research
         if (boundary is not None and result.get('ok') and not _worker_stop.is_set()
                 and (result.get('catalog_changed') or time.monotonic() >= next_research)):
             report = _research_registrations(boundary)
             if report.get('ready') and not _worker_stop.is_set():
-                # Confirm pending reservations only against fresh supply, not
-                # the rows that happened to be cached before the research.
                 refresh_codex_model_catalog(boundary=boundary, require_full_response=True)
             if report.get('status') != 'busy':
                 next_research = time.monotonic() + CODEX_REGISTRATION_RETRY_INTERVAL_S
@@ -752,12 +604,7 @@ def start_codex_catalog_refresher(*, force_initial: bool = False,
                                   discover_shared_login: bool = False,
                                   owner_user_id: int | None = None,
                                   tenant_id: str | None = None) -> bool:
-    """Arm one owned refresher; resolve optional shared login on that worker.
-
-    Credential discovery may invoke the bounded local Codex command. The
-    worker's first refresh already checks authentication and exits when absent;
-    duplicating that probe here made an optional catalogue gate application boot.
-    """
+    """Arm one owned refresher; resolve optional shared login on that worker."""
     global _worker_started, _worker_thread
     from lib.oauth.outbound import _oauth_owner_boundary
     boundary = _oauth_owner_boundary(owner_user_id, tenant_id)
@@ -778,12 +625,7 @@ def start_codex_catalog_refresher(*, force_initial: bool = False,
 
 def refresh_codex_subscription_catalog(*, owner_user_id: int,
                                       tenant_id: str | None = None) -> dict:
-    """Settle one owner-initiated catalog discovery before its response.
-
-    Login completion and opening subscription settings call this instead of
-    waiting for the periodic worker's first poll. The worker still owns later
-    supply changes; its first pass starts from the already committed catalog.
-    """
+    """Settle one owner-initiated catalog discovery before its response."""
     from lib.model_routing import OwnerBoundary
 
     boundary = OwnerBoundary.create(owner_user_id, tenant_id)
@@ -834,8 +676,6 @@ def trigger_codex_catalog_refresh() -> None:
             return
     if start_codex_catalog_refresher(force_initial=True):
         return
-    # Another caller may have published the persistent worker while this
-    # trigger was between locks. Do not lose the explicit refresh request.
     with _state_lock:
         if _worker_thread is not None and _worker_thread.is_alive():
             _refresh_wake.set()

@@ -13,7 +13,6 @@ This file retains:
     plus _resolve_base from path_resolution, for backward compat
 """
 import os
-from pathlib import Path
 import shutil
 import time
 
@@ -45,7 +44,6 @@ _PROJECT_BROWSE_DETAIL_DIRS = 0
 _PROJECT_BROWSE_DETAIL_ENTRIES = 0
 
 # ── Re-export from run_command (backward compat) ──
-import re
 from lib.project_mod.run_command import (  # noqa: E402,F401
     _clean_command_output,
     _collect_descendants,
@@ -116,225 +114,119 @@ from lib.project_mod.path_resolution import _resolve_base  # noqa: E402,F401
 # ═══════════════════════════════════════════════════════
 
 def browse_directory(path_str=None, show_hidden=False):
-    """List one directory with bounded, best-effort child metadata."""
+    """List one directory with bounded, best-effort child metadata (Rust)."""
+    from lib.project_mod import _rust_bridge
     if not path_str or path_str == '~':
         path_str = os.path.expanduser('~')
     abs_path = os.path.abspath(os.path.expanduser(path_str))
-
     if not os.path.isdir(abs_path):
         return {'error': f'Not a directory: {abs_path}', 'path': abs_path}
-
-    parent = os.path.dirname(abs_path)
-    dirs = []
-    files_count = 0
-    truncated = False
-    scanned_entries = 0
-    response_bytes = len(abs_path.encode('utf-8')) + 256
+    raw_entries, hit_limit = [], False
     try:
         with os.scandir(abs_path) as entries:
             for entry in entries:
-                if scanned_entries >= _PROJECT_BROWSE_MAX_ENTRIES:
-                    truncated = True
+                if len(raw_entries) >= _PROJECT_BROWSE_MAX_ENTRIES:
+                    hit_limit = True
                     break
-                scanned_entries += 1
                 try:
-                    if entry.is_dir(follow_symlinks=False):
-                        if not show_hidden and entry.name.startswith('.'):
-                            continue
-                        if len(dirs) >= _PROJECT_BROWSE_MAX_DIRS:
-                            truncated = True
-                            break
-                        entry_bytes = (
-                            len(entry.name.encode('utf-8'))
-                            + len(entry.path.encode('utf-8'))
-                            + 128
-                        )
-                        if response_bytes + entry_bytes \
-                                > _PROJECT_BROWSE_RESPONSE_BYTES:
-                            truncated = True
-                            break
-                        dirs.append({
-                            'name': entry.name,
-                            'path': entry.path,
-                            'itemCount': 0,
-                            'hasCode': False,
-                            'hidden': entry.name.startswith('.'),
-                            'detailsDeferred': True,
-                        })
-                        response_bytes += entry_bytes
-                    elif entry.is_file(follow_symlinks=False):
-                        files_count += 1
-                except (PermissionError, OSError) as e:
-                    logger.debug(
-                        '[Tools] entry processing failed for entry: %s',
-                        e,
-                        exc_info=True,
-                    )
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = False if is_dir else entry.is_file(follow_symlinks=False)
+                    raw_entries.append({
+                        'name': entry.name, 'path': entry.path,
+                        'is_dir': is_dir, 'is_file': is_file,
+                    })
+                except (PermissionError, OSError):
                     continue
     except (PermissionError, OSError):
-        logger.debug('[Tools] permission denied scanning %s', abs_path, exc_info=True)
         return {'error': f'Unable to browse: {abs_path}', 'path': abs_path}
-
-    dirs.sort(key=lambda item: item['name'].lower())
-    detail_entries_left = _PROJECT_BROWSE_DETAIL_ENTRIES
-    for index, item in enumerate(dirs):
-        if index >= _PROJECT_BROWSE_DETAIL_DIRS or detail_entries_left <= 0:
+    plan = _rust_bridge.call('tl_browse_filter_entries', {
+        'abs_path': abs_path, 'entries': raw_entries, 'initial_truncated': hit_limit,
+        'show_hidden': bool(show_hidden), 'max_entries': _PROJECT_BROWSE_MAX_ENTRIES,
+        'max_dirs': _PROJECT_BROWSE_MAX_DIRS,
+        'response_bytes_limit': _PROJECT_BROWSE_RESPONSE_BYTES,
+        'detail_dirs': _PROJECT_BROWSE_DETAIL_DIRS,
+    })
+    child_scans, detail_left = {}, _PROJECT_BROWSE_DETAIL_ENTRIES
+    for child_path in plan['detail_targets']:
+        if detail_left <= 0:
             break
-        item_count = 0
-        has_code = False
-        details_deferred = False
-        per_directory_limit = min(101, detail_entries_left)
+        names, deferred, per_limit = [], False, min(101, detail_left)
         try:
-            with os.scandir(item['path']) as children:
+            with os.scandir(child_path) as children:
                 for child in children:
-                    if item_count >= per_directory_limit:
-                        details_deferred = True
+                    if len(names) >= per_limit:
+                        deferred = True
                         break
-                    item_count += 1
-                    ext = os.path.splitext(child.name)[1].lower()
-                    if ext in CODE_EXTENSIONS:
-                        has_code = True
-        except (PermissionError, OSError) as e:
-            logger.debug(
-                '[Tools] bounded dir detail scan failed for %s: %s',
-                item['name'],
-                e,
-                exc_info=True,
-            )
-            details_deferred = True
-        detail_entries_left -= item_count
-        item['itemCount'] = item_count
-        item['hasCode'] = has_code
-        item['detailsDeferred'] = details_deferred
-
-    return {
-        'path': abs_path,
-        'parent': parent if parent != abs_path else None,
-        'dirs': dirs,
-        'filesCount': files_count,
-        'showHidden': show_hidden,
-        'truncated': truncated,
-        'scannedEntries': scanned_entries,
-        'countsExact': not truncated,
-    }
+                    names.append(child.name)
+        except (PermissionError, OSError):
+            deferred = True
+        detail_left -= len(names)
+        child_scans[child_path] = {'names': names, 'deferred': deferred}
+    return _rust_bridge.call('tl_browse_finalize', {
+        'abs_path': abs_path, 'dirs': plan['dirs'], 'child_scans': child_scans,
+        'files_count': plan['filesCount'], 'show_hidden': bool(show_hidden),
+        'truncated': plan['truncated'], 'scanned_entries': plan['scannedEntries'],
+        'code_exts': sorted(CODE_EXTENSIONS),
+    })
 
 
 def create_directory(parent_str, name):
-    """Create a new sub-directory under *parent_str* for the folder browser UI.
-
-    Backs the "New folder" action of the project path panel so a user can
-    scaffold a project directory without leaving the app.
-
-    Args:
-        parent_str: Absolute path of the parent directory (``~`` is expanded).
-            Must already exist and be a directory.
-        name: New folder name. A single path segment only — separators and
-            ``..`` are rejected so a create can never escape *parent_str*.
-
-    Returns:
-        dict with ``path`` (the created dir) on success, or ``error`` on
-        failure. Never raises for the expected cases (invalid name, missing
-        parent, permission denied, already exists).
-    """
+    """Create a new sub-directory under *parent_str* for the folder browser UI (Rust)."""
+    from lib.project_mod import _rust_bridge
     from lib.project_mod.write_tools import _is_forbidden_create_path
 
     if not parent_str:
         return {'error': 'No parent directory provided'}
     abs_parent = os.path.abspath(os.path.expanduser(parent_str))
-    if not os.path.isdir(abs_parent):
-        return {'error': f'Not a directory: {abs_parent}'}
-
     clean = (name or '').strip()
-    # A folder name must be a single, non-navigating path segment. Reject any
-    # separator or parent-ref so the create is confined to abs_parent.
-    if (not clean or clean in ('.', '..')
-            or '/' in clean or '\\' in clean or os.sep in clean
-            or (os.altsep and os.altsep in clean)):
-        return {'error': 'Invalid folder name — use a single name without slashes'}
-
-    abs_path = os.path.join(abs_parent, clean)
-    # Defense in depth: the resolved path must still live directly under parent.
-    if os.path.dirname(abs_path) != abs_parent:
-        return {'error': 'Invalid folder name'}
-    if _is_forbidden_create_path(abs_path):
-        return {'error': f'Refusing to create a folder at a system path: {abs_path}'}
-    if os.path.exists(abs_path):
-        return {'error': f'Already exists: {clean}'}
-
-    try:
-        os.mkdir(abs_path)
-    except PermissionError:
-        logger.warning('[Tools] create_directory permission denied: %s', abs_path)
-        return {'error': f'Permission denied: {abs_parent}'}
-    except OSError as e:
-        logger.warning('[Tools] create_directory failed for %s: %s', abs_path, e)
-        return {'error': f'Cannot create folder: {e}'}
-
-    audit_log('project_folder_create', path=abs_path)
-    logger.info('[Tools] create_directory: %s', abs_path)
-    return {'ok': True, 'path': abs_path, 'name': clean, 'parent': abs_parent}
+    is_forbidden = bool(clean and _is_forbidden_create_path(os.path.join(abs_parent, clean)))
+    res = _rust_bridge.call('tl_create_directory', {
+        'abs_parent': abs_parent, 'name': clean, 'is_forbidden': is_forbidden,
+    })
+    if res.get('ok'):
+        audit_log('project_folder_create', path=res['path'])
+        logger.info('[Tools] create_directory: %s', res['path'])
+        return res
+    res.pop('perm', None)
+    return res
 
 
 def delete_directory(path_str):
-    """Move a directory to the recoverable trash bin for the folder browser UI.
-
-    Backs the "Delete folder" action of the project path panel. Rather than an
-    irreversible ``rmtree``, the target is MOVED into a ``.tofu_trash`` bin
-    (same recoverable-delete convention as the ``rm`` shim in run_command), so
-    a mis-click can be undone from the filesystem.
-
-    Args:
-        path_str: Absolute path of the directory to delete (``~`` expanded).
-
-    Returns:
-        dict with ``trashed`` (the trash location) on success, or ``error``.
-        Refuses forbidden system paths, registered workspace roots, and any
-        path that is not an existing directory.
-    """
+    """Move a directory to the recoverable trash bin for the folder browser UI (Rust)."""
     from lib.agent_loop.agent_artifacts import TRASH_DIR
+    from lib.project_mod import _rust_bridge
     from lib.project_mod.config import get_roots
     from lib.project_mod.write_tools import _is_forbidden_create_path
 
     if not path_str:
         return {'error': 'No path provided'}
     abs_path = os.path.abspath(os.path.expanduser(path_str))
-    if not os.path.isdir(abs_path):
-        return {'error': f'Not a directory: {abs_path}'}
-    if os.path.islink(abs_path):
-        return {'error': 'Refusing to delete a symlink'}
-    if _is_forbidden_create_path(abs_path):
-        return {'error': f'Refusing to delete a system path: {abs_path}'}
-
-    # Never delete a directory that is currently a registered workspace root —
-    # remove it from the workspace first. Guards against nuking the open project.
     try:
-        root_paths = {os.path.realpath(rs['path']) for rs in get_roots().values()}
+        root_paths = sorted({os.path.realpath(rs['path']) for rs in get_roots().values()})
     except Exception as e:
         logger.debug('[Tools] delete_directory root snapshot failed: %s', e)
-        root_paths = set()
-    if os.path.realpath(abs_path) in root_paths:
-        return {'error': 'This folder is an active workspace root — '
-                         'remove it from the workspace before deleting.'}
-
-    # Move into a timestamped trash bin beside the parent so it stays on the
-    # same filesystem (a rename, not a cross-device copy) and is recoverable.
-    parent = os.path.dirname(abs_path)
-    trash_root = os.path.join(parent, TRASH_DIR)
-    dest_dir = os.path.join(trash_root, str(int(time.time() * 1000)))
-    try:
-        os.makedirs(dest_dir, exist_ok=True)
-        dest = os.path.join(dest_dir, os.path.basename(abs_path))
-        shutil.move(abs_path, dest)
-    except PermissionError:
-        logger.warning('[Tools] delete_directory permission denied: %s', abs_path)
-        return {'error': f'Permission denied: {abs_path}'}
-    except OSError as e:
-        logger.warning('[Tools] delete_directory failed for %s: %s', abs_path, e)
-        return {'error': f'Cannot delete folder: {e}'}
-
-    audit_log('project_folder_delete', path=abs_path, trashed=dest)
-    logger.info('[Tools] delete_directory: %s → %s', abs_path, dest)
-    return {'ok': True, 'path': abs_path, 'trashed': dest, 'parent': parent}
+        root_paths = []
+    res = _rust_bridge.call('tl_delete_directory', {
+        'abs_path': abs_path,
+        'is_forbidden': bool(_is_forbidden_create_path(abs_path)),
+        'active_roots': root_paths,
+        'trash_dir': TRASH_DIR,
+        'now_ms': int(time.time() * 1000),
+    })
+    if res.get('needs_move'):
+        try:
+            shutil.move(abs_path, res['dest'])
+            res = {'ok': True, 'path': abs_path, 'trashed': res['dest'], 'parent': res['parent']}
+        except PermissionError:
+            return {'error': f'Permission denied: {abs_path}'}
+        except OSError as e:
+            return {'error': f'Cannot delete folder: {e}'}
+    if res.get('ok'):
+        audit_log('project_folder_delete', path=abs_path, trashed=res['trashed'])
+        logger.info('[Tools] delete_directory: %s → %s', abs_path, res['trashed'])
+        return res
+    res.pop('perm', None)
+    return res
 
 
 # ═══════════════════════════════════════════════════════
@@ -342,19 +234,11 @@ def delete_directory(path_str):
 # ═══════════════════════════════════════════════════════
 
 def _edits_not_array_msg(tool_name, edits, shape):
-    """Actionable error when a batch tool's ``edits`` isn't a JSON array.
-
-    The recurring failure mode is a model emitting the whole array as one
-    escaped JSON *string* (frequently with unescaped inner quotes, so the
-    harness can't auto-parse it). Naming that case explicitly stops the
-    model retrying the same broken shape — see conv mpyv4vq9qod3dr.
-    """
-    if isinstance(edits, str):
-        return (f'{tool_name}: "edits" arrived as a string, not an array. '
-                f'Send it as a real JSON array of objects (each {shape}) — '
-                f'do NOT stringify the array into one blob, and make sure '
-                f'inner quotes are escaped.')
-    return f'{tool_name}: "edits" array is required (each entry {shape}).'
+    """Actionable error when a batch tool's ``edits`` isn't a JSON array (Rust)."""
+    from lib.project_mod import _rust_bridge
+    return _rust_bridge.call('tl_edits_not_array_msg', {
+        'tool_name': tool_name, 'is_str': isinstance(edits, str), 'shape': shape,
+    })
 
 
 # ══════════════════════════════════════════════════════════
@@ -377,102 +261,54 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
         with timing_phase('path_resolution'):
             return _resolve_base(bp_arg, rp_arg, conv_id=conv_id)
 
-    # Compatibility shim: some models (e.g. DeepSeek) flatten the
-    #   "reads" array into top-level {"path": "..."} instead of
-    #   {"reads": [{"path": "..."}]}.  Detect and auto-wrap.
-    reads = fn_args.get('reads')
-    if reads is None:
-        # Model passed top-level scalar params — wrap into reads array
-        spec = {}
-        for key in ('path', 'start_line', 'end_line'):
-            if key in fn_args:
-                spec[key] = fn_args[key]
-        if 'path' in spec:
-            reads = [spec]
-            logger.info('[Tools] read_files: auto-wrapped flat args into reads array '
-                        '(path=%s) — model likely missing "reads" wrapper',
-                        str(spec['path'])[:120])
-        else:
-            reads = []
-    # Recovery: some models serialize the WHOLE reads array as a JSON
-    #   string into a scalar 'path' (e.g. path='[{"path": "a.py", ...}]').
-    #   The stringified blob then looks like a 'rootname:path' spec and
-    #   produced misleading "Unknown workspace root" errors.  Detect a
-    #   path that is actually a JSON array/object and parse it back.
-    if isinstance(reads, list):
-        expanded_reads = []
-        for _spec in reads:
-            _p = _spec.get('path') if isinstance(_spec, dict) else _spec
-            _parsed = None
-            if isinstance(_p, str) and _p.lstrip()[:1] in ('[', '{'):
-                import json as _json
-                try:
-                    _parsed = _json.loads(_p)
-                except (ValueError, TypeError) as _je:
-                    logger.debug('[Tools] read_files: path looks like JSON but '
-                                 'failed to parse (%s): %.120s', _je, _p)
-            if isinstance(_parsed, dict):
-                _parsed = [_parsed]
-            if isinstance(_parsed, list) and _parsed:
-                logger.warning('[Tools] read_files: recovered stringified reads '
-                               'array from scalar path (%d spec(s)) — model '
-                               'serialized the array into "path"', len(_parsed))
-                expanded_reads.extend(_parsed)
-            else:
-                expanded_reads.append(_spec)
-        reads = expanded_reads
-    if not isinstance(reads, list):
-        return (
-            'Error: read_files expects "reads" to be an array of '
-            '{"path": "...", "start_line"?: int, "end_line"?: int} objects. '
-            f'Got type={type(reads).__name__}. '
-            'Correct usage: {"reads": [{"path": "file.py"}]}'
-        )
+    from lib.project_mod import _rust_bridge
+    prepared = _rust_bridge.call('tl_prepare_read_files_args', {'fn_args': fn_args}, sanitize=True)
+    if prepared['kind'] == 'not_list':
+        return prepared['error']
+    if prepared.get('wrapped_flat'):
+        logger.info('[Tools] read_files: auto-wrapped flat args into reads array '
+                    '(path=%s) — model likely missing "reads" wrapper',
+                    prepared.get('flat_path_preview', ''))
+    for n in prepared.get('recovered_counts') or ():
+        logger.warning('[Tools] read_files: recovered stringified reads '
+                       'array from scalar path (%d spec(s)) — model '
+                       'serialized the array into "path"', n)
+    reads = prepared['reads']
     # Resolve multi-root 'rootname:path' and normalise bare-string specs.
     # Each spec gets a '_base' key so tool_read_files can use the correct
     # base per file (important for multi-root workspaces).
-    resolved = []
-    invalid_specs = []  # (index, preview) pairs for error reporting
-    for i, spec in enumerate(reads):
-        if isinstance(spec, dict) and 'path' in spec:
+    resolved, invalid_specs = [], []
+    for item in _rust_bridge.call('tl_classify_read_specs', {'reads': reads}, sanitize=True):
+        i, kind = item['index'], item['kind']
+        if kind in ('dict', 'str'):
             try:
-                bp2, rp2 = _rb(base_path, spec['path'])
+                bp2, rp2 = _rb(base_path, item['path'])
             except UnknownWorkspaceRootError as error:
-                resolved.append({'path': spec['path'], 'start_line': spec.get('start_line'),
-                                 'end_line': spec.get('end_line'), '_path_error': str(error)})
+                entry = {'path': item['path'], '_path_error': str(error)}
+                if kind == 'dict':
+                    entry.update(start_line=item['start_line'], end_line=item['end_line'])
+                resolved.append(entry)
                 continue
-            resolved.append({'path': rp2, 'start_line': spec.get('start_line'),
-                             'end_line': spec.get('end_line'), '_base': bp2,
-                             '_display_path': str(spec['path'])})
-        elif isinstance(spec, str) and spec.strip():
-            try:
-                bp2, rp2 = _rb(base_path, spec.strip())
-            except UnknownWorkspaceRootError as error:
-                resolved.append({'path': spec.strip(), '_path_error': str(error)})
-                continue
-            resolved.append({'path': rp2, '_base': bp2,
-                             '_display_path': spec.strip()})
-            logger.debug('[Tools] read_files: normalised bare string spec %r → dict', spec[:80])
+            entry = {'path': rp2, '_base': bp2, '_display_path': str(item['path'])}
+            if kind == 'dict':
+                entry.update(start_line=item['start_line'], end_line=item['end_line'])
+            else:
+                logger.debug('[Tools] read_files: normalised bare string spec %r → dict', item['preview'])
+            resolved.append(entry)
         else:
+            spec = reads[i]
             invalid_specs.append((i, type(spec).__name__, str(spec)[:120]))
             logger.warning('[Tools] read_files: invalid spec at index %d type=%s val=%r',
                            i, type(spec).__name__, str(spec)[:120])
-            # Keep this position in the ordinary per-entry result stream. A
-            # separate receipt appended ahead of reads loses batch ordering.
             resolved.append({'path': f'<invalid read item {i + 1}>',
                              '_path_error': f'Invalid read_files item: {type(spec).__name__} {str(spec)[:120]!r}.'})
     # If ALL specs were invalid, retain their receipts and return a clear error.
     if invalid_specs and len(invalid_specs) == len(resolved):
         tool_read_files(base_path, resolved, result_items=result_projection_items)
-        details = '; '.join(f'index {i}: {t} {v!r}' for i, t, v in invalid_specs[:5])
-        return (
-            f'Error: read_files received {len(invalid_specs)} invalid spec(s) '
-            f'and no valid ones. Each entry in "reads" must be '
-            f'{{"path": "...", "start_line"?: int, "end_line"?: int}} — '
-            f'a bare path string is also accepted as a shorthand. '
-            f'Invalid entries: {details}. Retry with correct schema.'
-        )
-    # If SOME specs were invalid, prepend a warning but still read the valid ones
+        return _rust_bridge.call('tl_format_read_files_invalid', {
+            'invalid_specs': [{'index': i, 'type': t, 'repr': repr(v)} for i, t, v in invalid_specs],
+            'all_invalid': True,
+        })
     capture = kwargs.get('file_source_capture')
     from lib.project_mod.config import get_conv_roots
     source_roots = tuple(os.path.abspath(state['path']) for state in
@@ -486,18 +322,14 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
                    'are bound. Attachments, converters, binary files, unverified roots and '
                    'reads without a durable task cannot issue file sources.]')
     if invalid_specs:
-        details = '; '.join(f'index {i}: {t} {v!r}' for i, t, v in invalid_specs[:5])
-        warn = (
-            f'[Note] read_files: {len(invalid_specs)} invalid spec(s) skipped — '
-            f'{details}. Each entry must be {{"path": "..."}} or a bare path string.\n\n'
-        )
+        warn = _rust_bridge.call('tl_format_read_files_invalid', {
+            'invalid_specs': [{'index': i, 'type': t, 'repr': repr(v)} for i, t, v in invalid_specs],
+            'all_invalid': False,
+        })
         if isinstance(result, str):
             return warn + result
         if isinstance(result, dict):
-            # Batch-image result — prepend warn to the text portion
-            result = dict(result)
-            result['_text_content'] = warn + result.get('_text_content', '')
-            return result
+            return {**result, '_text_content': warn + result.get('_text_content', '')}
     return result
 
 
@@ -558,87 +390,55 @@ def _exec_inspect_video(fn_args, base_path, conv_id, task_id, kwargs):
     )
 
 
-def _exec_search_files(fn_args, base_path, conv_id, task_id, kwargs):
-    def _rb(bp_arg, rp_arg):
-        with timing_phase('path_resolution'):
-            return _resolve_base(bp_arg, rp_arg, conv_id=conv_id)
+def _resolve_batch_groups(searches, base_path, conv_id):
+    from lib.project_mod import _rust_bridge
+    resolved = []
+    for spec in searches:
+        if not isinstance(spec, dict):
+            continue
+        sp = spec.get('path')
+        if sp:
+            with timing_phase('path_resolution'):
+                bp2, rp2 = _resolve_base(base_path, sp, conv_id=conv_id)
+            resolved.append(dict(spec, path=rp2, _base=bp2))
+        else:
+            resolved.append(dict(spec, _base=base_path))
+    return _rust_bridge.call('tl_group_batch_specs', {
+        'specs': resolved, 'default_base': base_path,
+    }, sanitize=True)
 
+
+def _exec_search_files(fn_args, base_path, conv_id, task_id, kwargs):
     task = kwargs.get('task') or {}
     owner_user_id = task.get('_userId') if isinstance(task, dict) else None
-
-    # Batch mode: if 'searches' array is present, run all searches
     searches = fn_args.get('searches')
     if searches and isinstance(searches, list):
-        # Resolve paths in each search spec for multi-root
-        resolved = []
-        for spec in searches:
-            if not isinstance(spec, dict):
-                continue
-            sp = spec.get('path')
-            if sp:
-                bp2, rp2 = _rb(base_path, sp)
-                spec = dict(spec, path=rp2, _base=bp2)
-            else:
-                spec = dict(spec, _base=base_path)
-            resolved.append(spec)
-        # Group by base and run batch per base
-        from collections import OrderedDict
-        by_base = OrderedDict()
-        for spec in resolved:
-            bp2 = spec.pop('_base', base_path)
-            by_base.setdefault(bp2, []).append(spec)
-        parts = []
-        for bp2, specs in by_base.items():
-            parts.append(tool_grep_batch(
-                bp2, specs, owner_user_id=owner_user_id))
-        return '\n\n'.join(parts)
-    search_path = fn_args.get('path')
-    bp = base_path
+        return '\n\n'.join(
+            tool_grep_batch(g['base'], g['specs'], owner_user_id=owner_user_id)
+            for g in _resolve_batch_groups(searches, base_path, conv_id)
+        )
+    search_path, bp = fn_args.get('path'), base_path
     if search_path:
-        bp, search_path = _rb(base_path, search_path)
-    return tool_grep(bp, fn_args.get('pattern', ''),
-                     search_path, fn_args.get('include'),
-                     fn_args.get('context_lines'),
-                     max_results=fn_args.get('max_results'),
+        with timing_phase('path_resolution'):
+            bp, search_path = _resolve_base(base_path, search_path, conv_id=conv_id)
+    return tool_grep(bp, fn_args.get('pattern', ''), search_path, fn_args.get('include'),
+                     fn_args.get('context_lines'), max_results=fn_args.get('max_results'),
                      count_only=bool(fn_args.get('count_only', False)),
-                     owner_user_id=owner_user_id,
-                     from_line=fn_args.get('from_line'))
+                     owner_user_id=owner_user_id, from_line=fn_args.get('from_line'))
 
 
 def _exec_find_files(fn_args, base_path, conv_id, task_id, kwargs):
-    def _rb(bp_arg, rp_arg):
-        with timing_phase('path_resolution'):
-            return _resolve_base(bp_arg, rp_arg, conv_id=conv_id)
-
-    # Batch mode: if 'searches' array is present, run all finds
     searches = fn_args.get('searches')
     if searches and isinstance(searches, list):
-        resolved = []
-        for spec in searches:
-            if not isinstance(spec, dict):
-                continue
-            sp = spec.get('path')
-            if sp:
-                bp2, rp2 = _rb(base_path, sp)
-                spec = dict(spec, path=rp2, _base=bp2)
-            else:
-                spec = dict(spec, _base=base_path)
-            resolved.append(spec)
-        from collections import OrderedDict
-        by_base = OrderedDict()
-        for spec in resolved:
-            bp2 = spec.pop('_base', base_path)
-            by_base.setdefault(bp2, []).append(spec)
-        parts = []
-        for bp2, specs in by_base.items():
-            parts.append(tool_find_files_batch(bp2, specs))
-        return '\n\n'.join(parts)
-    search_path = fn_args.get('path')
-    bp = base_path
+        return '\n\n'.join(
+            tool_find_files_batch(g['base'], g['specs'])
+            for g in _resolve_batch_groups(searches, base_path, conv_id)
+        )
+    search_path, bp = fn_args.get('path'), base_path
     if search_path:
-        bp, search_path = _rb(base_path, search_path)
-    return tool_find_files(bp, fn_args.get('pattern', ''),
-                           search_path,
+        with timing_phase('path_resolution'):
+            bp, search_path = _resolve_base(base_path, search_path, conv_id=conv_id)
+    return tool_find_files(bp, fn_args.get('pattern', ''), search_path,
                            max_results=fn_args.get('max_results'))
 # Write tools — pass conv_id + task_id for per-round undo
 
@@ -664,24 +464,13 @@ def _exec_write_file(fn_args, base_path, conv_id, task_id, kwargs):
                              fn_args.get('description', ''),
                              conv_id=conv_id, task_id=task_id,
                              append=bool(fn_args.get('append')))
-    if result['ok']:
-        msg = (f"File {'created' if result.get('created') else 'updated'}: {result['path']} "
-               f"({result['lines']} lines, {_fmt_size(result['bytesWritten'])})")
-        absolute = result.get('absolutePath')
-        if absolute:
-            from lib.project_mod.config import get_conv_roots
-            roots = get_conv_roots(conv_id) if conv_id else {}
-            owners = [(name, state['path']) for name, state in roots.items()
-                      if Path(absolute).is_relative_to(state['path'])]
-            label = max(owners, key=lambda item: len(item[1]))[0] if owners else '(unregistered)'
-            msg += f"\nResolved file: {absolute!r}; workspace root: {label}."
-        if result.get('appended'):
-            msg += f" [appended {_fmt_size(result['appendedBytes'])}]"
-        if result.get('syntaxWarning'):
-            msg += ' ' + result['syntaxWarning']
-        return msg
-    else:
-        return f"Write failed: {result['error']}"
+    from lib.project_mod import _rust_bridge
+    from lib.project_mod.config import get_conv_roots
+    roots = get_conv_roots(conv_id) if (conv_id and result.get('ok') and result.get('absolutePath')) else {}
+    return _rust_bridge.call('tl_format_write_file_result', {
+        'result': result,
+        'conv_roots': {k: {'path': str(v.get('path', ''))} for k, v in roots.items() if isinstance(v, dict)},
+    }, sanitize=True)
 
 
 def _exec_apply_diff(fn_args, base_path, conv_id, task_id, kwargs):
@@ -692,7 +481,6 @@ def _exec_apply_diff(fn_args, base_path, conv_id, task_id, kwargs):
         bp, rp = _rb(base_path, fn_args.get('path', ''))
     except ValueError as _rve:
         logger.debug('[tools] execute_tool caught %s: %s', type(_rve).__name__, _rve)
-        # 'Diff failed' prefix — read-gate contract; tag categorizes the failure.
         return f"Diff failed [path-invalid]: {_rve}"
     result = tool_apply_diff(bp, rp,
                              fn_args.get('search', ''),
@@ -700,17 +488,8 @@ def _exec_apply_diff(fn_args, base_path, conv_id, task_id, kwargs):
                              fn_args.get('description', ''),
                              conv_id=conv_id, task_id=task_id,
                              replace_all=bool(fn_args.get('replace_all', False)))
-    if result['ok']:
-        msg = (f"Applied diff to {result['path']}: "
-               f"{result['linesChanged']} lines changed "
-               f"({result['oldLines']}L → {result['newLines']}L)")
-        if result.get('replacedCount'):
-            msg += f" [{result['replacedCount']} occurrences replaced]"
-        if result.get('syntaxWarning'):
-            msg += ' ' + result['syntaxWarning']
-        return msg
-    else:
-        return f"Diff failed{_fail_tag(result)}: {result['error']}"
+    from lib.project_mod import _rust_bridge
+    return _rust_bridge.call('tl_format_apply_diff_result', {'result': result}, sanitize=True)
 
 
 def _exec_apply_diffs(fn_args, base_path, conv_id, task_id, kwargs):
@@ -770,49 +549,21 @@ _FAST_PATH_READER_FAILURE_PREFIXES = (
 
 
 def _fast_path_command_result(command, output):
-    """Wrap a bounded-reader fast-path result in the run_command result contract.
-
-    Every real run_command result settles as ``$ cmd\\n<output>\\n\\n[exit code: N]``
-    (run_command.py), and every downstream classifier — the task handler
-    (handlers/code_exec.py), lib/tools/meta.py and the frontend's
-    historical-round heuristic — parses THAT marker. A fast-path result
-    returned without it is indistinguishable from a pre-execution refusal:
-    a successful listing was rendered as an amber "not run" card with the
-    full text pinned open as the refusal reason.
-    """
-    text = (output or '').strip()
-    exit_code = 1 if text.startswith(_FAST_PATH_READER_FAILURE_PREFIXES) else 0
-    result = f'$ {command}\n'
-    if text:
-        result += f'{text}\n'
-    return result + f'\n[exit code: {exit_code}]'
+    """Wrap a bounded-reader fast-path result in the run_command result contract (Rust)."""
+    from lib.project_mod import _rust_bridge
+    return _rust_bridge.call('tl_fast_path_command_result', {
+        'command': command, 'output': output or '',
+    })
 
 
 def _execute_find_fast_path(cwd, file_find):
-    """Run a parsed safe-find via the bounded GNU-order walker.
-
-    Returns the rendered output text, or None when the exact-total modes
-    (``| wc -l``, ``| sort``) could not complete within the walk budget —
-    the caller then retains the native find segment. Capped modes
-    (``| head -n K``, the default 500-row page) tolerate an early stop:
-    downstream ``head`` would have SIGPIPEd the native find at the same
-    point.
-    """
+    """Run a parsed safe-find via the bounded GNU-order walker (tail ops in Rust)."""
+    from lib.project_mod import _rust_bridge
     from lib.project_mod.shell_find import shell_find
 
     tail = file_find['tail'] or []
     cap = file_find['max_results']
-    # A sort anywhere upstream of a head consumes the whole stream; so does
-    # wc -l without a preceding head. Only a leading head bounds the walk.
-    needs_full_walk = False
-    walk_limit = cap + 1
-    if tail:
-        first = tail[0]
-        if first[0] == 'head':
-            walk_limit = max(0, first[1])
-        else:
-            needs_full_walk = True
-            walk_limit = None
+    walk_limit = (max(0, tail[0][1]) if tail[0][0] == 'head' else None) if tail else cap + 1
     outcome = shell_find(
         cwd, file_find['path'], file_find['patterns'],
         case_sensitive=file_find['case_sensitive'],
@@ -822,33 +573,10 @@ def _execute_find_fast_path(cwd, file_find):
         limit=walk_limit)
     if outcome is None:
         return None
-    entries = outcome['entries']
-    if needs_full_walk and outcome['exhausted']:
-        return None                       # inexact total — keep native find
-
-    if not tail:
-        lines = entries[:cap]
-        if len(entries) > cap:
-            lines.append(
-                f'find: [results capped at {cap}; narrow the pattern or '
-                'path]')
-        elif outcome['exhausted']:
-            lines.append(
-                'find: [search stopped by the walk budget - results are '
-                'partial; try a more specific path]')
-        return '\n'.join(lines)
-
-    count_mode = False
-    for op in tail:
-        if op[0] == 'head':
-            entries = entries[:op[1]]
-        elif op[0] == 'sort':
-            entries = sorted(entries)
-        elif op[0] == 'wc':
-            count_mode = True
-    if count_mode:
-        return str(len(entries))
-    return '\n'.join(entries)
+    return _rust_bridge.call('tl_apply_find_tail', {
+        'entries': outcome['entries'], 'exhausted': bool(outcome['exhausted']),
+        'tail': [list(op) for op in tail], 'cap': int(cap),
+    })
 
 
 def _plan_in_process_cp(command_str):
@@ -884,26 +612,22 @@ def _run_cp_in_process(command_str, cp_plan, cwd, timeout_arg, task,
     ``log_fields`` names the command in log lines (``command_log_fields``).
     """
     import time as _time
-    from lib.project_mod import copy_engine
+    from lib.project_mod import _rust_bridge, copy_engine
 
-    timeout = timeout_arg
-    if not isinstance(timeout, (int, float)) or int(timeout) <= 0:
-        timeout = None
-    else:
-        timeout = max(1, int(timeout))
-        try:
-            from lib.project_mod.config import MAX_COMMAND_TIMEOUT
-            if MAX_COMMAND_TIMEOUT is not None:
-                timeout = min(timeout, MAX_COMMAND_TIMEOUT)
-        except Exception as e:
-            logger.debug('[cp] timeout clamp skipped: %s', e)
-        try:
-            from lib.cross_dc import get_timeout_multiplier
-            multiplier = get_timeout_multiplier(cwd)
-            if multiplier > 1.0:
-                timeout = int(timeout * multiplier)
-        except Exception as e:
-            logger.debug('[cp] cross-DC timeout probe skipped: %s', e)
+    max_to, mult = None, 1.0
+    try:
+        from lib.project_mod.config import MAX_COMMAND_TIMEOUT
+        max_to = MAX_COMMAND_TIMEOUT
+    except Exception as e:
+        logger.debug('[cp] timeout clamp skipped: %s', e)
+    try:
+        from lib.cross_dc import get_timeout_multiplier
+        mult = float(get_timeout_multiplier(cwd))
+    except Exception as e:
+        logger.debug('[cp] cross-DC timeout probe skipped: %s', e)
+    timeout = _rust_bridge.call('tl_cp_timeout', {
+        'timeout_arg': timeout_arg, 'max_command_timeout': max_to, 'multiplier': mult,
+    }, sanitize=True)
     deadline = (_time.monotonic() + timeout) if timeout else None
 
     verbose_lines = []
@@ -938,21 +662,13 @@ def _run_cp_in_process(command_str, cp_plan, cwd, timeout_arg, task,
 
 
 def _command_environment_root(cwd, base_path, conv_id):
-    """Select the most specific authorized root containing the final cwd."""
+    """Select the most specific authorized root containing the final cwd (Rust)."""
+    from lib.project_mod import _rust_bridge
     from lib.project_mod.config import get_conv_roots
-    current = os.path.realpath(cwd)
     candidates = [state['path'] for state in get_conv_roots(conv_id).values()]
     if base_path:
         candidates.append(base_path)
-    roots = []
-    for candidate in candidates:
-        root = os.path.realpath(candidate)
-        try:
-            if os.path.commonpath([current, root]) == root:
-                roots.append(root)
-        except ValueError:
-            continue  # Different Windows drives cannot share an environment.
-    return max(roots, key=len) if roots else current
+    return _rust_bridge.call('tl_command_env_root', {'cwd': cwd, 'candidates': candidates})
 
 
 def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
@@ -1018,32 +734,42 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
             return _fast_path_command_result(command_str, _find_outcome)
         # Exact-total modes (wc -l / sort) exhausted the walk budget: fall
         # through to the native find segment with its own timeout budget.
-    destructive = _is_destructive_command(admission_str)
-
-    # Read-only root guard: refuse a destructive command whose directory (the
-    #   start directory, or where a leading literal `cd` chain leads) lies
-    #   inside a root marked read-only. Read-only commands (grep/ls/cat/…)
-    #   still run — only writes are blocked. This mirrors the write-tool guard
-    #   so every mutation path honours RO uniformly.
-    if destructive:
-        from lib.project_mod.config import is_readonly_path
-        from lib.project_mod.git_command_scope import leading_cd_directory
-        directory = leading_cd_directory(admission_str, cwd)
-        if is_readonly_path(directory, conv_id=conv_id):
-            return (
-                f"run_command refused: the command runs in '{directory}', "
-                f"inside a READ-ONLY workspace root. Commands that could "
-                f"modify files are not allowed there. Run it in a writable "
-                f"root, or use read-only commands only.")
+    # Read-only root guard: admit a command whose directory (the start
+    #   directory, or where a leading literal `cd` chain leads) is read-only
+    #   only when every segment is a known read-only command, a shell move, or
+    #   a cache-suppressed pytest verification run. Other commands could write
+    #   there, so they are refused; this mirrors the write-tool guard.
+    from lib.project_mod.config import is_readonly_path
+    from lib.project_mod.git_command_scope import leading_cd_directory
+    from lib.project_mod.command_analysis import readonly_command_verdict
+    env_overrides = None
+    directory = leading_cd_directory(admission_str, cwd)
+    if is_readonly_path(directory, conv_id=conv_id):
+        verdict = readonly_command_verdict(admission_str)
+        if verdict == 'pytest':
+            env_overrides = {'PYTHONDONTWRITEBYTECODE': '1'}
+        else:
+            from lib.project_mod import _rust_bridge
+            writable_start = (
+                not is_readonly_path(cwd, conv_id=conv_id)
+                and os.path.realpath(cwd) != os.path.realpath(directory))
+            refusal_msg = _rust_bridge.call('tl_readonly_refusal', {
+                'verdict': verdict, 'cwd': cwd, 'directory': directory,
+                'writable_start': bool(writable_start),
+            })
+            if refusal_msg:
+                return refusal_msg
 
     return _exec_run_command_with_writer(
         cwd, command_str, fn_args=fn_args, base_path=base_path,
-        conv_id=conv_id, task_id=task_id, kwargs=kwargs)
+        conv_id=conv_id, task_id=task_id, kwargs=kwargs,
+        env_overrides=env_overrides)
 
 
 @_with_command_execution_source
 def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
-                                  conv_id, task_id, kwargs):
+                                  conv_id, task_id, kwargs,
+                                  env_overrides=None):
     """Run one command and record its literal write targets for undo history.
 
     No workspace lease is taken: the command starts at once whatever other
@@ -1139,33 +865,21 @@ def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
 
                                   runtime_context=kwargs.get('runtime_context'),
                                   credentials=fn_args.get('credentials'),
-                                  environment_root=_command_environment_root(cwd, base_path, conv_id))
+                                  environment_root=_command_environment_root(cwd, base_path, conv_id),
+                                  env_overrides=env_overrides)
 
     if destructive:
-        # Opaque shell commands can mutate files without going through the
-        # write-tool freshness hook. Drop every known project index containing
-        # this cwd so a later indexed find/grep cannot serve a stale snapshot.
-        from lib.project_mod import tree_index
+        from lib.project_mod import _rust_bridge, tree_index
         from lib.project_mod.config import get_conv_roots
-        candidate_roots = {os.path.abspath(base_path)} if base_path else set()
-        candidate_roots.update(
-            os.path.abspath(state['path'])
-            for state in get_conv_roots(conv_id).values()
+        candidates = ([base_path] if base_path else []) + [
+            state['path'] for state in get_conv_roots(conv_id).values()
             if isinstance(state, dict) and state.get('path')
-        )
-        cwd_abs = os.path.abspath(cwd)
-        for root in candidate_roots:
+        ]
+        for root in _rust_bridge.call('tl_matching_invalidate_roots', {'cwd': cwd, 'candidates': candidates}):
             try:
-                within_root = os.path.commonpath([root, cwd_abs]) == root
-            except ValueError:
-                within_root = False
-            if within_root:
-                try:
-                    tree_index.invalidate(root)
-                except Exception as exc:
-                    logger.debug(
-                        '[run_command] index invalidation failed for %s: %s',
-                        root, exc)
+                tree_index.invalidate(root)
+            except Exception as exc:
+                logger.debug('[run_command] index invalidation failed for %s: %s', root, exc)
 
     # Diff snapshot after command (only if we took one)
     if snap_before is not None:
@@ -1173,18 +887,11 @@ def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
                       else _snapshot_project_files(cwd))
         changes = _diff_snapshots(cwd, snap_before, snap_after)
         if not all(getattr(snap, 'complete', True) for snap in (snap_before, snap_after)):
-            # Insert BEFORE the terminal ``[exit code: N]`` marker. Every
-            # downstream classifier (tools/meta.py, handlers/code_exec.py)
-            # end-anchors on that marker to distinguish "ran" from
-            # "refused/blocked"; appending after it made a successful
-            # command look like a not-run refusal (conv mubjnnu5k9jhfx),
-            # which also tripped the intent-stall nudge.
-            _warn = '\n[File tracking incomplete: scan budget or filesystem access limited coverage.]'
-            _m = re.search(r'\n?\[exit code: -?\d+\]\s*$', result)
-            if _m:
-                result = result[:_m.start()] + _warn + result[_m.start():]
-            else:
-                result += _warn
+            from lib.project_mod import _rust_bridge
+            result = _rust_bridge.call('tl_insert_tracking_warning', {
+                'result': result,
+                'warn': '\n[File tracking incomplete: scan budget or filesystem access limited coverage.]',
+            })
         if changes:
             # Filter changes to only include files the command
             # could plausibly write to.  write_targets was already
@@ -1206,21 +913,24 @@ def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
                         except (UnicodeDecodeError, ValueError) as _e_audit:
                             logger.debug('[tools] execute_tool caught %s: %s', type(_e_audit).__name__, _e_audit)
                             ch['original_content'] = raw
-            if any(ch['change_type'] in ('deleted', 'modified')
-                   and 'original_content' not in ch for ch in changes):
-                result += '\n[Undo unavailable for some changed files: original content was not captured.]'
+            missing_orig = any(ch['change_type'] in ('deleted', 'modified')
+                               and 'original_content' not in ch for ch in changes)
             recorded = _record_run_command_changes(
                 cwd, changes, conv_id=conv_id, task_id=task_id)
             sink = kwargs.get('recorded_file_changes')
             if sink is not None:
                 journal_root = os.path.abspath(cwd)
                 sink.extend({'basePath': journal_root, **change} for change in recorded)
-            if len(recorded) < len(changes):
-                result += '\n[File history unavailable: some changes could not be saved for undo.]'
+            from lib.project_mod import _rust_bridge
+            post = _rust_bridge.call('tl_run_cmd_post_warnings', {
+                'result': result, 'missing_original': missing_orig,
+                'recorded_len': len(recorded), 'changes_len': len(changes),
+                'recorded': [{'path': r.get('path'), 'action': r.get('action')} for r in recorded[:10]],
+            })
+            result = post['result']
             if recorded:
                 logger.info('[run_command] Detected %d file change(s): %s',
-                            len(recorded),
-                            ', '.join(f"{r['path']}({r['action']})" for r in recorded[:10]))
+                            len(recorded), post['summary'])
     return result
 
 
@@ -1330,8 +1040,7 @@ def _execute_scoped_files(scope, fn_name, fn_args, conv_id, task_id, source_capt
     from contextlib import ExitStack
     from lib.project_mod.file_edit_mutex import file_edit_mutex
     from lib.project_mod.post_commit import defer_publication
-    from lib.project_mod.write_tools._ops import (
-        _compute_diff, _fail_tag, _AppliedWriteFailure)
+    from lib.project_mod.write_tools._ops import _fail_tag, _AppliedWriteFailure
     if fn_name == 'read_files':
         import hashlib
         import json
@@ -1342,19 +1051,14 @@ def _execute_scoped_files(scope, fn_name, fn_args, conv_id, task_id, source_capt
             path = read['path']
             data, _ = scope.read(path)
             text = data.decode('utf-8')
-            if '\x00' in text:
-                raise ValueError('Scoped reads support UTF-8 text only, not opaque converters')
-
+            from lib.project_mod import _rust_bridge
+            rendered = _rust_bridge.call('tl_scoped_read_render', {
+                'path': path, 'text': text,
+                'start_line': read.get('start_line'), 'end_line': read.get('end_line'),
+                'has_range': ('start_line' in read or 'end_line' in read),
+            })
             observation = freshness.ReadObservation(os.path.join(scope.root, path), (
                 's', len(data), hashlib.sha256(data).hexdigest(), scope.root, *scope.root_identity))
-            lines = text.splitlines(keepends=True)
-            start = read.get('start_line', 1)
-            end = min(read.get('end_line', len(lines)), len(lines))
-
-            has_range = ('start_line' in read or 'end_line' in read)
-            if has_range and not lines[start - 1:end]:
-                raise ValueError(f'Requested line range for {path} is beyond EOF')
-            rendered = f'File: {path} (lines {start}-{end} of {len(lines)})\n' + ''.join(lines[start - 1:end])
             if source_capture is not None:
                 from lib.artifacts.file_snapshot import read_project_snapshot
                 def check_source():
@@ -1422,13 +1126,15 @@ def _execute_scoped_files(scope, fn_name, fn_args, conv_id, task_id, source_capt
             try:
                 original, fingerprint = scope.read(path, write=True)
                 _scoped_freshness(scope, path, original, conv_id, require_read=True)
-                current = original.decode('utf-8')
-                successes = []
-                for i, edit in ops:
-                    comp = _compute_diff(current, path, edit['anchor'], edit['content'],
-                                         replace_all=edit.get('replace_all', False))
+                from lib.project_mod import _rust_bridge
+                batch = _rust_bridge.call('ops_compute_diff_batch', {
+                    'content': original.decode('utf-8'),
+                    'ops': [{'rel_path': path, 'search': edit['anchor'], 'replace': edit['content'],
+                             'replace_all': edit.get('replace_all', False)} for _, edit in ops],
+                }, strict=True)
+                current, successes = batch['final_content'], []
+                for (i, _), comp in zip(ops, batch['results']):
                     if comp['ok']:
-                        current = comp['new_content']
                         successes.append(i)
                     else:
                         strings[i] = f"[{i}] FAIL {path} [replace]{_fail_tag(comp)}: {comp['error']}"
@@ -1460,11 +1166,11 @@ def _execute_scoped_files(scope, fn_name, fn_args, conv_id, task_id, source_capt
             except (OSError, ValueError) as error:
                 for i in successes:
                     strings[i] = f'[{i}] FAIL {path}: {error}'
-        total = len(fn_args['edits'])
-        header = f'Applied {ok}/{total} edits ({total - ok - skipped} failed)'
-        if rejected:
-            header += f'; atomic preflight failed; no files written; {skipped} skipped'
-        return header + '\n' + '\n'.join(strings[i] for i in sorted(strings))
+        from lib.project_mod import _rust_bridge
+        return _rust_bridge.call('tl_scoped_edit_report', {
+            'total': len(fn_args['edits']), 'ok': ok, 'skipped': skipped,
+            'rejected': bool(rejected), 'strings': {str(k): v for k, v in strings.items()},
+        })
 
 
 def execute_tool(fn_name, fn_args, base_path, conv_id=None, task_id=None, **kwargs):
@@ -1593,16 +1299,9 @@ _PROJECT_DISPLAY_TOOLS = frozenset({
 
 
 def _search_scope_label(spec):
-    """Where one search_files request looks: ` in <include> (<path>)`."""
-    inc = spec.get('include', '')
-    search_path = spec.get('path', '')
-    if inc and search_path:
-        return f' in {inc} ({search_path})'
-    if inc:
-        return f' in {inc}'
-    if search_path:
-        return f' in {search_path}'
-    return ''
+    """Where one search_files request looks: ` in <include> (<path>)` (Rust)."""
+    from lib.project_mod import _rust_bridge
+    return _rust_bridge.call('tl_search_scope_label', {'spec': spec}, sanitize=True)
 
 
 def _find_label(spec):
@@ -1610,194 +1309,43 @@ def _find_label(spec):
     return f'{spec.get("pattern", "?")}' + (f' in {search_path}' if search_path else '')
 
 
+def _collect_attachment_names(fn_args):
+    if not isinstance(fn_args, dict):
+        return {}
+    reads = fn_args.get('reads')
+    if isinstance(reads, str):
+        import json
+        try:
+            reads = json.loads(reads)
+        except (ValueError, TypeError):
+            reads = None
+    if reads is None and 'path' in fn_args:
+        reads = [fn_args]
+    if not isinstance(reads, list):
+        return {}
+    names = {}
+    from lib.attachments import attachment_display_name
+    for r in reads:
+        p = r if isinstance(r, str) else (r.get('path') if isinstance(r, dict) else None)
+        if isinstance(p, str) and p.startswith(('att_media_', 'att_txt_')) and p not in names:
+            exact = attachment_display_name(p)
+            if exact:
+                names[p] = exact
+    return names
+
+
 def project_tool_display(fn_name, fn_args):
-    """Return a concise display string for a project tool call (no emoji prefix — added by frontend)."""
+    """Return a concise display string for a project tool call (Rust engine)."""
     if not isinstance(fn_args, dict):
         return f'{fn_name}({fn_args})'
-    if fn_name == 'read_files':
-        reads = fn_args.get('reads')
-        # Defensive: some models emit ``reads`` as a JSON *string*
-        # ('[{"path": ...}]') instead of an array. Without coercion the
-        # loop below iterates the string character-by-character and renders
-        # a garbled "Read 24 files: ; < p a +20 more" line. The execution
-        # path is already protected (validate_then_repair coerces it), but
-        # the streaming early-announce path builds this display BEFORE that
-        # repair runs, so coerce here too.
-        if isinstance(reads, str):
-            import json
-            try:
-                reads = json.loads(reads)
-            except (ValueError, TypeError) as e:
-                logger.debug('[ToolDisplay] read_files reads=str not JSON: %s', e)
-                reads = None
-        if reads is None and 'path' in fn_args:
-            # Flat-args compat (same shim as execute_tool)
-            reads = [fn_args]
-        if not reads:
-            return 'Read files (empty)'
-        # Group by unique path, collect line ranges per file
-        from collections import OrderedDict
-        grouped = OrderedDict()
-        for r in reads:
-            # LLM sometimes produces ["path1", "path2"] instead of [{path: "path1"}, ...]
-            if isinstance(r, str):
-                grouped.setdefault(r, [])
-                continue
-            if not isinstance(r, dict):
-                continue
-            p = r.get('path', '?')
-            sl, el = r.get('start_line'), r.get('end_line')
-            # Mirror the reversed-range repair execute_tool applies, so the
-            # chip shows the range actually read rather than the raw one.
-            sl, el, _ = _normalize_line_range(sl, el)
-            grouped.setdefault(p, [])
-            if sl is not None and el is not None:
-                grouped[p].append(f'L{sl}-{el}')
-            elif sl is not None:
-                grouped[p].append(f'L{sl}+')
-        n_files = len(grouped)
-        # Split each path into (rootname_prefix, bare_path) so the
-        # rootname is preserved on display in multi-root workspaces —
-        # otherwise two roots' files with the same basename look identical.
-        # Rootname prefix = "name:" where name has no '/' or '\' and isn't
-        # a Windows drive letter (drive letters are single chars, so the
-        # heuristic ``len > 1 or non-ascii`` distinguishes them).
-        def _split_rootname(path_str):
-            if ':' not in path_str:
-                return '', path_str
-            head, _, rest = path_str.partition(':')
-            if not head or '/' in head or '\\' in head:
-                return '', path_str
-            # Windows drive letter heuristic: single ASCII letter before ':'
-            if len(head) == 1 and head.isalpha():
-                return '', path_str
-            return head + ':', rest
-        # Disambiguate duplicate basenames (rootname-aware)
-        from collections import Counter
-        from lib.attachments import attachment_display_name
+    from lib.project_mod import _rust_bridge
+    attachments = _collect_attachment_names(fn_args) if fn_name == 'read_files' else {}
+    return _rust_bridge.call('tools_project_display', {
+        'fn_name': fn_name,
+        'fn_args': fn_args,
+        'attachment_names': attachments,
+    }, sanitize=True)
 
-        def _attachment_label(path_str):
-            # Uploaded-attachment refs render as the user's exact original
-            # filename, clearly marked — never as the raw att_media_/att_txt_
-            # ref. The registry is populated by model projection before the
-            # model can ever pass the ref to read_files.
-            if not path_str.startswith(('att_media_', 'att_txt_')):
-                return None
-            exact = attachment_display_name(path_str)
-            return (f'uploaded attachment "{exact}"' if exact
-                    else f'uploaded attachment {path_str}')
-
-        bare_basenames = [_split_rootname(p)[1].rsplit('/', 1)[-1] for p in grouped]
-        dup = {b for b, c in Counter(bare_basenames).items() if c > 1}
-        parts = []
-        for p, ranges in list(grouped.items())[:4]:
-            attachment_label = _attachment_label(p)
-            if attachment_label is not None:
-                display_name = attachment_label
-            else:
-                prefix, bare = _split_rootname(p)
-                base = bare.rsplit('/', 1)[-1]
-                name = ('/'.join(bare.rsplit('/', 2)[-2:])
-                        if base in dup else base)
-                display_name = f'{prefix}{name}'
-            if ranges:
-                parts.append(f'{display_name} {", ".join(ranges)}')
-            else:
-                parts.append(display_name)
-        suffix = f' +{n_files - 4} more' if n_files > 4 else ''
-        return f'Read {n_files} file{"s" if n_files != 1 else ""}: {"; ".join(parts)}{suffix}'
-    elif fn_name in ('search_files', 'grep_search'):
-        # Batch mode: each entry keeps its scope; one pattern over several
-        # paths is several different searches, not repeats.
-        searches = fn_args.get('searches')
-        if searches and isinstance(searches, list):
-            n = len(searches)
-            entries = [f'/{s.get("pattern", "?")[:30]}/{_search_scope_label(s)}'
-                       for s in searches[:4] if isinstance(s, dict)]
-            suffix = f' +{n - 4} more' if n > 4 else ''
-            return f'Search {n} patterns: {"; ".join(entries)}{suffix}'
-        pat = fn_args.get('pattern', '?')[:40]
-        return f'Search /{pat}/' + _search_scope_label(fn_args)
-    elif fn_name == 'list_dir':
-        return f'List {fn_args.get("path", ".")}'
-    elif fn_name == 'find_files':
-        # Batch mode
-        searches = fn_args.get('searches')
-        if searches and isinstance(searches, list):
-            n = len(searches)
-            entries = [_find_label(s) for s in searches[:4] if isinstance(s, dict)]
-            suffix = f' +{n - 4} more' if n > 4 else ''
-            return f'Find {n} patterns: {"; ".join(entries)}{suffix}'
-        return 'Find ' + _find_label(fn_args)
-    elif fn_name == 'create_project':
-        p = fn_args.get('path', '?')
-        nm = fn_args.get('name')
-        return f'Create project {p}' + (f' (name={nm})' if nm else '')
-    elif fn_name == 'write_file':
-        p = fn_args.get('path', '?')
-        desc = fn_args.get('description', '')
-        return f'Write {p}' + (f' — {desc}' if desc else '')
-    elif fn_name == 'edit_file':
-        edits = fn_args.get('edits')
-        if edits and isinstance(edits, list):
-            batch_path = fn_args.get('path')
-            paths = list(dict.fromkeys(
-                (e.get('path') or batch_path or '?')
-                for e in edits if isinstance(e, dict)))
-            # Headline the author's pre-edit intent (schema-capped at 120
-            # chars); the per-operation list ("replace, replace, …") carried
-            # no information — every batch rendered the same words.
-            desc = str(fn_args.get('description') or '').strip()
-            # No "(N edits)" count — the expanded round already lists every
-            # edit with its own status, so the header count duplicated it.
-            label = (f'Edit {paths[0]}' if len(paths) == 1
-                     else f'Edit {len(paths)} files')
-            return label + (f' — {desc}' if desc else '')
-        return 'Edit (empty)'
-    elif fn_name == 'apply_diff':
-        p = fn_args.get('path', '?')
-        desc = fn_args.get('description', '')
-        return f'Patch {p}' + (f' — {desc}' if desc else '')
-    elif fn_name == 'apply_diffs':
-        edits = fn_args.get('edits')
-        if edits and isinstance(edits, list):
-            paths = list(dict.fromkeys(e.get('path', '?') for e in edits if isinstance(e, dict)))
-            desc = fn_args.get('description', '')
-            if len(paths) == 1:
-                label = f'Patch {paths[0]}'
-            elif len(paths) <= 3:
-                label = f'Patch {", ".join(paths)}'
-            else:
-                label = f'Patch {len(paths)} files'
-            return label + (f' — {desc}' if desc else '')
-        return 'Patch (empty)'
-    elif fn_name == 'insert_content':
-        p = fn_args.get('path', '?')
-        desc = fn_args.get('description', '')
-        pos = fn_args.get('position', 'after')
-        return f'Insert into {p} ({pos})' + (f' — {desc}' if desc else '')
-    elif fn_name == 'insert_contents':
-        edits = fn_args.get('edits')
-        if edits and isinstance(edits, list):
-            paths = list(dict.fromkeys(e.get('path', '?') for e in edits if isinstance(e, dict)))
-            desc = fn_args.get('description', '')
-            if len(paths) == 1:
-                label = f'Insert into {paths[0]}'
-            elif len(paths) <= 3:
-                label = f'Insert into {", ".join(paths)}'
-            else:
-                label = f'Insert into {len(paths)} files'
-            return label + (f' — {desc}' if desc else '')
-        return 'Insert (empty)'
-    elif fn_name == 'run_command':
-        cmd = fn_args.get('command', '?')
-        return cmd  # Full command without $ prefix — frontend adds it
-    return fn_name
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  Compact one-line args brief (swarm sub-agent timeline, timer poll trace)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _clip_brief(text, max_len):
     if len(text) > max_len:
@@ -1805,78 +1353,42 @@ def _clip_brief(text, max_len):
     return text
 
 
-def _batch_terms_brief(items, key, singular_header):
-    """Extract ``key`` from a batch list of dicts/strings into a one-line brief."""
-    parts = []
-    for it in items:
-        if isinstance(it, dict):
-            parts.append(str(it.get(key) or '?'))
-        else:
-            parts.append(str(it))
-    if len(parts) == 1:
-        return parts[0]
-    return f"{len(parts)} {singular_header}: {'; '.join(parts)}"
-
-
 def format_tool_args_brief(fn_name, fn_args, max_len=200):
-    """Return a one-line human brief of a tool call's salient args.
-
-    Backs the compact per-call lines where the full
-    ``lib.tasks_pkg.tool_display`` round-entry rendering is too heavy: the
-    swarm panel's sub-agent tool timeline (live SSE + ``tool_log`` → reload
-    recovery) and the timer poll's toolTrace.
-
-    Extraction is name-keyed, so it is immune to LLM argument ORDERING — the
-    pre-fix ``str(fn_args)[:N]`` showed whatever key the model happened to
-    emit first (for ``write_file``/``apply_diff`` usually ``content``/
-    ``search``), hiding the path entirely.
-
-    Args:
-        fn_name: Canonical tool name.
-        fn_args: Argument dict, or a raw JSON string (coerced when possible).
-        max_len: Hard cap on the result (ellipsis marks truncation).
-
-    Returns:
-        e.g. ``Write lib/foo.py — add retry``, ``Read 3 files: a.py; b.py; c.py``,
-        the query for web_search, the URL for fetch_url, the command for
-        run_command, or a truncated repr for unknown tools.
-    """
+    """Return a one-line human brief of a tool call's salient args (Rust engine)."""
+    from lib.project_mod import _rust_bridge
+    parsed_dict = fn_args
     if isinstance(fn_args, str):
         import json
         try:
             parsed = json.loads(fn_args)
-        except (ValueError, TypeError) as e:
-            logger.debug('[ToolBrief] args string not JSON for %s: %s', fn_name, e)
-            parsed = None
-        if isinstance(parsed, dict):
-            fn_args = parsed
-        else:
-            return _clip_brief(fn_args, max_len)
-    if not isinstance(fn_args, dict):
+            if isinstance(parsed, dict):
+                parsed_dict = parsed
+        except (ValueError, TypeError):
+            pass
+    attachments = (
+        _collect_attachment_names(parsed_dict)
+        if fn_name == 'read_files' and isinstance(parsed_dict, dict)
+        else {}
+    )
+    if isinstance(fn_args, (dict, str)):
+        rendered = _rust_bridge.call('tools_format_args_brief', {
+            'fn_name': fn_name,
+            'fn_args': fn_args,
+            'max_len': int(max_len),
+            'attachment_names': attachments,
+        }, sanitize=True)
+        if rendered is not None:
+            return rendered
+    else:
         return _clip_brief(str(fn_args), max_len)
-    if fn_name in _PROJECT_DISPLAY_TOOLS:
-        return _clip_brief(project_tool_display(fn_name, fn_args), max_len)
-    if fn_name == 'web_search':
-        queries = fn_args.get('queries')
-        if isinstance(queries, list) and queries:
-            return _clip_brief(_batch_terms_brief(queries, 'query', 'searches'), max_len)
-        return _clip_brief(str(fn_args.get('query') or 'web_search'), max_len)
-    if fn_name == 'fetch_url':
-        urls = fn_args.get('urls')
-        if isinstance(urls, list) and urls:
-            return _clip_brief(_batch_terms_brief(urls, 'url', 'URLs'), max_len)
-        return _clip_brief(str(fn_args.get('url') or 'fetch_url'), max_len)
-    # Everything else: reuse the full round-label renderer (the same dispatch
-    # table the chat timeline uses) instead of dumping the raw args dict — a
-    # repr of whatever key the model emitted first is not human information.
-    # Lazy import: lib.tasks_pkg.tool_display._renderers imports THIS module.
+    if not isinstance(parsed_dict, dict):
+        return _clip_brief(str(fn_args), max_len)
     try:
         from lib.tasks_pkg.tool_display import tool_round_label
-        label = tool_round_label(fn_name, fn_args)
+        label = tool_round_label(fn_name, parsed_dict)
     except Exception as e:
-        logger.debug('[ToolBrief] round-label delegation failed for %s: %s',
-                     fn_name, e)
+        logger.debug('[ToolBrief] round-label delegation failed for %s: %s', fn_name, e)
         label = ''
     if label and label != fn_name:
         return _clip_brief(' · '.join(label.splitlines()), max_len)
-    return _clip_brief(str(fn_args), max_len)
+    return _clip_brief(str(parsed_dict), max_len)

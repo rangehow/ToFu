@@ -47,10 +47,27 @@
     var api = typeof Api !== 'undefined' ? Api.project : null;
     if (!root || !api) return null;
     // Every surface reads through one join: identical reads in one task share a request.
+    // While subscribed to project push invalidations at the same epoch, non-Coordinator
+    // conversation switches inside the same project reuse settled project-level facts
+    // without repeating coordination/reports/progress requests on every click.
     function sharedRead(endpoint, args, signal) {
-      return joinRead([projectReadEpoch, endpoint].concat(args), signal, function (shared) {
+      if (signal && signal.aborted) return Promise.reject(signal.reason);
+      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
+      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
+      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
+      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
+      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
+        return Promise.resolve(epochReadCache.get(cacheKey));
+      }
+      var epoch = projectReadEpoch;
+      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
         return api[endpoint].apply(api, args.concat([shared]));
       }, projectReadRecovery);
+      if (!cacheable) return flight;
+      return flight.then(function (value) {
+        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
+        return value;
+      });
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -123,7 +140,7 @@
 
           reports: {
             read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
-            markRead: function (body) { return api.markCoordinatorReportRead(body); },
+            markRead: function (body) { return Promise.resolve(api.markCoordinatorReportRead(body)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
           },
           budget: {
             read: function (path, signal) { return sharedRead('coordinatorBudget', [path], signal); },
@@ -145,11 +162,11 @@
           },
           messages: function (path, id, beforeId) { return api.coordinationMessages(path, id, beforeId); },
           board: function (path, signal) { return sharedRead('board', [path], signal); },
-          bind: function (path, id, revision) { return api.bindCoordinator(path, id, revision); },
+          bind: function (path, id, revision) { return Promise.resolve(api.bindCoordinator(path, id, revision)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
 
           create: function (path, revision) {
             var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-            return api.createCoordinator(path, folderId, revision);
+            return Promise.resolve(api.createCoordinator(path, folderId, revision)).then(function (r) { resetProjectReadEpoch(false); return r; });
           },
           navigate: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
 
@@ -202,19 +219,27 @@
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
+  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
+  var epochReadCache = new Map();
   var projectReadEpoch = 0;
   var projectReadRecovery = false;
   var projectReadListeners = new Set();
   var projectReadOwnerWired = false;
   var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  function resetProjectReadEpoch(recovery) {
+    projectReadEpoch++;
+    projectReadRecovery = !!recovery;
+    epochReadCache.clear();
+    joinRead.beginEpoch();
+  }
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
     projectReadPushHandler = function (frame) {
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
-      projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
+      resetProjectReadEpoch(false);
       for (var listener of Array.from(projectReadListeners)) listener('frame');
     };
     var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
@@ -227,8 +252,7 @@
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
-      projectReadEpoch++; projectReadRecovery = true;
-      joinRead.beginEpoch();
+      resetProjectReadEpoch(true);
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }
@@ -265,7 +289,7 @@
       if (created.availability === 'available') ports.navigate(created.conversationId);
     },
     details: function (ports) {
-      openProjectCoordinationWorkspace(ports).then(function () { surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
+      openProjectCoordinationWorkspace(ports).then(function () { resetProjectReadEpoch(false); surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
         if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
       });
     },
@@ -348,10 +372,12 @@
   };
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
+    resetProjectReadEpoch(false);
     surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
   };
   // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
   runtimeScope.recoverProjectCoordination = function () {
+    resetProjectReadEpoch(false);
     surface.recover(); sidebarSurface.recover();
   };
   // Reached from the main coordinator's card and settings, never as list rows.
@@ -441,6 +467,7 @@
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
+      epochReadCache.clear();
       projectReadListeners.clear();
       surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
       coordinatorConversationGroups.destroy();

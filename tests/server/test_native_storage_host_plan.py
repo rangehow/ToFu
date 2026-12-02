@@ -28,7 +28,7 @@ def _supervisor():
 
 @pytest.fixture
 def plan_identity(monkeypatch, tmp_path):
-    import lib.storage_authority_sql.projection_paths as projection_paths
+    import lib.storage.projection_paths as projection_paths
     import runtime_guards
 
     monkeypatch.setattr(runtime_guards, '_persistent_data_path', lambda environ: str(tmp_path))
@@ -61,8 +61,8 @@ def plan_identity(monkeypatch, tmp_path):
     'bootstrap_pkg/process_roles.py',
     'bootstrap_pkg/resource_policy_generated.py',
     'serverctl_pkg/resident_service.py',
-    'lib/storage_authority_sql/native_fastpath_auto.py',
-    'lib/storage_authority_sql/projection_paths.py',
+    'lib/storage/native_fastpath_auto.py',
+    'lib/storage/projection_paths.py',
     'serverctl_pkg/local_placement.py',
     'lib/storage/startup_budget.py',
     'lib/storage/generated_v2_semantics.py',

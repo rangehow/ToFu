@@ -1,23 +1,16 @@
 # HOT_PATH
-"""Fresh-read unchanged-result projection for bounded model context.
-
-This module does not skip tool execution.  It records only bounded digests in
-an independent per-task map, then replaces a byte-identical fresh read with a
-short receipt *only while* the prior model-visible result is still present
-unchanged in the active message list.  The next read returns the full result
-automatically after compaction, truncation, or context replacement.
-"""
+"""Fresh-read unchanged-result projection for bounded model context (Rust-backed)."""
 
 from __future__ import annotations
 
-import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
 from lib.log import get_logger
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 from lib.tasks_pkg.tool_dispatch._flags import (
     _ensure_tool_result_cache,
-    _make_cache_key,
     _tool_receipt_lock,
 )
 
@@ -52,13 +45,21 @@ def compact_unchanged_tool_names() -> frozenset[str]:
     return frozenset(names)
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]
+def _json_safe_dict(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
+        return value
+    except (TypeError, ValueError):
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
 
 
 def _state_key(tool_name: str, arguments: dict[str, Any]) -> str:
-    identity = _make_cache_key(tool_name, arguments)
-    return hashlib.sha256(identity.encode('utf-8')).hexdigest()
+    return str(_rust_call('dispatch.unchanged_state_key', {
+        'tool_name': tool_name,
+        'arguments': _json_safe_dict(arguments),
+    }))
 
 
 def _bounded_state(task: dict[str, Any], *, create: bool) -> dict[str, Any]:
@@ -71,8 +72,6 @@ def _bounded_state(task: dict[str, Any], *, create: bool) -> dict[str, Any]:
             state = {}
             task[_STATE_TASK_FIELD] = state
 
-        # Reuse the launch-probed receipt capacity, but not its FIFO slots: cheap
-        # control-plane digests must never evict an expensive web/fetch body.
         _ensure_tool_result_cache(task)
         capacity = int(task['_tool_result_cache_capacity'])
         evicted = 0
@@ -91,21 +90,15 @@ def _bounded_state(task: dict[str, Any], *, create: bool) -> dict[str, Any]:
         return state
 
 
-def _visible_content(
-    messages: list[dict[str, Any]] | None,
-    tool_call_id: str,
-) -> str | None:
-    """Return an exact prior tool message, or None once it left context."""
-    if not tool_call_id or not isinstance(messages, list):
-        return None
-    for message in reversed(messages):
-        if (not isinstance(message, dict)
-                or message.get('role') != 'tool'
-                or str(message.get('tool_call_id') or '') != tool_call_id):
-            continue
-        content = message.get('content')
-        return content if isinstance(content, str) else None
-    return None
+def _project_tool_messages(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not isinstance(messages, list):
+        return []
+    return [
+        {'role': 'tool', 'tool_call_id': str(m.get('tool_call_id') or ''),
+         'content': m['content']}
+        for m in messages
+        if isinstance(m, dict) and m.get('role') == 'tool' and isinstance(m.get('content'), str)
+    ]
 
 
 def maybe_project_unchanged_result(
@@ -117,49 +110,25 @@ def maybe_project_unchanged_result(
     messages: list[dict[str, Any]] | None,
     enabled: bool,
 ) -> UnchangedProjection:
-    """Return a compact receipt when a fresh result is safely redundant.
-
-    Safety is conjunctive: the tool explicitly opted in, the new raw result is
-    byte-identical, and the exact prior model projection is still in context.
-    A miss returns the original content and is remembered only after normal
-    budgeting/evidence settlement succeeds.
-    """
+    """Return a compact receipt when a fresh result is safely redundant."""
     if not enabled:
         return UnchangedProjection('', tool_content)
-    raw_digest = _digest(tool_content)
     state = _bounded_state(task, create=False)
-    prior = state.get(_state_key(tool_name, arguments))
-    if not isinstance(prior, dict) or prior.get('kind') != _STATE_KIND:
-        return UnchangedProjection(raw_digest, tool_content)
-    if prior.get('rawDigest') != raw_digest:
-        return UnchangedProjection(raw_digest, tool_content)
-
-    previous_call_id = str(prior.get('toolCallId') or '')
-    visible = _visible_content(messages, previous_call_id)
-    if (visible is None
-            or _digest(visible) != str(prior.get('modelDigest') or '')):
-        return UnchangedProjection(raw_digest, tool_content)
-
-    receipt = (
-        f'[Unchanged: fresh read matches {previous_call_id} in context. '
-        'Reuse prior result.]'
-    )
-    # Keep the no-tokenizer helper itself conservatively monotonic. The caller
-    # performs an exact model-token comparison as a second gate.
-    try:
-        previous_model_chars = max(0, int(prior.get('modelChars') or 0))
-    except (TypeError, ValueError, OverflowError):
-        previous_model_chars = 0
-    if not previous_model_chars or len(receipt) * 2 > previous_model_chars:
-        return UnchangedProjection(raw_digest, tool_content)
-    try:
-        previous_model_tokens = max(0, int(prior.get('modelTokens') or 0))
-    except (TypeError, ValueError, OverflowError):
-        previous_model_tokens = 0
+    res = _rust_call('dispatch.unchanged_project', {
+        'enabled': True,
+        'tool_name': tool_name,
+        'arguments': _json_safe_dict(arguments),
+        'tool_content': tool_content,
+        'state': state,
+        'messages': _project_tool_messages(messages),
+    })
     return UnchangedProjection(
-        raw_digest, receipt, compacted=True,
-        previous_tool_call_id=previous_call_id,
-        previous_model_tokens=previous_model_tokens)
+        raw_digest=str(res['raw_digest']),
+        model_content=str(res['model_content']),
+        compacted=bool(res['compacted']),
+        previous_tool_call_id=str(res['previous_tool_call_id']),
+        previous_model_tokens=int(res['previous_model_tokens']),
+    )
 
 
 def remember_full_result(
@@ -178,18 +147,19 @@ def remember_full_result(
     if not enabled or projection.compacted:
         return
     evidence = result_evidence if isinstance(result_evidence, dict) else {}
-    entry = {
-        'kind': _STATE_KIND,
-        'rawDigest': projection.raw_digest,
-        'modelDigest': _digest(final_model_content),
-        'modelChars': len(final_model_content),
-        'modelTokens': max(0, int(final_model_tokens or 0)),
-        'toolCallId': str(tool_call_id or ''),
-        'evidenceId': str(evidence.get('evidenceId') or ''),
-    }
+    built = _rust_call('dispatch.unchanged_build_entry', {
+        'tool_name': tool_name,
+        'arguments': _json_safe_dict(arguments),
+        'raw_digest': projection.raw_digest,
+        'final_model_content': final_model_content,
+        'final_model_tokens': max(0, int(final_model_tokens or 0)),
+        'tool_call_id': str(tool_call_id or ''),
+        'evidence_id': str(evidence.get('evidenceId') or ''),
+    })
+    key = str(built['key'])
+    entry = built['entry']
     with _tool_receipt_lock(task):
         state = _bounded_state(task, create=True)
-        key = _state_key(tool_name, arguments)
         if key in state:
             state.pop(key, None)
         state[key] = entry

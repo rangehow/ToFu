@@ -169,18 +169,10 @@ def _llm_call_with_fallback(
         logger.debug('[%s] disableModelFallback flag read failed: %s', tid, _e)
     no_fallback_context = 'fallback-disabled' if fallback_disabled else 'no-fallback'
 
-    # ── Next round after a content_filter fallback: retry the primary once.
-    #    A refusal is a per-request content verdict, not unavailability; the
-    #    last round ran on the fallback. This stamps the visible return switch
-    #    before that round's primary attempt; a repeated refusal falls back
-    #    again for that round only (same _configured path as the first).
     from . import _switch
     request_model_decision = _switch.decide_request_model(
         task, model, round_num, messages, request_model_decision)
     model = request_model_decision.model
-    # The dispatch hooks below are invocation-local. Never attach closures to
-    # the caller-owned body: it may be retained for fallback or checkpoint
-    # evidence and must remain reusable after this invocation settles.
     body = dict(body, model=model)
 
     decision_prepared = False
@@ -228,9 +220,6 @@ def _llm_call_with_fallback(
                         primary.add_note('Model-switch publication also failed: '
                                          + type(publication).__name__)
                     else:
-                        # A local publication failure cannot authorize another
-                        # provider attempt. Keep its original transport cause
-                        # and observed usage for billing/diagnosis.
                         if (isinstance(publication, Exception)
                                 and not isinstance(publication, (AbortedError, EventDeliveryError, EventDeliveryRevoked))):
                             failure = EventDeliveryError('Model-switch evidence publication failed')
@@ -276,9 +265,6 @@ def _llm_call_with_fallback(
             )
             raise
 
-        # Derived-payload failures are recoverable locally. Repeatedly compact
-        # within the small shared retry budget, preserving the latest typed
-        # error from each retry.
         recovered, e, body = _recovery.recover_oversized_request(
             task,
             body,
@@ -363,26 +349,25 @@ def _llm_call_with_fallback(
 
         if not (isinstance(e, ModelRefusalError)
                 and getattr(e, '_round_attempt_retired', False)):
-            # Any failed provider attempt can have emitted provisional text or
-            # speculative tool reads. Retire only that attempt before fallback;
-            # accepted prior tool results remain in messages and checkpoints.
-            # A verified model refusal already retired by its owner is skipped.
             from lib.tasks_pkg.round_retry import retire_round_attempt
             retire_round_attempt(task, round_num, on_tool_call_ready,
                                  reason='provider attempt failed')
 
-        # A refusal is a content decision, not unavailability: without a
-        # distinct configured fallback it settles typed, never pool-rescued
-        # onto an arbitrary model.
         if isinstance(e, ModelRefusalError) and (
             not fallback_model or model == fallback_model
         ):
-            if fallback_disabled:
-                _refusal_note = 'Model fallback is disabled for this request.'
-            elif not fallback_model:
-                _refusal_note = 'No fallback model is configured.'
-            else:
-                _refusal_note = f'{model} is already the configured fallback model.'
+            from lib.tasks_pkg.segments import _rust_bridge
+            _refusal_note = str(
+                _rust_bridge.call(
+                    'llm_fallback.build_refusal_fallback_note',
+                    {
+                        'fallback_disabled': bool(fallback_disabled),
+                        'fallback_model': str(fallback_model or ''),
+                        'model': str(model or ''),
+                    },
+                    sanitize=True,
+                )
+            )
             return _refusal._settle_model_refusal(
                 task,
                 e,
@@ -393,10 +378,6 @@ def _llm_call_with_fallback(
                 round_num=round_num,
             )
 
-        # If already on the fallback model, or no fallback configured —
-        # try the pool-wide last resort before giving up (owner directive
-        # 2026-08-03: an error surfaces ONLY when every key is unavailable).
-        # An explicit per-request opt-out (disableModelFallback) skips it.
         if not fallback_model or model == fallback_model:
             if not fallback_disabled:
                 _rescue = _pool._attempt_pool_rescue(
@@ -434,10 +415,6 @@ def _llm_call_with_fallback(
                     err_str,
                     exc_info=True,
                 )
-                # ``content`` must be a string — the typed envelope is
-                # carried separately on task['error'] / done.error.  The
-                # assistant bubble shows the empty string; the frontend
-                # renders the error envelope as a typed error block.
                 return {
                     'assistant_msg': {'role': 'assistant', 'content': ''},
                     'finish_reason': 'error',
@@ -448,11 +425,6 @@ def _llm_call_with_fallback(
                     '_loop_action': 'break',
                     '_loop_exit_reason': f'opus_error_with_tool_calls_round_{round_num}',
                 }
-            # No fallback / already on fallback and no prior tool calls —
-            # stash the typed envelope on the exception so the top-level
-            # FATAL handler in orchestrator can surface actionable text
-            # without losing the exception type (subclasses may have
-            # non-trivial __init__ signatures).
             try:
                 e._user_message = format_llm_error_for_user(  # type: ignore[attr-defined]
                     e,

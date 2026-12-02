@@ -8,6 +8,8 @@ on:
       - 'Cargo.lock'
       - 'VERSION'
       - 'packages/tofu-runtime/**'
+      - 'packages/tofu-agent-runtime/**'
+      - 'packages/tofu-front-rs/**'
       - 'contracts/native_agent_stdio_v1.schema.json'
       - 'contracts/native_runtime_artifact_v1.json'
       - 'scripts/build_native_runtime.py'
@@ -63,6 +65,12 @@ jobs:
         run: |
           cargo test --locked -p tofu-runtime
           cargo test --locked -p tofu-rayon-core --lib -- --test-threads=1
+      - name: Verify external agent runtime
+        run: cargo test --locked -p tofu-agent-runtime
+      - name: Verify front-door host foundation
+        run: |
+          cargo test --locked --manifest-path packages/tofu-front-rs/host/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/tofu-front-rs/host/Cargo.toml -- -D warnings
       - name: Install pinned token oracle engine
         run: python -m pip install 'tiktoken==0.14.0'
       - name: Check current canonical local token ingress

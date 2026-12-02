@@ -214,7 +214,7 @@
    "edit": {
     "status": "xfail",
     "owner": "adapter",
-    "cause": "an edited comment keeps its event ID (`lib/channels/github/normalize.py:126`, from created_at) and reaches the core as a new message, which ingress drops as a duplicate (`lib/channels/ingress.py:165`); the core records edit events as revisions (`lib/channels/store.py:288`), so the adapter must report one"
+    "cause": "an edited comment keeps its event ID (`lib/channels/github/normalize.py:56`, from created_at) and reaches the core as a new message, which ingress drops as a duplicate (`lib/channels/ingress.py:114`); the core records edit events as revisions (`lib/channels/store.py:239`), so the adapter must report one"
    },
    "recall": {
     "status": "n/a",
@@ -276,12 +276,12 @@
    "other_bots": {
     "status": "xfail",
     "owner": "adapter",
-    "cause": "the adapter drops GitHub's user type Bot (`lib/channels/github/normalize.py:84`), so the comment reaches the core with sender kind user and is a candidate in watch threads; the core keeps a bot's message to context (`lib/channels/policy.py:88`)"
+    "cause": "the adapter drops GitHub's user type Bot (`packages/tofu-channels-router/src/channels/github.rs:342`), so the comment reaches the core with sender kind user and is a candidate in watch threads; the core keeps a bot's message to context (`packages/tofu-channels-router/src/channels/policy.rs:84`)"
    },
    "self_send_outside_outbox": {
     "status": "xfail",
     "owner": "adapter",
-    "cause": "the marker pattern accepts only outbox item IDs (`lib/channels/github/normalize.py:29`), so a comment carrying another Tofu marker reaches the core without it and the owner's comment in a watched thread becomes a candidate (`lib/channels/policy.py:101`); the core treats any other marker value as an echo (x-selfEcho origin_marker)"
+    "cause": "the marker pattern accepts only outbox item IDs (`packages/tofu-channels-router/src/channels/github.rs:73`), so a comment carrying another Tofu marker reaches the core without it and the owner's comment in a watched thread becomes a candidate (`packages/tofu-channels-router/src/channels/policy.rs:106`); the core treats any other marker value as an echo (x-selfEcho origin_marker)"
    },
    "quote_own_send": {
     "status": "n/a",
@@ -351,7 +351,7 @@
    "restart_mid_send": {
     "status": "xfail",
     "owner": "core",
-    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:573`) and sends a second copy; the protocol holds it instead (P4)"
+    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:345`) and sends a second copy; the protocol holds it instead (P4)"
    },
    "reconciliation_read_failure": {
     "status": "n/a",
@@ -372,7 +372,7 @@
    "unknown_reconciliation": {
     "status": "xfail",
     "owner": "core",
-    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:573`) and sends a second copy; the protocol holds it instead (P4)"
+    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:345`) and sends a second copy; the protocol holds it instead (P4)"
    },
    "attachment_degradation": {
     "status": "pass"
@@ -435,7 +435,7 @@
    "rate_limited": {
     "status": "xfail",
     "owner": "adapter",
-    "cause": "QQ's refusal (40034100, `lib/channels/qq/transport.py:52`) names no retry time and QQ documents no rate-limit window (x-adapters qq: rateLimits []), so the core holds the deferred item only until its next pass, which the case runs inside the window; the fix is a documented window in x-qq and the descriptor"
+    "cause": "QQ's refusal (40034100, `lib/channels/qq/transport.py:19`) names no retry time and QQ documents no rate-limit window (x-adapters qq: rateLimits []), so the core holds the deferred item only until its next pass, which the case runs inside the window; the fix is a documented window in x-qq and the descriptor"
    },
    "partial_history_failure": {
     "status": "n/a",
@@ -557,7 +557,7 @@
    "restart_mid_send": {
     "status": "xfail",
     "owner": "core",
-    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:573`) and sends a second copy; the protocol holds it instead (P4)"
+    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:345`) and sends a second copy; the protocol holds it instead (P4)"
    },
    "reconciliation_read_failure": {
     "status": "n/a",
@@ -578,7 +578,7 @@
    "unknown_reconciliation": {
     "status": "xfail",
     "owner": "core",
-    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:573`) and sends a second copy; the protocol holds it instead (P4)"
+    "cause": "the platform keeps no history and no idempotency record: the sender port answers no history (`lib/channels/bots/session.py:81`), so the outbox requeues the unknown item (`lib/channels/outbox.py:345`) and sends a second copy; the protocol holds it instead (P4)"
    },
    "attachment_degradation": {
     "status": "n/a",

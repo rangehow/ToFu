@@ -15,7 +15,7 @@ from lib.storage.client import StorageClient
 from lib.storage.deadline_policy import storage_write_deadline
 from lib.storage.errors import ERROR_CODES, StorageError
 from lib.storage.protocol import canonical_json
-from lib.agent_core.storage_event_policy import resolve_storage_event_budget
+from lib.storage_contracts.event_policy import resolve_storage_event_budget
 from lib.log import get_logger
 from lib.storage.storage_metric_policy import bounded_storage_metric_sample_capacity
 from lib.storage.event_composition import EventBatchCompositionBudget
@@ -23,6 +23,11 @@ from lib.storage.frame_admission import FrameByteAdmission
 
 
 logger = get_logger(__name__)
+
+try:
+    import tofu_event_log as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
 
 # Pending-node metadata is included in representation accounting.
 _COMPOSITION_PENDING_ACCOUNTING_BYTES = 256
@@ -38,8 +43,20 @@ class _PrefixFailure:
     operation_id: str
     request_not_dispatched: bool
 
+    def as_tuple(self):
+        return (self.ordinal, self.code, self.message, self.retryable,
+                self.retry_after_ms, self.operation_id,
+                self.request_not_dispatched)
+
+    @classmethod
+    def from_tuple(cls, value) -> '_PrefixFailure':
+        return cls(*value)
+
     @classmethod
     def capture(cls, ordinal: int, error: BaseException) -> '_PrefixFailure':
+        if _native is not None:
+            return cls(*_native.capture_event_batch_failure(
+                ordinal, error, StorageError, ERROR_CODES))
         if isinstance(error, StorageError):
             message = error.message[:1024] if type(error.message) is str else 'Storage event prefix persistence failed'
             operation_id = error.operation_id[:128] if type(error.operation_id) is str else ''
@@ -257,6 +274,43 @@ class StorageEventBatcher:
         worker_claim: dict | None = None,
         user_id: int | None = None,
     ) -> _PendingEvent:
+        if _native is not None and isinstance(task_id, str):
+            try:
+                (ok, message, encoded, wire_bytes, retained_bytes,
+                 raw_event_json_bytes, task_id_bytes, event_type_bytes,
+                 logical_type_bytes) = _native.build_event_append(
+                    task_id, sequence, event, require_attempts_live,
+                    worker_claim, user_id, self._event_max_bytes,
+                    canonical_json)
+            except Exception as exc:
+                raise StorageError(
+                    'database_protocol_error',
+                    'Storage event is not serializable') from exc
+            if not ok:
+                raise StorageError('database_protocol_error', message)
+            return _PendingEvent(
+                encoded,
+                task_id=task_id,
+                wire_bytes=wire_bytes,
+                retained_bytes=retained_bytes,
+                raw_event_json_bytes=raw_event_json_bytes,
+                task_id_bytes=task_id_bytes,
+                event_type_bytes=event_type_bytes,
+                logical_type_bytes=logical_type_bytes,
+            )
+        return self._python_build_pending_event(
+            task_id, sequence, event, require_attempts_live, worker_claim,
+            user_id)
+
+    def _python_build_pending_event(
+        self,
+        task_id: str,
+        sequence: int,
+        event: Any,
+        require_attempts_live: list[str] | None = None,
+        worker_claim: dict | None = None,
+        user_id: int | None = None,
+    ) -> _PendingEvent:
         payload = {
             'task_id': task_id,
             'sequence': sequence,
@@ -382,6 +436,16 @@ class StorageEventBatcher:
     def _note_prefix_failure_locked(self, pending: _PendingEvent, error: BaseException) -> None:
         if pending.accepted_ordinal == 0:
             return
+        if _native is not None:
+            current = self._prefix_failure
+            selected = _native.select_earliest_failure(
+                None if current is None else current.as_tuple(),
+                _PrefixFailure.capture(
+                    pending.accepted_ordinal, error).as_tuple())
+            self._prefix_failure = (
+                None if selected is None
+                else _PrefixFailure.from_tuple(selected))
+            return
         if self._prefix_failure is None or pending.accepted_ordinal < self._prefix_failure.ordinal:
             self._prefix_failure = _PrefixFailure.capture(pending.accepted_ordinal, error)
 
@@ -487,25 +551,43 @@ class StorageEventBatcher:
             # Existing backlog is already coalesced. Keep FIFO items in the
             # deque when adding one would exceed the storage.v1 frame budget;
             # no pop/requeue operation can reorder a durability barrier.
-            while self._pending and len(batch) < self._max_batch:
-                candidate = self._pending[0]
-                candidate_cost = cost(candidate)
-                if (
-                    candidate.payload is not None
-                    and batch
-                    and (batch_bytes + candidate.wire_bytes > self._max_batch_bytes
-                         or (composition is not None and composition_bytes + candidate_cost
-                             > composition.composition_byte_capacity))
-                ):
-                    break
-                self._pending.popleft()
-                self._queued_bytes = max(
-                    0, self._queued_bytes - candidate.retained_bytes)
-                batch.append(candidate)
-                batch_bytes += candidate.wire_bytes
-                composition_bytes += candidate_cost
-                if barrier_only or candidate.payload is None:
-                    break
+            if _native is not None:
+                composition_capacity = (
+                    composition.composition_byte_capacity
+                    if composition is not None else None)
+                estimate = (composition.estimate
+                            if composition is not None else None)
+                selected, batch_bytes, composition_bytes = (
+                    _native.plan_event_batch(
+                        list(self._pending), self._max_batch,
+                        self._max_batch_bytes, composition_capacity, estimate))
+                for _ in range(selected):
+                    candidate = self._pending.popleft()
+                    self._queued_bytes = max(
+                        0, self._queued_bytes - candidate.retained_bytes)
+                    batch.append(candidate)
+                    if candidate.payload is None:
+                        break
+            else:
+                while self._pending and len(batch) < self._max_batch:
+                    candidate = self._pending[0]
+                    candidate_cost = cost(candidate)
+                    if (
+                        candidate.payload is not None
+                        and batch
+                        and (batch_bytes + candidate.wire_bytes > self._max_batch_bytes
+                             or (composition is not None and composition_bytes + candidate_cost
+                                 > composition.composition_byte_capacity))
+                    ):
+                        break
+                    self._pending.popleft()
+                    self._queued_bytes = max(
+                        0, self._queued_bytes - candidate.retained_bytes)
+                    batch.append(candidate)
+                    batch_bytes += candidate.wire_bytes
+                    composition_bytes += candidate_cost
+                    if barrier_only or candidate.payload is None:
+                        break
 
             # One millisecond catches near-simultaneous producers without
             # charging a sparse stream a fixed 5 ms before every durable
@@ -605,27 +687,44 @@ class StorageEventBatcher:
                             'event.append_batch',
                             floor_seconds=max(2.0, self._max_window_s + 1.0)),
                     )
-                    results = response.get('results') or []
-                    if len(results) != len(storage_batch):
-                        raise StorageError(
-                            'database_protocol_error',
-                            'Storage event batch response length mismatch')
-                    for pending, result in zip(storage_batch, results):
-                        pending.result = result
-                        if isinstance(result, dict) and result.get('rejected') == 'attempt_not_live':
+                    if _native is not None:
+                        (status, message, results, inserted,
+                         deduplicated, stale) = (
+                            _native.classify_event_batch_response(
+                                response, len(storage_batch)))
+                        if status == 'error':
+                            raise StorageError(
+                                'database_protocol_error', message)
+                        for pending, result in zip(storage_batch, results):
+                            pending.result = result
+                        for index in stale:
+                            pending = storage_batch[index]
                             # Preserve the individual business result and all
                             # sibling ACKs. This accepted event was not stored;
                             # a later prefix barrier cannot promise it durable.
                             with self._condition:
                                 self._note_prefix_failure_locked(pending, StorageError(
-                                    'database_conflict', 'Storage event attempt is not live'))
+                                    'database_conflict',
+                                    'Storage event attempt is not live'))
+                    else:
+                        results = response.get('results') or []
+                        if len(results) != len(storage_batch):
+                            raise StorageError(
+                                'database_protocol_error',
+                                'Storage event batch response length mismatch')
+                        for pending, result in zip(storage_batch, results):
+                            pending.result = result
+                            if isinstance(result, dict) and result.get('rejected') == 'attempt_not_live':
+                                with self._condition:
+                                    self._note_prefix_failure_locked(pending, StorageError(
+                                        'database_conflict', 'Storage event attempt is not live'))
+                        inserted = int(response.get('inserted') or 0)
+                        deduplicated = int(response.get('deduplicated') or 0)
                     completed_at = time.monotonic()
                     with self._metrics_lock:
                         self._metrics['batches'] += 1
-                        self._metrics['inserted'] += int(
-                            response.get('inserted') or 0)
-                        self._metrics['deduplicated'] += int(
-                            response.get('deduplicated') or 0)
+                        self._metrics['inserted'] += inserted
+                        self._metrics['deduplicated'] += deduplicated
                         self._persist_lags_ms.extend(
                             (completed_at - pending.enqueued_at) * 1000
                             for pending in storage_batch)
@@ -659,7 +758,16 @@ class StorageEventBatcher:
                     if pending.payload is None:
                         with self._condition:
                             failure = self._prefix_failure
-                            if failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
+                            if _native is not None:
+                                selected = _native.barrier_failure(
+                                    None if failure is None
+                                    else failure.as_tuple(),
+                                    pending.barrier_prefix_ordinal)
+                                if selected is not None:
+                                    pending.error = (
+                                        _PrefixFailure.from_tuple(
+                                            selected).error())
+                            elif failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
                                 pending.error = failure.error()
                     _release_pending_payload(pending)
                     pending.done.set()
@@ -687,9 +795,16 @@ class StorageEventBatcher:
             _release_pending_payload(pending)
             if is_barrier:
                 failure = self._prefix_failure
-                pending.error = (failure.error() if failure is not None
-                    and failure.ordinal <= pending.barrier_prefix_ordinal
-                    else _PrefixFailure.capture(0, error).error())
+                selected = (_native.barrier_failure(
+                    None if failure is None else failure.as_tuple(),
+                    pending.barrier_prefix_ordinal)
+                    if _native is not None else None)
+                if selected is not None:
+                    pending.error = _PrefixFailure.from_tuple(selected).error()
+                elif _native is None and failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
+                    pending.error = failure.error()
+                else:
+                    pending.error = _PrefixFailure.capture(0, error).error()
             else:
                 pending.error = error
             pending.done.set()

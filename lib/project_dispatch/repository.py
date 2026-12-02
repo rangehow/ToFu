@@ -10,7 +10,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,6 +25,7 @@ from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
 from lib.agent_core.storage_errors import StorageError
 from lib.utils import sha256_holding_gil
+from . import _rust_bridge
 
 CONTRACT = json.loads((Path(__file__).resolve().parents[2] /
                        'contracts/project_dispatch_v1.schema.json').read_text())
@@ -76,42 +76,20 @@ def decision_read(key, read):
 
 
 def _continuation_gap(previous, predecessor, successor, *, recipient, turn_id, attempt_id, task_id):
-    """The first missing piece of continuation evidence with its remedy, or ``''``.
-
-    A continuation advances only from the exact settled predecessor the
-    association names to an attempt of the continued Turn that no other
-    execution's task holds.
-    """
-    reread = ' Read get_conversation_status and pin the Worker\'s latest settled Turn.'
-    if not isinstance(predecessor, Mapping) or predecessor.get('attemptId') != previous['attemptId']:
-        return f"predecessor attempt {previous['attemptId']} was not found." + reread
-    if (predecessor.get('turnId'), predecessor.get('conversationId')) != (previous['turnId'], recipient):
-        return (f"predecessor attempt {previous['attemptId']} belongs to Turn {predecessor.get('turnId')} "
-                f"of {predecessor.get('conversationId')}, not to the association's Turn "
-                f"{previous['turnId']} of {recipient}." + reread)
-    if predecessor.get('status') in ('pending', 'running'):
-        return (f"predecessor attempt {previous['attemptId']} is still {predecessor.get('status')}; "
-                'a continuation starts only from a settled attempt. Wait until it settles; '
-                'send_project_message reaches a running Worker.')
-    if (not isinstance(successor, Mapping) or successor.get('attemptId') != attempt_id
-            or successor.get('turnId') != turn_id or successor.get('conversationId') != recipient):
-        return f'successor attempt {attempt_id} is not an attempt of Turn {turn_id} in {recipient}.' + reread
-    successor_task = successor.get('taskId')
-    # Start claiming and durable-worker binding both precede association
-    # advancement. Neither reserves a different execution's task.
-    start_claim = '@dispatching:' + attempt_id
-    claimed = isinstance(successor_task, str) and (
-        successor_task == start_claim or successor_task.startswith(start_claim + ':'))
-    worker_bound = successor_task == 'conversation-attempt:' + attempt_id
-    if (successor_task not in ('', task_id, predecessor.get('taskId'))
-            and not claimed and not worker_bound):
-        return (f'successor attempt {attempt_id} is bound to task {successor_task!r}, not to this '
-                f'execution ({task_id}); only an unbound attempt, its own start claim or its own '
-                'durable-worker binding continues it.' + reread)
-    if (previous.get('taskId') or task_id) != task_id:
-        return (f"the pinned association names task {previous.get('taskId')}, but the assignment "
-                f'continues task {task_id}.' + reread)
-    return ''
+    """The first missing piece of continuation evidence with its remedy, or ``''``."""
+    return _rust_bridge.call(
+        'pd_repo_continuation_gap',
+        {
+            'previous': previous,
+            'predecessor': dict(predecessor) if isinstance(predecessor, Mapping) else None,
+            'successor': dict(successor) if isinstance(successor, Mapping) else None,
+            'recipient': recipient,
+            'turn_id': turn_id,
+            'attempt_id': attempt_id,
+            'task_id': task_id,
+        },
+        sanitize=True,
+    )
 
 
 class ProjectDispatchError(ValueError):
@@ -261,16 +239,29 @@ def _members(definition):
 def _member_digests(row, *, decoded):
     """Canonical digest per member, or None when the row is not exact JSON."""
     digests = {}
+    if decoded:
+        try:
+            import orjson as _orjson
+        except ImportError:
+            _orjson = None
+    else:
+        _orjson = None
     try:
         for name, member in row.items():
-            canonical = json.dumps(member, ensure_ascii=False, sort_keys=True,
-                                   separators=(',', ':'), allow_nan=False)
-            # Tuples and non-string keys encode like lists and string keys but
-            # validate differently; only a value equal to its decoded JSON is
-            # keyed. A row decoded from stored JSON is that value by construction.
-            if not isinstance(name, str) or not decoded and json.loads(canonical) != member:
+            if not isinstance(name, str):
                 return None
-            digests[name] = sha256_holding_gil(canonical.encode('utf-8')).digest()
+            if _orjson is not None:
+                canonical_bytes = _orjson.dumps(member, option=_orjson.OPT_SORT_KEYS)
+            else:
+                canonical = json.dumps(member, ensure_ascii=False, sort_keys=True,
+                                       separators=(',', ':'), allow_nan=False)
+                # Tuples and non-string keys encode like lists and string keys but
+                # validate differently; only a value equal to its decoded JSON is
+                # keyed. A row decoded from stored JSON is that value by construction.
+                if not decoded and json.loads(canonical) != member:
+                    return None
+                canonical_bytes = canonical.encode('utf-8')
+            digests[name] = sha256_holding_gil(canonical_bytes).digest()
     except (TypeError, ValueError, RecursionError):
         return None
     return digests
@@ -347,52 +338,29 @@ def _member_valid(definition, name, value, digest=None):
 
 
 def batch_requests(request):
-    """Validate/derive exact child requests, without reads, effects or authority.
-
-    The original objective/worker briefs remain in the manifest. Every worker
-    receives that objective in its immutable assignment brief; the existing
-    assignment schema still bounds the complete derived brief.
-    """
+    """Validate/derive exact child requests, without reads, effects or authority."""
     _validate_schema(request, 'batchRequest')
-    workers = request['workers']
-    recipients = [worker['recipientId'] for worker in workers]
-    if (len(recipients) != len(set(recipients))
-            or request['coordinatorId'] in recipients):
-        raise ProjectDispatchError('Batch requires distinct non-coordinator recipients')
-    if request['authorizationSource']['conversationId'] != request['coordinatorId']:
-        raise ProjectDispatchError('Authorization source must be in coordinator')
-    # An aggregate ceiling is optional; when the human declares one, every
-    # child must declare its share within it.
-    for cap in ('maxTokens', 'maxModelRequests'):
-        if cap in request['budget'] and (any(cap not in worker['budget'] for worker in workers)
-                or sum(worker['budget'][cap] for worker in workers) > request['budget'][cap]):
-            raise ProjectDispatchError('Batch child budgets exceed aggregate ' + cap)
-    if 'deadline' in request['budget'] and any(worker['budget'].get('deadline', float('inf')) > request['budget']['deadline']
-                                              for worker in workers):
-        raise ProjectDispatchError('Batch child deadline exceeds aggregate deadline')
-    common = {key: request[key] for key in ('projectPath', 'coordinatorId', 'authorizationSource')}
-    children = []
-    for worker in workers:
-        child = copy.deepcopy({**common, **worker})
-        child['brief'] = ('Original batch objective:\n' + request['objective']
-                          + '\n\nWorker responsibility:\n' + worker['brief'])
+    children = _rust_bridge.call('pd_repo_batch_requests_derive', {'request': request})
+    for child in children:
         _validate_schema(child, 'request')
         if child.get('profile') is not None:
             from .scope import validate_profile
             validate_profile(child)
-        children.append(child)
     return children
 
 
 def _batch_assignment_identity(batch_id, ordinal):
     """Domain-separated deterministic member IDs; never supplied by callers."""
-    return str(uuid.uuid5(uuid.UUID(batch_id), f'worker:{ordinal}'))
+    if not isinstance(batch_id, str):
+        raise ValueError('Invalid dispatch batch identity')
+    return _rust_bridge.call('pd_repo_batch_assignment_id', {'batch_id': batch_id, 'ordinal': int(ordinal)})
 
 
 def evidence_owner_matches(value, owner):
     """Owner-scoped ports may omit identity, but present evidence must be typed."""
-    return all(type(value[key]) is int and value[key] > 0 and value[key] == owner
-               for key in ('user_id', 'owner_user_id') if key in value)
+    return _rust_bridge.call(
+        'pd_repo_evidence_owner_matches', {'value': value, 'owner': owner}, sanitize=True
+    )
 
 
 def _positive_revision(value):
@@ -408,7 +376,7 @@ def _identifier(value):
 def _stop_key(owner, conversation_id):
     owner = require_user_id(owner, context='project dispatch Stop watermark')
     _identifier(conversation_id)
-    return f'{owner}:{hashlib.sha256(conversation_id.encode()).hexdigest()}'
+    return _rust_bridge.call('pd_repo_stop_key', {'owner': owner, 'conversation_id': conversation_id})
 
 
 def stopped_after(owner, conversation_id, created_at, *, client):
@@ -546,137 +514,48 @@ class ProjectDispatchRepository:
         if 'scopeChanges' in value:
             from .scope_changes import check_extension
             check_extension(self, value)
-        settlements = value.get('coordinatorSettlements', [])
-        budgets = value.get('requestBudgets', [])
-        if len({row['id'] for row in budgets}) != len(budgets):
-            raise ProjectDispatchError('Duplicate original request budget')
-        for row in budgets:
-            accounts = {account['taskId']: account for account in row['accounts']}
-            if len(accounts) != len(row['accounts']) or row['authorizationSource']['conversationId'] != row['coordinatorId']:
-                raise ProjectDispatchError('Invalid original request account identity')
-            if any(event['root_task_id'] not in accounts or event['account_nonce'] != accounts[event['root_task_id']]['nonce']
-                   for event in row['modelAttempts']):
-                raise ProjectDispatchError('Original request occurrence belongs to another account')
-            if len({(event['root_task_id'], event['attempt_ordinal']) for event in row['modelAttempts']}) != len(row['modelAttempts']):
-                raise ProjectDispatchError('Duplicate original request occurrence')
-        sources = {row['request'].get('delegation', {}).get('attemptId') for row in value['assignments']}
-        if (len({row['sourceAttemptId'] for row in settlements}) != len(settlements)
-                or any(row['sourceAttemptId'] not in sources for row in settlements)):
-            raise ProjectDispatchError('Coordinator settlement requires one exact retained request')
-        seen = set()
+        for batch in value.get('batches', []):
+            _validate_schema(batch, 'batch')
         for assignment in value['assignments']:
             if not isinstance(assignment, dict):
                 raise ProjectDispatchError('Invalid dispatch assignment')
-            _identifier(assignment.get('id'))
-            if assignment['id'] in seen:
-                raise ProjectDispatchError('Duplicate dispatch identity')
-            seen.add(assignment['id'])
-            # The complete record/assignment schema above already validates its
-            # nested request and model attempts. Keep the semantic checks below
-            # on every read without walking those same schemas a second time.
-
             if assignment['request'].get('profile') is not None:
                 from .scope import validate_profile
                 validate_profile(assignment['request'])
             tools = assignment.get('toolAttempts', [])
-            profile = assignment['request'].get('profile')
-            tool_limit = profile.get('maxToolCalls') if profile is not None else 0
-            if tool_limit is not None and len(tools) > tool_limit:
-                raise ProjectDispatchError('Dispatch tool-attempt capacity exceeded')
             if tools:
                 from .scope import granted_tools
+                profile = assignment['request'].get('profile')
                 granted = granted_tools(profile, assignment=assignment) if profile is not None else frozenset()
                 if any(item['tool_name'] not in granted for item in tools):
                     raise ProjectDispatchError('Dispatch tool occurrence exceeds its granted profile')
-            if len({(row['root_task_id'], row['tool_ordinal']) for row in tools}) != len(tools):
-                raise ProjectDispatchError('Duplicate dispatch tool occurrence')
-            grant = assignment.get('grant')
-            if (assignment['request']['projectPath'] != self.project
-                    or not isinstance(grant, dict) or grant.get('owner') != self.owner
-                    or type(grant.get('owner')) is not int
-                    or not isinstance(grant.get('subject'), str) or not grant['subject']
-                    or type(grant.get('revoked')) is not bool
-                    or type(grant.get('createdAt')) not in (int, float)
-                    or not math.isfinite(grant['createdAt'])
-                    or not isinstance(assignment.get('modelAttempts'), list)
-                    or 'execution' not in assignment or 'review' not in assignment):
-                raise ProjectDispatchError('Invalid dispatch grant/assignment')
-            _positive_revision(grant.get('revision'))
-
-            if 'bindingRevision' in grant:
-                _positive_revision(grant['bindingRevision'])
             _validate_schema(self._admission(assignment), 'admission')
-            attempts = assignment['modelAttempts']
-            model_limit = assignment['request']['budget'].get('maxModelRequests')
-            if model_limit is not None and len(attempts) > model_limit:
-                raise ProjectDispatchError('Dispatch model-attempt capacity exceeded')
-            occurrences = set()
-            for attempt in attempts:
-                occurrence = (attempt['root_task_id'], attempt['attempt_ordinal'])
-                if occurrence in occurrences:
-                    raise ProjectDispatchError('Duplicate model occurrence')
-                occurrences.add(occurrence)
-            execution = assignment['execution']
-            if execution is not None:
-                if (not isinstance(execution, dict)
-                        or not {'turnId', 'attemptId'} <= set(execution)
-                        or set(execution) - {'turnId', 'attemptId', 'taskId'}):
-                    raise ProjectDispatchError('Invalid dispatch execution association')
-                _identifier(execution['turnId'])
-                _identifier(execution['attemptId'])
-                if 'taskId' in execution:
-                    _identifier(execution['taskId'])
-            review = assignment['review']
-            if review is not None:
-                if (not isinstance(review, dict) or review.get('decision') not in
-                        ('accept', 'rework', 'reject') or not isinstance(review.get('note'), str)
-                        or len(review['note']) > 2048):
-                    raise ProjectDispatchError('Invalid dispatch review')
-                _positive_revision(review.get('resultRevision'))
-
-        self._check_batches(value, segmented=segmented)
-
-        from .dependencies import check_graph
-        check_graph(value['assignments'], max(len(value['assignments']), self.dependency_graph_limit)
-                    if segmented else self.dependency_graph_limit, selected=segmented)
+        _rust_bridge.call(
+            'pd_repo_check_record_semantics',
+            {
+                'value': value,
+                'project': self.project,
+                'owner': self.owner,
+                'binding': self.binding,
+                'segmented': bool(segmented),
+                'assignments_limit': LIMITS['assignmentsPerProject'],
+                'batches_limit': LIMITS['batchesPerProject'],
+                'dep_graph_limit': self.dependency_graph_limit,
+            },
+        )
 
     def _check_batches(self, value, *, segmented=False):
-        batches = value.get('batches', [])
-        if not segmented and len(batches) > LIMITS['batchesPerProject']:
-            raise ProjectDispatchError('Dispatch batch capacity reached; no evidence evicted')
-        rows = {row['id']: row for row in value['assignments']}
-        seen, members = set(), set()
-        for batch in batches:
+        for batch in value.get('batches', []):
             _validate_schema(batch, 'batch')
-            _identifier(batch['id'])
-            if batch['id'] in seen or batch['id'] in rows:
-                raise ProjectDispatchError('Duplicate dispatch batch identity')
-            seen.add(batch['id'])
-            try:
-                expected_ids = [_batch_assignment_identity(batch['id'], ordinal)
-                                for ordinal in range(len(batch['request']['workers']))]
-            except (ValueError, AttributeError) as exc:
-                raise ProjectDispatchError('Invalid dispatch batch identity') from exc
-            children = batch_requests(batch['request'])
-            if (batch['request']['projectPath'] != self.project
-                    or batch['assignmentIds'] != expected_ids
-                    or members.intersection(expected_ids)):
-                raise ProjectDispatchError('Batch member identities differ or are duplicated')
-            members.update(expected_ids)
-            authority = None
-            for identity, child in zip(expected_ids, children):
-                row = rows.get(identity)
-                if row is None or row['request'] != child:
-                    raise ProjectDispatchError('Batch child request differs or is dangling')
-                grant = row['grant']
-                _positive_revision(grant.get('bindingRevision'))
-                if grant.get('lifecycleVersion') != 1:
-                    raise ProjectDispatchError('Batch child lacks versioned authority')
-                current = {key: grant.get(key) for key in (
-                    'subject', 'tenant', 'owner', 'bindingRevision', 'createdAt', 'lifecycleVersion')}
-                if authority is not None and current != authority:
-                    raise ProjectDispatchError('Batch child granter/binding epoch differs')
-                authority = current
+        _rust_bridge.call(
+            'pd_repo_check_batches',
+            {
+                'value': value,
+                'project': self.project,
+                'segmented': bool(segmented),
+                'batches_limit': LIMITS['batchesPerProject'],
+            },
+        )
 
     def settle_ended_model_intents(self, assignment_id):
         """Close durable model intents whose physical request provably ended.
@@ -750,12 +629,11 @@ class ProjectDispatchRepository:
         from lib.conversations.restart_resume import RESUME_OPERATIONS, unknown_effects_to_review
         verdict = self.lane_tail_verdict(conversation_id, turn, interrupted_at=attempt.get('settledAt'))
         review = unknown_effects_to_review(turn)
-        options = [option for option in turn['settlement'].get('resumeOptions') or ()
-                   if isinstance(option, Mapping)]
-        option = next((option for option in options if option.get('operation') in RESUME_OPERATIONS), None)
-        return {'turn': turn, 'verdict': verdict, 'review': review,
-                'option': (copy.deepcopy(option)
-                           if option is not None and not verdict['supersededBy'] and not review else None)}
+        sel = _rust_bridge.call('pd_repo_select_restart_resume', {
+            'turn': dict(turn), 'verdict': verdict, 'has_review': bool(review),
+            'resume_operations': list(RESUME_OPERATIONS),
+        }, sanitize=True)
+        return {'turn': turn, 'verdict': verdict, 'review': review, 'option': sel['option']}
 
     def lane_tail_verdict(self, conversation_id, turn, *, interrupted_at=None):
         """The shared lane-tail verdict of one Turn, from this owner's Turn reads."""
@@ -886,27 +764,7 @@ class ProjectDispatchRepository:
         """Run ``update`` on a copy of ``original``; return the validated copy and result."""
         value = copy.deepcopy(original)
         result = update(value)
-
-        retained = original.get('batches', [])
-        if value.get('batches', [])[:len(retained)] != retained:
-            raise ProjectDispatchError('Batch manifest is immutable')
-        receipts = original.get('coordinatorSettlements', [])
-        updated = value.get('coordinatorSettlements', [])[:len(receipts)]
-        if len(updated) != len(receipts) or any(
-                new != old and (not old.get('stopReport') or 'reportTurnId' in old
-                                or 'reportTurnId' not in new
-                                or {k: v for k, v in new.items() if k != 'reportTurnId'} != old)
-                for old, new in zip(receipts, updated)):
-            raise ProjectDispatchError('Coordinator settlement is immutable')
-        for old in original.get('requestBudgets', []):
-            current = next((row for row in value.get('requestBudgets', []) if row['id'] == old['id']), None)
-            if current is None or any(current[key] != old[key] for key in old
-                                      if key not in ('accounts', 'modelAttempts', 'settledModelUsage', 'pendingDecision')):
-                raise ProjectDispatchError('Original request budget authority is immutable')
-            for account in old['accounts']:
-                actual = next((row for row in current['accounts'] if row['taskId'] == account['taskId']), None)
-                if actual is None or any(actual[key] != account[key] for key in account if key != 'toolCalls') or actual['toolCalls'] < account['toolCalls']:
-                    raise ProjectDispatchError('Original request account cannot be reset')
+        _rust_bridge.call('pd_repo_check_update_immutability', {'original': original, 'value': value})
         self._check_record(value, segmented=self.storage_version == 2)
         return value, copy.deepcopy(result)
 
@@ -940,37 +798,30 @@ class ProjectDispatchRepository:
             return metadata
         metadata = decision_read(('conversation', self.owner, conversation_id), read)
         settings = metadata.get('settings') if isinstance(metadata, Mapping) else None
-        if (not isinstance(settings, Mapping)
-                or normalize_project_path(settings.get('projectPath') or '') != self.project
-                or settings.get('archived') or settings.get('readOnly')
-                or metadata.get('archived') or metadata.get('readOnly')):
-            raise ProjectDispatchError('Conversation unavailable in owned project')
-        # Ownership is enforced by the owner-scoped getter; reject contradictory metadata too.
-        if not evidence_owner_matches(metadata, self.owner):
-            raise ProjectDispatchError('Conversation owner changed')
+        norm_proj = normalize_project_path(settings.get('projectPath') or '') if isinstance(settings, Mapping) else ''
+        _rust_bridge.call('pd_repo_check_conversation', {
+            'metadata': dict(metadata) if isinstance(metadata, Mapping) else None,
+            'normalized_project_path': norm_proj, 'expected_project': self.project,
+            'owner_matches': bool(evidence_owner_matches(metadata, self.owner)),
+        }, sanitize=True)
         return settings
 
     def validate_binding(self, coordinator_id, expected_revision=None):
         """Return current typed binding epoch; retained authority must pin it."""
         binding = decision_read(('binding', self.owner, self.project),
                                 lambda: self.binding_repository.read(self.project))
-        if (not isinstance(binding, Mapping) or binding.get('projectPath') != self.project
-                or binding.get('conversationId') != coordinator_id
-                or binding.get('availability') != 'available'
-                or type(binding.get('revision')) is not int or binding['revision'] < 1
-                or expected_revision is not None and (
-                    type(expected_revision) is not int or expected_revision != binding['revision'])):
-            raise ProjectDispatchError('Current coordination binding epoch does not authorize dispatch')
-        return binding['revision']
+        return _rust_bridge.call('pd_repo_check_binding', {
+            'binding': dict(binding) if isinstance(binding, Mapping) else None,
+            'project': self.project, 'coordinator_id': coordinator_id,
+            'expected_revision': expected_revision,
+        }, sanitize=True)
 
     def _live_request(self, request, *, check_deadline=True, value=None, admitted=False):
         """The live source/owner/binding gate; ``admitted`` marks the request of an existing grant."""
-        if request['projectPath'] != self.project:
-            raise ProjectDispatchError('Dispatch project must match canonical project exactly')
-        if request['coordinatorId'] == request['recipientId'] and request.get('profile', {}).get('mode') != 'coordinator':
-            raise ProjectDispatchError('Coordinator and recipient must be distinct')
-        if check_deadline and request['budget'].get('deadline') is not None and request['budget']['deadline'] <= self.clock():
-            raise ProjectDispatchError('Dispatch grant expired')
+        _rust_bridge.call('pd_repo_check_live_request', {
+            'request': request, 'project': self.project,
+            'check_deadline': bool(check_deadline), 'now': float(self.clock()),
+        }, sanitize=True)
         self._conversation(request['coordinatorId'])
         self._conversation(request['recipientId'])
         binding_revision = self.validate_binding(request['coordinatorId'])
@@ -1005,17 +856,13 @@ class ProjectDispatchRepository:
             self._validate_answered_source(source, admitted=admitted)
             return
         turn = self.read_turn(source['conversationId'], source['turnId'])
-        if (not isinstance(turn, Mapping)
-                or turn.get('conversationId') != source['conversationId']
-                or turn.get('turnId') != source['turnId']
-                or type(turn.get('projectionRevision')) is not int
-                or turn['projectionRevision'] != source['projectionRevision']):
-            raise ProjectDispatchError('Authorization source changed or is not human')
-        if turn.get('actor') != 'human':
-            raise SyntheticSource('Authorization source changed or is not human')
-
-        if not evidence_owner_matches(turn, self.owner):
-            raise ProjectDispatchError('Authorization source owner changed')
+        chk = _rust_bridge.call('pd_repo_check_source_turn', {
+            'source': source, 'turn': dict(turn) if isinstance(turn, Mapping) else None,
+            'owner_matches': bool(isinstance(turn, Mapping) and evidence_owner_matches(turn, self.owner)),
+            'kind': 'human',
+        }, sanitize=True)
+        if not chk['ok']:
+            raise (SyntheticSource if chk['err_kind'] == 'synthetic' else ProjectDispatchError)(chk['message'])
         from lib.turn_initiation import require_human_turn
         try:
             require_human_turn(turn, user_id=self.owner)
@@ -1024,12 +871,13 @@ class ProjectDispatchRepository:
 
     def _validate_steered_source(self, source, *, admitted):
         turn = self.read_turn(source['conversationId'], source['turnId'], projection=not admitted)
-        if (not isinstance(turn, Mapping)
-                or turn.get('conversationId') != source['conversationId']
-                or turn.get('turnId') != source['turnId'] or turn.get('actor') != 'assistant'):
-            raise ProjectDispatchError('Authorization source changed or is not human')
-        if not evidence_owner_matches(turn, self.owner):
-            raise ProjectDispatchError('Authorization source owner changed')
+        chk = _rust_bridge.call('pd_repo_check_source_turn', {
+            'source': source, 'turn': dict(turn) if isinstance(turn, Mapping) else None,
+            'owner_matches': bool(isinstance(turn, Mapping) and evidence_owner_matches(turn, self.owner)),
+            'kind': 'steered',
+        }, sanitize=True)
+        if not chk['ok']:
+            raise ProjectDispatchError(chk['message'])
         if admitted:
             return
         from lib.turn_initiation import require_human_turn, steered_input_turn
@@ -1090,7 +938,10 @@ class ProjectDispatchRepository:
 
     def command_identity(self, command_id):
         _identifier(command_id)
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f'{NAMESPACE}:{self.key}:{command_id}'))
+        return _rust_bridge.call(
+            'pd_repo_command_identity',
+            {'namespace': NAMESPACE, 'repo_key': self.key, 'command_id': command_id},
+        )
 
     def find_command(self, command_id):
         """Read an exact scoped command; absence is not proof of no in-flight write."""
@@ -1101,7 +952,10 @@ class ProjectDispatchRepository:
     def batch_identity(self, command_id):
         """Batch commands have a separate domain from legacy single grants."""
         _identifier(command_id)
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f'{NAMESPACE}:batch:{self.key}:{command_id}'))
+        return _rust_bridge.call(
+            'pd_repo_batch_identity',
+            {'namespace': NAMESPACE, 'repo_key': self.key, 'command_id': command_id},
+        )
 
     def find_batch(self, command_id):
         """Read exact batch evidence; absence does not exclude an in-flight CAS."""
@@ -1138,22 +992,18 @@ class ProjectDispatchRepository:
         manifest = {'id': identity, 'request': request, 'assignmentIds': ids}
 
         def add(value):
-            old = next((row for row in value.get('batches', []) if row['id'] == identity), None)
-            if old is not None:
-                if old != manifest or any(
-                        any(self._find(value, member)['grant'].get(k) != v for k, v in granter.items())
-                        for member in old['assignmentIds']):
-                    raise ProjectDispatchError('Batch command identity reused with changed request/granter')
-                return old
-            if self.storage_version == 1 and len(value.get('batches', [])) >= LIMITS['batchesPerProject']:
-                raise ProjectDispatchError('Dispatch batch capacity reached; no evidence evicted')
-            if self.storage_version == 1 and len(value['assignments']) + len(children) > LIMITS['assignmentsPerProject']:
-                raise ProjectDispatchError('Dispatch assignment capacity reached; no evidence evicted')
-            if any(row['id'] in ids for row in value['assignments']):
-                raise ProjectDispatchError('Batch child identity already exists without manifest')
             created_at = self.clock()
-            if request['budget'].get('deadline') is not None and request['budget']['deadline'] <= created_at:
-                raise ProjectDispatchError('Dispatch batch expired')
+            pre = _rust_bridge.call('pd_repo_authorize_batch_precheck', {
+                'value': value, 'identity': identity, 'manifest': manifest,
+                'granter': granter, 'ids': ids, 'children_len': len(children),
+                'storage_version': self.storage_version,
+                'max_batches': LIMITS['batchesPerProject'],
+                'max_assignments': LIMITS['assignmentsPerProject'],
+                'deadline': request['budget'].get('deadline'),
+                'created_at': float(created_at),
+            }, sanitize=True)
+            if pre['replay']:
+                return pre['manifest']
             epoch, assignments = None, []
             for member, child in zip(ids, children):
                 revision = self._live_request(child)
@@ -1163,11 +1013,9 @@ class ProjectDispatchRepository:
                 predecessor = child.get('reworkOf')
                 if predecessor is not None:
                     prior = self._find(value, predecessor['assignmentId'])
-                    if (prior['grant']['tenant'] != principal.tenant_id
-                            or prior['grant']['revision'] != predecessor['grantRevision']
-                            or prior['review'] is None or prior['review']['decision'] != 'rework'
-                            or prior['review']['resultRevision'] != predecessor['resultRevision']):
-                        raise ProjectDispatchError('Rework requires the exact owned review/grant/result revision')
+                    _rust_bridge.call('pd_repo_check_rework_predecessor', {
+                        'prior': prior, 'predecessor': predecessor, 'tenant': principal.tenant_id,
+                    }, sanitize=True)
                 assignment = {'id': member, 'request': copy.deepcopy(child),
                               'grant': {**granter, 'bindingRevision': epoch, 'lifecycleVersion': 1,
                                         'revision': 1, 'revoked': False, 'createdAt': created_at},
@@ -1227,7 +1075,7 @@ class ProjectDispatchRepository:
         (``source_for_task(issued=True)``).
         """
         from .delegation import (source_for_task, policy_for_task, validate_delegation_policy,
-                                 issued_worker_policy, worker_profile)
+                                 allowed_worker_models, issued_worker_policy, worker_profile)
         from .continuation import original_delegation, original_granter, ensure_open
         # One admission decision: the checks repeated inside the grant CAS
         # observe the external authority read before it, so that read never
@@ -1238,14 +1086,17 @@ class ProjectDispatchRepository:
             original = self.find_command(command_id)
             recorded = original['request'] if original is not None else None
             issued = issued_worker_policy(self, task, recorded=recorded)
+            admitted_models = allowed_worker_models(
+                self, task, fallback=issued.model or '', recorded=recorded,
+                allow_tiers=not bool(request.get('reworkOf')))
             policy = policy_for_task(self, task, attempt)
             expected = original_delegation(task, policy, repository=self)
-            if (request.get('authorizationSource') != source or request.get('delegation') != expected
-                    or request.get('model') != issued.model
-                    or request.get('profile', {}).get('mode') != 'project'
-                    or request['profile']['tools'] != list(issued.tools)
-                    or request['profile'].get('mcpServers', []) != worker_profile(issued).get('mcpServers', [])):
-                raise PermissionError('Worker request differs from its issued Coordinator policy')
+            _rust_bridge.call('pd_repo_validate_coordinator_request', {
+                'request': request, 'source': source, 'expected_delegation': expected,
+                'admitted_models': list(admitted_models),
+                'issued_tools': list(issued.tools),
+                'issued_mcp_servers': list(worker_profile(issued).get('mcpServers', [])),
+            }, sanitize=True)
             _validate_schema(request, 'request')
             from .scope import validate_profile
             validate_profile(request)
@@ -1271,11 +1122,9 @@ class ProjectDispatchRepository:
             predecessor = request.get('reworkOf')
             if predecessor is not None:
                 old = self._find(value, predecessor['assignmentId'])
-                if (old['grant']['tenant'] != granter['tenant']
-                        or old['grant']['revision'] != predecessor['grantRevision']
-                        or old['review'] is None or old['review']['decision'] != 'rework'
-                        or old['review']['resultRevision'] != predecessor['resultRevision']):
-                    raise ProjectDispatchError('Rework requires the exact owned review/grant/result revision')
+                _rust_bridge.call('pd_repo_check_rework_predecessor', {
+                    'prior': old, 'predecessor': predecessor, 'tenant': granter['tenant'],
+                }, sanitize=True)
             if self.storage_version == 1 and len(value['assignments']) >= LIMITS['assignmentsPerProject']:
                 raise ProjectDispatchError('Dispatch assignment capacity reached; no evidence evicted')
             assignment = {'id': assignment_id, 'request': request,
@@ -1292,30 +1141,14 @@ class ProjectDispatchRepository:
                    for state in self.dependency_states(assignment, value=value)):
                 raise ProjectDispatchError('Dependency requires exact completed current prerequisite evidence')
             return assignment
-        selected = self._selection(assignments=[assignment_id] + [ref['assignmentId'] for ref in request.get('dependencies', [])])
-        if request.get('reworkOf'):
-            selected['assignments'].append(request['reworkOf']['assignmentId'])
-        delegation = request.get('delegation') or {}
-        budget = delegation.get('policy', {}).get('requestBudgetId')
-        if budget:
-            # Every grant of a request carries its first row's delegation (each
-            # was compared in this CAS), so that row stands for the cohort; its
-            # policy rows bring the budget and the source settlement.
-            selected['requestBudgets'].append(budget)
-            selected['firstOfBudgets'].append(budget)
-            selected['cohort'] = False
-            if request.get('profile', {}).get('mode') == 'coordinator':
-                # A wake's check re-derives the wake from the whole source
-                # cohort, as recover_coordinator derived it: from the first
-                # row alone it lists fewer Workers and never matches.
-                selected['sources'].append(delegation['attemptId'])
-        elif delegation:
-            selected['sources'].append(delegation['attemptId'])
-        wake = request.get('coordinatorWake')
-        pin = (wake or {}).get('predecessor')
-        fences = [('assignments', pin['assignmentId'])] if pin else []
-        if wake and budget:
-            fences.append(('requestBudgets', budget))
+        sel = _rust_bridge.call('pd_repo_authorize_request_selection', {
+            'assignment_id': assignment_id, 'request': request,
+        })
+        selected = self._selection(
+            assignments=sel['assignments'], budgets=sel['requestBudgets'],
+            first_of_budgets=sel['firstOfBudgets'], sources=sel['sources'], cohort=sel['cohort'],
+        )
+        fences = [tuple(f) for f in sel['fences']]
         return self._change(add, selected=selected, fence_documents=fences)
 
     def read(self, assignment_id):
@@ -1351,14 +1184,15 @@ class ProjectDispatchRepository:
             if document is None:
                 result[ident] = None
                 continue
-            envelope = document.get('value') or {}
-            record = envelope.get('record')
-            if (not isinstance(record, dict) or record.get('id') != ident
-                    or type(envelope.get('sequence')) is not int or envelope['sequence'] < 1
-                    or type(document.get('version')) is not int or document['version'] < 1):
-                raise StorageError('database_integrity', 'Dispatch assignment point read changed identity')
+            try:
+                parsed = _rust_bridge.call('pd_repo_validate_point_doc', {
+                    'ident': ident, 'document': document,
+                }, sanitize=True)
+            except ValueError as err:
+                raise StorageError('database_integrity', str(err)) from err
+            record = parsed['record']
             _validate_stored_row(record, 'assignment', ident, decoded=True)
-            result[ident] = (record, document['version'])
+            result[ident] = (record, parsed['version'])
         return result
 
     def assignment_version(self, assignment_id):
@@ -1448,10 +1282,10 @@ class ProjectDispatchRepository:
         return page(self, cursor)
 
     def _admission(self, assignment):
-        return {'version': 1, 'owner': self.owner, 'tenant': assignment['grant'].get('tenant'),
-                'projectPath': self.project, 'assignmentId': assignment['id'],
-                'revision': assignment['grant']['revision'],
-                'recipientId': assignment['request']['recipientId']}
+        return _rust_bridge.call(
+            'pd_repo_admission_dict',
+            {'owner': self.owner, 'project': self.project, 'assignment': assignment},
+        )
 
     def admission(self, assignment_id):
         admission = self._admission(self.read(assignment_id))
@@ -1509,12 +1343,11 @@ class ProjectDispatchRepository:
         if wake is None:
             return None
         pin = wake.get('predecessor')
+        turn_current = None
         if pin:
             prior = (self.read_point(pin['assignmentId']) if value is None
                      else self._find(value, pin['assignmentId']))
         else:
-            # A legacy pending wake has the Attempt pin but no document id.
-            # Recover the prior wake from this request's immutable admission order.
             source = request['delegation']['attemptId']
             if value is None:
                 value = self._load(self._selection(sources=[source]))[0]
@@ -1526,19 +1359,12 @@ class ProjectDispatchRepository:
                         and row['request']['delegation']['attemptId'] == source):
                     prior = row
             if prior is None:
-                # The original request Turn is not itself a dispatch document.
-                # Its durable current Attempt is the source pin when present.
                 turn = self.read_turn(request['coordinatorId'], request['delegation']['turnId'], projection=False)
-                current = (turn or {}).get('currentAttemptId')
-                if current and current != wake['previousAttemptId']:
-                    raise ProjectDispatchError('Coordinator wake source Attempt advanced')
-                return None
-        if (prior['grant']['revoked'] or pin and prior['grant']['revision'] != pin['grantRevision']
-                or (prior['execution'] or {}).get('attemptId') != wake['previousAttemptId']
-                or prior['request']['coordinatorId'] != request['coordinatorId']
-                or prior['request'].get('delegation') != request.get('delegation')):
-            raise ProjectDispatchError('Coordinator wake predecessor was withdrawn or advanced')
-        return prior['id']
+                turn_current = (turn or {}).get('currentAttemptId')
+        return _rust_bridge.call(
+            'pd_repo_check_wake_predecessor',
+            {'assignment': assignment, 'prior': prior, 'turn_current_attempt': turn_current},
+        )
 
     def validate(self, admission, *, value=None):
         """Own authority, plus prerequisite readiness while the Worker is unborn.
@@ -1624,22 +1450,23 @@ class ProjectDispatchRepository:
         predecessor = self.validate_wake_predecessor(row)
         def bind(value):
             assignment = self._find(value, assignment_id)
-            if assignment['execution'] is not None:
-                return existing(assignment)
-            if assignment['grant']['revoked']:
-                raise DispatchGrantRevoked(
-                    f'Grant revoked (assignment {assignment["id"]}, Coordinator conversation '
-                    f'{assignment["request"]["coordinatorId"]})')
-            if self._admission(assignment) != admission:
-                raise ProjectDispatchError('Admission tenant/recipient/revision mismatch')
-            if source is not None:
+            if assignment['execution'] is None and source is not None:
                 from .continuation import ensure_open
                 ensure_open(value, source)
-                newer = next((candidate for candidate in reversed(value['assignments'])
-                              if candidate['request'].get('coordinatorWake')
-                              and candidate['request']['delegation']['attemptId'] == source), None)
-                if newer is None or newer['id'] != assignment_id:
-                    raise ProjectDispatchError('Coordinator wake was superseded before birth')
+            try:
+                chk = _rust_bridge.call('pd_repo_check_bind_execution', {
+                    'assignment': assignment, 'admission': admission,
+                    'actual_admission': self._admission(assignment),
+                    'association': association, 'source': source,
+                    'all_assignments': value['assignments'] if source is not None else [],
+                }, sanitize=True)
+            except ProjectDispatchError as err:
+                msg = str(err)
+                if msg.startswith('REVOKED:'):
+                    raise DispatchGrantRevoked(msg[len('REVOKED:'):]) from err
+                raise
+            if chk['existing']:
+                return assignment
             if predecessor is not None:
                 self.validate_wake_predecessor(assignment, value=value)
             assignment['execution'] = association
@@ -1742,7 +1569,6 @@ class ProjectDispatchRepository:
 
     def request_publication(self, assignment_id, *, principal, expected_revision, result_revision, expected_checkpoint_sha):
         """A separate explicit human command; review alone cannot publish."""
-
         _identifier(expected_checkpoint_sha)
         _positive_revision(expected_revision)
         _positive_revision(result_revision)
@@ -1752,24 +1578,20 @@ class ProjectDispatchRepository:
                     or principal.owner_user_id != self.owner or principal.tenant_id != row['grant']['tenant']):
                 raise PermissionError('Publication requires the owning human and tenant')
             principal.require_scope('chat')
-            if (row['request'].get('profile', {}).get('mode') != 'files'
-                    or row['grant']['revoked'] or row['grant']['revision'] != expected_revision
-                    or row['execution'] is None or row['review'] != {
-                        'decision': 'accept', 'note': (row['review'] or {}).get('note', ''),
-                        'resultRevision': result_revision}):
-                raise ProjectDispatchError('Publication requires an accepted exact completed file-task result')
             self.validate_own(self._admission(row), value=value)
-            old = row.get('publication')
-            if old is not None:
-                if (old['resultRevision'] != result_revision or old['grantRevision'] != expected_revision
-
-                        or old['checkpointSha'] != expected_checkpoint_sha
-                        or old['subject'] != principal.subject_id):
-                    raise ProjectDispatchError('Publication authorization is immutable')
-                return row
-            row['publication'] = {'resultRevision': result_revision, 'grantRevision': expected_revision,
-                                  'checkpointSha': expected_checkpoint_sha,
-                                  'subject': principal.subject_id, 'requestedAt': self.clock()}
+            updated = _rust_bridge.call(
+                'pd_repo_request_publication_apply',
+                {
+                    'assignment': row,
+                    'expected_revision': expected_revision,
+                    'result_revision': result_revision,
+                    'expected_checkpoint_sha': expected_checkpoint_sha,
+                    'subject_id': principal.subject_id,
+                    'now': float(self.clock()),
+                },
+            )
+            row.clear()
+            row.update(updated)
             return row
         return self._change(publish, selected=self._assignment_selection(assignment_id))
 
@@ -1778,97 +1600,75 @@ class ProjectDispatchRepository:
         try:
             row = self.validate(binding)
         except DispatchGrantRevoked:
-            # Also raised for a Stop or a lapsed owner delegation; only the
-            # recorded revocation is final.
             if self.read_point(binding['assignmentId'])['grant']['revoked']:
                 raise PublicationClosed('cancelled', binding['assignmentId']) from None
             raise
-        decision = (row.get('review') or {}).get('decision')
-        if decision in ('reject', 'rework'):
-            raise PublicationClosed(decision + 'ed', row['id'])
-        publication = row.get('publication')
-        if (row['request'].get('profile', {}).get('mode') not in ('files', 'project') or publication is None
-                or publication['grantRevision'] != binding['revision'] or row['review'] is None
-                or row['review']['decision'] != 'accept'
-                or row['review']['resultRevision'] != publication['resultRevision']):
-            raise PublicationAwaitsReview('Project publication requires explicit human authorization')
-        if row['request'].get('profile', {}).get('mode') == 'project' and (
-                row['review'].get('actor') != 'coordinator' or publication['subject'] !=
-                'coordinator:' + row['request']['delegation']['taskId']):
-            raise PublicationAwaitsReview('Project worker publication requires its source Coordinator review')
-        # A missing model usage receipt is a recorded lower bound and must not
-        # block delivery; an in-flight model call still means the result may change.
         if any(attempt['phase'] == 'dispatch_intent' for attempt in row['modelAttempts']):
             if self.settle_ended_model_intents(row['id']):
                 row = self.validate(binding)
-        blocking = next((attempt for attempt in row['modelAttempts']
-                         if attempt['phase'] == 'dispatch_intent'), None)
-        if blocking is not None:
-            raise ProjectDispatchError(
-                'In-flight paid execution cannot publish: model attempt %s#%d (task %s) phase=%s'
-                % (blocking['root_task_id'], blocking['attempt_ordinal'],
-                   blocking['attempt_task_id'], blocking['phase']))
-        from .accounting import tool_operation_id, unsettled_tool_effect
-        blocking = next((attempt for attempt in row.get('toolAttempts', [])
-                         if unsettled_tool_effect(attempt, CONTRACT['terminalToolPhases'])), None)
-        if blocking is not None:
-            raise ProjectDispatchError(
-                'Unconfirmed tool execution cannot publish: tool attempt %s#%d %s %s phase=%s '
-                'operation_id=%s; the Worker settles it by verifying the effect and calling '
-                'inspect_tool_effect, or by continuing its Turn'
-                % (blocking['root_task_id'], blocking['tool_ordinal'], blocking['tool_name'],
-                   blocking['tool_call_id'], blocking['phase'], tool_operation_id(blocking)))
+        from .accounting import unsettled_tool_effect
+        blocking_tool = next((attempt for attempt in row.get('toolAttempts', [])
+                              if unsettled_tool_effect(attempt, CONTRACT['terminalToolPhases'])), None)
         execution = row['execution']
-        if execution is None:
-            raise ProjectDispatchError('Publication has no execution association')
-        if self.attempt_get is None:
-            from lib.turn_lifecycle import get_attempt
-            attempt = get_attempt(execution['attemptId'], user_id=self.owner)
-        else:
-            attempt = self.attempt_get(execution['attemptId'], user_id=self.owner)
-        turn = self.turn_get(row['request']['recipientId'], execution['turnId'], user_id=self.owner,
-                             include_projection=False)
-        if (not isinstance(attempt, Mapping) or not isinstance(turn, Mapping)
-                or attempt.get('attemptId') != execution['attemptId']
-                or attempt.get('turnId') != execution['turnId']
-                or attempt.get('conversationId') != row['request']['recipientId']
-                or self.workspace_task_id(row) != task_id or attempt.get('status') != 'completed'
-                or turn.get('turnId') != execution['turnId']
-
-                or turn.get('actor') != 'assistant'
-                or turn.get('conversationId') != row['request']['recipientId']
-                or type(turn.get('projectionRevision')) is not int
-                or not all(evidence_owner_matches(item, self.owner) for item in (turn, attempt))):
-            raise ProjectDispatchError('Publication execution/result identity changed')
-        if model_context_revision(turn) != publication['resultRevision']:
-            # Same execution, later projection (e.g. a late background-command
-            # completion). The pin stays fail-closed; the reviewer re-affirms.
-            raise PublicationResultChanged(
-                f'Publication result revision changed: accepted {publication["resultRevision"]}, '
-                f'current {model_context_revision(turn)}')
+        attempt = turn = model_ctx_rev = None
+        ws_task_id = ''
+        if execution is not None:
+            if self.attempt_get is None:
+                from lib.turn_lifecycle import get_attempt
+                attempt = get_attempt(execution['attemptId'], user_id=self.owner)
+            else:
+                attempt = self.attempt_get(execution['attemptId'], user_id=self.owner)
+            turn = self.turn_get(row['request']['recipientId'], execution['turnId'], user_id=self.owner,
+                                 include_projection=False)
+            ws_task_id = self.workspace_task_id(row)
+            if isinstance(turn, Mapping):
+                model_ctx_rev = model_context_revision(turn)
+        verdict = _rust_bridge.call(
+            'pd_repo_validate_publication_checks',
+            {
+                'row': row,
+                'binding_revision': binding['revision'],
+                'owner': self.owner,
+                'task_id': task_id,
+                'workspace_task_id': ws_task_id,
+                'attempt': dict(attempt) if isinstance(attempt, Mapping) else None,
+                'turn': dict(turn) if isinstance(turn, Mapping) else None,
+                'model_ctx_rev': model_ctx_rev,
+                'blocking_tool': blocking_tool,
+            },
+            sanitize=True,
+        )
+        if not verdict['ok']:
+            kind = verdict['errorKind']
+            if kind == 'publication_closed':
+                raise PublicationClosed(verdict['reason'], verdict['assignmentId'])
+            if kind == 'awaits_review':
+                raise PublicationAwaitsReview(verdict['message'])
+            if kind == 'result_changed':
+                raise PublicationResultChanged(verdict['message'])
+            raise ProjectDispatchError(verdict['message'])
         return row
 
     def record_review(self, assignment_id, decision, note, result_revision, expected_revision):
-        """Record an immutable review of a result revision, not delivery or completion.
-
-        expected_revision fences the grant revision; review does not modify it.
-        """
+        """Record an immutable review of a result revision, not delivery or completion."""
         _positive_revision(result_revision)
         _positive_revision(expected_revision)
-        if decision not in ('accept', 'rework', 'reject') or not isinstance(note, str) or len(note) > 2048:
+        if not isinstance(decision, str) or not isinstance(note, str):
             raise ProjectDispatchError('Invalid report review')
-        review = {'decision': decision, 'note': note, 'resultRevision': result_revision}
         def record(value):
             assignment = self._find(value, assignment_id)
-            if assignment['review'] is not None:
-                if assignment['review'] != review:
-                    raise ProjectDispatchError('Report review/result revision is immutable')
-                return assignment
-            if assignment['grant']['revision'] != expected_revision:
-                raise ProjectDispatchError('Grant revision changed')
-            if assignment['execution'] is None:
-                raise ProjectDispatchError('Review requires an execution association')
-            assignment['review'] = review
+            updated = _rust_bridge.call(
+                'pd_repo_record_review_apply',
+                {
+                    'assignment': assignment,
+                    'decision': decision,
+                    'note': note,
+                    'result_revision': result_revision,
+                    'expected_revision': expected_revision,
+                },
+            )
+            assignment.clear()
+            assignment.update(updated)
             return assignment
         return self._change(record, selected=self._assignment_selection(assignment_id))
 

@@ -1,0 +1,939 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en" data-currency="usd">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ToFu Studio — Your 24/7 Local AI Office &amp; Zero-Hallucination Research Studio</title>
+  <meta name="description" content="Unify ChatGPT, Claude, Gemini, and Kimi into one live 2D AI Virtual Office with hard-gated zero-hallucination paper writing, citation verification, bilingual PDF translation, Morph PPTX, and explainer video pipelines.">
+  <style>
+    :root {
+      --paper: #f7f2e8;
+      --paper-card: #fffdf8;
+      --paper-muted: #efe7d8;
+      --walnut: #231f1a;
+      --walnut-soft: #312b24;
+      --ink: #221d17;
+      --ink-secondary: #5c5347;
+      --ink-muted: #7c7163;
+      --accent: #8f5126;
+      --accent-hover: #74401c;
+      --brass: #d9a441;
+      --brass-soft: #f5e6c4;
+      --ok: #266b48;
+      --ok-bg: #e7f4ec;
+      --border: #dfd5c3;
+      --shadow: 0 18px 40px -24px rgba(34, 29, 23, 0.28);
+      --radius: 14px;
+      --radius-sm: 10px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Language switching */
+    html[data-lang="en"] .zh { display: none !important; }
+    html[data-lang="zh"] .en { display: none !important; }
+    html[data-currency="usd"] .cny { display: none !important; }
+    html[data-currency="cny"] .usd { display: none !important; }
+
+    /* Nav */
+    .nav {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(247, 242, 232, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; min-height: 64px;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; font-size: 19px; letter-spacing: -0.02em; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px;
+      background: linear-gradient(135deg, #f5d5a0, #c5883e);
+      color: var(--walnut); display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 900; font-size: 15px; box-shadow: inset 0 -2px 0 rgba(34, 29, 23, 0.16);
+    }
+    .nav-links { display: flex; align-items: center; gap: 24px; font-size: 14px; color: var(--ink-secondary); font-weight: 500; }
+    .nav-links a:hover { color: var(--accent); }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+    .pill-switch {
+      display: inline-flex; border: 1px solid var(--border); border-radius: 999px;
+      background: var(--paper-card); padding: 2px; font-size: 12px; font-weight: 600;
+    }
+    .pill-switch button {
+      border: 0; background: transparent; color: var(--ink-secondary);
+      padding: 4px 10px; border-radius: 999px; cursor: pointer; font-weight: 600;
+    }
+    .pill-switch button.active { background: var(--walnut); color: #fff; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 20px; border-radius: var(--radius-sm); font-size: 14px; font-weight: 600;
+      border: 1px solid transparent; cursor: pointer; transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-dark { background: var(--walnut); color: #fff; }
+    .btn-dark:hover { background: var(--walnut-soft); }
+    .btn-ghost { background: var(--paper-card); color: var(--ink); border-color: var(--border); }
+    .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-sm { padding: 7px 14px; font-size: 13px; }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 60px;
+      background-image: radial-gradient(rgba(143, 81, 38, 0.11) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+    .hero-grid { display: grid; grid-template-columns: 1.06fr 0.94fr; gap: 40px; align-items: center; }
+    .preview-tabs {
+      display: flex; gap: 6px; padding: 10px 14px 0;
+      background: #1a1612; border-bottom: 1px solid #352d25; overflow-x: auto;
+    }
+    .preview-tab {
+      border: 0; border-bottom: 2px solid transparent; background: transparent;
+      color: #a99b87; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      padding: 6px 10px 9px; cursor: pointer; white-space: nowrap; transition: color 0.15s, border-color 0.15s;
+    }
+    .preview-tab:hover { color: #f6eedf; }
+    .preview-tab.active { color: var(--brass); border-bottom-color: var(--brass); }
+    .preview-pane { display: none; gap: 14px; }
+    .preview-pane.active { display: grid; }
+    .route-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 10px; background: #2c261f; border: 1px solid #41382e;
+      font-size: 12px;
+    }
+    .route-tier { font-family: var(--font-mono); font-size: 10.5px; color: var(--brass); font-weight: 700; }
+    .route-badge { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: #214030; color: #9be5bc; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: var(--brass-soft); color: var(--accent); border: 1px solid #e6cf9f;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 18px; font-size: clamp(32px, 4.4vw, 50px); line-height: 1.12;
+      letter-spacing: -0.03em; color: var(--walnut);
+    }
+    .hero-sub { font-size: 17px; color: var(--ink-secondary); margin: 0 0 28px; max-width: 560px; }
+    .hero-cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
+    .hero-proof { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: var(--ink-muted); }
+    .hero-proof span { display: inline-flex; align-items: center; gap: 6px; }
+
+    /* Live Studio Preview Card */
+    .preview-shell {
+      background: var(--walnut); color: #f7f0e2; border-radius: 18px;
+      border: 1px solid #443b31; box-shadow: var(--shadow); overflow: hidden;
+    }
+    .preview-hud {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 16px; background: #1a1612; border-bottom: 1px solid #352d25; font-size: 12px;
+    }
+    .hud-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: var(--brass); }
+    .hud-dot { width: 8px; height: 8px; border-radius: 50%; background: #46c07c; box-shadow: 0 0 8px #46c07c; }
+    .hud-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hud-chip {
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: #2f2820; color: #e8dcc8;
+    }
+    .hud-chip.ok { background: #214030; color: #9be5bc; }
+    .hud-chip.gold { background: #4c3b1c; color: #f6d38b; }
+    .preview-body { padding: 18px; display: grid; gap: 14px; }
+    .office-floor {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+      background: linear-gradient(180deg, #29231d, #211c17);
+      border: 1px solid #3a3228; border-radius: 12px; padding: 14px;
+    }
+    .desk {
+      background: #332c24; border: 1px solid #493f34; border-radius: 10px; padding: 10px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .desk-role { font-size: 11px; font-weight: 700; color: var(--brass); text-transform: uppercase; letter-spacing: 0.04em; }
+    .desk-task { font-size: 12px; color: #f3eadb; font-weight: 600; line-height: 1.35; }
+    .desk-meta { font-size: 11px; color: #b7aa97; }
+    .gate-strip {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      background: #1c1814; border: 1px solid #352d25; border-radius: 12px; padding: 12px;
+    }
+    .gate-item { font-family: var(--font-mono); font-size: 11.5px; color: #9be5bc; display: flex; align-items: center; gap: 6px; }
+
+    /* Sections */
+    section { padding: 64px 0; }
+    .section-alt { background: var(--paper-muted); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    .section-head { max-width: 720px; margin-bottom: 36px; }
+    .section-head h2 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -0.025em; color: var(--walnut); }
+    .section-head p { margin: 0; color: var(--ink-secondary); font-size: 16px; }
+
+    /* Feature Grid */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+    .card {
+      background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 24px; box-shadow: 0 6px 20px -16px rgba(34, 29, 23, 0.35);
+    }
+    .card-tag {
+      display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+      padding: 3px 9px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); margin-bottom: 12px;
+    }
+    .card h3 { margin: 0 0 10px; font-size: 19px; color: var(--walnut); }
+    .card p { margin: 0 0 14px; font-size: 14.5px; color: var(--ink-secondary); }
+    .card ul { margin: 0; padding-left: 18px; color: var(--ink-secondary); font-size: 14px; display: grid; gap: 6px; }
+
+    /* Comparison Table */
+    .table-wrap { overflow-x: auto; background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 640px; }
+    th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    thead th { background: #f2eadc; font-weight: 700; color: var(--walnut); }
+    tbody tr:last-child td { border-bottom: 0; }
+    .col-tofu { background: rgba(143, 81, 38, 0.06); font-weight: 600; color: var(--walnut); }
+    .check { color: var(--ok); font-weight: 800; }
+    .cross { color: #a15447; }
+
+    /* Pricing */
+    .pricing-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 32px; }
+    .pricing-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
+    .price-card {
+      background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 26px; display: flex; flex-direction: column; justify-content: space-between; gap: 20px;
+    }
+    .price-card.featured {
+      border: 2px solid var(--accent); box-shadow: var(--shadow); position: relative;
+    }
+    .price-badge {
+      position: absolute; top: -12px; right: 20px;
+      background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+      padding: 4px 10px; border-radius: 999px;
+    }
+    .price-tier { font-size: 14px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }
+    .price-amount { font-size: 36px; font-weight: 800; color: var(--walnut); letter-spacing: -0.03em; margin: 8px 0 4px; }
+    .price-amount small { font-size: 14px; font-weight: 500; color: var(--ink-muted); }
+    .price-note { font-size: 13px; color: var(--ink-secondary); margin: 0 0 16px; }
+    .price-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 13.5px; color: var(--ink-secondary); }
+    .price-list li::before { content: "✓ "; color: var(--ok); font-weight: 800; }
+    .addon-bar {
+      margin-top: 20px; background: var(--walnut); color: #f6eedf; border-radius: var(--radius);
+      padding: 20px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .addon-bar p { margin: 4px 0 0; color: #cbc0ae; font-size: 14px; }
+
+    /* Quickstart */
+    .code-box {
+      background: var(--walnut); color: #f6eedf; border-radius: var(--radius-sm);
+      padding: 16px 18px; font-family: var(--font-mono); font-size: 13px; overflow-x: auto;
+      border: 1px solid #3f372e;
+    }
+
+    /* Zero-Hallucination Proof Inspector */
+    .proof-shell {
+      border-radius: var(--radius-lg); border: 1px solid var(--border);
+      background: var(--paper-card); box-shadow: var(--shadow-card); overflow: hidden;
+    }
+    .proof-bar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, rgba(184, 134, 58, 0.08), transparent);
+    }
+    .proof-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .proof-pane { padding: 22px 24px; font-size: 13.5px; line-height: 1.72; }
+    .proof-pane + .proof-pane { border-left: 1px solid var(--border); background: #fffdf9; }
+    .proof-label {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+      border-radius: 999px; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .proof-label.bad { background: rgba(166, 52, 46, 0.12); color: #9a2f2a; }
+    .proof-label.good { background: rgba(45, 114, 79, 0.12); color: var(--sage); }
+    .mark-bad {
+      background: rgba(166, 52, 46, 0.14); color: #8c2620;
+      border-bottom: 2px wavy #b83b34; padding: 1px 4px; border-radius: 4px;
+    }
+    .mark-good {
+      background: rgba(45, 114, 79, 0.12); color: #1d5a3b;
+      border-bottom: 2px solid var(--sage); padding: 1px 4px; border-radius: 4px;
+    }
+    .proof-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .proof-chip {
+      font-family: var(--font-mono); font-size: 11px; padding: 4px 8px;
+      border-radius: 6px; border: 1px solid var(--border); background: var(--paper-alt);
+      color: var(--ink-secondary);
+    }
+    .proof-chip.ok { border-color: rgba(45, 114, 79, 0.35); background: rgba(45, 114, 79, 0.08); color: var(--sage); }
+    .proof-chip.fail { border-color: rgba(166, 52, 46, 0.35); background: rgba(166, 52, 46, 0.08); color: #9a2f2a; }
+
+    /* Interactive Lab Quote & ROI Estimator */
+    .lab-calc {
+      margin-top: 22px; background: var(--paper-card); border: 1px solid rgba(184, 134, 58, 0.48);
+      border-radius: var(--radius-lg); padding: 24px 26px; box-shadow: var(--shadow-card);
+      display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 24px; align-items: center;
+    }
+    .lab-calc-controls { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 14px; }
+    .calc-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .calc-label { font-size: 12px; font-weight: 700; color: var(--ink-muted); margin-right: 4px; }
+    .calc-pill {
+      border: 1px solid var(--border); background: var(--paper-alt); color: var(--ink-secondary);
+      border-radius: 999px; padding: 5px 12px; font-family: var(--font-mono); font-size: 12px;
+      cursor: pointer; font-weight: 600;
+    }
+    .calc-pill.active { background: var(--walnut); color: #f6eedf; border-color: var(--walnut); }
+    .lab-calc-out {
+      background: var(--walnut); color: #f6eedf; border-radius: var(--radius-md);
+      padding: 20px 22px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .lab-calc-total { font-size: 32px; font-weight: 800; letter-spacing: -0.03em; color: var(--brass-bright); font-variant-numeric: tabular-nums; }
+    .lab-calc-meta { font-size: 12.5px; color: #cfc3b2; }
+    .lab-calc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+
+    /* FAQ */
+    .faq-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .faq-item { background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 18px 20px; }
+    .faq-item h4 { margin: 0 0 8px; font-size: 15px; color: var(--walnut); }
+    .faq-item p { margin: 0; font-size: 13.5px; color: var(--ink-secondary); }
+
+    footer { padding: 36px 0 56px; border-top: 1px solid var(--border); color: var(--ink-muted); font-size: 13px; }
+    .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; align-items: center; }
+
+    @media (max-width: 900px) {
+      .hero-grid, .pricing-grid, .grid-2, .faq-grid, .proof-grid, .lab-calc { grid-template-columns: 1fr; }
+      .proof-pane + .proof-pane { border-left: none; border-top: 1px solid var(--border); }
+      .nav-links { display: none; }
+      .office-floor { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a href="#" class="brand">
+        <span class="brand-mark">T</span>
+        <span>ToFu Studio</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#engines"><span class="en">Capabilities</span><span class="zh">核心能力</span></a>
+        <a href="#compare"><span class="en">Why ToFu</span><span class="zh">为什么选 ToFu</span></a>
+        <a href="#pricing"><span class="en">Pricing</span><span class="zh">价格方案</span></a>
+        <a href="#quickstart"><span class="en">Download</span><span class="zh">快速开始</span></a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <div class="nav-actions">
+        <div class="pill-switch" role="group" aria-label="Language">
+          <button type="button" id="langEn" class="active">EN</button>
+          <button type="button" id="langZh">中文</button>
+        </div>
+        <a class="btn btn-primary btn-sm" href="#pricing">
+          <span class="en">Get Pro</span><span class="zh">升级 Pro</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="en">Local-First AI Studio · Open Core + Commercial Pro &amp; Lab</span>
+            <span class="zh">本地优先 AI 工作室 · Open Core + 个人 Pro 与课题组私有版</span>
+          </div>
+          <h1>
+            <span class="en">Your 24/7 Local AI Office &amp; Zero-Hallucination Research Studio.</span>
+            <span class="zh">你的 24 小时本地 AI 办公室，与零幻觉科研交付工坊。</span>
+          </h1>
+          <p class="hero-sub">
+            <span class="en">Turn your computer and every AI subscription you already pay for into a live 2D virtual office commanded from WeChat, Feishu, or desktop — powered by hard-gated pipelines for CCF-A papers, verified citations, bilingual PDFs, Morph PPTX, and explainer videos.</span>
+            <span class="zh">把你的电脑和已付费的 ChatGPT / Claude / Gemini / Kimi 订阅合体成一家 24 小时替你干活的 2D 虚拟公司：微信/飞书随时下指令，内置硬门禁顶会论文精修、真引文核查、双栏 PDF 精译、Morph PPT 与动画讲解视频流水线。</span>
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#quickstart">
+              <span class="en">Download Free Community</span><span class="zh">免费下载社区版</span>
+            </a>
+            <a class="btn btn-dark" href="#pricing">
+              <span class="en">View Pro &amp; Lab Pricing</span><span class="zh">查看 Pro 与课题组方案</span>
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/rangehow/ToFu" target="_blank" rel="noopener">
+              GitHub
+            </a>
+          </div>
+          <div class="hero-proof">
+            <span>✓ <span class="en">Zero invented numbers or citations</span><span class="zh">硬门禁杜绝编造数字与假引文</span></span>
+            <span>✓ <span class="en">100% local data sovereignty</span><span class="zh">未发表论文与数据 100% 留本地</span></span>
+            <span>✓ <span class="en">Offline Ed25519 licensing</span><span class="zh">离线 Ed25519 授权，断网可用</span></span>
+          </div>
+        </div>
+
+        <div class="preview-shell" aria-label="ToFu Studio Interactive Showcase">
+          <div class="preview-hud">
+            <span class="hud-brand"><span class="hud-dot"></span> ToFu Studio · Live</span>
+            <div class="hud-chips">
+              <span class="hud-chip gold"><span class="en">Rust Authority</span><span class="zh">Rust 原生内核</span></span>
+              <span class="hud-chip ok"><span class="en">Ed25519 Offline</span><span class="zh">离线授权</span></span>
+            </div>
+          </div>
+          <div class="preview-tabs" role="tablist">
+            <button type="button" class="preview-tab active" data-pane="office">01 · <span class="en">2D Office</span><span class="zh">虚拟办公室</span></button>
+            <button type="button" class="preview-tab" data-pane="paper">02 · <span class="en">Paper Gates</span><span class="zh">论文硬门禁</span></button>
+            <button type="button" class="preview-tab" data-pane="overflow">03 · <span class="en">Sub Overflow</span><span class="zh">订阅溢出</span></button>
+            <button type="button" class="preview-tab" data-pane="fabric">04 · <span class="en">Lab Cluster</span><span class="zh">多机织网</span></button>
+          </div>
+          <div class="preview-body">
+            <div class="preview-pane active" data-pane="office">
+              <div class="office-floor">
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Chief of Staff</span><span class="zh">总负责人</span></span>
+                  <span class="desk-task"><span class="en">Dispatched ACL paper audit from WeChat</span><span class="zh">已接收微信指令并拆解任务</span></span>
+                  <span class="desk-meta"><span class="en">Global Router · Always On</span><span class="zh">Global Router · 在线</span></span>
+                </div>
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Research Lead</span><span class="zh">科研工坊</span></span>
+                  <span class="desk-task"><span class="en">Stage 11: OpenAlex citation &amp; provenance check</span><span class="zh">第 11 阶段：真引文与数字溯源</span></span>
+                  <span class="desk-meta"><span class="en">Blind A/B Winner · 0 Errors</span><span class="zh">盲审胜出 · 0 编造</span></span>
+                </div>
+                <div class="desk">
+                  <span class="desk-role"><span class="en">Media Worker</span><span class="zh">演示工坊</span></span>
+                  <span class="desk-task"><span class="en">Exporting Morph PPTX + 3-min talk video</span><span class="zh">生成答辩 Morph PPT 与 3 分钟视频</span></span>
+                  <span class="desk-meta"><span class="en">Worktree Isolated · GPU Node</span><span class="zh">隔离工位 · 多机算力</span></span>
+                </div>
+              </div>
+              <div class="gate-strip">
+                <div class="gate-item">✓ deliver.provenance: 0 unsourced numbers</div>
+                <div class="gate-item">✓ deliver.references: 48/48 verified PIDs</div>
+                <div class="gate-item">✓ paper.compile-clean: 0 overfull boxes</div>
+                <div class="gate-item">✓ paper.blind-ab: 2/2 order win</div>
+              </div>
+            </div>
+
+            <div class="preview-pane" data-pane="paper">
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 02 · DOSSIER</div><strong><span class="en">Every metric traced to raw JSON/CSV spans</span><span class="zh">正文每个百分比与 p 值强绑定实验文件行号</span></strong></div>
+                <span class="route-badge">PASS</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 09 · LATEX CONFORMANCE</div><strong><span class="en">Pinned ACL 2026 kit · 0 overfull · 8/8 pages</span><span class="zh">官方年度模板字节级校验 · 0 溢框 · 页数合规</span></strong></div>
+                <span class="route-badge">PASS</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 10 · BLIND A/B JUDGE</div><strong><span class="en">Revision beats baseline in both presentation orders</span><span class="zh">双盲正反序评审均胜出才允许采纳</span></strong></div>
+                <span class="route-badge">2/2 WIN</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">STAGE 11 · OPENALEX / CROSSREF</div><strong><span class="en">48 citations verified · 0 retracted · 0 fabricated</span><span class="zh">48 篇引文真伪与作者顺序全量核验</span></strong></div>
+                <span class="route-badge">VERIFIED</span>
+              </div>
+            </div>
+
+            <div class="preview-pane" data-pane="overflow">
+              <div class="route-row">
+                <div><div class="route-tier">TIER 0 · PRIMARY SUBSCRIPTION</div><strong>ChatGPT Codex / Claude Max / Gemini / Kimi</strong></div>
+                <span class="route-badge">PRIMARY</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">TIER 1 · COMPANION API CREDITS</div><strong><span class="en">Automatic overflow to linked API bonus credits</span><span class="zh">主额度触顶自动无缝溢出至附赠 API 增金</span></strong></div>
+                <span class="route-badge">AUTO</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">TIER 2 · STANDALONE BYO</div><strong><span class="en">Zero token markup · keep 100% of API economics</span><span class="zh">自备 Key 兜底 · 零算力差价加价</span></strong></div>
+                <span class="route-badge">0% MARKUP</span>
+              </div>
+            </div>
+
+            <div class="preview-pane" data-pane="fabric">
+              <div class="route-row">
+                <div><div class="route-tier">HOME NODE · MACBOOK PRO</div><strong><span class="en">UI + Browser Extension + Local SQLite/TofuDB</span><span class="zh">桌面交互 + 真实登录态浏览器扩展 + 本地库</span></strong></div>
+                <span class="route-badge">ONLINE</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">LAB NODE · 8×GPU CLUSTER (SSH)</div><strong><span class="en">tofu://lab-gpu-01 · Air-gapped Ed25519 Lab License</span><span class="zh">tofu://lab-gpu-01 · 实验室离线授权内网运行</span></strong></div>
+                <span class="route-badge">VERIFIED</span>
+              </div>
+              <div class="route-row">
+                <div><div class="route-tier">BIDIRECTIONAL POLICY</div><strong>P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task</strong></div>
+                <span class="route-badge">ZERO-TRUST</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="engines" class="section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span class="en">Two engines in one local-first platform</span>
+            <span class="zh">双引擎合一：爆款级体验外衣 × 工业级交付内核</span>
+          </h2>
+          <p>
+            <span class="en">Chatbots stop at plausible text. ToFu combines an always-on virtual AI team with deterministic verification gates that refuse to ship unverified work.</span>
+            <span class="zh">普通聊天机器人只输出“看起来像真的”文字；ToFu 把 24 小时虚拟 AI 团队与硬校验交付门禁合二为一，未通过核验绝不放行。</span>
+          </p>
+        </div>
+
+        <div class="grid-2">
+          <article class="card">
+            <span class="card-tag"><span class="en">Growth &amp; Daily Command</span><span class="zh">高频入口 · 虚拟公司</span></span>
+            <h3><span class="en">Live 2D AI Virtual Office + WeChat / Feishu Command</span><span class="zh">2D 动画虚拟办公室 + 微信/飞书远程总管</span></h3>
+            <p><span class="en">See every active project lead, isolated worktree worker, open decision, and finished deliverable at a glance — and assign work from your phone while away from your desk.</span><span class="zh">一眼看清总负责人、各项目负责人、隔离工位员工的进度、待拍板事项与已完成交付物，出门也能直接在微信/飞书/QQ 派活。</span></p>
+            <ul>
+              <li><span class="en">Global Router → Project Leads → Isolated Git-worktree Workers + Watchdog</span><span class="zh">总负责人 → 项目负责人 → Git Worktree 隔离执行 + 自动故障巡检</span></li>
+              <li><span class="en">Chrome/Edge companion extension operates inside your real logged-in browser</span><span class="zh">浏览器扩展直连真实登录态标签页，突破登录墙与内网系统</span></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="card-tag"><span class="en">Flagship Revenue Engine</span><span class="zh">王牌变现 · 学术科研</span></span>
+            <h3><span class="en">Zero-Hallucination Academic Paper &amp; Research Studio</span><span class="zh">零幻觉顶会论文与科研实验工坊</span></h3>
+            <p><span class="en">An 11-stage checkpointed production pipeline built specifically for ACL, EMNLP, ICLR, NeurIPS, and ICML submissions — enforced by machine gates, not hopeful prompts.</span><span class="zh">专为 ACL / EMNLP / ICLR / NeurIPS / ICML 打造的 11 阶段断点续跑流水线，用代码级硬门禁而不是祈祷式 Prompt 保证质量。</span></p>
+            <ul>
+              <li><span class="en">Numeric provenance gate traces every figure, percentage, and p-value to source files</span><span class="zh">逐数字溯源门禁：正文每个百分比、均值、p 值必须回溯到真实实验文件</span></li>
+              <li><span class="en">PID-anchored OpenAlex/Crossref citation audit + official venue LaTeX conformance + blind A/B</span><span class="zh">OpenAlex/Crossref 真引文核查 + 官方年度 LaTeX 模板校验 + 双盲 A/B 审稿</span></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="card-tag"><span class="en">Verified Deliverables</span><span class="zh">一鱼多吃 · 专业成品</span></span>
+            <h3><span class="en">Bilingual PDF Relayout, Morph PPTX &amp; Explainer Videos</span><span class="zh">双栏保版式 PDF 精译、Morph PPT 与宣讲视频</span></h3>
+            <p><span class="en">Drop one paper or brief and ship publication-ready deliverables across every format without manual formatting or broken slide layouts.</span><span class="zh">拖入一篇 PDF 论文或一份研究资料，一站式产出可直接演示、分享和发表的全套专业交付物。</span></p>
+            <ul>
+              <li><span class="en">Column-preserving, length-aware PDF translation with Latin/CJK font fallback</span><span class="zh">双栏保版式、字号自适应 PDF 全文精译，告别错位和乱码</span></li>
+              <li><span class="en">Editable Morph-animated PPTX, Paper Podcasts, and narrated Motion explainer MP4s</span><span class="zh">可编辑 Morph 动效 PPTX、论文双人播客、配音字幕动画宣讲视频</span></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="card-tag"><span class="en">Zero Lock-In Leverage</span><span class="zh">省钱利器 · 算力织网</span></span>
+            <h3><span class="en">Multi-Subscription Overflow + Multi-Device Resource Fabric</span><span class="zh">多订阅额度自动溢出 + 多机算力织网</span></h3>
+            <p><span class="en">Stop paying for fragmented subscriptions that sit idle. Combine ChatGPT, Claude, Gemini, and Kimi with companion API credits and route work across your laptop, workstation, and lab GPUs.</span><span class="zh">把你已买的 ChatGPT / Claude / Gemini / Kimi 会员与附赠 API 增金合体路由，并将笔记本、台式机和实验室 GPU 服务器织成私有集群。</span></p>
+            <ul>
+              <li><span class="en">Deterministic tier routing: primary subscription → companion API credits → standalone BYO</span><span class="zh">确定性分层路由：主订阅优先 → 附赠 API 增金无缝溢出 → 自备 Key 兜底</span></li>
+              <li><span class="en">Bidirectional zero-trust multi-device pairing with `tofu://` distributed workspaces</span><span class="zh">双向零信任多机配对与 `tofu://` 跨机分布式工作空间</span></li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="proof">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span class="en">See the Zero-Hallucination Gate in action</span>
+            <span class="zh">亲眼看看：裸大模型草稿 vs ToFu 硬门禁核验成品</span>
+          </h2>
+          <p>
+            <span class="en">Every citation is resolved against OpenAlex/Crossref PIDs and every metric is traced to a real experiment artifact before export.</span>
+            <span class="zh">每一条引文必须通过 OpenAlex/Crossref 实名 DOI 校验，每一个实验数字必须回溯到真实日志，否则代码级门禁直接拒签。</span>
+          </p>
+        </div>
+
+        <div class="proof-shell">
+          <div class="proof-bar">
+            <strong style="font-size:13px; color:var(--walnut);">
+              <span class="en">Sample: NeurIPS / ACL Ablation &amp; Related Work Verification</span>
+              <span class="zh">实测样例：顶会论文消融实验与相关工作核验</span>
+            </strong>
+            <span style="font-family:var(--font-mono); font-size:11.5px; color:var(--ink-muted);">
+              SHA-256 · rcpt_9f41e8c2 · Ed25519 Local Gate
+            </span>
+          </div>
+          <div class="proof-grid">
+            <div class="proof-pane">
+              <span class="proof-label bad"><span class="en">✕ RAW LLM CHAT DRAFT (3 FATAL REJECTIONS)</span><span class="zh">✕ 裸大模型对话草稿（3 处致命拒稿雷区）</span></span>
+              <p>
+                <span class="en">Prior work by <span class="mark-bad">Zhang et al. (NeurIPS 2024, "Adaptive Sparse Routing")</span> showed that routing reduces latency. In our evaluation, ToFu improves exact match by <span class="mark-bad">+6.8% over baseline</span> while cutting cost by <span class="mark-bad">48.2%</span> across all benchmarks.</span>
+                <span class="zh">先前研究 <span class="mark-bad">Zhang et al. (NeurIPS 2024, "Adaptive Sparse Routing")</span> 指出动态路由可降低延迟。在我们的评测中，本方法在所有基准上将准确率提升 <span class="mark-bad">+6.8%</span>，同时节省 <span class="mark-bad">48.2%</span> 成本。</span>
+              </p>
+              <div class="proof-chips">
+                <span class="proof-chip fail">✕ Citation not found in OpenAlex / Crossref</span>
+                <span class="proof-chip fail">✕ "+6.8%" absent from eval logs</span>
+                <span class="proof-chip fail">✕ Overfull \hbox (+14.2pt) on page 6</span>
+              </div>
+            </div>
+            <div class="proof-pane">
+              <span class="proof-label good"><span class="en">✓ TOFU STUDIO GATE-VERIFIED (PUBLISH-READY)</span><span class="zh">✓ TOFU STUDIO 硬门禁核验成品（可直接投稿）</span></span>
+              <p>
+                <span class="en">Building on mixture-of-experts routing <span class="mark-good">(Fedus et al., JMLR 2022 · DOI:10.5555/3586589)</span>, our deterministic overflow improves pass@1 by <span class="mark-good">+4.1% (78.4 → 82.5, n=500)</span> and reduces median latency by <span class="mark-good">31.6%</span>.</span>
+                <span class="zh">基于专家路由工作 <span class="mark-good">(Fedus et al., JMLR 2022 · DOI:10.5555/3586589)</span>，我们的确定性溢出策略将 pass@1 提升 <span class="mark-good">+4.1%（78.4 → 82.5，n=500）</span>，并将中位延迟降低 <span class="mark-good">31.6%</span>。</span>
+              </p>
+              <div class="proof-chips">
+                <span class="proof-chip ok">✓ OpenAlex PID Verified</span>
+                <span class="proof-chip ok">✓ Traced: results/ablation.json#L42</span>
+                <span class="proof-chip ok">✓ Official LaTeX 0 overflow</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span class="en">Why serious builders &amp; researchers switch to ToFu Studio</span>
+            <span class="zh">为什么重度科研人与一人公司愿意为 ToFu 付费？</span>
+          </h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th><span class="en">Capability</span><span class="zh">核心维度</span></th>
+                <th><span class="en">Generic AI Chatbots</span><span class="zh">通用对话网页</span></th>
+                <th><span class="en">Coding CLIs</span><span class="zh">编程命令行工具</span></th>
+                <th class="col-tofu">ToFu Studio</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="en">Hard zero-hallucination citation &amp; number gates</span><span class="zh">代码级硬门禁：0 假引文 &amp; 0 编造数据</span></td>
+                <td class="cross">✕</td>
+                <td class="cross">✕</td>
+                <td class="col-tofu"><span class="check">✓</span> <span class="en">Built-in 11-stage gate</span><span class="zh">内置 11 阶段强校验</span></td>
+              </tr>
+              <tr>
+                <td><span class="en">Live 2D AI Office + WeChat / Feishu remote command</span><span class="zh">2D 虚拟办公室 + 微信 / 飞书随时遥控</span></td>
+                <td class="cross">✕</td>
+                <td class="cross">✕</td>
+                <td class="col-tofu"><span class="check">✓</span> <span class="en">Always-on Global Router</span><span class="zh">总负责人 + 多工位可视</span></td>
+              </tr>
+              <tr>
+                <td><span class="en">Unify ChatGPT + Claude + Gemini + Kimi subscriptions</span><span class="zh">聚合多家 AI 订阅与 API 增金自动溢出</span></td>
+                <td class="cross">✕ <span class="en">(vendor locked)</span><span class="zh">（单厂商锁定）</span></td>
+                <td class="cross">✕</td>
+                <td class="col-tofu"><span class="check">✓</span> <span class="en">Automatic overflow routing</span><span class="zh">全自动分层溢出路由</span></td>
+              </tr>
+              <tr>
+                <td><span class="en">Bilingual PDF relayout + Morph PPTX + Motion Video</span><span class="zh">双栏 PDF 精译 + Morph PPT + 动画视频</span></td>
+                <td class="cross"><span class="en">Fragmented plugins</span><span class="zh">零散半成品</span></td>
+                <td class="cross">✕</td>
+                <td class="col-tofu"><span class="check">✓</span> <span class="en">End-to-end verified recipes</span><span class="zh">端到端质检成品导出</span></td>
+              </tr>
+              <tr>
+                <td><span class="en">Air-gapped university lab / intranet GPU deployment</span><span class="zh">高校实验室 / 企业内网私有部署（断网可用）</span></td>
+                <td class="cross">✕ <span class="en">(cloud only)</span><span class="zh">（纯云端）</span></td>
+                <td class="cross"><span class="en">Single machine</span><span class="zh">仅单机</span></td>
+                <td class="col-tofu"><span class="check">✓</span> <span class="en">Offline Ed25519 + multi-node</span><span class="zh">离线授权 + 多机织网</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="pricing" class="section-alt">
+      <div class="container">
+        <div class="pricing-head">
+          <div class="section-head" style="margin-bottom: 0;">
+            <h2>
+              <span class="en">Simple, transparent pricing — keep 100% of your API margins</span>
+              <span class="zh">透明定价：用你自己的订阅和 Key，不为算力差价交智商税</span>
+            </h2>
+            <p>
+              <span class="en">Bring your own subscriptions/API keys on Pro, or add zero-config Credit Packs if you want 1-click setup.</span>
+              <span class="zh">Pro 版支持自带订阅/API Key（零算力加价）；怕折腾配置也可选购零门槛积分包，开机即用。</span>
+            </p>
+          </div>
+          <div class="pill-switch" role="group" aria-label="Currency">
+            <button type="button" id="curUsd" class="active">USD ($)</button>
+            <button type="button" id="curCny">CNY (¥)</button>
+          </div>
+        </div>
+
+        <div class="pricing-grid">
+          <div class="price-card">
+            <div>
+              <div class="price-tier"><span class="en">Community · Open Core</span><span class="zh">社区版 · Open Core</span></div>
+              <div class="price-amount">
+                <span class="usd">$0</span><span class="cny">¥0</span>
+                <small><span class="en">/ forever</span><span class="zh">/ 永久免费</span></small>
+              </div>
+              <p class="price-note"><span class="en">MIT-licensed core runtime, local workbench, and full deliverable audit previews.</span><span class="zh">MIT 开源底座、本地对话工作台，以及全部交付工坊的完整体检与预览。</span></p>
+              <ul class="price-list">
+                <li><span class="en">Full local chat, search, MCP &amp; browser extension</span><span class="zh">完整本地对话、搜索、MCP 与浏览器扩展</span></li>
+                <li><span class="en">Standard 2D Virtual Office view</span><span class="zh">标准单房间 2D 虚拟办公室体验</span></li>
+                <li><span class="en">Paper audit summary &amp; 3-page PDF/PPTX/video preview</span><span class="zh">论文体检摘要 &amp; 前 3 页精译 / 预览导出</span></li>
+                <li><span class="en">`tofu-agent` Python/TS SDK &amp; eval harness</span><span class="zh">`tofu-agent` 开发者运行时与评测套件</span></li>
+              </ul>
+            </div>
+            <a class="btn btn-ghost" href="#quickstart"><span class="en">Start Free</span><span class="zh">免费开始</span></a>
+          </div>
+
+          <div class="price-card featured">
+            <span class="price-badge"><span class="en">Most Popular · Early Bird Open</span><span class="zh">最受欢迎 · 早鸟名额开放</span></span>
+            <div>
+              <div class="price-tier"><span class="en">Studio Pro</span><span class="zh">个人工作室 Pro</span></div>
+              <div class="price-amount">
+                <span class="usd">$29</span><span class="cny">¥129</span>
+                <small><span class="en">/ month · $199/yr</span><span class="zh">/ 月 · 年付 ¥899（早鸟 ¥799）</span></small>
+              </div>
+              <p class="price-note"><span class="en">For researchers, PhDs, indie builders &amp; solo founders shipping verified work daily.</span><span class="zh">专为硕博科研人、独立开发者与一人公司打造的日常生产力印钞机。</span></p>
+              <ul class="price-list">
+                <li><span class="en">Clean watermark-free LaTeX/PDF/PPTX/4K video exports</span><span class="zh">顶会论文 / 双栏 PDF / Morph PPT / 高清视频无水印导出</span></li>
+                <li><span class="en">Automatic multi-subscription + companion API credit overflow</span><span class="zh">ChatGPT / Claude / Gemini / Kimi 订阅聚合与自动溢出</span></li>
+                <li><span class="en">Zero-config WeChat / Feishu / Telegram cloud relay</span><span class="zh">免公网服务器：扫码直连微信 / 飞书 / Telegram 遥控</span></li>
+                <li><span class="en">Up to 5 paired computers via Resource Fabric</span><span class="zh">最多 5 台设备 Resource Fabric 跨机协作</span></li>
+                <li><span class="en">Offline Ed25519 license (7-day grace, works without internet)</span><span class="zh">离线 Ed25519 授权证书（7 天宽限，断网不中断工作）</span></li>
+              </ul>
+            </div>
+            <a class="btn btn-primary" href="#quickstart"><span class="en">Claim Pro / Early Bird</span><span class="zh">获取 Pro / 早鸟授权</span></a>
+          </div>
+
+          <div class="price-card">
+            <div>
+              <div class="price-tier"><span class="en">Research Lab &amp; Team</span><span class="zh">高校课题组 / 团队私有版</span></div>
+              <div class="price-amount">
+                <span class="usd">$2,900</span><span class="cny">¥19,800</span>
+                <small><span class="en">/ year (10–50 seats)</span><span class="zh">/ 年（10–50 席位，支持科研报销）</span></small>
+              </div>
+              <p class="price-note"><span class="en">Deploy once on your lab GPU cluster or private VPC. Zero manuscript leakage.</span><span class="zh">部署在实验室 GPU 服务器或企业内网，未发表手稿与代码绝不出域。</span></p>
+              <ul class="price-list">
+                <li><span class="en">Multi-user accounts, PostgreSQL authority &amp; role isolation</span><span class="zh">多用户账号隔离、PostgreSQL 持久存储与权限审计</span></li>
+                <li><span class="en">Unlimited GPU / SSH Resource Fabric nodes</span><span class="zh">不限数量 GPU / SSH 计算节点接入</span></li>
+                <li><span class="en">Shared lab LaTeX templates, style corpora &amp; Overleaf MCP</span><span class="zh">课题组共享顶会模板、风格语料与 Overleaf 工作流</span></li>
+                <li><span class="en">Private enterprise overlay (`tofu.bundles`) &amp; priority support</span><span class="zh">支持内部 IM / SSO / 网关私有插件包与专属技术支持</span></li>
+              </ul>
+            </div>
+            <a class="btn btn-dark" href="mailto:sales@tofu.studio?subject=ToFu%20Lab%20%2F%20Enterprise%20License"><span class="en">Book Lab Pilot</span><span class="zh">预约课题组试用 / 报价</span></a>
+          </div>
+        </div>
+
+        <div class="lab-calc" id="labCalc">
+          <div>
+            <span class="card-tag"><span class="en">Research Lab &amp; Grant Estimator</span><span class="zh">高校课题组采购与科研经费测算</span></span>
+            <h3 style="margin:0 0 6px; font-family:var(--font-serif); font-size:21px; color:var(--walnut);">
+              <span class="en">Instant institutional quote — ready for university reimbursement</span>
+              <span class="zh">30 秒生成课题组正式报价单，直接用于高校经费报销</span>
+            </h3>
+            <p style="margin:0; font-size:13.5px; color:var(--ink-secondary);">
+              <span class="en">Deploy offline on your lab GPU cluster with Ed25519 keys. Zero unpublished papers leave your intranet.</span>
+              <span class="zh">离线 Ed25519 授权部署在实验室 GPU 服务器，未发表手稿与实验数据 100% 留在校园内网。</span>
+            </p>
+            <div class="lab-calc-controls">
+              <div class="calc-group">
+                <span class="calc-label"><span class="en">Seats</span><span class="zh">席位</span></span>
+                <button type="button" class="calc-pill" data-calc-seats="10">10</button>
+                <button type="button" class="calc-pill active" data-calc-seats="25">25</button>
+                <button type="button" class="calc-pill" data-calc-seats="50">50</button>
+                <button type="button" class="calc-pill" data-calc-seats="100">100</button>
+              </div>
+              <div class="calc-group">
+                <span class="calc-label"><span class="en">Term</span><span class="zh">年限</span></span>
+                <button type="button" class="calc-pill active" data-calc-years="1">1Y</button>
+                <button type="button" class="calc-pill" data-calc-years="2">2Y -10%</button>
+                <button type="button" class="calc-pill" data-calc-years="3">3Y -15%</button>
+              </div>
+            </div>
+          </div>
+          <div class="lab-calc-out">
+            <div style="font-family:var(--font-mono); font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#cfc3b2;">
+              <span class="en">ESTIMATED INSTITUTIONAL LICENSE</span><span class="zh">课题组预估授权总价</span>
+            </div>
+            <div class="lab-calc-total" id="calcTotal">$2,900</div>
+            <div class="lab-calc-meta" id="calcMeta">25 seats · 1 yr · ~$10/seat/mo · Unlimited GPU nodes</div>
+            <div class="lab-calc-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="copyLabQuoteBtn">
+                <span class="en">Copy Formal Quote</span><span class="zh">复制正式报价单</span>
+              </button>
+              <a class="btn btn-ghost btn-sm" href="./lab-brief.html" style="border-color:rgba(246,238,223,0.3); color:#f6eedf;">
+                <span class="en">1-Page Printable Brief →</span><span class="zh">1 页可打印采购说明书 →</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="addon-bar">
+          <div>
+            <strong><span class="en">Zero-Config Credit Packs (Optional Add-On)</span><span class="zh">零配置「开机即用」积分包（可选叠加）</span></strong>
+            <p>
+              <span class="en">Don't want to manage API keys? Top up $15 / $49 / $99 anytime via Stripe, Paddle, or Redeem Codes and run your first verified paper audit or PPTX in 60 seconds.</span>
+              <span class="zh">不想研究 API Key？随时通过兑换码或在线充值 ¥49 / ¥199 / ¥499 积分包，60 秒直接产出首份论文体检或演示 PPT。</span>
+            </p>
+          </div>
+          <a class="btn btn-primary btn-sm" href="#quickstart"><span class="en">Try in 60 Seconds</span><span class="zh">60 秒体验</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span class="en">Up and running in 60 seconds</span>
+            <span class="zh">60 秒启动你的私人 AI 工作室</span>
+          </h2>
+          <p>
+            <span class="en">Install the desktop app on macOS / Windows, or run the one-line installer on Linux / macOS.</span>
+            <span class="zh">支持 macOS / Windows 桌面安装包，或 Linux / macOS 一行命令启动。</span>
+          </p>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3><span class="en">1. Full ToFu Studio (Linux / macOS)</span><span class="zh">1. 安装完整 ToFu Studio（Linux / macOS）</span></h3>
+            <div class="code-box">curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash</div>
+            <p style="margin-top: 12px; margin-bottom: 0;">
+              <span class="en">Windows &amp; macOS GUI installers are published under <a href="https://github.com/rangehow/ToFu/releases/latest" style="color:var(--accent);text-decoration:underline;">GitHub Releases</a>.</span>
+              <span class="zh">Windows / macOS 图形安装包与 Android 客户端请前往 <a href="https://github.com/rangehow/ToFu/releases/latest" style="color:var(--accent);text-decoration:underline;">GitHub Releases</a> 下载。</span>
+            </p>
+          </div>
+          <div class="card">
+            <h3><span class="en">2. Embedded Developer Runtime (MIT)</span><span class="zh">2. 开发者嵌入式运行时（MIT 开源）</span></h3>
+            <div class="code-box">pip install tofu-agent &amp;&amp; tofu-agent serve</div>
+            <p style="margin-top: 12px; margin-bottom: 0;">
+              <span class="en">Use the exact same production agent kernel as a Python library, TypeScript SDK, or language-neutral sidecar.</span>
+              <span class="zh">把同一套生产级 Agent 内核直接嵌入 Python / TypeScript 产品，或以无数据库 Sidecar 方式部署。</span>
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2><span class="en">Frequently asked questions</span><span class="zh">常见问题</span></h2>
+        </div>
+        <div class="faq-grid">
+          <div class="faq-item">
+            <h4><span class="en">Do my unpublished manuscripts or code leave my machine?</span><span class="zh">我未发表的论文手稿和私有代码会上传到第三方服务器吗？</span></h4>
+            <p><span class="en">No. ToFu runs locally on your machine or your lab's own server. Your files, SQLite/TofuDB database, and encrypted credentials stay strictly under your control.</span><span class="zh">不会。ToFu 运行在你自己的电脑或实验室服务器上，你的文件、数据库与加密凭据 100% 留在你可控的环境内。</span></p>
+          </div>
+          <div class="faq-item">
+            <h4><span class="en">Does Pro work offline or on air-gapped university clusters?</span><span class="zh">Pro 和课题组版在断网或校园内网环境能用吗？</span></h4>
+            <p><span class="en">Yes. Licenses are verified offline via Ed25519 signatures (`tofu-licensing` in Rust) with an explicit 7-day grace window — never locking you out before a deadline.</span><span class="zh">完全支持。授权采用 Rust 实现的离线 Ed25519 签名校验，并内置 7 天到期宽限期，绝不在截稿前锁死你的工作。</span></p>
+          </div>
+          <div class="faq-item">
+            <h4><span class="en">Why pay for Pro if I bring my own API keys or subscriptions?</span><span class="zh">我自己带 API Key 或订阅，为什么还要买 Pro？</span></h4>
+            <p><span class="en">Because raw model APIs hallucinate citations, invent numbers, break LaTeX layouts, and can't coordinate a 24/7 team from WeChat. Pro gives you the verified pipelines, clean exports, cloud IM relay, and multi-subscription overflow with zero token markup.</span><span class="zh">因为裸模型会编造引文、瞎写实验数字、破坏双栏排版，也无法在微信里指挥多工位团队。Pro 卖的是硬门禁交付引擎、无水印成品导出、免配置微信/飞书中继和多订阅省钱路由，不对你的 Token 加价。</span></p>
+          </div>
+          <div class="faq-item">
+            <h4><span class="en">Can our university lab purchase via invoice or domestic redeem codes?</span><span class="zh">高校课题组支持对公报价/发票，个人支持国内兑换码激活吗？</span></h4>
+            <p><span class="en">Yes. Lab licenses support annual institutional billing, and individual Pro seats support global card checkout as well as instant redeem-code activation.</span><span class="zh">支持。课题组版提供正规年付方案与内网部署协助；个人版同时支持海外信用卡订阅与国内兑换码一键激活。</span></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div><strong>ToFu Studio</strong> · <span class="en">Local-First AI Office &amp; Verified Deliverable Studio</span><span class="zh">本地优先 AI 办公室与可验证交付工坊</span></div>
+      <div>
+        <a href="https://github.com/rangehow/ToFu" target="_blank" rel="noopener">GitHub</a> ·
+        <a href="#pricing"><span class="en">Pricing</span><span class="zh">价格</span></a> ·
+        <a href="#quickstart"><span class="en">Docs &amp; Install</span><span class="zh">安装与文档</span></a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const langEn = document.getElementById('langEn');
+      const langZh = document.getElementById('langZh');
+      const curUsd = document.getElementById('curUsd');
+      const curCny = document.getElementById('curCny');
+
+      let calcSeats = 25;
+      let calcYears = 1;
+      const calcTotal = document.getElementById('calcTotal');
+      const calcMeta = document.getElementById('calcMeta');
+      const copyLabQuoteBtn = document.getElementById('copyLabQuoteBtn');
+
+      function updateLabCalc() {
+        const cur = root.dataset.currency || 'usd';
+        const lang = root.dataset.lang || 'en';
+        const extra = Math.max(0, calcSeats - 25);
+        const annual = (cur === 'cny' ? 19800 : 2900) + extra * (cur === 'cny' ? 590 : 89);
+        const disc = calcYears >= 3 ? 15 : calcYears === 2 ? 10 : 0;
+        const total = Math.round(annual * calcYears * (1 - disc / 100));
+        const perSeatMo = Math.round(total / (calcSeats * calcYears * 12));
+        const sym = cur === 'cny' ? '¥' : '$';
+        if (calcTotal) calcTotal.textContent = sym + total.toLocaleString();
+        if (calcMeta) {
+          calcMeta.textContent = lang === 'zh'
+            ? `${calcSeats} 席 · ${calcYears} 年授权 · 折合 ${sym}${perSeatMo}/人/月 · 不限 GPU/SSH 节点`
+            : `${calcSeats} seats · ${calcYears} yr term · ~${sym}${perSeatMo}/seat/mo · Unlimited GPU nodes`;
+        }
+      }
+
+      function setLang(lang) {
+        root.dataset.lang = lang;
+        root.lang = lang === 'zh' ? 'zh-CN' : 'en';
+        langEn.classList.toggle('active', lang === 'en');
+        langZh.classList.toggle('active', lang === 'zh');
+        updateLabCalc();
+      }
+      function setCurrency(cur) {
+        root.dataset.currency = cur;
+        curUsd.classList.toggle('active', cur === 'usd');
+        curCny.classList.toggle('active', cur === 'cny');
+        updateLabCalc();
+      }
+
+      document.querySelectorAll('[data-calc-seats]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          calcSeats = Number(btn.dataset.calcSeats);
+          document.querySelectorAll('[data-calc-seats]').forEach(b => b.classList.toggle('active', b === btn));
+          updateLabCalc();
+        });
+      });
+      document.querySelectorAll('[data-calc-years]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          calcYears = Number(btn.dataset.calcYears);
+          document.querySelectorAll('[data-calc-years]').forEach(b => b.classList.toggle('active', b === btn));
+          updateLabCalc();
+        });
+      });
+      if (copyLabQuoteBtn) {
+        copyLabQuoteBtn.addEventListener('click', () => {
+          const text = [
+            'ToFu Studio — Research Lab Edition Quote',
+            `Estimate: ${calcTotal ? calcTotal.textContent : ''} (${calcMeta ? calcMeta.textContent : ''})`,
+            'Security: Local/Intranet GPU Cluster · Offline Ed25519 License · Zero Telemetry · BYOK',
+            'Brief: https://github.com/rangehow/ToFu (site/lab-brief.html)',
+          ].join('\n');
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).catch(() => {});
+          }
+          const orig = copyLabQuoteBtn.innerHTML;
+          copyLabQuoteBtn.textContent = (root.dataset.lang === 'zh') ? '✓ 已复制报价单' : '✓ Quote Copied';
+          setTimeout(() => { copyLabQuoteBtn.innerHTML = orig; }, 1800);
+        });
+      }
+
+      langEn.addEventListener('click', () => { setLang('en'); setCurrency('usd'); });
+      langZh.addEventListener('click', () => { setLang('zh'); setCurrency('cny'); });
+      curUsd.addEventListener('click', () => setCurrency('usd'));
+      curCny.addEventListener('click', () => setCurrency('cny'));
+
+      document.querySelectorAll('.preview-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.pane;
+          document.querySelectorAll('.preview-tab').forEach(b => b.classList.toggle('active', b === btn));
+          document.querySelectorAll('.preview-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === target));
+        });
+      });
+
+      if ((navigator.language || '').toLowerCase().startsWith('zh')) {
+        setLang('zh');
+        setCurrency('cny');
+      } else {
+        updateLabCalc();
+      }
+    })();
+  </script>
+</body>
+</html>

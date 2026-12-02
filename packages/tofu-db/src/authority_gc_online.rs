@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -101,7 +101,7 @@ fn mark_entity_graphs(
     stopped: &dyn Fn() -> io::Result<()>,
     insert: &dyn Fn(BlockId) -> io::Result<()>,
 ) -> io::Result<crate::entity::EntityPageGraphsWalk> {
-    let manifests = RefCell::new(Vec::<(BlockId, u64, u64, BlobReference)>::new());
+    let manifests = RefCell::new(Vec::<(BlockId, u64, u64, BlobReference, Vec<u8>)>::new());
     let resolve_manifests = || -> io::Result<()> {
         let mut pending = std::mem::take(&mut *manifests.borrow_mut());
         if pending.is_empty() {
@@ -112,7 +112,7 @@ fn mark_entity_graphs(
         ids.dedup();
         reader.get_batch(&ids, stopped, &mut |id, bytes| {
             let first = pending.partition_point(|(manifest, ..)| *manifest < id);
-            for (_, tenant_id, owner_user_id, reference) in pending[first..]
+            for (_, tenant_id, owner_user_id, reference, key_bytes) in pending[first..]
                 .iter()
                 .take_while(|(manifest, ..)| *manifest == id)
             {
@@ -125,7 +125,19 @@ fn mark_entity_graphs(
                         stopped()?;
                         insert(block_id)
                     },
-                )?;
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{error} (entity key={} owner={owner_user_id})",
+                            key_bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        ),
+                    )
+                })?;
             }
             Ok(())
         })
@@ -163,6 +175,7 @@ fn mark_entity_graphs(
                         key.tenant_id(),
                         key.owner_user_id(),
                         reference,
+                        key.encoded().to_vec(),
                     ));
                     Ok(())
                 },
@@ -2171,9 +2184,20 @@ pub struct OnlineGarbageCollectionDriver<D: OnlineGcDatabase = AuthorityDatabase
     /// The owner's storage-reclaim task: a stop also raises its interrupt,
     /// the stop flag of the running epoch (`scheduler::SystemTaskWatch`).
     watch: Option<Arc<crate::scheduler::SystemTaskWatch>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     observer: OnlineGarbageCollectionObserver,
     database: Arc<Mutex<D>>,
+}
+
+struct DriverExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DriverExitSignal {
+    fn drop(&mut self) {
+        let (done, cvar) = &*self.0;
+        *done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        cvar.notify_all();
+    }
 }
 
 const DRIVER_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -2276,15 +2300,18 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let thread = std::thread::Builder::new()
             .name("tofu-db-online-gc".to_owned())
             .stack_size(DRIVER_STACK_BYTES)
             .spawn({
                 let stop = Arc::clone(&stop);
                 let stopped = Arc::clone(&stopped);
+                let done = Arc::clone(&done);
                 let database = Arc::clone(database);
                 let watch = watch.clone();
                 move || {
+                    let _exit_signal = DriverExitSignal(done);
                     crate::fsync_stats::set_current_component(
                         crate::fsync_stats::COMPONENT_ONLINE_GC,
                     );
@@ -2360,7 +2387,10 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                 );
                             }
                         }
-                        std::thread::sleep(DRIVER_POLL_INTERVAL);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::park_timeout(DRIVER_POLL_INTERVAL);
                     }
                     stopped.store(true, Ordering::Release);
                 }
@@ -2371,6 +2401,7 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
         Ok(Self {
             stop,
             watch,
+            done,
             thread: Mutex::new(Some(thread)),
             observer: OnlineGarbageCollectionObserver { handle, stopped },
             database: Arc::clone(database),
@@ -2381,34 +2412,44 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
         self.observer.clone()
     }
 
-    pub fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         // Set before the interrupt: `SystemTaskWatch::begin_epoch` relies on it.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(watch) = &self.watch {
             watch.raise_for_stop();
         }
+        if let Ok(guard) = self.thread.lock() {
+            if let Some(thread) = guard.as_ref() {
+                thread.thread().unpark();
+            }
+        }
+    }
+
+    pub fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let thread = self
             .thread
             .lock()
             .map_err(|_| io::Error::other("online driver thread lock poisoned"))?
             .take();
         if let Some(thread) = thread {
-            // A run paused by its backoff wakes now (`SingleFileHolds::pause`).
+            // A run paused by its backoff or idle poll wakes immediately.
             thread.thread().unpark();
             // Bounded join: every epoch phase is crash-safe at any
             // interruption point, so a slow phase never stalls shutdown.
-            let deadline = std::time::Instant::now() + DRIVER_STOP_JOIN_BUDGET;
-            loop {
-                if thread.is_finished() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    // Detach: the thread exits at its next phase boundary
-                    // and takes nothing the shutdown path still needs.
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            let (done, cvar) = &*self.done;
+            let guard = done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(guard, DRIVER_STOP_JOIN_BUDGET, |finished| !*finished)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*finished {
+                // Detach: the thread exits at its next phase boundary
+                // and takes nothing the shutdown path still needs.
+                return Ok(());
             }
+            drop(finished);
             thread
                 .join()
                 .map_err(|_| io::Error::other("online GC driver panicked"))?;

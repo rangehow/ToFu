@@ -40,12 +40,15 @@ function loadAdopter(): Adopt {
 
 const storedComposerChoices: Settings = {
   model: 'model-a', modelRef: { provider_id: 'provider-a', offering_id: 'offering-a' },
-  preferredProviderId: 'provider-a', thinkingDepth: 'high', searchMode: 'single',
+  preferredProviderId: 'provider-a',
+  externalRuntime: { runtime: 'acp', subscription: 'antigravity' },
+  thinkingDepth: 'high', searchMode: 'single',
   fetchEnabled: false, codeExecEnabled: true, browserEnabled: true, desktopEnabled: true,
   memoryEnabled: false, schedulerEnabled: true, autopilotEnabled: true, activeFlow: 'review',
   imageGenEnabled: true, imageGenMode: true, imageGenModel: 'image-a',
   imageGenProviderId: 'image-provider', imageGenCount: 3, imageGenAspect: '16:9',
   imageGenResolution: '2K', humanGuidanceEnabled: true, planMode: true, delegateMode: true,
+  disabledTools: ['web_search', 'mcp__github__*'],
   projectPath: '/work', projectPaths: ['/work', '/work/lib'], readOnlyPaths: ['/work/lib'],
   autoTranslate: true, folderId: 'folder-a', autoApply: false,
 };

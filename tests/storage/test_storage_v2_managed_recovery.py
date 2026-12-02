@@ -1,10 +1,12 @@
-"""Supervised native calls wait while their authority lives; time never fences them.
+"""Supervised native calls wait while their authority lives, within a live budget.
 
 The runtime-bound recovery port is the client's only liveness witness
 (docs/STORAGE.md, "Client retry contract"). Between replay attempts the client
 pauses on it and resumes with the ready generation; a stopping, degraded,
 refused or fenced runtime ends the wait at once. Scope, receipt identity and
-the per-attempt wire deadline are unchanged however long the wait lasts.
+the per-attempt wire deadline are unchanged for the whole wait; a call that
+would exceed the live-authority retry budget stops with an actionable,
+retryable timeout instead of pinning its thread forever.
 """
 import asyncio
 import threading
@@ -20,9 +22,11 @@ from lib.storage.runtime import StorageRuntime
 
 pytestmark = pytest.mark.unit
 
-# Longer than every retry window the client ever had (the 45 s command floor,
-# 3 x 20 s production attempts, the 30 s restart wait).
-_LONGER_THAN_ANY_OLD_WINDOW_S = 600.0
+# Longer than every retry window that preceded the 2026-11-08 liveness wait
+# (the 45 s command floor, 3 x 20 s production attempts, the 30 s restart
+# wait), and below _LIVE_AUTHORITY_RETRY_BUDGET_S so the call proves recovery
+# still wins inside the budget.
+_LONGER_THAN_ANY_OLD_WINDOW_S = 550.0
 
 
 def client(owner=1, *, timeout=5.0):
@@ -83,6 +87,46 @@ def test_live_authority_is_waited_out_past_every_old_window(monkeypatch, clock, 
     assert set(deadlines) == {20.0}
     assert len(pauses) == len(identities) - 1
     assert max(pauses) <= v2_client._AVAILABILITY_BACKOFF_CAP_S
+
+
+def test_retry_budget_exhaustion_is_actionable_and_stops_replaying(monkeypatch, clock):
+    """A live authority with no answer is bounded by the call's retry budget."""
+    native = client(timeout=20.0)
+    failure = StorageError('database_timeout', 'deadline_elapsed', False)
+    identities, pauses = [], []
+
+    def attempt(operation, payload, **kwargs):
+        identities.append(kwargs['command_id'])
+        clock[0] += kwargs['timeout']
+        raise failure
+
+    def alive(pause):
+        pauses.append(pause)
+        clock[0] += pause
+        return native
+
+    monkeypatch.setattr(native, '_attempt', attempt)
+    native.bind_runtime_recovery(alive)
+    try:
+        with pytest.raises(StorageError) as raised:
+            native.command('record.put', {}, 'one-receipt')
+    finally:
+        native.close()
+
+    error = raised.value
+    assert error.code == 'database_timeout'
+    assert error.retryable is True
+    assert error.wire_code == 'retry_budget_exhausted'
+    assert error.operation_id == 'record.put'
+    assert 'stopped after' in error.message
+    assert '600s retry budget' in error.message
+    assert 'record.put' in error.message and 'database_timeout' in error.message
+    # The cap stops before another replay, so the final recovery pause is not
+    # taken and the receipt identity never changes.
+    assert set(identities) == {'one-receipt'}
+    assert len(pauses) == len(identities) - 1
+    assert clock[0] - 100.0 >= v2_client._LIVE_AUTHORITY_RETRY_BUDGET_S
+    assert len(identities) <= 25
 
 
 class _Supervisor:
@@ -229,6 +273,11 @@ def test_runtime_stop_interrupts_a_wait_on_a_live_authority(monkeypatch):
     StorageError('database_conflict', 'version moved'),
     StorageError('database_protocol_error', 'checksum mismatch'),
     StorageError('database_resource_exhausted', 'domain bound', False),
+    StorageError('unknown_operation', 'unsupported control operation'),
+    StorageError('database_forbidden', 'authority scope mismatch'),
+    # A proven-down authority is deterministic for this call: the runtime
+    # names its stopping/degraded state and no replay can change it.
+    StorageError('database_unavailable', 'Storage runtime is stopping', False),
 ])
 def test_non_transient_failure_raises_at_once(monkeypatch, failure):
     native = client()

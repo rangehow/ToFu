@@ -1113,21 +1113,55 @@ def certification_gate_lock(root: Path, *, blocking: bool = True) -> Iterator[bo
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def _inside_live_checkout(path: Path) -> bool:
+    """Whether a load-test root under PATH would be refused as inside a live Tofu checkout.
+
+    Mirrors ``scripts/tofudb_load_test.py:_refuse_live_root`` so automatic
+    certification never hands the load stage a work root its own guard refuses.
+    """
+    resolved = path.resolve()
+    return any((parent / 'data' / 'native-storage-connection.json').exists()
+               for parent in (resolved, *resolved.parents))
+
+
+def _non_live_work_parent(fixture: Path, fixture_dev: int) -> Path | None:
+    """Nearest ancestor of FIXTURE on its filesystem that is not inside a live checkout."""
+    for candidate in fixture.resolve().parents:
+        try:
+            if candidate.stat().st_dev != fixture_dev:
+                break
+        except OSError:
+            break
+        if not _inside_live_checkout(candidate):
+            return candidate
+    return None
+
+
 @contextmanager
 def _certification_work_root(root: Path, fixture: Path) -> Iterator[Path]:
-    """Place hard-link snapshots beside the fixture when the checkout is on another device.
+    """Place hard-link snapshots beside the fixture when the checkout cannot host them.
 
-    The gate removes successful work itself and retains failed work for diagnosis.
-    Remove only our empty wrapper, never retained evidence or any fixture data.
+    The checkout's managed directory is used when it shares the fixture's
+    filesystem and does not lie inside a live Tofu checkout (whose
+    ``data/native-storage-connection.json`` makes ``tofudb_load_test`` refuse
+    descendant roots). The gate removes successful work itself and retains
+    failed work for diagnosis. Remove only our empty wrapper, never retained
+    evidence or any fixture data.
     """
     managed = root / MANAGED_ENGINE_ROOT / 'engine-certify-work'
     temporary = None
     try:
-        managed.mkdir(parents=True, exist_ok=True)
-        if managed.stat().st_dev == fixture.stat().st_dev:
+        fixture_dev = fixture.stat().st_dev
+        live_managed = _inside_live_checkout(managed)
+        if not live_managed:
+            managed.mkdir(parents=True, exist_ok=True)
+        if not live_managed and managed.stat().st_dev == fixture_dev:
             work_root = managed
         else:
-            temporary = Path(tempfile.mkdtemp(prefix='engine-certify-work-', dir=fixture.parent))
+            parent = _non_live_work_parent(fixture, fixture_dev)
+            if parent is None:
+                raise OSError(f'no non-live directory found on fixture filesystem for {fixture}')
+            temporary = Path(tempfile.mkdtemp(prefix='engine-certify-work-', dir=parent))
             work_root = temporary
     except OSError as exc:
         raise EnginePreparationError(
@@ -2207,6 +2241,27 @@ def _verify_generation(binary: Path, root: Path, expected: str) -> None:
             'The current server is still running; candidate publication was cancelled.')
 
 
+def engine_certification_disabled(environment: dict) -> bool:
+    """Owner policy: certification no longer gates engine deployment.
+
+    A changed engine source is still rebuilt and identity-verified; it simply
+    does not need a certification record. The default remains the gate.
+    """
+    value = str(environment.get('TOFUDB_ENGINE_CERTIFICATION', '') or '').strip().lower()
+    return value in ('off', '0', 'false', 'disabled', 'none')
+
+
+def owner_engine_override(expected: str) -> UncertifiedEngineOverride:
+    """The audited, source-scoped owner decision used when the gate is off."""
+    digest = hashlib.sha256(f'tofu-owner-engine-rebuild:{expected}'.encode()).hexdigest()[:32]
+    override = UncertifiedEngineOverride(
+        digest, 'owner-policy',
+        'engine certification disabled; rebuild changed engine source')
+    _audit('storage_engine.owner_rebuild', decision_id=digest,
+           source_sha256=expected, reason=override.reason)
+    return override
+
+
 def _prepare_generation(root: Path, environment: dict, project_environment: dict,
                         dest: Path, name: str, expected: str,
                         uncertified_override: UncertifiedEngineOverride | None = None) -> bool:
@@ -2240,6 +2295,10 @@ def _prepare_generation(root: Path, environment: dict, project_environment: dict
     record, record_problem = passing_record(root, expected, contract)
     if record is not None:
         return _deploy_certified(root, environment, project_environment, dest, expected, contract, record)
+    if engine_certification_disabled(environment):
+        return _deploy_uncertified(
+            root, environment, project_environment, dest, name, expected, contract,
+            owner_engine_override(expected))
     if uncertified_override is None:
         decision = _uncertified_head_decision(root, environment, dest, expected, contract, record_problem)
         _require_source_generation(root, expected)

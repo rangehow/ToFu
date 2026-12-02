@@ -30,11 +30,15 @@ pub struct HostFacts {
 static SIMULATED: OnceLock<HostFacts> = OnceLock::new();
 
 pub fn simulate(machine: &str, hostname: &str, container: &str) {
+    simulate_with_scope(machine, hostname, container, true);
+}
+
+pub fn simulate_with_scope(machine: &str, hostname: &str, container: &str, hostname_scoped: bool) {
     let _ = SIMULATED.set(HostFacts {
         machine: machine.to_string(),
         hostname: hostname.to_string(),
         container: container.to_string(),
-        hostname_scoped: true,
+        hostname_scoped,
     });
 }
 
@@ -237,6 +241,49 @@ pub fn host_key() -> String {
         return phase0;
     }
     digest(&[&phase0, "container", &f.container])
+}
+
+/// Short `XXXX-XXXX` host fingerprint derived from `host_key()`.
+pub fn host_fingerprint() -> String {
+    let upper = host_key().to_ascii_uppercase();
+    format!("{}-{}", &upper[..4], &upper[4..8])
+}
+
+/// Complete host identity payload for `tofu-node host-identity --json`.
+pub fn summary() -> serde_json::Value {
+    let f = facts();
+    let phase0 = phase0_of(&f);
+    let key = if f.container.is_empty() {
+        phase0.clone()
+    } else {
+        digest(&[&phase0, "container", &f.container])
+    };
+    let upper = key.to_ascii_uppercase();
+    let fingerprint = format!("{}-{}", &upper[..4], &upper[4..8]);
+    let scoped_host = if f.hostname_scoped || f.machine.is_empty() {
+        f.hostname.as_str()
+    } else {
+        ""
+    };
+    let one = |label: &str, value: &str| {
+        if value.is_empty() {
+            String::new()
+        } else {
+            digest(&[label, value])
+        }
+    };
+    serde_json::json!({
+        "host_key": key,
+        "phase0_host_key": phase0,
+        "host_facts": {
+            "machine": one("machine", &f.machine),
+            "hostname": one("hostname", scoped_host),
+            "container": one("container", &f.container),
+        },
+        "fingerprint": fingerprint,
+        "hostname": f.hostname,
+        "platform": crate::util::python_platform(),
+    })
 }
 
 #[cfg(test)]

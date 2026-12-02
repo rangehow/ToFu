@@ -1,0 +1,372 @@
+"""Persistent JSON-lines bridge to the pure-Rust `tofu-agent-core-cli` engine.
+
+Discovery order (zero new environment variables):
+  1. Explicit programmatic override via `set_cli_bin(path)`.
+  2. `tofu-agent-core-cli` on `PATH` (`shutil.which`).
+  3. Bundled sibling executable (`lib/agent_core/_bin/tofu-agent-core-cli`).
+  4. Package build outputs (`packages/tofu-agent-core/target/{release,debug}/tofu-agent-core-cli`).
+  5. Initial `PATH` lookup captured at import time.
+  6. Automatic offline `cargo build --locked --offline --target-dir <cache> --bin tofu-agent-core-cli`
+     when `cargo` and `packages/tofu-agent-core/Cargo.toml` are present.
+
+Fails closed with `RuntimeError` if no Rust binary is available — there is no
+duplicate Python fallback implementation.
+"""
+
+from __future__ import annotations
+
+import atexit
+from collections import deque
+from collections.abc import Mapping
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import Any
+
+from lib.log import get_logger
+
+logger = get_logger(__name__)
+
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parent.parent
+_RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-agent-core'
+_BIN_NAME = 'tofu-agent-core-cli.exe' if sys.platform == 'win32' else 'tofu-agent-core-cli'
+
+_lock = threading.Lock()
+_explicit_bin: str = ''
+_initial_path_bin: str = shutil.which('tofu-agent-core-cli') or ''
+_cached_auto_bin: str = ''
+_daemon_bin: str = ''
+_daemon_pid: int = 0
+_daemon_gen: int = 0
+_daemon_proc: subprocess.Popen[str] | None = None
+_next_req_id = 0
+_pending_drops: deque[tuple[str, dict[str, Any]]] = deque()
+
+
+def daemon_generation() -> int:
+    """Monotonic generation counter bumped every time the Rust daemon starts."""
+    return _daemon_gen
+
+
+def queue_drop(op: str, payload: dict[str, Any]) -> None:
+    """Queue a stateful handle drop to be flushed on the next RPC call (GC-safe)."""
+    _pending_drops.append((op, payload))
+
+
+def _is_exec(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (
+        _RUST_DIR / 'Cargo.toml',
+        _RUST_DIR / 'Cargo.lock',
+        _REPO_ROOT / 'contracts' / 'events_v1.json',
+    ):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / 'src'
+    if src_dir.is_dir():
+        for path in src_dir.rglob('*.rs'):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
+    """Override the `tofu-agent-core-cli` executable path programmatically."""
+    global _explicit_bin
+    with _lock:
+        _explicit_bin = os.fspath(path).strip() if path else ''
+        _close_daemon_locked()
+
+
+def _auto_build_cli() -> str:
+    global _cached_auto_bin
+    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
+        return _cached_auto_bin
+    cargo = shutil.which('cargo')
+    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
+        return ''
+    cache_dir = Path(tempfile.gettempdir()) / 'tofu-agent-core-cli-rust-cache'
+    candidate = cache_dir / 'debug' / _BIN_NAME
+    if _is_exec(candidate) and candidate.stat().st_mtime >= _rust_sources_mtime():
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    proc = subprocess.run(
+        [
+            cargo,
+            'build',
+            '--locked',
+            '--offline',
+            '--target-dir',
+            str(cache_dir),
+            '--bin',
+            'tofu-agent-core-cli',
+        ],
+        cwd=str(_RUST_DIR),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and _is_exec(candidate):
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    logger.warning(
+        '[AgentCoreRustBridge] cargo build failed (rc=%s): %s',
+        proc.returncode,
+        (proc.stderr or '')[-400:],
+    )
+    return ''
+
+
+def resolve_cli_bin() -> str:
+    """Resolve the pure-Rust `tofu-agent-core-cli` executable path or fail closed."""
+    if _explicit_bin:
+        p = Path(_explicit_bin).expanduser()
+        if _is_exec(p):
+            return str(p)
+        raise RuntimeError(
+            f'Explicit tofu-agent-core-cli binary is not executable: {_explicit_bin!r}'
+        )
+    on_path = shutil.which('tofu-agent-core-cli')
+    if on_path and _is_exec(Path(on_path)):
+        return on_path
+    for candidate in (
+        _PKG_DIR / '_bin' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+    ):
+        if _is_exec(candidate):
+            return str(candidate)
+    if _initial_path_bin and _is_exec(Path(_initial_path_bin)):
+        return _initial_path_bin
+    built = _auto_build_cli()
+    if built:
+        return built
+    raise RuntimeError(
+        'Rust tofu-agent-core-cli binary not found on PATH or in '
+        'packages/tofu-agent-core/target'
+    )
+
+
+def _close_daemon_locked() -> None:
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc = _daemon_proc
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+    if proc is not None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug('[AgentCoreRustBridge] graceful daemon shutdown failed: %s', exc)
+            try:
+                proc.kill()
+            except OSError as kill_exc:
+                logger.debug('[AgentCoreRustBridge] daemon kill failed: %s', kill_exc)
+
+
+@atexit.register
+def _shutdown_daemon() -> None:
+    with _lock:
+        _close_daemon_locked()
+
+
+def _ensure_daemon_locked() -> subprocess.Popen[str]:
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    pid = os.getpid()
+    binary = resolve_cli_bin()
+    if (
+        _daemon_proc is not None
+        and _daemon_pid == pid
+        and _daemon_proc.poll() is None
+        and _daemon_bin == binary
+    ):
+        return _daemon_proc
+    if _daemon_proc is not None and _daemon_pid != pid:
+        _daemon_proc = None
+        _daemon_bin = ''
+        _daemon_pid = 0
+    _close_daemon_locked()
+    _daemon_proc = subprocess.Popen(
+        [binary, 'jsonl'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        bufsize=1,
+    )
+    _daemon_bin = binary
+    _daemon_pid = pid
+    _daemon_gen += 1
+    return _daemon_proc
+
+
+def sanitize_json(
+    value: Any,
+    _seen: set[int] | None = None,
+    *,
+    nonjson_as_null: bool = False,
+) -> Any:
+    """Convert Python values cleanly into finite UTF-8 JSON values.
+
+    Non-finite floats (`NaN`, `Inf`, `-Inf`) are ALWAYS preserved as a sentinel
+    object `{"__nonfinite__": True}` instead of `None`, so Rust validators never
+    confuse an invalid non-finite number with an omitted (`None`) optional field.
+    """
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else {'__nonfinite__': True}
+    if isinstance(value, str):
+        return value.encode('utf-8', 'replace').decode('utf-8')
+    if isinstance(value, (list, tuple, set, frozenset)):
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            return None if nonjson_as_null else {'__cycle__': True}
+        seen.add(obj_id)
+        try:
+            return [sanitize_json(item, seen, nonjson_as_null=nonjson_as_null) for item in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            return None if nonjson_as_null else {'__cycle__': True}
+        seen.add(obj_id)
+        try:
+            return {
+                (k.encode('utf-8', 'replace').decode('utf-8') if isinstance(k, str) else str(k)):
+                sanitize_json(v, seen, nonjson_as_null=nonjson_as_null)
+                for k, v in value.items()
+            }
+        finally:
+            seen.discard(obj_id)
+    if nonjson_as_null:
+        return None
+    return {'__nonjson__': type(value).__name__}
+
+
+def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
+    error_type = resp.get('error_type') or 'ValueError'
+    message = str(resp.get('error') or f'Rust agent-core op {op} failed')
+    if error_type == 'EventContractError':
+        from lib.agent_core.events import EventContractError
+        raise EventContractError(message)
+    if error_type == 'ToolSelectionError':
+        from lib.agent_core.run_contract import ToolSelectionError
+        raise ToolSelectionError(message)
+    if error_type == 'ModelBudgetExceeded':
+        from lib.agent_core.execution_budget import ModelBudgetExceeded
+        code = str(resp.get('code') or message)
+        raise ModelBudgetExceeded(code)
+    if error_type == 'NativeConfigurationError':
+        from lib.agent_core.native_process import NativeConfigurationError
+        raise NativeConfigurationError(message)
+    if error_type == 'NativeProcessError':
+        from lib.agent_core.native_process import NativeProcessError
+        raise NativeProcessError(message)
+    if error_type == 'NativePersistenceError':
+        from lib.agent_core.native_process import NativePersistenceError
+        raise NativePersistenceError(message)
+    if error_type == 'ValidationError':
+        raise ValueError(message)
+    if error_type == 'TypeError':
+        raise TypeError(message)
+    if error_type == 'KeyError':
+        raise KeyError(message)
+    if error_type == 'RuntimeError':
+        raise RuntimeError(message)
+    raise ValueError(message)
+
+
+def _flush_pending_drops_locked(proc: subprocess.Popen[str]) -> None:
+    global _next_req_id
+    if not _pending_drops:
+        return
+    assert proc.stdin is not None and proc.stdout is not None
+    while _pending_drops:
+        drop_op, drop_payload = _pending_drops.popleft()
+        _next_req_id += 1
+        frame = {'id': _next_req_id, 'op': drop_op, 'payload': drop_payload}
+        line = _JSON_DUMPS(frame, ensure_ascii=False, allow_nan=False)
+        try:
+            proc.stdin.write(line + '\n')
+            proc.stdin.flush()
+            proc.stdout.readline()
+        except (BrokenPipeError, OSError):
+            _pending_drops.clear()
+            raise
+
+
+def call(
+    op: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    sanitize: bool = False,
+    nonjson_as_null: bool = False,
+    strict: bool = False,
+) -> Any:
+    """Execute one pure-Rust `tofu-agent-core-cli jsonl` operation."""
+    global _next_req_id
+    if sanitize and payload is not None:
+        body: Any = sanitize_json(payload, nonjson_as_null=nonjson_as_null)
+    else:
+        body = payload or {}
+    with _lock:
+        _next_req_id += 1
+        req_id = _next_req_id
+        frame = {'id': req_id, 'op': op, 'payload': body}
+        try:
+            line = _JSON_DUMPS(frame, ensure_ascii=False, allow_nan=False)
+            line.encode('utf-8')
+        except (TypeError, ValueError, UnicodeEncodeError):
+            if strict:
+                raise
+            line = _JSON_DUMPS(
+                sanitize_json(frame, nonjson_as_null=nonjson_as_null),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        for attempt in range(2):
+            proc = _ensure_daemon_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                _flush_pending_drops_locked(proc)
+                proc.stdin.write(line + '\n')
+                proc.stdin.flush()
+                raw = proc.stdout.readline()
+            except (BrokenPipeError, OSError):
+                _close_daemon_locked()
+                if attempt == 0:
+                    continue
+                raise
+            if not raw:
+                _close_daemon_locked()
+                if attempt == 0:
+                    continue
+                raise RuntimeError(f'tofu-agent-core-cli exited while executing op={op}')
+            resp = _JSON_LOADS(raw)
+            if not resp.get('ok'):
+                _raise_rpc_error(resp, op)
+            return resp.get('result')
+    raise RuntimeError(f'tofu-agent-core-cli failed for op={op}')
+
+
+bridge = sys.modules[__name__]

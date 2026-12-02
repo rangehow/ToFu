@@ -1294,7 +1294,20 @@ where
             reference,
             read_block,
             |block_id, payload| visit_block(block_id, payload),
-        )?;
+        )
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{error} (entity key={} owner={})",
+                    key.encoded()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                    key.owner_user_id()
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1904,6 +1917,7 @@ fn validate_resume_layout(target_dir: &Path, vfs: &dyn Vfs) -> io::Result<()> {
                 RESTORE_MARKER
                     | "blocks"
                     | crate::block::OVERFLOW_DIRECTORY
+                    | crate::store_format::STORE_FORMAT_FILE
                     | "active.wal"
                     | "CONTROL"
                     | "LOCK"

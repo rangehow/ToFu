@@ -469,7 +469,7 @@ def test_exact_command_receipt_lookup_is_read_only_and_never_spends(runtime):
     with pytest.raises(ValueError): service.list(principal=r.c.principal, command_id='')
 
 
-@pytest.mark.parametrize('reason', ['lane_busy', 'superseded_by_human'])
+@pytest.mark.parametrize('reason', ['lane_busy', 'lane_advanced', 'superseded_by_human'])
 def test_busy_or_queued_human_defers_same_grant_without_birth(runtime, reason):
     from lib.turn_lifecycle import LifecycleConflict
     r = runtime

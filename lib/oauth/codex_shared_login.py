@@ -8,15 +8,15 @@ Token_store persists only the source/account reference and logout tombstone.
 from __future__ import annotations
 
 import logging
-import math
 import os
+import threading
 import time
 
-from lib.log import get_logger, log_event
 from lib.identity import PERSONAL_USER_ID, require_user_id
+from lib.log import get_logger, log_event
+from lib.oauth._rust_bridge import call as call_rust
 from lib.ttl_cache import TTLCache
 from lib.weak_lock_pool import WeakLockPool
-import threading
 from runtime_guards import resolve_resource_budget
 
 logger = get_logger(__name__)
@@ -57,23 +57,11 @@ def _agents(owner: int) -> list[dict]:
 
 def _snapshot(value, account: str = '') -> dict:
     """Validate a desktop result without trusting its shape or logging it."""
-    if not isinstance(value, dict):
-        return {'shared_login_issue': 'desktop_login_unavailable'}
-    token = value.get('access_token')
-    identity = value.get('account_id')
-    expire = value.get('expire')
-    if not (isinstance(token, str) and 0 < len(token) <= 65536
-            and all(32 < ord(c) < 127 for c in token)
-            and isinstance(identity, str) and 0 < len(identity) <= 256
-            and type(expire) in (int, float) and math.isfinite(expire)
-            and expire > time.time()):
-        return {'shared_login_issue': 'desktop_login_unavailable'}
-    if account and identity != account:
-        return {'shared_login_issue': 'account_changed'}
-    return {'access_token': token, 'account_id': identity, 'expire': expire,
-            'email': str(value.get('email') or '')[:320],
-            'plan_type': str(value.get('plan_type') or '')[:64],
-            'credential_source': 'desktop_codex', 'shared_login_issue': ''}
+    return call_rust('validate_desktop_snapshot', {
+        'value': value,
+        'account': account or '',
+        'now': time.time(),
+    }, sanitize=True)
 
 
 def _remote_snapshot(owner: int, agent_id: str, account: str, *, refresh: bool) -> dict:

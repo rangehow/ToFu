@@ -1,22 +1,12 @@
-"""Typed semantic result for one provider streaming attempt.
-
-Responsibility
---------------
-Translate transport evidence into one closed provider-stream state and carry
-that state through dispatch/orchestration without making downstream code infer
-completion from a default ``finish_reason`` or a bag of ``usage`` flags.
-
-The object intentionally remains tuple-compatible during migration: legacy
-callers may still unpack ``message, finish_reason, usage``.  New code must read
-``state`` / ``is_verified_complete`` instead.  ``from_legacy`` is the only
-place allowed to reconstruct semantics from the historical tuple contract.
-"""
+"""Typed semantic result for one provider streaming attempt (Rust-backed)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import Any, Iterator
+
+from lib.llm._rust_bridge import call as _rust_call
 
 
 class ProviderStreamState(str, Enum):
@@ -26,33 +16,17 @@ class ProviderStreamState(str, Enum):
     CLIENT_ABORTED = 'client_aborted'
     PREMATURE_CLOSE = 'premature_close'
     MALFORMED_STREAM = 'malformed_stream'
-    # Historical read/plugin compatibility; live transports no longer arm a
-    # semantic-progress termination condition.
     SEMANTIC_PROGRESS_TIMEOUT = 'semantic_progress_timeout'
-    # Historical read compatibility; new attempts never emit this state.
     NO_ACTIONABLE_OUTPUT = 'no_actionable_output'
     EMPTY_RESPONSE = 'empty_response'
     TOOL_PAYLOAD_MISSING = 'tool_payload_missing'
-    # A short, tool-call-free ``stop`` body that is a gateway THROTTLE message
-    # ("rate limit exceeded, retry later"), not a model answer. Some gateways
-    # (CatPaw ``mcli``) return their hourly-limit text as a normal chat
-    # completion — HTTP 200, finish_reason=stop — so without this class the
-    # dispatcher counts a rate-limit as a verified success and never cools the
-    # key down, keeping a broken endpoint sticky (conv mtxxaf2l).
     GATEWAY_LIMIT_RESPONSE = 'gateway_limit_response'
     UNKNOWN = 'unknown'
 
 
-# ── Gateway-throttle text masquerading as a completion ──
-# Some gateways (CatPaw ``mcli``) answer a rate-limited request with HTTP 200
-# and a normal ``finish_reason=stop`` chat body whose entire content is the
-# throttle notice, instead of an HTTP 429. The content is short, carries no
-# tool calls, and matches a small set of known gateway limit phrases. Only a
-# body this constrained is treated as a limit signal — a genuine long model
-# answer that merely mentions throttling is never caught by the length gate.
+# Contract literals (verified by tofu-xtask and mirrored in Rust).
 _GATEWAY_LIMIT_MAX_CHARS = 120
 _GATEWAY_LIMIT_PHRASES = (
-    # CatPaw mcli hourly limit (observed verbatim, 18 chars, conv mtxxaf2l).
     '当前小时请求过于频繁',
     '请求过于频繁',
     'rate limit exceeded',
@@ -65,54 +39,21 @@ _GATEWAY_LIMIT_PHRASES = (
 
 
 def is_gateway_limit_response(content, finish_reason, tool_call_count) -> bool:
-    """True when a ``stop`` body is a gateway throttle notice, not an answer.
-
-    Bounded heuristic: only a SHORT, tool-call-free, ``stop``-finished body
-    whose text matches a known gateway limit phrase qualifies. The length gate
-    is the primary false-positive guard — a real model reply long enough to be
-    useful never fits inside ``_GATEWAY_LIMIT_MAX_CHARS``.
-    """
-    if finish_reason != 'stop' or tool_call_count:
-        return False
-    text = (content or '').strip()
-    if not text or len(text) > _GATEWAY_LIMIT_MAX_CHARS:
-        return False
-    lowered = text.lower()
-    return any(phrase in lowered or phrase in text
-               for phrase in _GATEWAY_LIMIT_PHRASES)
+    """True when a ``stop`` body is a gateway throttle notice, not an answer."""
+    return bool(_rust_call("stream_is_gateway_limit_response", {
+        "content": content if isinstance(content, str) else None,
+        "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+        "tool_call_count": int(tool_call_count or 0),
+    }))
 
 
 _MAX_EVIDENCE_DIAGNOSTICS = 4
 _MAX_EVIDENCE_DIAGNOSTIC_CHARS = 240
-_EVIDENCE_PROJECTED_USAGE_KEYS = frozenset({
-    '_semantic_progress_timeout',
-    '_no_actionable_timeout',
-    '_semantic_idle_timeout_ms',
-    '_no_actionable_timeout_s',
-    '_semantic_progress_idle_ms',
-    '_no_actionable_stall_elapsed_s',
-    '_no_actionable_request_elapsed_s',
-    '_no_actionable_reasoning_chars',
-    '_no_actionable_reasoning_chunks',
-    '_malformed_stream',
-    '_malformed_frames',
-    '_missing_done',
-    '_missing_finish_reason',
-    '_stream_anomaly',
-    '_empty_stop',
-    '_tool_calls_void',
-    '_gateway_limit_response',
-})
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderStreamEvidence:
-    """Fixed-shape, bounded observations from one provider attempt.
-
-    The fields deliberately distinguish transport liveness from semantic
-    progress.  No raw provider body is retained; parser diagnostics are short,
-    redacted descriptions capped both by count and length.
-    """
+    """Fixed-shape, bounded observations from one provider attempt."""
 
     request_elapsed_ms: int = 0
     response_headers_seen: bool = False
@@ -166,6 +107,7 @@ class ProviderStreamEvidence:
     def has_content(self) -> bool:
         return self.content_chars > 0
 
+
 def _legacy_evidence(
     *,
     state: ProviderStreamState,
@@ -175,74 +117,36 @@ def _legacy_evidence(
     malformed_frame_count: int,
 ) -> ProviderStreamEvidence:
     """Build bounded evidence once at the historical tuple boundary."""
-    values = usage if isinstance(usage, dict) else {}
-
-    def _non_negative_int(key: str, fallback: int = 0) -> int:
-        try:
-            return max(0, int(values.get(key, fallback) or 0))
-        except (TypeError, ValueError, OverflowError):
-            return max(0, int(fallback or 0))
-
-    def _seconds_to_ms(key: str) -> int:
-        try:
-            return max(0, round(float(values.get(key) or 0) * 1000))
-        except (TypeError, ValueError, OverflowError):
-            return 0
-
-    elapsed_ms = _non_negative_int('stream_elapsed_ms')
-    semantic_timeout = bool(
-        values.get('_semantic_progress_timeout')
-        or values.get('_no_actionable_timeout')
-        or state in {
-            ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT,
-            ProviderStreamState.NO_ACTIONABLE_OUTPUT,
-        }
-    )
-    stall_age_ms = _non_negative_int(
-        '_semantic_progress_idle_ms',
-        _seconds_to_ms('_no_actionable_stall_elapsed_s'),
-    )
-    raw_tool_payload_cause = values.get('_tool_calls_void')
-    tool_payload_cause = (
-        raw_tool_payload_cause
-        if raw_tool_payload_cause in {'gateway_no_payload', 'filtered'}
-        else ('gateway_no_payload' if raw_tool_payload_cause else '')
-    )
+    ev = _rust_call("stream_legacy_evidence", {
+        "state": state.value,
+        "usage": usage if isinstance(usage, dict) else None,
+        "saw_done": bool(saw_done),
+        "saw_finish_reason": bool(saw_finish_reason),
+        "malformed_frame_count": int(malformed_frame_count),
+    })
     return ProviderStreamEvidence(
-        request_elapsed_ms=elapsed_ms,
-        response_headers_seen=bool(values.get('_response_headers_seen')),
-        transport_byte_count=_non_negative_int('_transport_bytes_received'),
-        sse_event_count=_non_negative_int(
-            '_sse_events_received', _non_negative_int('_chunks_received')),
-        reasoning_chars=_non_negative_int(
-            '_reasoning_chars',
-            _non_negative_int('_no_actionable_reasoning_chars')),
-        reasoning_chunks=_non_negative_int(
-            '_reasoning_chunks',
-            _non_negative_int('_no_actionable_reasoning_chunks')),
-        content_chars=_non_negative_int('_content_chars'),
-        content_chunks=_non_negative_int('_content_chunks'),
-        tool_call_count=_non_negative_int('_valid_tool_calls'),
-        tool_argument_chars=_non_negative_int('_tool_argument_chars'),
-        tool_argument_chunks=_non_negative_int('_tool_argument_chunks'),
-        provider_finish_seen=saw_finish_reason,
-        done_seen=saw_done,
-        malformed_frame_count=malformed_frame_count,
-        semantic_progress_timeout=semantic_timeout,
-        semantic_idle_timeout_ms=_non_negative_int(
-            '_semantic_idle_timeout_ms',
-            _seconds_to_ms('_no_actionable_timeout_s')),
-        empty_response=bool(
-            values.get('_empty_stop')
-            or state is ProviderStreamState.EMPTY_RESPONSE),
-        tool_payload_missing=bool(
-            raw_tool_payload_cause
-            or state is ProviderStreamState.TOOL_PAYLOAD_MISSING),
-        tool_payload_missing_cause=tool_payload_cause,
-        client_aborted=(state is ProviderStreamState.CLIENT_ABORTED),
-        last_semantic_progress_age_ms=stall_age_ms,
-        last_transport_activity_age_ms=_non_negative_int(
-            '_transport_idle_ms'),
+        request_elapsed_ms=int(ev["request_elapsed_ms"]),
+        response_headers_seen=bool(ev["response_headers_seen"]),
+        transport_byte_count=int(ev["transport_byte_count"]),
+        sse_event_count=int(ev["sse_event_count"]),
+        reasoning_chars=int(ev["reasoning_chars"]),
+        reasoning_chunks=int(ev["reasoning_chunks"]),
+        content_chars=int(ev["content_chars"]),
+        content_chunks=int(ev["content_chunks"]),
+        tool_call_count=int(ev["tool_call_count"]),
+        tool_argument_chars=int(ev["tool_argument_chars"]),
+        tool_argument_chunks=int(ev["tool_argument_chunks"]),
+        provider_finish_seen=bool(ev["provider_finish_seen"]),
+        done_seen=bool(ev["done_seen"]),
+        malformed_frame_count=int(ev["malformed_frame_count"]),
+        semantic_progress_timeout=bool(ev["semantic_progress_timeout"]),
+        semantic_idle_timeout_ms=int(ev["semantic_idle_timeout_ms"]),
+        empty_response=bool(ev["empty_response"]),
+        tool_payload_missing=bool(ev["tool_payload_missing"]),
+        tool_payload_missing_cause=str(ev["tool_payload_missing_cause"]),
+        client_aborted=bool(ev["client_aborted"]),
+        last_semantic_progress_age_ms=int(ev["last_semantic_progress_age_ms"]),
+        last_transport_activity_age_ms=int(ev["last_transport_activity_age_ms"]),
     )
 
 
@@ -252,75 +156,12 @@ def project_legacy_stream_usage(
     state: ProviderStreamState,
     evidence: ProviderStreamEvidence,
 ) -> dict[str, Any]:
-    """Compatibility projection derived only from typed evidence.
-
-    Legacy consumers may continue reading underscore-prefixed markers, but
-    they no longer participate in deciding the result.  Every marker here is
-    a projection of ``ProviderStreamEvidence`` plus the already-closed state.
-    """
-    values = dict(usage) if isinstance(usage, dict) else {}
-    for key in _EVIDENCE_PROJECTED_USAGE_KEYS:
-        values.pop(key, None)
-    values['_stream_state'] = state.value
-    values['stream_elapsed_ms'] = evidence.request_elapsed_ms
-    values['_response_headers_seen'] = evidence.response_headers_seen
-    values['_transport_bytes_received'] = evidence.transport_byte_count
-    values['_sse_events_received'] = evidence.sse_event_count
-    # Historically ``_chunks_received`` counted provider payload objects and
-    # excluded the terminal ``[DONE]`` sentinel.  Keep that exact projection
-    # while the typed evidence exposes the complete SSE event count.
-    values['_chunks_received'] = max(
-        0,
-        evidence.sse_event_count - (1 if evidence.done_seen else 0),
-    )
-    values['_reasoning_chars'] = evidence.reasoning_chars
-    values['_reasoning_chunks'] = evidence.reasoning_chunks
-    values['_content_chars'] = evidence.content_chars
-    values['_content_chunks'] = evidence.content_chunks
-    values['_valid_tool_calls'] = evidence.tool_call_count
-    values['_tool_argument_chars'] = evidence.tool_argument_chars
-    values['_tool_argument_chunks'] = evidence.tool_argument_chunks
-    values['_transport_idle_ms'] = evidence.last_transport_activity_age_ms
-
-    if evidence.semantic_progress_timeout:
-        if state is ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT:
-            values['_semantic_progress_timeout'] = True
-            # Retain the historical usage marker for tuple/usage consumers.
-            # The typed evidence above remains the sole authority for both
-            # projections; callers must not infer the stream state from it.
-            values['_no_actionable_timeout'] = True
-        values['_semantic_progress_idle_ms'] = (
-            evidence.last_semantic_progress_age_ms)
-        values['_semantic_idle_timeout_ms'] = evidence.semantic_idle_timeout_ms
-        values['_no_actionable_timeout_s'] = round(
-            evidence.semantic_idle_timeout_ms / 1000, 3)
-        if state is ProviderStreamState.NO_ACTIONABLE_OUTPUT:
-            values['_no_actionable_timeout'] = True
-        values['_no_actionable_stall_elapsed_s'] = round(
-            evidence.last_semantic_progress_age_ms / 1000, 3)
-        values['_no_actionable_request_elapsed_s'] = round(
-            evidence.request_elapsed_ms / 1000, 3)
-        values['_no_actionable_reasoning_chars'] = evidence.reasoning_chars
-        values['_no_actionable_reasoning_chunks'] = evidence.reasoning_chunks
-    if evidence.malformed_frame_count:
-        values['_malformed_stream'] = True
-        values['_malformed_frames'] = evidence.malformed_frame_count
-    if state is not ProviderStreamState.CLIENT_ABORTED:
-        if not evidence.done_seen:
-            values['_missing_done'] = True
-        if not evidence.provider_finish_seen:
-            values['_missing_finish_reason'] = True
-    if state is ProviderStreamState.EMPTY_RESPONSE:
-        values['_empty_stop'] = True
-    if state is ProviderStreamState.TOOL_PAYLOAD_MISSING:
-        values['_tool_calls_void'] = (
-            evidence.tool_payload_missing_cause or 'gateway_no_payload')
-    if state not in {
-            ProviderStreamState.PROVIDER_FINISHED,
-            ProviderStreamState.CLIENT_ABORTED,
-    }:
-        values['_stream_anomaly'] = True
-    return values
+    """Compatibility projection derived only from typed evidence."""
+    return _rust_call("stream_project_legacy_usage", {
+        "usage": usage if isinstance(usage, dict) else None,
+        "state": state.value,
+        "evidence": asdict(evidence),
+    })
 
 
 class UnverifiedProviderStreamError(RuntimeError):
@@ -346,14 +187,7 @@ def classify_provider_stream_state(
     no_actionable_timeout: bool = False,
     gateway_limit_response: bool = False,
 ) -> ProviderStreamState:
-    """Derive exactly one state from parser evidence, in failure priority.
-
-    A provider finish frame is positive completion evidence only when no frame
-    was dropped and the response shape is usable.  ``[DONE]`` is deliberately
-    absent from this decision: some compatible providers omit it after an
-    otherwise authoritative finish frame, while a ``[DONE]`` with no finish
-    reason still proves no semantic completion at all.
-    """
+    """Derive exactly one state from parser evidence, in failure priority."""
     if aborted:
         return ProviderStreamState.CLIENT_ABORTED
     if malformed_frame_count > 0:
@@ -375,49 +209,23 @@ def _state_from_legacy_usage(
     finish_reason: str | None,
     usage: Any,
 ) -> ProviderStreamState:
-    values = usage if isinstance(usage, dict) else {}
-    raw_state = values.get('_stream_state') or values.get('streamState')
-    if raw_state:
-        if isinstance(raw_state, ProviderStreamState):
-            return raw_state
-        try:
-            return ProviderStreamState(str(raw_state))
-        except ValueError:
-            return ProviderStreamState.UNKNOWN
-    if values.get('_semantic_progress_timeout'):
-        return ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT
-    if values.get('_no_actionable_timeout'):
-        return ProviderStreamState.NO_ACTIONABLE_OUTPUT
-    if values.get('_malformed_stream') or values.get('_malformed_frames'):
-        return ProviderStreamState.MALFORMED_STREAM
-    if values.get('_tool_calls_void'):
-        return ProviderStreamState.TOOL_PAYLOAD_MISSING
-    if values.get('_empty_stop'):
-        return ProviderStreamState.EMPTY_RESPONSE
-    if values.get('_missing_finish_reason') or values.get('_stream_anomaly'):
-        return ProviderStreamState.PREMATURE_CLOSE
-    if finish_reason in {'premature_close', 'abnormal_stop'}:
-        return ProviderStreamState.PREMATURE_CLOSE
-    if finish_reason in {'aborted', 'interrupted'}:
-        return ProviderStreamState.CLIENT_ABORTED
-    if finish_reason in {None, '', 'error', 'timeout'}:
+    if isinstance(usage, dict):
+        raw = usage.get('_stream_state') or usage.get('streamState')
+        if isinstance(raw, ProviderStreamState):
+            return raw
+    state_str = _rust_call("stream_state_from_legacy_usage", {
+        "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+        "usage": usage if isinstance(usage, dict) else None,
+    })
+    try:
+        return ProviderStreamState(state_str)
+    except ValueError:
         return ProviderStreamState.UNKNOWN
-    # Compatibility boundary only. Production parser results always carry an
-    # explicit state; old tests/adapters that return a three-tuple can still
-    # prove completion with a non-empty provider finish reason.
-    if finish_reason:
-        return ProviderStreamState.PROVIDER_FINISHED
-    return ProviderStreamState.UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderStreamResult:
-    """One parsed provider attempt with explicit completion evidence.
-
-    ``compatibility_finish_reason`` preserves the historical default ``stop``
-    seen by tuple-unpacking callers.  ``provider_finish_reason`` is different:
-    it is ``None`` unless a provider finish frame was actually observed.
-    """
+    """One parsed provider attempt with explicit completion evidence."""
 
     message: dict[str, Any]
     compatibility_finish_reason: str
@@ -449,40 +257,31 @@ class ProviderStreamResult:
         if evidence.done_seen != self.saw_done:
             raise ValueError('evidence.done_seen and saw_done must agree')
         if evidence.provider_finish_seen != self.saw_finish_reason:
-            raise ValueError(
-                'evidence.provider_finish_seen and saw_finish_reason must agree')
+            raise ValueError('evidence.provider_finish_seen and saw_finish_reason must agree')
         if evidence.malformed_frame_count != self.malformed_frame_count:
-            raise ValueError(
-                'evidence malformed count and malformed_frame_count must agree')
+            raise ValueError('evidence malformed count and malformed_frame_count must agree')
         has_provider_finish = bool(self.provider_finish_reason)
         if self.saw_finish_reason != has_provider_finish:
-            raise ValueError(
-                'saw_finish_reason and provider_finish_reason must agree')
+            raise ValueError('saw_finish_reason and provider_finish_reason must agree')
         if (self.state is ProviderStreamState.PROVIDER_FINISHED
                 and not self.saw_finish_reason):
-            raise ValueError(
-                'provider_finished requires an observed provider finish frame')
+            raise ValueError('provider_finished requires an observed provider finish frame')
         if (self.state is ProviderStreamState.MALFORMED_STREAM
                 and self.malformed_frame_count < 1):
-            raise ValueError(
-                'malformed_stream requires at least one malformed frame')
+            raise ValueError('malformed_stream requires at least one malformed frame')
         if (self.state is ProviderStreamState.PREMATURE_CLOSE
                 and self.saw_finish_reason):
-            raise ValueError(
-                'premature_close cannot carry an observed provider finish frame')
+            raise ValueError('premature_close cannot carry an observed provider finish frame')
         if (self.state in {
                 ProviderStreamState.EMPTY_RESPONSE,
                 ProviderStreamState.TOOL_PAYLOAD_MISSING,
         } and not self.saw_finish_reason):
-            raise ValueError(
-                f'{self.state.value} requires an observed provider finish frame')
+            raise ValueError(f'{self.state.value} requires an observed provider finish frame')
         if (self.state in {
                 ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT,
                 ProviderStreamState.NO_ACTIONABLE_OUTPUT,
-        }
-                and not evidence.semantic_progress_timeout):
-            raise ValueError(
-                f'{self.state.value} requires matching typed evidence')
+        } and not evidence.semantic_progress_timeout):
+            raise ValueError(f'{self.state.value} requires matching typed evidence')
 
     @property
     def finish_reason(self) -> str:
@@ -493,18 +292,14 @@ class ProviderStreamResult:
         return self.state is ProviderStreamState.PROVIDER_FINISHED
 
     def require_verified(self, *, context: str = '') -> 'ProviderStreamResult':
-        """Return self only when provider terminal evidence is authoritative."""
         if not self.is_verified_complete:
             raise UnverifiedProviderStreamError(self, context=context)
         return self
 
     def with_usage(self, usage: dict[str, Any] | None) -> 'ProviderStreamResult':
         normalized_usage = project_legacy_stream_usage(
-            usage,
-            state=self.state,
-            evidence=self.evidence,
+            usage, state=self.state, evidence=self.evidence,
         )
-        # Fixed-shape per-request evidence; no prompt, body or headers.
         ev = self.evidence
         normalized_usage['_stream_terminal'] = {
             'state': self.state.value,
@@ -540,7 +335,6 @@ class ProviderStreamResult:
         finish_reason: str | None,
         usage: dict[str, Any] | None,
     ) -> 'ProviderStreamResult':
-        """Adapt one historical three-tuple at the compatibility boundary."""
         state = _state_from_legacy_usage(finish_reason, usage)
         values = dict(usage) if isinstance(usage, dict) else None
         saw_finish = bool(
@@ -562,15 +356,10 @@ class ProviderStreamResult:
         try:
             malformed_frame_count = max(0, int(raw_malformed_count))
         except (TypeError, ValueError, OverflowError):
-            # Keep an untrusted diagnostic consistent with the fail-closed
-            # state selected above instead of crashing the compatibility seam.
             malformed_frame_count = 1 if raw_malformed_count else 0
         if state is ProviderStreamState.MALFORMED_STREAM:
             malformed_frame_count = max(1, malformed_frame_count)
         if values is not None:
-            # Once the historical tuple crosses this adapter it has a closed
-            # typed state. Keep tuple-unpacking consumers on that same decision
-            # instead of making them reconstruct it again from old flags.
             values['_stream_state'] = state.value
         evidence = _legacy_evidence(
             state=state,
@@ -593,11 +382,6 @@ class ProviderStreamResult:
 
 
 def ensure_provider_stream_result(value: Any) -> ProviderStreamResult:
-    """Return ``value`` as :class:`ProviderStreamResult`.
-
-    This adapter accepts only the historical three-item return shape.  Any
-    other shape is a programmer error rather than an invitation to guess.
-    """
     if isinstance(value, ProviderStreamResult):
         return value
     if isinstance(value, (tuple, list)) and len(value) == 3:
@@ -612,7 +396,6 @@ def require_verified_provider_stream_result(
     *,
     context: str = '',
 ) -> ProviderStreamResult:
-    """Adapt one provider result and reject adoption without finish evidence."""
     return ensure_provider_stream_result(value).require_verified(
         context=context)
 

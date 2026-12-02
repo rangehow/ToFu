@@ -1,9 +1,10 @@
-//! Lazy historical Turn-image validation, ported from
+//! Lazy historical Turn-image validation and owner-scope hashing, ported from
 //! `lib/conversation_sync/turn_images.py`.
 //!
 //! The storage sidecar returns one owner/revision-fenced encoded payload. This
-//! module enforces the byte budget, verifies base64 and sniffs the real image
-//! MIME before an HTTP adapter may expose bytes to a browser.
+//! module enforces the byte budget, verifies base64, sniffs the real image MIME,
+//! and computes the BLAKE2s-96 personalized owner cache scope before an HTTP
+//! adapter may expose bytes to a browser.
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -79,6 +80,165 @@ pub fn decode_stored_turn_image(value: &str) -> Result<DecodedTurnImage, TurnIma
     })
 }
 
+/// Pure-Rust RFC 7693 BLAKE2s with configurable digest length (1..=32) and
+/// 8-byte personalization. Zero external crates, `#![forbid(unsafe_code)]`.
+fn blake2s_personalized(input: &[u8], out_len: usize, person: &[u8]) -> Vec<u8> {
+    const IV: [u32; 8] = [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+    ];
+    const SIGMA: [[usize; 16]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    ];
+
+    let mut param = [0u8; 32];
+    param[0] = out_len as u8;
+    param[1] = 0; // key length
+    param[2] = 1; // fanout
+    param[3] = 1; // depth
+    let plen = person.len().min(8);
+    param[24..24 + plen].copy_from_slice(&person[..plen]);
+
+    let mut h = IV;
+    for i in 0..8 {
+        let p = u32::from_le_bytes([
+            param[4 * i],
+            param[4 * i + 1],
+            param[4 * i + 2],
+            param[4 * i + 3],
+        ]);
+        h[i] ^= p;
+    }
+
+    let compress = |h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool| {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(h);
+        v[8..].copy_from_slice(&IV);
+        v[12] ^= t as u32;
+        v[13] ^= (t >> 32) as u32;
+        if last {
+            v[14] = !v[14];
+        }
+        #[inline]
+        fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }
+        for s in &SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+    };
+
+    if input.is_empty() {
+        let block = [0u8; 64];
+        compress(&mut h, &block, 0, true);
+    } else {
+        let mut offset = 0usize;
+        let mut t = 0u64;
+        while input.len() - offset > 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[offset..offset + 64]);
+            t += 64;
+            compress(&mut h, &block, t, false);
+            offset += 64;
+        }
+        let rem = input.len() - offset;
+        let mut block = [0u8; 64];
+        block[..rem].copy_from_slice(&input[offset..]);
+        t += rem as u64;
+        compress(&mut h, &block, t, true);
+    }
+
+    let mut out = Vec::with_capacity(32);
+    for word in h {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// Partition private browser caches without making scope a credential.
+/// Matches `hashlib.blake2s(digest_size=12, person=b"tofuimg")` over
+/// `f"{user_id}\0{conversation_id}"`.
+pub fn turn_image_owner_scope(user_id: i64, conversation_id: &str) -> Result<String, String> {
+    if user_id < 1 || conversation_id.is_empty() {
+        return Err("Invalid Turn image owner scope".to_owned());
+    }
+    let mut material = Vec::with_capacity(32 + conversation_id.len());
+    material.extend_from_slice(user_id.to_string().as_bytes());
+    material.push(0);
+    material.extend_from_slice(conversation_id.as_bytes());
+    let digest = blake2s_personalized(&material, 12, b"tofuimg");
+    let mut hex = String::with_capacity(24);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok(hex)
+}
+
+/// Validate request parameters for a lazy historical turn image read.
+pub fn validate_turn_image_request(
+    conversation_id: &str,
+    turn_id: &str,
+    user_id: i64,
+    projection_revision: i64,
+    image_index: i64,
+    max_turn_images: i64,
+) -> Result<(), String> {
+    if conversation_id.is_empty()
+        || conversation_id.chars().count() > 256
+        || turn_id.is_empty()
+        || turn_id.chars().count() > 128
+        || user_id < 1
+        || projection_revision < 1
+        || image_index < 0
+        || image_index >= max_turn_images
+    {
+        return Err("Invalid conversation Turn image request".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +301,29 @@ mod tests {
             decode_stored_turn_image(&encoded(&raw)),
             Err(TurnImageError::ByteBudget)
         );
+    }
+
+    #[test]
+    fn owner_scope_matches_python_blake2s_golden_vectors() {
+        assert_eq!(
+            turn_image_owner_scope(1, "conv-1").unwrap(),
+            "522fa7558dd7a0475b345859"
+        );
+        assert_eq!(
+            turn_image_owner_scope(7, "conv").unwrap(),
+            "1036b372ac269774a405c9b8"
+        );
+        let long_cn = format!("中文会话-{}", "x".repeat(80));
+        assert_eq!(
+            turn_image_owner_scope(42, &long_cn).unwrap(),
+            "f4995c5b1a3fff0a1e90cd6a"
+        );
+        let long_a = "a".repeat(256);
+        assert_eq!(
+            turn_image_owner_scope(999_999, &long_a).unwrap(),
+            "b1e4e11572807dc6f45ae9ef"
+        );
+        assert!(turn_image_owner_scope(0, "conv").is_err());
+        assert!(turn_image_owner_scope(1, "").is_err());
     }
 }

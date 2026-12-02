@@ -41,14 +41,19 @@ impl Encoder {
     pub fn loaded(&self) -> bool {
         self.core.get().is_some()
     }
-    pub(crate) fn count(&self, text: &str, scratch: &mut Option<fancy_regex::Regex>) -> Result<u64, Error> {
+    pub(crate) fn count(
+        &self,
+        text: &str,
+        scratch: &mut Option<fancy_regex::Regex>,
+    ) -> Result<u64, Error> {
         if text.is_empty() {
             return Ok(0);
         }
-        let core = self.core.get_or_init(|| crate::token_rank_counter::RankCounter::new(self.encoding));
+        let core = self
+            .core
+            .get_or_init(|| crate::token_rank_counter::RankCounter::new(self.encoding));
         let core = core.as_ref().map_err(|e| *e)?;
         core.count(text, scratch)
-
     }
 }
 #[derive(Clone, Copy)]

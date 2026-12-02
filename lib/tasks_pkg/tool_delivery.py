@@ -1,19 +1,16 @@
 """Explicit tool-supplied final replies through the ordinary root terminal sink.
 
-Applications bind an ephemeral request after committing their delivery intent.
-The root consumes it only after a successful sole-call receipt and a verified
-provider finish. The application verifier owns durable authority. This port
-does not persist, restart, accept results, settle usage, or call a model.
+Pure digest and sole-call verification run single-path in Rust
+(`tofu-tasks-core::delivery_and_events`).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import json
 from typing import Callable
 
 from lib.agent_core.execution_limits import execution_limit_reason
 from lib.llm.stream_result import ProviderStreamResult
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 EXIT_REASON = 'explicit_tool_delivery'
 _REQUEST = '_explicitToolDeliveryRequest'
@@ -21,27 +18,22 @@ _COMMIT = '_explicitToolDeliveryCommit'
 
 
 def arguments_digest(arguments: dict) -> str:
-    return hashlib.sha256(json.dumps(arguments, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':')).encode()).hexdigest()
+    return str(_bridge.call('delivery_and_events.arguments_digest', {'arguments': arguments}))
 
 
 def sole_call(message: dict, call_id: str, name: str, digest: str) -> bool:
     if not isinstance(message, dict):
         return False
-    calls = message.get('tool_calls') or []
-    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-        return False
-    call = calls[0]
-    function = call.get('function') or {}
-    if not isinstance(function, dict):
-        return False
-    arguments = function.get('arguments')
-    try:
-        arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
-        return (call.get('id') == call_id and function.get('name') == name
-                and isinstance(arguments, dict) and arguments_digest(arguments) == digest)
-    except (TypeError, ValueError):
-        return False
+    return bool(_bridge.call(
+        'delivery_and_events.sole_call',
+        {
+            'message': {'tool_calls': message.get('tool_calls')},
+            'call_id': str(call_id),
+            'name': str(name),
+            'digest': str(digest),
+        },
+        sanitize=True,
+    ))
 
 
 def require_current_sole_call(task: dict, call_id: str, name: str, arguments: dict) -> None:

@@ -125,3 +125,61 @@ def test_vite_cache_headers_keep_redirects_uncached():
     assert bundle_response.headers['Cache-Control'] == (
         'public, max-age=31536000, immutable')
     assert redirect_response.headers['Cache-Control'] == 'no-store'
+
+
+@pytest.mark.parametrize('status', [404, 500, 503])
+@pytest.mark.parametrize('path', [
+    '/static/vite/assets/main-deadbeef.js',
+    '/static/vite/assets/main-deadbeef.css',
+    '/static/vite/assets/zh.generated-deadbeef.json',
+    '/static/styles.css?v=0.19.3',
+    '/static/app.js',
+])
+def test_static_error_responses_are_never_cached_or_retyped(status, path):
+    """HTTP 4xx/5xx static responses must stay no-store with their error MIME."""
+    app = create_base_app('static-error-cache-test', {'TESTING': True})
+    register_static_cache_headers(app)
+
+    @app.get('/static/<path:_filename>')
+    async def fail(_filename: str):
+        return f'<h2>{status}</h2>', status, {'Content-Type': 'text/html; charset=utf-8'}
+
+    async def exercise():
+        async with app.test_app():
+            return await app.test_client().get(path)
+
+    response = asyncio.run(exercise())
+    assert response.status_code == status
+    assert response.headers.get('Cache-Control') == 'no-store'
+    assert response.content_type.startswith('text/html')
+
+
+def test_static_304_keeps_asset_cache_policy_without_overwriting_content_type():
+    """RFC 9110 §15.4.5: 304 carries the asset's Cache-Control, not no-store."""
+    app = create_base_app('static-304-cache-test', {'TESTING': True})
+    register_static_cache_headers(app)
+
+    @app.get('/static/vite/assets/main-1234abcd.js')
+    async def revalidated():
+        return '', 304, {'ETag': '"v1"'}
+
+    @app.get('/static/vite/assets/partial-1234abcd.js')
+    async def partial():
+        return 'const x = 1;', 206, {'Content-Range': 'bytes 0-11/12'}
+
+    async def exercise():
+        async with app.test_app():
+            client = app.test_client()
+            return (
+                await client.get('/static/vite/assets/main-1234abcd.js'),
+                await client.get('/static/vite/assets/partial-1234abcd.js'),
+            )
+
+    not_modified, partial_response = asyncio.run(exercise())
+    assert not_modified.status_code == 304
+    assert not_modified.headers['Cache-Control'] == (
+        'public, max-age=31536000, immutable')
+    assert partial_response.status_code == 206
+    assert partial_response.content_type.startswith('text/javascript')
+    assert partial_response.headers['Cache-Control'] == (
+        'public, max-age=31536000, immutable')

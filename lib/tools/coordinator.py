@@ -214,7 +214,7 @@ for _name, _definition, _description in (
      'List a page of registered Worker execution assignments for this original request, including work from earlier Coordinator turns. '
      'This is not a roster of every created conversation: use list_conversations with scope=project to find empty conversation shells. '
      'Use scope=project on new human input to find earlier work in this Coordinator binding (history pages of up to 32 rows). A page keeps only the rows that fit one readable result; use next_cursor as after_id to continue exactly after the last row shown. An empty filtered page can still have a cursor. Source Turn and current_request distinguish earlier objectives. '
-     'Delegations whose Worker is still starting, or could not start, are listed under starting_workers. Passive facts only; get_project_assignment reads full evidence.'),
+     'Delegations whose Worker is still starting, or could not start, are listed under starting_workers. Pending independent review loops are listed under review_loops; poll each loop_id in its own call. Passive facts only; get_project_assignment reads full evidence.'),
     ('cancel_project_work', 'cancelProjectWork',
      'Cancel a Worker this Coordinator binding dispatched, in any of its requests (an automatic continuation included). Withdraws its grant and stops every live attempt in its Worker conversation, including turns that ran without the assignment binding. '
      'Late background-command results stay attached to the cancelled attempt as assignment evidence and never start another automatic Worker turn; running commands are not killed. '
@@ -265,7 +265,9 @@ for _name, _definition, _description in (
      'A new delegation registers its outcome on your task board: with no board_task_keys, exactly one open row '
      'with this title is reused, otherwise one in-progress row with this title is added, and its key becomes the '
      'stored board coverage. Name board_task_keys from update_task_progress(read={}).taskKeys to cover different '
-     'outcomes explicitly ([] names none; many-to-many is allowed). Coverage is descriptive only, never authority; '
+     'outcomes explicitly ([] names none; many-to-many is allowed). Naming board_task_keys automatically promotes '
+     'matching pending next_action rows or replaces dead active_dispatch blockers on those rows with this assignment. '
+     'Coverage is descriptive only, never authority; '
      'without a board it is unknown (rework inherits). '
      'No per-worker user action is required. The Worker lives in this Coordinator’s collapsible sidebar conversation group and remains directly openable. Supply a concrete brief with context, '
      'dependencies and ownership, and list each concrete, checkable requirement of the result in acceptance: '

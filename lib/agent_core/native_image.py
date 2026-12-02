@@ -23,11 +23,16 @@ class _NativeImage:
         raise NotImplementedError
 
     def __init__(self, *, source: Path, sha256: str, application_version: str, budget: Budget):
-        if (not isinstance(source, Path) or not source.is_absolute() or not isinstance(budget, Budget)
-                or not isinstance(sha256, str) or len(sha256) != 64
-                or any(ch not in '0123456789abcdef' for ch in sha256)
-                or not isinstance(application_version, str) or not application_version):
+        from lib.agent_core import _rust_bridge
+        if not isinstance(budget, Budget):
             raise NativeConfigurationError('shared native image requires pinned source and bounds')
+        _rust_bridge.call('archive_validate_pin', {
+            'path_is_absolute': isinstance(source, Path) and source.is_absolute(),
+            'sha256': sha256 if isinstance(sha256, str) else None,
+            'application_version': application_version if isinstance(application_version, str) else None,
+            'require_version': True,
+            'error_message': 'shared native image requires pinned source and bounds',
+        })
         self.sha256, self.application_version = sha256, application_version
         self.budget = budget
         self._loop = None
@@ -187,10 +192,14 @@ class NativeExecutableImage(_NativeImage):
                          application_version=application_version, budget=budget)
         self.binary = binary
         if token_library is not None or token_library_sha256 is not None:
-            if (not isinstance(token_library, Path) or not token_library.is_absolute()
-                    or not isinstance(token_library_sha256, str) or len(token_library_sha256) != 64
-                    or any(ch not in '0123456789abcdef' for ch in token_library_sha256)):
-                raise NativeConfigurationError('installed token library requires its own path and pin')
+            from lib.agent_core import _rust_bridge
+            _rust_bridge.call('archive_validate_pin', {
+                'path_is_absolute': isinstance(token_library, Path) and token_library.is_absolute(),
+                'sha256': token_library_sha256 if isinstance(token_library_sha256, str) else None,
+                'application_version': None,
+                'require_version': False,
+                'error_message': 'installed token library requires its own path and pin',
+            })
         self.token_library, self.token_library_sha256 = token_library, token_library_sha256
 
     def _seal(self):

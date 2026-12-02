@@ -190,8 +190,7 @@ fn scopes(
             let parallel = match overlap {
                 Overlap::Every => true,
                 Overlap::Qualified(names) => {
-                    call.proof.permission() == Permission::Read
-                        && names.contains(call.proof.name())
+                    call.proof.permission() == Permission::Read && names.contains(call.proof.name())
                 }
             };
             let scope = Scope::with_parent(

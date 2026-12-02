@@ -8,6 +8,7 @@ from lib.log import get_logger
 from lib.skills import SKILL_TOOL_NAMES
 from lib.tasks_pkg.executor import _build_simple_meta, _finalize_tool_round
 from lib.tasks_pkg.executor import tool_registry
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tool_results.tool_rejection import stamp_tool_rejection
 
 logger = get_logger(__name__)
@@ -91,21 +92,14 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
             )
             matches = list(search_result.get('matches') or ())
             online_status = dict(search_result.get('online') or {})
-            degraded = (online_status.get('ok') is False
-                        or bool(online_status.get('verification_errors')))
-            search_badge = ('⚠️ partial' if degraded else
-                            f'🔎 {len(matches)} matches' if matches else
-                            '🔎 no matches')
-            content = render_skill_search(
-                query,
-                list(search_result.get('matches') or ()),
-                online_status=dict(search_result.get('online') or {}),
+            search_meta = _rust_bridge.call(
+                'handlers.skill_search_badge_and_receipt',
+                {'matches': matches, 'online_status': online_status},
+                sanitize=True,
             )
-            usage_receipt = {
-                'trigger': 'search', 'status': 'discovered',
-                'installed_matches': sum(bool(m.get('installed')) for m in matches),
-                'catalog_matches': sum(not m.get('installed') for m in matches),
-            }
+            search_badge = search_meta['badge']
+            content = render_skill_search(query, matches, online_status=online_status)
+            usage_receipt = dict(search_meta['receipt'])
 
         elif fn_name == 'load_skill':
             from lib.skills import load_skill
@@ -114,6 +108,7 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
                 project_path=primary,
                 extra_paths=extras,
                 owner_user_id=owner_user_id,
+                executable_catalog=task.get('_executable_tool_catalog'),
             )
             from lib.skills.activation import instruction_receipt
             usage_receipt = instruction_receipt(
@@ -170,24 +165,20 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
                     status = 'error'
                 else:
                     memory = result['memory']
-                    content = '\n'.join([
-                        'Skill installed and verified.',
-                        f'id: {memory["id"]}',
-                        f'name: {memory.get("name") or memory["id"]}',
-                        f'scope: {memory.get("scope") or "global"}',
-                        f'catalog_id: {result["catalog_id"]}',
-                        f'source_revision: {result["source_revision"]}',
-                        f'source_registry: '
-                        f'{result.get("source_registry") or "curated"}',
-                        f'content_sha256: {result["content_sha256"]}',
-                        'bundled_scripts_executed: false',
-                    ])
+                    content = str(
+                        _rust_bridge.call(
+                            'handlers.format_skill_install_result',
+                            {'result': result},
+                            sanitize=True,
+                        )
+                    )
                     from lib.skills import load_skill
                     from lib.skills.activation import instruction_receipt
                     try:
                         instructions = load_skill(
                             memory['id'], project_path=primary, extra_paths=extras,
-                            owner_user_id=owner_user_id)
+                            owner_user_id=owner_user_id,
+                            executable_catalog=task.get('_executable_tool_catalog'))
                     except Exception as exc:
                         logger.warning('skill instruction read failed for %s: %s',
                                        memory['id'], type(exc).__name__)
@@ -210,13 +201,13 @@ def _handle_skill_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
         content = 'Skill operation failed safely; no unverified change was made.'
         status = 'error'
 
-    ok = status == 'done' and not content.startswith((
-        'Skill not found:', 'Skill **', 'Invalid skill',
-        'Failed to read skill', 'Failed to stat skill resource:',
-        'Failed to read skill resource:', 'Skill resource not found:',
-        'Skill resource is too large', 'Skill resource is binary',
-        'Skill operation failed:',
-    ))
+    ok = bool(
+        _rust_bridge.call(
+            'handlers.skill_content_is_ok',
+            {'status': status, 'content': str(content or '')},
+            sanitize=True,
+        )
+    )
     if not ok and status == 'done':
         status = 'error'
     meta = _result_meta(fn_name, title, content, ok=ok)

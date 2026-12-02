@@ -1,0 +1,787 @@
+//! OAuth flow manager domain logic: callback relay HTML & query/CSRF validation,
+//! exchange error classification, status projection, Codex destination fencing,
+//! scoped native header verification, desktop snapshot validation, Antigravity
+//! ACP/manifest helpers, and per-turn sticky-routing state.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use url::Url;
+
+use crate::error::OAuthError;
+use crate::json_util::{constant_time_eq, py_str_or_empty, safe_expiry_f64, truncate_chars};
+use crate::jwt::{account_fingerprint, codex_access_token_account_id};
+
+pub const RELAY_HTML: &str = r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>OAuth Callback</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+       display: flex; justify-content: center; align-items: center;
+       min-height: 100vh; margin: 0; background: #1a1a2e; color: #eee; }
+.card { text-align: center; padding: 40px; border-radius: 16px;
+        background: #16213e; box-shadow: 0 8px 32px rgba(0,0,0,0.3); max-width: 420px; }
+.icon { font-size: 64px; margin-bottom: 16px; }
+h1 { margin: 0 0 12px; font-size: 24px; color: #4ecca3; }
+p { color: #aaa; margin: 8px 0; }
+.countdown { color: #888; font-size: 14px; margin-top: 20px; }
+.code-box { font-family: monospace; background: #1a1a2e; padding: 8px 12px;
+            border-radius: 6px; margin: 12px 0; word-break: break-all; font-size: 13px;
+            color: #4ecca3; border: 1px solid #333; }
+.fallback { display: none; margin-top: 16px; }
+.fallback p { font-size: 13px; color: #999; }
+</style>
+<script>
+(function() {
+  var code = "CODE_PLACEHOLDER";
+  var state = "STATE_PLACEHOLDER";
+  var provider = "PROVIDER_PLACEHOLDER";
+  var error = "ERROR_PLACEHOLDER";
+
+  if (error && error !== "") {
+    document.addEventListener('DOMContentLoaded', function() {
+      document.getElementById('icon').textContent = '❌';
+      document.getElementById('title').textContent = 'Authorization Failed';
+      document.getElementById('title').style.color = '#e74c3c';
+      document.getElementById('desc').textContent = error;
+      document.getElementById('countdown-area').style.display = 'none';
+    });
+    return;
+  }
+
+  // Try to send the code back to the opener via postMessage
+  var sent = false;
+  if (window.opener) {
+    try {
+      window.opener.postMessage({
+        type: 'oauth_callback',
+        provider: provider,
+        code: code,
+        state: state
+      }, '*');
+      sent = true;
+    } catch(e) {
+      console.error('postMessage failed:', e);
+    }
+  }
+
+  // Also try BroadcastChannel as fallback (works when popup loses opener ref)
+  try {
+    var bc = new BroadcastChannel('oauth_callback');
+    bc.postMessage({ type: 'oauth_callback', provider: provider, code: code, state: state });
+    sent = true;
+    setTimeout(function() { bc.close(); }, 1000);
+  } catch(e) {}
+
+  document.addEventListener('DOMContentLoaded', function() {
+    if (sent) {
+      // Auto-close after 3 seconds
+      var t = 3;
+      setInterval(function() {
+        if (--t <= 0) window.close();
+        var el = document.getElementById('cd');
+        if (el) el.textContent = t;
+      }, 1000);
+    } else {
+      // Can't relay — show the code for manual copy
+      document.getElementById('fallback').style.display = 'block';
+      document.getElementById('manual-code').textContent = code;
+      document.getElementById('countdown-area').style.display = 'none';
+      document.getElementById('desc').textContent = 'Please copy the code below and paste it in the Tofu settings.';
+    }
+  });
+})();
+</script>
+</head><body>
+<div class="card">
+  <div class="icon" id="icon">✅</div>
+  <h1 id="title">Authorization Successful</h1>
+  <p id="desc">Sending authorization code back to Tofu…</p>
+  <p class="countdown" id="countdown-area">This window will close in <span id="cd">3</span> seconds…</p>
+  <div class="fallback" id="fallback">
+    <p>Could not automatically relay the code. Please copy it and paste in the Tofu settings:</p>
+    <div class="code-box" id="manual-code"></div>
+  </div>
+</div>
+</body></html>"#;
+
+fn js_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Parse an HTTP relay callback path, validate CSRF state, and render the relay HTML.
+pub fn render_relay_html(provider: &str, request_path: &str, expected_state: &str) -> Value {
+    let full = format!("http://localhost{request_path}");
+    let mut error: Option<String> = None;
+    let mut error_desc: Option<String> = None;
+    let mut code = String::new();
+    let mut state = String::new();
+    if let Ok(parsed) = Url::parse(&full) {
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "error" if error.is_none() => error = Some(v.into_owned()),
+                "error_description" if error_desc.is_none() => error_desc = Some(v.into_owned()),
+                "code" if code.is_empty() => code = v.into_owned(),
+                "state" if state.is_empty() => state = v.into_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(err) = error {
+        let desc = error_desc.unwrap_or_else(|| err.clone());
+        let html = RELAY_HTML
+            .replace("CODE_PLACEHOLDER", "")
+            .replace("STATE_PLACEHOLDER", "")
+            .replace("PROVIDER_PLACEHOLDER", provider)
+            .replace("ERROR_PLACEHOLDER", &format!("{err}: {desc}"));
+        return json!({
+            "html": html,
+            "outcome": "oauth_error",
+            "error": err,
+            "error_description": desc,
+            "code_len": 0,
+        });
+    }
+    if !state.is_empty() && !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        let html = RELAY_HTML
+            .replace("CODE_PLACEHOLDER", "")
+            .replace("STATE_PLACEHOLDER", "")
+            .replace("PROVIDER_PLACEHOLDER", provider)
+            .replace(
+                "ERROR_PLACEHOLDER",
+                "State parameter mismatch (CSRF protection)",
+            );
+        return json!({
+            "html": html,
+            "outcome": "state_mismatch",
+            "expected_prefix": truncate_chars(expected_state, 8),
+            "got_prefix": truncate_chars(&state, 8),
+            "code_len": 0,
+        });
+    }
+    let html = RELAY_HTML
+        .replace("CODE_PLACEHOLDER", &js_escape(&code))
+        .replace("STATE_PLACEHOLDER", &js_escape(&state))
+        .replace("PROVIDER_PLACEHOLDER", provider)
+        .replace("ERROR_PLACEHOLDER", "");
+    json!({
+        "html": html,
+        "outcome": "ok",
+        "code_len": code.len(),
+    })
+}
+
+/// Map an OAuth exchange HTTP status code to the shared error envelope kind.
+pub fn exchange_error_kind(status_code: i64) -> &'static str {
+    if status_code == 429 {
+        "ratelimit"
+    } else if status_code == 401 || status_code == 403 {
+        "permission"
+    } else if matches!(status_code, 400 | 404 | 409 | 422) {
+        "bad_request"
+    } else if status_code == 0 {
+        "network"
+    } else {
+        "upstream_error"
+    }
+}
+
+/// Validate CSRF state & flow ownership for `manager._exchange.exchange_code`.
+pub fn validate_callback_exchange(
+    flow: Option<&Map<String, Value>>,
+    code: &str,
+    state: &str,
+    owner_user_id: i64,
+    manual: bool,
+) -> Value {
+    if code.is_empty() {
+        return json!({"ok": false, "error": "No authorization code provided", "mark_error": false});
+    }
+    let Some(f) = flow else {
+        return json!({
+            "ok": false,
+            "error": "No active OAuth flow found. Please start a new login first.",
+            "mark_error": false,
+        });
+    };
+    if f.get("owner_user_id").and_then(Value::as_i64) != Some(owner_user_id) {
+        return json!({
+            "ok": false,
+            "error": "No active OAuth flow found. Please start a new login first.",
+            "mark_error": false,
+        });
+    }
+    let pkce_verifier = f
+        .get("pkce")
+        .and_then(Value::as_object)
+        .map(|p| py_str_or_empty(p.get("code_verifier")))
+        .unwrap_or_default();
+    if pkce_verifier.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "No active OAuth flow found. Please start a new login first.",
+            "mark_error": false,
+        });
+    }
+    let flow_id = py_str_or_empty(f.get("flow_id"));
+    let flow_state = py_str_or_empty(f.get("state"));
+    let flow_redirect_uri = py_str_or_empty(f.get("redirect_uri"));
+
+    if !state.is_empty()
+        && !flow_state.is_empty()
+        && !constant_time_eq(state.as_bytes(), flow_state.as_bytes())
+    {
+        return json!({
+            "ok": false,
+            "error": "OAuth state mismatch \u{2014} possible CSRF; start a new login.",
+            "mark_error": true,
+            "mark_code": "state_mismatch",
+            "flow_id": flow_id,
+        });
+    }
+
+    let resolved_state = if !flow_state.is_empty() && state.is_empty() {
+        if !manual {
+            return json!({
+                "ok": false,
+                "error": "OAuth state missing \u{2014} the automatic callback always carries one; start a new login.",
+                "mark_error": false,
+            });
+        }
+        flow_state
+    } else if state.is_empty() {
+        flow_state
+    } else {
+        state.to_owned()
+    };
+
+    json!({
+        "ok": true,
+        "flow_id": flow_id,
+        "pkce_verifier": pkce_verifier,
+        "state": resolved_state,
+        "redirect_uri": flow_redirect_uri,
+    })
+}
+
+/// Check if an active OAuth flow has expired.
+pub fn is_flow_expired(flow: Option<&Map<String, Value>>, now: f64, default_timeout: f64) -> bool {
+    let Some(f) = flow else {
+        return false;
+    };
+    let status = f.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "started" && status != "waiting_callback" {
+        return false;
+    }
+    let started_at = safe_expiry_f64(f.get("started_at"));
+    let explicit_exp = safe_expiry_f64(f.get("expires_at"));
+    let expires_at = if explicit_exp > 0.0 {
+        explicit_exp
+    } else if started_at > 0.0 {
+        started_at + default_timeout
+    } else {
+        0.0
+    };
+    expires_at > 0.0 && now > expires_at
+}
+
+/// Project the full OAuth status payload (`manager._flow._get_oauth_status`).
+pub fn project_oauth_status(
+    provider: &str,
+    flow: Option<&Map<String, Value>>,
+    stored: Option<&Map<String, Value>>,
+    provider_status: &Map<String, Value>,
+    now: f64,
+) -> Value {
+    let access_token = stored
+        .map(|s| !py_str_or_empty(s.get("access_token")).is_empty())
+        .unwrap_or(false);
+    let expire = stored
+        .map(|s| safe_expiry_f64(s.get("expire")))
+        .unwrap_or(0.0);
+    let access_expired = access_token && expire > 0.0 && now >= expire;
+    let refresh_invalidated = stored.is_some_and(|s| {
+        s.get("refresh_invalidated_at")
+            .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.0) && v.as_bool() != Some(false))
+    });
+    let has_refresh = stored
+        .map(|s| !py_str_or_empty(s.get("refresh_token")).is_empty())
+        .unwrap_or(false);
+    let authenticated = access_token && !refresh_invalidated && (!access_expired || has_refresh);
+
+    let shared_issue = stored
+        .map(|s| py_str_or_empty(s.get("shared_login_issue")))
+        .unwrap_or_default();
+    let auth_issue = if access_token {
+        if refresh_invalidated {
+            "refresh_invalidated".to_owned()
+        } else if access_expired && !has_refresh {
+            "access_expired_no_refresh".to_owned()
+        } else if access_expired {
+            "access_expired".to_owned()
+        } else {
+            shared_issue.clone()
+        }
+    } else {
+        shared_issue.clone()
+    };
+
+    let flow_error = flow
+        .and_then(|f| f.get("error"))
+        .filter(|v| !v.is_null() && v.as_str() != Some(""));
+    let error_val = if let Some(fe) = flow_error {
+        fe.clone()
+    } else if !auth_issue.is_empty() {
+        Value::String(if !shared_issue.is_empty() {
+            "Update the existing login in Codex; Tofu will follow it".to_owned()
+        } else {
+            "Session expired \u{2014} sign in again".to_owned()
+        })
+    } else {
+        Value::Null
+    };
+
+    let email = flow
+        .map(|f| py_str_or_empty(f.get("email")))
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.map(|s| py_str_or_empty(s.get("email"))))
+        .unwrap_or_default();
+
+    let credential_source = stored
+        .and_then(|s| s.get("credential_source"))
+        .and_then(Value::as_str)
+        .unwrap_or("tofu");
+
+    let device_proj = flow
+        .and_then(|f| f.get("device"))
+        .and_then(Value::as_object)
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            json!({
+                "user_code": d.get("user_code").cloned().unwrap_or(Value::Null),
+                "verification_url": d.get("verification_url").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .unwrap_or(Value::Null);
+
+    let mut out = Map::new();
+    out.insert("provider".to_owned(), Value::String(provider.to_owned()));
+    out.insert(
+        "status".to_owned(),
+        Value::String(
+            flow.and_then(|f| f.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("not_started")
+                .to_owned(),
+        ),
+    );
+    out.insert("error".to_owned(), error_val);
+    out.insert(
+        "credential_source".to_owned(),
+        Value::String(credential_source.to_owned()),
+    );
+    out.insert(
+        "shared_login_reuse_supported".to_owned(),
+        Value::Bool(provider == "codex"),
+    );
+    out.insert("auth_issue".to_owned(), Value::String(auth_issue));
+    out.insert(
+        "access_token_expired".to_owned(),
+        Value::Bool(access_expired),
+    );
+    out.insert(
+        "refresh_invalidated".to_owned(),
+        Value::Bool(refresh_invalidated),
+    );
+    out.insert("email".to_owned(), Value::String(email));
+    out.insert("authenticated".to_owned(), Value::Bool(authenticated));
+    for (k, v) in provider_status {
+        out.insert(k.clone(), v.clone());
+    }
+    out.insert(
+        "expire".to_owned(),
+        stored
+            .and_then(|s| s.get("expire"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "redirect_mode".to_owned(),
+        flow.and_then(|f| f.get("redirect_mode"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "auth_url".to_owned(),
+        flow.and_then(|f| f.get("auth_url"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert("device".to_owned(), device_proj);
+    out.insert(
+        "exchange".to_owned(),
+        flow.and_then(|f| f.get("exchange"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    Value::Object(out)
+}
+
+/// Strict first-party Codex responses endpoint validation (`account_dispatch` & `native_credentials`).
+pub fn validate_codex_destination(endpoint: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("chatgpt.com")
+        && matches!(parsed.port(), None | Some(443))
+        && parsed.path() == "/backend-api/codex/responses"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+/// Verify headers crossing the joined native Codex callback (`native_credentials.resolve_scoped_native_headers`).
+pub fn validate_scoped_native_headers(
+    headers: &Value,
+    account_fingerprints: &[String],
+) -> Result<(), OAuthError> {
+    let Some(obj) = headers.as_object() else {
+        return Err(OAuthError::credential_unavailable(
+            "credential_source_binding",
+            "tofu_oauth",
+            false,
+        ));
+    };
+    let mut bearers: Vec<&str> = Vec::new();
+    let mut accounts: Vec<Option<&str>> = Vec::new();
+    for (k, v) in obj {
+        let lower = k.to_ascii_lowercase();
+        if lower == "authorization" {
+            let Some(s) = v.as_str() else {
+                return Err(OAuthError::credential_unavailable(
+                    "credential_source_binding",
+                    "tofu_oauth",
+                    false,
+                ));
+            };
+            bearers.push(s);
+        } else if lower == "chatgpt-account-id" {
+            accounts.push(v.as_str());
+        }
+    }
+    if bearers.len() != 1 || !bearers[0].starts_with("Bearer ") {
+        return Err(OAuthError::credential_unavailable(
+            "credential_source_binding",
+            "tofu_oauth",
+            false,
+        ));
+    }
+    let bearer_account = codex_access_token_account_id(&bearers[0][7..]);
+    let fp = account_fingerprint(&bearer_account);
+    if accounts.len() != 1
+        || accounts[0] != Some(bearer_account.as_str())
+        || !account_fingerprints.iter().any(|allowed| allowed == &fp)
+    {
+        return Err(OAuthError::credential_unavailable(
+            "account_changed",
+            "tofu_oauth",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a desktop Codex login snapshot (`codex_shared_login._snapshot`).
+pub fn validate_desktop_snapshot(value: Option<&Value>, account: &str, now: f64) -> Value {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return json!({"shared_login_issue": "desktop_login_unavailable"});
+    };
+    let Some(token) = obj.get("access_token").and_then(Value::as_str) else {
+        return json!({"shared_login_issue": "desktop_login_unavailable"});
+    };
+    let Some(identity) = obj.get("account_id").and_then(Value::as_str) else {
+        return json!({"shared_login_issue": "desktop_login_unavailable"});
+    };
+    let expire_val = obj.get("expire");
+    let expire = match expire_val {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        _ => f64::NAN,
+    };
+    let token_ok = !token.is_empty()
+        && token.len() <= 65_536
+        && token.chars().all(|c| {
+            let cp = c as u32;
+            (33..127).contains(&cp)
+        });
+    let id_ok = !identity.is_empty() && identity.chars().count() <= 256;
+    if !(token_ok && id_ok && expire.is_finite() && expire > now) {
+        return json!({"shared_login_issue": "desktop_login_unavailable"});
+    }
+    if !account.is_empty() && identity != account {
+        return json!({"shared_login_issue": "account_changed"});
+    }
+    json!({
+        "access_token": token,
+        "account_id": identity,
+        "expire": expire_val.cloned().unwrap_or(Value::from(expire)),
+        "email": truncate_chars(&py_str_or_empty(obj.get("email")), 320),
+        "plan_type": truncate_chars(&py_str_or_empty(obj.get("plan_type")), 64),
+        "credential_source": "desktop_codex",
+        "shared_login_issue": "",
+    })
+}
+
+/// Validate an Antigravity CLI release manifest JSON document (`subscription_cli_install._release`).
+pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError> {
+    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    static SHA_RE: OnceLock<Regex> = OnceLock::new();
+    let ver_re = VER_RE.get_or_init(|| Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").unwrap());
+    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{128}$").unwrap());
+
+    let parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|_| OAuthError::install_failure("manifest_invalid"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(OAuthError::install_failure("manifest_invalid"));
+    };
+    let (Some(version), Some(url), Some(checksum)) = (
+        obj.get("version").and_then(Value::as_str),
+        obj.get("url").and_then(Value::as_str),
+        obj.get("sha512").and_then(Value::as_str),
+    ) else {
+        return Err(OAuthError::install_failure("manifest_invalid"));
+    };
+    if !ver_re.is_match(version) || !sha_re.is_match(checksum) {
+        return Err(OAuthError::install_failure("manifest_invalid"));
+    }
+    let Ok(u) = Url::parse(url) else {
+        return Err(OAuthError::install_failure("manifest_invalid"));
+    };
+    if u.scheme() != "https"
+        || u.host_str() != Some("storage.googleapis.com")
+        || u.port().is_some()
+        || !u.path().starts_with("/antigravity-public/antigravity-cli/")
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(OAuthError::install_failure("manifest_invalid"));
+    }
+    Ok(json!({
+        "version": version,
+        "url": url,
+        "sha512": checksum.to_ascii_lowercase(),
+    }))
+}
+
+// ── Antigravity ACP pure frame / model helpers ────────────────────────────
+
+pub fn antigravity_text_delta(frame: &Value, session_id: Option<&str>) -> String {
+    let Some(sid) = session_id else {
+        return String::new();
+    };
+    let Some(obj) = frame.as_object() else {
+        return String::new();
+    };
+    if obj.get("method").and_then(Value::as_str) != Some("session/update") {
+        return String::new();
+    }
+    let Some(params) = obj.get("params").and_then(Value::as_object) else {
+        return String::new();
+    };
+    if params.get("sessionId").and_then(Value::as_str) != Some(sid) {
+        return String::new();
+    }
+    let Some(update) = params.get("update").and_then(Value::as_object) else {
+        return String::new();
+    };
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return String::new();
+    }
+    let Some(content) = update.get("content").and_then(Value::as_object) else {
+        return String::new();
+    };
+    if content.get("type").and_then(Value::as_str) != Some("text") {
+        return String::new();
+    }
+    content
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub fn antigravity_offers_personal_login(initialized: &Value) -> bool {
+    initialized
+        .as_object()
+        .and_then(|o| o.get("authMethods"))
+        .and_then(Value::as_array)
+        .is_some_and(|methods| {
+            methods.iter().filter_map(Value::as_object).any(|m| {
+                m.get("id").and_then(Value::as_str) == Some("oauth-personal")
+                    && m.get("type").and_then(Value::as_str).unwrap_or("agent") == "agent"
+            })
+        })
+}
+
+pub fn antigravity_session_models(session: &Value) -> Vec<Value> {
+    let Some(available) = session
+        .as_object()
+        .and_then(|o| o.get("models"))
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for m in available.iter().filter_map(Value::as_object) {
+        if let Some(mid) = m
+            .get("modelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(mid);
+            rows.push(json!({"id": mid, "name": name}));
+        }
+    }
+    rows
+}
+
+pub fn antigravity_normalize_models(models: &Value) -> Vec<Value> {
+    let Some(arr) = models.as_array() else {
+        return Vec::new();
+    };
+    let mut clean = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in arr.iter().filter_map(Value::as_object) {
+        let model_id = py_str_or_empty(row.get("id")).trim().to_owned();
+        if model_id.is_empty() || !seen.insert(model_id.clone()) {
+            continue;
+        }
+        let raw_name = py_str_or_empty(row.get("name")).trim().to_owned();
+        let name = if raw_name.is_empty() {
+            model_id.clone()
+        } else {
+            raw_name
+        };
+        clean.push(json!({"id": model_id, "name": name}));
+    }
+    clean
+}
+
+pub fn antigravity_permission_outcome(frame: &Value) -> Value {
+    let options = frame
+        .as_object()
+        .and_then(|o| o.get("params"))
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("options"))
+        .and_then(Value::as_array);
+    if let Some(opts) = options {
+        for opt in opts.iter().filter_map(Value::as_object) {
+            if opt.get("kind").and_then(Value::as_str) == Some("reject_once") {
+                if let Some(oid) = opt.get("optionId").and_then(Value::as_str) {
+                    return json!({"outcome": "selected", "optionId": oid});
+                }
+            }
+        }
+    }
+    json!({"outcome": "cancelled"})
+}
+
+// ── Per-turn x-codex-turn-state store ─────────────────────────────────────
+
+#[derive(Default)]
+pub struct TurnStateStore {
+    states: HashMap<String, String>,
+}
+
+impl TurnStateStore {
+    pub fn get(&self, task_id: &str) -> String {
+        if task_id.is_empty() {
+            return String::new();
+        }
+        self.states.get(task_id).cloned().unwrap_or_default()
+    }
+
+    pub fn observe(&mut self, task_id: &str, value: &str) {
+        let token = value.trim();
+        if task_id.is_empty() || token.is_empty() {
+            return;
+        }
+        self.states
+            .entry(task_id.to_owned())
+            .or_insert_with(|| token.to_owned());
+    }
+
+    pub fn observe_headers(&mut self, task_id: &str, headers: &Map<String, Value>) {
+        if task_id.is_empty() {
+            return;
+        }
+        for (name, val) in headers {
+            if name.eq_ignore_ascii_case("x-codex-turn-state") {
+                if let Some(s) = val.as_str() {
+                    self.observe(task_id, s);
+                }
+                return;
+            }
+        }
+    }
+
+    pub fn release(&mut self, task_id: &str) {
+        if !task_id.is_empty() {
+            self.states.remove(task_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_html_handles_success_error_and_csrf_mismatch() {
+        let ok = render_relay_html("codex", "/auth/callback?code=c1&state=s1", "s1");
+        assert_eq!(ok["outcome"], "ok");
+        assert!(ok["html"].as_str().unwrap().contains(r#"var code = "c1";"#));
+
+        let bad = render_relay_html("codex", "/auth/callback?code=c1&state=wrong", "s1");
+        assert_eq!(bad["outcome"], "state_mismatch");
+        assert!(bad["html"].as_str().unwrap().contains("CSRF protection"));
+    }
+
+    #[test]
+    fn codex_destination_fencing_rejects_spoofing() {
+        assert!(validate_codex_destination(
+            "https://chatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(validate_codex_destination(
+            "https://chatgpt.com:443/backend-api/codex/responses"
+        ));
+        assert!(!validate_codex_destination(
+            "http://chatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(!validate_codex_destination(
+            "https://chatgpt.com/backend-api/codex/responses?x=1"
+        ));
+        assert!(!validate_codex_destination(
+            "https://evil.com/backend-api/codex/responses"
+        ));
+    }
+
+    #[test]
+    fn turn_state_store_first_observed_wins() {
+        let mut store = TurnStateStore::default();
+        store.observe("task-1", "tok-a");
+        store.observe("task-1", "tok-b");
+        assert_eq!(store.get("task-1"), "tok-a");
+        store.release("task-1");
+        assert_eq!(store.get("task-1"), "");
+    }
+}

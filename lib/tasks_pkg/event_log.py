@@ -44,6 +44,11 @@ from runtime_guards import deployment_resource_default
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_event_log as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 # Streaming frames remain available for reconnects; structural request
 # snapshots remain available for the Request Inspector.
 EVENT_TTL_MS = TASK_EVENT_STREAMING_RETENTION_MS
@@ -189,6 +194,17 @@ class EventAttemptStaleError(EventDurabilityError):
 
 def _normalize_require_attempts_live(require_attempts_live):
     """Validate the optional append fence; returns the id list or None."""
+    if _native is not None:
+        ok, ids, message = _native.normalize_require_attempts_live(
+            require_attempts_live)
+        if not ok:
+            raise EventDurabilityError(message)
+        return ids
+    return _python_normalize_require_attempts_live(require_attempts_live)
+
+
+def _python_normalize_require_attempts_live(require_attempts_live):
+    """Python oracle for :func:`_normalize_require_attempts_live`."""
     if require_attempts_live is None:
         return None
     ids = list(require_attempts_live)
@@ -291,27 +307,26 @@ def project_persistent_event(task_id, event):
 
 
 # A refused diagnostic frame keeps only identity, routing and execution-clock
-# scalars: its sequence, Request Inspector round and clock spine survive while
-# the refused body is never resent.
-_DEGRADED_EVENT_FIELDS = (
-    'type', 'kind', 'model', 'roundNum', 'turn', 'inspectorRef', 'label',
-    'messageCount', 'agentId', 'agentRole', 'taskId', 'attemptId',
-    'requestId', 'conversationId', 'turnId',
-    'executionAtMs', 'executionOriginAtMs', 'executionClockId',
-)
-
-
 def degraded_persistent_event(event, reason):
-    """Durable stand-in for a diagnostic frame the storage authority refused.
-
-    Readers present ``degraded`` rows as incomplete evidence, never as the real
-    request, so the round stays visible and honest.
-    """
-    degraded = {key: event[key] for key in _DEGRADED_EVENT_FIELDS if key in event}
-    if 'messageCount' not in degraded and isinstance(event.get('messages'), list):
-        degraded['messageCount'] = len(event['messages'])
-    degraded.update(degraded=True, degradedReason=reason)
-    return degraded
+    """Durable stand-in for a diagnostic frame the storage authority refused."""
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    slim = {
+        key: event[key]
+        for key in (
+            'type', 'kind', 'model', 'roundNum', 'turn', 'inspectorRef', 'label',
+            'messageCount', 'agentId', 'agentRole', 'taskId', 'attemptId',
+            'requestId', 'conversationId', 'turnId',
+            'executionAtMs', 'executionOriginAtMs', 'executionClockId',
+        )
+        if key in event
+    }
+    if 'messageCount' not in slim and isinstance(event.get('messages'), list):
+        slim['messageCount'] = len(event['messages'])
+    return _core_bridge.call(
+        'runtime_and_workspace.degraded_persistent_event',
+        {'event': slim, 'reason': str(reason)},
+        sanitize=True,
+    )
 
 
 def reset_persistent_event_projection(task_id, event) -> None:
@@ -340,37 +355,67 @@ def append_persistent_event(task_id, event_id, event, *,
     ``attempt_not_live`` otherwise. The rejection raises
     :class:`EventAttemptStaleError` here — definitive, never retried.
     """
-    if not task_id:
-        raise EventDurabilityError('task_id is required for durable events')
-    if event_id is None:
-        raise EventDurabilityError(
-            'event_id is required; TaskRuntime owns sequence allocation')
-    if not isinstance(event, dict):
-        raise EventDurabilityError('durable task events must be objects')
+    if _native is not None:
+        error = _native.append_input_error(task_id, event_id, event)
+        if error is not None:
+            raise EventDurabilityError(error)
+    else:
+        if not task_id:
+            raise EventDurabilityError('task_id is required for durable events')
+        if event_id is None:
+            raise EventDurabilityError(
+                'event_id is required; TaskRuntime owns sequence allocation')
+        if not isinstance(event, dict):
+            raise EventDurabilityError('durable task events must be objects')
     require_live = _normalize_require_attempts_live(require_attempts_live)
 
     projected = project_persistent_event(task_id, event)
 
     def _raise_if_stale(result):
+        if _native is not None:
+            reason = _native.append_rejection_reason(result)
+            if reason is not None:
+                raise EventAttemptStaleError(
+                    _native.append_stale_message(task_id, event_id, reason))
+            return result
         if isinstance(result, dict) and result.get('rejected') in ('attempt_not_live', 'worker_claim_stale'):
             raise EventAttemptStaleError(
                 f'event {event_id} for task {str(task_id)[:8]} rejected: '
                 f"publication refused: {result['rejected']}")
         return result
 
+    batch_timeout = storage_write_deadline(
+        'event.append_batch', floor_seconds=_PERSIST_TIMEOUT_S)
+    if _native is not None:
+        batch_kwargs, fallback_payload = _native.build_append_request(
+            task_id, event_id, projected, require_live, worker_claim, user_id,
+            batch_timeout)
+    else:
+        batch_kwargs = {
+            'task_id': str(task_id),
+            'sequence': int(event_id),
+            'event': projected,
+            'wait': True,
+            'timeout': batch_timeout,
+            'require_attempts_live': require_live,
+            **({'worker_claim': worker_claim}
+               if worker_claim is not None else {}),
+            **({'user_id': user_id} if user_id is not None else {}),
+        }
+        fallback_payload = {
+            'task_id': str(task_id),
+            'sequence': int(event_id),
+            'event': projected,
+        }
+        if require_live is not None:
+            fallback_payload['require_attempts_live'] = require_live
+        if worker_claim is not None:
+            fallback_payload['worker_claim'] = worker_claim
+        if user_id is not None:
+            fallback_payload['user_id'] = user_id
     _invalidate_event_read_caches(task_id)
     try:
-        return _raise_if_stale(_ensure_sidecar_batcher().append(
-            task_id=str(task_id),
-            sequence=int(event_id),
-            event=projected,
-            wait=True,
-            timeout=storage_write_deadline(
-                'event.append_batch', floor_seconds=_PERSIST_TIMEOUT_S),
-            require_attempts_live=require_live,
-            **({'worker_claim': worker_claim} if worker_claim is not None else {}),
-            **({'user_id': user_id} if user_id is not None else {}),
-        ))
+        return _raise_if_stale(_ensure_sidecar_batcher().append(**batch_kwargs))
     except EventAttemptStaleError:
         # Definitive fence verdict: a retry can never make the attempt live
         # again, so do not fall through to the single-command path.
@@ -383,19 +428,8 @@ def append_persistent_event(task_id, event_id, event, *,
         # ambiguous earlier commit.
         try:
             from lib.storage import get_storage_client
-            payload = {
-                'task_id': str(task_id),
-                'sequence': int(event_id),
-                'event': projected,
-            }
-            if require_live is not None:
-                payload['require_attempts_live'] = require_live
-            if worker_claim is not None:
-                payload['worker_claim'] = worker_claim
-            if user_id is not None:
-                payload['user_id'] = user_id
             result = get_storage_client(write=True).command(
-                'event.append', payload, None, priority='event',
+                'event.append', fallback_payload, None, priority='event',
                 deadline=storage_write_deadline(
                     'event.append', floor_seconds=_PERSIST_TIMEOUT_S))
             _invalidate_event_read_caches(task_id)
@@ -430,6 +464,32 @@ def read_events(
     raise_on_error=False,
 ):
     """Read a bounded, ordered cold-replay page from the Sidecar authority."""
+    if _native is None or not isinstance(task_id, str):
+        return _python_read_events(
+            task_id, since_event_id, limit, raise_on_error=raise_on_error)
+    try:
+        from lib.storage import get_storage_client
+        return _native.read_event_rows(
+            task_id, since_event_id, limit,
+            get_storage_client().query, check_event_readable)
+    except EventFormatError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            '[EventLog] cold replay failed task=%s: %s', task_log_tag(task_id), exc)
+        if raise_on_error:
+            raise
+        return []
+
+
+def _python_read_events(
+    task_id,
+    since_event_id=None,
+    limit=10_000,
+    *,
+    raise_on_error=False,
+):
+    """Python oracle for :func:`read_events`."""
     if not task_id:
         return []
     try:
@@ -480,6 +540,30 @@ def read_events(
 
 def read_event_bounds(task_id):
     """Return exact count and absolute cursors for one durable event window."""
+    if _native is not None and isinstance(task_id, str):
+        from lib.storage import get_storage_client
+        return _native.read_event_bounds(
+            task_id, get_storage_client().query)
+    return _python_read_event_bounds(task_id)
+
+
+def has_terminal_event(task_id) -> bool:
+    """Return whether the latest persisted event is terminal."""
+    if _native is not None and isinstance(task_id, str):
+        try:
+            from lib.storage import get_storage_client
+            return _native.has_terminal_event(
+                task_id, get_storage_client().query, TERMINAL_EVENT_TYPES)
+        except Exception as exc:
+            logger.debug(
+                '[EventLog] terminal probe failed task=%s: %s',
+                task_log_tag(task_id), exc)
+            return False
+    return _python_has_terminal_event(task_id)
+
+
+def _python_read_event_bounds(task_id):
+    """Return exact count and absolute cursors for one durable event window."""
     if not task_id:
         return {
             'retained_count': 0,
@@ -506,7 +590,7 @@ def read_event_bounds(task_id):
     }
 
 
-def has_terminal_event(task_id) -> bool:
+def _python_has_terminal_event(task_id) -> bool:
     """Return whether the latest persisted event is terminal."""
     if not task_id:
         return False

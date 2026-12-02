@@ -171,3 +171,50 @@ def test_every_new_delegation_and_completed_row_is_linked(linked):
     assert len(completed) == 3
     assert all(row['status'] == 'completed' and row.get('assignmentId') == item['assignment_id']
                for row, item in zip(completed, made))
+
+
+def test_ended_and_delivered_in_progress_rows_are_stalled_while_active_and_unknown_are_not(linked, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as evidence_mod
+
+    r = linked
+    r.progress.publish(r.board_scope, {'summary': 'Mixed in-progress phases', 'tasks': [
+        {'title': 'Task ended', 'status': 'in_progress'},
+        {'title': 'Task delivered', 'status': 'in_progress'},
+        {'title': 'Task active', 'status': 'in_progress'},
+        {'title': 'Task unknown', 'status': 'in_progress'},
+        {'title': 'Task ready', 'status': 'in_progress',
+         'blocker': {'kind': 'next_action', 'action': 'Dispatch a worker for Task ready'}},
+    ]})
+    board = r.progress.read_for_coordinator(r.board_scope)
+    key_ended, key_delivered, key_active, key_unknown, key_ready = board['taskKeys']
+
+    def _link(title, key, idem):
+        out = r.call('delegate_project_work', **{
+            **r.args, 'title': title, 'idempotency_key': idem, 'board_task_keys': [key]})
+        _await_birth(r, out['assignment_id'])
+        return out['assignment_id']
+
+    id_ended = _link('Task ended', key_ended, 'phase-ended')
+    id_delivered = _link('Task delivered', key_delivered, 'phase-delivered')
+    id_active = _link('Task active', key_active, 'phase-active')
+    id_unknown = _link('Task unknown', key_unknown, 'phase-unknown')
+
+    phases = {id_ended: 'ended', id_delivered: 'delivered', id_active: 'active', id_unknown: 'unknown'}
+    head = r.progress.current()[2]
+    monkeypatch.setattr(evidence_mod, '_assignment_phase',
+                        lambda service, row, evidence=None: phases[row['id']])
+    monkeypatch.setattr(evidence_mod, '_last_evidence',
+                        lambda repo, row, evidence=None: 1_700_000_000_000)
+
+    rows, stalled, unverified = evidence_mod.read_progress_evidence(
+        7, '/project', r.board_scope, head, client=r.c.repo.client, bindings=r.c.binding,
+        hydrate=True, tenant_id='tenant-a')
+    by_key = {row['taskKey']: row for row in rows}
+    assert by_key[key_ended]['phase'] == 'ended'
+    assert by_key[key_delivered]['phase'] == 'delivered'
+    assert by_key[key_active]['phase'] == 'active'
+    assert by_key[key_unknown]['phase'] == 'unknown'
+    assert by_key[key_ready]['phase'] == 'ready_to_dispatch'
+    assert stalled == [key_ended, key_delivered, key_ready]
+    assert key_active not in stalled and key_unknown not in stalled
+    assert unverified == []

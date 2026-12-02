@@ -55,6 +55,10 @@ MIHOMO_DELAY_TIMEOUT_MS = 5000
 # provider budget; allow one budget for the probe and one for transport.
 _CONTROLLER_READ_TIMEOUT_S = (MIHOMO_DELAY_TIMEOUT_MS / 1000.0) * 2
 _MAX_RESPONSE_BYTES = 1_048_576
+# Mihomo's GET /rules returns every loaded rule-set entry in one JSON array;
+# subscription configs routinely carry ~10k-30k rules (~2.4-7 MiB). Truncating at
+# 1 MiB broke JSON parsing and silently disabled MachineEgress auto-repair.
+_MAX_RULES_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_DETAIL_CHARS = 300
 
 _GROUP_TYPES = frozenset({'Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay'})
@@ -225,7 +229,8 @@ class MihomoController:
         return f'MihomoController({self.base_url!r}, secret=<set>)' if self._secret \
             else f'MihomoController({self.base_url!r})'
 
-    def _request(self, method: str, path: str, payload: 'dict | None' = None):
+    def _request(self, method: str, path: str, payload: 'dict | None' = None,
+                 *, max_bytes: int = _MAX_RESPONSE_BYTES):
         url = self.base_url + path
         data = None
         headers = {'Accept': 'application/json'}
@@ -238,7 +243,7 @@ class MihomoController:
         try:
             with _controller_opener.open(
                     request, timeout=_CONTROLLER_READ_TIMEOUT_S) as response:
-                body = response.read(_MAX_RESPONSE_BYTES)
+                body = response.read(max_bytes + 1)
         except urllib.error.HTTPError as error:
             detail = ''
             try:
@@ -252,6 +257,9 @@ class MihomoController:
             raise MihomoError(
                 _one_line(f'{method} {path} failed: {type(error).__name__}: {error}')
             ) from None
+        if len(body) > max_bytes:
+            raise MihomoError(
+                f'{method} {path} response exceeded {max_bytes} byte limit')
         if not body:
             return {}
         try:
@@ -273,7 +281,7 @@ class MihomoController:
         return data
 
     def rules(self) -> list:
-        data = self._request('GET', '/rules')
+        data = self._request('GET', '/rules', max_bytes=_MAX_RULES_RESPONSE_BYTES)
         rules = data.get('rules') if isinstance(data, dict) else None
         if not isinstance(rules, list):
             raise MihomoError('GET /rules returned no rule list')

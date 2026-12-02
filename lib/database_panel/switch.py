@@ -7,7 +7,7 @@ switch: each backend keeps its own authority location, so switching back
 restores the previous state.
 
 SQLite→TofuDB with ``migrate=True`` runs the certified offline import
-(``lib.storage_authority_sql.migration.tofudb_migration_import``) against a verified online
+(``lib.storage.tofudb_migration.tofudb_migration_import``) against a verified online
 backup artifact of the live SQLite authority, so the server keeps serving
 during migration.  TofuDB→SQLite has no export tool; the TofuDB authority
 is retained untouched and the SQLite side starts fresh.
@@ -436,7 +436,7 @@ def _copy_snapshot(source: Path, destination: Path) -> None:
 
 def _settle_migration_source(source: Path) -> None:
     """Settle running turns in the migration-owned snapshot, never the live DB."""
-    from lib.storage_authority_sql.migration.source_settlement import (
+    from lib.storage.tofudb_migration.source_settlement import (
         SettlementRefused, settle_source,
     )
 
@@ -609,13 +609,13 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
         from lib.storage.supervisor import _tofudb_scope_ids
 
         owner_id, tenant_id = _tofudb_scope_ids()
-        from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+        from lib.storage.generated_tofudb_migration import (
             OPERATOR_SESSION,
         )
 
         command = [
             sys.executable, '-m',
-            'lib.storage_authority_sql.migration.tofudb_migration_import',
+            'lib.storage.tofudb_migration.tofudb_migration_import',
             '--source', source,
             '--checkpoint', str(checkpoint),
             '--binary', binary,

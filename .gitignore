@@ -182,6 +182,24 @@ __pycache__/
 !/benchmarks/harness_graph/Cargo.lock
 !/benchmarks/harness_graph/src/
 !/benchmarks/harness_graph/tests/
+!/benchmarks/harness_db_bench/
+/benchmarks/harness_db_bench/*
+!/benchmarks/harness_db_bench/.gitignore
+!/benchmarks/harness_db_bench/Cargo.toml
+!/benchmarks/harness_db_bench/Cargo.lock
+!/benchmarks/harness_db_bench/RESULTS.md
+!/benchmarks/harness_db_bench/results.json
+!/benchmarks/harness_db_bench/src/
+!/benchmarks/harness_db_bench/tests/
+!/benchmarks/agent_e2e_eval/
+/benchmarks/agent_e2e_eval/*
+!/benchmarks/agent_e2e_eval/.gitignore
+!/benchmarks/agent_e2e_eval/Cargo.toml
+!/benchmarks/agent_e2e_eval/Cargo.lock
+!/benchmarks/agent_e2e_eval/E2E_EVAL.md
+!/benchmarks/agent_e2e_eval/results.json
+!/benchmarks/agent_e2e_eval/src/
+!/benchmarks/agent_e2e_eval/tests/
 !/benchmarks/agent_storage/
 /benchmarks/agent_storage/*
 !/benchmarks/agent_storage/README.md
@@ -262,6 +280,7 @@ __pycache__/
 !/scripts/verify_checkout_view.py
 !/scripts/benchmark_verification.py
 !/scripts/verify.py
+!/scripts/oss_publish.py
 !/scripts/analyze_agent_load.py
 !/scripts/harness_metrics.py
 !/scripts/cost_latency_spine.py
@@ -317,6 +336,7 @@ __pycache__/
 !/scripts/resource_inventory.py
 !/scripts/cargo_footprint.py
 !/scripts/remote_cargo.py
+!/scripts/local_rust_parity.py
 !/scripts/generate_research_progress.py
 !/scripts/gen_tofudb_cert_binding.py
 !/scripts/audit_model_configuration.py
@@ -343,6 +363,7 @@ __pycache__/
 !/scripts/frontend_budget.py
 !/scripts/release_open.sh
 !/scripts/release_open_gates.sh
+!/scripts/release_harness_db.sh
 # scripts/check_helm_render.py is the CI semantic gate for the rendered chart.
 !/scripts/check_helm_render.py
 !/scripts/check_developer_runtime_artifacts.py
@@ -405,16 +426,6 @@ __pycache__/
 !/scripts/tofudb_contract_codegen/auxiliary.py
 !/scripts/tofudb_contract_codegen/generation.py
 !/scripts/tofudb_contract_codegen/inputs.py
-!/scripts/tofudb_contract_codegen/native.py
-!/scripts/tofudb_contract_codegen/native_content.py
-!/scripts/tofudb_contract_codegen/native_engine.py
-!/scripts/tofudb_contract_codegen/native_execution.py
-!/scripts/tofudb_contract_codegen/native_identity.py
-!/scripts/tofudb_contract_codegen/native_migration.py
-!/scripts/tofudb_contract_codegen/native_services.py
-!/scripts/tofudb_contract_codegen/paper.py
-!/scripts/tofudb_contract_codegen/python_outputs.py
-!/scripts/tofudb_contract_codegen/search.py
 !/scripts/tofudb_contract_codegen/validate_content.py
 !/scripts/tofudb_contract_codegen/validate_conversations.py
 !/scripts/tofudb_contract_codegen/validate_coordination.py
@@ -495,6 +506,7 @@ __pycache__/
 !/scripts/release_assets.py
 !/scripts/verify_macos_dmg.sh
 !/scripts/build_native_runtime.py
+!/scripts/build_native_extensions.py
 !/scripts/build_python_wheels.py
 # Shared "is this VERSION documented?" predicate. The version gate in
 # build-desktop.yml calls it BEFORE any build, so a clean clone without it
@@ -539,6 +551,9 @@ __pycache__/
 # Canonical read-only conversation diagnostic used by serverctl and shipped
 # into source/Docker installs; all other debug scripts remain scratch-only.
 !/debug/inspect_conversation.py
+# Read-only web search & fetch health diagnostic (proxy/mihomo, DNS/SSRF,
+# engines, verticals, readers); same shipped-diagnostic posture.
+!/debug/inspect_search_health.py
 # Read-only first-attempt tool-call pass-rate report aggregating the
 # tool_call_outcome/ptc_program_outcome audit trail (Proposal A of
 # docs/TOOL_CALL_SUCCESS_RENDERING_DESIGN_PROPOSAL.md); offline evidence
@@ -1003,6 +1018,7 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/browser_crash_repro/readonly_proxy.mjs
 !/scripts/browser_crash_repro/soak.py
 !/scripts/build_frontend.mjs
+!/scripts/build_native_extensions.py
 !/scripts/build_native_runtime.py
 !/scripts/build_python_wheels.py
 !/scripts/build_tofudb_prebuilt.py
@@ -1132,7 +1148,6 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/install_frontend_dist.py
 !/scripts/install_on_server.sh
 !/scripts/install_tofudb_prebuilt.py
-!/scripts/json_schema_types.py
 !/scripts/load_resilience_harness.py
 !/scripts/measure_token_units.py
 !/scripts/migrate_checkout_path.py
@@ -1169,16 +1184,6 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/tofudb_contract_codegen/auxiliary.py
 !/scripts/tofudb_contract_codegen/generation.py
 !/scripts/tofudb_contract_codegen/inputs.py
-!/scripts/tofudb_contract_codegen/native.py
-!/scripts/tofudb_contract_codegen/native_content.py
-!/scripts/tofudb_contract_codegen/native_engine.py
-!/scripts/tofudb_contract_codegen/native_execution.py
-!/scripts/tofudb_contract_codegen/native_identity.py
-!/scripts/tofudb_contract_codegen/native_migration.py
-!/scripts/tofudb_contract_codegen/native_services.py
-!/scripts/tofudb_contract_codegen/paper.py
-!/scripts/tofudb_contract_codegen/python_outputs.py
-!/scripts/tofudb_contract_codegen/search.py
 !/scripts/tofudb_contract_codegen/validate_content.py
 !/scripts/tofudb_contract_codegen/validate_conversations.py
 !/scripts/tofudb_contract_codegen/validate_coordination.py

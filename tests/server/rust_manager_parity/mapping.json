@@ -3,9 +3,9 @@
     "application-owner": "server.py, application, HTTP middleware, launch scripts or shared libraries; not Phase 2.",
     "parity-harness": "Specifies the parity harness itself (fake project, child environment and launch routes); it exercises neither manager and is not a parity case.",
     "client-unchanged": "serverctl/lifecycle_approval/deployment client side; the manager protocol is unchanged so the tests still apply.",
-    "parity-and-rust-unit": "Covered by both the parity harness and named Rust unit tests.",
-    "parity-black-box": "Manager behaviour covered by the black-box parity harness running against the Rust manager.",
-    "python-owner-retained": "Tests a Python owner Phase 2 deliberately keeps (reached through a preparation/host child or manager_bridge, or deliberately unused by the Rust manager); the test runs unchanged against that owner.",
+    "parity-and-rust-unit": "Covered by both the black-box Rust tofu-manager suite and named Rust unit tests.",
+    "parity-black-box": "Manager behaviour covered by the black-box Rust tofu-manager lifecycle suite.",
+    "python-owner-retained": "Tests a Python owner Phase 2 deliberately keeps (reached through a preparation/host child or detached worker, or deliberately unused by the Rust manager); the test runs unchanged against that owner.",
     "rust-unit": "Manager behaviour re-specified by named Rust unit tests in packages/tofu-manager."
   },
   "files": {
@@ -112,32 +112,20 @@
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_kept_storage_engine_decision_lets_the_restart_proceed",
         "packages/tofu-manager/src/certification.rs::tests::a_complete_record_certifies_its_engine"
       ],
-      "note": "Manager rules black-box against both managers (automatic spawns prepare only the frontend, explicit start prepares the engine, a refused engine refuses and never retains storage, an engine failure retains the ready host). Gate decisions themselves stay in serverctl_pkg.native_engine (python-owner), plus certification.rs units."
+      "note": "Manager-side engine certification and retention rules are verified black-box against Rust tofu-manager and in packages/tofu-manager/src/certification.rs. test_engine_certification_gate.py retains the serverctl_pkg.native_engine / engine_certification / serverctl CLI gate specifications."
     },
     "tests/server/test_engine_precertify.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/engine_precertify.py stays the owner; the Rust manager reaches it through manager_bridge precertify.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "pending_certification and start_background (gate lock probe, HEAD identity cache, detached spawn of engine_precertify --run) are ported natively in packages/tofu-manager/src/native_engine.rs; the detached gate child itself remains serverctl_pkg/engine_precertify.py --run.",
+      "rust": [
+        "packages/tofu-manager/src/native_engine.rs::tests::precertify_reports_in_progress_when_gate_lock_is_held",
+        "packages/tofu-manager/src/native_engine.rs::tests::fingerprints_the_real_repository_checkout"
+      ]
     },
     "tests/server/test_execution_application.py": {
       "category": "python-owner-retained",
       "note": "execution_host/execution_lifespan real application boot with a resident storage host; Python host owners kept in Phase 2.",
       "rust": []
-    },
-    "tests/server/test_execution_composition.py": {
-      "category": "parity-black-box",
-      "rust": [
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_start_composes_storage_then_execution_and_an_api_role_worker",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_explicit_topology_keeps_its_own_execution_owner",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_a_storage_upgrade_joins_execution_before_releasing_storage",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_an_api_restart_keeps_unchanged_hosts_and_a_new_plan_replaces_only_execution",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_an_execution_host_whose_close_failed_is_still_replaced",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_a_departed_executor_is_recovered_without_retiring_the_api",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_recovery_refuses_changed_code_until_an_explicit_restart",
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_an_engine_failure_retains_the_ready_storage_host_and_replaces_the_application",
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_an_unknown_holder_of_the_storage_lease_is_never_duplicated"
-      ],
-      "note": "Composition, dependency order, explicit topology, storage-upgrade join order, execution-only upgrade, failed-close retirement, departed-executor recovery charged to the failure budget, changed-code refusal and storage retention on engine failure, against both managers. Source-drift re-preparation policy is serverctl_pkg.execution_plan (reached through manager_bridge source-only-change)."
     },
     "tests/server/test_execution_drain_during_storage_boot.py": {
       "category": "python-owner-retained",
@@ -155,9 +143,12 @@
       "rust": []
     },
     "tests/server/test_execution_plan.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/execution_plan.py; the Rust manager calls source_only_change through manager_bridge.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "source_only_change is ported natively in packages/tofu-manager/src/execution_plan.rs; plan preparation runs in the Python execution host child.",
+      "rust": [
+        "packages/tofu-manager/src/execution_plan.rs::tests::distinguishes_source_only_drift_from_launch_policy_changes",
+        "packages/tofu-manager/src/execution_plan.rs::tests::rejects_incomplete_extra_wrong_format_or_non_object_plans"
+      ]
     },
     "tests/server/test_execution_plane_qualification.py": {
       "category": "python-owner-retained",
@@ -170,31 +161,34 @@
         "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_an_unusable_marker_keeps_the_manager_interpreter"
       ],
-      "note": "The installed-environment marker (.tofu_env.json) selects the interpreter that prepares and then runs the execution host; an unusable marker keeps the manager interpreter. Both managers, black-box."
+      "note": "The installed-environment marker (.tofu_env.json) selects the interpreter that prepares and then runs the execution host; an unusable marker keeps the manager interpreter. Rust tofu-manager, black-box."
     },
     "tests/server/test_execution_service.py": {
-      "category": "parity-black-box",
+      "category": "parity-and-rust-unit",
       "rust": [
         "tests/server/rust_manager_parity/test_execution_parity.py::test_start_composes_storage_then_execution_and_an_api_role_worker",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_an_api_restart_keeps_unchanged_hosts_and_a_new_plan_replaces_only_execution",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_a_departed_executor_is_recovered_without_retiring_the_api",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_stop_joins_execution_then_storage_and_the_hosts_exit",
         "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host"
+        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_manager_supervises_real_tofu_engine_and_tofudb_end_to_end",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_tears_down_on_owner_exit",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_retires_via_manager_fd_eof_on_manager_sigkill",
+        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_auto_discovery_launches_real_tofu_engine_when_env_unset",
+        "packages/tofu-manager/src/process_owner.rs::tests::records_exit_only_after_kernel_proves_death_with_private_modes",
+        "packages/tofu-manager/src/resident.rs::tests::explicit_env_selects_python_rust_or_fails_closed",
+        "packages/tofu-manager/src/resident.rs::tests::auto_discovery_respects_fake_project_fixtures_and_discovers_real_checkouts",
+        "packages/tofu-manager/src/resident.rs::tests::rust_engine_lifecycle_prepublishes_before_exec_and_stops_cleanly"
       ],
-      "note": "Manager side of the resident execution service (exact pipe control verified by the host double, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter) black-box against both managers. Exit-record kernel proof stays in lib.process_owner, reached through manager_bridge record-exit."
-    },
-    "tests/server/test_execution_shards.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/execution_shards.py runs inside the execution host; not ported.",
-      "rust": []
+      "note": "Manager side of the resident execution service (exact pipe control, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter, and Phase 4 resident Rust `tofu-engine serve` supervision) black-box against Rust tofu-manager. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs and Rust engine discovery/prepublished lifecycle in packages/tofu-manager/src/resident.rs."
     },
     "tests/server/test_execution_shutdown_failure.py": {
       "category": "parity-black-box",
       "rust": [
         "tests/server/rust_manager_parity/test_execution_parity.py::test_an_execution_host_whose_close_failed_is_still_replaced"
       ],
-      "note": "A failed (timeout) or unconfirmed (stale) execution close is still replaced by an explicit restart, against both managers. The two other cases specify the Python execution host process itself (python-owner)."
+      "note": "A failed (timeout) or unconfirmed (stale) execution close is still replaced by an explicit restart, against Rust tofu-manager. The two other cases specify the Python execution host process itself (python-owner)."
     },
     "tests/server/test_expected_unavailable_503_log_level.py": {
       "category": "application-owner",
@@ -339,9 +333,14 @@
       "rust": []
     },
     "tests/server/test_local_placement.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/local_placement.py; Python owner kept in Phase 2.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "Mount classification, lookup latency probing, tmpfiles age-cleaner checks, free-space/inode reserves and local root selection are ported natively in packages/tofu-manager/src/local_placement.rs for runtime replicas and bytecode caches.",
+      "rust": [
+        "packages/tofu-manager/src/local_placement.rs::tests::mountinfo_classification_matches_python_rules",
+        "packages/tofu-manager/src/local_placement.rs::tests::tmpfiles_aging_and_fnmatch_work",
+        "packages/tofu-manager/src/local_placement.rs::tests::reserve_bytes_bounds_match_python",
+        "packages/tofu-manager/src/local_placement.rs::tests::realpath_non_strict_resolves_symlinks_and_nonexistent_tails"
+      ]
     },
     "tests/server/test_log_pytest_sink_isolation.py": {
       "category": "application-owner",
@@ -354,9 +353,13 @@
       "rust": []
     },
     "tests/server/test_logging_retention_bounds.py": {
-      "category": "python-owner-retained",
-      "note": "lib.logging_pkg log retention; the Rust manager reaches it through manager_bridge maintain-logs.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "Manager log retention (0700 dir, 0600 files, copytruncate with today-backup preservation) is ported natively in packages/tofu-manager/src/log_retention.rs; application handlers keep lib.logging_pkg.",
+      "rust": [
+        "packages/tofu-manager/src/log_retention.rs::tests::copytruncate_preserves_descriptor_tail_boundaries_and_private_mode",
+        "packages/tofu-manager/src/log_retention.rs::tests::numbered_copytruncate_grows_instead_of_dropping_todays_backup",
+        "packages/tofu-manager/src/log_retention.rs::tests::maintain_manager_logs_secures_streams_and_reports_nonfatal_failures"
+      ]
     },
     "tests/server/test_logging_shared_rotation.py": {
       "category": "application-owner",
@@ -368,7 +371,7 @@
       "rust": [
         "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_manager_control_connections_disable_nagle"
       ],
-      "note": "Every accepted manager control socket has TCP_NODELAY when the manager closes it, read from the kernel by parity_shim.c in either manager. The browser relay and loopback client cases are application owners."
+      "note": "Every accepted manager control socket has TCP_NODELAY when the manager closes it, read from the kernel by parity_shim.c in Rust tofu-manager. The browser relay and loopback client cases are application owners."
     },
     "tests/server/test_loopback_relay_close.py": {
       "category": "application-owner",
@@ -395,7 +398,7 @@
       "rust": [
         "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_the_manager_publishes_its_state_under_the_store_lock"
       ],
-      "note": "Both managers publish server-manager-state.json only under the exclusive <path>.lock (while the lock is held the old content stays and no temp file appears). The reader cases specify Python readers (lib.json_store) that stay Python."
+      "note": "Rust tofu-manager publishes server-manager-state.json only under the exclusive <path>.lock (while the lock is held the old content stays and no temp file appears). The reader cases specify Python readers (lib.json_store) that stay Python."
     },
     "tests/server/test_mobile_client_apk_url.py": {
       "category": "application-owner",
@@ -479,7 +482,7 @@
         "tests/server/rust_manager_parity/test_storage_rollback_parity.py::test_without_a_known_good_engine_the_failed_host_is_replaced_and_bounded",
         "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host"
       ],
-      "note": "Manager side of the resident storage policy against both managers: an unknown lease holder is waited out and never duplicated, a failed host needs an explicit budget reset, manager exec retains the host and manager death drains it, a successor restores storage for the preserved worker (unchanged generation) or drains it (changed), relocated TOFU_DATA_DIR reaches the host. Host-internal shutdown publication and native daemon warmth are the Python host (python-owner)."
+      "note": "Manager-side resident storage policy is owned by Rust tofu-manager (test_manager_policy_parity.py, test_storage_rollback_parity.py, test_reload_parity.py). test_native_storage_service.py retains tests for the Python NativeStorageService / native_storage_host / StorageSupervisor runtime."
     },
     "tests/server/test_oob_alert.py": {
       "category": "python-owner-retained",
@@ -571,20 +574,6 @@
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
       "rust": []
     },
-    "tests/server/test_restart_always_serves.py": {
-      "category": "parity-black-box",
-      "rust": [
-        "tests/server/rust_manager_parity/test_restart_faults_parity.py::test_a_quota_hit_after_stop_is_retried_instead_of_aborting_the_restart",
-        "tests/server/rust_manager_parity/test_restart_faults_parity.py::test_storage_host_past_its_stop_budget_is_killed_and_replaced",
-        "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_frontend_preparation_failure_refuses_before_stop",
-        "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_unwritable_state_refuses_before_stop",
-        "tests/server/rust_manager_parity/test_native_storage_parity.py::test_unconfirmed_storage_close_still_ends_serving",
-        "tests/server/rust_manager_parity/test_native_storage_parity.py::test_a_resident_host_owned_elsewhere_refuses_before_the_old_server_stops",
-        "tests/server/rust_manager_parity/test_restart_parity.py::test_a_replacement_that_dies_after_stop_is_retried_until_one_serves",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_an_execution_preparation_refusal_keeps_the_serving_generation"
-      ],
-      "note": "Every case runs black-box against both managers: refusals before stop (frontend, unwritable state, host owned elsewhere, storage boundary violation found by execution preparation), unconfirmed storage close, a replacement dying after stop, a real EDQUOT injected into the manager by parity_shim.c as the old worker exits (found and fixed a Python gap: the planned-exit and stop-outcome saves raised after the commit point), and a storage host ignoring SIGTERM for the full 100 s stop budget, then SIGKILLed and replaced."
-    },
     "tests/server/test_restart_build_cache.py": {
       "category": "python-owner-retained",
       "note": "native_engine/local_placement build cache; runs inside the preparation child.",
@@ -622,24 +611,24 @@
       "note": "Application chat resume and router wake across a restart; application owner.",
       "rust": []
     },
-    "tests/server/test_restart_storage_rollback.py": {
-      "category": "parity-black-box",
-      "rust": [
-        "tests/server/rust_manager_parity/test_storage_rollback_parity.py::test_a_new_engine_whose_first_start_fails_after_stop_is_rolled_back_and_service_restored",
-        "tests/server/rust_manager_parity/test_storage_rollback_parity.py::test_without_a_known_good_engine_the_failed_host_is_replaced_and_bounded",
-        "tests/server/rust_manager_parity/test_storage_rollback_parity.py::test_a_new_engine_that_cannot_start_on_a_disposable_authority_refuses_before_stop"
-      ],
-      "note": "All three cases black-box against both managers with the real known-good policy (NativeStorageService retain/restore, native_engine.retention_refusal, scripts/deploy_tofudb_engine) on a project whose engine carries a deployment receipt; only the resident host is a double. Settings' latest_restart_recovery reader stays Python (lib.lifecycle_approval)."
-    },
     "tests/server/test_runtime_replica.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/runtime_replica.py selection, build and collection policy; both managers reach it (Rust through manager_bridge prepare-worker-runtime) and the Rust manager holds the leases itself (runtime.rs). Parity: test_runtime_replica_parity.py.",
-      "rust": []
+      "category": "parity-and-rust-unit",
+      "note": "Worker runtime replica selection, fingerprinting, leasing, generation rejection, and detached build requests are ported natively in packages/tofu-manager/src/runtime.rs (detached copy/verify worker stays serverctl_pkg/runtime_replica.py build). Parity: test_runtime_replica_parity.py.",
+      "rust": [
+        "tests/server/rust_manager_parity/test_runtime_replica_parity.py::test_the_worker_runs_on_the_leased_replica_with_the_leased_bytecode_cache",
+        "packages/tofu-manager/src/runtime.rs::tests::a_published_generation_is_leased_shared_and_blocks_collection",
+        "packages/tofu-manager/src/runtime.rs::tests::reject_generation_writes_marker_and_escalates_after_three_rejections",
+        "packages/tofu-manager/src/runtime.rs::tests::request_build_respects_build_lock_and_starts_once"
+      ]
     },
     "tests/server/test_runtime_replica_manager.py": {
-      "category": "python-owner-retained",
-      "note": "Python LifecycleManager replica integration; the Rust manager ports it (runtime.rs + manager_bridge) and test_runtime_replica_parity.py specifies the same behaviour black-box for both.",
-      "rust": []
+      "category": "parity-and-rust-unit",
+      "note": "Manager-side worker runtime replica selection, suspicion, rejection, and leasing are owned by Rust tofu-manager (packages/tofu-manager/src/runtime.rs + test_runtime_replica_parity.py). test_runtime_replica_manager.py retains the Python launcher hand-off specification for supervisor_protocol and application_restart.",
+      "rust": [
+        "tests/server/rust_manager_parity/test_runtime_replica_parity.py::test_the_worker_runs_on_the_leased_replica_with_the_leased_bytecode_cache",
+        "tests/server/rust_manager_parity/test_runtime_replica_parity.py::test_a_replica_that_fails_before_readiness_is_rejected_once_the_source_serves",
+        "packages/tofu-manager/src/runtime.rs::tests::reject_generation_writes_marker_and_escalates_after_three_rejections"
+      ]
     },
     "tests/server/test_server_async.py": {
       "category": "application-owner",
@@ -722,18 +711,12 @@
         "tests/server/rust_manager_parity/test_restart_parity.py::test_a_successor_manager_adopts_the_live_worker",
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_crashed_worker_is_respawned",
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_a_worker_served_over_https_becomes_ready",
-        "packages/tofu-manager/src/envpolicy.rs::tests::production_checkout_refuses_pytest_storage_and_context"
+        "tests/server/rust_manager_parity/test_zero_bridge_parity.py::test_forced_bytecode_cache_lease_and_adoption_match_across_managers",
+        "packages/tofu-manager/src/envpolicy.rs::tests::production_checkout_refuses_pytest_storage_and_context",
+        "packages/tofu-manager/src/resource_policy.rs::tests::compose_layers_dotenv_manager_server_env_and_shared_storage_transport",
+        "packages/tofu-manager/src/resource_policy.rs::tests::server_env_keys_match_python_server_manager_and_runtime_guards"
       ],
-      "note": "Lifecycle policy black-box against both managers: failure budget and crashloop latch, persisted manual stop across manager replacement, foreign listener fail-closed, dotenv layering into worker and hosts, fatal-signal exit accounting, adoption of a live worker in both directions, HTTPS readiness. The production-checkout quarantine of inherited pytest context is an envpolicy.rs unit (a black-box case cannot leave pytest's own namespace, which the rule deliberately allows). Cases that pin Python internals (_atomic_json, monkeypatched clocks, cgroup OOM counters, offline storagectl labels) remain Python specifications of the same contract."
-    },
-    "tests/server/test_server_native_exit.py": {
-      "category": "parity-and-rust-unit",
-      "rust": [
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_a_fatal_signal_is_recorded_as_the_worker_exit_and_respawned",
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_a_worker_spawned_before_the_reexec_is_settled_and_reaped_after_it",
-        "packages/tofu-manager/src/procfs.rs::tests::a_zombie_child_is_dead_and_its_exit_is_observed_unreaped"
-      ],
-      "note": "A fatal signal is recorded as the worker exit (cause fatal_signal, signal and pid, reaped after saving), including a worker spawned before a re-exec, against both managers; zombie observation unit in procfs.rs. The nested frontend canary interpreter case is the Python preparation child."
+      "note": "Python LifecycleManager daemon was retired in Phase 2; all lifecycle policy is owned by Rust tofu-manager (covered by packages/tofu-manager unit tests and tests/server/rust_manager_parity/). test_server_manager.py covers the retained shared helper surface in server_manager.py (storage lease inspection, readiness probe, dotenv layering, restart outcome reading, production guard)."
     },
     "tests/server/test_server_network.py": {
       "category": "application-owner",
@@ -741,9 +724,13 @@
       "rust": []
     },
     "tests/server/test_server_python_bytecode_cache.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl_pkg/python_bytecode_cache.py; both managers reach it (Rust through manager_bridge, namespace lease held by runtime.rs). Parity: test_runtime_replica_parity.py.",
-      "rust": []
+      "category": "parity-and-rust-unit",
+      "note": "Manager-side bytecode cache selection, namespace leasing, and sweep triggering are owned by Rust tofu-manager (packages/tofu-manager/src/bytecode_cache.rs + test_zero_bridge_parity.py). test_server_python_bytecode_cache.py retains tests for serverctl_pkg/python_bytecode_cache.py.",
+      "rust": [
+        "tests/server/rust_manager_parity/test_zero_bridge_parity.py::test_forced_bytecode_cache_lease_and_adoption_match_across_managers",
+        "packages/tofu-manager/src/bytecode_cache.rs::tests::prepare_and_reacquire_hold_private_namespace_lease",
+        "packages/tofu-manager/src/bytecode_cache.rs::tests::request_sweep_respects_marker_interval_and_active_lock"
+      ]
     },
     "tests/server/test_server_reexec.py": {
       "category": "application-owner",
@@ -832,9 +819,11 @@
       "rust": []
     },
     "tests/server/test_store_features_preflight.py": {
-      "category": "python-owner-retained",
-      "note": "store_features/native_engine admission; runs inside the preparation child and storage start.",
-      "rust": []
+      "category": "rust-unit",
+      "note": "Rollback engine publication store-features admission (contracts/storage_v2.json nativeStoreFeatures markers + audit refusal) is ported natively in packages/tofu-manager/src/native_engine.rs; preparation-child and storage-start admission remain Python.",
+      "rust": [
+        "packages/tofu-manager/src/native_engine.rs::tests::store_features_refuses_engine_missing_marker_feature"
+      ]
     },
     "tests/server/test_supervisor.py": {
       "category": "parity-black-box",
@@ -846,31 +835,12 @@
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_health_reports_the_manager_identity",
         "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_foreign_projects_and_unknown_routes_are_refused"
       ],
-      "note": "HTTP door black-box against both managers, including the real /reload re-exec in place (same PID, new generation fingerprint, worker and storage host kept and still controlled) from a private copy of the generation closure. supervisor.sh under TOFU_MANAGER_BINARY is exercised by isolated_instance.py; the refresh client cases are serverctl client-side (client-unchanged)."
+      "note": "HTTP door and /reload re-exec in place are verified black-box against Rust tofu-manager. test_supervisor.py covers the supervisor.py exec shim, supervisor.sh (Rust-only, fail-closed without tofu-manager), and supervisor_protocol.py client refresh/reload helpers."
     },
     "tests/server/test_supervisor_conf.py": {
       "category": "client-unchanged",
       "note": "System supervisord deployment renderer/installer that launches the lifecycle owner through supervisor.sh; independent of the manager implementation.",
       "rust": []
-    },
-    "tests/server/test_supervisor_ownership.py": {
-      "category": "parity-and-rust-unit",
-      "rust": [
-        "tests/server/rust_manager_parity/test_ownership_parity.py::test_a_transiently_replaced_source_is_not_ownership_loss",
-        "tests/server/rust_manager_parity/test_ownership_parity.py::test_a_deleted_checkout_retires_the_manager_and_its_worker",
-        "tests/server/rust_manager_parity/test_ownership_parity.py::test_a_moved_checkout_retires_even_after_its_path_is_recreated",
-        "tests/server/rust_manager_parity/test_restart_parity.py::test_a_manager_whose_owner_exits_retires_its_worker_and_itself",
-        "packages/tofu-manager/src/ownership.rs::tests::a_moved_checkout_is_lost_after_the_short_grace_even_when_recreated",
-        "packages/tofu-manager/src/ownership.rs::tests::an_exited_owner_is_gone"
-      ],
-      "note": "ownership.rs ports SupervisorOwnership exactly (supervisor.py sentinel, 10 s/0.5 s graces, replaced-directory identity, owner start ticks); both managers pass transient replacement, deleted and moved checkouts and owner exit black-box. Owner PID reuse is covered by the start-ticks rule in ownership.rs."
-    },
-    "tests/server/test_supervisor_reexec_children.py": {
-      "category": "parity-black-box",
-      "rust": [
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_a_worker_spawned_before_the_reexec_is_settled_and_reaped_after_it"
-      ],
-      "note": "A worker the previous image spawned is settled (exit recorded with its signal) and reaped by the re-exec'd image, against both managers. Sparing foreign/reused PIDs follows from settlement by recorded process identity (procfs start ticks)."
     },
     "tests/server/test_task_registry_discovery.py": {
       "category": "application-owner",

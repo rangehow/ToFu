@@ -5,8 +5,10 @@ owned native host Budget; never probes hardware, allocates workers, or selects
 HTTP, model, recovery or persistence policy. Explicit overrides remain visible.
 """
 from collections.abc import Mapping
+import math
 
 from lib.agent_core.native_process import Budget
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
 
 
 def compile_native_transport_budget(*, launch_policy, shutdown_seconds):
@@ -22,37 +24,38 @@ def compile_native_transport_budget(*, launch_policy, shutdown_seconds):
                   shutdown_seconds=shutdown_seconds)
 
 
+_RESOURCE_KEYS = (
+    'event_bytes', 'output_bytes', 'request_bytes', 'retained_bytes',
+    'feedback_bytes', 'tool_frame_bytes', 'tool_calls',
+    'round_preparation_bytes', 'rounds', 'deadline_ms', 'total_tool_calls',
+)
+
+
 def compile_native_resources(configuration, *, transport: Budget, launch_policy):
     if (not isinstance(configuration, Mapping) or not isinstance(transport, Budget)
-            or not isinstance(launch_policy, Mapping)
-            or type(launch_policy.get('frame_maximum')) is not int
-            or launch_policy['frame_maximum'] <= 0):
-        raise ValueError('native resources require issued launch and transport bounds')
-    capacity = launch_policy['frame_maximum']
-    # The existing host's explicit limits can be smaller than automatic defaults.
-    # No new pool, reservation, aggregate quota or per-task RSS ceiling is created.
-    context_bytes = min(capacity, transport.configuration_bytes, transport.frame_bytes)
-    frame_bytes = min(capacity, transport.frame_bytes)
-    defaults = {
-        'event_bytes': frame_bytes,
-        'output_bytes': frame_bytes,
-        'request_bytes': context_bytes,
-        'retained_bytes': context_bytes,
-        'feedback_bytes': context_bytes,
-        'tool_frame_bytes': frame_bytes,
-        # Every distinct JSON tool occurrence costs at least one output byte.
-        # This representability bound adds no lower count quota than byte admission.
-        'tool_calls': frame_bytes,
-        'round_preparation_bytes': context_bytes,
-    }
-    result = dict(configuration)
-    for key, value in defaults.items():
-        result.setdefault(key, value)
-        if type(result[key]) is not int or result[key] <= 0:
-            raise ValueError('native resources require positive byte/count bounds')
-    for key in ('rounds', 'deadline_ms', 'total_tool_calls'):
-        result.setdefault(key, None)
-        value = result[key]
-        if value is not None and (type(value) is not int or value < (0 if key == 'total_tool_calls' else 1)):
-            raise ValueError('native resources require valid optional execution limits')
-    return result
+            or not isinstance(launch_policy, Mapping)):
+        cfg_payload = None
+        cap_payload = None
+        cfg_bytes = 0
+        frm_bytes = 0
+    else:
+        cfg_payload = {
+            k: ('__nonfinite__' if type(configuration[k]) is float and not math.isfinite(configuration[k]) else configuration[k])
+            for k in _RESOURCE_KEYS if k in configuration
+        }
+        cap_payload = launch_policy.get('frame_maximum')
+        if type(cap_payload) is float and not math.isfinite(cap_payload):
+            cap_payload = '__nonfinite__'
+        cfg_bytes = transport.configuration_bytes
+        frm_bytes = transport.frame_bytes
+    validated = _core_bridge.call(
+        'runtime_and_workspace.compile_native_resources',
+        {
+            'configuration': cfg_payload,
+            'capacity': cap_payload,
+            'configuration_bytes': cfg_bytes,
+            'frame_bytes': frm_bytes,
+        },
+        sanitize=True,
+    )
+    return {**configuration, **validated}

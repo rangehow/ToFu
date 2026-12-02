@@ -39,7 +39,49 @@ import pytest
 pytestmark = [pytest.mark.unit, pytest.mark.serial]
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HC = os.path.join(ROOT, 'healthcheck.py')
+HC_RS = os.path.join(ROOT, 'packages', 'tofu-cli', 'src', 'healthcheck.rs')
 INSTALL_SH = os.path.join(ROOT, 'install.sh')
+
+
+def _discover_cargo():
+    found = shutil.which('cargo')
+    if found:
+        return found
+    for home in (os.environ.get('CARGO_HOME'), os.path.expanduser('~/.cargo')):
+        if home:
+            cand = os.path.join(home, 'bin', 'cargo')
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _ensure_tofu_cli_on_path(tmp_path_factory):
+    """Ensure the Rust `tofu` binary is resolvable by `healthcheck.py`."""
+    from healthcheck import resolve_tofu_binary
+    try:
+        resolve_tofu_binary()
+        yield
+        return
+    except RuntimeError:
+        pass
+    cargo = _discover_cargo()
+    if cargo is None:
+        pytest.skip('`tofu` binary not found and cargo unavailable')
+    target = tmp_path_factory.getbasetemp().parent / 'tofu-cli-runtime-hc-target'
+    subprocess.run(
+        [cargo, 'build', '--locked', '--offline', '-p', 'tofu-cli', '--bin', 'tofu'],
+        cwd=ROOT,
+        check=True,
+        env={**os.environ, 'CARGO_TARGET_DIR': str(target)},
+    )
+    bin_dir = str(target / 'debug')
+    old_path = os.environ.get('PATH', '')
+    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{old_path}' if old_path else bin_dir
+    try:
+        yield
+    finally:
+        os.environ['PATH'] = old_path
 
 
 def test_source_import_and_vendor_audits_pass():
@@ -47,9 +89,12 @@ def test_source_import_and_vendor_audits_pass():
         [sys.executable, HC], cwd=ROOT, capture_output=True, text=True,
         timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert 'lib — 3 exports verified' in result.stdout
+    assert 'Storage :' in result.stdout
+    assert 'HTML    : OK' in result.stdout
+    assert 'CDN     : OK' in result.stdout
     assert 'DOMPurify imported as ESM' in result.stdout
     assert 'PDF.js remains a lazy import' in result.stdout
+    assert 'ALL CHECKS PASSED' in result.stdout
 
 _HEALTH_OK = {
     'ok': True,
@@ -683,11 +728,22 @@ def test_server_rejects_invalid_lifecycle_options_before_start(
 
 
 def test_healthcheck_runtime_branch_precedes_dev_lint():
-    src = open(HC, encoding='utf-8').read()
-    branch_at = src.find("if '--runtime' in sys.argv:")
-    lint_at = src.find('section("1. Python Syntax Check")')
-    assert branch_at != -1, 'healthcheck.py lost the --runtime entry branch'
-    assert lint_at != -1
-    # The runtime branch sys.exit()s; placed after the dev lint it would
-    # never fire (and the lint would slow-fail on a broken fresh install).
-    assert branch_at < lint_at, '--runtime branch must precede the dev-lint sections'
+    """healthcheck.py delegates to Rust `tofu healthcheck`, whose `--runtime`
+    branch runs before and completely skips the checkout-audit checks."""
+    shim_src = open(HC, encoding='utf-8').read()
+    assert "'healthcheck'" in shim_src and 'resolve_tofu_binary' in shim_src
+    rs_src = open(HC_RS, encoding='utf-8').read()
+    branch_at = rs_src.find('if parsed.runtime {')
+    runtime_at = rs_src.find('run_runtime_mode(&parsed)', branch_at)
+    checkout_at = rs_src.find('run_checkout_healthcheck(&parsed)', branch_at)
+    assert branch_at != -1 and runtime_at != -1 and checkout_at != -1, (
+        'tofu healthcheck lost the --runtime dispatch branch')
+    assert branch_at < runtime_at < checkout_at
+
+    # Behavioural confirmation: --runtime against a dead port fails fast
+    # without running checkout audit sections.
+    port = _free_port()
+    res = _run_runtime('--port', str(port), '--wait', '0', timeout=10)
+    assert res.returncode == 1
+    assert 'not answering' in res.stdout
+    assert 'DOMPurify imported as ESM' not in res.stdout

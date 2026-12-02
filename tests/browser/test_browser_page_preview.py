@@ -265,8 +265,10 @@ class _FakePool:
         self._task_q = _FakeTaskQ(self)
         self._q = queue  # keep flake quiet about the local import
 
-    def register_async_task_kind(self, kind, handler):
+    def register_async_task_kind(self, kind, handler, *, policy_guard=None):
         self.kinds[kind] = handler
+        self.policy_guards = getattr(self, 'policy_guards', {})
+        self.policy_guards[kind] = policy_guard
 
     def submit_task(self, kind, payload):
         from concurrent.futures import Future
@@ -303,6 +305,20 @@ def _ok_result():
         'failed_requests': [], 'missing_files': [], 'blocked_external': [],
         'nav_error': None, 'viewport': [1280, 800], 'elapsed_s': 0.3,
     }
+
+
+def test_register_once_wires_the_preview_policy_guard(fake_pool_module):
+    pool = fake_pool_module(_ok_result())
+    pv._register_once()
+    assert pool.policy_guards['page_preview'] is pv._preview_pool_policy_guard
+
+
+def test_register_once_falls_back_for_older_pool_without_guard(fake_pool_module):
+    pool = fake_pool_module(_ok_result())
+    seen = []
+    pool.register_async_task_kind = lambda kind, handler: seen.append((kind, handler))
+    pv._register_once()
+    assert seen == [('page_preview', pv._do_page_preview)]
 
 
 def test_render_returns_screenshot_dict_with_report(fake_pool_module):
@@ -376,6 +392,29 @@ def test_trusted_suffix_annotation():
 
 
 # ── operator-ban admission (no browser is started by these unit tests) ──
+
+def test_preview_pool_guard_keeps_pinned_passive_local_under_ban(monkeypatch, tmp_path):
+    import lib
+    import lib.config_dir
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+
+    store = tmp_path / 'server_config.json'
+    store.write_text('{"search": {"skip_domains_schema": 2, "skip_domains": []}}')
+    monkeypatch.setattr(lib.config_dir, 'config_path', lambda _name: str(store))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {})
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', set())
+    with bind_call_config(SearchConfig(skip_domains={'blocked.example'})):
+        assert pv._preview_pool_policy_guard({
+            'mode': 'file',
+            'offline_static_content': b'<!doctype html><title>local</title><h1>safe</h1>',
+        })
+        assert not pv._preview_pool_policy_guard({
+            'mode': 'url', 'url': 'https://blocked.example/'})
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        assert pv._preview_pool_policy_guard({
+            'mode': 'url', 'url': 'https://allowed.example/'})
+
 
 def test_operator_ban_refuses_url_before_pool_start(monkeypatch, fake_pool_module):
     import lib

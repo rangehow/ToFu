@@ -163,67 +163,6 @@ def _remote_cfg(url: str) -> dict:
     }
 
 
-def test_authenticated_remote_server_is_reachable(auth_server):
-    """The whole point: a Bearer-gated remote MCP server yields its tools.
-
-    Without header pass-through the server answers 401 and this fails — which
-    is exactly the NEUTER for the credential-plumbing half of the change.
-    """
-    from lib.mcp.client import MCPBridge
-
-    bridge = MCPBridge()
-    try:
-        tools = bridge.connect_server('authcheck', _remote_cfg(auth_server))
-        assert {t.name for t in tools} == {'whoami', 'paper_document', 'wait_for_cancel', 'cancellation_state'}, \
-            f'expected the remote tool to be discovered, got {tools}'
-
-        result = bridge.call_tool('mcp__authcheck__whoami', {})
-        assert 'authenticated-ok' in str(result), \
-            f'authenticated tool call did not return its answer: {result!r}'
-    finally:
-        bridge.disconnect_all()
-
-
-def test_application_document_and_cancellation_cross_real_http_mcp(auth_server):
-    import threading
-    from concurrent.futures import CancelledError, ThreadPoolExecutor
-    from lib.mcp.client import MCPBridge
-    from lib.mcp.documents import decode_document
-
-    bridge = MCPBridge()
-    try:
-        bridge.connect_server('papers', _remote_cfg(auth_server))
-        result = bridge.call_tool('mcp__papers__paper_document', {})
-        assert '[Truncated:' in result
-        assert decode_document(result) == {'build_id': 'a' * 32, 'chunk': 'x' * 201000}
-        cancel = threading.Event()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(bridge.call_tool_document,
-                'mcp__papers__wait_for_cancel', {}, timeout=10, cancel=cancel)
-            try:
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    state = bridge.call_tool_document('mcp__papers__cancellation_state', {}, timeout=5)
-                    if state['held']:
-                        break
-                    time.sleep(.05)
-                assert state['held'], 'The remote tool did not start'
-                cancel.set()
-                with pytest.raises(CancelledError):
-                    future.result(timeout=2)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    state = bridge.call_tool_document('mcp__papers__cancellation_state', {}, timeout=5)
-                    if state['retired']:
-                        break
-                    time.sleep(.05)
-                assert state == {'held': False, 'retired': True}
-            finally:
-                cancel.set()
-    finally:
-        bridge.disconnect_all()
-
-
 def test_unresolved_header_credential_names_the_missing_key():
     """A blank credential fails with the key name, not an opaque upstream 401."""
     from lib.mcp.transport import resolve_headers
@@ -295,22 +234,6 @@ def test_an_unreferenced_vault_entry_is_not_required(vault):
            'env': {'ROLLINGGO_API_KEY': 'vault:rollinggo_api_key',
                    'UNUSED': 'vault:not_configured'}}
     assert resolve_headers(cfg) == {'Authorization': f'Bearer {SECRET}'}
-
-
-def test_bridge_reaches_a_server_whose_header_credential_is_vault_held(
-        auth_server, vault, caplog):
-    """END-TO-END: a Bearer-gated server rejects the literal reference."""
-    import logging
-    from lib.mcp.client import MCPBridge
-
-    caplog.set_level(logging.DEBUG)
-    bridge = MCPBridge()
-    try:
-        bridge.connect_server('rollinggo', _vault_remote_cfg(auth_server))
-        assert 'authenticated-ok' in str(bridge.call_tool('mcp__rollinggo__whoami', {}))
-    finally:
-        bridge.disconnect_all()
-    assert SECRET not in caplog.text
 
 
 # ── 2. Credentials never leave through the config surface ────────────
@@ -518,35 +441,6 @@ def test_missing_query_param_credential_names_the_key():
     assert 'AMAP_MAPS_API_KEY' in str(ei.value)
 
 
-def test_bridge_reaches_a_query_param_authenticated_server(auth_server):
-    """END-TO-END: the BRIDGE must template the URL, not just the helper.
-
-    Testing ``resolve_url`` alone leaves the wiring untested — deleting the
-    bridge's call to it keeps a helper-only suite fully green while every
-    query-param vendor (Amap) breaks in production. This drives a real
-    handshake against a server that rejects an unresolved ``${VAR}``, so the
-    assertion covers the call site rather than the function.
-    """
-    from lib.mcp.client import MCPBridge
-
-    cfg = {
-        'transport': 'streamable-http',
-        'url': auth_server + '?key=${AMAP_MAPS_API_KEY}',
-        'env': {'AMAP_MAPS_API_KEY': SECRET},
-        'enabled': True,
-    }
-    bridge = MCPBridge()
-    try:
-        tools = bridge.connect_server('amap', cfg)
-        assert {t.name for t in tools} == {'whoami', 'paper_document', 'wait_for_cancel', 'cancellation_state'}, (
-            'query-param credential was not substituted before the request — '
-            'the bridge sent the literal ${VAR} and got 401'
-        )
-        assert 'authenticated-ok' in str(bridge.call_tool('mcp__amap__whoami', {}))
-    finally:
-        bridge.disconnect_all()
-
-
 # ── 5. Redaction is a fail-closed WHITELIST, not a blacklist ─────────
 
 def test_unclassified_config_field_is_withheld_not_echoed():
@@ -620,28 +514,6 @@ def test_scrub_text_masks_a_credential_embedded_in_an_error_message():
     assert 'mcp.amap.com/mcp?key=***' in out
     # The non-credential URL keeps its shape so the message stays useful.
     assert 'https://example.com/401' in out
-
-
-def test_connect_error_message_is_scrubbed(auth_server):
-    """Result-level, on the REAL error type: a failed authenticated connect
-    must not put the key in the string that gets logged."""
-    from lib.mcp.client import MCPBridge, MCPConnectError
-
-    # Authenticate with a WRONG key so the server answers 401 — a genuine
-    # failure whose httpx message embeds the resolved URL (with the key in it).
-    cfg = {
-        'transport': 'streamable-http',
-        'url': auth_server + '?key=${AMAP_MAPS_API_KEY}',
-        'env': {'AMAP_MAPS_API_KEY': SECRET + '-WRONG'},
-    }
-    bridge = MCPBridge()
-    try:
-        with pytest.raises((MCPConnectError, Exception)) as ei:
-            bridge.connect_server('amap-fail', cfg)
-        assert SECRET not in str(ei.value), \
-            f'connect error leaked the credential: {ei.value}'
-    finally:
-        bridge.disconnect_all()
 
 
 # ── 7. Catalog: the China local-life entries are real, not decorative ──

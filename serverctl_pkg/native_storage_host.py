@@ -102,7 +102,7 @@ def prepare_plan(supervisor) -> dict:
         artifact = {'binary': str(binary), 'binarySha256': digest}
     elif backend not in {'sqlite', 'postgres'}:
         raise RuntimeError('Unsupported resident storage authority')
-    from lib.storage_authority_sql.projection_paths import resolve_search_projection_paths
+    from lib.storage.projection_paths import resolve_search_projection_paths
     from runtime_guards import _persistent_data_path, without_materialized_resource_defaults
     projection = resolve_search_projection_paths(_persistent_data_path(dict(os.environ)))
     # Launch policy, not the free-memory/disk observation its retention defaults came from.
@@ -115,13 +115,20 @@ def prepare_plan(supervisor) -> dict:
     identity = hashlib.sha256(json.dumps(environment, sort_keys=True).encode())
     if backend != 'tofudb':
         from lib.runtime.pinned_import_source import _importable_sources
+        from lib.storage.supervisor import _resolve_sql_authority_binary
         sources = {ROOT / 'runtime_guards.py', ROOT / 'runtime_path_policy.py'}
-        for relative in ('lib/storage', 'lib/storage_authority_sql'):
-            sources.update(Path(path) for path in _importable_sources(
-                str(ROOT / relative), recurse=True, ignore_errors=False))
+        sources.update(Path(path) for path in _importable_sources(
+            str(ROOT / 'lib/storage'), recurse=True, ignore_errors=False))
         for source in sorted(sources):
             identity.update(str(source.relative_to(ROOT)).encode())
             identity.update(source.read_bytes())
+        rust_binary = _resolve_sql_authority_binary()
+        if rust_binary:
+            binary_path = Path(rust_binary)
+            if binary_path.is_file():
+                identity.update(b'tofu-sql-authority')
+                with binary_path.open('rb') as stream:
+                    identity.update(hashlib.file_digest(stream, 'sha256').digest())
         # Secret-file replacement is an explicit authority configuration
         # change. Only its hash reaches the manager's private plan.
         for key in ('TOFU_POSTGRES_DSN_FILE', 'TOFU_REDIS_URL_FILE',
@@ -138,10 +145,10 @@ def prepare_plan(supervisor) -> dict:
         'serverctl_pkg/resident_service.py',
         'lib/storage/runtime.py', 'lib/storage/supervisor.py', 'lib/storage/connection_file.py',
         'lib/storage/admitted_engine.py',
-        'lib/storage_authority_sql/native_launch.py', 'lib/storage_authority_sql/preflight.py',
+        'lib/storage/native_launch.py', 'lib/storage/preflight.py',
         'contracts/native_storage_connection_v2.json',
-        'lib/storage_authority_sql/native_fastpath_auto.py', 'serverctl_pkg/local_placement.py',
-        'lib/storage_authority_sql/projection_paths.py',
+        'lib/storage/native_fastpath_auto.py', 'serverctl_pkg/local_placement.py',
+        'lib/storage/projection_paths.py',
         'lib/storage/startup_budget.py', 'lib/storage/generated_v2_semantics.py',
     ):
         identity.update(relative.encode())

@@ -1,38 +1,13 @@
-"""lib/slides/pptd.py — the PPTD subset: model, parser, theme resolution, validator.
-
-PPTD is the YAML slide DSL this capability authors in
-(docs/modules/ingest_media.md §4.2): a simplified abstraction over OOXML
-where every page is self-contained. The v1 SUBSET implemented here —
-text / shape / line / image / icon / table elements, theme tokens
-(``$primary`` colors, ``$title`` text styles, ``$default`` table styles),
-solid/gradient/image fills, borders, shadows — was originally derived
-from Moonshot's open-kimi-ppt-skill reference (MIT); that upstream is
-gone (the skill was reverse-engineered and removed), so THIS module is
-now the format's sole owner and its authority: any v2 evolution happens
-here, not by syncing an external spec. Charts are deliberately NOT
-parsed here (v1 rasterises them upstream).
-
-Design rules:
-
-  * **Parse is total**: a malformed deck raises ``PPTDError`` with a path —
-    never a half-model.
-  * **Validate is zero-LLM** and returns FINDINGS (strings), mirroring the
-    motion gate philosophy: the author's inner loop repairs against them, and
-    schema defects never reach the renderer.
-  * **Theme resolution is centralised** here (``resolve_color`` /
-    ``text_style`` / ``table_style``), so renderer and exporter can never
-    disagree about what ``$primary`` meant.
-  * Paths are contained: pages/media may not escape the deck directory
-    (absolute paths and ``..`` rejected).
-"""
+"""lib/slides/pptd.py — PPTD model, parser, theme resolution & validation (single-path pure Rust)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
 import re
-from dataclasses import dataclass, field
 
 from lib.log import get_logger
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -42,14 +17,9 @@ __all__ = ['PPTDError', 'Deck', 'Page', 'parse_deck', 'parse_page_text', 'valida
            'DEFAULT_TEXT_STYLE', 'ELEMENT_TYPES', 'SHAPES_KNOWN']
 
 DEFAULT_SIZE = (1280, 720)                    # 16:9, 1px = 1pt
-ELEMENT_TYPES = ('text', 'shape', 'line', 'image', 'icon', 'table',
-                 'chart')
-
-#: Editable category-chart subset shared by preview and PPTX export.
+ELEMENT_TYPES = ('text', 'shape', 'line', 'image', 'icon', 'table', 'chart')
 CHART_TYPES = ('bar', 'column', 'line', 'pie', 'area', 'doughnut', 'radar')
 
-#: Built-in shapes the renderer/exporter know (OOXML preset names; the full
-#: 177-name list is the upstream spec's — these are the ones v1 ships).
 SHAPES_KNOWN = frozenset({
     'rect', 'roundRect', 'ellipse', 'triangle', 'diamond', 'homePlate',
     'chevron', 'donut', 'star5', 'rightArrow', 'leftArrow', 'upArrow',
@@ -64,6 +34,11 @@ DEFAULT_TEXT_STYLE = {
     'bold': False, 'italic': False, 'lineHeight': 1.0, 'letterSpacing': 0,
     'marginTop': 0,
 }
+
+WCAG_TEXT_CONTRAST = 4.5
+WCAG_NON_TEXT_CONTRAST = 3.0
+CHART_PALETTE_TOKENS = (('$primary', '#16283C'), ('$accent', '#C0652B'),
+                        ('$muted', '#6B7280'), ('$ink', '#1B2430'))
 
 _HEX_RE = re.compile(r'^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$')
 _TOKEN_RE = re.compile(r'^\$([A-Za-z0-9_-]+)$')
@@ -103,7 +78,7 @@ class Deck:
         return int(self.size[1])
 
 
-# ── Parsing ───────────────────────────────────────────────
+# ── Parsing (thin YAML file-loading edge) ─────────────────
 
 def _load_yaml(path: str) -> dict:
     try:
@@ -126,17 +101,10 @@ def _load_yaml(path: str) -> dict:
 
 def _safe_rel(root: str, rel: str) -> str:
     """Deck-contained relative path → absolute. Rejects escapes."""
-    if not isinstance(rel, str) or not rel.strip():
-        raise PPTDError('page/media path must be a non-empty string')
-    rel = rel.strip().replace('\\', '/')
-    if rel.startswith('/') or re.match(r'^[A-Za-z]:/', rel):
-        raise PPTDError(f'absolute paths are not allowed in a deck: {rel}')
-    candidate = os.path.realpath(os.path.join(root, rel))
-    root_real = os.path.realpath(root)
-    if not (candidate == root_real
-            or candidate.startswith(root_real + os.sep)):
-        raise PPTDError(f'path escapes the deck directory: {rel}')
-    return candidate
+    return str(_rust_call('slides_pptd_safe_rel', {
+        'root': str(root or ''),
+        'rel': rel,
+    }, sanitize=True))
 
 
 def parse_page_text(text: str, *, path: str) -> Page:
@@ -150,13 +118,9 @@ def parse_page_text(text: str, *, path: str) -> Page:
 
 
 def table_rows(element: dict) -> list:
-    """A table's rows with every cell an object: a cell written as a bare
-    value (``['方案', 2.8]``) is that cell's text. Both renderers read cells
-    through this, so code-built decks need no parse step."""
-    return [[cell if isinstance(cell, dict)
-             else {'text': '' if cell is None else str(cell)}
-             for cell in row] if isinstance(row, list) else []
-            for row in element.get('rows') or []]
+    """Normalize a table's rows so every cell is a dict."""
+    return list(_rust_call(
+        'slides_pptd_table_rows', {'element': element}, sanitize=True))
 
 
 def _page_from_data(data, *, path: str) -> Page:
@@ -172,10 +136,15 @@ def _page_from_data(data, *, path: str) -> Page:
     raw = dict(data)
     raw.pop('components', None)
     raw['elements'] = elements
-    return Page(path=path, page_type=str(data.get('pageType') or 'content'),
-                background=data.get('background') or {'type': 'solid', 'color': '#FFFFFF'},
-                elements=elements, notes=str(data.get('notes') or ''), raw=raw,
-                motion=data.get('motion'))
+    return Page(
+        path=path,
+        page_type=str(data.get('pageType') or 'content'),
+        background=data.get('background') or {'type': 'solid', 'color': '#FFFFFF'},
+        elements=elements,
+        notes=str(data.get('notes') or ''),
+        raw=raw,
+        motion=data.get('motion'),
+    )
 
 
 def parse_deck(manifest_path: str) -> Deck:
@@ -222,188 +191,73 @@ def parse_deck(manifest_path: str) -> Deck:
 
 def resolve_media(deck: Deck, src: str) -> str:
     """A media reference → an absolute local path or an http(s) URL."""
-    if re.match(r'^(?:https?://|data:)', src or ''):
-        return src
-    return _safe_rel(deck.root, src)
+    return str(_rust_call('slides_pptd_resolve_media', {
+        'deck_root': str(deck.root or ''),
+        'src': src,
+    }, sanitize=True))
 
 
-# ── Theme resolution ──────────────────────────────────────
+# ── Theme resolution & WCAG contrast (pure Rust) ──────────
 
 def resolve_color(value, theme: dict, default: str = '') -> str:
     """Resolve a Color field: ``$token`` → theme color; HEX6/HEX8 passthrough."""
-    if not isinstance(value, str) or not value:
-        return default
-    m = _TOKEN_RE.match(value.strip())
-    if m:
-        colors = (theme or {}).get('colors') or {}
-        hit = colors.get(m.group(1))
-        if isinstance(hit, str) and hit:
-            return hit
-        logger.debug('[PPTD] unknown theme color token: %s', value)
-        return default
-    return value.strip()
+    return str(_rust_call('slides_pptd_resolve_color', {
+        'value': value,
+        'theme': theme or {},
+        'default': str(default or ''),
+    }, sanitize=True))
 
 
 def text_style(content: dict, theme: dict) -> dict:
     """Merge a TextContent's effective style (theme style → inline fields)."""
-    out = dict(DEFAULT_TEXT_STYLE)
-    ref = (content or {}).get('style')
-    if isinstance(ref, str):
-        m = _TOKEN_RE.match(ref.strip())
-        named = ((theme or {}).get('textStyles') or {}).get(
-            m.group(1) if m else ref, {})
-        if isinstance(named, dict):
-            out.update({k: v for k, v in named.items() if v is not None})
-    for key in ('color', 'fontSize', 'fontFamily', 'bold', 'italic',
-                'backgroundColor', 'lineHeight', 'lineHeightPx',
-                'letterSpacing', 'marginTop'):
-        if (content or {}).get(key) is not None:
-            out[key] = content[key]
-    out['color'] = resolve_color(out.get('color'), theme,
-                                 DEFAULT_TEXT_STYLE['color'])
-    if out.get('backgroundColor'):
-        out['backgroundColor'] = resolve_color(out['backgroundColor'], theme)
-    return out
-
-
-#: WCAG 2.x minimum contrast for normal-size text (SC 1.4.3).
-WCAG_TEXT_CONTRAST = 4.5
-#: WCAG 2.x success criterion 1.4.11 (non-text contrast) for graphical objects.
-WCAG_NON_TEXT_CONTRAST = 3.0
-
-
-def _relative_luminance(color: str) -> float:
-    value = color.strip().lstrip('#')[:6]
-    channels = [int(value[i:i + 2], 16) / 255 for i in (0, 2, 4)]
-    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-              for c in channels]
-    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+    return dict(_rust_call('slides_pptd_text_style', {
+        'content': content or {},
+        'theme': theme or {},
+    }, sanitize=True))
 
 
 def contrast_ratio(first: str, second: str) -> float:
     """WCAG contrast ratio of two ``#RRGGBB[AA]`` colours (alpha ignored)."""
-    high, low = sorted((_relative_luminance(first),
-                        _relative_luminance(second)), reverse=True)
-    return (high + 0.05) / (low + 0.05)
-
-
-def _fill_color(fill, theme: dict) -> str:
-    """The colour a solid or gradient fill shows on average, else ``''``."""
-    if not isinstance(fill, dict):
-        return ''
-    if fill.get('type') == 'solid':
-        color = resolve_color(fill.get('color'), theme)
-        return color if _HEX_RE.match(color or '') else ''
-    if fill.get('type') == 'gradient':
-        stops = [resolve_color(stop.get('color'), theme)
-                 for stop in fill.get('stops') or [] if isinstance(stop, dict)]
-        stops = [stop for stop in stops if _HEX_RE.match(stop or '')]
-        if stops:
-            mean = [round(sum(int(stop.lstrip('#')[i:i + 2], 16)
-                              for stop in stops) / len(stops))
-                    for i in (0, 2, 4)]
-            return '#' + ''.join(f'{channel:02X}' for channel in mean)
-    return ''
+    return float(_rust_call('slides_pptd_contrast_ratio', {
+        'first': str(first or ''),
+        'second': str(second or ''),
+    }))
 
 
 def element_backdrop_color(page, element: dict, theme: dict) -> str:
-    """Colour behind ``element``: the topmost earlier filled shape under its
-    centre, else the page background, else the theme's ``$bg``."""
-    x, y, w, h = [float(v) for v in element.get('bounds') or (0, 0, 0, 0)]
-    cx, cy = x + w / 2, y + h / 2
-    elements = list(getattr(page, 'elements', None) or [])
-    earlier = elements[:elements.index(element)] if element in elements \
-        else elements
-    for other in reversed(earlier):
-        if not isinstance(other, dict) or other.get('elementType') != 'shape':
-            continue
-        ox, oy, ow, oh = [float(v) for v in other.get('bounds') or (0, 0, 0, 0)]
-        color = _fill_color(other.get('fill'), theme)
-        if color and ox <= cx <= ox + ow and oy <= cy <= oy + oh:
-            return color
-    return (_fill_color(getattr(page, 'background', None), theme)
-            or resolve_color('$bg', theme) or '#FFFFFF')
+    """Colour behind ``element``."""
+    return str(_rust_call('slides_pptd_element_backdrop_color', {
+        'page_background': getattr(page, 'background', None),
+        'page_elements': list(getattr(page, 'elements', None) or []),
+        'element': element,
+        'theme': theme or {},
+    }, sanitize=True))
 
 
 def readable_text_colors(theme: dict, backdrop: str) -> tuple[str, str]:
-    """(text, secondary text) colours for labels drawn on ``backdrop``.
-
-    The theme's ``$ink``/``$muted`` when they meet WCAG contrast there;
-    otherwise the theme's own opposite pole (``$bg`` for a dark page in a
-    light theme), and only then black or white.
-    """
-    candidates = [resolve_color(token, theme) for token in ('$ink', '$bg')]
-    candidates = [c for c in candidates if _HEX_RE.match(c or '')]
-    text = next((c for c in candidates
-                 if contrast_ratio(c, backdrop) >= WCAG_TEXT_CONTRAST), '')
-    if not text:
-        text = max(('#000000', '#FFFFFF'),
-                   key=lambda c: contrast_ratio(c, backdrop))
-    muted = resolve_color('$muted', theme)
-    if not (_HEX_RE.match(muted or '') and contrast_ratio(
-            muted, backdrop) >= WCAG_TEXT_CONTRAST):
-        muted = text
-    return text[:7], muted[:7]
-
-
-#: Series colours, in order, for series without their own colour (preview
-#: and native export alike), with the fallback used when a theme lacks one.
-CHART_PALETTE_TOKENS = (('$primary', '#16283C'), ('$accent', '#C0652B'),
-                        ('$muted', '#6B7280'), ('$ink', '#1B2430'))
+    """(text, secondary text) colours for labels drawn on ``backdrop``."""
+    res = _rust_call('slides_pptd_readable_text_colors', {
+        'theme': theme or {},
+        'backdrop': str(backdrop or ''),
+    }, sanitize=True)
+    return (str(res[0]), str(res[1]))
 
 
 def chart_series_palette(theme: dict, backdrop: str) -> list:
-    """Default series colours for a chart drawn on ``backdrop``.
-
-    The theme cycle, with the colours that reach WCAG non-text contrast on
-    the backdrop first (order kept within each group): a dark theme's
-    ``$primary`` is often a slate barely distinguishable from its ``$bg``,
-    so its first series would vanish.
-    """
-    colors = [resolve_color(token, theme, fallback)
-              for token, fallback in CHART_PALETTE_TOKENS]
-    if not _HEX_RE.match(backdrop or ''):
-        return colors
-    return sorted(colors, key=lambda color: not (
-        _HEX_RE.match(color or '')
-        and contrast_ratio(color, backdrop) >= WCAG_NON_TEXT_CONTRAST))
+    """Default series colours for a chart drawn on ``backdrop``."""
+    return list(_rust_call('slides_pptd_chart_series_palette', {
+        'theme': theme or {},
+        'backdrop': str(backdrop or ''),
+    }, sanitize=True))
 
 
 def shared_value_max(page, element: dict) -> float | None:
-    """The value-axis maximum ``element`` shares with its peer charts.
-
-    Charts on one page that plot the same series (same names) measure the
-    same quantity side by side; each scaled to its own maximum, a smaller
-    value can draw longer than a larger one next to it. Peers therefore
-    share the largest value among them. ``None`` for a chart without peers,
-    a pie/doughnut, or a group with negative values (each keeps its own
-    automatic axis).
-    """
-    def key(chart):
-        if str(chart.get('chartType') or 'column') in ('pie', 'doughnut'):
-            return None
-        names = frozenset(str(series.get('name') or '') for series in
-                          (chart.get('data') or {}).get('series') or []
-                          if isinstance(series, dict))
-        return names if names and '' not in names else None
-
-    own = key(element)
-    if own is None:
-        return None
-    peers = [chart for chart in page.elements
-             if isinstance(chart, dict) and chart.get('elementType') == 'chart'
-             and key(chart) == own]
-    if len(peers) < 2:
-        return None
-    try:
-        values = [float(value) for chart in peers
-                  for series in (chart.get('data') or {}).get('series') or []
-                  for value in series.get('values') or []]
-    except (TypeError, ValueError):
-        return None
-    if not values or min(values) < 0 or max(values) <= 0:
-        return None
-    return max(values)
+    """The value-axis maximum ``element`` shares with its peer charts."""
+    res = _rust_call('slides_pptd_shared_value_max', {
+        'page_elements': list(getattr(page, 'elements', None) or []),
+        'element': element,
+    }, sanitize=True)
+    return None if res is None else float(res)
 
 
 def chart_font_family(theme: dict) -> str:
@@ -417,240 +271,39 @@ def chart_font_family(theme: dict) -> str:
 
 
 def cell_content(cell) -> dict:
-    """A table cell's effective content, unifying the two real-world forms.
-
-    The spec form carries ``text``/``align``/style fields FLAT on the cell;
-    decks produced by the reference implementation nest them under
-    ``content: {text, align, ...}``. Flat fields win on conflict (they are
-    the more specific override by convention).
-    """
-    if not isinstance(cell, dict):
-        return {}
-    content = cell.get('content')
-    if isinstance(content, dict):
-        merged = dict(content)
-        merged.update({k: v for k, v in cell.items() if k != 'content'})
-        return merged
-    return dict(cell)
+    """A table cell's effective content, unifying flat and nested forms."""
+    return dict(_rust_call(
+        'slides_pptd_cell_content', {'cell': cell}, sanitize=True))
 
 
 def table_style(style_ref, theme: dict) -> dict:
-    """Resolve a Table.style (``$key`` or inline TableStyleConfig), then
-    NORMALISE the ad-hoc flat form real decks carry (fontSize/bodyColor/
-    headerBold/headerColor/headerFill/firstColumnColor/border) into the
-    TableStyleConfig shape the style chain understands."""
-    raw = {}
-    if isinstance(style_ref, dict):
-        raw = style_ref
-    elif isinstance(style_ref, str):
-        m = _TOKEN_RE.match(style_ref.strip())
-        named = ((theme or {}).get('tableStyles') or {}).get(
-            m.group(1) if m else style_ref, {})
-        raw = named if isinstance(named, dict) else {}
-    if not raw:
-        return {}
-    flat_keys = ('fontSize', 'bodyColor', 'headerBold', 'headerColor',
-                 'headerFill', 'firstColumnColor', 'border')
-    if not any(k in raw for k in flat_keys):
-        return raw
-    out: dict = {k: v for k, v in raw.items() if k not in flat_keys}
-    cell_style = dict(out.get('cellStyle') or {})
-    if raw.get('fontSize') is not None:
-        cell_style.setdefault('fontSize', raw['fontSize'])
-    if raw.get('bodyColor') is not None:
-        cell_style.setdefault('color', raw['bodyColor'])
-    if raw.get('border') is not None:
-        cell_style.setdefault('border', raw['border'])
-    if cell_style:
-        out['cellStyle'] = cell_style
-    first_row = dict(out.get('firstRowStyle') or {})
-    if raw.get('headerBold') is not None:
-        first_row.setdefault('bold', bool(raw['headerBold']))
-    if raw.get('headerColor') is not None:
-        first_row.setdefault('color', raw['headerColor'])
-    if raw.get('headerFill') is not None:
-        first_row.setdefault('fill', raw['headerFill'])
-    if first_row:
-        out['firstRowStyle'] = first_row
-    if raw.get('firstColumnColor') is not None:
-        fc = dict(out.get('firstColumnStyle') or {})
-        fc.setdefault('color', raw['firstColumnColor'])
-        out['firstColumnStyle'] = fc
-    return out
+    """Resolve and normalise a Table.style reference or inline dict."""
+    return dict(_rust_call('slides_pptd_table_style', {
+        'style_ref': style_ref,
+        'theme': theme or {},
+    }, sanitize=True))
 
 
-# ── Validation (zero-LLM) ─────────────────────────────────
-
-def _valid_color(v) -> bool:
-    return isinstance(v, str) and bool(
-        _HEX_RE.match(v.strip()) or _TOKEN_RE.match(v.strip()))
-
-
-def _check_fill(fill: dict, where: str, out: list) -> None:
-    if not isinstance(fill, dict):
-        out.append(f'{where}: fill must be an object')
-        return
-    ftype = fill.get('type')
-    if ftype == 'solid':
-        if not _valid_color(fill.get('color')):
-            out.append(f'{where}: solid fill needs a valid color')
-    elif ftype == 'gradient':
-        stops = fill.get('stops')
-        if not isinstance(stops, list) or len(stops) < 2:
-            out.append(f'{where}: gradient needs ≥2 stops')
-        else:
-            for i, s in enumerate(stops):
-                if not isinstance(s, dict) or not _valid_color(s.get('color')):
-                    out.append(f'{where}: gradient stop {i} invalid')
-                elif not isinstance(s.get('position'), (int, float)):
-                    out.append(f'{where}: gradient stop {i} needs position')
-    elif ftype == 'image':
-        if not fill.get('src'):
-            out.append(f'{where}: image fill needs src')
-    else:
-        out.append(f'{where}: unknown fill type {ftype!r}')
-
+# ── Validation (pure Rust) ────────────────────────────────
 
 def validate_deck(deck: Deck) -> list:
-    """Zero-LLM findings for a parsed deck. Empty = clean.
-
-    These are the errors the author's inner loop repairs against; the renderer
-    may assume everything here holds.
-    """
-    out: list = []
-    colors = (deck.theme or {}).get('colors') or {}
-    for name, value in colors.items():
-        if not _valid_color(value):
-            out.append(f'theme.colors.{name}: invalid color {value!r}')
-
-    from lib.slides.motion import validate_page_motion
-    for pi, page in enumerate(deck.pages, 1):
-        where = f'page {pi} ({page.path})'
-        _check_fill(page.background, f'{where} background', out)
-        out.extend(validate_page_motion(page.motion, page.elements,
-                                        where=where))
-        seen_ids: set = set()
-        for ei, el in enumerate(page.elements):
-            ewhere = f'{where} element {ei}'
-            if not isinstance(el, dict):
-                out.append(f'{ewhere}: not an object')
-                continue
-            eid = str(el.get('elementId') or '')
-            etype = str(el.get('elementType') or '')
-            if not eid:
-                out.append(f'{ewhere}: missing elementId')
-            elif eid in seen_ids:
-                out.append(f'{ewhere}: duplicate elementId {eid!r}')
-            seen_ids.add(eid)
-            if etype not in ELEMENT_TYPES:
-                out.append(f'{ewhere} ({eid}): unknown elementType {etype!r}')
-                continue
-            b = el.get('bounds')
-            if (not isinstance(b, list) or len(b) != 4
-                    or not all(isinstance(v, (int, float)) for v in b)):
-                out.append(f'{ewhere} ({eid}): bounds must be [x,y,w,h] numbers')
-                continue
-            if b[2] <= 0 or b[3] <= 0:
-                out.append(f'{ewhere} ({eid}): bounds w/h must be positive')
-            if ('allowOverlap' in el
-                    and not isinstance(el.get('allowOverlap'), bool)):
-                out.append(f'{ewhere} ({eid}): allowOverlap must be boolean')
-            if (b[0] + b[2] < 0 or b[1] + b[3] < 0
-                    or b[0] > deck.width or b[1] > deck.height):
-                out.append(f'{ewhere} ({eid}): element fully outside the page')
-
-            if etype == 'text':
-                content = el.get('content')
-                if not isinstance(content, dict):
-                    out.append(f'{ewhere} ({eid}): text needs a content object')
-                else:
-                    if not str(content.get('text') or '').strip():
-                        out.append(f'{ewhere} ({eid}): empty text')
-                    fs = content.get('fontSize')
-                    if fs is not None and (not isinstance(fs, (int, float))
-                                           or fs <= 0 or fs > 400):
-                        out.append(f'{ewhere} ({eid}): fontSize {fs!r} out of range')
-                    fit = content.get('fit')
-                    if fit is not None and fit not in ('shrink', 'none', 'resize'):
-                        out.append(f'{ewhere} ({eid}): text fit must be '
-                                   f'shrink|none|resize, got {fit!r}')
-                    ref = content.get('style')
-                    if isinstance(ref, str) and ref.startswith('$'):
-                        styles = (deck.theme or {}).get('textStyles') or {}
-                        if ref[1:] not in styles:
-                            out.append(f'{ewhere} ({eid}): unknown textStyle token {ref}')
-            elif etype == 'shape':
-                name = str(el.get('shapeName') or '')
-                if not name:
-                    out.append(f'{ewhere} ({eid}): shape needs shapeName')
-                elif name not in SHAPES_KNOWN:
-                    out.append(f'{ewhere} ({eid}): unsupported shape {name!r} '
-                               f'(v1 set: see SHAPES_KNOWN)')
-                if name == 'custom' and not (el.get('viewBox') and el.get('path')):
-                    out.append(f'{ewhere} ({eid}): custom shape needs viewBox + path')
-                if el.get('fill') is not None:
-                    _check_fill(el['fill'], f'{ewhere} ({eid}) fill', out)
-            elif etype == 'line':
-                pts = str(el.get('points') or '').split()
-                if len(pts) < 2:
-                    out.append(f'{ewhere} ({eid}): line needs ≥2 points')
-                if not el.get('viewBox'):
-                    out.append(f'{ewhere} ({eid}): line needs viewBox')
-            elif etype == 'image':
-                src = str(el.get('src') or '')
-                if not src:
-                    out.append(f'{ewhere} ({eid}): image needs src')
-                elif not re.match(r'^(?:https?://|data:)', src):
-                    try:
-                        local = resolve_media(deck, src)
-                        if not os.path.isfile(local):
-                            out.append(f'{ewhere} ({eid}): media file missing: {src}')
-                    except PPTDError as e:
-                        out.append(f'{ewhere} ({eid}): {e}')
-            elif etype == 'icon':
-                name = str(el.get('iconName') or '')
-                if not re.match(r'^(fas|far|fab):[a-z0-9-]+$', name):
-                    out.append(f'{ewhere} ({eid}): iconName must be "style:name" '
-                               f'(fas:/far:/fab:), got {name!r}')
-            elif etype == 'chart':
-                ctype = str(el.get('chartType') or '')
-                if ctype not in CHART_TYPES:
-                    out.append(f'{ewhere} ({eid}): chartType must be one of '
-                               f'{CHART_TYPES}, got {ctype!r}')
-                data = el.get('data') or {}
-                cats = data.get('categories')
-                series = data.get('series')
-                if not isinstance(cats, list) or not cats:
-                    out.append(f'{ewhere} ({eid}): chart needs categories')
-                if not isinstance(series, list) or not series:
-                    out.append(f'{ewhere} ({eid}): chart needs series')
-                else:
-                    for si, s in enumerate(series):
-                        vals = (s or {}).get('values')
-                        if not isinstance(vals, list) or not vals:
-                            out.append(f'{ewhere} ({eid}): series {si} needs '
-                                       f'values')
-                        elif isinstance(cats, list) and len(vals) != len(cats):
-                            out.append(f'{ewhere} ({eid}): series {si} has '
-                                       f'{len(vals)} values for '
-                                       f'{len(cats)} categories')
-            elif etype == 'table':
-                cw = el.get('columnWidths')
-                rh = el.get('rowHeights')
-                rows = el.get('rows')
-                if not isinstance(rows, list) or not rows:
-                    out.append(f'{ewhere} ({eid}): table needs rows')
-                    continue
-                if (not isinstance(cw, list) or not cw
-                        or abs(sum(cw) - 1.0) > 0.02):
-                    out.append(f'{ewhere} ({eid}): columnWidths must sum to 1')
-                if (not isinstance(rh, list) or len(rh) != len(rows)
-                        or abs(sum(rh) - 1.0) > 0.02):
-                    out.append(f'{ewhere} ({eid}): rowHeights must match rows '
-                               f'and sum to 1')
-                sref = el.get('style')
-                if isinstance(sref, str) and sref.startswith('$'):
-                    tstyles = (deck.theme or {}).get('tableStyles') or {}
-                    if sref[1:] not in tstyles:
-                        out.append(f'{ewhere} ({eid}): unknown tableStyle token {sref}')
-    return out
+    """Zero-LLM findings for a parsed deck. Empty = clean."""
+    payload = {
+        'deck': {
+            'title': deck.title,
+            'size': [deck.width, deck.height],
+            'theme': deck.theme or {},
+            'root': deck.root,
+            'pages': [
+                {
+                    'path': p.path,
+                    'pageType': p.page_type,
+                    'background': p.background,
+                    'elements': p.elements,
+                    'motion': p.motion,
+                }
+                for p in deck.pages
+            ],
+        }
+    }
+    return list(_rust_call('slides_pptd_validate_deck', payload, sanitize=True))

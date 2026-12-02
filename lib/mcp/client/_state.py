@@ -129,14 +129,30 @@ def local_bridge(user_id):
             bridge = None
         if bridge is not None:
             return bridge
-        from lib.mcp.rust_host import host_binary
+        from lib.mcp.rust_host import (
+            BINARY_ENV,
+            RustHostError,
+            RustMCPBridge,
+            RustMCPHost,
+            default_host_settings,
+            host_binary,
+            launcher_callbacks,
+        )
         binary = host_binary()
-        if binary:
-            from lib.mcp.rust_host import RustMCPBridge, RustMCPHost, launcher_callbacks
-            bridge = RustMCPBridge(
-                RustMCPHost(binary, callbacks=launcher_callbacks()), owner)
-        else:
-            bridge = pkg.MCPBridge(owner_user_id=owner)
+        if not binary:
+            raise RustHostError(
+                'unavailable',
+                f'tofu-mcp-host binary not found; build packages/tofu-mcp '
+                f'(cargo build --release --bin tofu-mcp-host), install tofu-mcp-host on PATH, '
+                f'or set {BINARY_ENV}',
+            )
+        host = RustMCPHost(binary, callbacks=launcher_callbacks())
+        try:
+            host.call('configure', default_host_settings())
+        except Exception:
+            host.close()
+            raise
+        bridge = RustMCPBridge(host, owner)
         pkg._bridges[owner] = bridge
     return bridge
 
@@ -145,18 +161,17 @@ def disconnect_all_bridges() -> None:
     """Shutdown existing owners without creating a new bridge."""
     pkg = _pkg()
     with pkg._bridge_lock:
-        bridges = tuple(pkg._bridges.values())
-        for bridge in bridges:
+        items = tuple(pkg._bridges.items())
+        for _, bridge in items:
             bridge._retired = True
-    for bridge in bridges:
+    for owner, bridge in items:
         try:
             bridge.disconnect_all()
         except Exception as exc:
             logger.warning('[MCP] owner bridge shutdown failed: %s', type(exc).__name__)
         finally:
             with pkg._bridge_lock:
-                owner = bridge._owner_user_id
-                if (not bridge._registry_in_use
+                if (not getattr(bridge, '_registry_in_use', False)
                         and pkg._bridges.get(owner) is bridge):
                     pkg._bridges.pop(owner)
             closer = getattr(bridge, 'close', None)

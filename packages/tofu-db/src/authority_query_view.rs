@@ -11,6 +11,7 @@ pub(super) struct ReadOptions {
     worker_lease_clock: Arc<crate::worker_lease_clock::WorkerLeaseClock>,
     worker_control: Arc<crate::worker_control::WorkerControl>,
     foreground_admissions: Arc<std::sync::atomic::AtomicU64>,
+    authority_admission: Arc<crate::authority_admission::AuthorityAdmission>,
     canonical_json_cache: Arc<crate::canonical_json_bytes::cache::CanonicalProofCache>,
     decoded_chunk_cache: Arc<crate::blob::decode_cache::DecodedChunkCache>,
     logical_outbox: Option<LogicalOutboxRuntime>,
@@ -32,6 +33,7 @@ impl ReadOptions {
             worker_lease_clock: Arc::clone(&database.worker_lease_clock),
             worker_control: Arc::clone(&database.worker_control),
             foreground_admissions: Arc::clone(&database.foreground_admissions),
+            authority_admission: Arc::clone(&database.authority_admission),
             canonical_json_cache: Arc::clone(&database.canonical_json_cache),
             decoded_chunk_cache: Arc::clone(&database.decoded_chunk_cache),
             logical_outbox: database.logical_outbox.clone(),
@@ -48,6 +50,7 @@ impl ReadOptions {
             worker_lease_clock: Arc::clone(&self.worker_lease_clock),
             worker_control: Arc::clone(&self.worker_control),
             foreground_admissions: Arc::clone(&self.foreground_admissions),
+            authority_admission: Arc::clone(&self.authority_admission),
             canonical_json_cache: Arc::clone(&self.canonical_json_cache),
             decoded_chunk_cache: Arc::clone(&self.decoded_chunk_cache),
             logical_outbox: self.logical_outbox.clone(),
@@ -75,8 +78,14 @@ pub(crate) struct CachedQueryResult {
     response: Arc<crate::transaction_ir::IrResponse>,
 }
 impl CachedQueryResult {
+    pub(crate) fn from_response(response: Arc<crate::transaction_ir::IrResponse>) -> Self {
+        Self { response }
+    }
     pub(crate) fn into_response(self) -> crate::transaction_ir::IrResponse {
         (*self.response).clone()
+    }
+    pub(crate) fn payload_bytes(&self) -> &[u8] {
+        &self.response
     }
 }
 // Published replicas and answers never advance the authority's foreground
@@ -99,6 +108,19 @@ impl PublishedQueryView {
             return None;
         }
         Some(CachedQueryResult { response })
+    }
+    pub(crate) fn is_healthy_current_snapshot(
+        &self,
+        expected: crate::entity::EntitySnapshot,
+    ) -> bool {
+        self.options.try_read().is_ok()
+            && self
+                .entities
+                .with_healthy_current_snapshot(|snapshot| snapshot == expected)
+                .unwrap_or(false)
+    }
+    pub(crate) fn query_cache_capacity(&self) -> usize {
+        self.results.capacity()
     }
     pub(crate) fn remember(
         &self,
@@ -130,6 +152,18 @@ impl PublishedQueryView {
         let options = self.options.try_read().ok()?;
         let result = self.entities.try_build()?;
         Some(result.map(|entities| options.build(entities)))
+    }
+    /// Runs `f` against a strictly non-blocking, zero-pin, cache-only replica
+    /// of the current acknowledged snapshot. Returns `None` on any contention,
+    /// health uncertainty, or if `f` declines (e.g. cold page miss).
+    pub(crate) fn try_with_cache_only<T>(
+        &self,
+        f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase) -> Option<T>,
+    ) -> Option<T> {
+        let options = self.options.try_read().ok()?;
+        self.entities
+            .with_healthy_cache_only(|snapshot, entities| f(snapshot, options.build(entities)))
+            .flatten()
     }
     /// The newest publication, acknowledged or not, for commit rehearsals
     /// that answer no reader (`PublishedEntityReads::try_build_latest`).

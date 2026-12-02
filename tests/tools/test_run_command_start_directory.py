@@ -105,19 +105,86 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
         refused = run(f'cd {reference} && rm -f keep.txt')
         refused_via_link = run('cd ref-link && rm -f keep.txt')
         listed = run(f'cd {reference} && ls')
+        expanded = run(f'cd {reference} && ls missing; echo rc=$?')
+        substituted = run(f'cd {reference} && echo "$(touch x)"')
         script = run(f"cat > s.sh <<'EOF'\ncd {reference} && rm -f keep.txt\nEOF")
     finally:
         clear_conv_state(conv_id)
     assert 'READ-ONLY workspace root' in refused
+    assert f"starts in the writable root '{primary}'" in refused
     assert 'READ-ONLY workspace root' in refused_via_link
+    assert f"starts in the writable root '{primary}'" in refused_via_link
     assert (reference / 'keep.txt').read_text() == 'reference'
     assert 'keep.txt' in listed
+    # $VAR/$? only produce words; they do not execute a writer.
+    assert 'READ-ONLY' not in expanded
+    assert 'rc=' in expanded
+    # A command substitution does execute a program while the shell expands.
+    assert 'READ-ONLY workspace root' in substituted
     # A heredoc body is file content: writing it never enters the root.
     assert 'READ-ONLY' not in script
     assert (primary / 's.sh').read_text() == f'cd {reference} && rm -f keep.txt\n'
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX shell shim')
+def test_read_only_root_admits_only_the_cache_suppressed_pytest_form(tmp_path):
+    from lib.project_mod.config import clear_conv_state, set_conv_roots
+    from lib.project_mod.tools import execute_tool
+
+    primary, reference = tmp_path / 'primary', tmp_path / 'reference'
+    primary.mkdir()
+    reference.mkdir()
+    fake = reference / 'pytest'
+    fake.write_text('#!/bin/sh\nprintf "bytecode=%s\\n" "$PYTHONDONTWRITEBYTECODE"\n')
+    fake.chmod(0o755)
+    conv_id = 'conv-start-directory-ro-pytest'
+    set_conv_roots(conv_id, str(primary), extras=[str(reference)],
+                   readonly_paths=[str(reference)])
+
+    def run(command):
+        return execute_tool('run_command', {'command': command}, str(primary),
+                            conv_id=conv_id)
+
+    try:
+        injected = run(f'cd {reference} && ./pytest -p no:cacheprovider')
+        explicit = run(f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 '
+                       f'./pytest -p no:cacheprovider')
+        missing_cache = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest -q')
+        reports = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest '
+            f'-p no:cacheprovider --junitxml=out.xml')
+        disabled = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=0 ./pytest '
+            f'-p no:cacheprovider')
+    finally:
+        clear_conv_state(conv_id)
+    for allowed in (injected, explicit):
+        assert 'READ-ONLY' not in allowed
+        assert 'bytecode=1' in allowed
+        assert 'exit code: 0' in allowed
+    for refused in (missing_cache, reports, disabled):
+        assert 'READ-ONLY workspace root' in refused
+        assert '`-p no:cacheprovider`' in refused
+        assert f"writable start directory '{primary}'" in refused
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX shell shim')
+def test_read_only_refusal_without_a_cd_keeps_the_plain_text(tmp_path):
+    from lib.project_mod.config import clear_conv_state, set_conv_roots
+    from lib.project_mod.tools import execute_tool
+
+    conv_id = 'conv-start-directory-ro-plain'
+    set_conv_roots(conv_id, str(tmp_path), readonly_paths=[str(tmp_path)])
+    try:
+        refused = execute_tool('run_command', {'command': 'rm -f keep.txt'},
+                               str(tmp_path), conv_id=conv_id)
+    finally:
+        clear_conv_state(conv_id)
+    assert f"the command runs in '{tmp_path}'" in refused
+    assert 'starts in the writable root' not in refused
+
+
 def test_rm_shim_judges_a_relative_operand_by_the_shell_directory(tmp_path):
     from lib.project_mod.run_command import _maybe_wrap_rm_with_trash
 

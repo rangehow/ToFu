@@ -1,20 +1,26 @@
 """Request-local route eligibility, credential grants and stable ranking.
 
-Entry points: RouteCandidateCompiler and standalone compile helpers. Selection
-indexes are validated once per compiler; primary, deployment-witness and fallback
-queries share them. Health is explicit; repository and secret IO stay outside.
+Single-path pure-Rust authority via ``_rust_bridge`` stateful compiler handles.
 """
+
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import heapq
 import time
 from typing import Any
+import weakref
 
-from .domain import ModelRef, ModelRoutingError, NativeModelSelection
+from lib.model_routing._rust_bridge import call as _rust_call
+from lib.model_routing._rust_bridge import daemon_generation as _daemon_generation
+from lib.model_routing._rust_bridge import queue_drop as _queue_drop
+
+from .domain import (
+    ModelRef,
+    NativeModelSelection,
+    _extra_thinking_formats,
+)
 from .health import RouteHealthRegistry
-from .selection_resolution import _indexes, _resolve_model_ref
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +32,7 @@ class RoutePolicy:
     max_output_price: float | None = None
     price_currency: str = "USD"
     cache_affinity_connection_id: str = ""
+    location_reachability: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +53,13 @@ class RouteCandidate:
     def dispatch_capabilities(self) -> set[str]:
         capabilities = set(self.offering["capabilities"])
         if self.codex_account_fingerprints:
-            # Legacy personal media callers can pick configured slots based on
-            # capability alone. Scoped bearer authorization lives in chat only.
             from .operations import OPENAI_OPERATION_PROTOCOLS, protocols_for_capability
-            capabilities = {cap for cap in capabilities
-                            if protocols_for_capability(cap) != OPENAI_OPERATION_PROTOCOLS}
+
+            capabilities = {
+                cap
+                for cap in capabilities
+                if protocols_for_capability(cap) != OPENAI_OPERATION_PROTOCOLS
+            }
         return capabilities
 
     @property
@@ -58,83 +67,80 @@ class RouteCandidate:
         return str(self.provider["provider_id"])
 
 
+def _candidate_from_spec(spec: Mapping[str, Any]) -> RouteCandidate:
+    return RouteCandidate(
+        model=spec["model"],
+        provider=spec["provider"],
+        provider_access=spec["provider_access"],
+        offering=spec["offering"],
+        deployment=spec["deployment"],
+        connection=spec["connection"],
+        credential=spec["credential"],
+        score=tuple(spec["score"]),
+        selection_reasons=tuple(spec["selection_reasons"]),
+        codex_account_fingerprints=tuple(spec["codex_account_fingerprints"]),
+        subscription_account_id=str(spec.get("subscription_account_id") or ""),
+    )
+
+
+def _selection_payload(selection: NativeModelSelection) -> dict[str, Any]:
+    return {
+        "model": (
+            selection.model.public_dict() if selection.model is not None else None
+        ),
+        "provider_offering": (
+            selection.provider_offering.public_dict()
+            if selection.provider_offering is not None
+            else None
+        ),
+        "preferred_provider_id": selection.preferred_provider_id or "",
+    }
+
+
+def _drop_compiler_handle(handle: int, gen: int) -> None:
+    _queue_drop("compiler_drop", handle, gen)
+
+
 def _account_quota_rank(
-    snapshot: Mapping[str, Any] | None, now: float,
+    snapshot: Mapping[str, Any] | None, now: float
 ) -> tuple[bool, int]:
-    """One account's quota projection as (exhausted, rank).
-
-    Only windows that have not rolled and snapshots fresh enough to describe
-    the current window count; the provider's own 429 remains the authoritative
-    exhaustion signal, so a stale projection never hard-excludes an account.
-    """
-    if not isinstance(snapshot, Mapping):
-        return False, 0
-    age = now - float(snapshot.get('captured_at') or 0)
-    windows = [snapshot.get(name) for name in ('primary', 'secondary')]
-    listed = snapshot.get('windows')
-    if isinstance(listed, (list, tuple)):
-        windows.extend(listed)
-    worst = 0.0
-    for window in windows:
-        if not isinstance(window, Mapping):
-            continue
-        resets_at = window.get('resets_at')
-        if resets_at is not None and float(resets_at) <= now:
-            continue
-        minutes = window.get('window_minutes')
-        if minutes and age > float(minutes) * 60:
-            continue
-        if not minutes and age > 6 * 3600:
-            continue
-        worst = max(worst, float(window.get('used_percent') or 0.0))
-    if worst >= 100.0:
-        return True, 2
-    if worst >= 90.0:
-        return False, 1
-    return False, 0
-
-
-def _eligible_accounts(
-    idx: Mapping[str, Any], account_fingerprints: tuple[str, ...],
-) -> list[tuple[str, bool]]:
-    """Inventory accounts authorized for this wire, default first, stable order.
-
-    Secret-free: reads only the normalized account rows (identity, default
-    flag, grant expiry), never token material. An account whose sign-in has
-    expired cannot serve, so it is not a rotation candidate.
-    """
-    if not account_fingerprints:
-        return [("", False)]
-    now = time.time()
-    rows = [
-        row for row in idx["document"].get("subscription_accounts", ())
-        if row.get("provider") == "codex"
-        and row.get("subject_fingerprint") in account_fingerprints
-        and float(row.get("expires_at") or 0.0) > now
-    ]
-    rows.sort(key=lambda row: (0 if row.get("is_default") else 1, row["account_id"]))
-    return [(row["account_id"], bool(row.get("is_default"))) for row in rows]
+    res = _rust_call(
+        "account_quota_rank",
+        {
+            "snapshot": dict(snapshot) if isinstance(snapshot, Mapping) else None,
+            "now": float(now),
+        },
+    )
+    return (bool(res[0]), int(res[1]))
 
 
 def _pricing_allowed(offering: Mapping[str, Any], policy: RoutePolicy) -> bool:
-    if policy.max_input_price is None and policy.max_output_price is None:
-        return True
-    pricing = offering.get("actual_pricing")
-    if not isinstance(pricing, Mapping):
-        return False
-    if str(pricing.get("currency") or "USD").upper() != policy.price_currency.upper():
-        return False
-    if (
-        policy.max_input_price is not None
-        and float(pricing.get("input") or 0.0) > policy.max_input_price
-    ):
-        return False
-    if (
-        policy.max_output_price is not None
-        and float(pricing.get("output") or 0.0) > policy.max_output_price
-    ):
-        return False
-    return True
+    return bool(
+        _rust_call(
+            "pricing_allowed",
+            {
+                "offering": dict(offering) if isinstance(offering, Mapping) else offering,
+                "max_input_price": policy.max_input_price,
+                "max_output_price": policy.max_output_price,
+                "price_currency": policy.price_currency,
+            },
+        )
+    )
+
+
+def _eligible_accounts(
+    idx: Mapping[str, Any], account_fingerprints: tuple[str, ...]
+) -> list[tuple[str, bool]]:
+    rows = idx["document"].get("subscription_accounts", ())
+    res = _rust_call(
+        "eligible_accounts",
+        {
+            "rows": list(rows),
+            "fingerprints": list(account_fingerprints),
+            "now": float(time.time()),
+        },
+    )
+    return [(str(aid), bool(is_def)) for aid, is_def in res]
 
 
 def _credential_authorization(
@@ -145,72 +151,204 @@ def _credential_authorization(
     wire_model_id: str,
     revoked_grants: Mapping,
 ) -> tuple[str | None, tuple[str, ...]]:
-    authorization = credential["authorization"]
-    if connection_id not in authorization["connection_ids"]:
-        return "credential_connection_denied", ()
-    account_grants = authorization.get("codex_account_grants") or {}
-    if model_ref is None:
-        # Legacy pending selections have no scoped identity to prove. A
-        # credential with automatic grants cannot use that path to bypass one.
-        return ("credential_model_denied" if account_grants else None), ()
+    revoked_payload = [
+        [list(k), v] for k, v in (revoked_grants or {}).items()
+    ]
+    res = _rust_call(
+        "credential_authorization",
+        {
+            "credential": dict(credential),
+            "connection_id": str(connection_id),
+            "model_ref": (
+                None
+                if model_ref is None
+                else [model_ref.creator_id, model_ref.model_id]
+            ),
+            "wire_model_id": str(wire_model_id),
+            "revoked_grants": revoked_payload,
+        },
+    )
+    return (res[0], tuple(res[1]))
 
-    def matches(grant):
-        return (grant["creator_id"] == model_ref.creator_id
-                and grant["model_id"] == model_ref.model_id)
 
-    for grant in authorization["models"]:
-        if matches(grant):
-            if wire_model_id in grant.get("excluded_wire_model_ids", ()):
-                return "credential_wire_denied", ()
-            return None, ()
-    if not account_grants or credential["kind"] != "oauth":
-        return "credential_model_denied", ()
-    revoked = revoked_grants.get((credential["credential_id"], model_ref.creator_id, model_ref.model_id))
-    if revoked:
-        if revoked["model_revoked"]:
-            return "credential_model_denied", ()
-        if wire_model_id in revoked["excluded_wire_model_ids"]:
-            return "credential_wire_denied", ()
-    accounts = tuple(sorted(account for account, grants in account_grants.items()
-        if any(matches(grant) and wire_model_id == grant["wire_model_id"]
-               for grant in grants)))
-    if accounts:
-        return None, accounts
-    return "credential_model_denied", ()
+_CREDENTIAL_AUTHORIZATION_ORACLE = _credential_authorization
 
 
 class RouteCandidateCompiler:
-    """Request-scoped compiler that validates/indexes one authority once.
+    """Request-scoped compiler that validates/indexes one authority once in Rust."""
 
-    Capability catalogs and fallback scans evaluate multiple selections from
-    the same revision. Re-normalizing and deep-copying the complete aggregate
-    for every Offering made that bounded query quadratic in aggregate size.
-    This owner retains only one request-local normalized document and indexes;
-    it is never a cross-owner or cross-revision cache.
-    """
+    def __init__(
+        self, document: Mapping[str, Any], *, normalized: bool = False
+    ) -> None:
+        if normalized:
+            canonical = document
+        else:
+            from . import selection_resolution
 
-    def __init__(self, document: Mapping[str, Any], *, normalized: bool = False) -> None:
-        # ``normalized`` admits normalize_document's own output unchanged
-        # (StoredAuthority.normalized); any other document is validated here.
-        self._indexes = _indexes(document, normalized=normalized)
+            canonical = selection_resolution.normalize_document(document)
+        self._canonical = canonical
+        self._models = {
+            (row["creator_id"], row["model_id"]): row
+            for row in canonical.get("models", ())
+        }
+        self._providers = {
+            row["provider_id"]: row for row in canonical.get("providers", ())
+        }
+        self._accesses = {
+            row["provider_access_id"]: row
+            for row in canonical.get("provider_accesses", ())
+        }
+        self._offerings = {
+            row["offering_id"]: row for row in canonical.get("offerings", ())
+        }
+        self._deployments = {
+            row["deployment_id"]: row for row in canonical.get("deployments", ())
+        }
+        self._connections = {
+            row["connection_id"]: row for row in canonical.get("connections", ())
+        }
+        self._credentials = {
+            row["credential_id"]: row for row in canonical.get("credentials", ())
+        }
+        self._finalizer: weakref.finalize | None = None
+        self._handle: int = 0
+        self._gen: int = -1
+        self._located_connections: list[dict[str, Any]] = []
+        self._create_handle()
+
+    def _create_handle(self) -> None:
+        res = _rust_call(
+            "compiler_create",
+            {"document": self._canonical, "normalized": True},
+        )
+        if self._finalizer is not None:
+            self._finalizer.detach()
+        self._handle = int(res["handle"])
+        self._gen = _daemon_generation()
+        self._located_connections = list(res.get("located_connections") or ())
+        self._finalizer = weakref.finalize(
+            self, _drop_compiler_handle, self._handle, self._gen
+        )
+
+    def _hydrate(self, spec: Mapping[str, Any]) -> RouteCandidate:
+        mkey = spec.get("model_key")
+        return RouteCandidate(
+            model=self._models[(mkey[0], mkey[1])] if mkey is not None else None,
+            provider=self._providers[spec["provider_id"]],
+            provider_access=self._accesses[spec["provider_access_id"]],
+            offering=self._offerings[spec["offering_id"]],
+            deployment=self._deployments[spec["deployment_id"]],
+            connection=self._connections[spec["connection_id"]],
+            credential=self._credentials[spec["credential_id"]],
+            score=tuple(spec["score"]),
+            selection_reasons=tuple(spec["selection_reasons"]),
+            codex_account_fingerprints=tuple(spec["codex_account_fingerprints"]),
+            subscription_account_id=str(spec.get("subscription_account_id") or ""),
+        )
+
+    def _ensure_handle(self) -> int:
+        if _daemon_generation() != self._gen or not self._handle:
+            self._create_handle()
+        return self._handle
 
     def resolve_model_id(self, model_id: str) -> ModelRef:
-        """Resolve one exact logical ID using this request's validated authority.
+        """Resolve one exact logical ID using this request's validated authority."""
+        res = _rust_call(
+            "compiler_resolve_model_id",
+            {"handle": self._ensure_handle(), "model_id": str(model_id)},
+        )
+        return ModelRef(res["creator_id"], res["model_id"])
 
-        A string selector cannot choose between creators. Keep that ambiguity
-        explicit rather than interpreting display names or provider wire IDs.
-        """
-        resolved=None
-        for reference in self._indexes['models']:
-            if reference.model_id!=model_id:
-                continue
-            if resolved is not None:
-                raise ModelRoutingError('logical model ID has multiple creator identities',
-                    kind='model_identity_ambiguous')
-            resolved=reference
-        if resolved is None:
-            raise ModelRoutingError('logical model ID is not registered',kind='model_not_found')
-        return resolved
+    def _apply_location_reachability(
+        self,
+        policy: RoutePolicy,
+        excluded_connection_ids: Sequence[str],
+        rejections: dict[str, int] | None,
+    ) -> list[str]:
+        effective = list(excluded_connection_ids)
+        if callable(policy.location_reachability):
+            excluded_set = set(effective)
+            for conn in self._located_connections:
+                conn_id = conn["connection_id"]
+                if conn_id in excluded_set:
+                    continue
+                verdict = policy.location_reachability(conn)
+                reachable = verdict[0] if isinstance(verdict, tuple) else bool(verdict)
+                if not reachable:
+                    effective.append(conn_id)
+                    excluded_set.add(conn_id)
+                    if rejections is not None:
+                        rejections["remote_model_service_unreachable"] = (
+                            rejections.get("remote_model_service_unreachable", 0) + 1
+                        )
+        return effective
+
+    def _compile_inner(
+        self,
+        selection: NativeModelSelection,
+        *,
+        policy: RoutePolicy | None = None,
+        health: RouteHealthRegistry | None = None,
+        excluded_deployment_ids: Sequence[str] = (),
+        excluded_connection_ids: Sequence[str] = (),
+        excluded_credential_ids: Sequence[str] = (),
+        rejections: dict[str, int] | None = None,
+        one_authorization_witness: bool = False,
+        max_candidates: int | None = None,
+        account_quota: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> list[RouteCandidate]:
+        policy = policy or RoutePolicy()
+        effective_excluded_conns = self._apply_location_reachability(
+            policy, excluded_connection_ids, rejections
+        )
+        instrumented = _credential_authorization is not _CREDENTIAL_AUTHORIZATION_ORACLE
+        payload: dict[str, Any] = {
+            "handle": self._ensure_handle(),
+            "selection": _selection_payload(selection),
+            "required_capabilities": sorted(policy.required_capabilities),
+            "required_context": policy.required_context,
+            "required_protocols": sorted(policy.required_protocols),
+            "max_input_price": policy.max_input_price,
+            "max_output_price": policy.max_output_price,
+            "price_currency": policy.price_currency,
+            "cache_affinity_connection_id": policy.cache_affinity_connection_id,
+            "excluded_deployment_ids": list(excluded_deployment_ids),
+            "excluded_connection_ids": effective_excluded_conns,
+            "excluded_credential_ids": list(excluded_credential_ids),
+            "one_authorization_witness": bool(one_authorization_witness),
+            "max_candidates": max_candidates,
+            "account_quota": (
+                {str(k): dict(v) for k, v in account_quota.items()}
+                if account_quota
+                else {}
+            ),
+            "now": float(time.time()),
+            "track_credential_checks": instrumented,
+            "compact": True,
+        }
+        if health is not None:
+            payload["health_handle"] = health._ensure_handle()
+            payload["health_now"] = float(health._clock())
+        res = _rust_call("compiler_compile", payload)
+        if rejections is not None:
+            for reason, count in (res.get("rejections") or {}).items():
+                rejections[reason] = rejections.get(reason, 0) + int(count)
+        if instrumented:
+            for check in res.get("credential_checks") or ():
+                raw_ref = check.get("model_ref")
+                mref = (
+                    ModelRef(raw_ref[0], raw_ref[1])
+                    if isinstance(raw_ref, list) and len(raw_ref) == 2
+                    else None
+                )
+                _credential_authorization(
+                    check["credential"],
+                    connection_id=check["connection_id"],
+                    model_ref=mref,
+                    wire_model_id=check["wire_model_id"],
+                    revoked_grants={},
+                )
+        return [self._hydrate(spec) for spec in res["candidates"]]
 
     def compile_deployments(
         self,
@@ -218,16 +356,9 @@ class RouteCandidateCompiler:
         *,
         policy: RoutePolicy | None = None,
     ) -> list[RouteCandidate]:
-        """Secret-free eligibility projection, one authorization witness per deployment.
-
-        Controls need to know whether a deployment is accessible, not rank all
-        of its credential alternatives. Stop after the first authorized grant
-        to avoid materializing a deployment × credential product. Execution
-        continues to use ``compile`` with full health and credential scoring.
-        """
-        return _compile_candidates(
-            self._indexes, selection, policy=policy,
-            one_authorization_witness=True,
+        """Secret-free eligibility projection, one authorization witness per deployment."""
+        return self._compile_inner(
+            selection, policy=policy, one_authorization_witness=True
         )
 
     def compile(
@@ -243,8 +374,7 @@ class RouteCandidateCompiler:
         max_candidates: int | None = None,
         account_quota: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[RouteCandidate]:
-        return _compile_candidates(
-            self._indexes,
+        return self._compile_inner(
             selection,
             policy=policy,
             health=health,
@@ -255,7 +385,6 @@ class RouteCandidateCompiler:
             max_candidates=max_candidates,
             account_quota=account_quota,
         )
-
 
     def compile_fallbacks(
         self,
@@ -270,319 +399,34 @@ class RouteCandidateCompiler:
     ) -> list[RouteCandidate]:
         """Choose quality-ranked model degradation after one model fully fails."""
         policy = policy or RoutePolicy()
-        idx = self._indexes
-        excluded = set(excluded_models)
-        if failed_selection.model is not None:
-            excluded.add(_resolve_model_ref(idx, failed_selection.model) or failed_selection.model)
-        def eligible_candidates():
-            for ref, model in idx["models"].items():
-                if ref in excluded:
-                    continue
-                if not policy.required_capabilities.issubset(set(model["capabilities"])):
-                    continue
-                if policy.required_context > model["context_window"]:
-                    continue
-                selection = NativeModelSelection(
-                    ref,
-                    None,
-                    original_provider_id or failed_selection.preferred_provider_id,
-                )
-                yield from _iter_candidates(idx, selection, policy=policy, health=health,
-                                            account_quota=account_quota)
-        return _rank_candidates(eligible_candidates(), max_candidates=max_candidates, key=lambda candidate: (
-            0 if original_provider_id and candidate.provider_id == original_provider_id else 1,
-            -float((candidate.model or {}).get("quality_rank") or 0.0),
-            candidate.score,
-        ))
-
-
-def _compile_candidates(
-    idx: Mapping[str, Any],
-    selection: NativeModelSelection,
-    *,
-    policy: RoutePolicy | None = None,
-    health: RouteHealthRegistry | None = None,
-    excluded_deployment_ids: Sequence[str] = (),
-    excluded_connection_ids: Sequence[str] = (),
-    excluded_credential_ids: Sequence[str] = (),
-    rejections: dict[str, int] | None = None,
-    one_authorization_witness: bool = False,
-    max_candidates: int | None = None,
-    account_quota: Mapping[str, Mapping[str, Any]] | None = None,
-) -> list[RouteCandidate]:
-    return _rank_candidates(_iter_candidates(
-        idx, selection, policy=policy, health=health,
-        excluded_deployment_ids=excluded_deployment_ids,
-        excluded_connection_ids=excluded_connection_ids,
-        excluded_credential_ids=excluded_credential_ids,
-        rejections=rejections,
-        one_authorization_witness=one_authorization_witness,
-        account_quota=account_quota,
-    ), max_candidates=max_candidates, key=lambda candidate: candidate.score)
-
-
-def _rank_candidates(candidates: Iterable[RouteCandidate], *, max_candidates, key):
-    if max_candidates is None:
-        return sorted(candidates, key=key)
-    if (isinstance(max_candidates, bool) or not isinstance(max_candidates, int)
-            or max_candidates < 1):
-        raise ModelRoutingError('candidate limit must be a positive integer',
-                                kind='model_route_resource_budget_invalid',
-                                field='max_candidates')
-    # nsmallest is stable on equal keys, matching sorted(... )[:limit], while
-    # retaining only the ranked prefix during the deployment × credential scan.
-    return heapq.nsmallest(max_candidates, candidates, key=key)
-
-
-def _iter_candidates(
-    idx: Mapping[str, Any],
-    selection: NativeModelSelection,
-    *,
-    policy: RoutePolicy | None = None,
-    health: RouteHealthRegistry | None = None,
-    excluded_deployment_ids: Sequence[str] = (),
-    excluded_connection_ids: Sequence[str] = (),
-    excluded_credential_ids: Sequence[str] = (),
-    rejections: dict[str, int] | None = None,
-    one_authorization_witness: bool = False,
-    account_quota: Mapping[str, Mapping[str, Any]] | None = None,
-) -> Iterator[RouteCandidate]:
-    policy = policy or RoutePolicy()
-    excluded_deployments = set(excluded_deployment_ids)
-    excluded_connections = set(excluded_connection_ids)
-    excluded_credentials = set(excluded_credential_ids)
-    preferred_provider_id = selection.preferred_provider_id
-
-    target_offerings: list[dict[str, Any]] = []
-    target_model: ModelRef | None = selection.model
-    if selection.provider_offering is not None:
-        scoped = selection.provider_offering
-        offering = idx["offerings"].get(scoped.offering_id)
-        if offering is None:
-            raise ModelRoutingError(
-                "provider-scoped offering does not exist", kind="offering_not_found")
-        access = idx["accesses"][offering["provider_access_id"]]
-        if access["provider_id"] != scoped.provider_id:
-            raise ModelRoutingError(
-                "offering does not belong to the selected provider",
-                kind="provider_scope_violation",
-            )
-        target_offerings = [offering]
-        if offering["identity_state"] == "confirmed":
-            target_model = ModelRef.from_value(offering["model"])
-    elif selection.model is not None:
-        resolved = _resolve_model_ref(idx, selection.model)
-        if resolved is None:
-            raise ModelRoutingError(
-                "official model is not registered", kind="model_not_found")
-        target_model = resolved
-        target_offerings = idx["offerings_by_model"].get(resolved, [])
-    else:
-        raise ModelRoutingError("model selection is empty")
-
-    def reject(reason: str) -> None:
-        # Fixed reason codes only: no credential, endpoint or caller content.
-        if rejections is not None:
-            rejections[reason] = rejections.get(reason, 0) + 1
-
-    if not target_offerings:
-        reject("offering_missing")
-    for offering in target_offerings:
-        from .registration import model_registration_ready
-        bound_model = idx['models'].get(ModelRef.from_value(offering['model'])) if offering.get('model') else None
-        if bound_model is None:
-            reject('model_identity_pending')
-            continue
-        if bound_model is not None and not model_registration_ready(bound_model):
-            reject('model_registration_incomplete')
-            continue
-        if not offering["enabled"]:
-            reject("offering_disabled")
-            continue
-        if offering.get("stale"):
-            reject("offering_stale")
-            continue
-        if not policy.required_capabilities.issubset(set(offering["capabilities"])):
-            reject("capabilities_missing")
-            continue
-        if policy.required_context > offering["context_window"]:
-            reject("context_insufficient")
-            continue
-        if not _pricing_allowed(offering, policy):
-            reject("pricing_policy_denied")
-            continue
-        access = idx["accesses"][offering["provider_access_id"]]
-        provider = idx["providers"][access["provider_id"]]
-        # Discovery/probes may retain unresolved Codex rows for inspection,
-        # but ordinary inference requires an admitted model and model grant.
-        if provider["provider_id"] == "oauth_codex" and offering["identity_state"] != "confirmed":
-            reject("model_identity_pending")
-            continue
-        if not access["enabled"]:
-            reject("provider_access_disabled")
-            continue
-        if selection.provider_offering is not None and provider["provider_id"] != selection.provider_offering.provider_id:
-            continue
-        if not idx["credentials_by_access"][access["provider_access_id"]]:
-            reject("credential_missing")
-        for deployment in idx["deployments_by_offering"][offering["offering_id"]]:
-            if deployment["deployment_id"] in excluded_deployments:
-                reject("deployment_excluded")
-                continue
-            # Pending identities are reachable only through an explicit
-            # provider+offering selection, never automatic official routing.
-            if (
-                offering["identity_state"] == "pending_identity"
-                and selection.provider_offering is None
-            ):
-                continue
-            connection = idx["connections"][deployment["connection_id"]]
-            if deployment.get('registration_issues'):
-                reject('model_registration_incomplete')
-                continue
-            if not connection["enabled"]:
-                reject("connection_disabled")
-                continue
-            if connection["connection_id"] in excluded_connections:
-                reject("connection_excluded")
-                continue
-            if policy.required_protocols and connection["protocol"] not in policy.required_protocols:
-                reject("protocol_mismatch")
-                continue
-            for credential in idx["credentials_by_access"][access["provider_access_id"]]:
-                if not credential["enabled"]:
-                    reject("credential_disabled")
-                    continue
-                if credential["credential_id"] in excluded_credentials:
-                    reject("credential_excluded")
-                    continue
-                credential_rejection, account_fingerprints = _credential_authorization(
-                    credential,
-                    connection_id=connection["connection_id"],
-                    model_ref=target_model if offering["identity_state"] == "confirmed" else None,
-                    wire_model_id=deployment["wire_model_id"],
-                    revoked_grants=idx["revoked_grants"],
-                )
-                if credential_rejection:
-                    reject(credential_rejection)
-                    continue
-                if account_fingerprints and (
-                        connection["protocol"] != "openai_responses" or connection.get("adapter")):
-                    reject("protocol_mismatch")
-                    continue
-                partial = RouteCandidate(
-                    model=(idx["models"].get(target_model) if target_model is not None else None),
-                    provider=provider,
-                    provider_access=access,
-                    offering=offering,
-                    deployment=deployment,
-                    connection=connection,
-                    credential=credential,
-                    score=(),
-                    codex_account_fingerprints=account_fingerprints,
-                )
-                if account_fingerprints and not policy.required_capabilities.issubset(partial.dispatch_capabilities):
-                    reject("capabilities_missing")
-                    continue
-                # A scoped grant names every account authorized for this wire;
-                # each eligible account becomes its own candidate so dispatch
-                # rotation reaches a sibling account, not the same bearer.
-                # A plan-key credential is itself one account; its default
-                # selection and quota only change ranking, never candidate
-                # count or health scope.
-                plan_account = idx.get("accounts_by_credential", {}).get(
-                    (provider["provider_id"], credential["credential_id"]))
-                if account_fingerprints:
-                    accounts = _eligible_accounts(idx, account_fingerprints)
-                else:
-                    accounts = ([(plan_account["account_id"],
-                                  bool(plan_account.get("is_default")))]
-                                if plan_account else [("", False)])
-                if not accounts:
-                    # No inventory row proves the grant: retain the legacy
-                    # candidate so mint surfaces the typed account error.
-                    accounts = [("", False)]
-                witness_yielded = False
-                for account_id, account_default in accounts:
-                    scoped = (
-                        RouteCandidate(
-                            model=partial.model,
-                            provider=provider,
-                            provider_access=access,
-                            offering=offering,
-                            deployment=deployment,
-                            connection=connection,
-                            credential=credential,
-                            score=(),
-                            codex_account_fingerprints=account_fingerprints,
-                            subscription_account_id=account_id if account_fingerprints else "",
-                        ) if account_id and account_fingerprints else partial
-                    )
-                    unavailable, health_penalty, health_reasons = (
-                        health.candidate_state(scoped) if health is not None
-                        else (False, 0.0, [])
-                    )
-                    if unavailable:
-                        reject("health_unavailable")
-                        continue
-                    quota_exhausted, quota_rank = _account_quota_rank(
-                        (account_quota or {}).get(account_id), time.time())
-                    if quota_exhausted:
-                        reject("account_quota_exhausted")
-                        continue
-                    pricing = offering.get("actual_pricing") or {}
-                    price_score = float(pricing.get("input") or 0.0) + float(pricing.get("output") or 0.0)
-                    preferred_rank = (
-                        0 if preferred_provider_id and provider["provider_id"] == preferred_provider_id
-                        else 1 if preferred_provider_id else 0
-                    )
-                    cache_rank = (
-                        0 if policy.cache_affinity_connection_id == connection["connection_id"]
-                        else 1
-                    )
-                    score = (
-                        preferred_rank,
-                        int(offering.get("priority", 100)),
-                        health_penalty,
-                        cache_rank,
-                        int(connection.get("priority", 100)),
-                        int(deployment.get("priority", 100)),
-                        float(connection.get("latency_ms") or offering.get("latency_ms") or 0.0),
-                        price_score,
-                        provider["provider_id"],
-                        deployment["deployment_id"],
-                        credential["credential_id"],
-                        quota_rank,
-                        0 if account_default else 1,
-                        account_id,
-                    )
-                    reasons = [
-                        "preferred_provider" if preferred_rank == 0 and preferred_provider_id else "eligible_provider",
-                        "cache_affinity" if cache_rank == 0 and policy.cache_affinity_connection_id else "score_ranked",
-                        *health_reasons,
-                    ]
-                    if account_id:
-                        reasons.append("default_account" if account_default else "eligible_account")
-                        if quota_rank:
-                            reasons.append("quota_nearly_spent")
-                    yield RouteCandidate(
-                        model=partial.model,
-                        provider=provider,
-                        provider_access=access,
-                        offering=offering,
-                        deployment=deployment,
-                        connection=connection,
-                        credential=credential,
-                        score=score,
-                        selection_reasons=tuple(reasons),
-                        codex_account_fingerprints=account_fingerprints,
-                        subscription_account_id=(account_id if account_fingerprints else ""),
-                    )
-                    if one_authorization_witness:
-                        witness_yielded = True
-                        break
-                if witness_yielded:
-                    break
+        effective_excluded_conns = self._apply_location_reachability(policy, (), None)
+        payload: dict[str, Any] = {
+            "handle": self._ensure_handle(),
+            "failed_selection": _selection_payload(failed_selection),
+            "original_provider_id": str(original_provider_id or ""),
+            "excluded_models": [ref.public_dict() for ref in excluded_models],
+            "required_capabilities": sorted(policy.required_capabilities),
+            "required_context": policy.required_context,
+            "required_protocols": sorted(policy.required_protocols),
+            "max_input_price": policy.max_input_price,
+            "max_output_price": policy.max_output_price,
+            "price_currency": policy.price_currency,
+            "cache_affinity_connection_id": policy.cache_affinity_connection_id,
+            "excluded_connection_ids": effective_excluded_conns,
+            "max_candidates": max_candidates,
+            "account_quota": (
+                {str(k): dict(v) for k, v in account_quota.items()}
+                if account_quota
+                else {}
+            ),
+            "now": float(time.time()),
+            "compact": True,
+        }
+        if health is not None:
+            payload["health_handle"] = health._ensure_handle()
+            payload["health_now"] = float(health._clock())
+        specs = _rust_call("compiler_compile_fallbacks", payload)
+        return [self._hydrate(spec) for spec in specs]
 
 
 def compile_candidates(
@@ -625,7 +469,11 @@ def compile_model_fallback_candidates(
 ) -> list[RouteCandidate]:
     """Choose quality-ranked model degradation after one model fully fails."""
     return RouteCandidateCompiler(document).compile_fallbacks(
-        failed_selection, policy=policy, health=health,
-        original_provider_id=original_provider_id, excluded_models=excluded_models,
-        max_candidates=max_candidates, account_quota=account_quota,
+        failed_selection,
+        policy=policy,
+        health=health,
+        original_provider_id=original_provider_id,
+        excluded_models=excluded_models,
+        max_candidates=max_candidates,
+        account_quota=account_quota,
     )

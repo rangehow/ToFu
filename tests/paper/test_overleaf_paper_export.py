@@ -501,7 +501,7 @@ def test_packaged_upstream_server_exports_through_real_mcp_stdio(tmp_path, monke
     executable = os.environ.get('TOFU_OVERLEAF_TEST_PYTHON')
     if not executable:
         pytest.skip('Set TOFU_OVERLEAF_TEST_PYTHON to the installed extension interpreter')
-    from lib.mcp.client import MCPBridge
+    from lib.mcp.client import disconnect_all_bridges, get_bridge
     from lib.mcp.documents import MCPDocumentError
     from lib.paper.builds import overleaf, overleaf_capabilities, service
     from lib.paper.builds.documents import select_document
@@ -552,7 +552,8 @@ def test_packaged_upstream_server_exports_through_real_mcp_stdio(tmp_path, monke
     base_url = f'http://127.0.0.1:{http_server.server_port}'
     thread = threading.Thread(target=http_server.serve_forever, daemon=True)
     thread.start()
-    bridge = MCPBridge()
+    disconnect_all_bridges()
+    bridge = get_bridge(REQUEST['owner_user_id'])
     settings = {}
 
     def owned_settings(conv_id, owner_user_id):
@@ -654,7 +655,7 @@ def test_packaged_upstream_server_exports_through_real_mcp_stdio(tmp_path, monke
         finally:
             scheduler.shutdown()
     finally:
-        bridge.disconnect_all()
+        disconnect_all_bridges()
         http_server.shutdown()
         http_server.server_close()
         thread.join(timeout=3)

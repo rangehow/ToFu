@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-from types import SimpleNamespace
 
 import pytest
 
-from lib.mcp.client._bridge import MCPBridge
 from lib.mcp.result_content import MCPToolResult
 from lib.tasks_pkg.mcp_result_media import capture_mcp_result_images
 from lib.turn_lifecycle import _task_projection
@@ -22,35 +19,6 @@ def _png():
     stream = io.BytesIO()
     Image.new('RGB', (2, 3), 'red').save(stream, format='PNG')
     return stream.getvalue()
-
-
-class _Session:
-    def __init__(self, result):
-        self.result = result
-
-    async def call_tool(self, tool_name, arguments=None, read_timeout_seconds=None):
-        return self.result
-
-
-def _bridge_call(result):
-    bridge = MCPBridge()
-    handle = SimpleNamespace(name="server", sdk_generation=0, session=_Session(result))
-    return asyncio.run(bridge._async_call_tool(handle, "read", {}, None))
-
-
-def test_bridge_keeps_text_compatible_and_carries_image_out_of_band():
-    image = SimpleNamespace(
-        type="image", data=base64.b64encode(b"png-bytes").decode(), mimeType="image/png"
-    )
-    text = SimpleNamespace(type="text", text="document body")
-
-    result = _bridge_call(SimpleNamespace(content=[text, image], isError=False))
-
-    assert isinstance(result, str)
-    assert isinstance(result, MCPToolResult)
-    assert "document body" in result
-    assert result.image_contents == ({"data": image.data, "mimeType": "image/png", "sourceOrdinal": 1},)
-    assert image.data not in str(result)
 
 
 def test_mcp_adapter_captures_image_before_finalizing_tool_round(monkeypatch):

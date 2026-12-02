@@ -1,0 +1,47 @@
+[package]
+name = "tofu-memory"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust memory engine (tokenization, BM25, contracts, frontmatter, storage, prefetch, owner-memory, profile consolidation, working facts) for Tofu"
+publish = false
+
+# Standalone like packages/tofu-scheduler: the wheel builds from this directory
+# and never joins a monorepo Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_memory"
+crate-type = ["cdylib", "rlib"]
+
+# Standalone pure-Rust CLI & persistent JSON-lines RPC daemon (zero CPython link).
+[[bin]]
+name = "tofu-memory-cli"
+path = "src/bin/tofu_memory_cli.rs"
+
+[features]
+# Pure-Rust library & CLI build by default (`--no-default-features` links zero
+# CPython symbols so `tofu-core-rs` / `tofu-front-host` can embed the rlib
+# directly). Enable `python` to build the `tofu_memory` PyO3 cdylib.
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+regex = "1"
+unicode-normalization = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2 = "0.10"
+crc32fast = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

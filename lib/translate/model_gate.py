@@ -1,16 +1,12 @@
-"""Track actual translation-provider calls without local admission quotas.
+"""Track actual translation-provider calls without local admission quotas."""
 
-Entry points: translation_model_slot owns one live call until its context exits;
-translation_model_gate_snapshot exposes aggregate lifecycle counters. Actual
-provider health, billing, deadlines and cancellation belong to their existing
-boundaries. Independent calls never wait for a process-local count permit.
-"""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 import threading
 
+from lib.knowledge import _rust_bridge
 from lib.log import get_logger
 from lib.observability import publish_executor_state
 
@@ -18,15 +14,10 @@ logger = get_logger(__name__)
 
 
 class TranslationModelGate:
-    """Exact live-call accounting; no active or pending count ceiling."""
-
     def __init__(self, *, metric_pool: str = 'translation-provider') -> None:
         self.metric_pool = str(metric_pool or 'translation-provider')
         self._lock = threading.RLock()
-        self._active = 0
-        self._acquired = 0
-        self._cancelled_waits = 0
-        self._peak_active = 0
+        self._active = self._acquired = self._cancelled_waits = self._peak_active = 0
         self._publish_locked()
 
     @contextmanager
@@ -51,19 +42,14 @@ class TranslationModelGate:
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
-            return {
-                'capacity': 0, 'waitingCapacity': 0,
-                'active': self._active, 'waiting': 0,
-                'acquired': self._acquired,
-                'cancelledWaits': self._cancelled_waits,
-                'rejectedWaits': 0,
-                'peakActive': self._peak_active, 'peakWaiting': 0,
-            }
+            return _rust_bridge.call('translate_model_gate_snapshot', {
+                'active': self._active, 'acquired': self._acquired,
+                'cancelled_waits': self._cancelled_waits, 'peak_active': self._peak_active,
+            })
 
     def _publish_locked(self) -> None:
         try:
-            publish_executor_state(self.metric_pool, workers=self._active,
-                                   queued=0, active=self._active, resident_threads=0)
+            publish_executor_state(self.metric_pool, workers=self._active, queued=0, active=self._active, resident_threads=0)
         except Exception as exc:
             logger.debug('[TranslateGate] state metric skipped: %s', exc)
 
@@ -79,5 +65,4 @@ def translation_model_gate_snapshot() -> dict[str, int]:
     return _translation_model_gate.snapshot()
 
 
-__all__ = ['TranslationModelGate', 'translation_model_slot',
-           'translation_model_gate_snapshot']
+__all__ = ['TranslationModelGate', 'translation_model_slot', 'translation_model_gate_snapshot']

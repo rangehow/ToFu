@@ -1,22 +1,4 @@
-"""lib/swarm/master.py — Async master orchestrator (no review, no synthesis).
-
-Lifecycle:
-
-  1. ``MasterOrchestrator(...)`` — created by ``integration._handle_spawn_agents``.
-  2. ``run_in_background()``     — kicks the StreamingScheduler off in a daemon
-     thread; returns immediately. Sub-agent completions:
-       a. fire ``on_progress`` UI events as before, AND
-       b. enqueue a ``<swarm-update>`` payload into ``lib.agent_inbox``
-          for the main agent's next round.
-  3. ``await_agents(...)``       — block until ≥1 / all listed agents
-     complete, or timeout. Returns the same payloads it would have
-     pushed to the inbox, plus a still-running list.
-  4. ``get_agent_result(id)``    — fetch one agent's full final answer.
-  5. ``abort()``                  — best-effort cancel.
-
-There is NO master-review LLM call, NO synthesis LLM call, NO
-``run_reactive``. The main agent IS the master.
-"""
+"""lib/swarm/master.py — Async master orchestrator (no review, no synthesis)."""
 
 from __future__ import annotations
 
@@ -32,6 +14,7 @@ from lib.agent_inbox import consume as inbox_consume
 from lib.agent_inbox import enqueue as inbox_enqueue
 from lib.agent_inbox import format_swarm_update
 from lib.log import get_logger
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.agent import SubAgent
 from lib.swarm.registry import get_role_model_hint, resolve_model_for_tier
 from lib.swarm.protocol import (
@@ -47,9 +30,6 @@ from lib.swarm.resource_policy import (
 )
 from lib.swarm.liveness import ProgressBeacon
 from lib.swarm.presentation_budget import (
-    SWARM_TOOL_ARGS_BRIEF_CHARS,
-    SWARM_TOOL_NAME_CHARS,
-    SWARM_TOOL_TIMELINE_DETAIL_CHARS,
     SWARM_TOOL_TIMELINE_JSON_BYTES,
     SWARM_TOOL_TIMELINE_ROW_LIMIT,
 )
@@ -57,31 +37,17 @@ from lib.swarm.scheduler import StreamingScheduler, SwarmExecutorHandoffError
 from lib.tools.poll import POLL_WAIT_CAP_S
 
 logger = get_logger(__name__)
+_pres_rust = _rust_op("presentation")
+_snap_rust = _rust_op("snapshot")
+_exec_rust = _rust_op("execution")
 
 
-#: Minimum seconds between DEDICATED full-blob snapshot CAS writes (the
-#: write-amplification guard for FUSE-mounted DBs — a 10-agent swarm settling
-#: in a ~1s burst would otherwise do ~10 full read-modify-writes of the whole
-#: conversations.messages blob, ~10ms each on beegfs, contending with the
-#: frontend's own sync). Incremental per-agent writes are coalesced to this
-#: cadence; the final SETTLE write is always forced (carries final truth).
-#: Env-overridable. The cheap in-memory live-task stamp is NEVER throttled.
 try:
     _SNAPSHOT_CAS_MIN_INTERVAL_S = float(
         os.environ.get('TOFU_SWARM_SNAPSHOT_MIN_INTERVAL', '8'))
 except (TypeError, ValueError) as e:
     logger.debug('[Swarm] TOFU_SWARM_SNAPSHOT_MIN_INTERVAL parse failed, using default: %s', e)
     _SNAPSHOT_CAS_MIN_INTERVAL_S = 8.0
-
-#: Tool names that mutate files on disk. Used to flag sub-agents that
-#: modified the workspace so the UI can mark them for closer review.
-#: ``run_command`` is intentionally excluded — it CAN write but is also
-#: used for read-only commands (git status, tests), so counting it would
-#: over-flag. We count only the unambiguous write tools.
-_FILE_WRITE_TOOLS = frozenset({
-    'write_file', 'edit_file', 'apply_diff', 'apply_diffs',
-    'insert_content', 'insert_contents',
-})
 
 
 def _copy_execution_context(task: dict) -> dict:
@@ -137,18 +103,7 @@ def bind_assignment_contexts(specs: list[SubTaskSpec], *, parent_task: dict,
         thinking_enabled: bool | None = None, abort_check: Callable | None = None,
         on_agent_usage: Callable | None = None, validate_only: bool = False,
         wave_owner: bool = False) -> dict[str, dict]:
-    """Prepare the whole wave before publishing grants; no process-wide cache.
-
-    Same-model siblings share immutable JSON strings, never mutable containers.
-    A model override gets its own policy snapshot. Failure leaves every spec
-    untouched, so the caller can reject the wave before scheduler admission.
-    Fresh ordinary sessions already persist their shared grant once; they use
-    validation only and consume the returned base-model template, avoiding both
-    a second policy compilation and a durable grant per initial child.
-    ``wave_owner`` (a follow-up wave joining a live session) attaches one
-    admission owner for the wave while the caller is live; see
-    ``_attach_wave_owner``.
-    """
+    """Prepare the whole wave before publishing grants; no process-wide cache."""
     ids = [spec.id for spec in specs]
     if (any(not isinstance(spec.id, str) or not spec.id
             or (spec.retained_agent_id and spec.id != spec.retained_run_id)
@@ -190,18 +145,7 @@ _WAVE_OWNER_LOCK = threading.Lock()
 
 
 def _attach_wave_owner(caller: dict, spec_ids: list[str]) -> dict | None:
-    """Attach a follow-up wave's admission owner under the still-live caller.
-
-    The account refuses any attachment under a terminal owner, and the caller
-    turn settles 'done' while dependency-blocked workers of its wave still
-    wait, so a worker released later was refused with
-    'execution_owner_cancelled'. Workers attach under this entry instead: it
-    keeps the caller's account, its dispatch authority and limits, stays
-    'running' until the wave's last spec settles, and is fenced by session
-    Stop/restart (``MasterOrchestrator._fence_wave_owners``). Native callers
-    keep their own settled-issuer refusal, and accounts that durably record
-    membership are left unchanged.
-    """
+    """Attach a follow-up wave's admission owner under the still-live caller."""
     budget = caller.get('_executionBudget')
     if budget is None or budget.records_membership():
         return None
@@ -214,11 +158,7 @@ def _attach_wave_owner(caller: dict, spec_ids: list[str]) -> dict | None:
 
 
 def release_assignment_owner(spec: SubTaskSpec) -> None:
-    """Drop one spec's claim on its wave owner; the last claim detaches it.
-
-    Callers release only specs that can no longer attach a worker (settled,
-    rejected by the scheduler, or the session terminated).
-    """
+    """Drop one spec's claim on its wave owner; the last claim detaches it."""
     owner = spec.retained_assignment_owner
     spec.retained_assignment_owner = None
     if owner is None:
@@ -308,9 +248,6 @@ def _prepare_assignment_context(*, parent_task: dict, parent_config: dict,
     from lib.tasks_pkg.requirement_source import snapshot_requirement_source
     context['requirement_source'] = snapshot_requirement_source(parent_task)
     # Freeze complete authority, including large selected catalogs and prompts.
-    # Its encoded size is not an execution budget: transport/storage owners
-    # handle their own capacity. Strict JSON still rejects runtime handles and
-    # non-finite numbers; compact Unicode avoids needless escaping/copies.
     serialized = json.dumps(context, allow_nan=False, ensure_ascii=False,
                             separators=(',', ':'))
     return json.loads(serialized)
@@ -322,26 +259,15 @@ def _retained_assignment_proxy(spec: SubTaskSpec, session_parent: dict) -> tuple
     from lib.tools.contracts import tool_schema_name
 
     context = spec.retained_execution_context
-    if (not isinstance(context, dict) or context.get('schema') not in {
-            _RETAINED_EXECUTION_SCHEMA_V1, _RETAINED_EXECUTION_SCHEMA}
-            or not isinstance(context.get('config'), dict)
-            or not isinstance(context.get('tools'), list)
-            or not isinstance(context.get('execution_context'), dict)
-            or not isinstance(context.get('model'), str)
-            or not isinstance(context.get('project_path'), str)
-            or not context.get('parent_task_id')
-            or type(context.get('transient_runtime')) is not bool
-            or (context.get('thinking_enabled') is not None
-                and type(context.get('thinking_enabled')) is not bool)):
-        raise ValueError('Missing or unknown retained assignment execution authority')
-
-    if (set(context['execution_context']) - {'_workspaceExecution', '_workspaceRootPolicy'}
-            or spec.id != context.get('assignment_id', spec.retained_run_id
-                if context['schema'] == _RETAINED_EXECUTION_SCHEMA_V1 else None)
-            or (spec.retained_agent_id and spec.id != spec.retained_run_id)
-            or context['config'].get('model') != context['model']
-            or context['config'].get('projectPath') != context['project_path']):
-        raise ValueError('Invalid retained assignment execution authority')
+    res = _exec_rust(
+        "validate_retained_assignment_context",
+        context=context if isinstance(context, dict) else None,
+        spec_id=str(spec.id),
+        retained_agent_id=str(spec.retained_agent_id or ""),
+        retained_run_id=str(spec.retained_run_id or ""),
+    )
+    if not res.get("ok"):
+        raise ValueError(res.get("message") or 'Invalid retained assignment execution authority')
     principal = PrincipalContext.from_payload(context.get('principal') or {})
     owner = principal.require_owner(context='retained assignment recovery')
     if (owner != session_parent['_userId']
@@ -349,14 +275,7 @@ def _retained_assignment_proxy(spec: SubTaskSpec, session_parent: dict) -> tuple
             or principal.tenant_id != (context.get('tenant_id') or None)
             or context.get('parent_conversation_id') != session_parent.get('convId', '')):
         raise PermissionError('Retained assignment scope/owner mismatch')
-    names = [tool_schema_name(tool) for tool in context['tools'] if isinstance(tool, dict)]
-    if (len(names) != len(context['tools']) or any(not name for name in names)
-            or len(set(names)) != len(names)
-            or (context['schema'] == _RETAINED_EXECUTION_SCHEMA_V1
-                and context['config'].get('_executableToolCatalog') != context['tools'])
-            or (context['schema'] == _RETAINED_EXECUTION_SCHEMA
-                and '_executableToolCatalog' in context['config'])):
-        raise ValueError('Invalid retained selected tool authority')
+    names = [tool_schema_name(tool) for tool in context['tools']]
     parent = {
         'id': context['parent_task_id'], 'convId': context['parent_conversation_id'],
         '_userId': owner, '_tenant_id': context.get('tenant_id'),
@@ -419,188 +338,65 @@ def _retained_assignment_proxy(spec: SubTaskSpec, session_parent: dict) -> tuple
 
 
 def _checkpoint_outcome(checkpoint: dict) -> str:
-    """Project durable truth without inferring success from transcript text."""
-    status = checkpoint.get('status') or 'unknown'
-    result = checkpoint.get('result')
-    result = result if isinstance(result, dict) else {}
-    non_success = ('failed', 'cancelled', 'aborted', 'stalled', 'interrupted')
-    if status in non_success:
-        return status
-    if status != 'completed':
-        return 'unknown'
-    if result.get('status') in non_success:
-        return result['status']
-    if result.get('error_message'):
-        return 'failed'
-    if result.get('status') not in (None, '', 'completed'):
-        return 'unknown'
-    return 'completed'
+    """Project durable truth without inferring success from transcript text (Rust-backed)."""
+    return _snap_rust("checkpoint_outcome", checkpoint=checkpoint if isinstance(checkpoint, dict) else {})
 
 
 def _result_output_fields(result: SubAgentResult, *, answer_key: str) -> dict:
-    """Keep non-success evidence out of successful output field names."""
-    if result.status == SubAgentStatus.COMPLETED.value and not result.error_message:
-        if result.contract_error:
-            return {answer_key: result.final_answer, 'contract_error': result.contract_error}
-        return {answer_key: result.final_answer}
-    return {answer_key: '', 'partial_output': result.final_answer}
+    """Keep non-success evidence out of successful output field names (Rust-backed)."""
+    return _snap_rust(
+        "result_output_fields",
+        status=str(result.status or ""),
+        error_message=str(result.error_message or ""),
+        final_answer=str(result.final_answer or ""),
+        contract_error=str(result.contract_error or ""),
+        answer_key=answer_key,
+    )
 
 
 def _last_assistant_text(messages: list) -> str:
-    """Return the last substantive assistant text in a message list.
-
-    Recovery evidence only, never a substitute for a canonical final answer.
-    """
-    for msg in reversed(messages or []):
-        if isinstance(msg, dict) and msg.get('role') == 'assistant':
-            content = msg.get('content')
-            if isinstance(content, str) and content.strip():
-                return content.strip()
-    return ''
+    """Return the last substantive assistant text in a message list (Rust-backed)."""
+    return _snap_rust("last_assistant_text", messages=list(messages or []))
 
 
 def _count_file_writes(tool_log: list) -> int:
-    """Count file-mutating tool calls in a sub-agent's ``tool_log``.
-
-    Each tool_log entry is ``{round, tool, args_brief, timestamp}``; we
-    tally entries whose ``tool`` is one of ``_FILE_WRITE_TOOLS``. A batch
-    tool (apply_diffs / insert_contents) counts as one call here — the
-    point is to flag "this agent touched files", not exact edit count.
-    """
+    """Count file-mutating tool calls in a sub-agent's tool_log (Rust-backed)."""
     if not tool_log:
         return 0
-    return sum(1 for e in tool_log
-               if isinstance(e, dict) and e.get('tool') in _FILE_WRITE_TOOLS)
+    return int(_pres_rust("count_file_writes", tool_log=list(tool_log)))
 
 
-#: Compatibility aliases retained for focused contract tests and diagnostics.
 _SNAPSHOT_TOOLCALLS_CAP = SWARM_TOOL_TIMELINE_ROW_LIMIT
 _SNAPSHOT_TOOL_TIMELINE_BYTES = SWARM_TOOL_TIMELINE_JSON_BYTES
 
 
 def _timeline_json_bytes(tool_calls: list[dict]) -> int:
-    """Return a conservative serialized size for a durable tool timeline.
-
-    ``ensure_ascii=True`` upper-bounds ordinary compact UTF-8 JSON for CJK and
-    astral characters as well as ASCII.  This makes the ceiling independent of
-    which JSON adapter eventually writes the projection.
-    """
-    return len(json.dumps(
-        tool_calls, ensure_ascii=True, separators=(',', ':')))
-
-
-def _timeline_text(value) -> str:
-    if value is None:
-        return ''
-    return value if isinstance(value, str) else str(value)
-
-
-def _declared_full_chars(entry: dict, field: str, text: str) -> int:
-    """Preserve producer truncation evidence while tolerating legacy rows."""
-    try:
-        declared = int(entry.get(f'{field}_full_chars') or 0)
-    except (TypeError, ValueError):
-        declared = 0
-    return max(len(text), declared)
+    """Conservative serialized size for a durable tool timeline (Rust-backed)."""
+    return int(_pres_rust("json_bytes", value=tool_calls))
 
 
 def _bounded_timeline_call(entry: dict, name: str) -> dict:
-    """Project one checkpoint row into a bounded, truthfully marked UI row."""
-    raw_args = _timeline_text(entry.get('args_brief'))
-    args_brief = raw_args[:SWARM_TOOL_ARGS_BRIEF_CHARS]
-    call = {
-        'toolName':  name[:SWARM_TOOL_NAME_CHARS],
-        'argsBrief': args_brief,
-        'status':    entry.get('status') or 'done',
-        'preview':   '',
-        'error':     '',
-    }
-    call_id = entry.get('tool_call_id') or entry.get('provider_tool_call_id')
-    if call_id:
-        call['callId'] = _timeline_text(call_id)
-    if isinstance(entry.get('inspectorRef'), dict):
-        call['inspectorRef'] = dict(entry['inspectorRef'])
-    if isinstance(entry.get('elapsed'), (int, float)):
-        call['elapsed'] = entry['elapsed']
-    args_full_chars = _declared_full_chars(entry, 'args_brief', raw_args)
-    if len(args_brief) < args_full_chars:
-        call['argsBriefTruncated'] = True
-        call['argsBriefFullChars'] = args_full_chars
-
-    for field in ('preview', 'error'):
-        raw_text = _timeline_text(entry.get(field))
-        full_chars = _declared_full_chars(entry, field, raw_text)
-        visible = raw_text[:SWARM_TOOL_TIMELINE_DETAIL_CHARS]
-        call[field] = visible
-        if full_chars:
-            call[f'{field}FullChars'] = full_chars
-            call[f'{field}Truncated'] = bool(
-                entry.get(f'{field}_truncated')
-                or len(visible) < full_chars)
-    return call
+    """Project one checkpoint row into a bounded UI row (Rust-backed)."""
+    return _pres_rust("bounded_timeline_call", entry=entry, name=str(name or ""))
 
 
 def _fit_timeline_byte_budget(tool_calls: list[dict], omitted: int):
-    """Prefer recent detail, then recent rows, under the hard JSON ceiling."""
-    calls = list(tool_calls)
-    while calls and _timeline_json_bytes(calls) > SWARM_TOOL_TIMELINE_JSON_BYTES:
-        stripped = False
-        # Oldest auxiliary detail is least valuable.  Keep the row identity so
-        # the user still sees that the tool ran, and mark every elision.
-        for call in calls:
-            for field in ('preview', 'error', 'argsBrief'):
-                text = call.get(field)
-                if not text:
-                    continue
-                full_key = f'{field}FullChars'
-                truncated_key = f'{field}Truncated'
-                call[full_key] = max(int(call.get(full_key) or 0), len(text))
-                call[truncated_key] = True
-                call[field] = ''
-                stripped = True
-                break
-            if stripped:
-                break
-        if not stripped:
-            calls.pop(0)
-            omitted += 1
-    return calls, omitted
+    """Prefer recent detail, then recent rows, under the hard JSON ceiling (Rust-backed)."""
+    res = _pres_rust(
+        "fit_timeline_byte_budget",
+        calls=list(tool_calls),
+        omitted=int(omitted),
+        budget_bytes=SWARM_TOOL_TIMELINE_JSON_BYTES,
+    )
+    return res["calls"], int(res["omitted"])
 
 
 def _snapshot_tool_timeline(tool_log: list):
-    """Derive the panel's tool timeline from a sub-agent's ``tool_log``.
-
-    The live ``_swarmAgents`` array carries both an aggregate ``tools`` name
-    list and a per-call ``_toolCalls`` timeline (synthesized frontend-side from
-    ``swarm_agent_tool_call`` SSE events). Neither survives reload, so the
-    recovered panel showed no tools at all. Rebuild both from the persisted
-    ``tool_log`` (``[{round, tool, args_brief, timestamp}, ...]``).
-
-    Returns ``(tools, tool_calls, omitted)`` where ``tools`` is the unique tool-name
-    list (order preserved) and ``tool_calls`` matches the frontend row shape
-    ``{toolName, argsBrief, status}``. ``omitted`` counts older rows excluded
-    by the row/byte budgets. New rows preserve the occurrence identity and
-    running/terminal verdict; legacy rows without a verdict remain completed.
-    """
+    """Derive (tools, tool_calls, omitted) from tool_log (Rust-backed)."""
     if not tool_log:
         return [], [], 0
-    tools: list = []
-    tool_calls: list = []
-    for e in tool_log:
-        if not isinstance(e, dict):
-            continue
-        name = _timeline_text(e.get('tool'))
-        if not name:
-            continue
-        name = name[:SWARM_TOOL_NAME_CHARS]
-        if name not in tools:
-            tools.append(name)
-        tool_calls.append(_bounded_timeline_call(e, name))
-    omitted = max(0, len(tool_calls) - _SNAPSHOT_TOOLCALLS_CAP)
-    if len(tool_calls) > _SNAPSHOT_TOOLCALLS_CAP:
-        tool_calls = tool_calls[-_SNAPSHOT_TOOLCALLS_CAP:]
-    tool_calls, omitted = _fit_timeline_byte_budget(tool_calls, omitted)
-    return tools, tool_calls, omitted
+    res = _pres_rust("snapshot_tool_timeline", tool_log=list(tool_log))
+    return res["names"], res["calls"], int(res["omitted"])
 
 
 # ═══════════════════════════════════════════════════════════
@@ -650,12 +446,7 @@ def _build_sub_agent(spec: SubTaskSpec, *,
 # ═══════════════════════════════════════════════════════════
 
 class MasterOrchestrator:
-    """Owns a conversation-scoped swarm spawned by one main task.
-
-    ``integration`` retains live sessions across main-task turns. Settlement,
-    cancellation and TTL govern teardown; durable checkpoints preserve result
-    authority after eviction or restart. Logs alone do not establish success.
-    """
+    """Owns a conversation-scoped swarm spawned by one main task."""
 
     def __init__(self, task_id: str, conv_id: str, specs: list[SubTaskSpec], *,
                  user_id,
@@ -683,22 +474,11 @@ class MasterOrchestrator:
         parent_turn_id = str((parent_task or {}).get('_turnId') or '')
         self._snapshot_turn_ids: set[str] = {parent_turn_id} if parent_turn_id else set()
         # Per-child completion hook folding the child's bill into the spawning
-        # task's aggregate budget ledger (bounded parents only; see
-        # integration._tools._child_usage_rollup). Fired outside the master
-        # lock; failures stay presentation-isolated from the result record.
         self.on_agent_usage = on_agent_usage
         # Fired ONCE from the driver thread when the swarm terminates (all
-        # agents done / aborted). ``integration`` uses it to auto-continue the
-        # main agent when the spawning turn already ended but pending
-        # <swarm-update>s would otherwise sit unread in the inbox. Must never
-        # raise into the driver loop.
         self.on_settled = on_settled
         self.continuation_source = (parent_config or {}).get('_swarmContinuationSource') or task_id
         # The model-facing inbox is keyed by the STABLE swarm key (conv id
-        # when available) so <swarm-update>s enqueued by background agents
-        # survive into later turns of the same conversation. Defaults to
-        # conv_id, then task_id. ``integration._handle_spawn_agents`` passes
-        # this explicitly via ``swarm_key_for(task)``.
         self.inbox_key = inbox_key or conv_id or task_id
         self.specs = list(specs)
         self.project_path = project_path
@@ -728,10 +508,6 @@ class MasterOrchestrator:
         self.max_total_agents = 0
 
         # Per-agent streaming output directory. Each sub-agent will stream
-        # its raw tokens to ``<output_dir>/<agent_id>.log`` so the main
-        # agent can fetch progress with a regular file read if it explicitly
-        # wants to. The directory is created lazily by SubAgent on its first
-        # real streamed chunk; no-output sessions leave no empty inode behind.
         self.output_dir = output_dir
 
         logger.info('[Master:%s] Init — %d specs model=%s parallel=%d retries=%d output_dir=%s',
@@ -767,42 +543,21 @@ class MasterOrchestrator:
 
         self._restart_suspended = False
         # Internal cancellation used when the shared liveness beacon has
-        # positively classified the swarm as stalled. Keep it separate from
-        # _aborted so durable/UI verdicts remain "stalled", not the lie that a
-        # user clicked Stop. The child cancellation port observes both signals.
         self._stop_stalled = False
 
         # Throttle for the DEDICATED full-blob snapshot CAS write (write-amp
-        # guard on FUSE-mounted DBs). The cheap in-memory live-task stamp runs
-        # on EVERY agent-complete and rides the regular ~10s checkpoint loop;
-        # the expensive read-modify-write of the whole conversations.messages
-        # blob is coalesced to at most once per interval — EXCEPT the settle
-        # write, which is always forced (it carries final truth, so any
-        # throttled-out incremental is covered by it). See _persist_agent_snapshot.
-        # -inf, not 0.0: time.monotonic() counts from BOOT, so 0.0 means
-        # "written at boot" and a swarm started within the first interval
-        # after a machine boot (CI runners start jobs at uptime <1000s —
-        # 70479ac unit leg) would wrongly have its FIRST write throttled out.
         self._last_snapshot_cas = float('-inf')
         self._snapshot_cas_lock = threading.Lock()
 
         # Listeners woken when ANY agent completes (used by await_agents).
         self._completion_event = threading.Event()
         # Results already shown to the parent model, either synchronously by
-        # await/get_result or asynchronously through an inbox injection. This
-        # set is bounded by the finite session spec list. Explicit-id reads may
-        # still replay a result; no-id awaits consume only completion deltas.
         self._delivered_result_ids: set[str] = set()
         # Settled results already recorded as durable run results (keyed by
         # swarm_run_id). Teardown records the rest before reclaiming rows.
         self._recorded_result_ids: set[str] = set()
 
         # Detached parent identity and input policy for child creation.
-        # ``config`` MUST carry through fields that
-        # affect tool routing (notably ``browserClientId`` for per-client
-        # playwright pool selection).  Without it, sub-agents that use
-        # browser tools would silently fall back to the default pool and
-        # ignore the parent's per-client routing.
         self._parent_task_proxy = {
             'id':           (parent_task or {}).get('id') or task_id,
             'convId':       conv_id,
@@ -833,20 +588,6 @@ class MasterOrchestrator:
             from lib.model_routing import share_request_routing_authority
             share_request_routing_authority(parent_task, self._parent_task_proxy)
             # A spawned swarm is fire-and-forget: sub-agents keep running (and
-            # dependency-blocked specs keep WAITING) long after the spawning
-            # chat task settles 'done'. Yet the shared execution-budget
-            # account's root is that short-lived chat task, and attach() /
-            # _validate_child_parent() / reserve_model() all refuse new work
-            # once the account root is terminal — so a spec admitted only
-            # after its dependency finished was killed with
-            # 'execution_owner_cancelled' the instant it started. Re-root the
-            # account onto THIS session-lifetime proxy, which stays 'running'
-            # until abort()/suspend_for_restart() marks it terminal, so queued
-            # agents admit whenever they unblock while explicit cancel fences.
-            # A natively executed parent keeps the root: its issued port
-            # retires with the turn, so no child is issued after it settles,
-            # and native child routes and fee transfer admit only that exact
-            # live execution task (tasks_pkg/native_parent.py).
             from lib.tasks_pkg.native_parent import resolve_native_parent, share_native_parent
             budget = self._parent_task_proxy.get('_executionBudget')
             if budget is not None and resolve_native_parent(parent_task)[0] is None:
@@ -877,61 +618,20 @@ class MasterOrchestrator:
         self._driver_error: str | None = None
 
         #: THE shared liveness fact for this swarm (lib/swarm/liveness.py).
-        #: Handed BY REFERENCE to the scheduler and to every SubAgent, and read
-        #: by the session-TTL sweep via the ``progress_beacon`` property below,
-        #: so all four components answer "is this still working?" from ONE
-        #: record. Three private clocks that never compared notes is exactly
-        #: what abandoned a running agent at 600s while it went on to finish.
         self._beacon = ProgressBeacon()
 
         #: spec_id → {'silent_seconds', 'note'} for agents the beacon JUDGED
-        #: stalled when the driver exited. Harvested once in the driver's
-        #: finally, consumed by ``_build_agent_snapshot`` so the panel can say
-        #: "已停滞 · 静默 Ns" instead of coercing a judged agent into the
-        #: 'unknown' → 无结果 bucket (which is now reserved for "never
-        #: started / never produced"). Entries are dropped on completion —
-        #: a stalled agent that comes back self-heals to done (measured in
-        #: production: the smoke agent returned at 1010s and completed).
         self._stalled_agents: dict[str, dict] = {}
 
         # Rehydration: agent_id → persisted ``messages`` array. When set
-        # (by ``rehydrate_in_background``), ``_make_agent`` seeds the new
-        # SubAgent's conversation from this checkpoint instead of building a
-        # fresh initial-message list — that's what makes a resumed agent
-        # continue mid-conversation rather than restart from scratch.
         self._resume_messages: dict[str, list] = {}
         # Agent id -> number of rounds completed by its durable checkpoint.
-        # ``SubAgent`` runs on a generic chassis whose local counter always
-        # starts at zero, so resume must restore this independently of the
-        # message payload.
         self._resume_rounds: dict[str, int] = {}
 
         self._resume_results: dict[str, dict] = {}
 
     def _promote_proxy_to_budget_root(self, budget, parent_task) -> None:
-        """Re-root the shared execution-budget account onto this session proxy.
-
-        The account's root entry is the short-lived spawning chat task, which
-        goes terminal the moment the turn ends — wrongly fencing every
-        dependency-blocked sub-agent that has not started yet. Make the
-        session-lifetime proxy the admission owner instead: it stays
-        ``status='running'`` until ``abort()``/``suspend_for_restart()`` flips
-        it, so queued agents admit whenever they unblock while explicit cancel
-        still fences them. Two proxy-id cases share one outcome:
-
-        * distinct id (proxy.id != chat task id): swap the ``_active`` root
-          entry from the chat task to the proxy, carrying the recorded
-          consumption/ordinals over so tree totals stay intact;
-        * same id (``_parent_task_proxy['id'] == parent_task['id']`` — the
-          common case where ``swarm_key_for`` reuses the spawning task's id):
-          the ``_active`` root slot already holds the chat task. Rebind that
-          slot to the proxy (dropping the chat task's terminal status from the
-          admission path) and move its recorded consumption onto the proxy id.
-
-        In both cases the proxy becomes the control identity for its own local
-        slice, and token limits are copied verbatim (consumption accounting
-        reads ``_active`` usage, never the root identity).
-        """
+        """Re-root the shared execution-budget account onto this session proxy."""
         proxy = self._parent_task_proxy
         with budget._lock:
             same_id = proxy['id'] == parent_task['id']
@@ -957,21 +657,13 @@ class MasterOrchestrator:
             budget.root_id = proxy['id']
             proxy['_executionBudgetControlTaskId'] = proxy['id']
             # The old chat task must no longer be the admission authority for
-            # this tree. When it is a distinct object still carrying the
-            # account, detach its back-reference so a later turn of that task
-            # cannot admit against a root it no longer owns.
             if not same_id and old_root is not None and old_root.get('_executionBudget') is budget:
                 old_root.pop('_executionBudget', None)
 
     # ── Model resolution (mirrors SubAgent._resolve_model) ──
 
     def _resolve_spec_model(self, spec: SubTaskSpec) -> str:
-        """Project worker selection; only unresolved roster entries use hints.
-
-        Once constructed, the worker owns its model, including an empty value
-        awaiting dispatch selection. Re-running profile routing for display can
-        erase or mislabel that selection as provider availability changes.
-        """
+        """Project worker selection; only unresolved roster entries use hints."""
         agent = self._agents.get(spec.id)
         if agent is not None:
             return getattr(agent, 'model', '')
@@ -1033,9 +725,6 @@ class MasterOrchestrator:
             thinking_enabled=thinking,
             on_event=self.on_progress,
             # Owner Stop only. A wedged child receives the shared liveness
-            # verdict as its own typed stall stamp before provider/tools abort
-            # (reaper, or the driver backstop below); forwarding _stop_stalled
-            # here would race that stamp and read as cancellation.
             abort_check=abort,
             project_path=project_path,
             artifact_store=self.artifact_store,
@@ -1111,184 +800,80 @@ class MasterOrchestrator:
         return getattr(self, '_restart_suspended', False)
 
     def _build_agent_snapshot(self) -> dict:
-        """Build the durable per-agent snapshot for the swarm panel.
-
-        Mirrors the per-agent fields the live ``_swarmAgents`` array carries
-        (synthesized frontend-side from ``swarm_*`` SSE events) so the reload
-        path can render an identical, fully-expandable panel WITHOUT the live
-        array or any ``await_agents`` sibling round.
-
-        Sourced from the authoritative ``_results_by_id`` (completed/failed
-        agents) and the scheduler's admitted start map — so a fire-and-forget
-        swarm that was never awaited still gets real per-agent status, not the
-        ``unknown`` stubs the handle-only recovery produced.
-        """
-
+        """Build the durable per-agent snapshot for the swarm panel (Rust-backed)."""
         with self._lock:
             results = dict(self._results_by_id)
-            # Wall-clock admission instants for the agents still in flight. This
-            # is the ONLY source for a running agent's start: its result (and
-            # thus `elapsed`) does not exist yet.
             started_at = (self._scheduler.started_at_map()
                           if self._scheduler else {})
             specs = list(self.specs)
             terminated = self._terminated
 
-        agents: list[dict] = []
-        total_tokens = 0
+        restart_suspended = bool(getattr(self, '_restart_suspended', False))
+        spec_rows = [
+            {
+                "id": spec.id,
+                "role": spec.role,
+                "model": self._resolve_spec_model(spec),
+                "objective": spec.objective,
+                "required_for_completion": spec.required_for_completion,
+                "depends_on": list(spec.depends_on or []),
+            }
+            for spec in specs
+        ]
+        results_wire = {}
         for spec in specs:
             pair = results.get(spec.id)
             if pair is not None:
                 _, result = pair
-                terminal_status = (
-                    SubAgentStatus.INTERRUPTED.value if getattr(self, '_restart_suspended', False)
-                    and result.status == 'cancelled' else
-                    SubAgentStatus.FAILED.value
-                    if (result.status == SubAgentStatus.COMPLETED.value
-                        and result.error_message)
-                    else result.status)
-                # Normalise the SubAgentStatus value ('completed'/'failed') to
-                # the frontend vocabulary ('done'/'failed').
-                status = ('done'
-                          if terminal_status == SubAgentStatus.COMPLETED.value
-                          else 'failed' if terminal_status == SubAgentStatus.FAILED.value
-                          else terminal_status)
-                total_tokens += result.total_tokens or 0
-                _tools, _tool_calls, _tool_calls_omitted = (
-                    _snapshot_tool_timeline(result.tool_log))
-                agents.append({
-                    'id':            spec.id,
-                    'role':          spec.role,
-                    'model':         (getattr(self._agents.get(spec.id), 'model', '')
-                                      or self._resolve_spec_model(spec)),
-                    'objective':     spec.objective,
-                    'required_for_completion': spec.required_for_completion,
-                    'status':        status,
-                    'elapsed':       round(result.elapsed_seconds, 1),
-                    'tokens':        result.total_tokens,
-                    # Model rounds, the same `round` live progress and
-                    # get_status report, so a reloaded row keeps its count.
-                    'round':         result.rounds_used,
-                    # FULL final answer — the durable snapshot is the
-                    # authoritative terminal record a reloaded panel renders
-                    # from, so slicing here would permanently destroy the tail
-                    # of every sub-agent result. The panel shows it complete.
-                    'preview':       (result.final_answer or ''),
-                    'modifiedFiles': _count_file_writes(result.tool_log),
-                    'tools':         _tools,
-                    'toolCalls':     _tool_calls,
-                    'toolCallsOmitted': _tool_calls_omitted,
-                    'error':         result.error_message or '',
-                })
+                results_wire[spec.id] = {
+                    "status": result.status,
+                    "error_message": result.error_message or "",
+                    "elapsed_seconds": result.elapsed_seconds,
+                    "total_tokens": result.total_tokens or 0,
+                    "rounds_used": result.rounds_used,
+                    "final_answer": (result.final_answer or ''),
+                    "tool_log": list(result.tool_log or []),
+                    "resolved_model": (getattr(self._agents.get(spec.id), 'model', '')
+                                       or self._resolve_spec_model(spec)),
+                }
+        live_wire = {}
+        for spec in specs:
+            if spec.id in results:
+                continue
+            live_agent = self._agents.get(spec.id)
+            if live_agent is None:
+                continue
+            live_result = getattr(live_agent, 'result', None)
+            if live_result is None:
+                continue
+            live_lock = getattr(live_agent, '_tool_log_lock', None)
+            if live_lock is not None:
+                with live_lock:
+                    live_log = list(live_result.tool_log or [])
             else:
-                # No result yet. If the swarm has TERMINATED this agent is
-                # stranded — it never produced a result, so it must NOT be
-                # frozen as 'running'/'pending' under settled:true (a stopped
-                # swarm would otherwise persist agents "Running" forever).
-                # Coerce to 'aborted' when the swarm was explicitly aborted,
-                # else 'unknown'. Only a still-live swarm reflects running/pending.
-                live = self._unsettled_status(spec.id, started_at, terminated)
-                # A RUNNING agent's tool timeline is the same authority the
-                # terminal branch projects from — result.tool_log is appended
-                # per call under _tool_log_lock. Read it through the agent
-                # registry (never the scheduler's execution state) so the
-                # snapshot carries live progress: a reload previously blanked
-                # the timeline of every healthy in-flight agent and the
-                # user read that as "no tool calls are happening".
-                _live_tools: list = []
-                _live_tool_calls: list = []
-                _live_omitted = 0
-                _live_files = 0
-                _live_tokens = 0
-                _live_rounds = 0
-                _live_agent = self._agents.get(spec.id)
-                if live == 'running' and _live_agent is not None:
-                    _live_result = getattr(_live_agent, 'result', None)
-                    if _live_result is not None:
-                        _live_lock = getattr(
-                            _live_agent, '_tool_log_lock', None)
-                        if _live_lock is not None:
-                            with _live_lock:
-                                _live_log = list(
-                                    _live_result.tool_log or [])
-                        else:
-                            _live_log = list(_live_result.tool_log or [])
-                        (_live_tools, _live_tool_calls, _live_omitted
-                         ) = _snapshot_tool_timeline(_live_log)
-                        _live_files = _count_file_writes(_live_log)
-                        _live_tokens = int(
-                            getattr(_live_result, 'total_tokens', 0) or 0)
-                        _live_rounds = int(
-                            getattr(_live_result, 'rounds_used', 0) or 0)
-                agents.append({
-                    'id':            spec.id,
-                    'role':          spec.role,
-                    'model':         self._resolve_spec_model(spec),
-                    'objective':     spec.objective,
-                    'required_for_completion': spec.required_for_completion,
-                    'status':        live,
-                    **self._pending_status_fields(spec, live, results),
-                    'elapsed':       '',
-                    'tokens':        _live_tokens,
-                    'round':         _live_rounds,
-                    'preview':       '',
-                    'modifiedFiles': _live_files,
-                    'error':         '',
-                    # The live stopwatch's anchor. The frontend renders a
-                    #   per-agent timer only while `status` is running AND it
-                    #   has a start; minting that start client-side meant a
-                    #   reload DROPPED THE TIMER NODE ENTIRELY for an agent
-                    #   that was still working (`elapsed` only exists once the
-                    #   agent finishes, so the fallback could not cover it).
-                    #   Epoch MILLISECONDS via the shared _epoch_ms seam — the
-                    #   same wire unit as every other clock in this codebase;
-                    #   seconds here would silently render a ~50-year elapsed.
-                    #   None for pending/unknown agents: not started yet, so
-                    #   there is no honest instant to report.
-                    'startedAt':     (_epoch_ms(started_at.get(spec.id))
-                                      if live == 'running' else None),
-                    # Stall evidence (only meaningful when live == 'stalled'):
-                    # the panel renders 「已停滞 · 静默 Ns」 from these.
-                    'stallSilentSeconds': (
-                        self._stalled_agents[spec.id]['silent_seconds']
-                        if live == 'stalled' else None),
-                    'stallNote': (
-                        self._stalled_agents[spec.id].get('note') or ''
-                        if live == 'stalled' else ''),
-                    # Live timeline — identical row shape to the terminal
-                    # branch's `tools`/`toolCalls` keys so the panel renders
-                    # one code path for running and settled agents alike.
-                    'tools':         _live_tools,
-                    'toolCalls':     _live_tool_calls,
-                    'toolCallsOmitted': _live_omitted,
-                })
-
-        # Recovery uses the existing spawn snapshot, not a browser poller or
-        # a second mailbox. Authored content is bounded by the mailbox contract.
-        # Exact owner/run bindings are validated on every read.
+                live_log = list(live_result.tool_log or [])
+            live_wire[spec.id] = {
+                "tool_log": live_log,
+                "total_tokens": int(getattr(live_result, 'total_tokens', 0) or 0),
+                "rounds_used": int(getattr(live_result, 'rounds_used', 0) or 0),
+            }
+        started_at_ms = {sid: _epoch_ms(ts) for sid, ts in started_at.items()}
+        snap = _snap_rust(
+            "build_agent_snapshot",
+            specs=spec_rows,
+            results_by_id=results_wire,
+            live_agents=live_wire,
+            started_at_ms=started_at_ms,
+            stalled_agents=dict(getattr(self, '_stalled_agents', None) or {}),
+            terminated=bool(terminated),
+            restart_suspended=restart_suspended,
+            aborted=bool(getattr(self, '_aborted', False)),
+            task_id=str(self.task_id),
+        )
         from lib.swarm.message_receipts import snapshot_receipts
-        message_snapshot = snapshot_receipts(self, agents, specs)
-
-        # ── Monotonic version key (#2) ──
-        # A later snapshot must never be clobbered by an earlier one that
-        # loses a CAS race and retries late. Order by (settled, terminal-agent
-        # count): settled always outranks unsettled, and among unsettled the
-        # one that has resolved MORE agents is newer. persist_snapshot_to_conversation
-        # refuses to overwrite a higher version with a lower one.
-        done_count = sum(1 for a in agents
-                         if a['status'] in ('done', 'failed', 'aborted'))
-        settled = terminated and not getattr(self, '_restart_suspended', False)
-        version = (1 if settled else 0) * 100000 + done_count
-        return {
-            'agents':       agents,
-            **message_snapshot,
-            'settled':      settled,
-            'swarm_id':     self.task_id,
-            'totalTokens':  total_tokens,
-            'agentCount':   len(agents),
-            'doneCount':    done_count,
-            'version':      version,
-        }
+        message_snapshot = snapshot_receipts(self, snap['agents'], specs)
+        snap.update(message_snapshot)
+        return snap
 
     def persist_message_receipts(self) -> None:
         """Project a committed receipt into the existing durable spawn snapshot."""
@@ -1296,22 +881,7 @@ class MasterOrchestrator:
 
     def _persist_agent_snapshot(self, *, force: bool = False,
                                 cas: bool = True) -> None:
-        """Write the current agent snapshot durably onto the spawn round.
-
-        Two coordinated projections keep the panel current:
-          1. Stamp the live task's spawn round while its attempt owns the turn.
-             The normal turn-event bridge folds that state into the live
-             projection.
-          2. CAS-patch settled Sidecar turn projections for detached
-             fire-and-forget completions. These updates are throttled to one
-             per ``_SNAPSHOT_CAS_MIN_INTERVAL_S``; ``force=True`` always
-             writes the final snapshot.
-
-        ``cas=False`` only stamps the attempt-owned live projection. It is
-        used at agent start, before the spawn round can exist in a settled turn.
-
-        Best-effort; never raises into the driver / scheduler thread.
-        """
+        """Write the current agent snapshot durably onto the spawn round."""
         try:
             snapshot = self._build_agent_snapshot()
             agent_ids = [a['id'] for a in snapshot.get('agents') or []]
@@ -1322,15 +892,6 @@ class MasterOrchestrator:
             agent_id_set = set(agent_ids)
 
             # (1) Stamp the live task's spawn round(s), if reachable. The stamp
-            #     happens inside TaskRuntime's transaction boundary so two swarm driver threads can't
-            #     mutate the same round concurrently. The cross-thread race
-            #     with executor checkpoints is closed on the other side:
-            #     _merge_tool_rounds returns independent round dictionaries.
-            #
-            #     #4: a follow-up wave merges both waves' specs into ONE
-            #     snapshot, so we stamp EACH matching spawn round with only the
-            #     agents ITS handle launched (filter_snapshot) — never the
-            #     combined set onto one panel.
             try:
                 from lib.tasks_pkg.manager.runtime import chat_task_runtime
 
@@ -1357,12 +918,6 @@ class MasterOrchestrator:
                              self.task_id, e)
 
             # (2) Durable CAS write into settled turn projections (covers the
-            #     detached fire-and-forget case and multi-wave scoping).
-            #     THROTTLED unless
-            #     forced: a per-agent burst coalesces to one write per interval;
-            #     the monotonic version guard (snapshot.stamp_round) makes a
-            #     skipped incremental harmless — the next write (or the forced
-            #     settle) carries the strictly-newer state.
             if not cas:
                 return
             now = time.monotonic()
@@ -1396,16 +951,9 @@ class MasterOrchestrator:
         logger.info('[Master:%s] AGENT_START agent-%s-%s role=%s objective=%.120s',
                     self.task_id, spec.role, spec.id, spec.role, spec.objective)
         # Roster snapshot at agent START (live-task stamp only): the first
-        # completion-time snapshot can be minutes away, and a reload in that
-        # window recovered handle-only stubs (every agent 'unknown'). The
-        # stamp rides the turn's next regular checkpoint to disk, so a
-        # mid-run reload rebuilds real pending/running statuses instead.
         self._persist_agent_snapshot(cas=False)
         if self.on_progress:
             # NOTE: ``objective`` is sent to the UI agent card and is
-            # rendered with CSS wrapping, so do NOT truncate here — the
-            # user wants to see the full text. ``content`` is the
-            # status-line preview (≤60 chars is appropriate there).
             self.on_progress({
                 'type': 'swarm_agent_phase', 'phase': 'running',
                 'content': f'▶️ Starting [{spec.role}]: {spec.objective[:60]}',
@@ -1495,45 +1043,23 @@ class MasterOrchestrator:
             release_assignment_owner(spec)
     def _emit_agent_complete(self, spec: SubTaskSpec,
                             result: SubAgentResult, terminal_status: str) -> None:
-        # 1) UI event (kept identical to legacy schema for the swarm panel)
-        # ``objective`` is the agent-card body — full text, no truncation.
-        # ``summary`` is the agent card's RESULT body. It carries the FULL
-        # final answer, for the same reason ``_build_agent_snapshot`` does:
-        # the panel is a debugging surface and CSS owns the visual bounding
-        # (``.sw-a-preview`` scrolls), not a backend slice. A cap here was the
-        # live/reload divergence users hit — the durable snapshot showed the
-        # whole answer after F5 while the LIVE panel stopped mid-sentence,
-        # which reads as "the sub-agent produced a truncated result".
-        # Wire economy does not argue for a cap: this fires ONCE per agent
-        # (unlike the per-tool-call frame, which stays bounded by
-        # ``agent._SSE_TOOL_PREVIEW_CHARS`` because it fires per call).
-        modified_files = _count_file_writes(result.tool_log)
-        # Error transparency: a failed agent's reason MUST reach the panel —
-        # previously only the model-facing inbox payload carried it, so the UI
-        # card showed a bare ❌ with an empty body and no way to say WHY.
-        _agent_error = result.error_message or ''
-        if self.on_progress:
-            self.on_progress({
-                'type':      'swarm_agent_complete',
-                'agentId':   spec.id,
-                'role':      spec.role,
-                'objective': spec.objective,
-                'model':     (getattr(self._agents.get(spec.id), 'model', '')
-                              or self._resolve_spec_model(spec)),
-                'status':    terminal_status,
-                'elapsed':   round(result.elapsed_seconds, 1),
-                'tokens':    result.total_tokens,
-                'summary':   (result.final_answer or ''),
-                'error':     _agent_error,
-                # Number of file-mutating tool calls this agent made.
-                #   Surfaced in the UI so agents that edited the workspace
-                #   are flagged for closer review.
-                'modifiedFiles': modified_files,
-                'content': (
-                    f'{"✅" if terminal_status == SubAgentStatus.COMPLETED.value else "❌"} '
-                    f'[{spec.role}] Done in {result.elapsed_seconds:.1f}s'
-                ),
-            })
+        if not self.on_progress:
+            return
+        model = (getattr(self._agents.get(spec.id), 'model', '')
+                 or self._resolve_spec_model(spec))
+        self.on_progress(_snap_rust(
+            "build_agent_complete_event",
+            spec={"id": spec.id, "role": spec.role, "objective": spec.objective},
+            result={
+                "elapsed_seconds": result.elapsed_seconds,
+                "total_tokens": result.total_tokens,
+                "final_answer": result.final_answer or "",
+                "error_message": result.error_message or "",
+                "tool_log": list(result.tool_log or []),
+            },
+            model=model,
+            terminal_status=terminal_status,
+        ))
 
     def _publish_completion_inbox(self, spec: SubTaskSpec,
                                   result: SubAgentResult) -> None:
@@ -1547,9 +1073,6 @@ class MasterOrchestrator:
             running = statuses.count('running')
             pending = statuses.count('pending')
             # A result EXISTS for this agent now — it was never stuck, just
-            # slow. Drop the stall verdict so the next snapshot self-heals to
-            # done (production smoke: judged stalled at 900s, completed at
-            # 1010s, card became a real completion).
             if self._stalled_agents.pop(spec.id, None) is not None:
                 logger.info('[Master:%s] agent %s recovered after a stall '
                             'verdict — snapshot self-heals to done',
@@ -1576,9 +1099,6 @@ class MasterOrchestrator:
                        else result.contract_error),
             )
             # Only the bounded, callback-free inbox operation runs under the
-            # result lock. Await/get/inbox acknowledgements use this same lock:
-            # either enqueue wins and consumption removes it, or delivery wins
-            # and no late twin can be inserted. Never hold it over UI/storage.
             with self._lock:
                 if spec.id not in self._delivered_result_ids:
                     inbox_enqueue(self.inbox_key, payload,
@@ -1634,12 +1154,7 @@ class MasterOrchestrator:
     # ── Non-blocking entry point ─────────────────────
 
     def run_in_background(self) -> None:
-        """Kick off the swarm asynchronously; returns immediately.
-
-        The caller (``_handle_spawn_agents``) is responsible for keeping a
-        reference to this orchestrator (in ``_active_sessions``) so the
-        ``await_agents`` / ``get_agent_result`` tools can reach it.
-        """
+        """Kick off the swarm asynchronously; returns immediately."""
         if self._scheduler is not None:
             logger.warning('[Master:%s] run_in_background called twice — ignoring',
                            self.task_id)
@@ -1648,10 +1163,6 @@ class MasterOrchestrator:
         self._scheduler = self._build_scheduler()
 
         # Add specs synchronously: ``add_specs`` validates the DAG and
-        # raises ``ValueError`` on a cycle, which we want to surface to
-        # the LLM as an error before returning the handle.  The returned
-        # list is the post-dedup spec set; on first call it should equal
-        # ``self.specs`` (no prior session state to dedupe against).
         before_enqueue = getattr(self, '_before_initial_enqueue', None)
         if before_enqueue is None:
             accepted = self._scheduler.add_specs(self.specs)
@@ -1694,20 +1205,12 @@ class MasterOrchestrator:
         self._start_driver()
 
     def _start_driver(self) -> None:
-        """Spawn the daemon driver thread that drains the scheduler.
-
-        Shared by ``run_in_background`` (fresh swarm) and
-        ``rehydrate_in_background`` (resumed swarm). Assumes
-        ``self._scheduler`` is already built and seeded with specs.
-        """
+        """Spawn the daemon driver thread that drains the scheduler."""
         def _driver():
             log_prefix = f'[Master:{self.task_id}]'
             t0 = time.time()
             try:
                 # Drain the scheduler's completion stream. We don't actually
-                # need the values here — ``_on_agent_complete_callback``
-                # already records and pushes inbox notifications. Iterating
-                # is what keeps the scheduler advancing.
                 for _spec, _result in self._scheduler.iter_completions():
                     if self._aborted or self.abort_check():
                         break
@@ -1720,12 +1223,6 @@ class MasterOrchestrator:
                 logger.error('%s Driver loop crashed: %s', log_prefix, e, exc_info=True)
             finally:
                 # iter_completions returns on a liveness verdict, but returning
-                # alone does not stop a worker already blocked inside a tool.
-                # Deliver the typed stall to each stalled child BEFORE shutdown
-                # waits: its abort reaches run_command's cooperative aborted
-                # field, which kills the whole subprocess tree, and its own
-                # invocation owner settles it inside the wait. Previously the
-                # pool merely waited 30s and abandoned the still-live thread.
                 try:
                     if (self._scheduler.running_count > 0
                             and not self._beacon.is_making_progress()):
@@ -1740,17 +1237,6 @@ class MasterOrchestrator:
                                    log_prefix, e)
 
                 # ORDER MATTERS. This block used to shut the pool down and set
-                # ``_terminated`` while agents were STILL EXECUTING, because
-                # the loop above could exit on a fixed 600s budget. Two lies
-                # followed: ``await_agents`` told the model those ids "will
-                # NEVER complete" (one delivered 21 minutes later), and
-                # ``_build_agent_snapshot`` coerced them to ``unknown`` under
-                # ``settled:true`` — the "no result" cards next to a green
-                # "Complete" pill.
-                #
-                # So drain first: ``shutdown()`` now WAITS for in-flight
-                # agents, and only once nothing is running may we claim the
-                # swarm has terminated.
                 try:
                     self._scheduler.shutdown()
                 except Exception as e:
@@ -1771,13 +1257,6 @@ class MasterOrchestrator:
                         log_prefix, _still, self._beacon.describe())
 
                 # ── Verdict propagation (measured smoke test, swarm 797036b8):
-                # the stall verdict used to live ONLY in the log line above,
-                # while ``_build_agent_snapshot`` coerced the same agents to
-                # 'unknown' → the panel's 无结果 bucket — so for an agent that
-                # genuinely never came back the panel still could not answer
-                # "why no result?". Record the judgement HERE (before
-                # _terminated flips the snapshot's live/terminated branch) so
-                # the final snapshot says 'stalled' WITH its evidence.
                 try:
                     for _aid, _silent, _note in self._beacon.stalled_agents():
                         self._stalled_agents[_aid] = {
@@ -1799,29 +1278,25 @@ class MasterOrchestrator:
                     failed = sum(1 for _, r in self._results
                                  if r.status == SubAgentStatus.FAILED.value)
                     total_tokens = sum(r.total_tokens for _, r in self._results)
-                    outcomes = dict.fromkeys(
-                        ('completed', 'failed', 'cancelled', 'stalled', 'unknown'), 0)
-                    for spec in self.specs:
-                        pair = self._results_by_id.get(spec.id)
-                        status = (pair[1].status if pair else
-                                  'stalled' if spec.id in self._stalled_agents
-                                  else 'unknown')
-                        outcomes[status if status in outcomes else 'unknown'] += 1
-                reasons = []
-                if self._driver_error:
-                    reasons.append('driver_error')
-                if self._stop_stalled or outcomes['stalled']:
-                    reasons.append('liveness_stall')
-                if self._aborted:
-                    reasons.append('abort_requested')
-                for status in ('failed', 'cancelled', 'unknown'):
-                    if outcomes[status]:
-                        reasons.append('agent_' + status)
-                outcome = (SubAgentStatus.INTERRUPTED.value if self._restart_suspended else
-                           'failed' if self._driver_error or outcomes['failed'] else
-                           'stalled' if self._stop_stalled or outcomes['stalled'] else
-                           'cancelled' if self._aborted or outcomes['cancelled'] else
-                           'incomplete' if outcomes['unknown'] else 'completed')
+                    spec_ids = [spec.id for spec in self.specs]
+                    result_statuses = {sid: pair[1].status for sid, pair in self._results_by_id.items()}
+                    stalled_ids = list(self._stalled_agents.keys())
+                computed = _snap_rust(
+                    "compute_driver_outcome",
+                    spec_ids=spec_ids,
+                    result_statuses=result_statuses,
+                    stalled_ids=stalled_ids,
+                    total_results=n,
+                    failed_results=failed,
+                    total_tokens=total_tokens,
+                    driver_error=self._driver_error,
+                    stop_stalled=bool(self._stop_stalled),
+                    aborted=bool(self._aborted),
+                    restart_suspended=bool(self._restart_suspended),
+                )
+                outcome = computed["outcome"]
+                outcomes = computed["outcomeCounts"]
+                reasons = computed["reasonCodes"]
                 elapsed = time.time() - t0
                 from lib.log import log_event
                 import logging
@@ -1834,39 +1309,14 @@ class MasterOrchestrator:
                     total_tokens=total_tokens, elapsed_seconds=round(elapsed, 1))
 
                 if self.on_progress:
-                    # Error transparency: a crashed driver used to surface ONLY
-                    # in app.log while the panel fell through to Unconfirmed /
-                    # a false green Complete. Say it on the wire, BEFORE the
-                    # complete frame, so the UI settles as Failed-with-reason.
                     try:
                         if self._driver_error:
                             self.on_progress({
                                 'type': 'swarm_phase', 'phase': 'error',
                                 'error': self._driver_error,
-                                'content': (
-                                    '❌ Swarm driver error: '
-                                    f'{self._driver_error}'),
+                                'content': f'❌ Swarm driver error: {self._driver_error}',
                             })
-                        self.on_progress({
-                            'type': 'swarm_phase',
-                            'phase': SubAgentStatus.INTERRUPTED.value if self._restart_suspended else 'complete',
-                            'content': (
-                                f'{"✅" if outcome == "completed" else "⚠️"} '
-                                f'Swarm {outcome} — {len(self.specs)} agents '
-                                f'({outcomes["completed"]} completed, {failed} failed, '
-                                f'{outcomes["cancelled"]} cancelled, '
-                                f'{outcomes["stalled"]} stalled, '
-                                f'{outcomes["unknown"]} unknown), '
-                                f'{total_tokens:,} tokens'),
-                            'outcome': outcome,
-                            'outcomeCounts': outcomes,
-                            'reasonCodes': reasons,
-                            'agentCount': n,
-                            'failedCount': failed,
-                            'totalTokens': total_tokens,
-                            **({'error': self._driver_error}
-                               if self._driver_error else {}),
-                        })
+                        self.on_progress(computed["progressEvent"])
                     except Exception as _progress_error:
                         logger.warning(
                             '%s terminal progress callback failed: %s',
@@ -1897,9 +1347,6 @@ class MasterOrchestrator:
                                  log_prefix, _pe)
 
                 # ── Final durable snapshot (settled=True) ──
-                # Mirrors the terminal swarm_phase:complete UI event into the
-                # persisted store so the reload panel reads 'Complete' with
-                # every agent's real outcome, independent of the SSE stream.
                 try:
                     self._persist_agent_snapshot(force=True)
                 except Exception as _se:
@@ -1907,10 +1354,6 @@ class MasterOrchestrator:
                                  log_prefix, _se)
 
                 # ── Settle hook: may auto-continue the main agent ──
-                # Fires AFTER the terminal UI event so the panel reads as
-                # complete before a continuation turn (if any) starts. The
-                # callback decides whether to wake the main agent — it must
-                # not raise into the driver thread.
                 if self.on_settled and not self._restart_suspended:
                     try:
                         self.on_settled()
@@ -1931,181 +1374,98 @@ class MasterOrchestrator:
 
     def rehydrate_in_background(self, persisted_agents: list[dict], *,
                                 resume_parent_stop: bool = False, before_enqueue=None) -> None:
-        """Resume a swarm from persisted per-agent checkpoints after a restart.
-
-        ``persisted_agents`` is the ``agents`` list from
-        ``persistence.load_session`` — each dict has agent_id,
-        status, messages, result, delivered. Behaviour by agent status:
-
-          * terminal / unknown → preloaded with their actual outcome
-            so ``await_agents`` / ``get_agent_result`` return them straight
-            away. A completed-but-undelivered one is re-enqueued as a
-            ``<swarm-update>`` so the main agent still sees it.
-          * pending / running / retrying → re-spawned only when the checkpoint
-            and its dependency ancestry are safe. Unsafe descendants become
-            failed reconciliation-required results without a worker launch.
-            Safe checkpoints seed the new SubAgent's conversation (round-level
-            resume); an open tool round is first closed with recovery notices
-            (``restart_recovery.settle_interrupted_tool_round``), never re-run.
-            Children without checkpoints start fresh from their spec.
-
-        Only safe non-terminal specs are handed to the scheduler, so finished
-        agents are NOT re-executed.
-        """
+        """Resume a swarm from persisted per-agent checkpoints after a restart."""
         if self._scheduler is not None:
             logger.warning('[Master:%s] rehydrate called after start — ignoring',
                            self.task_id)
             return
 
         by_id = {a['agent_id']: a for a in (persisted_agents or [])}
+        spec_by_id = {s.id: s for s in self.specs}
 
-        resume_specs: list[SubTaskSpec] = []
-        preloaded = 0
-        restored_updates = []
-        blocked_checkpoints = []
-
+        from lib.swarm.restart_recovery import (
+            checkpoint_recovery_error, surviving_command_error)
+        surviving_errors: dict[str, str] = {}
         for spec in self.specs:
             a = by_id.get(spec.id)
             if a is None:
-                # No checkpoint at all → never started; run fresh.
-                resume_specs.append(spec)
                 continue
             status = a.get('status') or 'unknown'
-
             if (resume_parent_stop and status == 'cancelled'
                     and (a.get('result') or {}).get('recovery_reason') == 'parent_stop'
                     and not spec.retained_agent_id):
                 status = 'running'
-            if status in ('pending', 'running', 'retrying'):
-                from lib.swarm.restart_recovery import (
-                    checkpoint_recovery_error, settle_interrupted_tool_round,
-                    surviving_command_error)
-                blocker = checkpoint_recovery_error(a)
-                error_message = (
-                    blocker + ': inspect the prior tool outcome before retrying' if blocker
-                    else surviving_command_error(a, conv_id=self.conv_id))
-                if error_message:
-                    blocker = error_message.split(':', 1)[0]
-                    a = {**a, 'status': 'failed', 'result': {
-                        **(a.get('result') or {}), 'status': 'failed',
-                        'error_message': error_message, 'recovery_reason': blocker}}
-                    status = 'failed'
-                else:
-                    # The agent that issued the open round reconciles it, as
-                    # after a timeout; nothing is re-run on its behalf.
-                    settled = settle_interrupted_tool_round(a)
-                    if settled is not None:
-                        rounds = a.get('rounds_used')
-                        if ((a.get('result') or {}).get('checkpoint_phase') == 'tools_in_flight'
-                                and type(rounds) is int):
-                            rounds += 1  # The open round is now closed.
-                        a = {**a, 'messages': settled, 'rounds_used': rounds}
-                        logger.info('[Master:%s] Rehydrate — agent %s resumes after an '
-                                    'interrupted tool round (recovery_reason=%s)',
-                                    self.task_id, spec.id,
-                                    (a.get('result') or {}).get('recovery_reason') or 'unknown')
-            if status not in ('pending', 'running', 'retrying'):
-                result = self._result_from_dict(a.get('result') or {})
-                result.status = _checkpoint_outcome(a)
-                if not result.final_answer and isinstance(a.get('messages'), list):
-                    partial = _last_assistant_text(a['messages'])
-                    if partial:
-                        self._recovered_partial_outputs[spec.id] = partial
-                with self._lock:
-                    self._results.append((spec, result))
-                    self._results_by_id[spec.id] = (spec, result)
-                    if a.get('delivered'):
-                        self._delivered_result_ids.add(spec.id)
-                preloaded += 1
-                if result.status in ('completed', 'failed') and not a.get('delivered'):
-                    restored_updates.append((spec, result))
-            else:
-                # Non-terminal → resume. Seed messages if we have a checkpoint.
-                self._resume_results[spec.id] = dict(a.get('result') or {})
-                msgs = a.get('messages') or []
-                if msgs:
-                    self._resume_messages[spec.id] = msgs
-                try:
-                    self._resume_rounds[spec.id] = max(
-                        0, int(a.get('rounds_used') or 0))
-                except (TypeError, ValueError):
-                    logger.warning('[Master:%s] invalid persisted rounds_used '
-                                   'for agent %s: %r; resuming from round 0',
-                                   self.task_id, spec.id,
-                                   a.get('rounds_used'))
-                    self._resume_rounds[spec.id] = 0
-                resume_specs.append(spec)
+            if status in ('pending', 'running', 'retrying') and not checkpoint_recovery_error(a):
+                err = surviving_command_error(a, conv_id=self.conv_id)
+                if err:
+                    surviving_errors[spec.id] = err
 
-        # Presence in scheduler._completed normally satisfies a dependency,
-        # including ordinary failures. An unsafe restart is different: partial
-        # prose cannot authorize dependent work against an unknown tool outcome.
-        # Traverse the full DAG (even finished intermediates), but replace only
-        # unfinished descendants so terminal evidence and delivery ACKs survive.
-        # ``restart_tool_outcome_unknown`` is no longer produced; rows that
-        # already carry it keep fencing their unfinished descendants.
-        unsafe_reasons = ('restart_tool_outcome_unknown',
-                          'restart_checkpoint_invalid',
-                          'restart_command_still_running',
-                          'restart_dependency_reconciliation_required')
-        blocked_by: dict[str, tuple[str, str]] = {}
-        from lib.swarm.restart_recovery import checkpoint_recovery_error
-        for spec, result in self._results:
-            # A terminal verdict does not certify an in-flight tool outcome.
-            # Keep its receipt/ACK unchanged, but fence unfinished dependents.
-            blocker = checkpoint_recovery_error(by_id.get(spec.id) or {})
-            if blocker:
-                blocked_by[spec.id] = (spec.id, blocker)
-            if result.status != SubAgentStatus.FAILED.value:
-                continue
-            reason = result.recovery_reason
-            if reason not in unsafe_reasons:
-                reason = next((marker for marker in unsafe_reasons
-                               if str(result.error_message or '').startswith(marker + ':')), '')
-            if reason:
-                blocked_by[spec.id] = (spec.id, reason)
-        dependents: dict[str, list[str]] = {}
-        for spec in self.specs:
-            for prerequisite in spec.depends_on or []:
-                dependents.setdefault(prerequisite, []).append(spec.id)
-        frontier = list(blocked_by)
-        while frontier:
-            prerequisite = frontier.pop()
-            for dependent in dependents.get(prerequisite, []):
-                if dependent not in blocked_by:
-                    blocked_by[dependent] = blocked_by[prerequisite]
-                    frontier.append(dependent)
+        plan = _snap_rust(
+            "plan_rehydrate_agents",
+            specs=[
+                {
+                    "id": s.id,
+                    "depends_on": list(s.depends_on or []),
+                    "retained_agent_id": s.retained_agent_id or "",
+                }
+                for s in self.specs
+            ],
+            persisted_agents=list(persisted_agents or []),
+            resume_parent_stop=bool(resume_parent_stop),
+            surviving_errors=surviving_errors,
+        )
+        for bad in plan["invalid_rounds"]:
+            logger.warning('[Master:%s] invalid persisted rounds_used '
+                           'for agent %s: %r; resuming from round 0',
+                           self.task_id, bad["spec_id"], bad["raw"])
 
-        safe_resume_specs: list[SubTaskSpec] = []
-        for spec in resume_specs:
-            if spec.id not in blocked_by:
-                safe_resume_specs.append(spec)
-                continue
-            prerequisite, reason = blocked_by[spec.id]
-            a = by_id.get(spec.id) or {}
-            result = self._result_from_dict(a.get('result') or {})
-            result.status = SubAgentStatus.FAILED.value
-            result.recovery_reason = 'restart_dependency_reconciliation_required'
-            result.error_message = (
-                f'{result.recovery_reason}: prerequisite {prerequisite} has {reason}; '
-                'reconcile the prior checkpoint/tool outcome before retrying dependent work')
-            messages = a.get('messages') or []
-            if not result.final_answer and isinstance(messages, list):
-                partial = _last_assistant_text(messages)
-                if partial:
-                    self._recovered_partial_outputs[spec.id] = partial
-            self._resume_messages.pop(spec.id, None)
-            self._resume_results.pop(spec.id, None)
-            rounds_used = self._resume_rounds.pop(spec.id, 0)
+        restored_updates = []
+        blocked_checkpoints = []
+        preloaded = 0
+
+        for item in plan["preloaded"]:
+            spec = spec_by_id[item["spec_id"]]
+            result = self._result_from_dict(item["result"])
+            result.status = item["status"]
+            if item["partial_output"]:
+                self._recovered_partial_outputs[spec.id] = item["partial_output"]
             with self._lock:
                 self._results.append((spec, result))
                 self._results_by_id[spec.id] = (spec, result)
-                if a.get('delivered'):
+                if item["delivered"]:
                     self._delivered_result_ids.add(spec.id)
-            blocked_checkpoints.append((spec, result, messages, rounds_used))
             preloaded += 1
-            if not a.get('delivered'):
+            if item["needs_update"]:
                 restored_updates.append((spec, result))
-        resume_specs = safe_resume_specs
+
+        resume_specs: list[SubTaskSpec] = []
+        for item in plan["resume"]:
+            spec = spec_by_id[item["spec_id"]]
+            if not item["fresh"]:
+                if item["settled_interrupted"]:
+                    logger.info('[Master:%s] Rehydrate — agent %s resumes after an '
+                                'interrupted tool round (recovery_reason=%s)',
+                                self.task_id, spec.id, item["recovery_reason"] or 'unknown')
+                self._resume_results[spec.id] = dict(item["result"] or {})
+                if item["messages"]:
+                    self._resume_messages[spec.id] = item["messages"]
+                self._resume_rounds[spec.id] = int(item["rounds_used"] or 0)
+            resume_specs.append(spec)
+
+        for item in plan["blocked_checkpoints"]:
+            spec = spec_by_id[item["spec_id"]]
+            result = self._result_from_dict(item["result"])
+            if item["partial_output"]:
+                self._recovered_partial_outputs[spec.id] = item["partial_output"]
+            with self._lock:
+                self._results.append((spec, result))
+                self._results_by_id[spec.id] = (spec, result)
+                if item["delivered"]:
+                    self._delivered_result_ids.add(spec.id)
+            blocked_checkpoints.append((spec, result, item["messages"], int(item["rounds_used"] or 0)))
+            preloaded += 1
+            if item["needs_update"]:
+                restored_updates.append((spec, result))
 
         if self._aborted:
             self._terminated = True
@@ -2208,11 +1568,7 @@ class MasterOrchestrator:
         self,
         agent_ids: Iterable[str] | str | None,
     ) -> None:
-        """Record results already projected to the parent model.
-
-        Unknown ids are ignored so malformed inbox metadata cannot grow the
-        session-local set beyond its authoritative completed-result map.
-        """
+        """Record results already projected to the parent model."""
         values = (agent_ids,) if isinstance(agent_ids, str) else (agent_ids or ())
         wanted = {str(agent_id) for agent_id in values if agent_id}
         if not wanted:
@@ -2229,11 +1585,7 @@ class MasterOrchestrator:
     # ── Durable run results ────────────────────────────────
 
     def _record_run_result(self, spec: SubTaskSpec, result: SubAgentResult) -> bool:
-        """Record one settled outcome under this run; True once durable.
-
-        Storage-free (embedded/headless) sessions own no durable state, so
-        there is nothing to record and nothing teardown could delete.
-        """
+        """Record one settled outcome under this run; True once durable."""
         if (self._parent_task_proxy.get('_transientRuntime')
                 or self._parent_task_proxy.get('_invocationStorageFree')):
             return True
@@ -2263,13 +1615,7 @@ class MasterOrchestrator:
         return recorded
 
     def record_run_results(self) -> bool:
-        """Record every settled result not yet durable; True when all are.
-
-        Session teardown calls this before it reclaims the conversation-keyed
-        resumable rows, so a failed completion-time write (or a result restored
-        at rehydrate) can never be deleted unrecorded. Agents still settling
-        record themselves through the completion callback.
-        """
+        """Record every settled result not yet durable; True when all are."""
         with self._lock:
             unrecorded = [entry for agent_id, entry in self._results_by_id.items()
                           if agent_id not in self._recorded_result_ids]
@@ -2284,74 +1630,30 @@ class MasterOrchestrator:
                      abort_check: Callable | None = None,
                      pending_input_check: Callable[[], bool] | None = None,
                      delivery_ack: Callable | None = None) -> dict:
-        """Block until completion, timeout, cancellation, or pending input.
-
-        ``pending_input_check`` is an optional read-only boundary predicate.
-        A yield never delivers results or cancels workers; the normal tool
-        boundary owns input delivery. Headless callers may omit it.
-
-        Returns a dict::
-
-            {
-              'completed':      list[dict] — payload-shaped summaries
-              'still_running':  list[str]  — agent ids still running at timeout
-              'mode':           str        — echoed
-              'timed_out':      bool
-              'note':           str        — human-readable explanation when
-                                              there's nothing to wait for
-            }
-
-        Each ``completed`` entry has the same shape as ``<swarm-update>`` would
-        carry, plus a ``preview`` field with a 200-char excerpt.
-
-        Caller-asked ids that have already completed (from previous rounds)
-        are returned immediately as ``completed`` — the model gets the data
-        even if it forgot it had been notified.  Unknown ids appear in
-        ``unknown`` so the model knows it asked for something invalid. A no-id
-        await is delta-oriented: results already delivered to the model count
-        as satisfied but are not returned again.
-        """
-        if mode not in ('any', 'all'):
-            mode = 'any'
-
+        """Block until completion, timeout, cancellation, or pending input."""
         deadline = time.monotonic() + max(0.0, timeout_seconds)
         timed_out = False
 
-        # Snapshot the master's durable session membership under its lock.
-        # Do NOT derive no-id membership from the scheduler's transient
-        # running/pending maps: a scheduler worker records completion and pops
-        # ``_running`` immediately before its completion callback publishes the
-        # result into ``_results_by_id``.  In that small but real window an
-        # agent exists in neither map, so ``await_agents(ids=ALL)`` used to
-        # forget it and return k/N results.
-        # already_done = ids the caller asked about that ARE already finished.
-        # to_wait      = ids the caller asked about that are NOT yet finished.
-        # unknown      = caller-supplied ids unknown to this swarm session.
         with self._lock:
             done_ids = set(self._results_by_id.keys())
             delivered_ids = set(self._delivered_result_ids)
             known_ids = {str(s.id) for s in self.specs}
 
-            if ids:
-                requested = set(str(x) for x in ids)
-            else:
-                # No ids → "every agent this session knows about". MUST
-                # include already-finished agents: otherwise an agent that
-                # completed BEFORE this await call is in neither already_done
-                # nor to_wait, so it can never be reported and mode='all'
-                # silently evaluates "all" over only the still-in-flight
-                # subset — yielding k/N < total while the panel shows N/N.
-                requested = known_ids | done_ids
-            already_done = requested & done_ids
-            if not ids:
-                already_done -= delivered_ids
-            to_wait = (requested & known_ids) - done_ids
-            unknown = requested - known_ids - done_ids
+        planned = _snap_rust(
+            "plan_await_state",
+            ids=[str(x) for x in ids] if ids else None,
+            mode=str(mode or 'any'),
+            known_ids=list(known_ids),
+            done_ids=list(done_ids),
+            delivered_ids=list(delivered_ids),
+        )
+        mode = planned["mode"]
+        requested = set(planned["requested"])
+        already_done = set(planned["already_done"])
+        to_wait = set(planned["to_wait"])
+        unknown = set(planned["unknown"])
 
         # Critical trace: WHAT this await is blocking on, plus a snapshot of
-        # the swarm state. When an await later reports timed_out, this ENTER
-        # line is the anchor that explains why (e.g. mode=all but agents are
-        # still running and their runtime exceeds the requested window).
         logger.info(
             '[Master:%s] await_agents ENTER mode=%s timeout=%.0fs ids=%s — '
             'to_wait=%s already_done=%s unknown=%s '
@@ -2408,38 +1710,19 @@ class MasterOrchestrator:
             response['cancelled'] = True
             return response
 
-        # ── Special case: nothing to wait for ──────────────────────────
-        # Either the caller asked for ids that are all already done, or
-        # asked for "all in flight" but none are running. Return now with
-        # a clear note so the LLM doesn't think the call was a no-op.
         if not to_wait:
-            note = ''
-            # When caller asks for ALL (no ids) and no agents are running,
-            # return EVERY completed agent (not just already_done snapshot)
             if not ids:
                 with self._lock:
-                    all_completed = (
-                        set(self._results_by_id)
-                        - self._delivered_result_ids
-                    )
-                completed = all_completed
+                    completed = set(self._results_by_id) - self._delivered_result_ids
             else:
                 completed = already_done
-
-            if completed:
-                note = (f'{len(completed)} agent(s) have stored outcomes; '
-                        f'returning their evidence immediately.')
-            elif not ids and done_ids:
-                note = (
-                    'All completed agent results were already delivered. '
-                    'Use get_agent_result with explicit ids only when you '
-                    'need to reread a full result.')
-            elif unknown:
-                note = (f'No matching agents — id(s) {sorted(unknown)} '
-                        f'unknown to this swarm session.')
-            else:
-                note = ('No agents currently running or pending — the swarm '
-                        'has finished. Call spawn_agents to launch a new wave.')
+            note = _snap_rust(
+                "build_await_nothing_to_wait_note",
+                completed_count=len(completed),
+                has_ids=bool(ids),
+                has_done=bool(done_ids),
+                unknown=sorted(unknown),
+            )
             return self._build_await_response(
                 delivery_ack=delivery_ack,
                 completed_ids=sorted(completed),
@@ -2452,20 +1735,6 @@ class MasterOrchestrator:
             )
 
         # A repeated wait after a timeout blocks again: waiting costs no model
-        # request and still returns on completion, pending input or Stop.
-        # ── Wait loop ──────────────────────────────────────────────────
-        # ``swarm_terminated`` distinguishes the two ways the loop can exit
-        # without the mode condition being met: a genuine wall-clock timeout
-        # (agents still in flight) vs. the swarm driver having already
-        # finished. The second case is the "panel shows done but await keeps
-        # spinning to the hard cap" desync: once the driver thread exits
-        # (``self._terminated``) NO agent can ever newly land in
-        # ``_results_by_id`` (e.g. specs that were cancel_pending'd on abort,
-        # or otherwise dropped by the scheduler), so blocking is pointless —
-        # those ids are stranded, not in-flight. Break immediately and report
-        # them as still_running with a clear, non-timeout note so the tool
-        # row stops spinning the instant the swarm is done, matching the
-        # panel's swarm_phase:complete sweep.
         swarm_terminated = False
         while True:
 
@@ -2510,21 +1779,16 @@ class MasterOrchestrator:
         terminated_note = ('Swarm cancellation requested; not waiting for worker drain.'
                            if self._aborted else '')
         # On a plain wall-clock timeout, leave the note empty so
-        # ``_build_await_response`` synthesizes the richer one that names the
-        # awaited ids AND any in-flight agents outside this wait — the old
-        # generic line here hid that scope and read as the whole swarm state.
         if swarm_terminated and still_running:
             logger.info(
                 '[Master:%s] await_agents BREAK-ON-TERMINATED mode=%s — swarm '
                 'driver exited; %d stranded id(s) will never complete: %s',
                 self.task_id, mode, len(still_running), still_running)
-            terminated_note = (
-                f'The swarm has finished — {len(completed_set)} agent(s) '
-                f'completed, but {len(still_running)} requested agent(s) '
-                f'({", ".join(still_running)}) never produced a result '
-                f'(cancelled/aborted or dropped before running) and will NOT '
-                f'complete. Not waiting further. Re-spawn them with '
-                f'spawn_agents if you still need that work.')
+            terminated_note = _snap_rust(
+                "build_await_terminated_note",
+                completed_count=len(completed_set),
+                still_running=still_running,
+            )
         response = self._build_await_response(
                 delivery_ack=delivery_ack,
             completed_ids=sorted(completed_set),
@@ -2546,13 +1810,7 @@ class MasterOrchestrator:
                                mode: str, timed_out: bool, note: str,
                                awaited_ids: list[str] | None = None,
                                delivery_ack: Callable | None = None) -> dict:
-        """Materialize completed payloads from ``_results_by_id``.
-
-        The response is self-describing about scope: it echoes the awaited id
-        set and includes a compact per-agent ``swarm_status`` roster. A narrow
-        ``ids=[...]`` wait therefore can never be mistaken for the full swarm
-        state — the other in-flight agents are named explicitly.
-        """
+        """Materialize completed payloads from ``_results_by_id``."""
         completed_payloads: list[dict] = []
         with self._lock:
             done_now = set(self._results_by_id.keys())
@@ -2588,84 +1846,32 @@ class MasterOrchestrator:
                     'error':        result.error_message
                                     if result.status != SubAgentStatus.COMPLETED.value else '',
                 })
-        partial_payloads = [p for p in completed_payloads if p['status'] == 'unknown']
-        if partial_payloads:
-            completed_payloads = [p for p in completed_payloads if p['status'] != 'unknown']
-            unknown = sorted(set(unknown or []) | {p['agent_id'] for p in partial_payloads})
-        # Agents in flight but OUTSIDE this call's wait set. Naming them is
-        # what stops a one-agent await reading as "only one agent is running".
-        awaited_set = set(completed_ids) | set(still_running)
-        also_running = [e['agent_id'] for e in roster
-                        if e['status'] == 'running'
-                        and e['agent_id'] not in awaited_set]
-        # When the wait hit the hard cap before the mode condition was met,
-        # synthesise an explicit, actionable note (the caller passes note=''
-        # on the timeout path). Without this the model just sees
-        # ``timed_out:true`` with no guidance on what to do next.
-        if timed_out and not note:
-            n_done = len(completed_payloads)
-            n_left = len(still_running)
-            note = (
-                f'Timed out waiting for the await window to satisfy mode={mode!r} '
-                f'on awaited id(s) [{", ".join(awaited_ids or [])}]: '
-                f'{n_done} awaited agent(s) done, {n_left} awaited still running '
-                f'({", ".join(still_running) or "none"}). '
-            )
-            if also_running:
-                note += (
-                    f'This await covered only {sorted(awaited_set)}; the swarm '
-                    f'also has {len(also_running)} other agent(s) still running '
-                    f'OUTSIDE this wait: {", ".join(also_running)}. '
-                )
-            note += (
-                'The running agents are NOT cancelled — they keep going in the '
-                'background and you will receive their <swarm-update> on a later '
-                'round. Continue with other work, or call poll with explicit '
-                f'agent handles in ids and wait_s between 0 and {POLL_WAIT_CAP_S} '
-                'to wait. No-ID poll() is a snapshot, not a wait for all agents.'
-            )
+        out = _snap_rust(
+            "build_await_response",
+            roster=roster,
+            completed_payloads=completed_payloads,
+            completed_ids=list(completed_ids),
+            still_running=list(still_running),
+            unknown=list(unknown or []),
+            mode=str(mode),
+            timed_out=bool(timed_out),
+            note=str(note or ""),
+            awaited_ids=list(awaited_ids) if awaited_ids is not None else None,
+            poll_wait_cap_s=int(POLL_WAIT_CAP_S),
+        )
+        completed_payloads = out["completed"]
 
-        out = {
-            # Echo the awaited id set so the scope of `still_running` /
-            # `completed` is unambiguous (they describe ONLY these ids).
-            'awaited_ids':   sorted(awaited_ids) if awaited_ids is not None else None,
-            'completed':     completed_payloads,
-            'partial':       partial_payloads,
-            'still_running': still_running,
-            # Other in-flight agents NOT covered by this await (empty = the
-            # wait already spans every running agent). Distinct from
-            # `still_running` so the awaited subset stays readable.
-            'also_running':  also_running,
-            # Compact whole-swarm roster: every known agent + live status.
-            'swarm_status':  roster,
-            'mode':          mode,
-            'timed_out':     timed_out,
-        }
-        if unknown:
-            out['unknown'] = unknown
-        if note:
-            out['note'] = note
-
-        # Critical trace: every await resolution leaves a line. A timeout is
-        # logged at WARNING (it's the symptom the user reports) and names the
-        # agents that out-ran the window so the cause is grep-able without a
-        # debugger; a clean satisfy is INFO.
         if timed_out:
-            # Per-stuck-agent live state so the timeout line is SELF-CONTAINED:
-            # an operator can see WHAT each still-running agent is doing (its
-            # round count + model) without cross-referencing the LLM stream
-            # log. A zero-progress agent (rounds=0 after the full cap) is the
-            # tell-tale of an upstream stall (e.g. gateway HTTP 500 pool
-            # timeout) — it never produced a single round.
-            stuck_detail = []
             with self._lock:
-                for sid in still_running:
-                    ag = self._agents.get(sid)
-                    rounds = getattr(getattr(ag, 'result', None), 'rounds_used', 0) if ag else 0
-                    model = getattr(ag, 'model', '') if ag else ''
-                    stuck_detail.append(
-                        f'{sid}(rounds={rounds}'
-                        + (f',model={model}' if model else '') + ')')
+                stuck_states = [
+                    {
+                        "id": sid,
+                        "rounds": getattr(getattr(self._agents.get(sid), 'result', None), 'rounds_used', 0) if self._agents.get(sid) else 0,
+                        "model": getattr(self._agents.get(sid), 'model', '') if self._agents.get(sid) else '',
+                    }
+                    for sid in still_running
+                ]
+            diag = _snap_rust("build_await_timeout_diagnosis", still_running_states=stuck_states)
             logger.warning(
                 '[Master:%s] await_agents TIMEOUT mode=%s — satisfied=%d/%d, '
                 'still_running=%s. Agents are NOT cancelled; they keep running '
@@ -2675,30 +1881,11 @@ class MasterOrchestrator:
                 self.task_id, mode, len(completed_payloads),
                 len(completed_payloads) + len(still_running),
                 still_running or 'none')
-            if stuck_detail:
-                zero_round_ids = []
-                progressed_ids = []
-                with self._lock:
-                    for sid in still_running:
-                        ag = self._agents.get(sid)
-                        rounds = getattr(
-                            getattr(ag, 'result', None), 'rounds_used', 0) if ag else 0
-                        (zero_round_ids if rounds == 0 else progressed_ids).append(sid)
-                diagnosis = []
-                if zero_round_ids:
-                    diagnosis.append(
-                        'rounds=0 agents never completed an LLM round and may '
-                        'be stalled upstream: ' + ','.join(zero_round_ids))
-                if progressed_ids:
-                    diagnosis.append(
-                        'non-zero-round agents already made LLM progress; '
-                        'inspect their latest tool/dispatch instead of '
-                        'classifying them as pre-round stalls: '
-                        + ','.join(progressed_ids))
+            if diag["stuck_detail"]:
                 logger.warning(
-                    '[Master:%s] await_agents TIMEOUT stuck-agent state: %s '
-                    '(%s)', self.task_id, '; '.join(stuck_detail),
-                    '; '.join(diagnosis))
+                    '[Master:%s] await_agents TIMEOUT stuck-agent state: %s (%s)',
+                    self.task_id, '; '.join(diag["stuck_detail"]),
+                    '; '.join(diag["diagnosis"]))
         else:
             logger.info(
                 '[Master:%s] await_agents EXIT mode=%s satisfied — completed=%s '
@@ -2708,9 +1895,6 @@ class MasterOrchestrator:
                 still_running or 'none')
 
         # ── De-dup channel: the agents we just returned synchronously must
-        #    NOT also be injected as <swarm-update> user messages on the next
-        #    round. A task consumer stages a recoverable receipt before taking
-        #    the live reservation; provider consumption owns the durable ACK.
         if completed_payloads:
             _delivered_ids = [p['agent_id'] for p in completed_payloads]
             if delivery_ack is not None:
@@ -2735,32 +1919,32 @@ class MasterOrchestrator:
     # ── get_agent_result ──────────────────────────────
 
     def get_agent_result(self, agent_id: str, *, delivery_ack: Callable | None = None) -> dict:
-        """Return the full result for *agent_id*, or a status notice."""
+        """Return the full result for *agent_id*, or a status notice (Rust-backed)."""
         with self._lock:
             if agent_id in self._results_by_id:
                 spec, result = self._results_by_id[agent_id]
-                payload = {
-                    'found':         True,
-                    'agent_id':      agent_id,
-                    'role':          spec.role,
-                    # No objective/output_file echo: the caller wrote the
-                    # objective, and the panel falls back to the spawn
-                    # handle's full copy (res.objective || spawn.objective).
-                    'status':        result.status,
-                    **_result_output_fields(result, answer_key='final_answer'),
-                    **({'partial_output': self._recovered_partial_outputs[agent_id]}
-                       if agent_id in self._recovered_partial_outputs else {}),
-                    'error':         result.error_message,
-                    'elapsed':       round(result.elapsed_seconds, 1),
-                    'tokens':        result.total_tokens,
-                    'tool_calls':    result.tool_calls_made,
-                    'rounds':        result.rounds_used,
-                }
+                payload = _snap_rust(
+                    "build_get_agent_result_response",
+                    agent_id=agent_id,
+                    found_entry={
+                        "role": spec.role,
+                        "status": result.status,
+                        "error_message": result.error_message or "",
+                        "final_answer": result.final_answer or "",
+                        "contract_error": result.contract_error or "",
+                        "elapsed_seconds": result.elapsed_seconds,
+                        "total_tokens": result.total_tokens,
+                        "tool_calls_made": result.tool_calls_made,
+                        "rounds_used": result.rounds_used,
+                        "recovered_partial_output": self._recovered_partial_outputs.get(agent_id, ""),
+                    },
+                    is_running=False,
+                    is_pending=False,
+                    poll_wait_cap_s=int(POLL_WAIT_CAP_S),
+                )
                 if delivery_ack is not None:
                     delivery_ack([payload])
                 self._delivered_result_ids.add(agent_id)
-                # De-dup: the full answer is now in the tool return — drop the
-                # pending <swarm-update> for this agent so it isn't injected again.
                 try:
                     inbox_consume(self.inbox_key, [agent_id])
                 except Exception as e:
@@ -2780,43 +1964,20 @@ class MasterOrchestrator:
             pending_ids = ({s.id for s in self._scheduler._pending.values()}
                            if self._scheduler else set())
 
-        if agent_id in running_ids:
-            return {
-                'found':  True,
-                'agent_id': agent_id,
-                'status': 'running',
-                'message': (
-                    f'Agent {agent_id} is still running — '
-                    f'wait for the next <swarm-update> or call '
-                    f'poll(id={agent_id!r}, wait_s={POLL_WAIT_CAP_S}), which '
-                    'returns as soon as it finishes; no-ID poll() is only a snapshot.'),
-            }
-        if agent_id in pending_ids:
-            return {
-                'found':  True,
-                'agent_id': agent_id,
-                'status': 'pending',
-                'message': f'Agent {agent_id} is queued waiting on dependencies.',
-            }
-        return {
-            'found':   False,
-            'agent_id': agent_id,
-            'message': f'No agent with id={agent_id!r} in this swarm session.',
-        }
+        return _snap_rust(
+            "build_get_agent_result_response",
+            agent_id=agent_id,
+            found_entry=None,
+            is_running=agent_id in running_ids,
+            is_pending=agent_id in pending_ids,
+            poll_wait_cap_s=int(POLL_WAIT_CAP_S),
+        )
 
     # ── Spec tracking for followup spawns ──────────────
 
     def register_followup_specs(self, specs: list[SubTaskSpec], *,
                                 parent_turn_id: str = '') -> None:
-        """Add specs accepted by a followup ``spawn_agents`` call.
-
-        Without this, ``get_status()`` (used by /api/v1/swarm/status) would
-        only see the first wave's agents, and the swarm panel rendered
-        from server-side status would miss any agent added later.
-
-        ``integration._handle_spawn_agents`` calls this AFTER
-        ``add_specs`` returns the post-dedup accepted list.
-        """
+        """Add specs accepted by a followup ``spawn_agents`` call."""
         if not specs:
             return
         with self._lock:
@@ -2830,13 +1991,7 @@ class MasterOrchestrator:
     # ── Status / artifacts / abort (kept for /api/v1/swarm/status route) ──
 
     def _deliver_stall_verdicts(self) -> None:
-        """Stop each stalled running child with the shared typed stall verdict.
-
-        The beacon judged them by the rule the stuck-task reaper applies to
-        every task, so this delivers the reaper's verdict without waiting for
-        its next sweep. An owner Stop or deadline already observed keeps its
-        own cause (``stop_stalled_invocation`` checks them first).
-        """
+        """Stop each stalled running child with the shared typed stall verdict."""
         from lib.tasks_pkg.invocation import stop_stalled_invocation
         for agent_id, silent, _note in self._beacon.stalled_agents():
             child = getattr(self._agents.get(agent_id), '_child', None)
@@ -2845,92 +2000,88 @@ class MasterOrchestrator:
                                         stall_timeout=self._beacon.stall_timeout)
 
     def _unsettled_status(self, agent_id: str, started_at: dict, terminated: bool) -> str:
-        """One projection for uncommitted attempts, including stranded children."""
-
-        if self.is_restart_suspended:
-            if not self._aborted and agent_id in started_at:
-                return SubAgentStatus.RUNNING.value
-            return SubAgentStatus.INTERRUPTED.value
-        if terminated:
-            if self._aborted:
-                return 'aborted'
-            if agent_id in self._stalled_agents:
-                return 'stalled'
-            return 'unknown'
-        if agent_id in started_at:
-            return 'running'  # An admitted worker may still be draining Stop.
-        return 'aborted' if self._aborted else 'pending'
+        """One projection for uncommitted attempts, including stranded children (Rust-backed)."""
+        return _snap_rust(
+            "unsettled_status",
+            agent_id=agent_id,
+            started_ids=list(started_at.keys()),
+            terminated=bool(terminated),
+            restart_suspended=bool(self.is_restart_suspended),
+            aborted=bool(getattr(self, '_aborted', False)),
+            stalled_ids=list((getattr(self, '_stalled_agents', None) or {}).keys()),
+        )
 
     @staticmethod
     def _pending_status_fields(spec: SubTaskSpec, status: str, results: dict) -> dict:
-        """Explain non-admission from existing dependency/result authority."""
-        if status != SubAgentStatus.PENDING.value:
-            return {}
-        dependencies = [dep for dep in (spec.depends_on or []) if dep not in results]
-        return {'waitReason': 'dependencies' if dependencies else 'capacity',
-                'dependsOn': dependencies}
+        """Explain non-admission from existing dependency/result authority (Rust-backed)."""
+        return _snap_rust(
+            "pending_status_fields",
+            depends_on=list(spec.depends_on or []),
+            status=str(status or ""),
+            result_ids=list(results.keys()),
+        )
 
     def get_status(self, *, include_tool_timeline: bool = False) -> dict:
-        """Summary status; dedicated panel recovery may request bounded tool evidence.
-
-        The frequent background-activity poll keeps the default lean path.
-        Recovery reads inspect only the retained tail, never replay a growing
-        log or serialize the worker's full final answer.
-        """
+        """Summary status; dedicated panel recovery may request bounded tool evidence (Rust-backed)."""
         with self._lock:
-            out = {}
             started_at = (self._scheduler.started_at_map()
                           if self._scheduler else {})
+            spec_rows = [
+                {
+                    "id": spec.id,
+                    "role": spec.role,
+                    "model": self._resolve_spec_model(spec),
+                    "objective": spec.objective,
+                    "required_for_completion": spec.required_for_completion,
+                    "depends_on": list(spec.depends_on or []),
+                }
+                for spec in self.specs
+            ]
+            results_wire = {}
+            live_wire = {}
             for spec in self.specs:
                 agent = self._agents.get(spec.id)
                 pair = self._results_by_id.get(spec.id)
                 if pair:
                     _, result = pair
-                    status = (SubAgentStatus.INTERRUPTED.value
-                              if self.is_restart_suspended and result.status == 'cancelled'
-                              else result.status)
-                    rounds = result.rounds_used
+                    entry = {
+                        "status": result.status,
+                        "rounds_used": result.rounds_used,
+                        "error_message": result.error_message or "",
+                    }
+                    if include_tool_timeline:
+                        log = getattr(result, 'tool_log', None) or []
+                        entry["tool_log_total"] = len(log)
+                        entry["tool_log"] = [dict(e) for e in log[-_SNAPSHOT_TOOLCALLS_CAP:]]
+                    results_wire[spec.id] = entry
                 else:
-                    # Worker result objects also hold failed retry attempts or
-                    # factory placeholders. Only canonical settlement below
-                    # _results_by_id can publish an agent's terminal verdict.
-                    status = self._unsettled_status(spec.id, started_at, self._terminated)
-                    rounds = agent.result.rounds_used if agent and agent.result else 0
-                _err = ''
-                if pair:
-                    _err = pair[1].error_message or ''
-
-                out[spec.id] = {
-                    'role':       spec.role,
-                    'model':      self._resolve_spec_model(spec),
-                    'startedAt':  (_epoch_ms(started_at.get(spec.id))
-                                   if status in ('running', 'retrying') else None),
-                    'objective':  spec.objective[:120],
-                    'required_for_completion': spec.required_for_completion,
-                    'status':     status,
-                    **self._pending_status_fields(spec, status, self._results_by_id),
-                    'round':      rounds,
-                    # Surfaced by /api/v1/swarm/status so a reconciling panel
-                    # can show WHY an agent failed, not just THAT it failed.
-                    'error':      _err,
-                }
-                if include_tool_timeline:
-                    result = pair[1] if pair else getattr(agent, 'result', None)
-                    log = getattr(result, 'tool_log', None) or []
-                    lock = getattr(agent, '_tool_log_lock', None)
-                    if lock is not None:
-                        with lock:
-                            total = len(log)
-                            tail = [dict(entry) for entry in log[-_SNAPSHOT_TOOLCALLS_CAP:]]
-                    else:
-                        total = len(log)
-                        tail = [dict(entry) for entry in log[-_SNAPSHOT_TOOLCALLS_CAP:]]
-                    tools, calls, omitted = _snapshot_tool_timeline(tail)
-                    out[spec.id].update({
-                        'tools': tools, 'toolCalls': calls,
-                        'toolCallsOmitted': max(0, total - len(tail)) + omitted,
-                    })
-            return out
+                    ag_res = getattr(agent, 'result', None) if agent else None
+                    entry = {"rounds_used": ag_res.rounds_used if ag_res else 0}
+                    if include_tool_timeline and ag_res is not None:
+                        log = getattr(ag_res, 'tool_log', None) or []
+                        lock = getattr(agent, '_tool_log_lock', None)
+                        if lock is not None:
+                            with lock:
+                                entry["tool_log_total"] = len(log)
+                                entry["tool_log"] = [dict(e) for e in log[-_SNAPSHOT_TOOLCALLS_CAP:]]
+                        else:
+                            entry["tool_log_total"] = len(log)
+                            entry["tool_log"] = [dict(e) for e in log[-_SNAPSHOT_TOOLCALLS_CAP:]]
+                    live_wire[spec.id] = entry
+            started_at_ms = {sid: _epoch_ms(ts) for sid, ts in started_at.items()}
+            return _snap_rust(
+                "build_master_status",
+                specs=spec_rows,
+                results_by_id=results_wire,
+                live_agents=live_wire,
+                started_at_ms=started_at_ms,
+                stalled_ids=list((getattr(self, '_stalled_agents', None) or {}).keys()),
+                terminated=bool(self._terminated),
+                restart_suspended=bool(self.is_restart_suspended),
+                aborted=bool(getattr(self, '_aborted', False)),
+                include_tool_timeline=bool(include_tool_timeline),
+                cap=int(_SNAPSHOT_TOOLCALLS_CAP),
+            )
 
 
     def suspend_after_handoff_refusal(self) -> None:
@@ -2997,13 +2148,7 @@ class MasterOrchestrator:
             self._scheduler.cancel_pending()
 
     def kill_agent(self, agent_id: str) -> bool:
-        """Abort ONE running agent via the unified ``kill`` tool.
-
-        The worker settles as cancelled through its ordinary abort
-        checkpoints. Returns False when the id is unknown here or the agent
-        is not currently running (a queued agent is cancelled through
-        ``cancel_pending_agent``).
-        """
+        """Abort ONE running agent via the unified ``kill`` tool."""
         with self._lock:
             agent = self._agents.get(str(agent_id))
             if agent is not None:
@@ -3014,13 +2159,7 @@ class MasterOrchestrator:
         return agent.request_abort()
 
     def cancel_pending_agent(self, agent_id: str) -> bool:
-        """Cancel ONE agent that has not started, via the unified ``kill`` tool.
-
-        It settles ``cancelled`` through the ordinary completion path, so the
-        caller receives a terminal update and its dependents are released
-        with that outcome, exactly as after killing a running agent. Returns
-        False when it is not queued (unknown, already admitted or settled).
-        """
+        """Cancel ONE agent that has not started, via the unified ``kill`` tool."""
         if self._scheduler is None:
             return False
         return self._scheduler.cancel_pending_spec(str(agent_id))
@@ -3067,12 +2206,7 @@ class MasterOrchestrator:
         return driver is not None and driver.is_alive()
 
     def holds_parent(self, task_id: str) -> bool:
-        """True while running or future work of this session is born under ``task_id``.
-
-        The session proxy and every wave assignment birth children under their
-        recorded parent task. A durable spawning attempt keeps its claim until
-        no live session holds it (``turn_handoff.hold_detached_swarm``).
-        """
+        """True while running or future work of this session is born under ``task_id``."""
         with self._lock:
             if not self.has_live_work:
                 return False
@@ -3101,12 +2235,7 @@ class MasterOrchestrator:
 
     @property
     def progress_beacon(self) -> ProgressBeacon:
-        """The shared liveness record — read by ``_session_is_producing``.
-
-        Exposed as a property so the session-TTL sweep asks THIS swarm whether
-        its agents are still producing, instead of inferring death from the
-        session's age (which is what aborted 105 sessions).
-        """
+        """The shared liveness record — read by ``_session_is_producing``."""
         return self._beacon
 
     @property

@@ -105,13 +105,14 @@ fn bounded_json(column: &str) -> String {
 fn object(raw: &SqlValue, label: &str) -> OpResult<Map<String, Value>> {
     let decoded = match raw {
         SqlValue::Null => return integrity(&format!("Diagnostic {label} exceeds its metadata budget")),
+        SqlValue::Bool(flag) => Value::Bool(*flag),
         SqlValue::Integer(integer) => Value::from(*integer),
         SqlValue::Real(real) => json::float_value(*real),
         SqlValue::Text(text) => match json::loads(text.as_bytes()) {
             Ok(value) => value,
             Err(_) => return integrity(&format!("Diagnostic {label} is malformed")),
         },
-        SqlValue::Blob(bytes) => match json::loads(bytes) {
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => match json::loads(bytes) {
             Ok(value) => value,
             Err(_) => return integrity(&format!("Diagnostic {label} is malformed")),
         },

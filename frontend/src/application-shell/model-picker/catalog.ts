@@ -2,7 +2,31 @@
 import type { ModelRoutingDocument, ReasoningControls } from '../../api/api-v1-model-routing.generated';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 import { t } from '../../i18n';
-import type { PickerModel } from './types';
+import type { ExternalRuntimeCatalogEntry, PickerModel } from './types';
+export function projectExternalRuntimeCatalog(
+  runtimes: readonly ExternalRuntimeCatalogEntry[] | null | undefined,
+): PickerModel[] {
+  if (!Array.isArray(runtimes) || !runtimes.length) return [];
+  const rows: PickerModel[] = [];
+  for (const e of runtimes) {
+    if (!e || e.connected === false || !e.runtime || !e.subscription) continue;
+    const provider_name = e.label?.trim() || `${e.subscription} (CLI)`;
+    const brand = (e.brand || e.subscription).trim();
+    const external_runtime = { runtime: e.runtime, subscription: e.subscription };
+    const seen = new Set<string>();
+    for (const m of e.models || []) {
+      const model_id = m?.id?.trim() || '';
+      if (!model_id || seen.has(model_id)) continue;
+      seen.add(model_id);
+      rows.push({
+        model_id, display_name: m.name?.trim() || model_id,
+        provider_id: `local_cli:${e.subscription}`, provider_name, brand,
+        external_runtime, capabilities: ['text', 'thinking'],
+      });
+    }
+  }
+  return rows;
+}
 export function projectModelPickerCatalog(value: ModelRoutingDocument | null | undefined,
   controls: readonly ReasoningControls[] = []): PickerModel[] {
   if (!value || value.contract_version !== 'tofu.model-routing/v2') return [];

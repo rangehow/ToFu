@@ -15,6 +15,15 @@
 - Desktop diagnostics report the source revision the running bundle was built
   from. Two installers carrying the same VERSION are therefore distinguishable
   when the owner copies diagnostics.
+- **ToFu Studio commercialization & pure-Rust licensing authority (`packages/tofu-licensing/`, `tofu-front-host`):**
+  offline Ed25519 license signing/verification, owner-scoped atomic persistence
+  with O(1) exact-invalidation cache, workstation seat enforcement (`max_devices`),
+  append-only SHA-256 deliverable provenance ledger, native `/api/v4/licensing/*`
+  and admin `/api/v4/licensing/admin/*` HTTP routes, Settings → Edition & License
+  cockpit, lazy artisanal Upgrade/Preview Export Gate wired into Paper PDF
+  translation, Slides Editor, and Office World HUD, zero-code `/admin` Studio
+  Operations Console, bilingual landing site (`site/index.html` + printable
+  `site/lab-brief.html`), and automated GitHub Pages / Open-Core release pipeline.
 
 
 ## [0.19.3] - 2026-11-19

@@ -7,11 +7,9 @@ Accepted installs settle across view retirement and serialize across processes.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import tarfile
 import tempfile
@@ -23,6 +21,7 @@ import anyio
 
 from lib.identity import PrincipalContext
 from lib.oauth import http
+from lib.oauth._rust_bridge import call as call_rust
 from lib.oauth.antigravity import antigravity_owner_supported
 from lib.runtime.runtime_paths import data_root
 
@@ -78,20 +77,10 @@ def _release(host_platform: str, directory: Path, deadline: float) -> tuple[str,
     manifest = directory / 'manifest.json'
     with manifest.open('wb') as output:
         _download(f'{_MANIFEST_BASE}{host_platform}.json', output, deadline, limit=_MANIFEST_LIMIT)
-    data = json.loads(manifest.read_text(encoding='utf-8'))
-    if not isinstance(data, dict):
-        raise InstallFailure('manifest_invalid')
-    version, url, checksum = (data.get(key) for key in ('version', 'url', 'sha512'))
-    if (not isinstance(version, str) or not re.fullmatch(r'[0-9A-Za-z.+_-]{1,64}', version)
-            or not isinstance(url, str) or not isinstance(checksum, str)
-            or not re.fullmatch(r'[0-9a-fA-F]{128}', checksum)):
-        raise InstallFailure('manifest_invalid')
-    parsed = urlsplit(url)
-    if (parsed.scheme != 'https' or parsed.netloc != 'storage.googleapis.com'
-            or not parsed.path.startswith('/antigravity-public/antigravity-cli/')
-            or parsed.query or parsed.fragment):
-        raise InstallFailure('manifest_invalid')
-    return version, url, checksum.lower()
+    validated = call_rust('validate_antigravity_manifest', {
+        'raw_json': manifest.read_text(encoding='utf-8'),
+    })
+    return validated['version'], validated['url'], validated['sha512']
 
 
 def _publish(payload: Path, target: Path, url: str) -> None:

@@ -1,17 +1,4 @@
-"""Channel protocol contract: version, methods, health codes, validation, adapter descriptors.
-
-Responsibility: load ``contracts/channel_protocol_v1.schema.json`` (the
-machine-readable authority of docs/CHANNEL_PROTOCOL.md) and expose its
-vocabulary; validate protocol objects against one of its ``$defs``; negotiate
-the protocol version; resolve the in-repository adapters' target capability
-descriptors (``x-adapters``) against the platform facts that
-``contracts/channels_v1.schema.json`` holds once.
-
-Entry points: ``PROTOCOL_VERSION``, ``SUPPORTED_VERSIONS``, ``METHODS``,
-``ERRORS``, ``HEALTH_CODES``, ``WATCHDOG_STATES``, ``ProtocolError``,
-``validate``, ``negotiate_version``, ``health_entry``, ``adapter_descriptor``.
-Dependencies: the two contract files; ``jsonschema`` (lazily, per definition).
-"""
+"""Channel protocol contract: version, methods, health codes, validation, adapter descriptors (Rust cutover)."""
 from __future__ import annotations
 
 import json
@@ -20,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from lib.channels.model import CONTRACT as CHANNELS_CONTRACT
+from lib.channels._rust_bridge import call as _rust
 
 CONTRACT = json.loads((Path(__file__).resolve().parents[3]
                        / 'contracts/channel_protocol_v1.schema.json').read_text(encoding='utf-8'))
@@ -33,7 +20,6 @@ def _table(name: str) -> dict[str, Any]:
 
 PROTOCOL = CONTRACT['x-protocol']
 PROTOCOL_VERSION = int(PROTOCOL['version'])
-# The core's N and N-1 (x-protocol versionPolicy), newest first.
 SUPPORTED_VERSIONS = tuple(sorted((int(version) for version in PROTOCOL['supportedVersions']), reverse=True))
 METHODS = _table('x-methods')
 ERRORS = _table('x-errors')
@@ -45,7 +31,6 @@ EXTERNAL_IDS = CONTRACT['x-externalIds']
 LEGACY = CONTRACT['x-legacy']
 RECEIPT_STATUSES = tuple(_DEFS['ReceiptStatus']['enum'])
 RECEIPT_CODES = tuple(_DEFS['ReceiptCode']['enum'])
-# The optional additions of v1 the core announces at initialize (x-protocol features).
 CORE_FEATURES: tuple[str, ...] = tuple(name for name in PROTOCOL['features'] if name != 'description')
 
 
@@ -77,58 +62,23 @@ def validate(name: str, value: Any) -> Any:
 
 
 def negotiate_version(spoken: Iterable[int], offered: Iterable[int] = SUPPORTED_VERSIONS) -> int:
-    """The highest version both sides speak; refuses with ``unsupportedProtocolVersion`` otherwise."""
-    common = set(int(version) for version in spoken) & set(int(version) for version in offered)
-    if not common:
-        raise ProtocolError(ERRORS['unsupportedProtocolVersion'], 'No common channel protocol version',
-                            data={'supported': sorted(set(offered), reverse=True)})
-    return max(common)
+    return int(_rust('channels.contract.negotiate_version', {
+        'spoken': [int(v) for v in spoken],
+        'offered': [int(v) for v in offered],
+    })['version'])
 
 
 def health_entry(code: str) -> dict[str, str]:
-    """``state``, ``remedy``, ``retry``, ``legacyState`` and ``origin`` of a health code."""
-    return dict(HEALTH_CODES[code])
-
-
-def _pointer(document: dict[str, Any], pointer: str) -> Any:
-    value: Any = document
-    for part in pointer.lstrip('/').split('/'):
-        value = value[part.replace('~1', '/').replace('~0', '~')]
-    return value
-
-
-def _attachment_facts(name: str) -> dict[str, dict[str, Any]]:
-    """An attachment fact set (``x-dxAttachments``: suffix -> [kind, MIME], size bound) by kind."""
-    facts = CHANNELS_CONTRACT[name]
-    by_kind: dict[str, dict[str, Any]] = {}
-    for suffix, (kind, _mime) in sorted(facts['types'].items()):
-        by_kind.setdefault(kind, {'suffixes': [], 'sizeBelowBytes': int(facts['sizeBelowBytes'])})
-        by_kind[kind]['suffixes'].append(suffix)
-    return by_kind
-
-
-def _resolve(value: Any) -> Any:
-    if isinstance(value, dict):
-        if set(value) == {'$fact'}:
-            return _pointer(CHANNELS_CONTRACT, value['$fact'])
-        if set(value) == {'$attachmentFacts'}:
-            return _attachment_facts(value['$attachmentFacts'])
-        return {key: _resolve(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_resolve(item) for item in value]
-    return value
+    return _rust('channels.contract.health_entry', {'code': code})['entry']
 
 
 def adapter_descriptor(channel: str) -> dict[str, Any]:
-    """The target capability descriptor of an in-repository adapter, validated."""
-    adapters = _table('x-adapters')
-    if channel not in adapters:
-        raise KeyError(f'no in-repository adapter descriptor for {channel!r}')
-    return validate('CapabilityDescriptor', _resolve(adapters[channel]))
+    raw = _rust('channels.contract.adapter_descriptor', {'channel': channel})['descriptor']
+    return validate('CapabilityDescriptor', raw)
 
 
 def adapter_channels() -> tuple[str, ...]:
-    return tuple(_table('x-adapters'))
+    return tuple(_rust('channels.contract.adapter_channels', {})['channels'])
 
 
 __all__ = [

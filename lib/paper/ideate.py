@@ -53,6 +53,7 @@ from itertools import islice
 from typing import Callable, Optional
 
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 
 logger = get_logger(__name__)
 
@@ -125,127 +126,42 @@ _KIND_FALLBACK = 'methodology'
 # `all:` into near-unconstrained matching that just returns the most-cited
 # collaboration papers, so the novelty axis became a CONSTANT.
 
-#: Hard ceiling on a search query. Longer than this is prose, not search terms.
 _MAX_RETRIEVAL_QUERY_CHARS = 160
-#: How many terms the zero-LLM fallback extracts from the title.
 _FALLBACK_QUERY_TERMS = 8
-#: Stopwords the fallback drops — they carry no retrieval signal.
-_QUERY_STOPWORDS = frozenset((
-    'a', 'an', 'the', 'of', 'for', 'and', 'or', 'to', 'in', 'on', 'with', 'by',
-    'via', 'using', 'from', 'into', 'at', 'as', 'is', 'are', 'be', 'that',
-    'this', 'these', 'those', 'it', 'its', 'their', 'our', 'we', 'can', 'may',
-    'instead', 'based', 'towards', 'toward', 'novel', 'new', 'approach',
-))
-
-
-def sanitize_retrieval_query(raw, *, max_chars: int = _MAX_RETRIEVAL_QUERY_CHARS) -> str:
-    """Make any candidate query safe and useful to send to a search API.
-
-    Strips the characters that break arXiv's parser (an unescaped ``*`` in one
-    real mechanism caused HTTP 500 → zero neighbours → gate ② silently off),
-    collapses whitespace and truncates on a WORD boundary. Every path into
-    retrieval funnels through here — model-supplied and fallback alike — so
-    prose can never reach the wire regardless of which path produced it.
-    """
-    import re
-    txt = raw if isinstance(raw, str) else ''
-    # Drop everything that is punctuation/markup rather than a search term.
-    txt = re.sub(r'[*()\[\]{}"\'`,;:!?/\\|<>+=~^$#@&—–“”‘’]', ' ', txt)
-    txt = re.sub(r'[.](?!\d)', ' ', txt)          # keep 2502.09992, drop sentence dots
-    txt = re.sub(r'\s+', ' ', txt).strip()
-    if len(txt) <= max_chars:
-        return txt
-    cut = txt[:max_chars]
-    sp = cut.rfind(' ')
-    return (cut[:sp] if sp > 0 else cut).strip()
-
-
-def _fallback_retrieval_query(idea: dict) -> str:
-    """Zero-LLM query builder — the path that MUST work without model help.
-
-    The model is asked for a ``retrieval_query``, but 'the contract is in the
-    prompt' is not the same as 'the model obeyed it' (the `kind` bug proved
-    that), and ideas generated before the field existed have none at all. So
-    this derives terms from the TITLE (a noun phrase naming the mechanism —
-    exactly what a search needs) and never from the mechanism prose.
-    """
-    title = idea.get('title') if isinstance(idea.get('title'), str) else ''
-    words = sanitize_retrieval_query(title, max_chars=_MAX_RETRIEVAL_QUERY_CHARS).split()
-    terms = [w for w in words if w.lower() not in _QUERY_STOPWORDS]
-    return ' '.join((terms or words)[:_FALLBACK_QUERY_TERMS])
-
-
-def build_retrieval_query(idea: dict) -> tuple:
-    """Return ``(query, source)`` for one idea's neighbour retrieval.
-
-    ``source`` is ``'model'`` when the idea's own ``retrieval_query`` survived
-    sanitization, else ``'fallback'``. Both paths go through the SAME sanitizer,
-    so a model that ignores the contract and pastes a whole sentence is trimmed
-    rather than trusted.
-    """
-    supplied = sanitize_retrieval_query(idea.get('retrieval_query'))
-    # A model-supplied query must be terms, not a restated sentence; if it is
-    # implausible (empty or a single word) fall back to the title terms.
-    if supplied and len(supplied.split()) >= 2:
-        return supplied, 'model'
-    fb = _fallback_retrieval_query(idea)
-    return fb, 'fallback'
-
-
-# ── Fielded query: identity vs domain (owner ruling C) ─────────────────────
-#
-# Sanitizing the query fixed relevance (0/25 → 25/25 on-topic) but NOT
-# discrimination: two ideas whose titles share the domain words still got
-# byte-identical neighbour sets — `Predictive Delta Compression KV Cache` and
-# `Quantum-Inspired Entanglement KV Cache Compression` shared 5/5 papers,
-# because arXiv's `all:` is an unordered bag of words with no notion of which
-# terms name THIS idea and which merely place it in a field.
-#
-# The fix says what we actually mean, using syntax the API already has:
-#
-#     ti:"<identity terms>" AND all:"<domain terms>"
-#
-# Identity terms constrain the TITLE (so two different mechanisms diverge);
-# domain terms constrain the full text (so the search stays in the field and
-# does not drift to real quantum physics for a 'Quantum-Inspired' idea).
-#
-# The split is COMPUTED, not hand-tuned: within one batch of ideas, a term
-# carried by several ideas is domain background; a term unique to this idea is
-# its identity. That is a recomputable structural criterion over the batch, not
-# an invented weight.
-
-#: Share of a batch's ideas a term must appear in to count as domain
-#: background rather than one idea's identity.
 _DOMAIN_TERM_MIN_SHARE = 0.5
 
 
+def sanitize_retrieval_query(raw, *, max_chars: int = _MAX_RETRIEVAL_QUERY_CHARS) -> str:
+    """Make any candidate query safe and useful to send to a search API."""
+    return _rust_call(
+        'sanitize_retrieval_query',
+        {'raw': raw if isinstance(raw, str) else None, 'max_chars': int(max_chars)},
+    )
+
+
+def _fallback_retrieval_query(idea: dict) -> str:
+    """Zero-LLM query builder — derives terms from the title."""
+    return _rust_call(
+        'fallback_retrieval_query',
+        {'idea': sanitize_json(idea) if isinstance(idea, dict) else {}},
+    )
+
+
+def build_retrieval_query(idea: dict) -> tuple:
+    """Return ``(query, source)`` for one idea's neighbour retrieval."""
+    q, src = _rust_call(
+        'build_retrieval_query',
+        {'idea': sanitize_json(idea) if isinstance(idea, dict) else {}},
+    )
+    return q, src
+
+
 def split_identity_domain(queries) -> list:
-    """Split each query's terms into identity vs domain across a batch.
-
-    Args:
-        queries: the sanitized term-string of every idea in the batch.
-
-    Returns:
-        One ``{'identity': [...], 'domain': [...]}`` per input query. A term
-        carried by >= ``_DOMAIN_TERM_MIN_SHARE`` of the batch is domain; the
-        rest is that idea's identity. With a single idea there is nothing to
-        compare against, so everything is identity and the domain leg is empty
-        (the caller then degrades to a plain ``all:`` query).
-    """
-    from collections import Counter
-    toks = [[t for t in (q or '').split() if t] for q in queries]
-    n = len([t for t in toks if t])
-    if n <= 1:
-        return [{'identity': list(t), 'domain': []} for t in toks]
-    seen = Counter()
-    for t in toks:
-        seen.update({w.lower() for w in t})       # once per idea, not per occurrence
-    cut = max(2, int(n * _DOMAIN_TERM_MIN_SHARE))
-    out = []
-    for t in toks:
-        out.append({'identity': [w for w in t if seen[w.lower()] < cut],
-                    'domain': [w for w in t if seen[w.lower()] >= cut]})
-    return out
+    """Split each query's terms into identity vs domain across a batch."""
+    return _rust_call(
+        'split_identity_domain',
+        {'queries': [q if isinstance(q, str) else '' for q in queries]},
+    )
 
 
 def assemble_arxiv_query(identity, domain, *, tier: int = 1) -> tuple:
@@ -282,28 +198,17 @@ def assemble_arxiv_query(identity, domain, *, tier: int = 1) -> tuple:
 
 
 def _normalize_kind(raw) -> tuple:
-    """Coerce a free-form ``kind`` into the frozen enum.
+    """Coerce a free-form ``kind`` into the frozen enum."""
+    out, changed = _rust_call('normalize_kind', {'raw': sanitize_json(raw)})
+    return out, bool(changed)
 
-    Returns ``(kind, was_normalized)``. NEVER raises and never signals
-    invalidity — an unrecognized kind degrades to ``_KIND_FALLBACK`` so a
-    labelling slip can never kill an otherwise-valid idea (owner ruling: the
-    structural gate judges evidence, not formatting).
-    """
-    txt = (raw or '').strip().lower() if isinstance(raw, str) else ''
-    if txt in _KIND_SYNONYMS:
-        out = _KIND_SYNONYMS[txt]
-    else:
-        # tolerate decorated values like 'Methodology (novel mechanism)'
-        out = next((v for k, v in _KIND_SYNONYMS.items() if k in txt), _KIND_FALLBACK)
-    return out, out != raw
+
+_ORIG_NORMALIZE_KIND = _normalize_kind
 
 
 def ideate_lang_key(lang: str) -> str:
-    """Composite ``paper_reports.lang`` key for a persisted ideate pass.
-
-    ``ideate:<lang>`` — a separate row from survey/report/insight, mirroring the
-    established composite-key convention."""
-    return f'{_IDEATE_LANG_PREFIX}:{lang or "en"}'
+    """Composite ``paper_reports.lang`` key for a persisted ideate pass."""
+    return _rust_call('ideate_lang_key', {'lang': lang or ''})
 
 
 # ── id normalization (shared discipline) ───────────────────────────────────
@@ -363,36 +268,14 @@ def fetch_arxiv_title(arxiv_id):
 # ── Gate ①: zero-LLM structural gate ───────────────────────────────────────
 
 def _structural_gate(idea: dict, valid_gap_ids: set) -> Optional[str]:
-    """Return a rejection reason string if the idea fails the structural gate,
-    else None (passes).
-
-    Owner pin #2 — the load-bearing rule is ``linked_gap_id ∈ valid_gap_ids``:
-    an idea must attach to a real, library-verified open gap from R2. An idea
-    that invents its own problem is invalid (that is where A+B stitching hides).
-    All checks are pure — no LLM, no network — so this runs first and free.
-
-    This gate judges EVIDENCE, never formatting: it asks "does this idea solve a
-    verified gap, is it falsifiable, does it name concrete prior art". ``kind``
-    is deliberately NOT a rejection reason — it selects the R5/R6 template and
-    is normalized by :func:`_normalize_kind` instead (a real run once lost 6/6
-    ideas to `invalid kind: 'Methodology'` before the expensive gates ran).
-    """
-    if not isinstance(idea, dict):
-        return 'not a dict'
-    for f in _REQUIRED_FIELDS:
-        v = idea.get(f)
-        if not (isinstance(v, str) and v.strip()):
-            return f'missing/empty required field: {f}'
-    gid = (idea.get('linked_gap_id') or '').strip()
-    if gid not in valid_gap_ids:
-        return (f'linked_gap_id {gid!r} does not match any library-verified '
-                f'open_gap (invented problem — no evidence it solves a real gap)')
-    # Substantive novelty is judged against the forced retrieved-neighbour set
-    # below. Requiring the generator to hand-copy an arXiv id here was a
-    # formatting gate: a potentially useful analysis idea died before evidence
-    # retrieval and the LLM judge ran. The claim remains required/non-empty;
-    # positive prior-art evidence decides whether it is actually novel.
-    return None
+    """Return a rejection reason string if the idea fails the structural gate, else None."""
+    return _rust_call(
+        'structural_gate',
+        {
+            'idea': sanitize_json(idea),
+            'valid_gap_ids': sorted(str(x) for x in (valid_gap_ids or ())),
+        },
+    )
 
 
 # ── Gate ②: forced-neighbor-retrieval novelty prior set ────────────────────
@@ -562,77 +445,38 @@ def _parse_llm_json(content):
 
 
 def _coerce_score(v):
-    """Clamp a rubric score to an int in [1,5]; None on garbage (mirrors insight)."""
-    try:
-        n = int(round(float(v)))
-    except (TypeError, ValueError) as _e:
-        logger.debug('coerce score: unexpected type/unparseable (%s)', _e)
-        return None
-    return max(1, min(5, n))
+    """Clamp a rubric score to an int in [1,5]; None on garbage."""
+    return _rust_call('coerce_score', {'value': sanitize_json(v)})
 
 
 def _judge_system_prompt(lang: str) -> str:
     """Stable rubric prefix shared by every per-idea judge in one run."""
-    zh = (lang or 'en').startswith('zh')
-    if zh:
-        head = (
-            '你是一位严格的审稿人,正在判定一个研究 idea 是否真正新颖,还是「A+B 缝合」。\n'
-            '**新颖性只能相对下面【检索到的近邻集合】判定,不许用 idea 自报的 prior_art 糊弄。**\n'
-            '尤其要对比 idea 的 core_mechanism 与近邻里【最接近的那一篇】:差异是\n'
-            '**机理级(mechanism-level,新的原理/机制)还是参数级(parameter-level,换数据集/\n'
-            '换 backbone/两个已有模块拼接)**?parameter-level 增量的 novelty 轴最高只能给 2。\n')
-        axes = ('四轴打分(1-5 整数):novelty(相对检索近邻的新颖度)、falsifiability(预测可否证伪)、'
-                'mechanism_depth(是否解释了为什么而非只描述做什么)、value(若成立是否真解决 linked gap)。')
-        fmt = ('只返回一个 JSON:{"mechanism_delta":"mechanism-level|parameter-level",'
-               '"closest_neighbor":"arxiv_id","scores":{"novelty":n,"falsifiability":n,'
-               '"mechanism_depth":n,"value":n},"justifications":{轴:一句话},"verdict":"一句话"}')
-    else:
-        head = (
-            'You are a strict reviewer judging whether a research idea is genuinely novel '
-            'or an "A+B stitch".\n'
-            '**Judge novelty ONLY against the RETRIEVED NEIGHBORS below — do NOT let the '
-            "idea's self-reported prior_art off the hook.**\n"
-            "Compare the idea's core_mechanism against the CLOSEST retrieved paper: is the "
-            'delta **mechanism-level (a new principle/mechanism) or parameter-level (new '
-            'dataset / new backbone / two existing modules glued together)**? A '
-            'parameter-level delta caps the novelty axis at 2.\n')
-        axes = ('Score four axes (integers 1-5): novelty (vs retrieved neighbors), '
-                'falsifiability, mechanism_depth (explains WHY not just WHAT), value '
-                '(does it truly solve the linked gap).')
-        fmt = ('Return ONLY one JSON: {"mechanism_delta":"mechanism-level|parameter-level",'
-               '"closest_neighbor":"arxiv_id","scores":{"novelty":n,"falsifiability":n,'
-               '"mechanism_depth":n,"value":n},"justifications":{axis:one-line},"verdict":"one-line"}')
-    return f'{head}\n{axes}\n\n{fmt}'
+    return _rust_call('judge_system_prompt', {'lang': lang or 'en'})
 
 
 def _judge_evidence_prompt(idea: dict, prior_set: dict, gap: dict) -> str:
     """Dynamic evidence packet; no rubric policy is repeated in this block."""
-    neigh_lines = []
-    for row in prior_set.get('retrieved', []):
-        neigh_lines.append(
-            f"- arXiv:{row['arxiv_id']}  {row['title']}\n    {row['summary']}")
-    neighbors = '\n'.join(neigh_lines) or '(retrieval returned nothing)'
-    gap_txt = _compact_gaps({'open_gaps': [gap]}) if gap else '(no linked gap)'
-    idea_txt = (f"title: {idea.get('title')}\nkind: {idea.get('kind')}\n"
-                f"corpus_anchor_id: {idea.get('corpus_anchor_id')}\n"
-                f"corpus_delta: {idea.get('corpus_delta')}\n"
-                f"failure_cause: {idea.get('failure_cause')}\n"
-                f"new_invariant: {idea.get('new_invariant')}\n"
-                f"intervention_level: {idea.get('intervention_level')}\n"
-                f"core_mechanism: {idea.get('core_mechanism')}\n"
-                f"novelty_claim: {idea.get('novelty_claim')}\n"
-                f"falsifiable_prediction: {idea.get('falsifiable_prediction')}\n"
-                f"why_not_AB: {idea.get('why_not_AB')}")
-    return (f'## LINKED GAP\n{gap_txt}\n\n## RETRIEVED NEIGHBORS '
-            f'(the ONLY novelty basis)\n{neighbors}\n\n## IDEA\n{idea_txt}')
+    return _rust_call(
+        'judge_evidence_prompt',
+        {
+            'idea': sanitize_json(idea),
+            'prior_set': sanitize_json(prior_set),
+            'gap': sanitize_json(gap) if gap else None,
+        },
+    )
 
 
 def _judge_messages(idea: dict, prior_set: dict, gap: dict, lang: str) -> list:
     """Put immutable policy before per-idea evidence for prompt-cache reuse."""
-    return [
-        {'role': 'system', 'content': _judge_system_prompt(lang)},
-        {'role': 'user', 'content': _judge_evidence_prompt(idea, prior_set, gap)},
-    ]
+    return _rust_call(
+        'judge_messages',
+        {
+            'idea': sanitize_json(idea),
+            'prior_set': sanitize_json(prior_set),
+            'gap': sanitize_json(gap) if gap else None,
+            'lang': lang or 'en',
+        },
+    )
 
 
 def _score_idea(idea: dict, prior_set: dict, gap: dict, lang: str, *,
@@ -692,34 +536,14 @@ def _score_idea(idea: dict, prior_set: dict, gap: dict, lang: str, *,
         logger.warning('[Paper:Ideate] unparseable judge reply for %.50s', idea.get('title'))
         return None
 
-    raw = parsed.get('scores') if isinstance(parsed.get('scores'), dict) else {}
-    scores = {}
-    for axis in RUBRIC_AXES:
-        s = _coerce_score(raw.get(axis))
-        if s is not None:
-            scores[axis] = s
-    if not scores:
+    scored = _rust_call('score_judge_parsed', {'parsed': sanitize_json(parsed)})
+    if not scored:
         logger.warning('[Paper:Ideate] no valid axis scores for %.50s', idea.get('title'))
         return None
-
-    delta = (parsed.get('mechanism_delta') or '').strip().lower()
-    novelty_capped = False
-    if delta == 'parameter-level' and scores.get('novelty', 0) > 2:
-        # Deterministic cap — do not let a parameter-level stitch score high novelty.
-        scores['novelty'] = 2
-        novelty_capped = True
+    if scored.get('novelty_capped'):
         logger.info('[Paper:Ideate] novelty capped to 2 (parameter-level delta) for %.50s',
                     idea.get('title'))
-
-    overall = round(sum(scores.values()) / len(scores), 2)
-    justifs = parsed.get('justifications') if isinstance(parsed.get('justifications'), dict) else {}
-    return {
-        'scores': scores, 'overall': overall, 'mechanism_delta': delta,
-        'closest_neighbor': _norm_id(parsed.get('closest_neighbor')),
-        'justifications': {k: str(v) for k, v in justifs.items()},
-        'verdict': (parsed.get('verdict') or '').strip(),
-        'novelty_capped': novelty_capped,
-    }
+    return scored
 
 
 # ── Grounding ──────────────────────────────────────────────────────────────
@@ -946,173 +770,66 @@ def _generate_raw_ideas(direction, open_gaps, reader_context, lang, *,
 
 def _compact_gaps(open_gaps: dict) -> str:
     """Compact the open_gaps map to just the fields the generator needs."""
-    import json
-    gaps = []
-    for g in (open_gaps or {}).get('open_gaps', []):
-        if isinstance(g, dict) and g.get('id'):
-            gaps.append({'id': g['id'], 'gap': g.get('gap', ''),
-                         'why_open': g.get('why_open', ''),
-                         'kind_hint': g.get('kind_hint', ''),
-                         'evidence': list(g.get('evidence') or []),
-                         **{key: g[key] for key in (
-                             'low_confidence', 'confidence', 'evidence_confidence',
-                             'evidence_tiers', 'library_evidence_count',
-                             'grounded_evidence_count', 'counterevidence',
-                             'counter_evidence', 'failure_cause') if key in g}})
-    return json.dumps({'open_gaps': gaps}, ensure_ascii=False)
+    return _rust_call('compact_gaps', {'open_gaps': sanitize_json(open_gaps or {})})
 
 
 def _excluded_corpus_ids(open_gaps: dict) -> set:
     """Explicit survey exclusions are inspiration, never direct novelty evidence."""
-    rows = open_gaps.get('excluded_corpus_ids', []) or []
-    rows = list(rows) + list(open_gaps.get('excluded_papers', []) or [])
-    return {_norm_id(row.get('arxiv_id') if isinstance(row, dict) else row)
-            for row in rows} - {''}
+    return set(_rust_call(
+        'excluded_corpus_ids',
+        {'open_gaps': sanitize_json(open_gaps or {})},
+    ))
+
+
+def _prepare_raw_for_repair(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _prepare_raw_for_repair(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_prepare_raw_for_repair(v) for v in value]
+    return type(value).__name__
 
 
 def _repair_candidate(raw, open_gaps: dict) -> dict:
-    """One bounded metadata pass. No fuzzy IDs or inferred semantic gap links.
-
-    An absent anchor may be recovered only from a unique explicit citation in
-    the candidate's corpus_delta that is already verified gap evidence. A wrong
-    explicit anchor is never overwritten just because a gap has one paper.
-    """
-    import copy
-    import json
-    import re
-
-    def bounded(value, depth=0):
-        if isinstance(value, str):
-            return value[:4000]
-        if depth >= 3:
-            return '[nested value omitted]'
-        if isinstance(value, dict):
-            return {str(k)[:120]: bounded(v, depth + 1)
-                    for k, v in list(value.items())[:40]
-                    if k not in {'original_candidate', 'candidate_audit', 'repair_records'}}
-        if isinstance(value, (list, tuple)):
-            return [bounded(v, depth + 1) for v in value[:24]]
-        return value if value is None or isinstance(value, (bool, int, float)) else str(type(value).__name__)
-
-    original = bounded(raw)
-    digest = hashlib.sha256(json.dumps(
-        original, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()[:20]
-    idea = copy.deepcopy(original) if isinstance(original, dict) else {'raw_candidate': original}
-    idea['candidate_id'] = 'idea_' + digest
-    idea['original_candidate'] = original
-    records = []
-
-    def change(field, value, reason):
-        before = idea.get(field)
-        if before != value:
-            records.append({'field': field, 'before': before, 'after': value,
-                            'reason': reason})
-            idea[field] = value
-
-    if isinstance(raw, dict):
-        kind, changed = _normalize_kind(idea.get('kind'))
-        change('kind', kind, 'template metadata normalization')
-        if changed:
-            idea['kind_normalized'] = True
-        gid = idea.get('linked_gap_id')
-        if isinstance(gid, str):
-            # Case-only repair is safe only if exactly one declared ID matches.
-            matches = [g['id'] for g in open_gaps.get('open_gaps', [])
-                       if isinstance(g, dict) and isinstance(g.get('id'), str)
-                       and g['id'].strip().casefold() == gid.strip().casefold()]
-            if len(matches) == 1:
-                change('linked_gap_id', matches[0], 'unique exact ID formatting match')
-        gap = _gap_by_id(open_gaps, idea.get('linked_gap_id')) or {}
-        evidence = {_norm_id(a) for a in gap.get('evidence', [])} - {''}
-        anchor = idea.get('corpus_anchor_id')
-        if isinstance(anchor, str) and anchor.strip():
-            normalized = _norm_id(anchor)
-            if normalized in evidence:
-                change('corpus_anchor_id', normalized, 'verified anchor ID normalization')
-        elif not anchor:
-            citations = {_norm_id(a) for a in re.findall(
-                r'(?<![\w.])\d{4}\.\d{4,5}(?:v\d+)?(?!\d)',
-                str(idea.get('corpus_delta') or ''))}
-            if len(citations) == 1 and citations <= evidence:
-                change('corpus_anchor_id', next(iter(citations)),
-                       'unique explicit corpus_delta citation verified in linked gap')
-    idea['repair_records'] = records
+    """One bounded metadata pass. No fuzzy IDs or inferred semantic gap links."""
+    idea = _rust_call(
+        'repair_candidate',
+        {
+            'raw': _prepare_raw_for_repair(raw),
+            'open_gaps': sanitize_json(open_gaps or {}),
+        },
+    )
+    if _normalize_kind is not _ORIG_NORMALIZE_KIND and isinstance(raw, dict):
+        orig_kind = raw.get('kind')
+        new_kind, changed = _normalize_kind(orig_kind)
+        idea['kind'] = new_kind
+        if not changed:
+            idea.pop('kind_normalized', None)
+            idea['repair_records'] = [
+                rec for rec in (idea.get('repair_records') or [])
+                if rec.get('field') != 'kind'
+            ]
     return idea
 
 
 def _valid_gap_ids(open_gaps: dict) -> set:
     """The set of real open_gap ids an idea may link to (gate ① basis)."""
-    ids = set()
-    for g in (open_gaps or {}).get('open_gaps', []):
-        if isinstance(g, dict) and (g.get('id') or '').strip():
-            ids.add(g['id'].strip())
-    return ids
+    return set(_rust_call('valid_gap_ids', {'open_gaps': sanitize_json(open_gaps or {})}))
 
 
 def _gap_by_id(open_gaps: dict, gid: str) -> Optional[dict]:
-    for g in (open_gaps or {}).get('open_gaps', []):
-        if isinstance(g, dict) and g.get('id') == gid:
-            return g
-    return None
+    return _rust_call(
+        'gap_by_id',
+        {'open_gaps': sanitize_json(open_gaps or {}), 'gid': gid or ''},
+    )
 
 
 def _ideate_system_prompt(lang: str, n_ideas: int) -> str:
-    zh = (lang or 'en').startswith('zh')
-    if zh:
-        return (
-            f'你是一位有品位的资深研究员,正在为一个方向提出 {n_ideas} 个**真正新颖**的研究 idea。\n'
-            '铁律:每个 idea 必须 `linked_gap_id` 指向给定 open_gaps 里的一个真实 id —— '
-            '**不许凭空发明问题**。core_mechanism 要讲清「为什么 work」的机理,不是操作步骤;'
-            'why_not_AB 要正面回答「为什么这不是两个已有件的拼接」;novelty_claim 有证据时引用具体 arxiv_id。'
-            '先做一轮静默淘汰：凡是可概括成「已有指标/监测器/损失/模块 + 新场景」的候选都替换掉。'
-            '方法类 idea 必须从 gap 的 failure_cause 出发，提出一个能主动改变系统因果动力学的'
-            'new_invariant；优先改变 representation/objective/architecture/algorithm/protocol，'
-            '不能只在失败后检测、切换阈值或包一层防御。若含反应式组件，必须说明它如何改变状态转移，'
-            '而不是只报警。多个 idea 要来自不同的因果机制族，不是同一指标的改写。'
-            '每个 idea 还必须从 linked gap 的 evidence 中选一个 `corpus_anchor_id`，并用 '
-            '`corpus_delta` 说明对该论文真实机制改了哪一处；库外近邻只能辅助查新，不能替代语料锚点。'
-            '字段值不要带 "N/A"/"不适用" 之类的占位前缀；某字段对该 idea 确实不适用时，'
-            '直接给空字符串 ""。'
-            f'只返回 JSON:{{"ideas":[{{...}} × {n_ideas}]}},每个 idea 含 title/kind/linked_gap_id/'
-            'corpus_anchor_id/corpus_delta/failure_cause/new_invariant/intervention_level/'
-            'core_mechanism/novelty_claim/'
-            'prior_art/falsifiable_prediction/why_not_AB。'
-            f'**kind 只能是 {" 或 ".join(_VALID_KINDS)} 两个值之一**'
-            '(提出新方法/新机制写 methodology；做度量/实证分析写 analysis)，'
-            '可参考对应 open_gap 的 kind_hint。'
-            '另必须给 `retrieval_query`：3-8 个用于检索相似论文的**术语**（空格分隔，'
-            '不要标点/星号/整句）—— 它会被直接送进论文搜索 API，整段描述会使检索失效。')
-    return (
-        f'You are a tasteful senior researcher proposing {n_ideas} GENUINELY NOVEL ideas '
-        'for a direction.\n'
-        'Iron rule: every idea MUST set linked_gap_id to a real id from the given open_gaps '
-        '— do NOT invent your own problem. core_mechanism must explain WHY it works (a '
-        'mechanism, not steps); why_not_AB must directly answer why this is not two existing '
-        'pieces glued; novelty_claim should cite a concrete arxiv_id where evidence supports it. '
-        'First run a silent rejection pass: replace any candidate that can be summarized as '
-        '"an existing metric, monitor, loss, or module applied to a new setting". A methodology '
-        'idea must start from the gap\'s failure_cause and introduce a new_invariant that '
-        'proactively changes the system\'s causal dynamics. Prefer interventions at the '
-        'representation, objective, architecture, algorithm, or protocol level; a detector, '
-        'threshold switch, or defensive wrapper is insufficient unless you explain how it '
-        'changes the state transition rather than merely raising an alarm. Ideas must span '
-        'different causal mechanism families, not paraphrases of one diagnostic signal. '
-        'Every idea must also choose a `corpus_anchor_id` from its linked gap\'s evidence '
-        'and use `corpus_delta` to state exactly what changes in that paper\'s actual '
-        'mechanism. External neighbours help novelty checking but cannot replace this '
-        'in-corpus mechanism anchor. Never prefix a field value with "N/A" or a similar '
-        'placeholder; if a field genuinely does not apply to an idea, return an empty '
-        'string "". '
-        f'Return ONLY JSON: {{"ideas":[{{...}} × {n_ideas}]}}, each idea with title/kind/'
-        'linked_gap_id/corpus_anchor_id/corpus_delta/failure_cause/new_invariant/'
-        'intervention_level/core_mechanism/'
-        'novelty_claim/prior_art/falsifiable_prediction/why_not_AB. '
-        f'**kind MUST be exactly one of: {" | ".join(_VALID_KINDS)}** '
-        '(a new method/mechanism is "methodology"; a measurement or empirical study is '
-        '"analysis") — follow the linked open_gap\'s kind_hint when unsure. '
-        'Also give `retrieval_query`: 3-8 space-separated TERMS for finding similar '
-        'papers (no punctuation, no asterisks, no full sentences) — it goes straight '
-        'into a paper-search API, and a prose paragraph makes the search useless.')
+    return _rust_call(
+        'ideate_system_prompt',
+        {'lang': lang or 'en', 'n_ideas': int(n_ideas)},
+    )
 
 
 # ── Public entry ───────────────────────────────────────────────────────────

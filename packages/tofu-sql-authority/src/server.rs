@@ -14,43 +14,144 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::backend::Backend;
-use crate::control::{CONVERSATION_WATCH_OPERATION, WORKER_WATCH_OPERATION};
-use crate::error::StorageError;
+use crate::control::{WorkerControl, CONVERSATION_WATCH_OPERATION, WORKER_WATCH_OPERATION};
+use crate::error::{OpResult, StorageError};
 use crate::json;
+use crate::logical_outbox::LogicalOutboxPipeline;
+use crate::native_checkpoint::NativeCheckpointService;
 use crate::ops::{self, Kind};
+use crate::pg_backend::PgBackend;
+use crate::session::Session;
 
 pub const PROTOCOL_VERSION: &str = "storage.v1";
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(3600);
-/// `tofu_db.generated_checkpoint_control.OPERATIONS`.
-const NATIVE_CHECKPOINT_OPERATIONS: &[&str] = &[
-    "begin",
-    "complete",
-    "create",
-    "finish",
-    "forget",
-    "frontier",
-    "goal_claim",
-    "goal_handoff",
-    "handoff",
-    "invoice",
-    "load",
-    "pending",
-    "recover",
-    "release",
-    "seal",
-];
+
+pub enum AuthorityBackend {
+    Sqlite(Arc<Backend>),
+    Postgres(Arc<PgBackend>),
+}
+
+impl AuthorityBackend {
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            AuthorityBackend::Sqlite(_) => "sqlite",
+            AuthorityBackend::Postgres(_) => "postgres",
+        }
+    }
+
+    pub fn rpc_capacity(&self) -> i64 {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.config.rpc_capacity,
+            AuthorityBackend::Postgres(b) => b.config.rpc_capacity,
+        }
+    }
+
+    pub fn worker_control(&self) -> &WorkerControl {
+        match self {
+            AuthorityBackend::Sqlite(b) => &b.worker_control,
+            AuthorityBackend::Postgres(b) => &b.worker_control,
+        }
+    }
+
+    pub fn logical_outbox(&self) -> Option<&Arc<LogicalOutboxPipeline>> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.logical_outbox.get(),
+            AuthorityBackend::Postgres(_) => None,
+        }
+    }
+
+    pub fn health(&self) -> Value {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.health(),
+            AuthorityBackend::Postgres(b) => b.health(),
+        }
+    }
+
+    pub fn metrics(&self) -> Value {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.metrics(),
+            AuthorityBackend::Postgres(b) => b.metrics(),
+        }
+    }
+
+    pub fn integrity_check(&self, deadline: Instant) -> Result<Value, StorageError> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.integrity_check(deadline),
+            AuthorityBackend::Postgres(b) => b.integrity_check(deadline),
+        }
+    }
+
+    pub fn backup(&self, deadline: Instant) -> Result<Value, StorageError> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.backup(deadline),
+            AuthorityBackend::Postgres(b) => b.backup(deadline),
+        }
+    }
+
+    pub fn baseline(&self, deadline: Instant) -> Result<Value, StorageError> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.baseline(deadline),
+            AuthorityBackend::Postgres(b) => b.baseline(deadline),
+        }
+    }
+
+    pub fn query(
+        &self,
+        operation_name: &str,
+        operation: impl Fn(&Session<'_>) -> OpResult<Value>,
+        deadline: Instant,
+    ) -> Result<Value, StorageError> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.query(operation, deadline),
+            AuthorityBackend::Postgres(b) => b.query(operation_name, operation, deadline),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn command(
+        &self,
+        operation_name: &str,
+        payload_digest: &str,
+        command_id: Option<&str>,
+        operation: &dyn Fn(&Session<'_>) -> OpResult<Value>,
+        deadline: Instant,
+        receipt_required: bool,
+        transaction_timeout_s: Option<f64>,
+    ) -> Result<Value, StorageError> {
+        match self {
+            AuthorityBackend::Sqlite(b) => b.command(
+                operation_name,
+                payload_digest,
+                command_id,
+                operation,
+                deadline,
+                receipt_required,
+                transaction_timeout_s,
+            ),
+            AuthorityBackend::Postgres(b) => b.command(
+                operation_name,
+                payload_digest,
+                command_id,
+                operation,
+                deadline,
+                receipt_required,
+                transaction_timeout_s,
+            ),
+        }
+    }
+}
 
 pub struct Server {
-    pub backend: Arc<Backend>,
+    pub backend: AuthorityBackend,
     token: String,
     read_only_preview: bool,
-    native_checkpoint_runtime_id: String,
+    pub native_checkpoint: Option<NativeCheckpointService>,
     active: AtomicU64,
     peak_active: AtomicU64,
     rejected: AtomicU64,
@@ -156,11 +257,26 @@ fn failure_response(request_id: &str, mut error: StorageError) -> Value {
 
 impl Server {
     pub fn new(backend: Arc<Backend>, token: String, read_only_preview: bool) -> Arc<Self> {
+        let native_config = backend.config.native_checkpoint.clone();
+        let native_checkpoint = NativeCheckpointService::new(Arc::clone(&backend), native_config, read_only_preview);
         Arc::new(Self {
-            backend,
+            backend: AuthorityBackend::Sqlite(backend),
             token,
             read_only_preview,
-            native_checkpoint_runtime_id: uuid::Uuid::new_v4().to_string(),
+            native_checkpoint: Some(native_checkpoint),
+            active: AtomicU64::new(0),
+            peak_active: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    pub fn new_postgres(backend: Arc<PgBackend>, token: String, read_only_preview: bool) -> Arc<Self> {
+        Arc::new(Self {
+            backend: AuthorityBackend::Postgres(backend),
+            token,
+            read_only_preview,
+            native_checkpoint: None,
             active: AtomicU64::new(0),
             peak_active: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -191,6 +307,9 @@ impl Server {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        if let Some(nc) = &self.native_checkpoint {
+            nc.close();
+        }
     }
 
     fn handle(&self, mut stream: TcpStream) {
@@ -234,7 +353,7 @@ impl Server {
             let mut response = response;
             response["keep_alive"] = json!({
                 "idle_timeout_ms": FRAME_TIMEOUT.as_millis() as i64,
-                "idle_reuse_connections": self.backend.config.rpc_capacity,
+                "idle_reuse_connections": self.backend.rpc_capacity(),
             });
             response
         } else {
@@ -302,7 +421,7 @@ impl Server {
             if kind != "query" || request.get("command_id").is_some_and(|value| !value.is_null()) {
                 return Err(StorageError::protocol("Worker watch requires a query without a receipt"));
             }
-            let control = &self.backend.worker_control;
+            let control = self.backend.worker_control();
             let channel =
                 if operation == CONVERSATION_WATCH_OPERATION { &control.conversations } else { &control.workers };
             return channel.watch(&payload_value, deadline);
@@ -311,12 +430,18 @@ impl Server {
             if request.get("command_id").is_some_and(|value| !value.is_null()) {
                 return Err(StorageError::protocol("Native checkpoint controls cannot use command receipts"));
             }
-            return self.native_checkpoint(&kind, &operation, &payload_value);
+            let Some(nc) = &self.native_checkpoint else {
+                return Err(StorageError::new(
+                    "database_unsupported",
+                    "Native checkpoint controls require the SQLite backend",
+                ));
+            };
+            return nc.dispatch(&kind, &operation, &payload_value, deadline);
         }
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
                 let mut health = self.backend.health();
-                if let Some(pipeline) = self.backend.logical_outbox.get() {
+                if let Some(pipeline) = self.backend.logical_outbox() {
                     health["logical_outbox"] = pipeline.status();
                     if !pipeline.health_ready() {
                         health["ready"] = Value::Bool(false);
@@ -329,7 +454,7 @@ impl Server {
                 metrics["rpc"] = json!({
                     "active": self.active.load(Ordering::SeqCst),
                     "capacity": 0,
-                    "backlog_hint": self.backend.config.rpc_capacity,
+                    "backlog_hint": self.backend.rpc_capacity(),
                     "peak_active": self.peak_active.load(Ordering::SeqCst),
                     "waiting": 0,
                     "rejected": self.rejected.load(Ordering::SeqCst),
@@ -343,7 +468,7 @@ impl Server {
                     "idle_trim_duration_ns_total": 0,
                     "idle_trim_last_duration_ns": 0,
                 });
-                if let Some(pipeline) = self.backend.logical_outbox.get() {
+                if let Some(pipeline) = self.backend.logical_outbox() {
                     metrics["logical_outbox"] = pipeline.status();
                 }
                 metrics["process"] = process_metrics();
@@ -379,7 +504,7 @@ impl Server {
             }
         };
         if kind == "query" {
-            return self.backend.query(execute, deadline);
+            return self.backend.query(&operation, execute, deadline);
         }
         let digest = hex::encode(Sha256::digest(json::canonical_json(&json!({
             "operation": operation,
@@ -413,7 +538,7 @@ impl Server {
             return Err(StorageError::protocol("A valid command_id is required"));
         }
         let captured_record_bytes = std::cell::Cell::new(None);
-        let pipeline = self.backend.logical_outbox.get();
+        let pipeline = self.backend.logical_outbox();
         let with_outbox = |session: &crate::session::Session<'_>| {
             if !pipeline.is_some_and(|pipeline| pipeline.capture_enabled()) {
                 return execute(session);
@@ -471,46 +596,5 @@ impl Server {
         }
         let _ = Kind::Query;
         Err(StorageError::protocol("Unknown storage operation"))
-    }
-
-    /// `NativeCheckpointService.dispatch` with no configured controller: the
-    /// capability is advertised as unavailable and control is unsupported.
-    fn native_checkpoint(&self, kind: &str, operation: &str, payload: &Value) -> Result<Value, StorageError> {
-        // `_owner`: a positive 64-bit owner; no configuration pins one here.
-        let owner_ok =
-            matches!(payload.get("owner_user_id"), Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0));
-        if !owner_ok {
-            return Err(StorageError::new("database_forbidden", "native checkpoint owner differs"));
-        }
-        let payload = payload.as_object().expect("owner proved an object");
-        const MAXIMUM_RESPONSE: i64 = MAX_FRAME_BYTES as i64 - 4096;
-        if operation == "native_checkpoint.capabilities" {
-            if kind != "query" || payload.len() != 1 || !payload.contains_key("owner_user_id") {
-                return Err(StorageError::protocol("invalid checkpoint capability admission"));
-            }
-            let mut result = Map::new();
-            result.insert("format".into(), Value::String("tofu.native-checkpoint-transport/v1".into()));
-            result.insert("available".into(), Value::Bool(false));
-            result.insert("runtime_id".into(), Value::String(self.native_checkpoint_runtime_id.clone()));
-            result.insert("maximum_response_bytes".into(), Value::from(MAXIMUM_RESPONSE));
-            return Ok(Value::Object(result));
-        }
-        let keys: std::collections::BTreeSet<&str> = payload.keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<&str> =
-            ["owner_user_id", "format", "runtime_id", "operation", "payload", "response_bytes"].into_iter().collect();
-        let response_bytes_ok = matches!(&payload.get("response_bytes"), Some(Value::Number(n))
-            if n.as_i64().is_some_and(|v| 0 < v && v <= MAXIMUM_RESPONSE));
-        if operation != "native_checkpoint.control"
-            || kind != "command"
-            || keys != expected
-            || payload["format"] != Value::String("tofu.native-checkpoint-transport/v1".into())
-            || payload["runtime_id"] != Value::String(self.native_checkpoint_runtime_id.clone())
-            || !payload["operation"].as_str().is_some_and(|name| NATIVE_CHECKPOINT_OPERATIONS.contains(&name))
-            || !payload["payload"].is_object()
-            || !response_bytes_ok
-        {
-            return Err(StorageError::protocol("invalid or stale checkpoint control admission"));
-        }
-        Err(StorageError::new("database_unsupported", "selected authority lacks durable native checkpoint control"))
     }
 }

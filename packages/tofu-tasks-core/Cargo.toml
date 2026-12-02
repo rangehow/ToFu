@@ -1,0 +1,33 @@
+[package]
+name = "tofu-tasks-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust core task domain engine (system prompt, turn trace, request inspector, snapshot delta, wire fingerprint, model config/replay, policies/modes, delivery/events, execution/rounds, runtime/workspace, lifecycle/delivery) and JSONL CLI daemon for Tofu (Phase 5)"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_tasks_core"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-tasks-core-cli"
+path = "src/bin/tofu_tasks_core_cli.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

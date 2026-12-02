@@ -4,6 +4,7 @@ Handlers for listing, reading, creating, closing tabs and navigating.
 Each handler receives an explicit :class:`BrowserToolRuntime` authority.
 """
 
+from lib.browser import _rust_bridge
 from lib.browser.network_evidence import redact_url
 from lib.log import get_logger
 from lib.tools.result_envelope import typed_tool_error
@@ -44,12 +45,7 @@ def _handle_list_tabs(fn_args, runtime):
                 'Do not infer that there are no tabs from this failed read.'),
         ).to_envelope_text()
     if isinstance(result, list):
-        # Unknown rows cannot prove domain authority and must not be echoed or
-        # misrepresented as an empty tab list.
-        if any(not isinstance(t, dict) or not isinstance(t.get('id'), int)
-               or isinstance(t.get('id'), bool)
-               or not isinstance(t.get('url'), str)
-               or not isinstance(t.get('title', ''), str) for t in result):
+        if not _rust_bridge.call('handlers_validate_tab_list_shape', {'result': result}, sanitize=True):
             return _invalid_tab_list()
         from lib.browser.presentation import BrowserPresentation, page_display_allowed
         presentation = BrowserPresentation(runtime.owner_user_id)
@@ -61,14 +57,18 @@ def _handle_list_tabs(fn_args, runtime):
             ).to_envelope_text()
         visible, withheld, policy_errors = [], 0, 0
         for t in result:
-            # Empty URLs and unprovable rows are withheld independently; one
-            # pending tab must not hide every other valid tab.
-            allowed = bool(t['url']) and page_display_allowed(
-                runtime.owner_user_id, t['url'])
+            allowed = bool(t['url']) and page_display_allowed(runtime.owner_user_id, t['url'])
             if allowed is None:
                 policy_errors += 1
             if allowed:
-                visible.append(t)
+                visible.append({
+                    'id': t['id'],
+                    'active': bool(t.get('active')),
+                    'automation': bool(t.get('automation')),
+                    'isClient': bool(t.get('isClient')),
+                    'title': presentation.text(t.get('title', '(no title)')),
+                    'url': presentation.url(t['url']),
+                })
             else:
                 withheld += 1
         if policy_errors and not visible:
@@ -77,52 +77,19 @@ def _handle_list_tabs(fn_args, runtime):
                 message='Tab access policy could not be verified; details withheld.',
                 next_action='Retry after the browser access policy is available.',
             ).to_envelope_text()
-        if not result:
-            header = 'Open tabs (0 total):\n'
-        elif withheld:
-            header = f'Open tabs ({len(visible)} shown, {withheld} withheld):\n'
-        else:
-            header = f'Open tabs ({len(visible)} total):\n'
-        lines = [header]
-        for t in visible:
-            active_mark = ' * (active)' if t.get('active') else ''
-            automation_mark = (' [automation tab — implicit actions land here]'
-                               if t.get('automation') else '')
-            client_mark = (' [Tofu client — never navigated]'
-                           if t.get('isClient') else '')
-            # Authorization and work-tab selection above use the original;
-            # the displayed URL is never a navigation credential.
-            raw_url = t['url']
-            url = presentation.url(raw_url)
-            title = presentation.text(t.get('title', '(no title)'))
-            lines.append(
-                f'  Tab {t["id"]}: {title}{active_mark}{automation_mark}{client_mark}')
-            lines.append(f'    URL: {url}')
-        # Seed only from the already-filtered result. Re-querying through the
-        # resolver would both waste a bridge round and could remember a tab
-        # whose domain was removed by the owner-scoped read policy above.
-        # Only automation tabs are eligible: the tab the owner is looking at
-        # (the Tofu chat, their reading, their form) must never become the
-        # implicit action target of a later tab_id-less call. Those tabs stay
-        # addressable by passing their id explicitly.
-        from lib.browser._resolve import remember_work_tab
-        selected = next((t for t in visible
-                         if t.get('automation') and not t.get('isClient')
-                         and t.get('id') is not None), None)
-        if selected is not None:
-            remember_work_tab(runtime.route_key, selected['id'])
-        return '\n'.join(lines)
+        formatted = _rust_bridge.call('handlers_format_tab_list', {
+            'visible': visible, 'total_raw': len(result), 'withheld': withheld,
+        })
+        if formatted.get('selected_work_tab') is not None:
+            from lib.browser._resolve import remember_work_tab
+            remember_work_tab(runtime.route_key, formatted['selected_work_tab'])
+        return str(formatted['text'])
     return _invalid_tab_list()
 
 
 def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000,
                         owner_user_id=None):
-    """Format only errors/elements; page content belongs to collect_content.
-
-    The legacy keyword signature remains for callers, but network_text is
-    deliberately ignored: this formatter has no owner-scoped acceptance context.
-    Callers must authorize the result URL before displaying element metadata.
-    """
+    """Format only errors/elements; page content belongs to collect_content."""
     try:
         budget = max(0, min(int(max_chars), 50_000))
     except (TypeError, ValueError, OverflowError):
@@ -146,20 +113,20 @@ def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000,
         if isinstance(elements, list):
             title = bounded_string(result.get('title'))
             url = (presentation.url(result.get('url')) if presentation
-                   else redact_url(result.get('url')))
-            url = url[:budget]
-            output = (f'Tab: {title}\nURL: {url}\n'
-                      f'Found {len(elements)} element(s):\n')[:budget]
-            for i, element in enumerate(elements[:budget]):
-                if len(output) >= budget:
-                    break
-                if not isinstance(element, dict):
-                    continue
-                text = bounded_string(element.get('text'), 2000).strip()
-                if text:
-                    tag = bounded_string(element.get('tag'), 80) or '?'
-                    output += f'\n[{i+1}] <{tag}> {text}'[:budget - len(output)]
-            return output
+                   else redact_url(result.get('url')))[:budget]
+            projected_els = []
+            for el in elements[:budget]:
+                if isinstance(el, dict):
+                    projected_els.append({
+                        'tag': bounded_string(el.get('tag'), 80) or '?',
+                        'text': bounded_string(el.get('text'), 2000),
+                    })
+                else:
+                    projected_els.append(None)
+            return str(_rust_bridge.call('handlers_format_render_read_elements', {
+                'title': title, 'url': url, 'elements': projected_els,
+                'budget': budget, 'total_count': len(elements),
+            }, sanitize=True))
     return 'Error: browser page content requires unified content collection'[:budget]
 
 

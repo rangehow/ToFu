@@ -40,11 +40,7 @@ fn current_python_cost_numeric_components_match_exactly() {
             fixture_tokens(&case["tokens"]),
             "normalized case {index}: {case}"
         );
-        let actual = compute(
-            normalized,
-            fixture_price(&case["price"]),
-        )
-        .unwrap();
+        let actual = compute(normalized, fixture_price(&case["price"])).unwrap();
         let actual = actual
             .map(|cost| cost.numeric_projection())
             .unwrap_or(Value::Null);

@@ -52,6 +52,7 @@ __all__ = [
     'pin_egress_agent',
     'route_request',
     'egress_http',
+    'service_relay_request',
 ]
 
 #: Exact-match egress whitelist (§7.1). NO suffix matching —
@@ -177,6 +178,10 @@ def _check_target(url: str, target: str, loopback_port: int) -> None:
             raise EgressUnavailable(
                 f'loopback relay target not allowed: {url!r} '
                 f'(declared adapter port {loopback_port})')
+    elif target == 'node_service':
+        parsed = urlparse(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            raise EgressUnavailable(f'invalid node_service target URL: {url!r}')
     elif not host_allowed(url):
         raise EgressUnavailable(
             f'egress host not in whitelist: {urlparse(url).hostname or url!r}')
@@ -895,3 +900,69 @@ def egress_http(url: str, *, method: str = 'POST', headers: dict = None,
         )
     raise EgressUnavailable(
         f'all egress candidates failed (last: {last_err})')
+
+
+def service_relay_request(
+    owner_id: int | str,
+    consumer_node_id: str,
+    target: str,
+    url: str,
+    *,
+    method: str = 'GET',
+    headers: dict | None = None,
+    body: bytes = b'',
+    protocol: str = 'https',
+    task_id: str | None = None,
+    task_scope: str | None = None,
+    data_classification: str = 'public',
+    requires_source_egress: bool = False,
+    target_class: str = 'node_service',
+    timeout: float = 30,
+) -> tuple[EgressResponse, dict]:
+    """Dispatch an authorized single-hop Service Relay through Rust Resource Fabric.
+
+    Consults Rust `tofu-fabric network-place` for bidirectional authorization
+    (`P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task`) and never bypasses
+    policy, auth or data-residency refusals.
+    """
+    from lib.desktop import fabric
+
+    user_id = _required_owner_scope(owner_id)
+    built = fabric.project_owner_inventory(user_id)
+    inventory = built['inventory']
+    request_payload: dict = {
+        'consumer_node_id': str(consumer_node_id),
+        'home_id': 'home',
+        'target': str(target),
+        'protocol': str(protocol),
+        'configured_proxy_available': False,
+        'data_classification': str(data_classification),
+        'requires_source_egress': bool(requires_source_egress),
+    }
+    if task_id:
+        request_payload['task_id'] = str(task_id)
+    if task_scope:
+        request_payload['task_scope'] = str(task_scope)
+    try:
+        decision = fabric.network_place(inventory, request_payload)
+    except fabric.FabricError as exc:
+        raise EgressUnavailable(str(exc), reason=exc.code) from exc
+
+    provider_node = str(decision['provider_node_id'])
+    mode = str(decision['mode'])
+    if mode in ('service_relay', 'task_scoped_egress', 'network_gateway'):
+        response = egress_http(
+            url,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            user_id=user_id,
+            agent_id=provider_node,
+            target=target_class,
+        )
+        return response, decision
+    raise EgressUnavailable(
+        f'network placement returned local mode {mode!r}; caller should connect directly',
+        reason='direct_preferred',
+    )

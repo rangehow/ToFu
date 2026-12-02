@@ -179,7 +179,7 @@ fn json_object_text(row: &Map<String, Value>, key: &str, maximum: usize) -> OpRe
 }
 
 /// `_safe_stored_name(row)`.
-fn safe_stored_name(row: &Map<String, Value>) -> OpResult<String> {
+pub(crate) fn safe_stored_name(row: &Map<String, Value>) -> OpResult<String> {
     let value = nested_text(row, "stored_name", 512, None)?;
     if value.contains('/') || value.contains('\\') || value == "." || value == ".." {
         return Err(protocol_error("Invalid knowledge stored_name"));
@@ -407,10 +407,17 @@ fn validated_document(payload: &Payload) -> OpResult<Document> {
 fn value_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(value) => value.to_string(),
         SqlValue::Real(value) => python_float_repr(*value),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
     }
 }
 
@@ -846,7 +853,12 @@ fn knowledge_document_patch(session: &Session<'_>, payload: &Payload) -> OpResul
     knowledge_document_metadata(session, payload)
 }
 
-fn knowledge_document_find_digest(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn validate_document(payload: &Payload) -> OpResult<()> {
+    validated_document(payload)?;
+    Ok(())
+}
+
+pub(crate) fn knowledge_document_find_digest(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let digest = required_text(payload, "sha256", 64)?.to_lowercase();
     if !is_sha256(&digest) {
         return Err(protocol_error("Invalid knowledge document sha256"));
@@ -857,7 +869,7 @@ fn knowledge_document_find_digest(session: &Session<'_>, payload: &Payload) -> O
     Ok(optional(row.map(|row| document_metadata(&row)).transpose()?))
 }
 
-fn knowledge_document_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn knowledge_document_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     let document = validated_document(payload)?;
     session.lock_key("knowledge.digest", &format!("{user_id}:{}", document.sha256));

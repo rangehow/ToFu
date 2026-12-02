@@ -25,23 +25,29 @@ and the judge are different models, checked at intake.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import hashlib
+import itertools
 import json
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
 from lib.log import get_logger
 from lib.production.stages import Stage
 from lib.production.workflows import AgentToolWorkflow, WorkflowNode, run_workflow
+from lib.research import _rust_bridge as _rb
 
-from .rules import (lint_text, numbers_in, outline_guidance, reported_numbers, rules_for, stated_numbers,
-                    strip_latex_arguments)
+from .rules import (_read_data_json, latex_syntax_errors, lint_text, numbers_in, outline_guidance,
+                    reported_numbers, rules_for, stated_numbers, strip_latex_arguments)
 from .types import document_type
 
 logger = get_logger(__name__)
+_MODEL_LOG_LOCK = threading.Lock()
+_REPLY_SEQ = itertools.count(1)
 
 __all__ = ['run_document_pipeline', 'STAGE_NAMES', 'BRIEF_FILE', 'DOSSIER_FILE']
 
@@ -166,11 +172,12 @@ def _persist(ctx: dict, name: str, artifact: dict, *, markdown: str = '') -> dic
 def _record_model(ctx: dict, role: str, label: str, requested: str, reported: str) -> None:
     """Append who wrote what to ``artifacts/models.json`` (one row per call)."""
     path = Path(ctx['workdir']) / 'artifacts' / 'models.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
-    rows.append({'stage_call': label, 'role': role, 'requested': requested or 'routing default',
-                 'reported': reported or 'unreported', 'at': time.time()})
-    path.write_text(json.dumps(rows, indent=2), encoding='utf-8')
+    with _MODEL_LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
+        rows.append({'stage_call': label, 'role': role, 'requested': requested or 'routing default',
+                     'reported': reported or 'unreported', 'at': time.time()})
+        path.write_text(json.dumps(rows, indent=2), encoding='utf-8')
 
 
 def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
@@ -202,7 +209,8 @@ def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
     replies = Path(ctx['workdir']) / 'artifacts' / 'model-replies'
     replies.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime('%Y%m%dT%H%M%S')
-    (replies / f'{stamp}-{label.replace(":", "-")}-{role}.txt').write_text(
+    seq = next(_REPLY_SEQ)
+    (replies / f'{stamp}-{seq:04d}-{label.replace(":", "-")}-{role}.txt').write_text(
         content or '', encoding='utf-8')
     if not (content or '').strip():
         reason = (usage or {}).get('finish_reason') if isinstance(usage, dict) else None
@@ -213,20 +221,18 @@ def _chat(ctx: dict, role: str, messages: list, label: str) -> str:
     return content
 
 
+_FENCED_JSON_RE = re.compile(r'```(?:json)?\s*([\[{].*?[\]}])\s*```', re.DOTALL | re.IGNORECASE)
+_INVALID_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
+
+
 def _json_reply(content: str):
-    match = re.search(r'[\[{].*[\]}]', content or '', re.DOTALL)
-    if not match:
-        raise ValueError('model reply has no JSON')
-    return json.loads(match.group(0))
-
-
-_LATEX_BLOCK_RE = re.compile(r'<latex(?:\s+id="([^"]+)")?>\s*(.*?)\s*</latex>',
-                             re.DOTALL)
+    """Extract a JSON object or array from a model reply."""
+    return _rb.call('longform_json_reply', {'content': content or ''})
 
 
 def _latex_blocks(content: str) -> list[tuple[str, str]]:
-    return [(block_id or '', body) for block_id, body
-            in _LATEX_BLOCK_RE.findall(content or '')]
+    rows = _rb.call('longform_latex_blocks', {'content': content or ''})
+    return [(a, b) for a, b in rows]
 
 
 def _feedback(ctx: dict, stage: str) -> str:
@@ -260,8 +266,7 @@ def _strengths(ctx: dict) -> dict:
 
 def _source_paths(fact: dict) -> list[str]:
     """A fact's local source files: ``source.path`` is one path or a list."""
-    path = (fact.get('source') or {}).get('path')
-    return [str(item) for item in (path if isinstance(path, list) else [path] if path else [])]
+    return _rb.call('longform_source_paths', {'fact': fact}, sanitize=True)
 
 
 def _source_text(paper_dir: Path, fact: dict) -> str:
@@ -273,69 +278,17 @@ def _source_text(paper_dir: Path, fact: dict) -> str:
 
 def _cited_lines(fact: dict, rel: str) -> tuple[int, int] | None:
     """``source.lines`` for ``rel``: ``"a-b"``, ``[a, b]`` or ``{path: ...}``."""
-    lines = (fact.get('source') or {}).get('lines')
-    if isinstance(lines, dict):
-        lines = lines.get(rel)
-    if isinstance(lines, str):
-        match = re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+))?\s*', lines)
-        lines = [int(match.group(1)), int(match.group(2) or match.group(1))] if match else None
-    if isinstance(lines, list) and len(lines) == 2 and all(isinstance(n, int) for n in lines):
-        return lines[0], lines[1]
-    return None
-
-
-def _json_leaves(value, path: str = ''):
-    if isinstance(value, dict):
-        for key, item in value.items():
-            yield from _json_leaves(item, f'{path}.{key}' if path else str(key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _json_leaves(item, f'{path}[{index}]')
-    else:
-        yield path, value
+    res = _rb.call('longform_cited_lines', {'fact': fact, 'rel': rel}, sanitize=True)
+    return (int(res[0]), int(res[1])) if res is not None else None
 
 
 def _source_excerpt(paper_dir: Path, fact: dict) -> str:
-    """The cited span of each source file, never the whole file.
-
-    The span is ``source.lines`` when given; otherwise the lines (JSON: the
-    leaves, with their key paths) holding the numbers the fact states, its
-    reported decimals and percentages first. A CSV/TSV keeps its header.
-    """
-    text = fact.get('text', '')
-    wanted = reported_numbers(text) or stated_numbers(text)
-    parts = []
-    for rel in _source_paths(fact):
-        path = paper_dir / rel
-        if not path.is_file() or path.suffix not in _TEXT_SOURCE_SUFFIXES:
-            continue
-        content = path.read_text(encoding='utf-8', errors='replace')
-        lines = content.splitlines()
-        span = _cited_lines(fact, rel)
-        rows = []
-        if span:
-            rows = [f'L{n}: {line}' for n, line in enumerate(lines, 1) if span[0] <= n <= span[1]]
-        elif path.suffix in ('.json', '.jsonl'):
-            documents = [(0, content)] if path.suffix == '.json' else list(enumerate(lines, 1))
-            for line_no, document in documents:
-                try:
-                    parsed = json.loads(document) if document.strip() else None
-                except ValueError:
-                    rows += [f'L{line_no}: {document}'] if numbers_in(document) & wanted else []
-                    continue
-                prefix = f'L{line_no} ' if line_no else ''
-                rows += [f'{prefix}{key} = {json.dumps(value, ensure_ascii=False)}'
-                         for key, value in _json_leaves(parsed)
-                         if not isinstance(value, (dict, list))
-                         and numbers_in(json.dumps(value)) & wanted]
-        else:
-            rows = [f'L{n}: {line}' for n, line in enumerate(lines, 1)
-                    if numbers_in(line) & wanted
-                    or (n == 1 and path.suffix in ('.csv', '.tsv'))]
-        parts.append(f'{rel}:\n' + '\n'.join(rows) if rows else
-                     f'{rel}: no cited span (the fact states no number found in this file '
-                     'and names no source.lines)')
-    return '\n'.join(parts)
+    """The cited span of each source file, never the whole file."""
+    return str(_rb.call(
+        'longform_source_excerpt',
+        {'paper_dir': str(paper_dir), 'fact': fact},
+        sanitize=True,
+    ))
 
 
 def _owner_directives(owner_user_id) -> dict:
@@ -488,10 +441,12 @@ def _gate_intake(ctx: dict, art: dict) -> list:
         if draft['pdf'] and not (Path(ctx['paper_dir']) / draft['pdf']).is_file():
             errors.append(f'previous version {draft["pdf"]!r} not found')
     else:
-        previous = Path(ctx['paper_dir']) / str(brief.get('previous_pdf') or '')
-        if not brief.get('previous_pdf') or not previous.is_file():
-            errors.append(f'previous version {brief.get("previous_pdf")!r} not found; '
-                          'the blind A/B needs it')
+        prev_spec = str(brief.get('previous_pdf') or '')
+        if prev_spec != 'initial_draft':
+            previous = Path(ctx['paper_dir']) / prev_spec
+            if not prev_spec or not previous.is_file():
+                errors.append(f'previous version {brief.get("previous_pdf")!r} not found; '
+                              'the blind A/B needs it')
     if doc_type.needs_venue and kit.get('refused'):
         return errors + [f'paper brief field {field!r} is missing' for field in _PAPER_FIELDS
                          if not brief.get(field)] + [f'paper.official-template: '
@@ -523,53 +478,16 @@ def _gate_intake(ctx: dict, art: dict) -> list:
 
 
 def _brief_schema_errors(ctx: dict, brief: dict, kit: dict, draft: dict | None) -> list:
-    errors = []
-    unknown = sorted(set(brief) - set(_BRIEF_FIELDS) - set(_PAPER_FIELDS) - set(_BRIEF_OPTIONAL))
-    if unknown:
-        errors.append(f'brief fields {unknown} are not part of the brief schema '
-                      '(docs/DOCUMENT_PIPELINE.md, "Brief fields") and would be ignored; '
-                      'remove them or use a documented field')
-    role = brief.get('role', 'revise')
-    if role not in _ROLES:
-        errors.append(f'brief role {role!r} must be one of {list(_ROLES)}')
-    if role in _COPY_EDIT_ROLES and not draft:
-        errors.append(f'role={role} copy-edits an existing draft; name it with draft.main '
-                      '(or --draft)')
-    source = brief.get('source')
-    if source:
-        paper_dir = Path(ctx['paper_dir'])
-        if not draft:
-            errors.append('brief source names the draft under revision; set draft.main too')
-        elif (paper_dir / str(source)).resolve() != (paper_dir / draft['main']).resolve():
-            errors.append(f'brief source {source!r} is not the draft main file '
-                          f'{draft["main"]!r} of this paper directory')
-    return errors
+    return _rb.call(
+        'longform_brief_schema_errors',
+        {'paper_dir': str(ctx['paper_dir']), 'brief': brief, 'draft': draft},
+        sanitize=True,
+    )
 
 
 def _freshness_errors(kit: dict) -> list:
     """The venue's live pages must still say what the pinned edition records."""
-    report = kit.get('freshness') or {}
-    if report.get('verdict') == 'current':
-        return []
-    if not report:
-        return ['paper.template-freshness: the pinned edition was not re-checked against '
-                'the venue\'s pages']
-    archive, head = report.get('archive') or {}, report.get('upstream_head') or {}
-    changes = [f'archive sha256 now {archive["now"]}'] if archive.get('changed') else []
-    changes += [f'{row["rule"]}: quoted text no longer on {row["url"]}'
-                for row in report.get('rules') or [] if row.get('present') is False]
-    changes += [f'a newer edition page answers: {row["url"]}'
-                for row in report.get('newer') or [] if row.get('answers')]
-    if head.get('changed'):
-        changes.append(f'upstream branch moved to {head["now"]}')
-    errors = [f'{row["rule"]}: {row["url"]}: {row["error"]}'
-              for row in report.get('rules') or [] if row.get('error')]
-    errors += [item for item in (archive.get('error'), head.get('error')) if item]
-    what = ('the venue changed its template or rules since pinning: ' + '; '.join(changes)
-            if report.get('verdict') == 'changed' else
-            'could not verify the pinned edition is current: ' + '; '.join(errors))
-    return [f'paper.template-freshness: {report.get("conference")}: {what}. Re-pin by '
-            'docs/DOCUMENT_PIPELINE.md, "Updating a venue template".']
+    return _rb.call('longform_freshness_errors', {'kit': kit}, sanitize=True)
 
 
 # ── dossier ─────────────────────────────────────────────────────────────────
@@ -651,69 +569,16 @@ def _run_dossier(ctx: dict) -> dict:
 
 
 def _gate_dossier(ctx: dict, art: dict) -> list:
-    paper_dir = Path(ctx['paper_dir'])
-    errors = []
-    ids = [fact.get('id') for fact in art['facts']]
-    if len(ids) != len(set(ids)) or not all(ids):
-        errors.append('fact ids must be present and unique')
-    for fact in art['facts']:
-        source = fact.get('source') or {}
-        if fact.get('status') not in _FACT_STATUSES:
-            errors.append(f'fact {fact.get("id")}: status must be one of {_FACT_STATUSES}')
-        if not (source.get('path') or source.get('url') or source.get('owner')):
-            errors.append(f'dossier.sourced: fact {fact.get("id")} names no source')
-        for rel in _source_paths(fact):
-            if not (paper_dir / rel).is_file():
-                errors.append(f'dossier.sourced: fact {fact.get("id")} source '
-                              f'{rel!r} does not exist')
-        if fact.get('status') == 'confirmed' and not source.get('owner'):
-            errors.append(f'fact {fact.get("id")}: confirmed facts name the owner '
-                          'statement that confirmed them')
-    for fact_id, missing in art['number_gaps'].items():
-        errors.append(f'dossier.sourced: fact {fact_id} states {missing}, which its '
-                      'source file does not contain')
-    known = set(ids)
-    for figure in ([] if _draft_mode(ctx) else art['figures']):
-        if not str(figure.get('label', '')).startswith('fig:'):
-            errors.append(f'figure {figure.get("file")!r} needs a fig: label')
-        if not figure.get('caption'):
-            errors.append(f'figure {figure.get("label")} has no caption')
-        if not (paper_dir / str(figure.get('file') or '')).is_file():
-            errors.append(f'figure file {figure.get("file")!r} does not exist')
-        stray = [ref for ref in figure.get('supports') or [] if ref not in known]
-        if stray:
-            errors.append(f'figure {figure.get("label")} supports unknown facts {stray}')
-    if ctx['brief']['type'] == 'resume':
-        accepted_first = sum(
-            1 for fact in art['facts'] if fact.get('kind') == 'publication'
-            and fact.get('venue_status') in ('accepted', 'published')
-            and fact.get('author_role') in ('first', 'co-first'))
-        for fact in art['facts']:
-            if fact.get('kind') == 'publication' and fact.get('venue_status') not in (
-                    'accepted', 'published', 'preprint', 'under_review'):
-                errors.append(f'resume.accepted-first-author: publication '
-                              f'{fact.get("id")} needs venue_status')
-            if fact.get('counts') == 'first_author_accepted' and \
-                    fact.get('value') != accepted_first:
-                errors.append(f'resume.accepted-first-author: fact {fact.get("id")} '
-                              f'counts {fact.get("value")} first-author papers; only '
-                              f'{accepted_first} are accepted')
-    if ctx['brief']['type'] == 'paper' and art.get('appendix') is not None:
-        from . import appendix as appendix_contract
-        plan = art['appendix']
-        if not isinstance(plan, dict):
-            errors.append(f'paper.appendix-evidence: {appendix_contract.PLAN_FILE} '
-                          'must be a JSON object')
-        elif plan.get('_error'):
-            errors.append(f'paper.appendix-evidence: {plan["_error"]}')
-        else:
-            errors += [f'paper.appendix-evidence: {item}'
-                       for item in appendix_contract.plan_errors(plan, paper_dir)]
-            if (plan.get('sections') or []) and not _draft_mode(ctx):
-                errors.append('paper.appendix-evidence: appendix sections need an '
-                              'existing draft (brief.draft); fresh mode writes only '
-                              'the fixed body sections')
-    return errors
+    return _rb.call(
+        'longform_gate_dossier_core',
+        {
+            'paper_dir': str(ctx['paper_dir']),
+            'brief_type': str(ctx['brief']['type']),
+            'draft_mode': _draft_mode(ctx),
+            'art': art,
+        },
+        sanitize=True,
+    )
 
 
 # ── evidence audit ──────────────────────────────────────────────────────────
@@ -869,66 +734,48 @@ def _run_evidence(ctx: dict) -> dict:
 def _gate_evidence(ctx: dict, art: dict) -> list:
     if not art.get('applies'):
         return []
-    errors = []
-    claims = {fact['id'] for fact in _usable_facts(ctx)
-              if fact.get('kind') in ('claim', 'contribution')}
-    seen = {row['claim_id'] for row in art['rows']}
-    if claims - seen:
-        errors.append(f'evidence rows missing for claims {sorted(claims - seen)}')
-    for row in art['rows']:
-        if row['strength'] not in _STRENGTHS:
-            errors.append(f'claim {row["claim_id"]}: strength {row["strength"]!r} '
-                          f'is not one of {_STRENGTHS}')
-        if not row['evidence'] and row['strength'] != 'none':
-            errors.append(f'claim {row["claim_id"]} cites no evidence but is rated '
-                          f'{row["strength"]}')
-    if _draft_mode(ctx):
-        views = [_normalized(strip_latex_arguments(text)) for text in
-                 (_reading(ctx, _draft_text(ctx)), _draft_text(ctx))]
-        draft_rows = [row for row in art['rows'] if row.get('source') == 'draft']
-        if not draft_rows:
-            errors.append('no claim was extracted from the existing draft')
-        for row in draft_rows:
-            quote = _normalized(strip_latex_arguments(row['claim']))
-            if not quote or not any(quote in view for view in views):
-                errors.append(f'claim {row["claim_id"]} is not a verbatim quote of the draft: '
-                              f'{row["claim"][:120]!r}')
-    requested = {req['claim_id'] for req in art['requests']}
-    gaps = {row['claim_id'] for row in art['rows'] if row['strength'] in ('weak', 'none')}
-    if gaps - requested:
-        errors.append(f'gaps without experiment requests: {sorted(gaps - requested)}')
-    if any(not req['to'] for req in art['requests']):
-        errors.append('experiment requests must be addressed to the project lead')
-    if not any(row['strength'] in _SUPPORTED for row in art['rows']):
-        errors.append('paper.solid-experiments: no claim is supported by its '
-                      'evidence; the experiment requests must be answered first')
+    usable_claim_ids = [
+        fact['id'] for fact in _usable_facts(ctx)
+        if fact.get('kind') in ('claim', 'contribution')
+    ]
+    draft_views = (
+        [_reading(ctx, _draft_text(ctx)), _draft_text(ctx)]
+        if _draft_mode(ctx) else []
+    )
+    errors = _rb.call(
+        'longform_gate_evidence_core',
+        {
+            'usable_claim_ids': usable_claim_ids,
+            'draft_mode': _draft_mode(ctx),
+            'draft_views': draft_views,
+            'art': art,
+        },
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'evidence', errors)
 
 
-# ── novelty positioning ─────────────────────────────────────────────────────
+def _record_authors_list(record: dict) -> list[str]:
+    return _rb.call('longform_record_authors_list', {'record': record}, sanitize=True)
+
+
+def _canonical_bib_key(record: dict | None, used: set[str], fallback_cid: str) -> str:
+    """Author-year-word BibTeX key so reviewers never see synthetic ``relatedc1`` keys."""
+    key = str(_rb.call(
+        'longform_canonical_bib_key',
+        {'record': record, 'used': list(used), 'fallback_cid': fallback_cid},
+        sanitize=True,
+    ))
+    used.add(key)
+    return key
+
 
 def _bib_entry(key: str, record: dict) -> str:
-    authors = record.get('authors') or []
-    if isinstance(authors, list):
-        authors = ' and '.join(str(a.get('name') if isinstance(a, dict) else a)
-                               for a in authors) or 'Anonymous'
-    fields = {'title': '{' + str(record.get('title') or '').replace('{', '').replace('}', '') + '}',
-              'author': str(authors), 'year': str(record.get('year') or '')}
-    if record.get('arxiv_id'):
-        fields['journal'] = f'arXiv preprint arXiv:{record["arxiv_id"]}'
-    elif record.get('venue'):
-        fields['journal'] = str(record['venue'])
-    body = ',\n'.join(f'  {name} = {{{value}}}' for name, value in fields.items() if value)
-    return f'@article{{{key},\n{body}\n}}\n'
+    return str(_rb.call('longform_bib_entry', {'key': key, 'record': record}, sanitize=True))
 
 
 def _record_year(record: dict) -> int | None:
-    from lib.research.literature import bibliometrics
-    year = bibliometrics(record).get('year')
-    if year is None:
-        match = re.search(r'(20\d\d)', str(record.get('published') or record.get('date') or ''))
-        year = int(match.group(1)) if match else None
-    return year
+    return _rb.call('longform_record_year', {'record': record}, sanitize=True)
 
 
 def _run_novelty(ctx: dict) -> dict:
@@ -958,9 +805,12 @@ def _run_novelty(ctx: dict) -> dict:
                       for row in (ctx['artifacts'].get('evidence') or {}).get('rows') or []
                       if row.get('source') == 'draft']
     digest = [{'cid': c['cid'], 'title': c.get('title'), 'year': c['year'],
-               'venue': c.get('venue') or '', 'abstract': c.get('abstract') or ''}
+               'authors': _record_authors_list(c)[:4],
+               'venue': c.get('venue') or '',
+               'abstract': str(c.get('abstract') or c.get('summary') or '').strip()[:1200]}
               for c in candidates]
     rows = []
+    used_keys = set((ctx['artifacts'].get('dossier') or {}).get('bib_keys') or ())
     if candidates:
         prompt = (
             'You position a paper against the closest recent work. From the '
@@ -979,12 +829,14 @@ def _run_novelty(ctx: dict) -> dict:
         by_cid = {c['cid']: c for c in candidates}
         for row in reply if isinstance(reply, list) else []:
             record = by_cid.get(row.get('cid'))
+            bib_key = _canonical_bib_key(record, used_keys, str(row.get('cid') or ''))
             rows.append({**row, 'title': (record or {}).get('title'),
+                         'authors': _record_authors_list(record or {})[:4],
                          'year': (record or {}).get('year'),
                          'url': (record or {}).get('url') or (
                              f'https://arxiv.org/abs/{record["arxiv_id"]}'
                              if record and record.get('arxiv_id') else ''),
-                         'bib_key': f'related{row.get("cid")}'})
+                         'bib_key': bib_key})
     bib = ''.join(_bib_entry(row['bib_key'], by_cid[row['cid']])
                   for row in rows if row.get('cid') in {c['cid'] for c in candidates})
     artifact = {'applies': True, 'queries': statuses, 'candidates': digest,
@@ -1000,84 +852,34 @@ def _run_novelty(ctx: dict) -> dict:
 def _gate_novelty(ctx: dict, art: dict) -> list:
     if not art.get('applies'):
         return []
-    errors = []
-    answered = any(source.get('status') == 'available'
-                   for query in art['queries'] for source in query['sources'])
-    if not answered:
-        errors.append('paper.novelty: no literature source answered the search')
-    if not art['rows']:
-        errors.append('paper.novelty: no 2025-2026 work was positioned; the delta '
-                      'against closest work is unclear')
-    known = {c['cid'] for c in art['candidates']}
-    strengths = _strengths(ctx)
-    for row in art['rows']:
-        if row.get('cid') not in known:
-            errors.append(f'positioning row {row.get("cid")!r} is not a retrieved work')
-            continue
-        if not str(row.get('what_they_do') or '').strip() or \
-                not str(row.get('what_we_add') or '').strip():
-            errors.append(f'paper.novelty: {row["title"]!r} lacks what they do / what we add')
-        if row.get('delta_clear') is not True:
-            errors.append(f'paper.novelty: the delta against {row["title"]!r} is unclear')
-        backed = [ref for ref in row.get('evidence') or []
-                  if strengths.get(ref) in _SUPPORTED]
-        if not backed:
-            errors.append(f'paper.novelty: the delta against {row["title"]!r} cites no '
-                          'supported contribution')
+    errors = _rb.call(
+        'longform_gate_novelty_core',
+        {'strengths': _strengths(ctx), 'art': art},
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'novelty', errors)
 
 
-# ── outline ─────────────────────────────────────────────────────────────────
-
 def _writer_context(ctx: dict) -> str:
-    brief = ctx['brief']
-    doc_type = ctx['doc_type']
-    strengths = _strengths(ctx)
-    facts = []
-    for fact in _usable_facts(ctx):
-        row = {key: fact.get(key) for key in ('id', 'kind', 'text') if fact.get(key)}
-        if fact['id'] in strengths:
-            row['evidence_strength'] = strengths[fact['id']]
-        facts.append(row)
-    rules = rules_for(doc_type.name)
     directives = ((ctx['artifacts'].get('intake') or {}).get('owner_directives') or {}).get('items') or []
     novelty = ctx['artifacts'].get('novelty') or {}
-    parts = [
-        f'Document type: {doc_type.name}. Title: {brief["title"]}.',
-        f'Audience: {brief["audience"]}. Goal: {brief["goal"]}. Voice: {brief["voice"]}. '
-        f'Language: {brief["lang"]}. Page limit: {_page_limit(ctx)} body pages.',
-        'Rules (all mandatory):\n' + '\n'.join(
-            f'- [{rule.id}] {rule.text}' for rule in rules if rule.kind != 'checklist'),
-        outline_guidance(doc_type.name),
-        'Write only claims whose evidence_strength is strong or moderate as results; '
-        'never state a weak or unsupported claim.',
-        'Write for the venue reader: never mention these instructions, the facts list, '
-        'fact ids, sources, the project lead or requested experiments, and add no '
-        'LaTeX comments. Gaps belong in Limitations as scientific limitations.',
-        'Facts (the only facts you may use; every decimal or percentage you write '
-        'must come from here' + (' or from the existing draft' if _draft_mode(ctx) else '')
-        + '):\n' + json.dumps(facts, ensure_ascii=False),
-    ]
-    parts = [part for part in parts if part]
-    if directives:
-        parts.append('Owner directives:\n' + '\n'.join(f'- {line}' for line in directives))
-    figures = _art(ctx, 'dossier')['figures']
-    if figures:
-        parts.append('Figures (placed by the pipeline; reference them with '
-                     '\\ref{<label>}):\n' + json.dumps(
-                         [{k: f.get(k) for k in ('label', 'caption', 'supports')}
-                          for f in figures], ensure_ascii=False))
-    if novelty.get('rows'):
-        parts.append('Positioning against closest work'
-                     + (' (context only; add no new citation)' if _draft_mode(ctx)
-                        else ' (cite with \\citep{bib_key})') + ':\n'
-                     + json.dumps([{k: row.get(k) for k in (
-                         'bib_key', 'title', 'year', 'what_they_do', 'what_we_add')}
-                         for row in novelty['rows']], ensure_ascii=False))
-    keys = _bib_keys(ctx)
-    if keys:
-        parts.append('Bibliography keys available for \\citep/\\citet: ' + ', '.join(keys))
-    return '\n\n'.join(parts)
+    return str(_rb.call(
+        'longform_writer_context',
+        {
+            'doc_type_name': ctx['doc_type'].name,
+            'brief': ctx['brief'],
+            'page_limit': _page_limit(ctx),
+            'draft_mode': _draft_mode(ctx),
+            'usable_facts': _usable_facts(ctx),
+            'strengths': _strengths(ctx),
+            'data_rules': _read_data_json(),
+            'directives': list(directives),
+            'figures': _art(ctx, 'dossier')['figures'],
+            'novelty_rows': list(novelty.get('rows') or []),
+            'bib_keys': _bib_keys(ctx),
+        },
+        sanitize=True,
+    ))
 
 
 def _bib_keys(ctx: dict) -> list[str]:
@@ -1115,77 +917,50 @@ def _run_outline(ctx: dict) -> dict:
         return _run_outline_existing(ctx)
     doc_type = ctx['doc_type']
     sections = ', '.join(f'{sid} ("{title}")' for sid, title in doc_type.sections)
+    extra = (
+        ' Give each quantitative result fact a primary home section (typically '
+        'experiments) so sections do not dump identical numbers verbatim across '
+        'four places; abstract/introduction/conclusion may cite only headline '
+        'numbers that match their takeaway. Also include a shared "notation" map '
+        '(symbol -> definition) and realistic "target_words" per section.'
+        if doc_type.name == 'paper' else ''
+    )
     prompt = (_writer_context(ctx) + '\n\nPlan the document. Use exactly these '
               f'section ids, in this order: {sections}. For each section give its '
               'title, the ONE takeaway a reader must leave with, the fact ids it '
               'uses and the figure labels placed in it (each figure in exactly one '
-              'section). Reply ONLY JSON: {"sections":[{"id":"...","title":"...",'
-              '"takeaway":"...","facts":["..."],"figures":["fig:..."]}]}'
+              'section).' + extra + ' Reply ONLY JSON: {"sections":[{"id":"...","title":"...",'
+              '"takeaway":"...","facts":["..."],"figures":["fig:..."],"target_words":350}],'
+              '"notation":{"symbol":"meaning"}}'
               + _feedback(ctx, 'outline'))
     reply = _json_reply(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}], 'outline'))
     artifact = {'sections': list(reply.get('sections') or [])}
+    if isinstance(reply.get('notation'), dict) and reply['notation']:
+        artifact['notation'] = {str(k): str(v) for k, v in reply['notation'].items()}
     md = ['# Outline', ''] + [f'## {row.get("title")} (`{row.get("id")}`)\n\n'
                               f'**Takeaway:** {row.get("takeaway")}\n\n'
                               f'Facts: {", ".join(row.get("facts") or [])}; '
-                              f'figures: {", ".join(row.get("figures") or [])}\n'
+                              f'figures: {", ".join(row.get("figures") or [])}'
+                              + (f'; target words: {row["target_words"]}' if row.get('target_words') else '')
+                              + '\n'
                               for row in artifact['sections']]
+    if artifact.get('notation'):
+        md += ['', '## Shared notation', ''] + [
+            f'- `{sym}`: {desc}' for sym, desc in artifact['notation'].items()]
     return _persist(ctx, 'outline', artifact, markdown='\n'.join(md))
 
 
 def _gate_outline(ctx: dict, art: dict) -> list:
-    doc_type = ctx['doc_type']
-    errors = []
-    if art.get('existing'):
-        if not art['sections']:
-            errors.append('the existing draft has no \\section{...} before its bibliography')
-        missing = [row['id'] for row in art['sections'] if not row['takeaway'].strip()]
-        if missing:
-            errors.append(f'sections without a reader takeaway: {missing}')
-        return _record_feedback(ctx, 'outline', errors)
-    ids = [row.get('id') for row in art['sections']]
-    expected = [sid for sid, _title in doc_type.sections]
-    if ids != expected:
-        errors.append(f'outline sections {ids} must be exactly {expected}, in order')
-    takeaways = [str(row.get('takeaway') or '').strip() for row in art['sections']]
-    if not all(takeaways):
-        errors.append('every section needs a reader takeaway')
-    if len(set(t.casefold() for t in takeaways)) != len(takeaways):
-        errors.append('section takeaways must be distinct')
-    if any(not str(row.get('title') or '').strip() for row in art['sections']):
-        errors.append('every section needs a title')
-    dossier = _art(ctx, 'dossier')
-    facts = {fact['id']: fact for fact in dossier['facts']}
-    used = [fid for row in art['sections'] for fid in row.get('facts') or []]
-    unknown = sorted({fid for fid in used if fid not in facts})
-    if unknown:
-        errors.append(f'outline uses unknown facts {unknown}')
-    awaiting = sorted({fid for fid in used if fid in facts
-                       and facts[fid]['status'] not in _USABLE})
-    if awaiting:
-        errors.append(f'dossier.confirmed-only: outline uses unconfirmed facts {awaiting}')
-    strengths = _strengths(ctx)
-    weak = sorted({fid for fid in used if strengths.get(fid) in ('weak', 'none')})
-    if weak:
-        errors.append(f'paper.solid-experiments: outline states unsupported claims {weak}')
-    supported = {fid for fid, strength in strengths.items() if strength in _SUPPORTED}
-    if supported - set(used):
-        errors.append(f'supported claims left out of the outline: {sorted(supported - set(used))}')
-    placed = [label for row in art['sections'] for label in row.get('figures') or []]
-    labels = [figure['label'] for figure in dossier['figures']]
-    if sorted(placed) != sorted(labels):
-        errors.append(f'figures {sorted(labels)} must each be placed exactly once '
-                      f'(placed: {sorted(placed)})')
-    if doc_type.name == 'resume':
-        required = {fact['id'] for fact in dossier['facts']
-                    if fact.get('kind') in ('role', 'project') and fact.get('include')}
-        if required - set(used):
-            errors.append('resume.complete-coverage: the outline drops '
-                          f'{sorted(required - set(used))}')
-        unconfirmed_roles = sorted(fid for fid in used if facts.get(fid, {}).get('kind') == 'role'
-                                   and facts[fid]['status'] != 'confirmed')
-        if unconfirmed_roles:
-            errors.append('resume.org-timeline: roles must come from owner-confirmed '
-                          f'timeline facts: {unconfirmed_roles}')
+    errors = _rb.call(
+        'longform_gate_outline_core',
+        {
+            'doc_type_name': ctx['doc_type'].name,
+            'dossier': _art(ctx, 'dossier'),
+            'strengths': _strengths(ctx),
+            'art': art,
+        },
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'outline', errors)
 
 
@@ -1204,9 +979,8 @@ _BIBLIOGRAPHY_ENV_RE = re.compile(
 
 
 def _without_bibliography(text: str) -> str:
-    """A source text without its manual bibliography: entries are citation
-    metadata; ``_bib_keys`` supplies their keys, never their numbers."""
-    return _BIBLIOGRAPHY_ENV_RE.sub(' ', text or '')
+    """A source text without its manual bibliography."""
+    return str(_rb.call('longform_without_bibliography', {'text': text or ''}))
 
 
 def _provenance_sources(ctx: dict) -> dict:
@@ -1247,42 +1021,29 @@ def _provenance_pool(ctx: dict):
     return ctx['_provenance_pool']
 
 
-def _section_check(ctx: dict, section_id: str, text: str) -> list[str]:
-    """Deterministic draft gate for one section (lint, numbers, refs, cites)."""
-    from .provenance import check
-    rules = rules_for(ctx['doc_type'].name)
-    errors = lint_text(rules, section_id, text)
-    found = check({section_id: text}, _provenance_pool(ctx))['unsourced']
-    invented = [row['value'] for row in found if row['kind'] == 'number']
-    if invented:
-        errors.append(f'draft.no-invented-numbers: section {section_id!r} states '
-                      f'{invented}, which neither the draft, a usable fact nor its '
-                      'result file states')
-    keys = set(_bib_keys(ctx))
-    cited = {key.strip() for group in re.findall(r'\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}', text)
-             for key in group.split(',') if key.strip()}
-    if cited - keys:
-        errors.append(f'section {section_id!r} cites unknown keys {sorted(cited - keys)}')
-    if re.search(r'\\(?:section|chapter)\*?\{', text):
-        errors.append(f'section {section_id!r} must not open new \\section headings')
-    if re.search(r'\bTODO\b|\bTBD\b|\?\?\?', text):
-        errors.append(f'section {section_id!r} contains a placeholder')
-    prose = strip_latex_arguments(text)
-    leaks = sorted({phrase for phrase in _PIPELINE_VOCABULARY
-                    if re.search(r'(?i)\b' + re.escape(phrase) + r'\b', prose)})
-    leaks += sorted({fact['id'] for fact in _art(ctx, 'dossier')['facts']
-                     if re.search(r'[_\d]', fact['id'])
-                     and re.search(r'(?<![\w-])' + re.escape(fact['id']) + r'(?![\w-])', prose)})
-    if leaks:
-        errors.append(f'draft.no-pipeline-leaks: section {section_id!r} mentions '
-                      f'pipeline internals {leaks}; write for the venue reader')
-    return errors
+def _section_check(ctx: dict, section_id: str, text: str, *,
+                   fragment: bool = False) -> list[str]:
+    """Deterministic draft gate for one section (lint, syntax, numbers, refs, cites)."""
+    pool = _provenance_pool(ctx)
+    return _rb.call(
+        'longform_section_check',
+        {
+            'pool_handle': pool._handle,
+            'doc_type_name': ctx['doc_type'].name,
+            'data_rules': _read_data_json(),
+            'section_id': section_id,
+            'text': text or '',
+            'bib_keys': _bib_keys(ctx),
+            'dossier_fact_ids': [str(f.get('id') or '') for f in _art(ctx, 'dossier')['facts']],
+            'fragment': bool(fragment),
+        },
+        sanitize=True,
+    )
 
 
 def _refs(text: str) -> set[str]:
     """Labels referenced in ``text``; a cleveref list ``\\cref{a,b}`` names each."""
-    return {label.strip() for group in _REF_RE.findall(text or '')
-            for label in group.split(',') if label.strip()}
+    return set(_rb.call('longform_refs_in_text', {'text': text or ''}))
 
 
 def _defined_labels(ctx: dict, sections: dict) -> set[str]:
@@ -1320,17 +1081,118 @@ def _packages(ctx: dict) -> str:
         or 'those of the document template'
 
 
+_PAPER_SECTION_CRAFT = {
+    'abstract': (
+        'Section craft (Abstract): 150-220 words in one tight paragraph. Move cleanly '
+        'from problem -> specific mechanism -> exact quantitative outcomes (attributing '
+        'each metric strictly to the exact variant that achieved it, never blending '
+        'distinct variants) -> tested scope.'
+    ),
+    'introduction': (
+        'Section craft (Introduction): Paragraph 1 MUST state the problem, why current '
+        'approaches fall short, and our concrete mechanism/contribution. Name the closest '
+        'prior works explicitly by author/method with \\citep{...} and state the exact '
+        'delta. End with concise numbered contributions pointing to exact sections/figures/'
+        'tables. Do not repeat the same numerical result verbatim across adjacent sentences.'
+    ),
+    'related_work': (
+        'Section craft (Related Work): Group works thematically into 2-3 subsections or '
+        'bold paragraph headers. For every positioned recent work, name its authors/method '
+        'with \\citep{...}, state what it does, and contrast cleanly with our mechanism '
+        'without repeating the full results table.'
+    ),
+    'method': (
+        'Section craft (Method): Introduce notation before first use and keep symbols '
+        'consistent with the outline notation ledger. Present the mathematical update rule '
+        'or algorithmic criterion cleanly (with numbered equations where appropriate), '
+        'derive the memory/compute accounting strictly from verified facts, and never '
+        'invent unverified hyperparameters or complexity claims.'
+    ),
+    'experiments': (
+        'Section craft (Experiments): State setup and baselines clearly, include a compact '
+        'booktabs main results table (\\toprule, \\midrule, \\bottomrule) whose \\caption '
+        'states the key quantitative takeaway rather than merely listing column names, '
+        'interpret every placed figure explicitly via Figure~\\ref{...}, and attribute '
+        'each metric accurately to the exact method variant tested.'
+    ),
+    'conclusion': (
+        'Section craft (Conclusion): Synthesize the mechanism, empirical takeaway, and '
+        'implications in 1-2 tight paragraphs without copy-pasting the abstract verbatim '
+        'or conflating baseline and proposed-method metrics.'
+    ),
+    'limitations': (
+        'Section craft (Limitations): State concrete scientific boundaries (model scales, '
+        'datasets, tasks, or precision regimes not yet evaluated) in direct scholarly prose.'
+    ),
+}
+
+
 def _draft_prompt(ctx: dict, prefix: str, row: dict) -> str:
-    return (prefix + '\n\nOutline:\n' + json.dumps(_art(ctx, 'outline')['sections'],
-                                                   ensure_ascii=False)
+    outline = _art(ctx, 'outline')
+    notation = outline.get('notation') or {}
+    craft = _PAPER_SECTION_CRAFT.get(row['id'], '') if ctx['doc_type'].name == 'paper' else ''
+    target_words = row.get('target_words')
+    word_hint = f' Target length for this section: roughly {target_words} words.' if target_words else ''
+    notation_hint = ('\nShared notation (use consistently): '
+                     + json.dumps(notation, ensure_ascii=False)
+                     if notation else '')
+    return (prefix + '\n\nOutline:\n' + json.dumps(outline['sections'], ensure_ascii=False)
+            + notation_hint
             + f'\n\nWrite ONLY the body of section "{row["id"]}" ({row["title"]}); '
-            f'its takeaway: {row["takeaway"]}. The pipeline adds the \\section '
-            f'heading and figure floats. Available LaTeX packages (use nothing else): '
-            f'{_packages(ctx)}. The body must fit {_page_limit(ctx)} pages '
-            'in total, so write tightly. Use LaTeX (\\subsection, booktabs tables, '
-            'math), non-breaking spaces before \\citep/\\ref (~), and refer to '
-            'other sections with \\ref{sec:<id>}. Reply with the body inside '
-            '<latex>...</latex>.')
+            f'its takeaway: {row["takeaway"]}.{word_hint}'
+            + (f'\n{craft}' if craft else '')
+            + ' The pipeline adds the \\section heading and figure floats. '
+            f'Available LaTeX packages (use nothing else): {_packages(ctx)}. '
+            f'The body must fit {_page_limit(ctx)} pages in total, so write tightly '
+            'and avoid repeating verbatim sentences from other sections. '
+            'Always escape percent signs as \\% (never bare 61.5%) and underscores in '
+            'prose as \\_. Use LaTeX (\\subsection, booktabs tables, math), '
+            'non-breaking spaces before \\citep/\\ref (~), and refer to other sections '
+            'with \\ref{sec:<id>}. Reply with the body inside <latex>...</latex>.')
+
+
+_LEADING_SECTION_RE = re.compile(
+    r'^\s*\\(?:section|chapter)\*?\{[^{}]*\}\s*(?:\\label\{[^{}]*\}\s*)?',
+    re.DOTALL,
+)
+_OUTER_ABSTRACT_RE = re.compile(
+    r'^\s*\\begin\{abstract\}\s*(.*?)\s*\\end\{abstract\}\s*$',
+    re.DOTALL,
+)
+
+
+def _strip_leading_section_heading(text: str) -> str:
+    return str(_rb.call('longform_strip_leading_section_heading', {'text': text or ''}))
+
+
+def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str]) -> str:
+    """Draft one section and immediately micro-repair deterministic gate errors."""
+    sid = row['id']
+    prompt = _draft_prompt(ctx, prefix, row)
+    if own_feedback:
+        prompt += ('\n\nYour previous version was rejected:\n'
+                   + '\n'.join(f'- {item}' for item in own_feedback))
+    blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
+                                 f'draft:{sid}'))
+    body = _strip_leading_section_heading(blocks[0][1]) if blocks else ''
+    problems = _section_check(ctx, sid, body) if body.strip() else [f'section {sid!r} is empty']
+    if problems and body.strip():
+        fix_prompt = (
+            prefix + f'\n\nYou just drafted section "{sid}" ({row["title"]}):\n'
+            f'<latex>\n{body}\n</latex>\n\n'
+            'Fix ONLY these deterministic gate errors while preserving all valid '
+            'prose and numbers (do NOT emit any \\section{...} heading):\n'
+            + '\n'.join(f'- {item}' for item in problems)
+            + '\n\nReply with the corrected full section body inside <latex>...</latex>.'
+        )
+        repaired_blocks = _latex_blocks(
+            _chat(ctx, 'writer', [{'role': 'user', 'content': fix_prompt}], f'draft-fix:{sid}'))
+        repaired = _strip_leading_section_heading(repaired_blocks[0][1]) if repaired_blocks else ''
+        if repaired.strip():
+            repaired_problems = _section_check(ctx, sid, repaired)
+            if len(repaired_problems) < len(problems):
+                body = repaired
+    return body
 
 
 def _run_draft_existing(ctx: dict) -> dict:
@@ -1355,23 +1217,39 @@ def _run_draft(ctx: dict) -> dict:
     prefix = _writer_context(ctx)
     feedback = (ctx.get('_feedback') or {}).get('draft') or []
     previous = (ctx.get('_draft_attempt') or {})
-    sections = {}
-    for row in _art(ctx, 'outline')['sections']:
+    outline_rows = list(_art(ctx, 'outline')['sections'])
+    sections: dict[str, str] = {}
+    to_write: list[tuple[dict, list[str]]] = []
+    for row in outline_rows:
         sid = row['id']
         own = [item for item in feedback if f"'{sid}'" in item]
         if previous.get(sid) is not None and feedback and not own:
             sections[sid] = previous[sid]
-            continue
-        prompt = _draft_prompt(ctx, prefix, row)
-        if own:
-            prompt += ('\n\nYour previous version was rejected:\n'
-                       + '\n'.join(f'- {item}' for item in own))
-        blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
-                                     f'draft:{sid}'))
-        sections[sid] = blocks[0][1] if blocks else ''
-    ctx['_draft_attempt'] = sections
-    artifact = {'sections': sections}
-    md = '\n\n'.join(f'%% ===== {sid} =====\n{text}' for sid, text in sections.items())
+        else:
+            to_write.append((row, own))
+    if to_write:
+        # Warm the shared prompt prefix on the first section (typically abstract),
+        # then draft remaining independent sections concurrently.
+        first_row, first_own = to_write[0]
+        sections[first_row['id']] = _draft_one_section(ctx, prefix, first_row, first_own)
+        rest = to_write[1:]
+        if len(rest) == 1:
+            row, own = rest[0]
+            sections[row['id']] = _draft_one_section(ctx, prefix, row, own)
+        elif rest:
+            # Ensure provenance pool is initialized once before spawning threads.
+            _provenance_pool(ctx)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(rest)) as pool:
+                future_map = {
+                    row['id']: pool.submit(_draft_one_section, ctx, prefix, row, own)
+                    for row, own in rest
+                }
+                for row, _own in rest:
+                    sections[row['id']] = future_map[row['id']].result()
+    ordered = {row['id']: sections[row['id']] for row in outline_rows if row['id'] in sections}
+    ctx['_draft_attempt'] = ordered
+    artifact = {'sections': ordered}
+    md = '\n\n'.join(f'%% ===== {sid} =====\n{text}' for sid, text in ordered.items())
     return _persist(ctx, 'draft', artifact, markdown=md)
 
 
@@ -1397,6 +1275,35 @@ def _checklist(ctx: dict) -> tuple:
                  if rule.kind == 'checklist')
 
 
+def _references_block(ctx: dict, sections: dict) -> str:
+    """Compact bibliography resolution for every key cited in ``sections``."""
+    from lib.paper import citations
+    bib_text = _bibliography_text(ctx)
+    if not bib_text.strip():
+        return ''
+    cited = sorted({key.strip()
+                    for text in sections.values()
+                    for group in _CITE_RE.findall(text or '')
+                    for key in group.split(',') if key.strip()})
+    if not cited:
+        return ''
+    entries = {entry['key']: entry for entry in citations.collect_entries(bib_text)}
+    lines = []
+    for key in cited:
+        entry = entries.get(key)
+        if not entry:
+            continue
+        authors = entry.get('authors') or ([entry['author']] if entry.get('author') else [])
+        who = ', '.join(str(a) for a in authors[:3]) + (' et al.' if len(authors) > 3 else '')
+        year = str(entry.get('year') or '')
+        title = str(entry.get('title') or '').strip()
+        venue = str(entry.get('venue') or entry.get('journal') or entry.get('booktitle') or '').strip()
+        parts = [p for p in (who, f'({year})' if year else '', f'{title}.' if title else '', venue) if p]
+        if parts:
+            lines.append(f'- [{key}] ' + ' '.join(parts))
+    return ('\n\n### References\n' + '\n'.join(lines)) if lines else ''
+
+
 def _submission_text(ctx: dict, sections: dict) -> str:
     rows = {row['id']: row for row in _art(ctx, 'outline')['sections']}
     figures = {f['label']: f for f in _art(ctx, 'dossier')['figures']}
@@ -1404,26 +1311,40 @@ def _submission_text(ctx: dict, sections: dict) -> str:
     def floats(sid):
         return ''.join(f'[Figure \\ref{{{label}}} is placed here: {figures[label]["caption"]}]\n'
                        for label in (rows.get(sid) or {}).get('figures') or [] if label in figures)
-    return f'Title: {ctx["brief"]["title"]}\n\n' + '\n\n'.join(
+    body = f'Title: {ctx["brief"]["title"]}\n\n' + '\n\n'.join(
         f'### [{sid}] {(rows.get(sid) or {}).get("title", sid)}\n{floats(sid)}'
         f'{_reading(ctx, text)}'
         for sid, text in sections.items())
+    return body + _references_block(ctx, sections)
 
 
-def _run_critique(ctx: dict) -> dict:
+def _critique_sections(ctx: dict, sections: dict, *,
+                       label: str = 'critique') -> tuple[dict, list[str], dict]:
+    """Run the independent venue-rubric reviewer over ``sections``."""
     from .review import parse_review, prompt_digest, review_messages, review_verdict
     doc_type = ctx['doc_type']
-    sections = _art(ctx, 'draft')['sections']
     checklist = _checklist(ctx)
     venue = ctx['brief'].get('venue') or doc_type.name
     messages = review_messages(doc_type, venue=venue,
                                text=_submission_text(ctx, sections),
                                checklist=checklist, section_ids=tuple(sections))
-    review, errors = parse_review(_chat(ctx, 'judge', messages, 'critique'), doc_type,
+    review, errors = parse_review(_chat(ctx, 'judge', messages, label), doc_type,
                                   checklist=checklist, section_ids=tuple(sections))
     verdict = (review_verdict(review['overall'], judge_model=ctx['brief']['judge_model'],
                               digest=prompt_digest(doc_type, checklist))
                if not errors else {})
+    return review, errors, verdict
+
+
+def _review_badness(review: dict) -> tuple[int, int, int, int]:
+    """Finite-lattice badness for monotonic critique -> revise convergence."""
+    a, b, c, d = _rb.call('longform_review_badness', {'review': review}, sanitize=True)
+    return int(a), int(b), int(c), int(d)
+
+
+def _run_critique(ctx: dict) -> dict:
+    sections = _art(ctx, 'draft')['sections']
+    review, errors, verdict = _critique_sections(ctx, sections, label='critique')
     artifact = {'review': review, 'structural_errors': errors, 'verdict': verdict,
                 'judge_model': ctx['brief']['judge_model']}
     md = ['# Independent review', '', f'Judge: {ctx["brief"]["judge_model"]}', '',
@@ -1528,25 +1449,20 @@ def _supported_numbers(ctx: dict) -> set[str]:
 
 def _prose_words(ctx: dict, text: str) -> list[str]:
     """The words a reader reads, without markup or reference words."""
-    # A command's or environment's optional argument (float placement [!t],
-    # line-break skips \\[2pt]) is markup; brackets in running text are not.
-    text = re.sub(r'(\\(?:[A-Za-z@]+\*?(?:\{[^{}]*\})?|\\))\s*\[[^\]]*\]', r'\1',
-                  _reading(ctx, text))
-    prose = strip_latex_arguments(text)
-    prose = re.sub(r'\\[^A-Za-z@]', '', re.sub(r'\\[A-Za-z@]+\*?', ' ', prose))
-    return [word for word in re.findall(r'[^\W_]+', prose.casefold())
-            if word not in _REFERENCE_WORDS]
+    return _rb.call('longform_prose_words', {'expanded_text': _reading(ctx, text)})
 
 
 def _sentence_count(ctx: dict, text: str) -> int:
-    return len(re.findall(r'[.!?](?=\s|$)', strip_latex_arguments(_reading(ctx, text))))
+    return int(_rb.call('longform_sentence_count', {'expanded_text': _reading(ctx, text)}))
 
 
 def _anchors(ctx: dict, text: str) -> tuple:
     """Numbers, citations and references: what a copy edit never changes."""
-    return (sorted(re.findall(r'\d+(?:\.\d+)?', strip_latex_arguments(_reading(ctx, text)))),
-            sorted(key.strip() for group in _CITE_RE.findall(text) for key in group.split(',')),
-            sorted(_refs(text)))
+    nums, cites, refs = _rb.call(
+        'longform_anchors',
+        {'raw_text': text or '', 'expanded_text': _reading(ctx, text)},
+    )
+    return nums, cites, refs
 
 
 def _apply_checked_edits(ctx: dict, files: dict, proposals: list[tuple[str, dict]], *,
@@ -1561,7 +1477,7 @@ def _apply_checked_edits(ctx: dict, files: dict, proposals: list[tuple[str, dict
     defined = _defined_labels(ctx, {})
     for sid, edit in proposals:
         old, new = str(edit.get('old') or ''), str(edit.get('new') or '')
-        problems = _section_check(ctx, sid, new)
+        problems = _section_check(ctx, sid, new, fragment=True)
         dropped = sorted((stated_numbers(strip_latex_arguments(_reading(ctx, old))) & kept)
                          - stated_numbers(strip_latex_arguments(_reading(ctx, new))))
         if dropped:
@@ -1663,68 +1579,244 @@ def _run_revise_existing(ctx: dict) -> dict:
 
 def _adoption_line(comparison, adopted: bool, dropped, changes: int) -> str:
     """The revision's outcome as it happened; a dropped patch is never 'not needed'."""
-    if dropped:
-        return (f'Blind adoption check: skipped — {dropped["count"]} edits dropped: '
-                f'{dropped["reason"]} ({"; ".join(dropped["errors"])}) → draft kept')
-    if comparison is None:
-        return 'Blind adoption check: not needed (no edit survived the gates) → draft kept'
-    totals = comparison.get('totals') or {}
-    return (f'Blind adoption check: {comparison["verdict"]} (rubric totals over both orders: '
-            f'revision {totals.get("candidate")}, draft {totals.get("baseline")}) → '
-            + ('revision adopted' if adopted else f'draft kept; {changes} edits not adopted'))
+    return str(_rb.call(
+        'longform_adoption_line',
+        {
+            'comparison': comparison,
+            'adopted': bool(adopted),
+            'dropped': dropped,
+            'changes': int(changes),
+        },
+        sanitize=True,
+    ))
+
+
+_CHECKLIST_SECTION_HINTS = {
+    'paper.story': ('introduction',),
+    'paper.real-novelty': ('introduction', 'related_work'),
+    'paper.style.intro-findings-first-person': ('introduction',),
+    'paper.style.caption-takeaway': ('experiments',),
+    'paper.style.concrete-title': ('abstract', 'introduction'),
+}
+
+
+def _revise_one_section(ctx: dict, prefix: str, sid: str, current_text: str,
+                        rows: list[dict], failed_items: list[dict]) -> tuple[str, list[str]]:
+    """Rewrite one section for reviewer findings with leading-\\section stripping
+    and one immediate deterministic gate micro-repair."""
+    prompt = (
+        prefix + '\n\nCurrent section "' + sid + '":\n<latex>\n' + current_text
+        + '\n</latex>\n\nAn independent reviewer found:\n'
+        + ('\n'.join(f'- {row.get("issue")} → fix: {row.get("fix")}' for row in rows)
+           if rows else '- Address the failed checklist item(s) affecting this section below.')
+        + ('\nFailed checklist items:\n' + '\n'.join(
+            f'- {row.get("rule")}: {row.get("quote")}' for row in failed_items)
+           if failed_items else '')
+        + '\n\nRevise ONLY what the findings require; keep everything else valid. '
+        'Do NOT include a \\section{...} heading (the pipeline wraps sections automatically). '
+        'Always escape percent signs as \\% and prose underscores as \\_. '
+        'Reply with the full revised body inside <latex>...</latex>.'
+    )
+    blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
+                                 f'revise:{sid}'))
+    candidate = _strip_leading_section_heading(blocks[0][1]) if blocks else ''
+    problems = _section_check(ctx, sid, candidate) if candidate.strip() else ['empty']
+    if problems and candidate.strip():
+        fix_prompt = (
+            prefix + f'\n\nYour revised section "{sid}" failed deterministic gate checks:\n'
+            f'<latex>\n{candidate}\n</latex>\n\nFix ONLY these errors (keep all improvements '
+            'and do NOT emit any \\section{...} heading):\n'
+            + '\n'.join(f'- {item}' for item in problems)
+            + '\n\nReply with the corrected full section body inside <latex>...</latex>.'
+        )
+        fix_blocks = _latex_blocks(
+            _chat(ctx, 'writer', [{'role': 'user', 'content': fix_prompt}], f'revise-fix:{sid}'))
+        repaired = _strip_leading_section_heading(fix_blocks[0][1]) if fix_blocks else ''
+        if repaired.strip():
+            repaired_problems = _section_check(ctx, sid, repaired)
+            if len(repaired_problems) < len(problems):
+                candidate, problems = repaired, repaired_problems
+    return candidate, problems
 
 
 def _run_revise(ctx: dict) -> dict:
+    """Monotonic targeted revision loop over independent venue critiques.
+
+    Each round revises only sections with open findings or implied failed
+    checklist items (concurrently after warming the shared prefix), enforces
+    deterministic section/reference gates, and adopts a round ONLY when the
+    style-blind two-order judge prefers it over the current best. After an
+    adopted round, a fresh independent critique measures the new review state;
+    subsequent rounds continue strictly while lexicographic ``_review_badness``
+    falls and open issues remain (no arbitrary round-count hyperparameter).
+    """
     if _draft_mode(ctx):
         return _run_revise_existing(ctx)
     from lib.production.critic import blind_pairwise
     draft = dict(_art(ctx, 'draft')['sections'])
-    review = _art(ctx, 'critique')['review']
-    findings = {}
-    for row in review.get('findings') or []:
-        findings.setdefault(row.get('section'), []).append(row)
-    failed_items = [row for row in review.get('checklist') or [] if row.get('pass') is False]
+    initial_critique = _art(ctx, 'critique')
+    current = dict(draft)
+    current_review = initial_critique['review']
+    current_verdict = initial_critique.get('verdict') or {}
     prefix = _writer_context(ctx)
-    revised, rejected = dict(draft), {}
-    for sid, rows in findings.items():
-        if sid not in draft:
-            continue
-        prompt = (prefix + '\n\nCurrent section "' + sid + '":\n<latex>\n' + draft[sid]
-                  + '\n</latex>\n\nAn independent reviewer found:\n'
-                  + '\n'.join(f'- {row.get("issue")} → fix: {row.get("fix")}' for row in rows)
-                  + ('\nFailed checklist items:\n' + '\n'.join(
-                      f'- {row.get("rule")}: {row.get("quote")}' for row in failed_items)
-                     if failed_items else '')
-                  + '\n\nRevise ONLY what the findings require; keep everything else. '
-                  'Reply with the full revised body inside <latex>...</latex>.')
-        blocks = _latex_blocks(_chat(ctx, 'writer', [{'role': 'user', 'content': prompt}],
-                                     f'revise:{sid}'))
-        candidate = blocks[0][1] if blocks else ''
-        problems = _section_check(ctx, sid, candidate) if candidate.strip() else ['empty']
-        if problems:
-            rejected[sid] = problems
-            continue
-        revised[sid] = candidate
-    changed = sorted(sid for sid in revised if revised[sid] != draft[sid])
-    comparison, adopted, dropped = None, False, None
-    reference_errors = _reference_check(ctx, revised) if changed else []
-    if reference_errors:
-        dropped = {'count': len(changed), 'reason': 'reference check',
-                   'errors': reference_errors}
-    elif changed:
-        comparison = blind_pairwise(
-            _judge_pair(ctx, 'revise-ab'),
-            {'text': _submission_text(ctx, revised)},
-            {'text': _submission_text(ctx, draft)},
-            seed=_digest(revised))
-        adopted = comparison['preferred']
-    final = revised if adopted else draft
-    artifact = {'changed_sections': changed, 'rejected_rewrites': rejected,
-                'comparison': comparison, 'adopted': adopted, 'dropped': dropped,
-                'sections': final}
-    md = ['# Targeted revision', '', f'Rewritten sections: {changed or "none"}',
-          f'Rewrites refused by the lint gate: {rejected or "none"}',
-          _adoption_line(comparison, adopted, dropped, len(changed))]
+
+    rounds: list[dict] = []
+    all_rejected: dict[str, list[str]] = {}
+    first_comparison = None
+    last_adopted_comparison = None
+    last_dropped = None
+    any_adopted = False
+
+    while True:
+        findings: dict[str, list[dict]] = {}
+        for row in current_review.get('findings') or []:
+            sec = row.get('section')
+            if sec in current:
+                findings.setdefault(sec, []).append(row)
+        failed_items = [row for row in current_review.get('checklist') or []
+                        if row.get('pass') is False]
+        for item in failed_items:
+            for hint_sec in _CHECKLIST_SECTION_HINTS.get(str(item.get('rule') or ''), ()):
+                if hint_sec in current and hint_sec not in findings:
+                    findings[hint_sec] = []
+        target_sids = [sid for sid in current if sid in findings]
+        if not target_sids:
+            break
+
+        # Warm prompt prefix on first target section, then run remaining sections concurrently.
+        revised = dict(current)
+        round_rejected: dict[str, list[str]] = {}
+        results: dict[str, tuple[str, list[str]]] = {}
+        first_sid = target_sids[0]
+        results[first_sid] = _revise_one_section(
+            ctx, prefix, first_sid, current[first_sid], findings[first_sid], failed_items)
+        rest_sids = target_sids[1:]
+        if len(rest_sids) == 1:
+            sid = rest_sids[0]
+            results[sid] = _revise_one_section(
+                ctx, prefix, sid, current[sid], findings[sid], failed_items)
+        elif rest_sids:
+            _provenance_pool(ctx)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(rest_sids)) as pool:
+                futs = {
+                    sid: pool.submit(
+                        _revise_one_section, ctx, prefix, sid, current[sid],
+                        findings[sid], failed_items)
+                    for sid in rest_sids
+                }
+                for sid in rest_sids:
+                    results[sid] = futs[sid].result()
+
+        for sid in target_sids:
+            candidate, problems = results[sid]
+            if problems:
+                round_rejected[sid] = problems
+            else:
+                revised[sid] = candidate
+        all_rejected.update(round_rejected)
+
+        round_changed = sorted(sid for sid in revised if revised[sid] != current[sid])
+        comparison, adopted, dropped = None, False, None
+        reference_errors = _reference_check(ctx, revised) if round_changed else []
+        if reference_errors:
+            dropped = {'count': len(round_changed), 'reason': 'reference check',
+                       'errors': reference_errors}
+            last_dropped = dropped
+        elif round_changed:
+            comparison = blind_pairwise(
+                _judge_pair(ctx, 'revise-ab'),
+                {'text': _submission_text(ctx, revised)},
+                {'text': _submission_text(ctx, current)},
+                seed=_digest(revised))
+            if first_comparison is None:
+                first_comparison = comparison
+            adopted = comparison['preferred']
+
+        round_record: dict = {
+            'round': len(rounds) + 1,
+            'target_sections': target_sids,
+            'changed_sections': round_changed,
+            'rejected_rewrites': round_rejected,
+            'comparison': comparison,
+            'adopted': adopted,
+            'dropped': dropped,
+            'before_overall': current_review.get('overall'),
+            'before_failed_checklist': sum(1 for r in (current_review.get('checklist') or [])
+                                           if r.get('pass') is False),
+        }
+        if not adopted:
+            rounds.append(round_record)
+            break
+
+        # Evaluate the adopted revision with an independent critique to measure
+        # whether badness strictly fell and whether another round is warranted.
+        prev_badness = _review_badness(current_review)
+        post_review, post_errors, post_verdict = _critique_sections(
+            ctx, revised, label='critique')
+        round_record['after_review_errors'] = post_errors
+        if not post_errors:
+            new_badness = _review_badness(post_review)
+            round_record['after_overall'] = post_review.get('overall')
+            round_record['after_scores'] = post_review.get('scores')
+            round_record['after_failed_checklist'] = new_badness[0]
+        else:
+            new_badness = prev_badness
+
+        # Round 1 is already blind-pairwise verified against the initial draft;
+        # rounds 2+ require BOTH blind-pairwise win AND strict review-badness drop.
+        if len(rounds) >= 1 and (post_errors or new_badness >= prev_badness):
+            round_record['adopted'] = False
+            round_record['stopped_reason'] = 'review badness did not strictly improve'
+            rounds.append(round_record)
+            break
+
+        current = revised
+        any_adopted = True
+        last_adopted_comparison = comparison
+        if not post_errors:
+            current_review = post_review
+            current_verdict = post_verdict
+        rounds.append(round_record)
+
+        # Continue only while badness strictly dropped and unresolved issues remain.
+        remaining_failed = new_badness[0]
+        remaining_findings = len(current_review.get('findings') or [])
+        if post_errors or new_badness >= prev_badness or (remaining_failed == 0 and remaining_findings == 0):
+            break
+
+    changed = sorted(sid for sid in current if current[sid] != draft[sid])
+    final_comparison = last_adopted_comparison or first_comparison
+    artifact = {
+        'changed_sections': changed,
+        'rejected_rewrites': all_rejected,
+        'comparison': final_comparison,
+        'adopted': any_adopted,
+        'dropped': last_dropped if not any_adopted else None,
+        'sections': current,
+        'rounds': rounds,
+        'final_review': current_review,
+        'final_verdict': current_verdict,
+    }
+    md = [
+        '# Targeted revision',
+        '',
+        f'Convergence rounds executed: {len(rounds)}',
+        f'Rewritten sections: {changed or "none"}',
+        f'Rewrites refused by the lint gate: {all_rejected or "none"}',
+        _adoption_line(final_comparison, any_adopted,
+                       artifact['dropped'], len(changed)),
+        '',
+        '## Round progression',
+        '',
+        '| round | changed | adopted | overall (before → after) | failed checklist (before → after) |',
+        '|---|---|---|---|---|',
+    ]
+    for r in rounds:
+        md.append(
+            f'| {r["round"]} | {", ".join(r["changed_sections"]) or "none"} | '
+            f'{r["adopted"]} | {r.get("before_overall")} → {r.get("after_overall", "-")} | '
+            f'{r.get("before_failed_checklist")} → {r.get("after_failed_checklist", "-")} |'
+        )
     return _persist(ctx, 'revise', artifact, markdown='\n'.join(md) + '\n')
 
 
@@ -1750,38 +1842,18 @@ def _render_inputs(ctx: dict):
 
 def _render_measure(report: dict) -> tuple:
     """Lexicographic badness of a render; repairs continue only while it falls."""
-    return (1 if report.get('compile_status') is None or 'pdf' not in report else 0,
-            max(0, int(report.get('body_pages') or 0) - int(report.get('page_limit') or 0)),
-            len(report.get('overfull') or []), len(report.get('undefined') or []),
-            len(report.get('failures') or []))
+    res = _rb.call('longform_render_measure', {'report': report}, sanitize=True)
+    return tuple(int(x) for x in res)
 
 
 def _located_failures(build: Path, report: dict, main_name: str = 'main.tex') -> list[str]:
     """Render failures with the section and source lines they point at."""
-    main = (build / main_name).read_text(encoding='utf-8').split('\n')
-    starts = [(index + 1, match.group(1)) for index, line in enumerate(main)
-              for match in [re.match(r'\\label\{sec:([^}]+)\}', line)] if match]
-
-    def section_at(line_no: int) -> str:
-        owner = 'preamble/abstract'
-        for start, sid in starts:
-            if start <= line_no:
-                owner = sid
-        return owner
-    located = []
-    for item in report.get('failures') or []:
-        located.append(item)
-        for match in re.finditer(r'([\d.]+)pt (?:in paragraph at lines (\d+)--(\d+)|detected at line (\d+))', item):
-            first = int(match.group(2) or match.group(4))
-            last = int(match.group(3) or match.group(4))
-            excerpt = ' '.join(main[first - 1:last])
-            located.append(f'  overfull {match.group(1)}pt in section {section_at(first)!r}: '
-                           f'"{excerpt}"')
-    if report.get('body_pages', 0) > report.get('page_limit', 0):
-        located.append(f'  the body is {report["body_pages"]} pages; cut it to '
-                       f'{report["page_limit"]} by tightening prose, merging tables or '
-                       'dropping repetition, never by removing supported results')
-    return located
+    main_tex = (build / main_name).read_text(encoding='utf-8')
+    return _rb.call(
+        'longform_located_failures',
+        {'main_tex': main_tex, 'report': report},
+        sanitize=True,
+    )
 
 
 def _repair_sections(ctx: dict, sections: dict, failures: list[str], packages: str) -> list[str]:
@@ -1859,9 +1931,23 @@ def _repair_edits(ctx: dict, files: dict, failures: list[str], packages: str):
 
 
 def _baseline_pdf(ctx: dict) -> str:
-    """The previous version: the brief's PDF, else the unmodified draft compiled."""
+    """The previous version: the brief's PDF, compiled initial v0 draft when
+    ``previous_pdf == 'initial_draft'``, or the unmodified existing draft compiled."""
     draft = _art(ctx, 'intake').get('draft')
     if not draft:
+        if str(ctx['brief'].get('previous_pdf') or '') == 'initial_draft':
+            from .render import assemble
+            from lib.paper.latex_layout import compile_project
+            kit, kit_dir, bib = _render_inputs(ctx)
+            build = Path(ctx['workdir']) / 'baseline-build'
+            assemble(build, doc_type=ctx['doc_type'], brief=ctx['brief'], kit=kit,
+                     kit_dir=kit_dir, paper_dir=Path(ctx['paper_dir']),
+                     sections=_art(ctx, 'draft')['sections'],
+                     outline=_art(ctx, 'outline'),
+                     figures=_art(ctx, 'dossier')['figures'], bib_text=bib)
+            result = compile_project(build, engine=kit.get('engine') or 'pdflatex',
+                                     main='main.tex')
+            return result.get('pdf') or ''
         return str(Path(ctx['paper_dir']) / ctx['brief']['previous_pdf'])
     if draft['pdf']:
         return str(Path(ctx['paper_dir']) / draft['pdf'])
@@ -2001,8 +2087,7 @@ def _gate_render(ctx: dict, art: dict) -> list:
 # ── blind A/B ───────────────────────────────────────────────────────────────
 
 def _body_text(text: str) -> str:
-    match = re.search(r'\n\s*References\s*\n', text)
-    return text[:match.start()] if match else text
+    return str(_rb.call('longform_body_text_before_references', {'text': text or ''}))
 
 
 def _run_blind(ctx: dict) -> dict:
@@ -2041,12 +2126,7 @@ def _run_blind(ctx: dict) -> dict:
 
 
 def _blind_explanation(result: dict) -> str:
-    if result['verdict'] != 'no preference':
-        return 'the judge preferred the previous version in both orders'
-    if result.get('position_bias'):
-        return (f'position bias: the judge picked position '
-                f'{result["rounds"][0]["winner_position"]} in both orders')
-    return 'each version won one order'
+    return str(_rb.call('longform_blind_explanation', {'result': result}, sanitize=True))
 
 
 def _gate_blind(ctx: dict, art: dict) -> list:
@@ -2062,12 +2142,11 @@ def _gate_blind(ctx: dict, art: dict) -> list:
 # ── deliver ─────────────────────────────────────────────────────────────────
 
 def _slug(text: str) -> str:
-    return re.sub(r'[^A-Za-z0-9]+', '-', text).strip('-')[:80] or 'document'
+    return str(_rb.call('longform_pipeline_slug', {'text': text or ''}))
 
 
 def _delivered_text(ctx: dict) -> dict:
-    """``{name: text}`` the pipeline wrote: the changed files of an existing
-    draft (the rest is the owner's own text), or every written section."""
+    """``{name: text}`` the pipeline wrote."""
     render = _art(ctx, 'render')
     if _draft_mode(ctx):
         return dict(render.get('files') or {})
@@ -2075,31 +2154,11 @@ def _delivered_text(ctx: dict) -> dict:
 
 
 def _references_markdown(report: dict) -> str:
-    md = ['# Citation verification gate', '',
-          f'Checked {report["checked"]["citations"]} cited keys; '
-          f'{report["checked"]["verified"]} verified.', '']
-    if report.get('failures'):
-        md += ['## Refused', ''] + [f'- {item}' for item in report['failures']]
-    else:
-        md += ['## Verified citations', '', '| key | title | authors | year |',
-               '|---|---|---|---|']
-        md += [f'| {row["key"]} | {row["bib"]["title"]} | '
-               f'{", ".join(row["bib"]["authors"])} | {row["bib"]["year"]} |'
-               for row in report['rows']] or ['| — | — | — | — |']
-    return '\n'.join(md) + '\n'
+    return str(_rb.call('longform_references_markdown', {'report': report}, sanitize=True))
 
 
 def _provenance_markdown(report: dict) -> str:
-    from .provenance import describe
-    md = ['# Provenance gate', '',
-          f'Checked {report["checked"]["numbers"]} numbers and '
-          f'{report["checked"]["citations"]} citations in the delivered text.', '',
-          f'## Unsourced ({len(report["unsourced"])}): delivery refused if any', '']
-    md += [f'- {describe(row)}' for row in report['unsourced']] or ['- none']
-    md += ['', f'## Rounded or rescaled from a source value ({len(report["rounded"])})', '']
-    md += [f'- {row["value"]} at {row["location"]}: {row["how"]} from '
-           f'{row["source_value"]} ({row["source"]})' for row in report['rounded']] or ['- none']
-    return '\n'.join(md) + '\n'
+    return str(_rb.call('longform_provenance_markdown', {'report': report}, sanitize=True))
 
 
 def audit_provenance(workdir: str, paper_dir: str) -> dict:
@@ -2210,6 +2269,9 @@ def _run_deliver(ctx: dict) -> dict:
         if (artifacts_dir / name).is_file():
             shutil.copy2(artifacts_dir / name, out / name)
     critique = _art(ctx, 'critique')
+    revise = _art(ctx, 'revise')
+    final_review = revise.get('final_review') or critique['review']
+    final_verdict = revise.get('final_verdict') or critique['verdict']
     manifest = {
         'title': brief['title'], 'type': brief['type'],
         'pdf': pdf_target.name,
@@ -2229,9 +2291,13 @@ def _run_deliver(ctx: dict) -> dict:
         'models_by_call': json.loads((Path(ctx['workdir']) / 'artifacts' / 'models.json')
                                      .read_text(encoding='utf-8'))
         if (Path(ctx['workdir']) / 'artifacts' / 'models.json').is_file() else [],
-        'review': {'scores': critique['review'].get('scores'),
-                   'overall': critique['review'].get('overall'),
-                   'verdict': critique['verdict']},
+        'review': {'scores': final_review.get('scores'),
+                   'overall': final_review.get('overall'),
+                   'verdict': final_verdict},
+        'initial_review': {'scores': critique['review'].get('scores'),
+                           'overall': critique['review'].get('overall'),
+                           'verdict': critique['verdict']},
+        'revision_rounds': len(revise.get('rounds') or []),
         'blind': {'verdict': _art(ctx, 'blind')['verdict'],
                   'rounds': _art(ctx, 'blind')['rounds']},
         'render': {key: render.get(key) for key in ('pages', 'body_pages', 'page_limit')},

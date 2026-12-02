@@ -5,8 +5,8 @@
 //! join dialog): one row per joined server with its link status, "Join a
 //! server…" (a native input dialog), leaving a server, the permission tiers,
 //! Computer Control on/off, "Connect through browser" (opens the server's
-//! `#tofu-agent-relay` page) and Quit. Strings come from the native-chrome i18n
-//! source the Python tray uses (`desktop/_tk_theme.py` STRINGS, embedded by
+//! `#tofu-agent-relay` page) and Quit. Strings come from the shared bilingual
+//! UI strings contract (`contracts/desktop_ui_strings_v1.json`, embedded by
 //! build.rs). Toggles change the shared permission set in place (every link
 //! re-declares it on its next poll) and persist in the config file's
 //! `computer_control` blob, the keys of the launcher's

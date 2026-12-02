@@ -152,6 +152,7 @@ _PASS_THROUGH = {
     'encode_cancellation': 'reason',
     'abort_attempt': 'abort_reason',
     'stale_attempt_abort_reason': 'fallback',
+    '_stamp_task_abort': 'reason',
 }
 # A function whose returned value is stamped.
 _RETURNS_A_REASON = frozenset({'stale_attempt_abort_reason', 'authority_stop_reason'})
@@ -165,6 +166,7 @@ _PASS_THROUGH_WRITES = frozenset({
     ('lib/tasks_pkg/manager/_registry.py', '_mark_shutdown_quiesced'),
     ('lib/tasks_pkg/manager/_registry.py', 'abort_running_tasks_for_conv._mark_aborted'),
     ('lib/turn_lifecycle.py', 'abort_attempt'),
+    ('lib/turn_lifecycle.py', '_stamp_task_abort'),
 })
 
 

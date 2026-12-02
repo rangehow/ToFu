@@ -17,15 +17,16 @@ tool_run_command``) are unaffected.  There is no dependency back on
 ``tools.py`` — the dispatch layer depends on this module, not the reverse.
 """
 
+import base64
 import contextvars
 import os
 from pathlib import Path
-import re as _re  # alias used by the retained _maybe_wrap_rm_with_trash
-import shlex
+import re as _re
 import stat
 import subprocess
 import time
 from lib.git_runtime import without_automatic_git_maintenance
+from lib.project_mod import _rust_bridge
 from lib.project_mod.workspace_lease import WorkspaceLeaseCancelled
 
 
@@ -114,155 +115,28 @@ _PYTHON_COMMAND_EXECUTABLE_RE = _re.compile(
 
 
 def _looks_like_python_command(command):
-    """Cheap import gate for the optional Python cache planner."""
-    try:
-        tokens = shlex.split(str(command or '').strip(), posix=True)
-    except ValueError:
-        return False
-    return bool(
-        tokens
-        and _PYTHON_COMMAND_EXECUTABLE_RE.fullmatch(
-            os.path.basename(tokens[0]))
-    )
+    """Cheap import gate for the optional Python cache planner (Rust engine)."""
+    return bool(_rust_bridge.call('runcmd_looks_like_python', {'command': str(command or '')}))
 
 
 def _has_dynamic_shell_syntax(source):
-    """Whether *source* needs shell expansion/control semantics.
-
-    A fast-path parser may consume quoted literals, including a quoted glob
-    used as a ``find -name`` argument. It must not consume separators,
-    redirections, substitutions, or unquoted glob/brace expansion: those stay
-    with the real shell. Backslash-escaped characters are static literals.
-    """
-    in_single = False
-    in_double = False
-    index = 0
-    while index < len(source):
-        char = source[index]
-        if char == '\\' and not in_single and index + 1 < len(source):
-            index += 2
-            continue
-        if char == "'" and not in_double:
-            in_single = not in_single
-        elif char == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double and char in '\n\r':
-            return True
-        elif not in_single and char in '$`':
-            return True
-        elif not in_single and not in_double and char in ';&|<>(){}*?[]#':
-            return True
-        index += 1
-    return False
+    """Whether *source* needs shell expansion/control semantics (Rust engine)."""
+    return bool(_rust_bridge.call('runcmd_has_dynamic_syntax', {'source': str(source or '')}))
 
 
 def _safe_fast_path_relative_path(path):
-    value = str(path or '')
-    if (not value or os.path.isabs(value) or value.startswith('~')
-            or any(part == '..'
-                   for part in value.replace('\\', '/').split('/'))):
-        return None
-    return value
+    return _rust_bridge.call('runcmd_safe_rel_path', {'path': str(path or '')})
 
 
 def parse_safe_directory_listing_command(command):
-    """Return a bounded directory-listing request for a plain ``ls`` command.
-
-    The interception is intentionally narrower than shell parsing: one command,
-    one relative path, and presentation-only flags. Pipelines, expansions,
-    recursion, absolute/parent traversal, and multiple operands keep using the
-    ordinary shell so redirect/exit-code semantics are never silently changed.
-    """
-    source = str(command or '').strip()
-    if not source or _has_dynamic_shell_syntax(source):
-        return None
-    try:
-        tokens = shlex.split(source, posix=True)
-    except ValueError:
-        return None
-    if not tokens or tokens[0] not in _LS_FAST_PATH_EXECUTABLES:
-        return None
-
-    paths = []
-    show_hidden = False
-    options_done = False
-    for token in tokens[1:]:
-        if not options_done and token == '--':
-            options_done = True
-            continue
-        if not options_done and token.startswith('--'):
-            option, separator, value = token.partition('=')
-            if option == '--color' and (not separator or value in {
-                    'always', 'auto', 'never'}):
-                continue
-            if option not in _DIRECTORY_LISTING_LONG_FLAGS or separator:
-                return None
-            if option in {'--all', '--almost-all'}:
-                show_hidden = True
-            continue
-        if not options_done and token.startswith('-') and token != '-':
-            flags = token[1:]
-            if not flags or any(flag not in _DIRECTORY_LISTING_SHORT_FLAGS
-                                for flag in flags):
-                return None
-            if 'a' in flags or 'A' in flags:
-                show_hidden = True
-            continue
-        paths.append(token)
-
-    if len(paths) > 1:
-        return None
-    path = paths[0] if paths else '.'
-    path = _safe_fast_path_relative_path(path)
-    if path is None:
-        return None
-    return {'path': path, 'show_hidden': show_hidden}
+    """Return a bounded directory-listing request for a plain ``ls`` command (Rust engine)."""
+    return _rust_bridge.call('runcmd_parse_safe_ls', {'command': str(command or '')})
 
 
 def _parse_find_tail_ops(tail_segments):
-    """Parse whitelisted pipe tails (``head``/``wc -l``/``sort``) into ops.
-
-    Returns an ordered op list — ``('head', K)``, ``('sort',)``, ``('wc',)`` —
-    or None when any segment falls outside the provably-streamable set.
-    """
-    ops = []
-    for segment in tail_segments:
-        if _has_dynamic_shell_syntax(segment):
-            return None
-        try:
-            tokens = shlex.split(segment.strip(), posix=True)
-        except ValueError:
-            return None
-        if not tokens:
-            return None
-        head, args = tokens[0].split('/')[-1], tokens[1:]
-        if head == 'head':
-            count = 10
-            index = 0
-            while index < len(args):
-                tok = args[index]
-                if tok == '-n' and index + 1 < len(args) \
-                        and args[index + 1].lstrip('-').isdigit():
-                    count = int(args[index + 1])
-                    index += 2
-                    continue
-                if tok.startswith('-n') and tok[2:].isdigit():
-                    count = int(tok[2:])
-                    index += 1
-                    continue
-                if re_fullmatch_int(tok):
-                    count = int(tok[1:])
-                    index += 1
-                    continue
-                return None
-            ops.append(('head', count))
-        elif head == 'wc' and args == ['-l']:
-            ops.append(('wc',))
-        elif head == 'sort' and not args:
-            ops.append(('sort',))
-        else:
-            return None
-    return ops
+    """Parse whitelisted pipe tails (``head``/``wc -l``/``sort``) into ops (Rust engine)."""
+    res = _rust_bridge.call('runcmd_parse_find_tail', {'tail_segments': list(tail_segments)})
+    return [tuple(op) for op in res] if res is not None else None
 
 
 def re_fullmatch_int(token):
@@ -271,139 +145,15 @@ def re_fullmatch_int(token):
 
 
 def parse_safe_file_find_command(command):
-    """Translate the safe, index-compatible subset of GNU ``find``.
-
-    Accepted shapes have one relative root; basename ``-name``/``-iname``
-    predicates (singly or as a ``-name a -o -name b`` union of one case
-    mode); optional ``-type f``/``-type d``; optional ``-maxdepth`` /
-    ``-mindepth`` bounds; and an optional trailing ``-print``. A pipeline of
-    whitelisted stream tails is also accepted: ``| head [-n K|-K]``,
-    ``| wc -l``, ``| sort`` in any combination. Complex expressions,
-    mutation, dynamic shell input, and unrecognized tail commands
-    deliberately return ``None`` and retain the real ``find`` plus its
-    existing segment timeout.
-    """
-    source = str(command or '').strip()
-    if not source:
-        return None
-    spans = _split_pipeline_spans(source)
-    if not spans:
-        return None
-    find_source = source[spans[0][0]:spans[0][1]].strip()
-    tail_ops = None
-    if len(spans) > 1:
-        tail_segments = [source[s:e] for s, e in spans[1:]]
-        tail_ops = _parse_find_tail_ops(tail_segments)
-        if tail_ops is None:
-            return None
-    if _has_dynamic_shell_syntax(find_source):
-        return None
-    try:
-        tokens = shlex.split(find_source, posix=True)
-    except ValueError:
-        return None
-    if not tokens or tokens[0] not in _FIND_FAST_PATH_EXECUTABLES:
-        return None
-
-    index = 1
-    path = '.'
-    if index < len(tokens) and not tokens[index].startswith('-'):
-        path = tokens[index]
-        index += 1
-    path = _safe_fast_path_relative_path(path)
-    if path is None:
-        return None
-
-    patterns = []
-    case_modes = set()
-    entry_type = 'any'
-    max_depth = None
-    min_depth = 0
-    saw_predicate = False
-    pending_union = False
-    while index < len(tokens):
-        token = tokens[index]
-        if token in {'-name', '-iname'}:
-            if index + 1 >= len(tokens):
-                return None
-            pattern = tokens[index + 1]
-            if not pattern or '/' in pattern or '\\' in pattern:
-                return None
-            patterns.append(pattern)
-            case_modes.add(token == '-name')
-            saw_predicate = True
-            pending_union = False
-            index += 2
-            continue
-        if token == '-o':
-            # Only the ``-name a -o -name b`` union: an -o must sit between
-            # two name predicates (verified on the next iteration).
-            if not saw_predicate or pending_union:
-                return None
-            if index + 2 >= len(tokens) \
-                    or tokens[index + 1] not in {'-name', '-iname'}:
-                return None
-            pending_union = True
-            index += 1
-            continue
-        if token == '-type':
-            if entry_type != 'any' or index + 1 >= len(tokens) \
-                    or tokens[index + 1] not in ('f', 'd'):
-                return None
-            entry_type = tokens[index + 1]
-            index += 2
-            continue
-        if token in ('-maxdepth', '-mindepth'):
-            if index + 1 >= len(tokens) or not tokens[index + 1].isdigit():
-                return None
-            if token == '-maxdepth':
-                if max_depth is not None:
-                    return None
-                max_depth = int(tokens[index + 1])
-            else:
-                if min_depth:
-                    return None
-                min_depth = int(tokens[index + 1])
-            index += 2
-            continue
-        if token == '-print' and index == len(tokens) - 1:
-            index += 1
-            continue
-        return None
-    if pending_union or len(case_modes) > 1:
-        return None
-    if max_depth is not None and max_depth < min_depth:
-        # GNU evaluates both predicates; the result is provably empty unless
-        # the root itself qualifies at depth 0 — keep native for the edge.
-        return None
-    case_sensitive = True if not case_modes else case_modes.pop()
-    return {
-        'path': path,
-        'patterns': patterns or ['*'],
-        # Legacy single-pattern alias (remote delegate, older callers).
-        'pattern': (patterns or ['*'])[0],
-        'case_sensitive': case_sensitive,
-        'entry_type': entry_type,
-        'max_depth': max_depth,
-        'min_depth': min_depth,
-        'tail': tail_ops,
-        'max_results': 500,
-        # The remote project_find_files delegate covers only the legacy
-        # subset (single pattern, files only, unbounded depth, no tail).
-        'remote_safe': bool(
-            len(patterns) <= 1 and entry_type == 'f'
-            and max_depth is None and min_depth == 0 and tail_ops is None),
-    }
+    """Translate the safe, index-compatible subset of GNU ``find`` (Rust engine)."""
+    res = _rust_bridge.call('runcmd_parse_safe_find', {'command': str(command or '')})
+    if res is not None and res.get('tail') is not None:
+        res['tail'] = [tuple(op) for op in res['tail']]
+    return res
 
 
 def _timeout_scan_wrapper_args(timeout_binary):
-    """Probe one timeout binary and return only options it advertises.
-
-    GNU coreutils before 8.23 has no ``--verbose``; BusyBox variants may only
-    expose short signal/kill flags. The duration-only form is the safe final
-    fallback, so a compatibility optimization can never make ``find`` fail at
-    process startup merely because of the host's timeout version.
-    """
+    """Probe one timeout binary and return only options it advertises."""
     cached = _TIMEOUT_SCAN_ARGS.get(timeout_binary)
     if cached is not None:
         return cached
@@ -414,18 +164,7 @@ def _timeout_scan_wrapper_args(timeout_binary):
         help_text = f'{probe.stdout}\n{probe.stderr}'
     except (OSError, subprocess.SubprocessError):
         help_text = ''
-    args = []
-    if '--verbose' in help_text:
-        args.append('--verbose')
-    if '--signal' in help_text:
-        args.append('--signal=TERM')
-    elif _re.search(r'(?m)(?:^|[\s,])-s(?:[\s,=]|$)', help_text):
-        args.extend(('-s', 'TERM'))
-    if '--kill-after' in help_text:
-        args.append('--kill-after=2s')
-    elif _re.search(r'(?m)(?:^|[\s,])-k(?:[\s,=]|$)', help_text):
-        args.extend(('-k', '2s'))
-    result = tuple(args)
+    result = tuple(_rust_bridge.call('runcmd_parse_timeout_help', {'help_text': help_text}))
     if len(_TIMEOUT_SCAN_ARGS) >= 4:
         _TIMEOUT_SCAN_ARGS.clear()
     _TIMEOUT_SCAN_ARGS[timeout_binary] = result
@@ -435,146 +174,42 @@ def _timeout_scan_wrapper_args(timeout_binary):
 def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
                  owner_user_id=None, project_root=None, venv_start=None, project_path=None,
                  task=None):
-    """Build a credential-scoped child environment for one command.
-
-    Persistent CLI paths/caches share the MCP launch contract. The nearest
-    valid .venv between cwd (or *venv_start*, the directory a leading ``cd``
-    enters, when it lies inside the root) and the explicit project root selects Python;
-    server-only Python/conda activation and ambient secrets do not propagate.
-    Skill and explicitly selected vault capabilities retain their admission.
-    Restricted callers receive workspace-local install/cache directories.
-    No shell startup script is sourced and no package is installed here.
-    """
-    # Ambient credentials and the server's storage handles are withheld here;
-    # skill bindings and selected vault entries are re-added below.
+    """Build a credential-scoped child environment for one command (Rust env/venv core)."""
     env = inherited_child_environment()
-    env['PYTHONUNBUFFERED'] = '1'
-    if os.name != 'nt':
-        env.setdefault('TERM', 'dumb')
-    # The lane CLI binds a lane to the conversation that created it; the task
-    # layer restores that record on the next tool call. These are command
-    # identity, never authority: the binding only changes this conversation's
-    # project roots and is revalidated against the repository's lane registry.
-    if task:
-        conversation = str(task.get('convId') or '')
-        if conversation:
-            env['TOFU_CONV_ID'] = conversation
-        task_id = str(task.get('id') or '')
-        if task_id:
-            env['TOFU_TASK_ID'] = task_id
-        owner = str(owner_user_id or '')
-        if owner:
-            env['TOFU_USER_ID'] = owner
-
-    # The caller resolved this additional set from the same strict vault
-    # snapshot as the selected overlay. No vault I/O happens here.
     for var in strip_credential_vars or ():
         env.pop(var, None)
-
-    # Skill-scoped bindings keep their separate declaration/eligibility path.
     try:
         from lib.skills.env import exec_env_overlay
         env.update(exec_env_overlay(
             project_path=cwd, owner_user_id=owner_user_id))
     except Exception as _env_e:
         logger.debug('[run_command] skill env overlay skipped: %s', _env_e)
-
-    # Only values resolved for THIS run_command invocation enter the child.
     if credential_env:
         env.update(credential_env)
 
-    # docs/CHANNELS.md C6: while Tofu's 大象 channel session lives it holds the
-    # dx-engine's per-host Web channel lock. A command's engine write (a dx-pura-api
-    # send, reply or subscribe) is refused at once with the engine's refusal, which
-    # names that holder and channel_send, instead of waiting out the engine's 120 s
-    # deadline: the skill CLI kills its engine at 120 s and reports that as a success.
-    env['DX_BROWSERLESS_WEB_LOCK_TIMEOUT_MS'] = '0'
-
-    # ── Block user-site-packages (~/.local/) writes & reads ──
-    env['PYTHONNOUSERSITE'] = '1'
-    env['PIP_USER'] = '0'
-    env.pop('PIP_TARGET', None)  # don't redirect pip elsewhere
-
-    # ── Hard guard against polluting the SERVER's own environment ──
-    # The #1 contamination incident: a benchmarked agent (or any user) runs
-    # ``pip install -e .`` in a workspace; if no per-workspace virtualenv is
-    # active, pip falls through to the conda env that launched the tofu
-    # server and writes an editable ``__editable__*.pth`` / ``.egg-link``
-    # straight into the SERVER's site-packages — silently hijacking
-    # ``import pytest`` / ``import sphinx`` / ``import matplotlib`` for the
-    # whole env (see scrub_envs.py and the swebench-env-isolation memories).
-    #
-    # ``PIP_REQUIRE_VIRTUALENV=1`` makes pip REFUSE to install unless a real
-    # virtualenv (one with a ``pyvenv.cfg`` → ``sys.prefix != base_prefix``)
-    # is active. A conda env is NOT a virtualenv by this test, so the tofu
-    # env is protected, while a per-task ``.venv/`` (activated below) is
-    # allowed. This converts a silent cross-env corruption into a loud,
-    # local "Could not find an activated virtualenv (required)" error in the
-    # agent's own command output — which is the correct, recoverable signal.
-    #
-    # Protect by default; a self-hosted user who genuinely wants the agent to
-    # install into the server's own (conda/base) environment can opt out by
-    # launching the server with ``TOFU_ALLOW_GLOBAL_PIP=1``.
-    if os.environ.get('TOFU_ALLOW_GLOBAL_PIP', '').strip().lower() not in (
-            '1', 'true', 'yes', 'on'):
-        env['PIP_REQUIRE_VIRTUALENV'] = '1'
-    else:
-        env.pop('PIP_REQUIRE_VIRTUALENV', None)
-
-    # ── Strip server-process-only env vars that pollute subprocess ──
-    # These come from the conda env that launched the tofu server.
-    # The agent's subprocess in a workspace MUST NOT inherit them or
-    # `python` / `pip` will resolve to the wrong env. CONDA_PREFIX is the
-    # critical one: pip/python use it to locate the install target, so
-    # leaving it set points writes back at the server's env even after the
-    # other CONDA_* markers are gone.
-    for key in ('CONDA_DEFAULT_ENV', 'CONDA_PROMPT_MODIFIER',
-                'CONDA_SHLVL', 'CONDA_EXE', '_CE_CONDA', '_CE_M',
-                'CONDA_PREFIX', 'CONDA_PREFIX_1', 'CONDA_PREFIX_2'):
-        env.pop(key, None)
-    # LD_LIBRARY_PATH from server (sglang env) breaks Python ABI in
-    # workspace conda envs (different libpython.so). Strip it.
-    env.pop('LD_LIBRARY_PATH', None)
-    # Server's PYTHONPATH (spark-3.0 jars etc.) interferes with workspace
-    # source imports. Reset.
-    env.pop('PYTHONPATH', None)
-
-    # Build from the explicit project anchor, so a subdirectory cwd keeps
-    # the same Python packages. Never search above this authorized boundary.
     from lib.tools.process_environment import (
         apply_tool_paths, bind_runtime_base, tool_cache_root, validate_environment,
     )
+    from lib.project_mod.abs_path_guard import is_restricted
+    from runtime_path_policy import get_runtime_base
     bind_runtime_base(env)
     root = os.path.realpath(project_root or cwd) if (project_root or cwd) else None
-
-    # Managed chat output can live beneath the source checkout's data directory.
-    # Plain `git status` must not discover that server repository as its own.
-    # Explicit SDK/project bindings outside this namespace are unchanged.
-    if root:
-        from pathlib import Path
-        from runtime_path_policy import get_runtime_base
-        managed_base = Path(get_runtime_base()) / 'data' / 'conversation_workspaces'
-        relative = Path(root).relative_to(managed_base) if Path(root).is_relative_to(managed_base) else None
-        if relative is not None and len(relative.parts) >= 2:
-            ceiling = str(managed_base / relative.parts[0])
-            env['GIT_CEILING_DIRECTORIES'] = os.pathsep.join(filter(None, [
-                env.get('GIT_CEILING_DIRECTORIES'), ceiling]))
-            for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'):
-                env.pop(key, None)
-    from lib.project_mod.abs_path_guard import is_restricted
     restricted = is_restricted()
-    if restricted:
-        # Remote commands cannot reuse a machine-wide installed-tool directory.
-        if cwd:
-            for key in ('UV_CACHE_DIR', 'XDG_CACHE_HOME', 'npm_config_cache',
-                        'PIP_CACHE_DIR', 'XDG_DATA_HOME', 'UV_PYTHON_INSTALL_DIR',
-                        'UV_TOOL_DIR', 'UV_TOOL_BIN_DIR', 'CARGO_HOME',
-                        'npm_config_prefix', 'NPM_CONFIG_PREFIX'):
-                env.pop(key, None)
-            env['HOME'] = os.path.realpath(cwd)
-        cache_root = os.path.join(root, '.tofu', 'tool-cache') if root else None
-    else:
-        cache_root = tool_cache_root()
+    env = _rust_bridge.call('rc_sanitize_cmd_env_base', {
+        'env': env,
+        'strip_credential_vars': [],
+        'allow_global_pip': os.environ.get('TOFU_ALLOW_GLOBAL_PIP', '').strip().lower() in (
+            '1', 'true', 'yes', 'on'),
+        'is_posix': os.name != 'nt',
+        'conv_id': str(task.get('convId') or '') if task else None,
+        'task_id': str(task.get('id') or '') if task else None,
+        'owner_user_id': str(owner_user_id or '') if task else None,
+        'root': root,
+        'cwd': cwd,
+        'managed_workspaces_base': os.path.join(str(get_runtime_base()), 'data', 'conversation_workspaces'),
+        'restricted': bool(restricted),
+    })
+    cache_root = (os.path.join(root, '.tofu', 'tool-cache') if root else None) if restricted else tool_cache_root()
     if cache_root:
         from lib.tools.tool_cache_retention import command_uv_cache
         env.setdefault('UV_CACHE_DIR', command_uv_cache(cache_root))
@@ -584,84 +219,44 @@ def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
         from lib.project_mod.task_spares import checkout_scratch
         scratch = checkout_scratch(root)
         if scratch is not None:
-            # A managed task checkout cannot silently reuse an installer's
-            # persistent package cache: uv and pip write cache entries even
-            # when every install target is in scratch. Each task gets its own
-            # caches under its command scratch, removed with the checkout.
-            # A project toolchain declaration below may still name persistent
-            # caches/tool directories explicitly.
             from lib.tools.process_environment import tool_cache_defaults
             from chromium_env import playwright_registry
             scratch = os.path.abspath(scratch)
-            # Playwright derives its registry from XDG_CACHE_HOME; pin the
-            # registry this command would have used before redirecting it.
             registry = playwright_registry(env)
             for key in ('TMPDIR', 'TMP', 'TEMP'):
                 env[key] = scratch
             task_caches = tool_cache_defaults(os.path.join(scratch, 'cache'))
-            for key in ('UV_CACHE_DIR', 'XDG_CACHE_HOME', 'npm_config_cache',
-                        'PIP_CACHE_DIR'):
+            for key in ('UV_CACHE_DIR', 'XDG_CACHE_HOME', 'npm_config_cache', 'PIP_CACHE_DIR'):
                 env[key] = task_caches[key]
             env['NPM_CONFIG_CACHE'] = task_caches['npm_config_cache']
             if registry and playwright_registry(env) != registry:
                 env['PLAYWRIGHT_BROWSERS_PATH'] = registry
-    # The project's declared persistent toolchains (tofu.toolchains.json); a
-    # malformed declaration raises, which refuses the command with its reason.
-    # Applied after task caches so an explicit declaration keeps its persistent
-    # install path, while undeclared caches stay task-local.
     from lib.project_mod.toolchains import apply_project_toolchains
     apply_project_toolchains(env, root)
-    # A server activation marker does not identify the command's interpreter.
     env.pop('VIRTUAL_ENV', None)
     env.pop('PYTHONHOME', None)
     if cwd and root:
-        current = os.path.realpath(cwd)
-        if os.path.commonpath([current, root]) != root:
-            raise ValueError('Command directory is outside its environment root')
-        if venv_start:
-            start = os.path.realpath(venv_start)
-            if os.path.commonpath([start, root]) == root:
-                current = start
-        while True:
-            virtualenv = os.path.join(current, '.venv')
-            venv_bin = os.path.join(virtualenv, 'Scripts' if os.name == 'nt' else 'bin')
-            if os.path.isfile(os.path.join(virtualenv, 'pyvenv.cfg')):
-                python = os.path.join(venv_bin, 'python.exe' if os.name == 'nt' else 'python')
-                if restricted and os.path.commonpath([os.path.realpath(virtualenv), root]) != root:
-                    raise ValueError('Project .venv escapes its authorized environment root')
-                if not os.path.isfile(python) or not os.access(python, os.X_OK):
-                    from lib.project_mod.python_unavailable import block_unavailable_python
-                    block_unavailable_python(env, cache_root=cache_root)
-                    break
-                env['VIRTUAL_ENV'] = virtualenv
-                env['PATH'] = venv_bin + os.pathsep + env.get('PATH', os.defpath)
-                env['PYTHONPATH'] = os.pathsep.join(
-                    [os.path.join(current, 'src'), current]
-                    if os.path.isdir(os.path.join(current, 'src')) else [current])
-                break
-            if current == root:
-                break
-            current = os.path.dirname(current)
-
-    # Portable sandbox env-jail (restricted/agent-run principals only):
-    #   point HOME/TMPDIR inside the workspace and prepend the rm/mv shim dir
-    #   to PATH. Applied LAST so the shim dir wins over venv/system bins.
-    #   Local desktop/CLI callers are not restricted → untouched.
+        venv_res = _rust_bridge.call('rc_find_project_venv', {
+            'cwd': cwd, 'root': root, 'venv_start': venv_start,
+            'restricted': bool(restricted),
+            'existing_path': env.get('PATH', os.defpath),
+        })
+        if venv_res['status'] == 'unavailable':
+            from lib.project_mod.python_unavailable import block_unavailable_python
+            block_unavailable_python(env, cache_root=cache_root)
+        elif venv_res['status'] == 'found':
+            env['VIRTUAL_ENV'] = venv_res['VIRTUAL_ENV']
+            env['PATH'] = venv_res['PATH']
+            env['PYTHONPATH'] = venv_res['PYTHONPATH']
     try:
-        from lib.project_mod.abs_path_guard import is_restricted
-        if cwd and is_restricted():
+        if cwd and restricted:
             from lib.project_mod import portable_sandbox
             portable_sandbox.prepare_env(env, cwd)
     except Exception as e:
         logger.debug('[RunCommand] portable sandbox env prep skipped: %s', e)
-
-    # Must run last, after the project .venv is prepended, so a venv's own
-    # ``hope``/``mlp`` cannot shadow the owner policy launchers. Environment
-    # preparation failures are surfaced by run_command rather than disabling it.
     from lib.tools.hope_queue_policy_launcher import apply_hope_queue_policy
     apply_hope_queue_policy(
         env, owner_user_id=owner_user_id, project_path=project_path, cwd=cwd)
-
     validate_environment(env)
     return env
 
@@ -722,156 +317,34 @@ except (ValueError, TypeError) as e:
 
 
 def _trash_workspace_root(cwd):
-    """Resolve the enclosing workspace (git) root for the recoverable-delete bin.
-
-    The undo bin belongs to the WORKSPACE, not to whatever subdirectory the
-    command happens to run in: a command started in ``lib/tasks_pkg`` used to drop a
-    ``.tofu_trash/`` full of stale source copies right inside the source
-    tree (found 2026-08-20: 161K of old orchestrator snapshots under
-    ``lib/tasks_pkg/.tofu_trash``). Walk up from ``cwd`` to the nearest
-    directory containing a ``.git`` entry (directory OR git-worktree file);
-    fall back to ``cwd`` itself when there is none (temp dirs, un-versioned
-    workspaces — the historical behaviour).
-    """
-    if not cwd or not os.path.isabs(cwd):
+    """Resolve the enclosing workspace (git) root for the recoverable-delete bin (Rust engine)."""
+    if not cwd:
         return cwd
-    d = os.path.normpath(cwd)
-    while True:
-        if os.path.exists(os.path.join(d, '.git')):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            return cwd
-        d = parent
+    return _rust_bridge.call('runcmd_trash_root', {'cwd': cwd})
+
 
 def _maybe_wrap_rm_with_trash(command, cwd):
-    """Prepend an ``rm`` shell-function shim that trashes instead of deletes.
-
-    Returns the (possibly rewritten) command. No-op when disabled, when the
-    command has no ``rm`` segment, or when the command already references the
-    trash dir (avoid double-wrapping). The shim moves each target under
-    ``<workspace-root>/.tofu_trash/<timestamp>/`` preserving relative layout
-    (the workspace root is resolved by ``_trash_workspace_root`` so a command
-    started in a subdirectory never drops the bin inside the source tree);
-    ``-f`` on
-    a missing file still succeeds (exit 0) to match ``rm`` semantics. On each
-    delete it also lazily prunes trash entries older than
-    ``TOFU_TRASH_TTL_DAYS`` (default 7) so the bin can't grow unbounded.
-
-    The trash is the WORKSPACE's undo bin, not the machine's. An absolute
-    operand that resolves OUTSIDE ``cwd`` (the routine
-    ``rm -rf /tmp/wt_fill`` temp-worktree cleanup) is deleted DIRECTLY by the
-    real ``rm`` inside the shim — moving it into the project trash is a
-    cross-device copy of the whole tree into the workspace (minutes on a
-    FUSE mount) and fills the bin with non-project temp data. This path only
-    became live when the blunt ``rm -rf /`` dangerous-pattern regex was
-    removed (2026-07-28): before that, every absolute delete was refused
-    upstream, so the shim never saw an outside-workspace target. Relative
-    and in-workspace absolute operands keep full trash semantics. A relative
-    operand is judged where the shell stands when ``rm`` runs (``$PWD``), so
-    after ``cd /tmp/x`` in the same command ``rm -rf A`` deletes /tmp/x/A
-    directly instead of copying it into the workspace bin. The boundary is
-    textual (the workspace path or its realpath as a prefix) and only applied
-    when ``cwd`` is itself absolute; otherwise every operand keeps the old
-    trash behaviour (fail-safe toward recoverability).
-    """
+    """Prepend an ``rm`` shell-function shim that trashes instead of deletes (Rust engine)."""
     if not _RM_TRASH_ENABLED or not command:
         return command
-    # Cheap pre-check: only wrap when an `rm` actually appears as a command
-    # token (not inside a path/string like `confirm.txt`).
-    if not _re.search(r'(^|[|&;]|\s)rm(\s|$)', command):
-        return command
-    if _TRASH_DIRNAME in command:
-        return command
-    trash_base = _trash_workspace_root(cwd)
-    trash_root = os.path.join(trash_base or '.', _TRASH_DIRNAME)
-    _ws = (os.path.normpath(trash_base)
-           if trash_base and os.path.isabs(trash_base) else None)
-    if _ws == os.sep:
-        _ws = None  # root cwd: every absolute path is "inside" — trash all
-    # Lazy retention prune: drop trash timestamp-dirs older than the TTL so the
-    # bin can't grow unbounded. Runs at the START of the command, while `rm` is
-    # still the real binary (before the function below shadows it). No-op when
-    # the trash dir doesn't exist yet or TTL is disabled (0).
-    prune = ''
-    if _TRASH_TTL_DAYS > 0:
-        prune = (
-            'find "{trash}" -mindepth 1 -maxdepth 1 -type d -mtime +{ttl} '
-            '-exec rm -rf {} + 2>/dev/null; '
-        ).replace('{ttl}', str(_TRASH_TTL_DAYS)).replace('{trash}', trash_root)
-    # POSIX shell function: route every `rm` through a move-to-trash that
-    # ignores rm's own flags (-r/-f/-rf/...) and trashes the file operands.
-    # The trash root is made self-ignoring (a `.gitignore` containing `*`) so
-    # trashed files never leak into git in WHATEVER repo the command runs in —
-    # cwd may be a cloned target repo (e.g. an eval workdir) that has its own
-    # git and no knowledge of our top-level .gitignore. Without this, `git add
-    # -A` there would sweep trashed files into the captured diff.
-    # `_td` is created LAZILY on the first trashed operand so an
-    # outside-only delete leaves no empty timestamp dir behind; `_rc`
-    # surfaces a real-rm failure for the direct-delete branch (the trash
-    # branch keeps its historical always-0 best-effort semantics).
-    outside_branch = ''
-    if _ws:
-        # Without $PWD the operand stays relative, matches no absolute
-        # pattern and is trashed.
-        outside_branch = (
-            'case "$_a" in /*) _p=$_a;; *) _p=${PWD:+$PWD/}$_a;; esac; '
-            'case "$_p" in '
-            '"{ws}"|"{ws}/"*|"{real}"|"{real}/"*) ;; '
-            '/*) command rm -rf -- "$_a" || _rc=$?; continue;; '
-            'esac; '
-        ).replace('{ws}', _ws).replace('{real}', os.path.realpath(_ws))
-    shim = prune + (
-        'rm() { '
-        '_td=; _rc=0; '
-        'for _a in "$@"; do '
-        'case "$_a" in -*) continue;; esac; '
-        '[ -e "$_a" ] || [ -L "$_a" ] || continue; '
-        # Like rm (POSIX), refuse an operand whose last component is . or ..:
-        # mv cannot rename it, and the cp -a fallback copied the tree into the
-        # bin and reported success.
-        '_b=$_a; while [ "${_b%/}" != "$_b" ] && [ -n "${_b%/}" ]; do _b=${_b%/}; done; '
-        "case \"/$_b\" in */.|*/..) printf \"rm: refusing to remove '.' or '..' directory: "
-        "skipping '%s'\\n\" \"$_a\" >&2; _rc=1; continue;; esac; "
-        + outside_branch +
-        # A directory tagged per the Cache Directory Tagging spec (every Cargo
-        # target) is reconstructible build output: undo would only keep
-        # gigabytes of it in the trash until the TTL.
-        'if [ -d "$_a" ] && [ ! -L "$_a" ] && [ -f "$_a/CACHEDIR.TAG" ]; then '
-        'command rm -rf -- "$_a" || _rc=$?; continue; fi; '
-        'if [ -z "$_td" ]; then '
-        '_td="{trash}/$(date +%Y%m%d_%H%M%S_%N)"; mkdir -p "$_td"; '
-        '[ -f "{trash}/.gitignore" ] || printf "*\\n" > "{trash}/.gitignore" 2>/dev/null; '
-        'fi; '
-        'mkdir -p "$_td/$(dirname "$_a")" 2>/dev/null; '
-        'mv "$_a" "$_td/$_a" 2>/dev/null || cp -a "$_a" "$_td/$_a" 2>/dev/null; '
-        'done; return $_rc; }; '
-    ).replace('{trash}', trash_root)
-    return shim + command
-    # All segments are known read-only
-    return False
+    return _rust_bridge.call('runcmd_wrap_rm_trash', {
+        'command': command,
+        'cwd': cwd or '',
+        'trash_dirname': _TRASH_DIRNAME,
+        'ttl_days': _TRASH_TTL_DAYS,
+        'enabled': bool(_RM_TRASH_ENABLED),
+    })
 
 
 def _snapshot_scope_rel_targets(write_targets):
-    """Return bounded literal paths, or None when shell expansion is required."""
-    if not write_targets or len(write_targets) > _SCOPED_SNAPSHOT_MAX_TARGETS:
+    """Return bounded literal paths, or None when shell expansion is required (Rust engine)."""
+    if not write_targets:
         return None
-    clean = set()
-    for value in write_targets:
-        if not isinstance(value, str) or not value or len(value) > 4096:
-            return None
-        if value[0] in ('"', "'"):
-            if len(value) < 2 or value[-1] != value[0]:
-                return None
-            value = value[1:-1]
-        if any(char in value for char in '*?[$`~{}\\\x00\n\r\"\''):
-            return None
-        normalized = os.path.normpath(value)
-        if (os.path.isabs(normalized) or normalized in ('.', '..')
-                or normalized.startswith('..' + os.sep)):
-            return None
-        clean.add(normalized)
-    return clean
+    res = _rust_bridge.call('runcmd_snapshot_scope_targets', {
+        'write_targets': list(write_targets),
+        'max_targets': _SCOPED_SNAPSHOT_MAX_TARGETS,
+    }, sanitize=True)
+    return set(res) if res is not None else None
 
 
 def _snapshot_targets(base_path, targets):
@@ -959,68 +432,53 @@ def _snapshot_project_files(base_path, *, _targets=None):
     if _targets is None:
         visit(base, 0)
         return snapshot
-    # Parent targets cover their descendants. Sort only the <=64 admitted
-    # targets, never a directory's potentially unbounded entries.
-    selected = []
-    for relative in sorted(_targets):
+    planned_targets = _rust_bridge.call('rc_filter_snapshot_targets', {
+        'targets': list(_targets), 'sep': os.sep,
+        'ignore_dirs': list(IGNORE_DIRS), 'extra_ignore': list(_SNAPSHOT_EXTRA_IGNORE),
+        'max_depth': _SNAPSHOT_MAX_DEPTH,
+    })
+    for item in planned_targets:
         if exhausted():
             break
-        if any(relative.startswith(parent + os.sep) for parent in selected):
-            continue
-        selected.append(relative)
-        parts = relative.split(os.sep)
-        if len(parts) - 1 > _SNAPSHOT_MAX_DEPTH:
+        relative, parts_len = item['relative'], int(item['parts_len'])
+        if item['depth_exceeded']:
             snapshot.complete = False
             continue
-        if any(part in IGNORE_DIRS or part in _SNAPSHOT_EXTRA_IGNORE for part in parts[:-1]):
+        if item['ancestor_ignored']:
             continue
-        if remaining < len(parts):
+        if remaining < parts_len:
             snapshot.complete = False
             break
-        remaining -= len(parts)
+        remaining -= parts_len
         try:
             with anchored_parent(base, relative, snapshot.root_identity) as (parent, name):
                 metadata = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if stat.S_ISDIR(metadata.st_mode):
-                if parts[-1] not in IGNORE_DIRS and parts[-1] not in _SNAPSHOT_EXTRA_IGNORE:
-                    if len(parts) > _SNAPSHOT_MAX_DEPTH:
+                if not item['leaf_ignored']:
+                    if parts_len > _SNAPSHOT_MAX_DEPTH:
                         snapshot.complete = False
                     else:
-                        visit(os.path.join(base, relative), len(parts))
+                        visit(os.path.join(base, relative), parts_len)
             elif stat.S_ISREG(metadata.st_mode):
                 if len(snapshot) >= _SNAPSHOT_MAX_FILES:
                     snapshot.complete = False
                     break
                 snapshot.capture(relative, metadata)
         except FileNotFoundError:
-            pass  # A known absent target is valid creation evidence.
+            pass
         except (OSError, ValueError, NotImplementedError):
             snapshot.complete = False
     return snapshot
 
 
 def _diff_snapshots(base_path, before, after):
-    """Compare two snapshots to find created, deleted, and modified files.
-
-    Each snapshot maps ``rel_path → (mtime, size)``.  A file is reported
-    ``modified`` when its mtime or size changed. Incomplete snapshots cannot
-    establish absence, so they never infer creation or deletion from omission.
-
-    Returns list of dicts: [{rel_path, change_type}] where change_type is
-    'created', 'deleted', or 'modified'.
-    """
-    changes = []
-    all_paths = set(before.keys()) | set(after.keys())
-    for rel in sorted(all_paths):
-        in_before = rel in before
-        in_after = rel in after
-        if in_after and not in_before and getattr(before, 'complete', True):
-            changes.append({'rel_path': rel, 'change_type': 'created'})
-        elif in_before and not in_after and getattr(after, 'complete', True):
-            changes.append({'rel_path': rel, 'change_type': 'deleted'})
-        elif in_before and in_after and before[rel] != after[rel]:
-            changes.append({'rel_path': rel, 'change_type': 'modified'})
-    return changes
+    """Compare two snapshots to find created, deleted, and modified files (Rust engine)."""
+    return _rust_bridge.call('runcmd_diff_snapshots', {
+        'before': {k: list(v) for k, v in before.items()},
+        'before_complete': bool(getattr(before, 'complete', True)),
+        'after': {k: list(v) for k, v in after.items()},
+        'after_complete': bool(getattr(after, 'complete', True)),
+    })
 
 
 def _record_run_command_changes(base_path, changes, conv_id=None, task_id=None):
@@ -1055,54 +513,33 @@ def _record_run_command_changes(base_path, changes, conv_id=None, task_id=None):
 
 
 def _display_command(command):
-    """Bounded single-line command echo for the result header.
-
-    The ``$ <cmd>`` header is the result's identity in the transcript and the
-    prefix anchor of the structural error stamp (``_stamp_execution_error``
-    keys on successful results carrying an execution-layer header), so it
-    stays — but a heredoc or multi-KB one-liner must not be echoed in full.
-    Multi-line commands fold to their first line with an explicit marker.
-    """
-    text = (command or '').strip()
-    first_line, sep, _rest = text.partition('\n')
-    display = first_line.rstrip()
-    if sep:
-        display += ' …'
-    if len(display) > 200:
-        display = display[:200] + '…'
-    return display
+    """Bounded single-line command echo for the result header (Rust engine)."""
+    return _rust_bridge.call('runcmd_display_command', {'command': command or ''})
 
 
-# ═══════════════════════════════════════════════════════
-#  Credential redaction
-# ═══════════════════════════════════════════════════════
-
-# The vault values injected into the current command's child. Captures
-# (``_BoundedCommandStream``) and the one result formatter every run_command
-# and background-command result passes through (``_format_run_output``) read
-# it; only ``_CommandRedaction`` sets it.
 _injected_credentials = contextvars.ContextVar(
     'tofu_run_command_injected_credentials', default=None)
 
 
 class _CredentialValues:
-    """Exact values of injected vault credentials and their redaction markers."""
+    """Exact values of injected vault credentials and their redaction markers (Rust-backed)."""
 
     def __init__(self, markers):
         self.markers = dict(markers)
-        # Longest first, so a value that contains another is replaced whole.
         self.text_pairs = sorted(self.markers.items(), key=lambda pair: -len(pair[0]))
         self.byte_pairs = [(value.encode('utf-8'), marker.encode('utf-8'))
                            for value, marker in self.text_pairs]
+        self._b64_pairs = [
+            [base64.b64encode(v).decode('ascii'), base64.b64encode(m).decode('ascii')]
+            for v, m in self.byte_pairs
+        ]
 
     @classmethod
     def from_env(cls, credential_env):
-        markers = {}
-        for name in sorted(credential_env or {}):
-            value = credential_env[name]
-            if isinstance(value, str) and value and value not in markers:
-                markers[value] = f'[redacted credential: {name}]'
-        return cls(markers)
+        res = _rust_bridge.call('rc_credential_markers', {
+            'credential_env': dict(credential_env or {}),
+        }, sanitize=True)
+        return cls(res['markers'])
 
     def __bool__(self):
         return bool(self.markers)
@@ -1111,43 +548,31 @@ class _CredentialValues:
         return _CredentialValues({**other.markers, **self.markers})
 
     def redact(self, text):
-        for value, marker in self.text_pairs:
-            text = text.replace(value, marker)
-        return text
+        if not self.text_pairs or not text:
+            return text
+        return _rust_bridge.call('runcmd_redact_text', {
+            'text': text,
+            'pairs': [[v, m] for v, m in self.text_pairs],
+        })
 
     def stream(self, *, text):
-        return _RedactingStream(self.text_pairs if text else self.byte_pairs,
-                                '' if text else b'')
+        return _RedactingStream(
+            self.text_pairs if text else self._b64_pairs,
+            '' if text else b'',
+            is_text=text,
+        )
 
     def redact_bytes(self, data):
         stream = self.stream(text=False)
         return stream.feed(data) + stream.flush()
 
     def redact_cut(self, head, tail):
-        """Redact the bytes kept on both sides of one omitted middle.
-
-        A value split by either cut survives only as fragments no exact match
-        finds, so a fragment touching a cut that could belong to a value is
-        dropped with the middle.
-        """
-        head = self.stream(text=False).feed(head)
-        tail = self.redact_bytes(tail)
-        return head, tail[self._leading_fragment(tail):]
-
-    def _leading_fragment(self, data):
-        """Length of the longest start of ``data`` that can end a value."""
-        keep = 0
-        if not data:
-            return keep
-        for value, _ in self.byte_pairs:
-            position = value.find(data[:1], 1)
-            while position != -1:
-                rest = value[position:]
-                if data.startswith(rest) or rest.startswith(data):
-                    keep = max(keep, min(len(rest), len(data)))
-                    break
-                position = value.find(data[:1], position + 1)
-        return keep
+        h_b64, t_b64 = _rust_bridge.call('runcmd_redact_cut_bytes', {
+            'head_b64': base64.b64encode(head).decode('ascii'),
+            'tail_b64': base64.b64encode(tail).decode('ascii'),
+            'pairs_b64': self._b64_pairs,
+        })
+        return base64.b64decode(h_b64), base64.b64decode(t_b64)
 
 
 def credential_redactor(credential_env):
@@ -1162,30 +587,28 @@ def injected_credential_redactor():
 
 
 class _RedactingStream:
-    """Exact-value redaction across the chunks of one output stream.
+    """Exact-value redaction across the chunks of one output stream (Rust-backed)."""
 
-    Only a trailing piece that could still begin a value is held back, so a
-    value split across reads is replaced whole and other output is not delayed.
-    """
-
-    def __init__(self, pairs, empty):
+    def __init__(self, pairs, empty, *, is_text=None):
         self._pairs = pairs
         self.pending = empty
+        self._is_text = isinstance(empty, str) if is_text is None else is_text
 
     def feed(self, chunk):
-        data = self.pending + chunk
-        for value, marker in self._pairs:
-            data = data.replace(value, marker)
-        size, keep = len(data), 0
-        for value, _ in self._pairs:
-            position = data.find(value[:1], max(0, size - len(value) + 1))
-            while position != -1:
-                if value.startswith(data[position:]):
-                    keep = max(keep, size - position)
-                    break
-                position = data.find(value[:1], position + 1)
-        self.pending = data[size - keep:]
-        return data[:size - keep]
+        if self._is_text:
+            emitted, self.pending = _rust_bridge.call('runcmd_redact_stream_text', {
+                'pending': self.pending,
+                'chunk': chunk,
+                'pairs': [[v, m] for v, m in self._pairs],
+            })
+            return emitted
+        e_b64, p_b64 = _rust_bridge.call('runcmd_redact_stream_bytes', {
+            'pending_b64': base64.b64encode(self.pending).decode('ascii'),
+            'chunk_b64': base64.b64encode(chunk).decode('ascii'),
+            'pairs_b64': self._pairs,
+        })
+        self.pending = base64.b64decode(p_b64)
+        return base64.b64decode(e_b64)
 
     def flush(self):
         rest, self.pending = self.pending, self.pending[:0]
@@ -1275,77 +698,36 @@ def _format_aborted_output(command, stdout, stderr, task, notices):
 
 def _format_run_output(command, stdout, stderr, exit_code, timed_out=False,
                        aborted=False, interrupted_by='', notices=()):
-    """Format command output into the standard result text.
-
-    ``interrupted_by`` marks a PER-COMMAND interrupt (user button / stall
-    watchdog) — distinct from ``aborted`` (whole-task Stop): the partial
-    output is preserved and the task CONTINUES with this result fed back to
-    the model. ``notices`` are bracketed lines placed before the terminal
-    status, such as process-group retirement warnings."""
+    """Format command output into the standard result text (Rust engine)."""
     injected = _injected_credentials.get()
-    if injected is not None:
-        stdout, stderr = injected.redact(stdout), injected.redact(stderr)
-    output_parts = []
-    if stdout.strip():
-        output_parts.append(stdout)
-    if stderr.strip():
-        if stdout.strip():
-            output_parts.append(f'\n[stderr]\n{stderr}')
-        else:
-            output_parts.append(stderr)
-
-    output = ''.join(output_parts).strip()
-    output = _clean_command_output(output)
-
-    if len(output) > MAX_COMMAND_OUTPUT:
-        head_size = MAX_COMMAND_OUTPUT * 3 // 4
-        tail_size = MAX_COMMAND_OUTPUT // 4
-        output = (output[:head_size]
-                  + f'\n\n… [output truncated: {len(output):,} chars total] …\n\n'
-                  + output[-tail_size:])
-
-    result_text = f'$ {_display_command(command)}\n'
-    if output:
-        result_text += f'{output}\n'
-    for notice in notices:
-        result_text += f'\n[{notice}]'
-    if interrupted_by:
-        result_text += (f'\n[Command interrupted by {interrupted_by}]'
-                        f'\n[exit code: -1]')
-    elif aborted:
-        result_text += '\n[Command aborted by user]\n[exit code: -1]'
-    elif timed_out:
-        result_text += '\n[Command timed out]\n[exit code: -1]'
-    else:
-        result_text += f'\n[exit code: {exit_code}]'
-    return result_text
+    redact_pairs = [[v, m] for v, m in injected.text_pairs] if injected is not None else []
+    return _rust_bridge.call('runcmd_format_output', {
+        'command': command or '',
+        'stdout': stdout or '',
+        'stderr': stderr or '',
+        'exit_code': int(exit_code),
+        'timed_out': bool(timed_out),
+        'aborted': bool(aborted),
+        'interrupted_by': interrupted_by or '',
+        'notices': [str(n) for n in notices],
+        'max_output': MAX_COMMAND_OUTPUT,
+        'redact_pairs': redact_pairs,
+    })
 
 
 def validate_command_cwd(base, command, *, roots=None):
-    """Reject invalid local cwd without spawning or silently changing intent."""
+    """Reject invalid local cwd without spawning or silently changing intent (Rust engine)."""
     if base and not os.path.isdir(base):
-        guidance = ''
-        registered = list((roots or {}).items())
-        if registered:
-            owners = [(label, state) for label, state in registered
-                      if Path(os.path.abspath(base)).is_relative_to(
-                          os.path.abspath(state['path']))]
-            if owners:
-                label, state = max(owners, key=lambda item: len(item[1]['path']))
-                guidance += f'\nResolved workspace root: {label} ({state["path"]!r}).'
-            guidance += '\nRegistered roots:'
-            for label, state in registered[:8]:
-                guidance += f'\n  {label}: {state["path"]!r}'
-            if len(registered) > 8:
-                guidance += f'\n  ... {len(registered) - 8} more registered roots.'
-            guidance += '\nKeep the historical repository identity; do not append its path to another root.'
-        return (
-            f'$ {command}\n\n'
-            f'Error: the command directory {base!r} does not exist '
-            'or is not a directory. Command was not started. '
-            'No fallback directory was used.'
-            + guidance
-        )
+        registered = [
+            [label, state['path'], os.path.abspath(state['path'])]
+            for label, state in (roots or {}).items()
+        ]
+        return _rust_bridge.call('runcmd_format_invalid_cwd', {
+            'base': base,
+            'command': command,
+            'abs_base': os.path.abspath(base),
+            'registered': registered,
+        })
     return None
 
 
@@ -1409,7 +791,8 @@ def _with_command_execution_source(function):
 def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None,
                      on_chunk=None, on_spawn=None,
                      credentials=None, on_grep_intercept=None,
-                     runtime_context=None, environment_root=None):
+                     runtime_context=None, environment_root=None,
+                     env_overrides=None):
     """Execute a shell command with optional interactive stdin support.
 
     Args:
@@ -1459,7 +842,7 @@ def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None
             on_chunk=on_chunk, on_spawn=on_spawn,
             credentials=credentials, on_grep_intercept=on_grep_intercept,
             runtime_context=runtime_context, environment_root=environment_root,
-            redaction=redaction)
+            env_overrides=env_overrides, redaction=redaction)
     finally:
         redaction.close()
         # A finished command may have installed a package (apt, uv, npm): the
@@ -1484,7 +867,8 @@ def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None
 
 def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
                       on_spawn, credentials, on_grep_intercept,
-                      runtime_context, environment_root, redaction):
+                      runtime_context, environment_root, env_overrides,
+                      redaction):
     """``tool_run_command`` body; ``redaction`` activates at the credential seam."""
     if not command or not command.strip():
         return 'Error: Empty command.'
@@ -1514,33 +898,11 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
         return 'Error: Credential request rejected: vault unavailable.'
     on_chunk = redaction.activate(credential_env, command, on_chunk)
 
-    # Resolve timeout — NO DEFAULT CEILING.
-    #   A build / test suite / pip install / big grep is a WAIT, not a crash,
-    #   and the old auto-detect (60s FS-heavy, 300s otherwise) SIGKILLed the
-    #   process tree mid-run and returned "[Command timed out]" for work that
-    #   was progressing fine. That is strictly worse than the transport read
-    #   timeouts already removed (lib/llm/_transport.py): a dropped socket
-    #   loses a connection, this loses the build.
-    #
-    #   Ending a long command is the USER's call, and that path is already
-    #   independent of this one: both run loops poll ``task['aborted']`` every
-    #   ~0.2s and kill the process tree on Stop. So removing the ceiling costs
-    #   no control — it only stops the clock from deciding.
-    #
-    #   A caller (or the model) may still pass an explicit budget; 0 means
-    #   unlimited and is preserved for back-compat with existing call sites.
-    #   ``MAX_COMMAND_TIMEOUT`` (None by default) still clamps an explicit one.
-    #   Pinned by tests/project_mod/test_no_backend_timeouts.py.
-    if timeout is None:
-        timeout = None                      # no ceiling
-    elif not isinstance(timeout, (int, float)):
-        timeout = None                      # unparseable → wait, don't guess
-    elif int(timeout) == 0:
-        timeout = None                      # explicit "unlimited"
-    elif MAX_COMMAND_TIMEOUT is not None:
-        timeout = max(1, min(int(timeout), MAX_COMMAND_TIMEOUT))
-    else:
-        timeout = max(1, int(timeout)) if timeout > 0 else None
+    # ── Resolve timeout ──
+    timeout = _rust_bridge.call('rc_resolve_timeout', {
+        'timeout': timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None,
+        'max_command_timeout': MAX_COMMAND_TIMEOUT,
+    })
 
     if _is_dangerous_command(command):
         return 'Error: Command blocked for safety: matches dangerous pattern.'
@@ -1559,6 +921,9 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
             project_root=environment_root,
             project_path=canonical_project_path(task or {}),
             venv_start=leading_cd_directory(command, base) if base else None)
+        if env_overrides:
+            child_env.update({str(key): str(value)
+                              for key, value in env_overrides.items()})
     except Exception as _env_e:
         logger.error(
             'run_command environment setup failed (cwd=%s): %s',
@@ -1616,30 +981,13 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
                 _scan_timeout_plan = (
                     _timeout_binary, _scan_seconds, _timeout_args)
 
-    # Unbounded recursive-scan guard ( B2). A recursive scan of a
-    #   workspace ANCESTOR or a FUSE mount root can crawl for hours on network
-    #   filesystems — measured 2026-07-31: `grep -rn "mcp>=1.0.0" ../` ran
-    #   2.5h with zero output and wedged task 96c56840 (no timeout existed to
-    #   end it). Refused ONLY when the call itself is unbounded (no explicit
-    #   `timeout` arg) and the scan segment is not self-bounding (coreutils
-    #   `timeout` wrapper). In-workspace scans, sibling dirs and bounded
-    #   scans are all legitimate and stay open. TOFU_RUN_SCAN_GUARD=0 opts out.
     if timeout is None and os.environ.get('TOFU_RUN_SCAN_GUARD', '1') != '0':
         _scan = _unbounded_recursive_scan_target(_scan_guard_source, base)
         if _scan is not None:
-            # WARNING, not ERROR — this is a resource-boundary refusal, not a
-            # destructive-command classification.
             logger.warning('[run_command] BLOCKED unbounded recursive scan %s',
                            command_log_fields(command, cwd=base, task=task,
                                               runtime_context=runtime_context))
-            return (f"Error: Command blocked by resource guard: unbounded recursive "
-                    f"scan of '{_scan}'. Recursive scans of a workspace "
-                    f"ancestor or a FUSE mount root can crawl for hours on "
-                    f"network filesystems and hang the whole task (measured: "
-                    f"2.5h on `grep -rn … ../`). Narrow it: (1) scan a "
-                    f"specific subdirectory instead; (2) pass an explicit "
-                    f"`timeout` to run_command; or (3) wrap the scan with "
-                    f"coreutils `timeout <secs>`.")
+            return _rust_bridge.call('rc_format_scan_guard_refusal', {'scan_target': _scan})
 
     # Filesystem-grep TRANSPARENT RUNTIME REDIRECT. Planning only replaces
     #   the grep executable token (GNU fallback splice) or the whole grep
@@ -1684,36 +1032,14 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
             _gseg = (_plan.refused_segment if _plan is not None else None) \
                 or _grep_filesystem_segment(command)
             if _gseg is not None:
-                # WARNING, not ERROR (owner 2026-08-05): a policy nudge for
-                # the agent to re-route, not an application failure.
                 logger.warning('[run_command] BLOCKED filesystem grep (reason=%s) %s',
                                getattr(_plan, 'refusal_reason', None),
                                command_log_fields(command, cwd=base, task=task,
                                                   runtime_context=runtime_context))
-                _why = ''
-                if _plan is not None and _plan.refusal_reason:
-                    _why = ('\nAutomatic in-process execution was not '
-                            f'possible here: {_plan.refusal_reason}.')
-                return (
-                    'Error: Command intercepted: this `grep` reads the '
-                    'filesystem, which belongs to the dedicated `search_files` '
-                    f'tool, not run_command. Refused segment: `{_gseg[:150]}`'
-                    + _why + '\n'
-                    'Translate:\n'
-                    "  - `grep -rn 'X' lib/`   -> search_files(pattern='X', path='lib')\n"
-                    "  - `grep -n 'X' f.py`    -> search_files(pattern='X', path='f.py')\n"
-                    "  - `grep -c 'X' dir/`    -> search_files(pattern='X', path='dir', count_only=True)\n"
-                    "  - `... | head -20`      -> search_files(..., max_results=20) "
-                    '(never pipe to head)\n'
-                    'search_files is 5x+ faster on this network filesystem '
-                    '(ripgrep; .gitignore- and junk-dir-aware), caps runaway '
-                    "output via max_results, and won't wedge for minutes in a "
-                    'FUSE bad window (measured: a `grep -rn ... | head` pipeline '
-                    'ran 17m+ with zero output). Filtering ANOTHER command\'s '
-                    'output through grep stays allowed '
-                    '(`pytest 2>&1 | grep PASS`, `ps aux | grep python`) — only '
-                    'grep with file/dir operands or `-r` is intercepted. '
-                    'Escape hatch: TOFU_RUN_GREP_GUARD=0.')
+                return _rust_bridge.call('rc_format_grep_guard_refusal', {
+                    'gseg': _gseg,
+                    'refusal_reason': _plan.refusal_reason if _plan is not None else None,
+                })
 
     # Cross-DC timeout adjustment — multiply timeout for remote DolphinFS clusters
     try:
@@ -1953,52 +1279,24 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
 
 
 def _pop_cmd_interrupt(task, proc_pid=None):
-    """Consume a pending PER-COMMAND interrupt request, if any.
-
-    ``task['_cmd_interrupt']`` is set by the interrupt-command endpoint
-    (``source='user'``, routes/chat_poll_abort.py) or by the stuck-task
-    reaper (``source='watchdog'`` with a ``note`` like "no output for
-    1818s" — lib/tasks_pkg/manager/_maintenance.py). Returns the
-    ``interrupted_by`` label for the result marker, or None when no
-    interrupt was requested. POPPED on read so a LATER command in the same
-    task never sees a stale request. Unlike ``task['aborted']`` this never
-    stops the task — the partial result goes back to the model and the
-    turn continues.
-
-    ``proc_pid`` guards a microsecond race: the flag can be planted AFTER
-    this runner's final check but BEFORE ``_subprocess_pid`` is popped —
-    without a pid match the NEXT command in the same task would consume a
-    request meant for an already-finished one and die at spawn. Planters
-    stamp the pid they saw; a flag stamped for a DIFFERENT pid is stale
-    (its command already exited) and is voided, never honoured.
-    """
+    """Consume a pending PER-COMMAND interrupt request, if any (Rust)."""
     if not task:
         return None
     intr = task.get('_cmd_interrupt')
     if not intr:
         return None
-    if isinstance(intr, dict):
-        flag_pid = intr.get('pid')
-        if flag_pid is not None and proc_pid is not None and flag_pid != proc_pid:
-            task.pop('_cmd_interrupt', None)   # stale — void, never honour
-            logger.debug('[run_command] voided stale _cmd_interrupt for pid=%s '
-                         '(current=%s)', flag_pid, proc_pid)
-            return None
-        src = intr.get('source') or 'user'
-        note = intr.get('note') or ''
-    else:
-        src, note = 'user', ''
-    task.pop('_cmd_interrupt', None)
-    if src == 'watchdog':
-        base = 'stall-watchdog'
-        if note:
-            base += f': {note}'
-        return (f'{base} — partial output above; the task was NOT stopped. '
-                'The command may have partially taken effect. Inspect output '
-                'and current state before repeating any operation; do not '
-                'automatically replay writes. Continue independent work. '
-                'For a verified safe retry, narrow the scope or use background execution.')
-    return 'user'
+    res = _rust_bridge.call('rc_pop_cmd_interrupt', {
+        'intr': intr, 'proc_pid': proc_pid,
+    }, sanitize=True)
+    if res['action'] == 'void':
+        task.pop('_cmd_interrupt', None)
+        logger.debug('[run_command] voided stale _cmd_interrupt for pid=%s (current=%s)',
+                     res.get('flag_pid'), proc_pid)
+        return None
+    if res['action'] == 'consume':
+        task.pop('_cmd_interrupt', None)
+        return res['label']
+    return None
 
 
 def _safe_on_spawn(on_spawn, timeout, *, deadline_epoch=None):
@@ -2639,105 +1937,13 @@ _GREP_HARDEN_BINARIES = frozenset({'grep', 'egrep', 'fgrep'})
 
 
 def _maybe_harden_grep_command(command):
-    """Return a possibly-augmented copy of ``command`` for grep -r invocations.
-
-    See the block comment above for activation conditions.  On any uncertainty
-    (parse error, pipeline detected, env-var off, non-grep command, no -r) we
-    return the input unchanged.
-    """
-    if os.environ.get('TOFU_RUN_HARDEN_GREP', '1') == '0':
+    """Return a possibly-augmented copy of ``command`` for grep -r invocations (Rust engine)."""
+    if os.environ.get('TOFU_RUN_HARDEN_GREP', '1') == '0' or not command:
         return command
-    if not command or _has_unquoted_shell_metachars(command):
-        return command
-    from lib.project_mod.command_analysis import _split_pipeline_spans, command_rewrite_text
-    text = command_rewrite_text(command)
-    if text is None or len(_split_pipeline_spans(text.view)) != 1:
-        return command
-    try:
-        import shlex
-        tokens = shlex.split(text.view, posix=True)
-    except ValueError as _e_audit:
-        logger.debug('[tools] _maybe_harden_grep_command caught %s: %s', type(_e_audit).__name__, _e_audit)
-        return command
-    if not tokens:
-        return command
-    head = tokens[0]
-    head_base = os.path.basename(head)
-    if head_base not in _GREP_HARDEN_BINARIES:
-        return command
-
-    # Look at the flag tokens (everything starting with '-' before a non-flag
-    # token that isn't an argument to a flag).  We only need to know what's
-    # already specified — we don't try to re-interpret the user's command.
-    has_recursive = False
-    has_I = False
-    has_color = False
-    has_exclude_dirs = set()
-    for tok in tokens[1:]:
-        if not tok.startswith('-'):
-            continue
-        if tok in ('-r', '-R', '--recursive', '--dereference-recursive'):
-            has_recursive = True
-            continue
-        # Combined short flags like `-rni` — scan each char.
-        if tok.startswith('-') and not tok.startswith('--') and len(tok) > 1:
-            for ch in tok[1:]:
-                if ch in ('r', 'R'):
-                    has_recursive = True
-                if ch == 'I':
-                    has_I = True
-        if tok == '-I':
-            has_I = True
-        if tok.startswith('--color'):
-            has_color = True
-        if tok.startswith('--exclude-dir'):
-            # Form: --exclude-dir=foo  or  --exclude-dir foo  (latter is the
-            # next token; we don't bother tracking it precisely — we only use
-            # this set to skip duplicate injections).
-            if '=' in tok:
-                has_exclude_dirs.add(tok.split('=', 1)[1].strip("'\""))
-
-    if not has_recursive:
-        # Without -r grep doesn't walk a tree; the timeout class doesn't apply.
-        return command
-
-    inject = []
-    if not has_I:
-        inject.append('-I')
-    if not has_color:
-        inject.append('--color=never')
-    for d in sorted(IGNORE_DIRS):
-        if d in has_exclude_dirs:
-            continue
-        inject.append(f'--exclude-dir={d}')
-
-    if not inject:
-        return command
-
-    # Insert injected flags right after the grep binary token.  We do this on
-    # the original command STRING (not the shlex-split tokens) to preserve the
-    # user's exact quoting of pattern + paths.
-    # Find the end of the head token in the command-text view: it has the
-    # original's offsets, and a leading comment line there is blank.
-    stripped = text.view.lstrip()
-    leading = len(text.view) - len(stripped)
-    # head token may be quoted; find its end by walking with the same quote
-    # tracker used for metachar detection.
-    end = 0
-    in_single = in_double = False
-    while end < len(stripped):
-        ch = stripped[end]
-        if ch == '\\' and not in_single and end + 1 < len(stripped):
-            end += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double and ch.isspace():
-            break
-        end += 1
-    return f'{command[:leading + end]} {" ".join(inject)}{command[leading + end:]}'
+    return _rust_bridge.call('runcmd_harden_grep', {
+        'command': command,
+        'ignore_dirs': list(IGNORE_DIRS),
+    })
 
 
 # Commands that read stdin as a data source (piped input) rather than for
@@ -2762,84 +1968,27 @@ _STDIN_NON_INTERACTIVE = 'non_interactive'
 
 
 def _is_any_child_reading_stdin(parent_pid, stdin_pipe_ino, *, stop_event=None):
-    """Check if any descendant of *parent_pid* is blocked in read(2) on our stdin pipe.
-
-    Uses ``/proc/<pid>/syscall`` to definitively detect:
-      - syscall_nr == 0 (read)
-      - arg0 == 0 (fd 0 = stdin)
-    combined with verifying that the child's fd 0 inode matches our stdin
-    pipe inode (to avoid false positives from unrelated processes).
-
-    Excludes known non-interactive commands (rg, grep, sort, etc.) that read
-    stdin as a data source rather than for user interaction.
-
-    Returns:
-        - ``(pid, comm)`` tuple if an interactive process is reading stdin
-        - ``_STDIN_NON_INTERACTIVE`` if only non-interactive commands are
-          reading stdin (caller should close stdin to send EOF)
-        - ``None`` if no process is reading our stdin pipe
-
-    **Linux-only**: requires /proc filesystem. Returns None on macOS/Windows.
-    """
+    """Check if any descendant of *parent_pid* is blocked in read(2) on our stdin pipe (Rust)."""
     from lib.compat import HAS_PROCFS
-    if not HAS_PROCFS:
-        return None  # stdin detection unavailable on this platform
+    if not HAS_PROCFS or (stop_event is not None and stop_event.is_set()):
+        return None
     try:
         pids_to_check = _collect_descendants(parent_pid)
     except OSError as e:
         logger.debug('[StdinDetect] _collect_descendants failed: %s', e)
         return None
-
-    found_non_interactive = False
-
-    for pid in pids_to_check:
-        if stop_event is not None and stop_event.is_set():
-            return None
-        try:
-            # Does this process's fd 0 point to our stdin pipe?
-            fd0_ino = os.stat(f'/proc/{pid}/fd/0').st_ino
-            if fd0_ino != stdin_pipe_ino:
-                continue
-
-            # Read the current syscall
-            with open(f'/proc/{pid}/syscall') as f:
-                sc = f.read().strip()
-            if stop_event is not None and stop_event.is_set():
-                return None
-            parts = sc.split()
-            if not parts or parts[0] == 'running':
-                continue
-            syscall_nr = int(parts[0])
-            arg0 = int(parts[1], 16)
-
-            # syscall 0 = read, arg0 = 0 means fd 0 (stdin)
-            if syscall_nr == 0 and arg0 == 0:
-                try:
-                    with open(f'/proc/{pid}/comm') as f:
-                        comm = f.read().strip()
-                except OSError as _e_audit:
-                    logger.debug('[tools] _is_any_child_reading_stdin caught %s: %s', type(_e_audit).__name__, _e_audit)
-                    comm = '?'
-
-                # Skip known non-interactive commands that read stdin as
-                # a data source.  These inherit our stdin pipe but are NOT
-                # prompting the user — they just treat stdin as input data.
-                if comm in _NON_INTERACTIVE_COMMANDS:
-                    logger.debug('[StdinDetect] Ignoring non-interactive %s '
-                                 '(pid=%d) reading stdin — data consumer, '
-                                 'not interactive prompt', comm, pid)
-                    found_non_interactive = True
-                    continue
-
-                return (pid, comm)
-        except (OSError, ValueError, IndexError) as _e_audit:
-            # Process may have exited between checks — harmless
-            logger.debug('[tools] _is_any_child_reading_stdin caught %s: %s', type(_e_audit).__name__, _e_audit)
-            continue
-
-    # If we found non-interactive readers but no interactive ones,
-    # signal the caller to close stdin so they get EOF and can proceed.
-    if found_non_interactive:
+    if stop_event is not None and stop_event.is_set():
+        return None
+    res = _rust_bridge.call('rc_is_child_reading_stdin', {
+        'pids': [int(p) for p in pids_to_check],
+        'stdin_pipe_ino': int(stdin_pipe_ino),
+        'non_interactive': list(_NON_INTERACTIVE_COMMANDS),
+    })
+    if stop_event is not None and stop_event.is_set():
+        return None
+    if res['kind'] == 'interactive':
+        return (int(res['pid']), res['comm'])
+    if res['kind'] == 'non_interactive':
         return _STDIN_NON_INTERACTIVE
     return None
 

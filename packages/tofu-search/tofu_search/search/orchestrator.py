@@ -24,6 +24,7 @@ from concurrent.futures import CancelledError, Future, as_completed
 from functools import partial
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import bind_call_config, get_config
 from tofu_search.fetch import fetch_page_content
@@ -101,11 +102,6 @@ def _selection_error(reason, detail):
         'deadline_hit': False,
     }
     return result
-
-
-def _url_dedup_key(url: str) -> str:
-    """Compatibility wrapper around the shared canonical URL key."""
-    return canonical_url_key(url)
 
 
 def perform_web_search(query, max_results=None, user_question='', freshness='',
@@ -198,6 +194,10 @@ def _expire_engine_futures(engine_futs, processed, consume, unavailable, errors,
             errors[name] = 'Timed out after %.1fs' % wait
             error_facts[name] = {'kind': 'timeout'}
             timings[name] = wait
+            # Record wave timeout immediately so the next search runs this
+            # hanging engine as a non-blocking recovery probe instead of
+            # waiting another full 20s while its socket lingers.
+            _common.engine_circuit.record_failure(name)
     return timed_out
 
 
@@ -286,6 +286,55 @@ def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
     # the policy and preserves the provider's original ranks and observations.
     submit(batch, tag)
     return True
+
+
+def _deferred_wave_label(deferred_engines):
+    return (
+        'api-providers'
+        if all(str(name).startswith(GATEWAY_TAG_PREFIX) for name in deferred_engines)
+        else 'free-engines'
+    )
+
+
+def _build_engine_breakdown(all_results):
+    return _rb.call('engine_ops', {
+        'action': 'build_engine_breakdown',
+        'results': list(all_results),
+    }, sanitize=True, strict=False)
+
+
+def _log_pipeline_summary(query, step_timings, url_timings, *, raw_count,
+                          url_dedup_count, content_dedup_count, fetched_raw_count,
+                          full_content_dedup_count, irrelevant_count,
+                          relevant_count, final_count, pipeline_total):
+    timing_str = ', '.join(
+        f'{step}={step_timings.get(step, 0):.1f}s'
+        for step in ('step1_engines', 'step2_url_dedup', 'step3_content_dedup',
+                     'step4_page_fetch', 'step5_llm_filter', 'step6_bm25_rerank')
+    )
+    logger.info('[Search] Pipeline: %d raw -> %d url-dedup -> %d content-dedup -> '
+                '%d fetched -> -%d mirrored -> -%d irrelevant -> %d relevant -> %d reranked  '
+                'TOTAL=%.1fs  [%s]  query=%r',
+                raw_count, url_dedup_count, content_dedup_count,
+                fetched_raw_count, full_content_dedup_count,
+                irrelevant_count, relevant_count,
+                final_count, pipeline_total, timing_str, query[:60])
+    if url_timings:
+        url_timings.sort(key=lambda x: -x[1])
+        slow_summary = '  '.join(
+            f'[{"ok" if ok else "fail"}]{url[:50]}={et:.1f}s'
+            for url, et, ok, _chars in url_timings[:8]
+        )
+        logger.info('[Fetch] Timing breakdown (slowest first): %s', slow_summary)
+    if step_timings.get('step4_page_fetch', 0) > 15:
+        logger.warning('[Search] SLOW step4_page_fetch=%.1fs (>15s threshold). query=%r',
+                       step_timings['step4_page_fetch'], query[:60])
+    if step_timings.get('step5_llm_filter', 0) > 20:
+        logger.warning('[Search] SLOW step5_llm_filter=%.1fs (>20s threshold). query=%r',
+                       step_timings['step5_llm_filter'], query[:60])
+    if pipeline_total > 30:
+        logger.warning('[Search] SLOW PIPELINE total=%.1fs (>30s threshold) — breakdown: %s  query=%r',
+                       pipeline_total, timing_str, query[:60])
 
 
 @with_bound_optional_providers
@@ -426,7 +475,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         submitted = 0
         with _lock:
             for result in candidates:
-                key = _url_dedup_key(result.get('url') or '')
+                key = canonical_url_key(result.get('url') or '')
                 if (not key or key in submitted_fetch_keys
                         or len(submitted_fetch_keys) >= fetch_candidate_budget):
                     continue
@@ -468,9 +517,9 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
             # Keep the recall floor for sparse/translated snippets, but do not
             # fetch every generic partial match from a degraded engine.
-            floor_keys = {_url_dedup_key(r['url']) for r in new_results[:gate_min_fetch]}
+            floor_keys = {canonical_url_key(r['url']) for r in new_results[:gate_min_fetch]}
             to_fetch = [r for r in to_fetch if r.get('relevance') != 'weak_match'
-                        or _url_dedup_key(r['url']) in floor_keys]
+                        or canonical_url_key(r['url']) in floor_keys]
             to_fetch.sort(key=lambda r: r.get('relevance') != 'lexical_match')
         else:
             to_fetch = new_results
@@ -478,7 +527,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         if not to_fetch:
             return
 
-        fetch_eligible_keys.update(_url_dedup_key(r['url']) for r in to_fetch)
+        fetch_eligible_keys.update(canonical_url_key(r['url']) for r in to_fetch)
         # Start a few top candidates immediately for pipeline overlap, but leave
         # worker capacity for slower engines. Once all SERPs arrive, a cheap
         # global rank fills the remaining candidate budget below.
@@ -544,13 +593,12 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                                  cancel_futures=True)
 
     _run_engine_wave(engine_allow)
-    # Free engines deferred behind gateway sources run only when the gateway
-    # produced no query-relevant candidate, including when every source failed.
     _left = _budget_left()
     if (deferred_engines and not _has_useful_candidates() and not _deadline_hit
             and (_left is None or _left > 5)):
-        logger.info('[Search] No useful gateway evidence, running free engines: %r', query[:80])
-        fallback_attempts.append('free-engines')
+        deferred_label = _deferred_wave_label(deferred_engines)
+        logger.info('[Search] No useful first-wave evidence, running %s: %r', deferred_label, query[:80])
+        fallback_attempts.append(deferred_label)
         _run_engine_wave(deferred_engines)
 
     step_timings['step1_engines'] = time.monotonic() - step1_t0
@@ -621,14 +669,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                                  engine_counts, engine_unrelated, engine_timings,
                                  engine_blocklist_rejected, _submit_fetches_for_batch)
 
-    # ── Build engine breakdown for diagnostics (before dedup) ──
-    engine_breakdown = {}
-    for r in all_results:
-        eng = r.get('source', 'Unknown')
-        engine_breakdown.setdefault(eng, []).append({
-            'url': r['url'],
-            'title': r.get('title', '')[:100],
-        })
+    engine_breakdown = _build_engine_breakdown(all_results)
 
     url_dedup_count = len(unique_results)
     step_timings['step2_url_dedup'] = 0.0
@@ -643,7 +684,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
     if fetch_pages and len(submitted_fetch_keys) < fetch_candidate_budget:
         eligible = [r for r in unique_results
-                    if _url_dedup_key(r['url']) in fetch_eligible_keys]
+                    if canonical_url_key(r['url']) in fetch_eligible_keys]
         if eligible:
             ranked_candidates = rerank_by_bm25(
                 query, eligible, min(fetch_candidate_budget, len(eligible)))
@@ -879,39 +920,13 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
     pipeline_total = time.monotonic() - pipeline_t0
     step_timings['total'] = pipeline_total
-
-    timing_parts = []
-    for step_name in ['step1_engines', 'step2_url_dedup', 'step3_content_dedup',
-                      'step4_page_fetch', 'step5_llm_filter', 'step6_bm25_rerank']:
-        elapsed = step_timings.get(step_name, 0)
-        timing_parts.append(f'{step_name}={elapsed:.1f}s')
-    timing_str = ', '.join(timing_parts)
-
-    logger.info('[Search] Pipeline: %d raw -> %d url-dedup -> %d content-dedup -> '
-                '%d fetched -> -%d mirrored -> -%d irrelevant -> %d relevant -> %d reranked  '
-                'TOTAL=%.1fs  [%s]  query=%r',
-                len(all_results), url_dedup_count, content_dedup_count,
-                fetched_raw_count, full_content_dedup_count,
-                len(irrelevant_urls), len(relevant),
-                final_count, pipeline_total, timing_str, query[:60])
-
-    if url_timings:
-        url_timings.sort(key=lambda x: -x[1])
-        slow_summary = '  '.join(
-            f'[{"ok" if ok else "fail"}]{url[:50]}={et:.1f}s'
-            for url, et, ok, _chars in url_timings[:8]
-        )
-        logger.info('[Fetch] Timing breakdown (slowest first): %s', slow_summary)
-
-    if step_timings.get('step4_page_fetch', 0) > 15:
-        logger.warning('[Search] SLOW step4_page_fetch=%.1fs (>15s threshold). query=%r',
-                       step_timings['step4_page_fetch'], query[:60])
-    if step_timings.get('step5_llm_filter', 0) > 20:
-        logger.warning('[Search] SLOW step5_llm_filter=%.1fs (>20s threshold). query=%r',
-                       step_timings['step5_llm_filter'], query[:60])
-    if pipeline_total > 30:
-        logger.warning('[Search] SLOW PIPELINE total=%.1fs (>30s threshold) — breakdown: %s  query=%r',
-                       pipeline_total, timing_str, query[:60])
+    _log_pipeline_summary(
+        query, step_timings, url_timings,
+        raw_count=len(all_results), url_dedup_count=url_dedup_count,
+        content_dedup_count=content_dedup_count, fetched_raw_count=fetched_raw_count,
+        full_content_dedup_count=full_content_dedup_count,
+        irrelevant_count=len(irrelevant_urls), relevant_count=len(relevant),
+        final_count=final_count, pipeline_total=pipeline_total)
 
     final_results = SearchResultList(relevant[:max_results])
     # Match the existing diagnostic preview. Related identities share one

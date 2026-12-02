@@ -32,6 +32,8 @@ pub struct Operation {
     pub scope: Option<&'static str>,
     pub public: Option<bool>,
     pub required_scopes: Option<&'static [&'static str]>,
+    /// Bridge endpoints authenticate with `X-Bridge-Secret`, never peer address.
+    pub bridge: bool,
     pub documented: bool,
     pub owner: &'static str,
     pub handler: &'static str,
@@ -48,8 +50,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "index_page",
@@ -63,8 +66,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: true,
         scope: Some(""),
-        public: Some(true),
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "admin_page",
@@ -78,8 +82,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: true,
         scope: Some(""),
-        public: Some(true),
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "admin_page",
@@ -95,6 +100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/artifacts.py",
         handler: "api_download_artifact",
@@ -110,6 +116,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/artifacts.py",
         handler: "api_export_artifact",
@@ -125,6 +132,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/artifacts.py",
         handler: "api_get_artifact_raw",
@@ -140,6 +148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/artifacts.py",
         handler: "api_get_artifact_view",
@@ -155,6 +164,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/browser.py",
         handler: "browser_download",
@@ -168,8 +178,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/browser.py",
         handler: "browser_file_transfer_abort",
@@ -183,8 +194,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/browser.py",
         handler: "browser_file_transfer_chunk",
@@ -198,8 +210,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/browser.py",
         handler: "browser_file_transfer_complete",
@@ -213,8 +226,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/browser.py",
         handler: "browser_file_transfer_start",
@@ -228,8 +242,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/browser.py",
         handler: "browser_poll",
@@ -243,8 +258,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "client_error",
@@ -258,8 +274,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
-        public: Some(false),
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_pair",
@@ -273,8 +290,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: true,
         documented: false,
         owner: "routes/desktop.py",
         handler: "desktop_poll",
@@ -288,8 +306,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "parse_document",
@@ -303,8 +322,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: true,
         scope: Some(""),
-        public: Some(false),
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_docs.py",
         handler: "swagger_ui",
@@ -318,8 +338,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "health_check",
@@ -335,6 +356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/upload.py",
         handler: "serve_image",
@@ -348,8 +370,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "upload_image",
@@ -363,8 +386,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_callback",
@@ -378,8 +402,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_callback",
@@ -393,8 +418,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_login",
@@ -408,8 +434,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_login",
@@ -423,8 +450,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_logout",
@@ -438,8 +466,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_logout",
@@ -453,8 +482,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/oauth.py",
         handler: "oauth_store_token",
@@ -468,8 +498,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_docs.py",
         handler: "openapi_json",
@@ -485,6 +516,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_docs.py",
         handler: "openapi_refresh",
@@ -498,8 +530,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: true,
         scope: Some(""),
-        public: Some(false),
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_docs.py",
         handler: "openapi_yaml",
@@ -515,6 +548,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/paper_pkg/_arxiv.py",
         handler: "fetch_arxiv_stream",
@@ -530,6 +564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/paper_pkg/_assets_review.py",
         handler: "serve_paper_image",
@@ -545,6 +580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/paper_pkg/_pdf.py",
         handler: "serve_paper_pdf",
@@ -558,8 +594,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "upload_paper",
@@ -573,8 +610,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "parse_pdf",
@@ -588,8 +626,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "pdf_vlm_parse",
@@ -603,8 +642,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/push.py",
         handler: "push_ws",
@@ -618,8 +658,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/push.py",
         handler: "debug_presence",
@@ -633,8 +674,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/push.py",
         handler: "push_front_door_bridge",
@@ -648,8 +690,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "readiness_check",
@@ -663,8 +706,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: true,
         scope: Some(""),
-        public: Some(false),
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_docs.py",
         handler: "redoc_ui",
@@ -680,6 +724,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/response_assets.py",
         handler: "response_asset",
@@ -695,6 +740,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/response_assets.py",
         handler: "response_artifact",
@@ -710,6 +756,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/response_assets.py",
         handler: "response_providers",
@@ -725,6 +772,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/response_assets.py",
         handler: "response_resources",
@@ -738,8 +786,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["agents:translate"]),
+        bridge: false,
         documented: false,
         owner: "routes/translate.py",
         handler: "translate_pptx_upload",
@@ -755,6 +804,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/translate.py",
         handler: "translate_pptx_download",
@@ -770,6 +820,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/activity.py",
         handler: "background_activity",
@@ -785,6 +836,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_account_delete_route",
@@ -800,6 +852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_ensure_route",
@@ -815,6 +868,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_oauth_callback_route",
@@ -830,6 +884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_oauth_start_route",
@@ -845,6 +900,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_oauth_status_route",
@@ -860,6 +916,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_status_route",
@@ -875,6 +932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/adapter.py",
         handler: "adapter_stop_route",
@@ -890,6 +948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:run"),
         public: Some(false),
         required_scopes: Some(&["agents:run"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agent_run.py",
         handler: "agent_run",
@@ -905,6 +964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:browser"),
         public: Some(false),
         required_scopes: Some(&["agents:browser"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "browser_fetch",
@@ -920,6 +980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:image"),
         public: Some(false),
         required_scopes: Some(&["agents:image"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "image_gen",
@@ -935,6 +996,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:memory"),
         public: Some(false),
         required_scopes: Some(&["agents:memory"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "memory_search",
@@ -950,6 +1012,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:paper"),
         public: Some(false),
         required_scopes: Some(&["agents:paper"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "paper_report_start",
@@ -965,6 +1028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:paper"),
         public: Some(false),
         required_scopes: Some(&["agents:paper"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "paper_report_poll_v1",
@@ -980,6 +1044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:paper"),
         public: Some(false),
         required_scopes: Some(&["agents:paper"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "paper_translate_start",
@@ -995,6 +1060,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:paper"),
         public: Some(false),
         required_scopes: Some(&["agents:paper"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "paper_translate_poll_v1",
@@ -1010,6 +1076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:search"),
         public: Some(false),
         required_scopes: Some(&["agents:search"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "search_run",
@@ -1025,6 +1092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:search"),
         public: Some(false),
         required_scopes: Some(&["agents:search"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "search_run_async",
@@ -1040,6 +1108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:swarm"),
         public: Some(false),
         required_scopes: Some(&["agents:swarm"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "swarm_abort",
@@ -1055,6 +1124,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:swarm"),
         public: Some(false),
         required_scopes: Some(&["agents:swarm"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "swarm_status",
@@ -1070,6 +1140,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:translate"),
         public: Some(false),
         required_scopes: Some(&["agents:translate"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "translate_start",
@@ -1085,6 +1156,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:translate"),
         public: Some(false),
         required_scopes: Some(&["agents:translate"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "translate_poll_v1",
@@ -1100,6 +1172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:translate"),
         public: Some(false),
         required_scopes: Some(&["agents:translate"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/agents.py",
         handler: "translate_poll_batch_v1",
@@ -1115,6 +1188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "list_artifacts_v1",
@@ -1130,6 +1204,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "delete_artifact_v1",
@@ -1145,6 +1220,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "get_artifact_v1",
@@ -1160,6 +1236,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "presentation_pages_v1",
@@ -1175,6 +1252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "presentation_page_v1",
@@ -1190,6 +1268,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "toggle_pin_v1",
@@ -1205,6 +1284,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "read_artifact_review_v1",
@@ -1220,6 +1300,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "update_artifact_review_v1",
@@ -1235,6 +1316,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "list_versions_v1",
@@ -1250,6 +1332,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/artifacts.py",
         handler: "scan_conv_v1",
@@ -1263,8 +1346,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_attempt_abort_v3",
@@ -1280,6 +1364,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/audio.py",
         handler: "audio_capabilities_v1",
@@ -1295,6 +1380,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/audio.py",
         handler: "transcribe_audio_v1",
@@ -1310,6 +1396,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "list_auth_sources",
@@ -1325,6 +1412,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "upsert_auth_source",
@@ -1340,6 +1428,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "delete_auth_source",
@@ -1355,6 +1444,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "auth_source_live_session",
@@ -1370,6 +1460,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "interactive_login",
@@ -1385,6 +1476,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_sources.py",
         handler: "toggle_auth_source",
@@ -1400,6 +1492,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_mode.py",
         handler: "get_auth_mode",
@@ -1413,8 +1506,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
-        public: Some(false),
+        public: Some(true),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/auth_mode.py",
         handler: "put_auth_mode",
@@ -1430,6 +1524,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "actions",
@@ -1445,6 +1540,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "presentations",
@@ -1460,6 +1556,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "definitions",
@@ -1475,6 +1572,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "retire",
@@ -1490,6 +1588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "definition",
@@ -1505,6 +1604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "publish",
@@ -1520,6 +1620,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "pause",
@@ -1535,6 +1636,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "history",
@@ -1550,6 +1652,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:execute"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:execute"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "start",
@@ -1565,6 +1668,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "projects",
@@ -1580,6 +1684,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "update_project",
@@ -1595,6 +1700,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "project",
@@ -1610,6 +1716,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "run",
@@ -1625,6 +1732,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:manage", "automations:execute"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "approve",
@@ -1640,6 +1748,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:read", "automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "cancel",
@@ -1655,6 +1764,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:read"),
         public: Some(false),
         required_scopes: Some(&["automations:read"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "skill_source",
@@ -1670,6 +1780,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("automations:manage"),
         public: Some(false),
         required_scopes: Some(&["automations:manage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/automations.py",
         handler: "update_skill_source",
@@ -1685,6 +1796,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "create_checkout_route",
@@ -1700,6 +1812,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "debit_route",
@@ -1715,6 +1828,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "deposit_route",
@@ -1730,6 +1844,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "get_ledger_route",
@@ -1745,6 +1860,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "list_payments_route",
@@ -1760,6 +1876,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "get_pricing",
@@ -1773,8 +1890,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
-        public: Some(false),
+        public: Some(true),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "put_pricing_route",
@@ -1790,6 +1908,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "redeem_route",
@@ -1805,6 +1924,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "list_codes_route",
@@ -1820,6 +1940,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "mint_codes_route",
@@ -1835,6 +1956,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "get_wallet_route",
@@ -1850,6 +1972,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "alipay_notify_route",
@@ -1865,6 +1988,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/billing.py",
         handler: "stripe_webhook_route",
@@ -1878,8 +2002,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v4/bootstrap.py",
         handler: "boot_status",
@@ -1893,8 +2018,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v4/bootstrap.py",
         handler: "boot_retry",
@@ -1910,6 +2036,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_access_get",
@@ -1925,6 +2052,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_access_put",
@@ -1940,6 +2068,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_adapters",
@@ -1955,6 +2084,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_clients",
@@ -1970,6 +2100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_credit_hub_quota",
@@ -1985,6 +2116,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_open_extensions",
@@ -2000,6 +2132,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_status",
@@ -2015,6 +2148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/browser.py",
         handler: "browser_test",
@@ -2030,6 +2164,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/capabilities.py",
         handler: "capabilities",
@@ -2045,6 +2180,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/capabilities.py",
         handler: "refresh_environment_capabilities",
@@ -2060,6 +2196,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "list_channel_audit_v1",
@@ -2075,6 +2212,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "get_dx_account_v1",
@@ -2090,6 +2228,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_dx_account_v1",
@@ -2105,6 +2244,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "create_dx_command_chat_v1",
@@ -2120,6 +2260,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "list_dx_threads_v1",
@@ -2135,6 +2276,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_dx_thread_v1",
@@ -2150,6 +2292,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "get_github_account_v1",
@@ -2165,6 +2308,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_github_account_v1",
@@ -2180,6 +2324,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "list_github_threads_v1",
@@ -2195,6 +2340,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_github_thread_v1",
@@ -2210,6 +2356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "list_channel_outbox_v1",
@@ -2225,6 +2372,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "approve_channel_outbox_v1",
@@ -2240,6 +2388,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "channel_outbox_attachment_v1",
@@ -2255,6 +2404,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "discard_channel_outbox_v1",
@@ -2270,6 +2420,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "account_qq_v1",
@@ -2285,6 +2436,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_account_qq_v1",
@@ -2300,6 +2452,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "threads_qq_v1",
@@ -2315,6 +2468,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_thread_qq_v1",
@@ -2330,6 +2484,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "account_wechat_v1",
@@ -2345,6 +2500,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_account_wechat_v1",
@@ -2360,6 +2516,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "threads_wechat_v1",
@@ -2375,6 +2532,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_thread_wechat_v1",
@@ -2390,6 +2548,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "account_wecom_v1",
@@ -2405,6 +2564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_account_wecom_v1",
@@ -2420,6 +2580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "threads_wecom_v1",
@@ -2435,6 +2596,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/channels.py",
         handler: "update_thread_wecom_v1",
@@ -2448,8 +2610,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_poll_abort.py",
         handler: "chat_abort_conv",
@@ -2463,8 +2626,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_poll_abort.py",
         handler: "chat_abort",
@@ -2478,8 +2642,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_autopilot_arm",
@@ -2493,8 +2658,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_autopilot_disarm",
@@ -2508,8 +2674,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_autopilot_kick",
@@ -2523,8 +2690,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_autopilot_report",
@@ -2540,6 +2708,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/chat_poll_abort.py",
         handler: "chat_background_command",
@@ -2555,6 +2724,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/chat.py",
         handler: "chat_completions",
@@ -2568,8 +2738,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_poll_abort.py",
         handler: "chat_flow_trace",
@@ -2583,8 +2754,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_human_io.py",
         handler: "chat_human_response",
@@ -2598,8 +2770,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_poll_abort.py",
         handler: "chat_interrupt_command",
@@ -2613,8 +2786,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_queue_clear",
@@ -2628,8 +2802,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_queue_get",
@@ -2643,8 +2818,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_queue.py",
         handler: "chat_queue_remove",
@@ -2658,8 +2834,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_human_io.py",
         handler: "chat_stdin_response",
@@ -2675,6 +2852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/chat_direct.py",
         handler: "chat_stream_direct",
@@ -2688,8 +2866,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/chat_tool_state.py",
         handler: "chat_tool_state",
@@ -2705,6 +2884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/client_support.py",
         handler: "client_browser_reports_post_v1",
@@ -2720,6 +2900,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/client_support.py",
         handler: "client_crash_report_post_v1",
@@ -2735,6 +2916,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "get_user_context_v1",
@@ -2750,6 +2932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "create_user_context_v1",
@@ -2765,6 +2948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "put_user_context_v1",
@@ -2780,6 +2964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "delete_user_context_v1",
@@ -2795,6 +2980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "update_user_context_v1",
@@ -2810,6 +2996,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "undo_user_context_change_v1",
@@ -2823,8 +3010,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_sync_multiplexed_events",
@@ -2840,6 +3028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "list_convs",
@@ -2855,6 +3044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "delete_conv",
@@ -2868,8 +3058,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "get_conv",
@@ -2885,6 +3076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "clone_conv",
@@ -2900,6 +3092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations_compaction.py",
         handler: "compact_conversation",
@@ -2915,6 +3108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations_compaction.py",
         handler: "cancel_scheduled_compaction",
@@ -2928,8 +3122,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations_compaction.py",
         handler: "list_compactions",
@@ -2943,8 +3138,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations_compaction.py",
         handler: "get_compaction",
@@ -2958,8 +3154,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "debug_messages",
@@ -2975,6 +3172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "get_conv_diagnostic",
@@ -2990,6 +3188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "export_conv",
@@ -3003,8 +3202,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "generate_conv_title",
@@ -3018,8 +3218,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "get_message_activity",
@@ -3033,8 +3234,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "conv_preview",
@@ -3050,6 +3252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "restore_conv",
@@ -3063,8 +3266,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "patch_conv_settings",
@@ -3080,6 +3284,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "patch_resolved_conv_settings",
@@ -3093,8 +3298,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversations.py",
         handler: "rename_conv",
@@ -3110,6 +3316,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/working_facts.py",
         handler: "read_working_facts_v1",
@@ -3125,6 +3332,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/working_facts.py",
         handler: "update_working_facts_v1",
@@ -3140,6 +3348,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/working_facts.py",
         handler: "read_working_fact_consumers_v1",
@@ -3153,8 +3362,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_sync_events",
@@ -3168,8 +3378,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_queue_cancel_v3",
@@ -3183,8 +3394,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_sync_snapshot",
@@ -3198,8 +3410,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_create_v3",
@@ -3213,8 +3426,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_read",
@@ -3228,8 +3442,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_update_v3",
@@ -3243,8 +3458,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_attempt_create_v3",
@@ -3258,8 +3474,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_file_changes_redo_v3",
@@ -3273,8 +3490,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_file_changes_undo_v3",
@@ -3288,8 +3506,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_image",
@@ -3303,8 +3522,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_lane_create_v3",
@@ -3318,8 +3538,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_lane_delete_v3",
@@ -3333,8 +3554,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_perception_record_v3",
@@ -3348,8 +3570,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_plan_execute_v3",
@@ -3365,6 +3588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/turn_review.py",
         handler: "read_turn_review_v1",
@@ -3380,6 +3604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/turn_review.py",
         handler: "update_turn_review_v1",
@@ -3393,8 +3618,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_tool_effect_inspection",
@@ -3408,8 +3634,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_tool_result",
@@ -3423,8 +3650,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_usage_recovery_v3",
@@ -3438,8 +3666,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_recover_usage_v3",
@@ -3453,8 +3682,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turns_delete_v3",
@@ -3468,8 +3698,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_turn_history_page",
@@ -3483,8 +3714,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_round_directory",
@@ -3498,8 +3730,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.conversation-sync/v3"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: false,
         owner: "routes/conversation_sync_v3.py",
         handler: "conversation_settled_turn_append_v3",
@@ -3515,6 +3748,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/conversations.py",
         handler: "classify_branch",
@@ -3530,6 +3764,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/conversations.py",
         handler: "resolve_config_route",
@@ -3545,6 +3780,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "list_pending_resume",
@@ -3560,6 +3796,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/conversations.py",
         handler: "dismiss_pending_resume_route",
@@ -3573,8 +3810,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/conversations_search.py",
         handler: "search_convs",
@@ -3590,6 +3828,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/conversations.py",
         handler: "resolve_settings_route",
@@ -3603,8 +3842,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "cost_experiment_report",
@@ -3620,6 +3860,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/credentials.py",
         handler: "list_credentials",
@@ -3635,6 +3876,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/credentials.py",
         handler: "upsert_credential",
@@ -3650,6 +3892,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/credentials.py",
         handler: "delete_credential",
@@ -3665,6 +3908,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/credentials.py",
         handler: "reveal_credential",
@@ -3678,8 +3922,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "generate_daily_report",
@@ -3693,8 +3938,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "get_cached_report",
@@ -3708,8 +3954,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "backfill_report",
@@ -3725,6 +3972,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/daily_report.py",
         handler: "get_calendar_month",
@@ -3738,8 +3986,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "get_conv_count",
@@ -3753,8 +4002,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "start_generation",
@@ -3768,8 +4018,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "delete_inherited_todo",
@@ -3783,8 +4034,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "delete_inherited_todo",
@@ -3798,8 +4050,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "toggle_inherited_todo",
@@ -3813,8 +4066,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "get_generation_status",
@@ -3828,8 +4082,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "delete_manual_task",
@@ -3843,8 +4098,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "add_manual_task",
@@ -3858,8 +4114,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "update_task_status",
@@ -3873,8 +4130,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/daily_report.py",
         handler: "toggle_tomorrow_todo",
@@ -3890,6 +4148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_backend_switch",
@@ -3898,13 +4157,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/database/backup"),
         rule: "/api/v4/database/backup",
-        operation_id: Some("api_v1_database_panel_v4_database_backup_now_6_post"),
+        operation_id: Some("api_v1_database_panel_v4_database_backup_now_7_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_backup_now",
@@ -3920,6 +4180,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_migration",
@@ -3935,6 +4196,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_migration_cancel",
@@ -3950,6 +4212,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_paths",
@@ -3965,6 +4228,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_paths_apply",
@@ -3980,6 +4244,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_preferences",
@@ -3995,6 +4260,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/database_panel.py",
         handler: "database_status",
@@ -4010,6 +4276,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_build",
@@ -4025,6 +4292,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_build",
@@ -4040,6 +4308,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_client_diag_list",
@@ -4055,6 +4324,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_client_diag_submit",
@@ -4070,6 +4340,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_device_waits",
@@ -4085,6 +4356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_device_wait_cancel",
@@ -4100,6 +4372,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_devices",
@@ -4115,6 +4388,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_download",
@@ -4130,6 +4404,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_nodes",
@@ -4145,6 +4420,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_node_remove",
@@ -4160,6 +4436,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_node_rename",
@@ -4175,6 +4452,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_node_confirm",
@@ -4190,6 +4468,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_node_reject",
@@ -4205,6 +4484,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_pair_code_mint",
@@ -4220,6 +4500,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_status",
@@ -4233,8 +4514,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_stream",
@@ -4250,6 +4532,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_token_mint",
@@ -4265,6 +4548,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/desktop.py",
         handler: "desktop_token_revoke",
@@ -4280,6 +4564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/devices.py",
         handler: "device_ceiling",
@@ -4295,6 +4580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/devices.py",
         handler: "device_defaults",
@@ -4310,9 +4596,58 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/devices.py",
         handler: "update_device_defaults",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/devices/fabric"),
+        rule: "/api/v4/devices/fabric",
+        operation_id: Some("api_v1_devices_v4_device_fabric_4_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "device_fabric",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/v4/devices/fabric/config"),
+        rule: "/api/v4/devices/fabric/config",
+        operation_id: Some("api_v1_devices_v4_update_device_fabric_config_5_put"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "update_device_fabric_config",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/devices/fabric/ssh-hosts/{node_id}/discover"),
+        rule: "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover",
+        operation_id: Some("api_v1_devices_v4_discover_ssh_host_6_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: None,
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/devices.py",
+        handler: "discover_ssh_host",
     },
     Operation {
         method: "GET",
@@ -4325,6 +4660,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/devices.py",
         handler: "device_permissions",
@@ -4338,8 +4674,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "dispatch_endpoint_metrics",
@@ -4353,8 +4690,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "dispatch_key_override",
@@ -4368,8 +4706,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "dispatch_key_stats",
@@ -4383,8 +4722,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "dispatch_model_health",
@@ -4398,8 +4738,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "dispatch_quota",
@@ -4413,8 +4754,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "experiment_capabilities",
@@ -4428,8 +4770,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "features",
@@ -4443,8 +4786,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "save_features",
@@ -4458,8 +4802,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "feishu_status",
@@ -4475,6 +4820,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/folders.py",
         handler: "list_folders",
@@ -4490,6 +4836,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/folders.py",
         handler: "create_folder",
@@ -4505,6 +4852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/folders.py",
         handler: "delete_folder",
@@ -4520,6 +4868,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/folders.py",
         handler: "update_folder",
@@ -4535,6 +4884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/folders.py",
         handler: "reorder_folders",
@@ -4548,8 +4898,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "generate_image_route",
@@ -4563,8 +4914,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "list_image_models",
@@ -4580,6 +4932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "list_keys_route",
@@ -4595,6 +4948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "create_key_route",
@@ -4610,6 +4964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "delete_key_route",
@@ -4625,6 +4980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "get_key_route",
@@ -4640,6 +4996,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "update_key_route",
@@ -4653,8 +5010,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
-        public: Some(false),
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/keys.py",
         handler: "whoami",
@@ -4670,6 +5028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_status_v1",
@@ -4685,6 +5044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_activity_v1",
@@ -4700,6 +5060,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_asset_v1",
@@ -4715,6 +5076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_upload_v1",
@@ -4730,6 +5092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_delete_v1",
@@ -4745,6 +5108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_content_v1",
@@ -4760,6 +5124,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_reindex_v1",
@@ -4775,6 +5140,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_search_v1",
@@ -4790,6 +5156,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_settings_v1",
@@ -4805,6 +5172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/local_serve.py",
         handler: "get_local_serve_deployments",
@@ -4820,6 +5188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/local_serve.py",
         handler: "get_local_serve_hardware",
@@ -4835,6 +5204,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/local_serve.py",
         handler: "get_local_serve_recommendations",
@@ -4850,6 +5220,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "log_aggregates_view",
@@ -4865,6 +5236,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "logs_clean",
@@ -4880,6 +5252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "client_logs_relay",
@@ -4893,8 +5266,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "log_compress",
@@ -4910,6 +5284,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "log_diagnostics_view",
@@ -4925,6 +5300,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "log_digest_view",
@@ -4940,6 +5316,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "get_catalog_v1",
@@ -4955,6 +5332,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "install_from_catalog_v1",
@@ -4970,6 +5348,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "install_status_v1",
@@ -4985,6 +5364,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "uninstall_from_catalog_v1",
@@ -5000,6 +5380,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "connect_servers_v1",
@@ -5015,6 +5396,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "disconnect_servers_v1",
@@ -5030,6 +5412,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "list_servers_v1",
@@ -5045,6 +5428,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "upsert_server_v1",
@@ -5060,6 +5444,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "delete_server_v1",
@@ -5075,6 +5460,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "set_server_tools_v1",
@@ -5090,6 +5476,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "list_tools_v1",
@@ -5105,6 +5492,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "check_updates_v1",
@@ -5120,6 +5508,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mcp.py",
         handler: "apply_update_v1",
@@ -5135,6 +5524,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/media.py",
         handler: "upload_media_attachment_v1",
@@ -5150,6 +5540,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/media.py",
         handler: "delete_media_attachment_v1",
@@ -5165,6 +5556,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/media.py",
         handler: "media_attachment_v1",
@@ -5180,6 +5572,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/media.py",
         handler: "media_attachment_source_v1",
@@ -5195,6 +5588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/media.py",
         handler: "store_archive_attachment_v1",
@@ -5210,6 +5604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "list_memories_v1",
@@ -5225,6 +5620,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "create_memory_v1",
@@ -5240,6 +5636,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "delete_memory_v1",
@@ -5255,6 +5652,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "get_memory_v1",
@@ -5270,6 +5668,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "update_memory_v1",
@@ -5285,6 +5684,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "toggle_memory_v1",
@@ -5300,6 +5700,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "preview_clear_memories_v1",
@@ -5315,6 +5716,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "clear_memories_v1",
@@ -5330,6 +5732,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "merge_memories_v1",
@@ -5345,6 +5748,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "message_cost",
@@ -5360,6 +5764,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "message_cost_batch",
@@ -5375,6 +5780,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "extract_file_changes_route",
@@ -5390,6 +5796,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "extract_file_changes_batch_route",
@@ -5403,8 +5810,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v4/bootstrap.py",
         handler: "api_meta",
@@ -5420,6 +5828,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mobile.py",
         handler: "mobile_android_page_v1",
@@ -5435,6 +5844,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mobile.py",
         handler: "mobile_android_apk_v1",
@@ -5450,6 +5860,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mobile.py",
         handler: "mobile_android_link_v1",
@@ -5465,6 +5876,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/client_support.py",
         handler: "mobile_client_report_list_v1",
@@ -5480,6 +5892,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/client_support.py",
         handler: "mobile_client_report_post_v1",
@@ -5495,6 +5908,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mobile.py",
         handler: "mobile_connect_page_v1",
@@ -5510,6 +5924,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/mobile.py",
         handler: "mobile_connect_link_v1",
@@ -5525,6 +5940,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/model_intelligence.py",
         handler: "get_aa_scores",
@@ -5540,6 +5956,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/model_intelligence.py",
         handler: "put_aa_key",
@@ -5555,6 +5972,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/model_intelligence.py",
         handler: "refresh_aa_scores",
@@ -5570,6 +5988,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/model_intelligence.py",
         handler: "get_openrouter_pricing",
@@ -5585,6 +6004,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/model_intelligence.py",
         handler: "refresh_openrouter_pricing",
@@ -5600,6 +6020,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "get_model_routing",
@@ -5615,6 +6036,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "put_model_routing",
@@ -5630,6 +6052,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "replace_credential_secret",
@@ -5645,6 +6068,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "reveal_credential_secret",
@@ -5660,6 +6084,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "migration_commit_route",
@@ -5675,6 +6100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "migration_plan_route",
@@ -5690,6 +6116,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "motion_audio_contract",
@@ -5705,6 +6132,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "motion_shot_recipes",
@@ -5720,6 +6148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "motion_status",
@@ -5735,6 +6164,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "start_motion_task",
@@ -5750,6 +6180,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "serve_motion_file",
@@ -5765,6 +6196,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "list_motion_scenes",
@@ -5780,6 +6212,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "edit_scene",
@@ -5795,6 +6228,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "serve_scene_file",
@@ -5810,6 +6244,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "regen_scene",
@@ -5825,6 +6260,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "revert_scene",
@@ -5840,6 +6276,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/motion.py",
         handler: "set_subtitle_style_route",
@@ -5855,6 +6292,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -5870,6 +6308,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._poll",
@@ -5885,6 +6324,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goals_read",
@@ -5900,6 +6340,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_create",
@@ -5915,6 +6356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_update",
@@ -5930,6 +6372,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_decompose",
@@ -5945,6 +6388,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_item_add",
@@ -5960,6 +6404,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_item_remove",
@@ -5975,6 +6420,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_item_update",
@@ -5990,6 +6436,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_unlink",
@@ -6005,6 +6452,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_link",
@@ -6020,6 +6468,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_goal_suggestions",
@@ -6035,6 +6484,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/myday.py",
         handler: "myday_requests_read",
@@ -6048,8 +6498,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "test_network_proxy",
@@ -6058,13 +6509,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/oauth/accounts"),
         rule: "/api/v4/oauth/accounts",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_inventory_10_get"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_inventory_13_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth_accounts.py",
         handler: "register_accounts.<locals>.oauth_accounts_inventory",
@@ -6073,13 +6525,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/accounts/commands"),
         rule: "/api/v4/oauth/accounts/commands",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_command_11_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_command_16_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth_accounts.py",
         handler: "register_accounts.<locals>.oauth_accounts_command",
@@ -6088,13 +6541,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/oauth/accounts/flows/{flow_id}"),
         rule: "/api/v4/oauth/accounts/flows/<flow_id>",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_flow_12_get"),
+        operation_id: Some("api_v1_oauth_v4_oauth_accounts_flow_17_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth_accounts.py",
         handler: "register_accounts.<locals>.oauth_accounts_flow",
@@ -6110,6 +6564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_status",
@@ -6125,6 +6580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_prompt",
@@ -6133,13 +6589,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/antigravity/install"),
         rule: "/api/v4/oauth/antigravity/install",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_install_9_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_install_11_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_install",
@@ -6148,13 +6605,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/oauth/antigravity/login"),
         rule: "/api/v4/oauth/antigravity/login",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_login_8_post"),
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_login_10_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_login",
@@ -6170,6 +6628,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_logout",
@@ -6185,6 +6644,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_verify",
@@ -6200,6 +6660,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_device_login",
@@ -6215,6 +6676,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_device_login",
@@ -6230,6 +6692,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_egress_agent_get",
@@ -6245,6 +6708,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_egress_agent_set",
@@ -6260,6 +6724,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_reset_offer_consume",
@@ -6275,9 +6740,26 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_status",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/subscriptions"),
+        rule: "/api/v4/oauth/subscriptions",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_directory_12_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_directory",
     },
     Operation {
         method: "GET",
@@ -6290,9 +6772,42 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_test",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/usage"),
+        rule: "/api/v4/oauth/usage",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_usage_14_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_usage",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/usage/quotas"),
+        rule: "/api/v4/oauth/usage/quotas",
+        operation_id: Some("api_v1_oauth_v4_oauth_subscription_plan_quotas_15_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/oauth_accounts.py",
+        handler: "register_accounts.<locals>.oauth_subscription_plan_quotas",
     },
     Operation {
         method: "GET",
@@ -6303,8 +6818,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v4/bootstrap.py",
         handler: "api_v4_openapi",
@@ -6320,6 +6836,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "list_proposals",
@@ -6335,6 +6852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "get_proposal",
@@ -6350,6 +6868,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "approve_proposal",
@@ -6365,6 +6884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "reject_proposal",
@@ -6380,6 +6900,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "revert_proposal",
@@ -6395,6 +6916,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/optimizer.py",
         handler: "run_now",
@@ -6410,6 +6932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_definition_routes.py",
         handler: "register_orchestration_definition_routes.<locals>.list_orchestrations",
@@ -6425,6 +6948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_definition_routes.py",
         handler: "register_orchestration_definition_routes.<locals>.create_orchestration",
@@ -6440,6 +6964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_definition_routes.py",
         handler: "register_orchestration_definition_routes.<locals>.delete_orchestration",
@@ -6455,6 +6980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_definition_routes.py",
         handler: "register_orchestration_definition_routes.<locals>.get_orchestration",
@@ -6470,6 +6996,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_definition_routes.py",
         handler: "register_orchestration_definition_routes.<locals>.update_orchestration",
@@ -6485,6 +7012,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_authoring_routes.py",
         handler: "register_orchestration_authoring_routes.<locals>.authoring_contract_orchestration",
@@ -6500,6 +7028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_authoring_routes.py",
         handler: "register_orchestration_authoring_routes.<locals>.builtin_orchestration",
@@ -6515,6 +7044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_authoring_routes.py",
         handler: "register_orchestration_authoring_routes.<locals>.compose_orchestration",
@@ -6530,6 +7060,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_authoring_routes.py",
         handler: "register_orchestration_authoring_routes.<locals>.layout_orchestration",
@@ -6545,6 +7076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_runtime_routes.py",
         handler: "register_orchestration_runtime_routes.<locals>.plan_orchestration",
@@ -6560,6 +7092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_runtime_routes.py",
         handler: "register_orchestration_runtime_routes.<locals>.run_orchestration",
@@ -6575,6 +7108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -6590,6 +7124,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_mutation_routes.py",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_approve",
@@ -6605,6 +7140,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_mutation_routes.py",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_input",
@@ -6620,6 +7156,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._poll",
@@ -6635,6 +7172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_task_routes.py",
         handler: "register_orchestration_task_routes.<locals>.list_run_tasks",
@@ -6650,6 +7188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_task_routes.py",
         handler: "register_orchestration_task_routes.<locals>.create_run_task",
@@ -6665,6 +7204,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_mutation_routes.py",
         handler: "register_orchestration_mutation_routes.<locals>.delete_run_task",
@@ -6680,6 +7220,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_task_routes.py",
         handler: "register_orchestration_task_routes.<locals>.get_run_task",
@@ -6695,6 +7236,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_mutation_routes.py",
         handler: "register_orchestration_mutation_routes.<locals>.abort_run_task",
@@ -6710,6 +7252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_task_routes.py",
         handler: "register_orchestration_task_routes.<locals>.get_run_task_events",
@@ -6725,6 +7268,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_task_routes.py",
         handler: "register_orchestration_task_routes.<locals>.resume_run_task",
@@ -6740,6 +7284,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/orchestration_authoring_routes.py",
         handler: "register_orchestration_authoring_routes.<locals>.validate_orchestration",
@@ -6755,6 +7300,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "search_owner_memory_v1",
@@ -6770,6 +7316,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "explain_owner_memory_v1",
@@ -6785,6 +7332,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_folders.py",
         handler: "list_paper_folders",
@@ -6800,6 +7348,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_folders.py",
         handler: "create_paper_folder",
@@ -6815,6 +7364,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_folders.py",
         handler: "delete_paper_folder",
@@ -6830,6 +7380,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_folders.py",
         handler: "update_paper_folder",
@@ -6845,6 +7396,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_folders.py",
         handler: "reorder_paper_folders",
@@ -6860,6 +7412,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "start_paper_build",
@@ -6875,6 +7428,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "read_paper_build_artifact",
@@ -6890,6 +7444,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "paper_build_layout",
@@ -6905,6 +7460,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "locate_paper_build",
@@ -6920,6 +7476,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "locate_paper_build_inverse",
@@ -6935,6 +7492,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "update_paper_build_viewer",
@@ -6950,6 +7508,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "detach_paper_build",
@@ -6965,6 +7524,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "renew_paper_build",
@@ -6973,13 +7533,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/deepen/abort/{task_id}"),
         rule: "/api/v4/paper/deepen/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_28_post"),
+        operation_id: Some("api_v1_paper_v4__abort_30_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -6988,13 +7549,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/deepen/poll/{task_id}"),
         rule: "/api/v4/paper/deepen/poll/<task_id>",
-        operation_id: Some("api_v1_paper_v4__poll_27_get"),
+        operation_id: Some("api_v1_paper_v4__poll_29_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._poll",
@@ -7008,8 +7570,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_deepen_notes.py",
         handler: "start_deepen_task",
@@ -7025,6 +7588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "save_paper_reading",
@@ -7040,6 +7604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "import_arxiv_paper_source",
@@ -7055,6 +7620,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "discover_paper_documents",
@@ -7070,6 +7636,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "open_paper_document",
@@ -7085,6 +7652,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "remove_overleaf_source",
@@ -7100,6 +7668,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "select_overleaf_source",
@@ -7115,6 +7684,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "open_research_paper_reading",
@@ -7130,6 +7700,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "select_paper_document",
@@ -7145,6 +7716,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "read_paper_document_source",
@@ -7160,6 +7732,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "edit_paper_document_source",
@@ -7173,8 +7746,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_assets_review.py",
         handler: "extract_images",
@@ -7188,8 +7762,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_arxiv.py",
         handler: "fetch_arxiv",
@@ -7203,8 +7778,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "list_library",
@@ -7218,8 +7794,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "delete_library_entry",
@@ -7233,8 +7810,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "get_library_entry",
@@ -7248,8 +7826,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "upsert_library_entry",
@@ -7263,8 +7842,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "prune_broken_library_rows",
@@ -7278,8 +7858,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_library.py",
         handler: "list_library_summaries",
@@ -7293,8 +7874,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_deepen_notes.py",
         handler: "list_paper_notes",
@@ -7308,8 +7890,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_deepen_notes.py",
         handler: "create_paper_note",
@@ -7323,8 +7906,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_deepen_notes.py",
         handler: "delete_paper_note",
@@ -7338,8 +7922,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_deepen_notes.py",
         handler: "update_paper_note",
@@ -7353,8 +7938,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_assets_review.py",
         handler: "openreview_autofill",
@@ -7363,13 +7949,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/abort/{task_id}"),
         rule: "/api/v4/paper/podcast/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_26_post"),
+        operation_id: Some("api_v1_paper_v4__abort_28_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -7378,13 +7965,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}"),
         rule: "/api/v4/paper/podcast/audio/<paper_hash>/<mode>/<lang>/<voice>",
-        operation_id: Some("api_v1_paper_v4_serve_podcast_audio_22_get"),
+        operation_id: Some("api_v1_paper_v4_serve_podcast_audio_24_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "serve_podcast_audio",
@@ -7393,13 +7981,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/lookup"),
         rule: "/api/v4/paper/podcast/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_podcast_20_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_podcast_22_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "lookup_podcast",
@@ -7408,13 +7997,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/poll"),
         rule: "/api/v4/paper/podcast/poll",
-        operation_id: Some("api_v1_paper_v4_poll_podcast_task_19_get"),
+        operation_id: Some("api_v1_paper_v4_poll_podcast_task_21_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "poll_podcast_task",
@@ -7423,13 +8013,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/script"),
         rule: "/api/v4/paper/podcast/script",
-        operation_id: Some("api_v1_paper_v4_get_podcast_script_21_get"),
+        operation_id: Some("api_v1_paper_v4_get_podcast_script_23_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "get_podcast_script",
@@ -7438,13 +8029,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/podcast/start"),
         rule: "/api/v4/paper/podcast/start",
-        operation_id: Some("api_v1_paper_v4_start_podcast_task_16_post"),
+        operation_id: Some("api_v1_paper_v4_start_podcast_task_18_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "start_podcast_task",
@@ -7453,13 +8045,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/podcast/status"),
         rule: "/api/v4/paper/podcast/status",
-        operation_id: Some("api_v1_paper_v4_podcast_status_15_get"),
+        operation_id: Some("api_v1_paper_v4_podcast_status_17_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "podcast_status",
@@ -7475,6 +8068,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "accept_paper_edit_proposal",
@@ -7490,6 +8084,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "get_paper_edit_proposal",
@@ -7505,6 +8100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "reject_paper_edit_proposal",
@@ -7513,13 +8109,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/qa/abort/{task_id}"),
         rule: "/api/v4/paper/qa/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_24_post"),
+        operation_id: Some("api_v1_paper_v4__abort_26_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -7528,13 +8125,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/qa/poll"),
         rule: "/api/v4/paper/qa/poll",
-        operation_id: Some("api_v1_paper_v4_poll_qa_task_30_get"),
+        operation_id: Some("api_v1_paper_v4_poll_qa_task_32_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "poll_qa_task",
@@ -7543,13 +8141,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/qa/start"),
         rule: "/api/v4/paper/qa/start",
-        operation_id: Some("api_v1_paper_v4_start_qa_task_29_post"),
+        operation_id: Some("api_v1_paper_v4_start_qa_task_31_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "start_qa_task",
@@ -7558,13 +8157,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend"),
         rule: "/api/v4/paper/recommend",
-        operation_id: Some("api_v1_paper_v4_recommend_papers_route_36_post"),
+        operation_id: Some("api_v1_paper_v4_recommend_papers_route_38_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_recommend.py",
         handler: "recommend_papers_route",
@@ -7573,13 +8173,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend/abort"),
         rule: "/api/v4/paper/recommend/abort",
-        operation_id: Some("api_v1_paper_v4_abort_recommend_task_39_post"),
+        operation_id: Some("api_v1_paper_v4_abort_recommend_task_41_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_recommend.py",
         handler: "abort_recommend_task",
@@ -7588,13 +8189,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/recommend/poll"),
         rule: "/api/v4/paper/recommend/poll",
-        operation_id: Some("api_v1_paper_v4_poll_recommend_task_38_get"),
+        operation_id: Some("api_v1_paper_v4_poll_recommend_task_40_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_recommend.py",
         handler: "poll_recommend_task",
@@ -7603,13 +8205,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/recommend/start"),
         rule: "/api/v4/paper/recommend/start",
-        operation_id: Some("api_v1_paper_v4_start_recommend_task_37_post"),
+        operation_id: Some("api_v1_paper_v4_start_recommend_task_39_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_recommend.py",
         handler: "start_recommend_task",
@@ -7623,8 +8226,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_pdf.py",
         handler: "reparse_paper",
@@ -7633,13 +8237,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/abort/{task_id}"),
         rule: "/api/v4/paper/report/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_23_post"),
+        operation_id: Some("api_v1_paper_v4__abort_25_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -7648,13 +8253,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/cache"),
         rule: "/api/v4/paper/report/cache",
-        operation_id: Some("api_v1_paper_v4_get_report_cache_45_post"),
+        operation_id: Some("api_v1_paper_v4_get_report_cache_47_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_report.py",
         handler: "get_report_cache",
@@ -7663,13 +8269,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/report/export"),
         rule: "/api/v4/paper/report/export",
-        operation_id: Some("api_v1_paper_v4_export_report_44_get"),
+        operation_id: Some("api_v1_paper_v4_export_report_46_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: true,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/paper_pkg/_report.py",
         handler: "export_report",
@@ -7678,13 +8285,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/lookup"),
         rule: "/api/v4/paper/report/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_report_task_43_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_report_task_45_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_report.py",
         handler: "lookup_report_task",
@@ -7693,13 +8301,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/report/poll"),
         rule: "/api/v4/paper/report/poll",
-        operation_id: Some("api_v1_paper_v4_poll_report_task_41_get"),
+        operation_id: Some("api_v1_paper_v4_poll_report_task_43_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_report.py",
         handler: "poll_report_task",
@@ -7708,13 +8317,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/report/start"),
         rule: "/api/v4/paper/report/start",
-        operation_id: Some("api_v1_paper_v4_start_report_task_40_post"),
+        operation_id: Some("api_v1_paper_v4_start_report_task_42_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_report.py",
         handler: "start_report_task",
@@ -7723,13 +8333,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/review/venues"),
         rule: "/api/v4/paper/review/venues",
-        operation_id: Some("api_v1_paper_v4_list_review_venues_42_get"),
+        operation_id: Some("api_v1_paper_v4_list_review_venues_44_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_report.py",
         handler: "list_review_venues",
@@ -7738,13 +8349,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/search-arxiv"),
         rule: "/api/v4/paper/search-arxiv",
-        operation_id: Some("api_v1_paper_v4_search_arxiv_route_35_post"),
+        operation_id: Some("api_v1_paper_v4_search_arxiv_route_37_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_recommend.py",
         handler: "search_arxiv_route",
@@ -7753,13 +8365,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/abort/{task_id}"),
         rule: "/api/v4/paper/translate/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_25_post"),
+        operation_id: Some("api_v1_paper_v4__abort_27_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -7768,13 +8381,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/cache"),
         rule: "/api/v4/paper/translate/cache",
-        operation_id: Some("api_v1_paper_v4_get_translate_cache_34_post"),
+        operation_id: Some("api_v1_paper_v4_get_translate_cache_36_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "get_translate_cache",
@@ -7783,13 +8397,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/lookup"),
         rule: "/api/v4/paper/translate/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_translate_task_33_post"),
+        operation_id: Some("api_v1_paper_v4_lookup_translate_task_35_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "lookup_translate_task",
@@ -7805,6 +8420,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/paper_pkg/_pdf_translation.py",
         handler: "translate_paper_pdf",
@@ -7818,8 +8434,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_pdf_translation.py",
         handler: "paper_pdf_translation_status",
@@ -7828,13 +8445,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/translate/poll"),
         rule: "/api/v4/paper/translate/poll",
-        operation_id: Some("api_v1_paper_v4_poll_translate_task_32_get"),
+        operation_id: Some("api_v1_paper_v4_poll_translate_task_34_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "poll_translate_task",
@@ -7843,13 +8461,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/translate/start"),
         rule: "/api/v4/paper/translate/start",
-        operation_id: Some("api_v1_paper_v4_start_translate_task_31_post"),
+        operation_id: Some("api_v1_paper_v4_start_translate_task_33_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_qa_translate.py",
         handler: "start_translate_task",
@@ -7858,13 +8477,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "GET",
         path: Some("/api/v4/paper/video/lookup"),
         rule: "/api/v4/paper/video/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_video_abstract_18_get"),
+        operation_id: Some("api_v1_paper_v4_lookup_video_abstract_20_get"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "lookup_video_abstract",
@@ -7873,13 +8493,14 @@ pub static OPERATIONS: &[Operation] = &[
         method: "POST",
         path: Some("/api/v4/paper/video/start"),
         rule: "/api/v4/paper/video/start",
-        operation_id: Some("api_v1_paper_v4_start_video_abstract_task_17_post"),
+        operation_id: Some("api_v1_paper_v4_start_video_abstract_task_19_post"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/paper_pkg/_podcast.py",
         handler: "start_video_abstract_task",
@@ -7893,8 +8514,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "pdf_vlm_cancel",
@@ -7908,8 +8530,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "pdf_vlm_status",
@@ -7923,8 +8546,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/upload.py",
         handler: "pdf_vlm_find_tasks",
@@ -7938,8 +8562,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "pricing_data",
@@ -7953,8 +8578,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "pricing_data",
@@ -7968,8 +8594,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "pricing_refresh",
@@ -7985,6 +8612,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/private_hosts.py",
         handler: "list_private_hosts",
@@ -8000,6 +8628,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/private_hosts.py",
         handler: "upsert_private_host",
@@ -8015,6 +8644,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/private_hosts.py",
         handler: "delete_private_host",
@@ -8030,6 +8660,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/private_hosts.py",
         handler: "toggle_private_host",
@@ -8045,6 +8676,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "get_user_profile_v1",
@@ -8060,6 +8692,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "put_user_profile_v1",
@@ -8075,6 +8708,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/memory.py",
         handler: "resolve_profile_pending_v1",
@@ -8090,6 +8724,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_clear",
@@ -8105,6 +8740,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_board",
@@ -8120,6 +8756,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_checkers",
@@ -8135,6 +8772,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_checker_register",
@@ -8150,6 +8788,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_checker_run",
@@ -8165,6 +8804,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_status",
@@ -8180,6 +8820,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_summary",
@@ -8195,6 +8836,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_watch",
@@ -8210,6 +8852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_watch_add",
@@ -8225,6 +8868,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_watch_delete",
@@ -8240,6 +8884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_watch_update",
@@ -8255,6 +8900,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_browse",
@@ -8270,6 +8916,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_charter",
@@ -8285,6 +8932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_decision_promote",
@@ -8300,6 +8948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordination_read",
@@ -8315,6 +8964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_list",
@@ -8330,6 +8980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_create",
@@ -8345,6 +8996,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_dispatch",
@@ -8360,6 +9012,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_publish",
@@ -8375,6 +9028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_review",
@@ -8390,6 +9044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_assignment_revoke",
@@ -8405,6 +9060,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_dispatch_batches.py",
         handler: "project_batch_receipt",
@@ -8420,6 +9076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_dispatch_batches.py",
         handler: "project_batch_create",
@@ -8435,6 +9092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_dispatch_batches.py",
         handler: "project_batch_dispatch",
@@ -8450,6 +9108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordination_bind",
@@ -8465,6 +9124,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_budget_read",
@@ -8480,6 +9140,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordination_conversations",
@@ -8495,6 +9156,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordination_create",
@@ -8510,6 +9172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_lead_deliverables_read",
@@ -8525,6 +9188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_message_receipts",
@@ -8540,6 +9204,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_progress_read",
@@ -8555,6 +9220,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_progress_history_read",
@@ -8570,6 +9236,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_report_links_write",
@@ -8585,6 +9252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_report_read",
@@ -8600,6 +9268,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_coordinator_report_ack",
@@ -8615,6 +9284,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_list",
@@ -8630,6 +9300,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_create",
@@ -8645,6 +9316,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_cancel",
@@ -8660,6 +9332,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_pause",
@@ -8675,6 +9348,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_read",
@@ -8690,6 +9364,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_responsibility_reconcile",
@@ -8705,6 +9380,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_scope_change_list",
@@ -8720,6 +9396,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_scope_change_create",
@@ -8735,6 +9412,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_scope_change_retry",
@@ -8750,6 +9428,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_shared_files_list",
@@ -8765,6 +9444,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_shared_file_read",
@@ -8780,6 +9460,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_shared_file_refresh",
@@ -8795,6 +9476,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_shared_file_register",
@@ -8810,6 +9492,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project_brain.py",
         handler: "project_brain_feed",
@@ -8825,6 +9508,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_git_root_hint",
@@ -8840,6 +9524,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_gitignore_accept",
@@ -8855,6 +9540,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_gitignore_dismiss",
@@ -8870,6 +9556,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_gitignore_suggestions",
@@ -8885,6 +9572,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_checkpoint_route",
@@ -8900,6 +9588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_create_route",
@@ -8915,6 +9604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_discard_route",
@@ -8930,6 +9620,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_promote_route",
@@ -8945,6 +9636,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_prune_route",
@@ -8960,6 +9652,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_reconcile_head_route",
@@ -8975,6 +9668,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_register_route",
@@ -8990,6 +9684,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_retry_route",
@@ -9005,6 +9700,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_status_route",
@@ -9020,6 +9716,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/integration.py",
         handler: "integration_submit_route",
@@ -9035,6 +9732,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_mkdir",
@@ -9050,6 +9748,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_paths",
@@ -9065,6 +9764,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_recent",
@@ -9080,6 +9780,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_recent",
@@ -9095,6 +9796,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_recent",
@@ -9110,6 +9812,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_recent_relink",
@@ -9125,6 +9828,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_redo",
@@ -9140,6 +9844,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_rescan",
@@ -9155,6 +9860,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_rmdir",
@@ -9170,6 +9876,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_set",
@@ -9185,6 +9892,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_status",
@@ -9200,6 +9908,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_undo",
@@ -9215,6 +9924,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_undo_all",
@@ -9230,6 +9940,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_upload",
@@ -9245,6 +9956,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_upload_archive",
@@ -9260,6 +9972,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_write",
@@ -9275,6 +9988,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_write_approval",
@@ -9290,6 +10004,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/proof.py",
         handler: "proof_verify",
@@ -9305,6 +10020,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "list_providers_route",
@@ -9320,6 +10036,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "create_provider_route",
@@ -9335,6 +10052,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "delete_provider_route",
@@ -9350,6 +10068,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "get_provider_route",
@@ -9365,6 +10084,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "update_provider_route",
@@ -9380,6 +10100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "import_listed_provider_models_route",
@@ -9395,6 +10116,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "probe_provider_cells_start",
@@ -9410,6 +10132,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "probe_provider_cells_status",
@@ -9425,6 +10148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "catpaw_local_import_status",
@@ -9440,6 +10164,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "catpaw_local_import_apply",
@@ -9455,6 +10180,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "catpaw_local_import_login",
@@ -9470,6 +10196,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "probe_provider_route",
@@ -9485,6 +10212,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "list_provider_templates_route",
@@ -9500,6 +10228,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("providers"),
         public: Some(false),
         required_scopes: Some(&["providers"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/providers.py",
         handler: "compile_provider_template_route",
@@ -9515,6 +10244,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_action_effects",
@@ -9530,6 +10260,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_model_calls",
@@ -9545,6 +10276,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_action_observations",
@@ -9560,6 +10292,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_action_observation_original",
@@ -9575,6 +10308,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_action_resume",
@@ -9590,6 +10324,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_action_terminal",
@@ -9605,6 +10340,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_unfinished_actions",
@@ -9620,6 +10356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_capabilities_get",
@@ -9635,6 +10372,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_list",
@@ -9650,6 +10388,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_lookup",
@@ -9665,6 +10404,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_manuscript_scaffold",
@@ -9680,6 +10420,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_manuscript_export",
@@ -9695,6 +10436,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_records_list",
@@ -9710,6 +10452,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_record_get",
@@ -9725,6 +10468,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_record_resume",
@@ -9740,6 +10484,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_workspace_get",
@@ -9755,6 +10500,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_workspace_put",
@@ -9770,6 +10516,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_workspace_draft_protocol",
@@ -9785,6 +10532,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_read",
@@ -9800,6 +10548,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_ensure",
@@ -9815,6 +10564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_instructions",
@@ -9830,6 +10580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_instruction_cancel",
@@ -9845,6 +10596,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_instruction_pause",
@@ -9860,6 +10612,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_instruction_resume",
@@ -9875,6 +10628,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_office_read",
@@ -9890,6 +10644,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_owner_delegation_read",
@@ -9905,6 +10660,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_owner_delegation",
@@ -9920,6 +10676,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_owner_delegation_history",
@@ -9935,6 +10692,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_portfolio_read",
@@ -9950,6 +10708,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:scheduler"),
         public: Some(false),
         required_scopes: Some(&["agents:scheduler"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_portfolio_review",
@@ -9965,6 +10724,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_projects_read",
@@ -9980,6 +10740,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_question_confirm_default",
@@ -9995,6 +10756,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_session_model",
@@ -10010,6 +10772,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_watchdog_read",
@@ -10025,6 +10788,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_watchdog_ensure",
@@ -10040,6 +10804,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:scheduler"),
         public: Some(false),
         required_scopes: Some(&["agents:scheduler"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_watchdog_review",
@@ -10055,6 +10820,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_worker_model_read",
@@ -10070,6 +10836,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("conversations"),
         public: Some(false),
         required_scopes: Some(&["conversations"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/router.py",
         handler: "router_worker_model",
@@ -10085,6 +10852,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "proactive_status",
@@ -10100,6 +10868,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "list_tasks",
@@ -10115,6 +10884,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "delete_task",
@@ -10130,6 +10900,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "get_task",
@@ -10145,6 +10916,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "task_history",
@@ -10160,6 +10932,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "pause_task",
@@ -10175,6 +10948,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "proactive_poll_log",
@@ -10190,6 +10964,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "resume_task",
@@ -10205,6 +10980,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "trigger_proactive_task",
@@ -10218,8 +10994,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "get_server_config",
@@ -10233,8 +11010,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/config.py",
         handler: "save_server_config",
@@ -10250,6 +11028,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/site_packs.py",
         handler: "list_site_packs",
@@ -10265,6 +11044,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/site_packs.py",
         handler: "install_site_pack",
@@ -10280,6 +11060,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/site_packs.py",
         handler: "delete_site_pack",
@@ -10295,6 +11076,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "list_skills_v1",
@@ -10310,6 +11092,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "uninstall_skill_v1",
@@ -10325,6 +11108,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_env_status_v1",
@@ -10340,6 +11124,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_env_set_v1",
@@ -10355,6 +11140,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_env_delete_v1",
@@ -10370,6 +11156,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_files_v1",
@@ -10385,6 +11172,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_scope_v1",
@@ -10400,6 +11188,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "toggle_skill_v1",
@@ -10415,6 +11204,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_catalog_v1",
@@ -10430,6 +11220,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_catalog_install_v1",
@@ -10445,6 +11236,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "skill_catalog_search_v1",
@@ -10460,6 +11252,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/skills.py",
         handler: "install_skill_package_v1",
@@ -10475,6 +11268,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/slides.py",
         handler: "serve_deck_file",
@@ -10488,8 +11282,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/slides.py",
         handler: "serve_page_html",
@@ -10505,6 +11300,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/slides.py",
         handler: "serve_page_preview",
@@ -10518,8 +11314,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/slides.py",
         handler: "list_page_elements",
@@ -10533,8 +11330,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/slides.py",
         handler: "patch_page_route",
@@ -10548,8 +11346,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/slides.py",
         handler: "import_template_route",
@@ -10565,6 +11364,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:swarm"),
         public: Some(false),
         required_scopes: Some(&["agents:swarm"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/swarm.py",
         handler: "swarm_abort",
@@ -10580,6 +11380,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/swarm.py",
         handler: "swarm_config",
@@ -10595,6 +11396,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("agents:swarm"),
         public: Some(false),
         required_scopes: Some(&["agents:swarm"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/swarm.py",
         handler: "swarm_agent_stop",
@@ -10610,6 +11412,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/swarm.py",
         handler: "swarm_status",
@@ -10623,8 +11426,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
-        public: Some(true),
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/capabilities.py",
         handler: "system_prompt_blocks",
@@ -10638,8 +11442,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: Some(""),
-        public: Some(true),
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/capabilities.py",
         handler: "system_prompt_default",
@@ -10655,6 +11460,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "list_tasks",
@@ -10670,6 +11476,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_delete",
@@ -10685,6 +11492,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "get_task",
@@ -10700,6 +11508,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_abort",
@@ -10715,6 +11524,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_events",
@@ -10730,6 +11540,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/proof.py",
         handler: "task_proof_export",
@@ -10745,6 +11556,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_raw_archive_chunk",
@@ -10760,6 +11572,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_requests",
@@ -10775,6 +11588,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_request_payload",
@@ -10790,6 +11604,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_stream",
@@ -10805,6 +11620,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_tool_result",
@@ -10820,6 +11636,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "task_trace",
@@ -10835,6 +11652,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "tasks_by_conv",
@@ -10850,6 +11668,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "tasks_conv_wire",
@@ -10865,6 +11684,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("tasks"),
         public: Some(false),
         required_scopes: Some(&["tasks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tasks.py",
         handler: "start_task",
@@ -10880,6 +11700,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/logs.py",
         handler: "detect_text_language",
@@ -10895,6 +11716,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "timer_cancel",
@@ -10910,6 +11732,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "timer_check",
@@ -10925,6 +11748,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "timer_status",
@@ -10940,6 +11764,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "timer_trigger",
@@ -10955,6 +11780,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/scheduler.py",
         handler: "timer_list",
@@ -10970,6 +11796,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/tools.py",
         handler: "list_tools_v1",
@@ -10985,6 +11812,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "translate_text_v1",
@@ -11000,6 +11828,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/_task_routes.py",
         handler: "register_task_routes.<locals>._abort",
@@ -11015,6 +11844,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "mt_test_v1",
@@ -11030,6 +11860,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "translate_poll_batch_v1",
@@ -11045,6 +11876,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "translate_poll_v1",
@@ -11060,6 +11892,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "translate_previews_v1",
@@ -11075,6 +11908,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/translate.py",
         handler: "translate_start_v1",
@@ -11090,6 +11924,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "update_apply",
@@ -11105,6 +11940,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "update_check",
@@ -11120,6 +11956,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "lifecycle_approvals_list",
@@ -11135,6 +11972,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "lifecycle_approval_get",
@@ -11150,6 +11988,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "lifecycle_approval_decide",
@@ -11165,6 +12004,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "update_restart",
@@ -11180,6 +12020,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/update.py",
         handler: "update_shutdown",
@@ -11195,6 +12036,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("usage"),
         public: Some(false),
         required_scopes: Some(&["usage"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/usage.py",
         handler: "get_usage",
@@ -11210,6 +12052,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/usage.py",
         handler: "get_summary",
@@ -11225,6 +12068,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "list_users_route",
@@ -11240,6 +12084,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "admin_create_user_route",
@@ -11255,6 +12100,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "get_user_route",
@@ -11270,6 +12116,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "patch_user_route",
@@ -11285,6 +12132,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "mint_user_key_route",
@@ -11300,6 +12148,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "login_route",
@@ -11315,6 +12164,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "logout_route",
@@ -11330,9 +12180,58 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "me_route",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_read_ui_language_9_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "read_ui_language",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_initialize_ui_language_10_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "initialize_ui_language",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_set_ui_language_11_put"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "set_ui_language",
     },
     Operation {
         method: "POST",
@@ -11345,6 +12244,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/users.py",
         handler: "signup_route",
@@ -11358,8 +12258,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/videos.py",
         handler: "video_status",
@@ -11373,8 +12274,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/api_v1/videos.py",
         handler: "upload_video",
@@ -11390,6 +12292,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("webhooks"),
         public: Some(false),
         required_scopes: Some(&["webhooks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/webhooks.py",
         handler: "list_subs",
@@ -11405,6 +12308,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("webhooks"),
         public: Some(false),
         required_scopes: Some(&["webhooks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/webhooks.py",
         handler: "create_sub",
@@ -11420,6 +12324,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("webhooks"),
         public: Some(false),
         required_scopes: Some(&["webhooks"]),
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/webhooks.py",
         handler: "delete_sub",
@@ -11435,6 +12340,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/api_v1/videos.py",
         handler: "serve_video",
@@ -11450,6 +12356,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "dashboard_page",
@@ -11465,6 +12372,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "dashboard_page",
@@ -11480,6 +12388,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "favicon",
@@ -11495,6 +12404,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "favicon",
@@ -11508,8 +12418,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "liveness_check",
@@ -11523,8 +12434,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(false),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "quiescence_check",
@@ -11538,8 +12450,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "orchestrator_readiness_check",
@@ -11553,8 +12466,9 @@ pub static OPERATIONS: &[Operation] = &[
         response_contract: None,
         raw_success: false,
         scope: None,
-        public: None,
+        public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: false,
         owner: "routes/common.py",
         handler: "startup_check",
@@ -11570,6 +12484,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "login_signup_page",
@@ -11585,6 +12500,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "login_signup_page",
@@ -11600,6 +12516,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("admin"),
         public: Some(false),
         required_scopes: Some(&["admin"]),
+        bridge: false,
         documented: true,
         owner: "routes/metrics.py",
         handler: "metrics",
@@ -11615,6 +12532,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "login_signup_page",
@@ -11630,6 +12548,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some(""),
         public: Some(true),
         required_scopes: None,
+        bridge: false,
         documented: true,
         owner: "routes/common.py",
         handler: "login_signup_page",
@@ -11645,6 +12564,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/compat_openai.py",
         handler: "chat_completions",
@@ -11660,6 +12580,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/compat_openai.py",
         handler: "embeddings",
@@ -11675,6 +12596,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/compat_anthropic.py",
         handler: "messages",
@@ -11690,6 +12612,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/compat_anthropic.py",
         handler: "count_tokens",
@@ -11705,6 +12628,7 @@ pub static OPERATIONS: &[Operation] = &[
         scope: Some("chat"),
         public: Some(false),
         required_scopes: Some(&["chat"]),
+        bridge: false,
         documented: true,
         owner: "routes/compat_openai.py",
         handler: "models",
@@ -11832,6 +12756,8 @@ pub enum TypedErrorEnvelopeKind {
     ContentFilter,
     #[serde(rename = "content_refused")]
     ContentRefused,
+    #[serde(rename = "context_compaction")]
+    ContextCompaction,
     #[serde(rename = "dispatch_authority_lost")]
     DispatchAuthorityLost,
     #[serde(rename = "dispatch_exhausted")]
@@ -15538,12 +16464,22 @@ pub enum ConversationSyncV3TurnFileChangesBlockState {
 pub struct ConversationSyncV3TurnForwardedFrom {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
+    #[serde(rename = "excerpt", default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
     #[serde(
         rename = "instructionId",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub instruction_id: Option<String>,
+    #[serde(rename = "question", default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(
+        rename = "questionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub question_id: Option<String>,
     #[serde(rename = "steerId", default, skip_serializing_if = "Option::is_none")]
     pub steer_id: Option<String>,
     #[serde(rename = "turnId")]
@@ -16688,6 +17624,12 @@ pub struct ConversationSyncV3TurnProvenance {
         skip_serializing_if = "Option::is_none"
     )]
     pub related_conversations: Option<ConversationSyncV3JsonObject>,
+    #[serde(
+        rename = "toolCatalogDelta",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_catalog_delta: Option<ConversationSyncV3JsonObject>,
 }
 
 /// Selected-slot compiler evidence, not provider hidden computation or catalog inference.
@@ -19354,6 +20296,24 @@ pub type ResponseAssetsResponseArtifactGetResponseN429 = ErrorEnvelope;
 /// `500` JSON response of `GET /api/response-assets/artifacts/{artifact_id}`.
 pub type ResponseAssetsResponseArtifactGetResponseN500 = ErrorEnvelope;
 
+/// `400` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN400 = ErrorEnvelope;
+
+/// `401` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN401 = ErrorEnvelope;
+
+/// `403` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN403 = ErrorEnvelope;
+
+/// `404` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN404 = ErrorEnvelope;
+
+/// `429` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN429 = ErrorEnvelope;
+
+/// `500` JSON response of `GET /api/push/front-door-bridge`.
+pub type PushPushFrontDoorBridgeGetResponseN500 = ErrorEnvelope;
+
 /// JSON request body of `POST /api/push/debug/presence`.
 pub type PushDebugPresencePostRequest = serde_json::Map<String, serde_json::Value>;
 
@@ -19402,24 +20362,6 @@ pub type PushPushWsGetResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `GET /api/push`.
 pub type PushPushWsGetResponseN500 = ErrorEnvelope;
-
-/// `400` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN400 = ErrorEnvelope;
-
-/// `401` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN401 = ErrorEnvelope;
-
-/// `403` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN403 = ErrorEnvelope;
-
-/// `404` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN404 = ErrorEnvelope;
-
-/// `429` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN429 = ErrorEnvelope;
-
-/// `500` JSON response of `GET /api/push/front-door-bridge`.
-pub type PushPushFrontDoorBridgeGetResponseN500 = ErrorEnvelope;
 
 /// JSON request body of `POST /v1/chat/completions`.
 pub type CompatOpenaiChatCompletionsPostRequest = serde_json::Map<String, serde_json::Value>;
@@ -25427,6 +26369,163 @@ pub type ApiV1UsersV4LogoutRoute2PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/users/logout`.
 pub type ApiV1UsersV4LogoutRoute2PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4ReadUiLanguage9GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4ReadUiLanguage9GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4ReadUiLanguage9GetResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN500 = Problem;
+
+/// `409` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN409 = Problem;
+
+/// `503` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostRequest {
+    #[serde(rename = "expectedOwnerId")]
+    pub expected_owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: String,
+}
+
+/// `200` JSON response of `POST /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4InitializeUiLanguage10PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN500 = Problem;
+
+/// `409` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN409 = Problem;
+
+/// `503` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN503 = Problem;
+
+/// JSON request body of `PUT /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutRequest {
+    #[serde(rename = "expectedOwnerId")]
+    pub expected_owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: String,
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+}
+
+/// `200` JSON response of `PUT /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4SetUiLanguage11PutResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN400 = Problem;
+
+/// `401` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN401 = Problem;
+
+/// `403` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN403 = Problem;
+
+/// `404` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN404 = Problem;
+
+/// `429` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN429 = Problem;
+
+/// `500` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN500 = Problem;
+
+/// `409` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN409 = Problem;
+
+/// `503` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/users/me`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40196,6 +41295,81 @@ pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN500 = Problem;
 /// `503` JSON response of `PUT /api/v4/devices/defaults`.
 pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN503 = Problem;
 
+/// `200` JSON response of `GET /api/v4/devices/fabric`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DeviceFabric4GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `503` JSON response of `GET /api/v4/devices/fabric`.
+pub type ApiV1DevicesV4DeviceFabric4GetResponseN503 = Problem;
+
+/// JSON request body of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `PUT /api/v4/devices/fabric/config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN400 = Problem;
+
+/// `401` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN401 = Problem;
+
+/// `403` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN403 = Problem;
+
+/// `404` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN404 = Problem;
+
+/// `429` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN429 = Problem;
+
+/// `500` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN500 = Problem;
+
+/// `503` JSON response of `PUT /api/v4/devices/fabric/config`.
+pub type ApiV1DevicesV4UpdateDeviceFabricConfig5PutResponseN503 = Problem;
+
+/// Path and query parameters of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DiscoverSshHost6PostParams {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+}
+
+/// JSON request body of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DevicesV4DiscoverSshHost6PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `404` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostResponseN404 = Problem;
+
+/// `503` JSON response of `POST /api/v4/devices/fabric/ssh-hosts/{node_id}/discover`.
+pub type ApiV1DevicesV4DiscoverSshHost6PostResponseN503 = Problem;
+
 /// `200` JSON response of `GET /api/v4/browser/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45074,128 +46248,6 @@ pub type ApiV1OauthV4OauthTest1GetResponseN429 = Problem;
 /// `500` JSON response of `GET /api/v4/oauth/test`.
 pub type ApiV1OauthV4OauthTest1GetResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/oauth/accounts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsInventory10GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsInventory10GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsInventory10GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/oauth/accounts`.
-pub type ApiV1OauthV4OauthAccountsInventory10GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostRequest = serde_json::Value;
-
-/// `200` JSON response of `POST /api/v4/oauth/accounts/commands`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsCommand11PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsCommand11PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsCommand11PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/oauth/accounts/commands`.
-pub type ApiV1OauthV4OauthAccountsCommand11PostResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetParams {
-    #[serde(rename = "flow_id")]
-    pub flow_id: String,
-}
-
-/// `200` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAccountsFlow12GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAccountsFlow12GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
-pub type ApiV1OauthV4OauthAccountsFlow12GetResponseN500 = Problem;
-
 /// `200` JSON response of `GET /api/v4/oauth/device-login`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45314,6 +46366,83 @@ pub type ApiV1OauthV4OauthResetOfferConsume3PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/reset-offer/consume`.
 pub type ApiV1OauthV4OauthResetOfferConsume3PostResponseN500 = Problem;
 
+/// `200` JSON response of `GET /api/v4/oauth/egress-agent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/oauth/egress-agent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/egress-agent`.
+pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN500 = Problem;
+
 /// `200` JSON response of `GET /api/v4/oauth/antigravity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45396,18 +46525,18 @@ pub type ApiV1OauthV4OauthAntigravityPrompt7PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/antigravity`.
 pub type ApiV1OauthV4OauthAntigravityPrompt7PostResponseN500 = Problem;
 
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/install`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/verify`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45415,60 +46544,23 @@ pub struct ApiV1OauthV4OauthAntigravityInstall9PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/install`.
-pub type ApiV1OauthV4OauthAntigravityInstall9PostResponseN500 = Problem;
-
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/login`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityLogin8PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityLogin8PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityLogin8PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/login`.
-pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN500 = Problem;
 
 /// `200` JSON response of `POST /api/v4/oauth/antigravity/logout`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45507,18 +46599,18 @@ pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/antigravity/logout`.
 pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN500 = Problem;
 
-/// `200` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/login`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityLogin10PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityLogin10PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityLogin10PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45526,36 +46618,36 @@ pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/antigravity/verify`.
-pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/login`.
+pub type ApiV1OauthV4OauthAntigravityLogin10PostResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/oauth/egress-agent`.
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/install`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200 {
+pub struct ApiV1OauthV4OauthAntigravityInstall11PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data,
+    pub data: ApiV1OauthV4OauthAntigravityInstall11PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
+pub struct ApiV1OauthV4OauthAntigravityInstall11PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45563,39 +46655,36 @@ pub struct ApiV1OauthV4OauthEgressAgentGet4GetResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN400 = Problem;
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN400 = Problem;
 
-/// `401` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN401 = Problem;
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN401 = Problem;
 
-/// `403` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN403 = Problem;
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN403 = Problem;
 
-/// `404` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN404 = Problem;
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN404 = Problem;
 
-/// `429` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN429 = Problem;
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN429 = Problem;
 
-/// `500` JSON response of `GET /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentGet4GetResponseN500 = Problem;
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/install`.
+pub type ApiV1OauthV4OauthAntigravityInstall11PostResponseN500 = Problem;
 
-/// JSON request body of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/oauth/egress-agent`.
+/// `200` JSON response of `GET /api/v4/oauth/subscriptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200 {
+pub struct ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data,
+    pub data: ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
+pub struct ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -45603,23 +46692,219 @@ pub struct ApiV1OauthV4OauthEgressAgentSet5PostResponseN200Data {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `400` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN400 = Problem;
+/// `400` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN400 = Problem;
 
-/// `401` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN401 = Problem;
+/// `401` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN401 = Problem;
 
-/// `403` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN403 = Problem;
+/// `403` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN403 = Problem;
 
-/// `404` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN404 = Problem;
+/// `404` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN404 = Problem;
 
-/// `429` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN429 = Problem;
+/// `429` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN429 = Problem;
 
-/// `500` JSON response of `POST /api/v4/oauth/egress-agent`.
-pub type ApiV1OauthV4OauthEgressAgentSet5PostResponseN500 = Problem;
+/// `500` JSON response of `GET /api/v4/oauth/subscriptions`.
+pub type ApiV1OauthV4OauthSubscriptionDirectory12GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/accounts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsInventory13GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsInventory13GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsInventory13GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/accounts`.
+pub type ApiV1OauthV4OauthAccountsInventory13GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthSubscriptionUsage14GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/usage`.
+pub type ApiV1OauthV4OauthSubscriptionUsage14GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/oauth/usage/quotas`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/usage/quotas`.
+pub type ApiV1OauthV4OauthSubscriptionPlanQuotas15GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostRequest = serde_json::Value;
+
+/// `200` JSON response of `POST /api/v4/oauth/accounts/commands`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsCommand16PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsCommand16PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsCommand16PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/accounts/commands`.
+pub type ApiV1OauthV4OauthAccountsCommand16PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetParams {
+    #[serde(rename = "flow_id")]
+    pub flow_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAccountsFlow17GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAccountsFlow17GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/oauth/accounts/flows/{flow_id}`.
+pub type ApiV1OauthV4OauthAccountsFlow17GetResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/adapter/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49647,16 +50932,7 @@ pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN429 = Problem;
 pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/router/worker-model`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterWorkerModel3PostRequest {
-    /// Router home or project path of the bound coordinator.
-    #[serde(rename = "path")]
-    pub path: String,
-    /// Model for delegated Workers; null returns to the owner's default model.
-    #[serde(rename = "workerModel")]
-    pub worker_model: Option<String>,
-}
+pub type ApiV1RouterV4RouterWorkerModel3PostRequest = serde_json::Value;
 
 /// `200` JSON response of `POST /api/v4/router/worker-model`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49701,7 +50977,7 @@ pub type ApiV1RouterV4RouterWorkerModel3PostResponseN500 = Problem;
 pub struct ApiV1RouterV4RouterSessionModel4PostRequest {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
-    /// Model for this session's next accepted attempt; null restores its original model.
+    /// Model for this session's next accepted attempt; null clears the override and returns to the session's normal model selection.
     #[serde(rename = "model")]
     pub model: Option<String>,
     /// Why the owner changed the model (for example a provider content-filter refusal).
@@ -49945,53 +51221,6 @@ pub type ApiV1RouterV4RouterInstructionResume8PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/router/instructions/resume`.
 pub type ApiV1RouterV4RouterInstructionResume8PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/router/questions/confirm-default`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostRequest {
-    #[serde(rename = "coordinatorId")]
-    pub coordinator_id: String,
-    #[serde(rename = "guidanceId")]
-    pub guidance_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/router/questions/confirm-default`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/router/questions/confirm-default`.
-pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/router/watchdog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50325,7 +51554,7 @@ pub type ApiV1RouterV4RouterOwnerDelegationRead16GetResponseN500 = Problem;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiV1RouterV4RouterOwnerDelegation18PostRequest {
-    /// true grants (only the owner acting in the Tofu UI); false revokes at once.
+    /// true restores the standing delegation the owner revoked (only the owner acting in the Tofu UI); false revokes it at once.
     #[serde(rename = "granted")]
     pub granted: bool,
 }
@@ -50450,6 +51679,53 @@ pub type ApiV1RouterV4RouterOwnerDelegationHistory17GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/router/owner-delegation/history`.
 pub type ApiV1RouterV4RouterOwnerDelegationHistory17GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/router/questions/confirm-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostRequest {
+    #[serde(rename = "coordinatorId")]
+    pub coordinator_id: String,
+    #[serde(rename = "guidanceId")]
+    pub guidance_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/router/questions/confirm-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/router/questions/confirm-default`.
+pub type ApiV1RouterV4RouterQuestionConfirmDefault19PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/project/integration/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53448,853 +54724,6 @@ pub type ApiV1PaperV4ReparsePaper14PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/paper/reparse`.
 pub type ApiV1PaperV4ReparsePaper14PostResponseN500 = Problem;
 
-/// `200` JSON response of `GET /api/v4/paper/podcast/status`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PodcastStatus15GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PodcastStatus15GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PodcastStatus15GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/status`.
-pub type ApiV1PaperV4PodcastStatus15GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartPodcastTask16PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartPodcastTask16PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartPodcastTask16PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/start`.
-pub type ApiV1PaperV4StartPodcastTask16PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostRequest =
-    serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/video/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartVideoAbstractTask17PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartVideoAbstractTask17PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartVideoAbstractTask17PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/video/start`.
-pub type ApiV1PaperV4StartVideoAbstractTask17PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/video/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupVideoAbstract18GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupVideoAbstract18GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupVideoAbstract18GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/video/lookup`.
-pub type ApiV1PaperV4LookupVideoAbstract18GetResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollPodcastTask19GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollPodcastTask19GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollPodcastTask19GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/poll`.
-pub type ApiV1PaperV4PollPodcastTask19GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupPodcast20PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupPodcast20PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupPodcast20PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/lookup`.
-pub type ApiV1PaperV4LookupPodcast20PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/script`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetPodcastScript21GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetPodcastScript21GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetPodcastScript21GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/script`.
-pub type ApiV1PaperV4GetPodcastScript21GetResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetParams {
-    #[serde(rename = "paper_hash")]
-    pub paper_hash: String,
-    #[serde(rename = "mode")]
-    pub mode: String,
-    #[serde(rename = "lang")]
-    pub lang: String,
-    #[serde(rename = "voice")]
-    pub voice: String,
-}
-
-/// `200` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4ServePodcastAudio22GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4ServePodcastAudio22GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
-pub type ApiV1PaperV4ServePodcastAudio22GetResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/report/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort23PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort23PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort23PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort23PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
-pub type ApiV1PaperV4Abort23PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/qa/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort24PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort24PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort24PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort24PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
-pub type ApiV1PaperV4Abort24PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/translate/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort25PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort25PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort25PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort25PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
-pub type ApiV1PaperV4Abort25PostResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/podcast/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort26PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort26PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort26PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort26PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
-pub type ApiV1PaperV4Abort26PostResponseN500 = Problem;
-
-/// Path and query parameters of `GET /api/v4/paper/deepen/poll/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Poll27GetParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-    #[serde(rename = "cursor", default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<i64>,
-}
-
-/// `200` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Poll27GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Poll27GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Poll27GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
-pub type ApiV1PaperV4Poll27GetResponseN500 = Problem;
-
-/// Path and query parameters of `POST /api/v4/paper/deepen/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort28PostParams {
-    #[serde(rename = "task_id")]
-    pub task_id: String,
-}
-
-/// `200` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4Abort28PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4Abort28PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4Abort28PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
-pub type ApiV1PaperV4Abort28PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/qa/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartQaTask29PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartQaTask29PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartQaTask29PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/qa/start`.
-pub type ApiV1PaperV4StartQaTask29PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/qa/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollQaTask30GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollQaTask30GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollQaTask30GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/qa/poll`.
-pub type ApiV1PaperV4PollQaTask30GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/start`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartTranslateTask31PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartTranslateTask31PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartTranslateTask31PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/start`.
-pub type ApiV1PaperV4StartTranslateTask31PostResponseN500 = Problem;
-
-/// `200` JSON response of `GET /api/v4/paper/translate/poll`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollTranslateTask32GetResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollTranslateTask32GetResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollTranslateTask32GetResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN400 = Problem;
-
-/// `401` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN401 = Problem;
-
-/// `403` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN403 = Problem;
-
-/// `404` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN404 = Problem;
-
-/// `429` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN429 = Problem;
-
-/// `500` JSON response of `GET /api/v4/paper/translate/poll`.
-pub type ApiV1PaperV4PollTranslateTask32GetResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/lookup`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupTranslateTask33PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupTranslateTask33PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupTranslateTask33PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/lookup`.
-pub type ApiV1PaperV4LookupTranslateTask33PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `200` JSON response of `POST /api/v4/paper/translate/cache`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetTranslateCache34PostResponseN200 {
-    #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetTranslateCache34PostResponseN200Data,
-    #[serde(rename = "meta")]
-    pub meta: ResponseMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetTranslateCache34PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// `400` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/cache`.
-pub type ApiV1PaperV4GetTranslateCache34PostResponseN500 = Problem;
-
-/// JSON request body of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostRequest = serde_json::Map<String, serde_json::Value>;
-
-/// `400` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN400 = Problem;
-
-/// `401` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN401 = Problem;
-
-/// `403` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN403 = Problem;
-
-/// `404` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN404 = Problem;
-
-/// `429` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN429 = Problem;
-
-/// `500` JSON response of `POST /api/v4/paper/translate/pdf`.
-pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN500 = Problem;
-
 /// `200` JSON response of `GET /api/v4/paper/translate/pdf/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54332,21 +54761,868 @@ pub type ApiV1PaperV4PaperPdfTranslationStatus15GetResponseN429 = Problem;
 /// `500` JSON response of `GET /api/v4/paper/translate/pdf/status`.
 pub type ApiV1PaperV4PaperPdfTranslationStatus15GetResponseN500 = Problem;
 
-/// JSON request body of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostRequest = serde_json::Map<String, serde_json::Value>;
+/// JSON request body of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostRequest = serde_json::Map<String, serde_json::Value>;
 
-/// `200` JSON response of `POST /api/v4/paper/search-arxiv`.
+/// `400` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/pdf`.
+pub type ApiV1PaperV4TranslatePaperPdf16PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200 {
+pub struct ApiV1PaperV4PodcastStatus17GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4SearchArxivRoute35PostResponseN200Data,
+    pub data: ApiV1PaperV4PodcastStatus17GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200Data {
+pub struct ApiV1PaperV4PodcastStatus17GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/status`.
+pub type ApiV1PaperV4PodcastStatus17GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartPodcastTask18PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartPodcastTask18PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartPodcastTask18PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/start`.
+pub type ApiV1PaperV4StartPodcastTask18PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/video/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartVideoAbstractTask19PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartVideoAbstractTask19PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartVideoAbstractTask19PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/video/start`.
+pub type ApiV1PaperV4StartVideoAbstractTask19PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/video/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupVideoAbstract20GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupVideoAbstract20GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupVideoAbstract20GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/video/lookup`.
+pub type ApiV1PaperV4LookupVideoAbstract20GetResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollPodcastTask21GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollPodcastTask21GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollPodcastTask21GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/poll`.
+pub type ApiV1PaperV4PollPodcastTask21GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupPodcast22PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupPodcast22PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupPodcast22PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/lookup`.
+pub type ApiV1PaperV4LookupPodcast22PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/script`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4GetPodcastScript23GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4GetPodcastScript23GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4GetPodcastScript23GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/script`.
+pub type ApiV1PaperV4GetPodcastScript23GetResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetParams {
+    #[serde(rename = "paper_hash")]
+    pub paper_hash: String,
+    #[serde(rename = "mode")]
+    pub mode: String,
+    #[serde(rename = "lang")]
+    pub lang: String,
+    #[serde(rename = "voice")]
+    pub voice: String,
+}
+
+/// `200` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4ServePodcastAudio24GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4ServePodcastAudio24GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}`.
+pub type ApiV1PaperV4ServePodcastAudio24GetResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/report/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort25PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort25PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort25PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort25PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/report/abort/{task_id}`.
+pub type ApiV1PaperV4Abort25PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/qa/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort26PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort26PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort26PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort26PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/qa/abort/{task_id}`.
+pub type ApiV1PaperV4Abort26PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/translate/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort27PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort27PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort27PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort27PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/abort/{task_id}`.
+pub type ApiV1PaperV4Abort27PostResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/podcast/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort28PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort28PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort28PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort28PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/podcast/abort/{task_id}`.
+pub type ApiV1PaperV4Abort28PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/paper/deepen/poll/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Poll29GetParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    #[serde(rename = "cursor", default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Poll29GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Poll29GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Poll29GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/deepen/poll/{task_id}`.
+pub type ApiV1PaperV4Poll29GetResponseN500 = Problem;
+
+/// Path and query parameters of `POST /api/v4/paper/deepen/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort30PostParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4Abort30PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4Abort30PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4Abort30PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/deepen/abort/{task_id}`.
+pub type ApiV1PaperV4Abort30PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/qa/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartQaTask31PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartQaTask31PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartQaTask31PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/qa/start`.
+pub type ApiV1PaperV4StartQaTask31PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/qa/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollQaTask32GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollQaTask32GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollQaTask32GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/qa/poll`.
+pub type ApiV1PaperV4PollQaTask32GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4StartTranslateTask33PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4StartTranslateTask33PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4StartTranslateTask33PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/start`.
+pub type ApiV1PaperV4StartTranslateTask33PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/paper/translate/poll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4PollTranslateTask34GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4PollTranslateTask34GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4PollTranslateTask34GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/translate/poll`.
+pub type ApiV1PaperV4PollTranslateTask34GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/lookup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4LookupTranslateTask35PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4LookupTranslateTask35PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4LookupTranslateTask35PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/lookup`.
+pub type ApiV1PaperV4LookupTranslateTask35PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/translate/cache`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4GetTranslateCache36PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4GetTranslateCache36PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4GetTranslateCache36PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/paper/translate/cache`.
+pub type ApiV1PaperV4GetTranslateCache36PostResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/paper/search-arxiv`.
+pub type ApiV1PaperV4SearchArxivRoute37PostRequest = serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/paper/search-arxiv`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperV4SearchArxivRoute37PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperV4SearchArxivRoute37PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperV4SearchArxivRoute37PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54355,38 +55631,38 @@ pub struct ApiV1PaperV4SearchArxivRoute35PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN400 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN401 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN403 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN404 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN429 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/search-arxiv`.
-pub type ApiV1PaperV4SearchArxivRoute35PostResponseN500 = Problem;
+pub type ApiV1PaperV4SearchArxivRoute37PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4RecommendPapersRoute38PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200 {
+pub struct ApiV1PaperV4RecommendPapersRoute38PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data,
+    pub data: ApiV1PaperV4RecommendPapersRoute38PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data {
+pub struct ApiV1PaperV4RecommendPapersRoute38PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54395,38 +55671,38 @@ pub struct ApiV1PaperV4RecommendPapersRoute36PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN400 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN401 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN403 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN404 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN429 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend`.
-pub type ApiV1PaperV4RecommendPapersRoute36PostResponseN500 = Problem;
+pub type ApiV1PaperV4RecommendPapersRoute38PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4StartRecommendTask39PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend/start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200 {
+pub struct ApiV1PaperV4StartRecommendTask39PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartRecommendTask37PostResponseN200Data,
+    pub data: ApiV1PaperV4StartRecommendTask39PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200Data {
+pub struct ApiV1PaperV4StartRecommendTask39PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54435,35 +55711,35 @@ pub struct ApiV1PaperV4StartRecommendTask37PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN400 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN401 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN403 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN404 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN429 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend/start`.
-pub type ApiV1PaperV4StartRecommendTask37PostResponseN500 = Problem;
+pub type ApiV1PaperV4StartRecommendTask39PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/recommend/poll`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200 {
+pub struct ApiV1PaperV4PollRecommendTask40GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollRecommendTask38GetResponseN200Data,
+    pub data: ApiV1PaperV4PollRecommendTask40GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200Data {
+pub struct ApiV1PaperV4PollRecommendTask40GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54472,38 +55748,38 @@ pub struct ApiV1PaperV4PollRecommendTask38GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN400 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN401 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN403 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN404 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN429 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/recommend/poll`.
-pub type ApiV1PaperV4PollRecommendTask38GetResponseN500 = Problem;
+pub type ApiV1PaperV4PollRecommendTask40GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4AbortRecommendTask41PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/recommend/abort`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200 {
+pub struct ApiV1PaperV4AbortRecommendTask41PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4AbortRecommendTask39PostResponseN200Data,
+    pub data: ApiV1PaperV4AbortRecommendTask41PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200Data {
+pub struct ApiV1PaperV4AbortRecommendTask41PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54512,38 +55788,38 @@ pub struct ApiV1PaperV4AbortRecommendTask39PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN400 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN401 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN403 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN404 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN429 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/recommend/abort`.
-pub type ApiV1PaperV4AbortRecommendTask39PostResponseN500 = Problem;
+pub type ApiV1PaperV4AbortRecommendTask41PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4StartReportTask42PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4StartReportTask40PostResponseN200 {
+pub struct ApiV1PaperV4StartReportTask42PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4StartReportTask40PostResponseN200Data,
+    pub data: ApiV1PaperV4StartReportTask42PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4StartReportTask40PostResponseN200Data {
+pub struct ApiV1PaperV4StartReportTask42PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54552,35 +55828,35 @@ pub struct ApiV1PaperV4StartReportTask40PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN400 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN401 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN403 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN404 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN429 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/start`.
-pub type ApiV1PaperV4StartReportTask40PostResponseN500 = Problem;
+pub type ApiV1PaperV4StartReportTask42PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/report/poll`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4PollReportTask41GetResponseN200 {
+pub struct ApiV1PaperV4PollReportTask43GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4PollReportTask41GetResponseN200Data,
+    pub data: ApiV1PaperV4PollReportTask43GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4PollReportTask41GetResponseN200Data {
+pub struct ApiV1PaperV4PollReportTask43GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54589,35 +55865,35 @@ pub struct ApiV1PaperV4PollReportTask41GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN400 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN401 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN403 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN404 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN429 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/report/poll`.
-pub type ApiV1PaperV4PollReportTask41GetResponseN500 = Problem;
+pub type ApiV1PaperV4PollReportTask43GetResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/paper/review/venues`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200 {
+pub struct ApiV1PaperV4ListReviewVenues44GetResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4ListReviewVenues42GetResponseN200Data,
+    pub data: ApiV1PaperV4ListReviewVenues44GetResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200Data {
+pub struct ApiV1PaperV4ListReviewVenues44GetResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54626,38 +55902,38 @@ pub struct ApiV1PaperV4ListReviewVenues42GetResponseN200Data {
 }
 
 /// `400` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN400 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN401 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN403 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN404 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN429 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/review/venues`.
-pub type ApiV1PaperV4ListReviewVenues42GetResponseN500 = Problem;
+pub type ApiV1PaperV4ListReviewVenues44GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4LookupReportTask45PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/lookup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4LookupReportTask43PostResponseN200 {
+pub struct ApiV1PaperV4LookupReportTask45PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4LookupReportTask43PostResponseN200Data,
+    pub data: ApiV1PaperV4LookupReportTask45PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4LookupReportTask43PostResponseN200Data {
+pub struct ApiV1PaperV4LookupReportTask45PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54666,56 +55942,56 @@ pub struct ApiV1PaperV4LookupReportTask43PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN400 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN401 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN403 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN404 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN429 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/lookup`.
-pub type ApiV1PaperV4LookupReportTask43PostResponseN500 = Problem;
+pub type ApiV1PaperV4LookupReportTask45PostResponseN500 = Problem;
 
 /// `400` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN400 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN400 = Problem;
 
 /// `401` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN401 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN401 = Problem;
 
 /// `403` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN403 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN404 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN404 = Problem;
 
 /// `429` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN429 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/paper/report/export`.
-pub type ApiV1PaperV4ExportReport44GetResponseN500 = Problem;
+pub type ApiV1PaperV4ExportReport46GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostRequest = serde_json::Map<String, serde_json::Value>;
+pub type ApiV1PaperV4GetReportCache47PostRequest = serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/paper/report/cache`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1PaperV4GetReportCache45PostResponseN200 {
+pub struct ApiV1PaperV4GetReportCache47PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1PaperV4GetReportCache45PostResponseN200Data,
+    pub data: ApiV1PaperV4GetReportCache47PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1PaperV4GetReportCache45PostResponseN200Data {
+pub struct ApiV1PaperV4GetReportCache47PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -54724,22 +56000,22 @@ pub struct ApiV1PaperV4GetReportCache45PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN400 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN401 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN403 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN404 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN429 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/report/cache`.
-pub type ApiV1PaperV4GetReportCache45PostResponseN500 = Problem;
+pub type ApiV1PaperV4GetReportCache47PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/paper/documents/overleaf/select`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60534,6 +61810,9 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -60542,8 +61821,12 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentView>,
@@ -60579,6 +61862,16 @@ pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxI
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence
+{
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -60644,6 +61937,9 @@ pub struct ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutbo
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -60671,6 +61967,14 @@ pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelOutboxV121GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -60791,6 +62095,9 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -60799,8 +62106,12 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentView>,
@@ -60836,6 +62147,16 @@ pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxIt
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewDeliveryEvidence
+{
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -60901,6 +62222,9 @@ pub struct ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutbox
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -60928,6 +62252,14 @@ pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxIt
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ListChannelAuditV122GetResponseN200DataItemsItemOutboxItemViewAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1audit/get/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -61051,6 +62383,9 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200Data {
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -61059,8 +62394,12 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200Data {
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentView>,
@@ -61094,6 +62433,15 @@ pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataStateOutboxS
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataDeliveryEvidence {
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -61159,6 +62507,9 @@ pub struct ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachment
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -61186,6 +62537,14 @@ pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4ApproveChannelOutboxV124PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -61278,6 +62637,9 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200Data {
     pub reply_to: Option<String>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataStateOutboxState,
+    /// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+    #[serde(rename = "deliveryEvidence", default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataDeliveryEvidence>,
     #[serde(rename = "origin")]
     pub origin: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataOriginOutboxOrigin,
     #[serde(rename = "createdAtMs")]
@@ -61286,8 +62648,12 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200Data {
     pub updated_at_ms: i64,
     #[serde(rename = "externalId")]
     pub external_id: Option<String>,
+    /// The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code.
     #[serde(rename = "error")]
     pub error: Option<String>,
+    /// The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none.
+    #[serde(rename = "errorDetail", default, deserialize_with = "crate::wire::present", skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<Option<String>>,
     /// Files sent with the text, originals in the order given and each original's preview copies after it.
     #[serde(rename = "attachments")]
     pub attachments: Vec<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentView>,
@@ -61321,6 +62687,15 @@ pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataStateOutboxS
     Failed,
     #[serde(rename = "discarded")]
     Discarded,
+}
+
+/// Personal 微信 only: acceptance_unverified means recorded as sent, but provider acceptance of the complete message is unverified; the stored state alone is not explicit provider proof. delivery_unconfirmed means the send may have reached iLink; check before requesting another send. Neither value proves handset delivery. Omitted for queued work, drafts and other states without either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataDeliveryEvidence {
+    #[serde(rename = "acceptance_unverified")]
+    AcceptanceUnverified,
+    #[serde(rename = "delivery_unconfirmed")]
+    DeliveryUnconfirmed,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxOrigin`.
@@ -61386,6 +62761,9 @@ pub struct ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachment
     pub rendition_of: Option<i64>,
     #[serde(rename = "state")]
     pub state: ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewStateOutboxAttachmentState,
+    /// The provider accepted the file message; not proof of handset delivery.
+    #[serde(rename = "confirmation", default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation>,
     #[serde(rename = "error")]
     pub error: Option<String>,
     /// The registered project the file came from (channel_send {path, project}, docs/CHANNEL_PROTOCOL.md P13); absent for the sending conversation's own files, artifacts and decks.
@@ -61413,6 +62791,14 @@ pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsI
     Sent,
     #[serde(rename = "failed")]
     Failed,
+}
+
+/// The provider accepted the file message; not proof of handset delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApiV1ChannelsV4DiscardChannelOutboxV125PostResponseN200DataAttachmentsItemOutboxAttachmentViewConfirmation
+{
+    #[serde(rename = "provider_ack")]
+    ProviderAck,
 }
 
 /// Schema at `#/paths/~1api~1v4~1channels~1outbox~1{item_id}~1discard/post/responses/200/content/application~1json/schema/properties/data/$defs/OutboxAuthority`.
@@ -63552,21 +64938,21 @@ pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN429 = Problem;
 pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostRequest =
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostRequest =
     serde_json::Map<String, serde_json::Value>;
 
 /// `200` JSON response of `POST /api/v4/database/backup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200 {
+pub struct ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200 {
     #[serde(rename = "data")]
-    pub data: ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data,
+    pub data: ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200Data,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data {
+pub struct ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN200Data {
     #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -63575,22 +64961,22 @@ pub struct ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN200Data {
 }
 
 /// `400` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN400 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN400 = Problem;
 
 /// `401` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN401 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN401 = Problem;
 
 /// `403` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN403 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN404 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN404 = Problem;
 
 /// `429` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN429 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/database/backup`.
-pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostResponseN500 = Problem;
+pub type ApiV1DatabasePanelV4DatabaseBackupNow7PostResponseN500 = Problem;
 
 /// `200` JSON response of `GET /api/v4/webhooks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

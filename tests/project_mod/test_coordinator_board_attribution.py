@@ -272,3 +272,51 @@ def test_exact_and_history_views_preserve_frozen_binding_namespace(context):
     legacy_page = service.history_page(principal=c.principal)
     legacy = next(row for row in legacy_page['assignments'] if row['assignmentId'] == first['id'])
     assert 'bindingRevision' not in legacy
+
+
+def test_delegation_by_board_task_keys_promotes_next_action_and_replaces_dead_dispatch(linked):
+    r = linked
+    key_a, key_b = r.keys
+
+    # Delegating a pending next_action row by explicit board_task_keys (even with a narrower title)
+    # promotes it to in_progress and binds active_dispatch without duplicating rows.
+    first_b = r.call('delegate_project_work', **{
+        **r.args, 'title': 'Narrow worker title for B', 'idempotency_key': 'dispatch-b-1',
+        'board_task_keys': [key_b]})
+    assert first_b['dispatch'] == 'accepted', first_b
+    board = r.progress.read_for_coordinator(r.board_scope)
+    assert [task['title'] for task in board['tasks']] == ['Outcome A', 'Outcome B']
+    assert board['tasks'][1]['status'] == 'in_progress'
+    assert board['tasks'][1]['blocker'] == {'kind': 'active_dispatch', 'assignmentId': first_b['assignment_id']}
+
+    # While first_b is still running, a second helper delegation targeting the same key keeps the live blocker.
+    helper_b = r.call('delegate_project_work', **{
+        **r.args, 'title': 'Parallel helper for B', 'idempotency_key': 'dispatch-b-helper',
+        'board_task_keys': [key_b]})
+    assert helper_b['dispatch'] == 'accepted', helper_b
+    board = r.progress.read_for_coordinator(r.board_scope)
+    assert board['tasks'][1]['blocker'] == {'kind': 'active_dispatch', 'assignmentId': first_b['assignment_id']}
+
+    # Once first_b fails/ends, re-dispatching Outcome B replaces the dead active_dispatch blocker.
+    row_b = r.c.repo.read(first_b['assignment_id'])
+    r.attempts[row_b['execution']['attemptId']]['status'] = 'failed'
+    retry_b = r.call('delegate_project_work', **{
+        **r.args, 'title': 'Retry worker for B', 'idempotency_key': 'dispatch-b-retry',
+        'board_task_keys': [key_b]})
+    assert retry_b['dispatch'] == 'accepted', retry_b
+    board = r.progress.read_for_coordinator(r.board_scope)
+    assert board['tasks'][1]['status'] == 'in_progress'
+    assert board['tasks'][1]['blocker'] == {'kind': 'active_dispatch', 'assignmentId': retry_b['assignment_id']}
+
+    # A row blocked on an explicit external wait stays untouched when referenced.
+    r.progress.publish(r.board_scope, {'changes': [{
+        'title': 'Outcome A', 'status': 'pending',
+        'blocker': {'kind': 'needs_external_resource', 'resource': 'Signed token',
+                    'check': 'token file exists', 'ownerAction': 'upload the signed token'}}]})
+    ext = r.call('delegate_project_work', **{
+        **r.args, 'title': 'Prep around A', 'idempotency_key': 'dispatch-a-prep',
+        'board_task_keys': [key_a]})
+    assert ext['dispatch'] == 'accepted', ext
+    board = r.progress.read_for_coordinator(r.board_scope)
+    assert board['tasks'][0]['status'] == 'pending'
+    assert board['tasks'][0]['blocker']['kind'] == 'needs_external_resource'

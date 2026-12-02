@@ -1,12 +1,9 @@
-"""Compare ordered final request history at a common provider boundary.
-
-Callers pass sealed HTTP requests or their detached wire mappings. A verdict
-describes local request compatibility. Connection/account validity, native
-output replay, and provider cache behavior belong to the selected transport.
-"""
+"""Compare ordered final request history at a common provider boundary (Rust-backed)."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+
+from lib.llm._rust_bridge import call as _rust_call
 
 
 def request_history_field(protocol: str) -> str:
@@ -31,28 +28,17 @@ def compare_request_prefix(
         protocol: str,
         variable_fields: frozenset[str] = frozenset(),
 ) -> RequestPrefixComparison:
-    """Compare request fields and ordered input by ordered decoded values.
-
-    Adapters explicitly declare fields that can vary. The history array is
-    always compared separately. A suffix is only evidence for the adapter's
-    own continuation check.
-    """
+    """Compare request fields and ordered input by ordered decoded values."""
     if previous is None:
         return RequestPrefixComparison('no_checkpoint')
-
     history_field = request_history_field(protocol)
-    optional = variable_fields | {history_field}
-    previous_fixed = {key: previous[key] for key in previous if key not in optional}
-    current_fixed = {key: current[key] for key in current if key not in optional}
-    if previous_fixed != current_fixed:
-        return RequestPrefixComparison('request_fields_changed')
-
-    prior = previous.get(history_field)
-    present = current.get(history_field)
-    if not isinstance(prior, list) or not isinstance(present, list):
-        return RequestPrefixComparison('input_not_list')
-    if len(present) < len(prior):
-        return RequestPrefixComparison('history_shortened')
-    if present[:len(prior)] != prior:
-        return RequestPrefixComparison('history_changed')
-    return RequestPrefixComparison(suffix=present[len(prior):])
+    res = _rust_call("wire_compare_request_prefix", {
+        "previous": previous,
+        "current": current,
+        "history_field": history_field,
+        "variable_fields": list(variable_fields),
+    })
+    return RequestPrefixComparison(
+        full_reason=res.get("full_reason", ""),
+        suffix=res.get("suffix", []),
+    )

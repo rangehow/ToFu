@@ -236,21 +236,22 @@ def test_adapter_promotion_requires_stability_and_measured_hint_reuse():
 
 
 def test_schema_58_migration_is_restart_safe(tmp_path: Path):
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.schema import SCHEMA_VERSION, initialize_schema
+    from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
-    connection = sqlite3.connect(tmp_path / "schema-v57.db")
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    initialize_schema(session)
+    db_path = tmp_path / "schema-v57.db"
+    init_sqlite_db(db_path)
+    connection = sqlite3.connect(db_path)
     connection.execute("DROP TABLE storage_browser_site_observations")
     connection.execute("DROP TABLE storage_browser_site_observation_owners")
     connection.execute(
         "UPDATE storage_meta SET meta_value='57' WHERE meta_key='schema_version'")
+    connection.commit()
+    connection.close()
 
-    initialize_schema(session)
-    initialize_schema(session)
+    init_sqlite_db(db_path)
+    init_sqlite_db(db_path)
 
+    connection = sqlite3.connect(db_path)
     version = connection.execute(
         "SELECT meta_value FROM storage_meta WHERE meta_key='schema_version'"
     ).fetchone()[0]

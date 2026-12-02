@@ -20,6 +20,8 @@ import hashlib
 import json
 import time
 
+from lib.conversations import _rust_bridge as _rb
+
 
 def _text(arguments, name):
     value = arguments.get(name)
@@ -62,17 +64,11 @@ def _target(scope, arguments, *, write=False, reach=None):
 
 
 def _turn_view(turn):
-    return {key: deepcopy(turn[key]) for key in (
-        'turnId', 'conversationId', 'laneId', 'actor', 'kind', 'status',
-        'currentAttemptId', 'projectionRevision', 'createdAt', 'updatedAt', 'settlement',
-    ) if key in turn}
+    return _rb.call('restart_session', {'action': 'turn_view', 'turn': turn})
 
 
 def _attempt_view(attempt):
-    return {key: deepcopy(attempt[key]) for key in (
-        'attemptId', 'conversationId', 'turnId', 'taskId', 'status', 'operation',
-        'createdAt', 'startedAt', 'settledAt', 'error', 'queueBinding',
-    ) if key in attempt}
+    return _rb.call('restart_session', {'action': 'attempt_view', 'attempt': attempt})
 
 
 _STATUS_NEXT_STEP = ('Use the selected Turn currentAttemptId and projectionRevision for control_conversation. '
@@ -80,13 +76,10 @@ _STATUS_NEXT_STEP = ('Use the selected Turn currentAttemptId and projectionRevis
 
 
 def _window_cursor(arguments):
-    lane_id = arguments.get('lane_id', 'main')
-    if not isinstance(lane_id, str) or not 1 <= len(lane_id) <= 128:
-        raise ValueError('lane_id must be a Turn laneId')
-    before = arguments.get('before_ordinal')
-    if before is not None and (type(before) is not int or before < 0):
-        raise ValueError('before_ordinal must be a window.next_before_ordinal value')
-    return lane_id, before
+    res = _rb.invoke('restart_session', 'validate_window_cursor',
+        arguments=dict(arguments) if isinstance(arguments, Mapping) else arguments,
+    )
+    return res['direction'], res['sequence']
 
 
 def _status_window(conversation_id, owner, arguments, status, fits):
@@ -234,14 +227,23 @@ def _control_session(task, scope, arguments, *, acting_principal=None, model_sou
         raise PermissionError('Conversation execution belongs to another tenant')
 
     # Pin the action and observed execution, not a mutable "latest" pointer.
-    # Re-reading config from this original Attempt also makes lost-ACK replay
-    # byte-stable after the successor has become the current Attempt.
-    digest = hashlib.sha256(json.dumps([
-        owner, scope['conversation_id'], scope['binding_revision'], key,
-        conversation_id, turn_id, attempt_id, action, expected, arguments.get('resume_anchor'),
-    ] + ([_instruction(arguments), arguments.get('attachments') or []] if action == 'follow_up' else []),
-        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    command_id = 'session-control:' + digest
+    cmd_payload = {
+        'action': 'session_control_command_id',
+        'owner': int(owner),
+        'coord_id': scope['conversation_id'],
+        'binding_revision': scope['binding_revision'],
+        'key': key,
+        'conversation_id': conversation_id,
+        'turn_id': turn_id,
+        'attempt_id': attempt_id,
+        'action_name': action,
+        'expected': expected,
+        'resume_anchor': arguments.get('resume_anchor'),
+    }
+    if action == 'follow_up':
+        cmd_payload['follow_up_extra_key'] = _instruction(arguments)
+        cmd_payload['follow_up_extra_value'] = arguments.get('attachments') or []
+    command_id = _rb.call('restart_session', cmd_payload)
     if action == 'follow_up':
         return _follow_up(task, scope, arguments, turn=turn, config=config, command_id=command_id)
     replayed = None
@@ -294,15 +296,10 @@ def _control_session(task, scope, arguments, *, acting_principal=None, model_sou
         result = conversation_turn_commands.create_attempt(
             conversation_id, turn_id, owner, body, request_started_at=time.time(),
             principal=target_principal, trusted_dispatch=trusted).value
-    return {'conversation_id': conversation_id, 'action': action, 'command_id': command_id,
-            'turn': _turn_view(result['turn']) if result.get('turn') else None,
-            'attempt': _attempt_view(result['attempt']) if result.get('attempt') else None,
-            'idempotent_replay': bool(result.get('idempotentReplay')),
-            'receipt': {key: value for key, value in result.items()
-                        if key in {'aborted', 'attemptId', 'status', 'alreadyTerminal', 'cancelled',
-                                   'dispatchWithdrawal', 'queueId', 'deletedTurnIds', 'conversationRevision'}},
-            'next_step': _HOLD_NEXT_STEP if action == 'hold' else (
-                'Read get_conversation_status to observe execution; acceptance is not completion.')}
+    return _rb.invoke('conversations_ext', 'shape_control_session_receipt',
+        conversation_id=conversation_id, action_name=action, command_id=command_id, result=result,
+        hold_next_step=_HOLD_NEXT_STEP,
+    )
 
 
 _HOLD_NEXT_STEP = ('The Worker stops at its checkpoint: its Turn settles interrupted with cause lead_hold and '
@@ -329,20 +326,11 @@ def _hold(task, scope, turn, attempt):
 
 def _held_resume_option(turn):
     """``(operation, anchor)`` resuming a held Turn: the option its settlement offers."""
-    from lib.conversations.restart_resume import RESUME_OPERATIONS
     from lib.turn_verdict import LEAD_HOLD
-    settlement = turn.get('settlement') or {}
-    if turn.get('status') != 'interrupted' or settlement.get('cause') != LEAD_HOLD:
-        raise ValueError('resume continues a Worker a lead held; this Turn is '
-                         f'{turn.get("status")} ({settlement.get("cause") or "no cause"}). Use the '
-                         'operation its settlement.resumeOptions offers instead')
-    options = [option for option in settlement.get('resumeOptions') or () if isinstance(option, Mapping)]
-    for operation in RESUME_OPERATIONS:
-        for option in options:
-            if option.get('operation') == operation:
-                return operation, deepcopy(option.get('anchor'))
-    raise ValueError('This held Turn offers no continue or checkpoint_resume; follow_up gives it a new '
-                     'instruction instead')
+    res = _rb.invoke('restart_session', 'held_resume_option',
+        turn=dict(turn) if isinstance(turn, Mapping) else turn, lead_hold_cause=LEAD_HOLD,
+    )
+    return res['operation'], res['payload']
 
 
 def _instruction(arguments):

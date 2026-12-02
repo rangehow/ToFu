@@ -16,10 +16,10 @@ deployments auto-discover the running application's loopback API from the
 configured ``PORT`` (default 15000) and read through the v4 conversation
 endpoints instead of erroring out.
 
-Dependencies: ``lib.storage_authority_sql.offline`` for fail-closed active-authority
-discovery plus the bounded query-only connection, and
-``lib.storage_authority_sql.operations`` for the exact ``conversation.get`` and
-compaction-archive read paths the running sidecar serves. WAL permits concurrent
+Dependencies: compiled Rust ``tofu-sql-authority inspect`` for fail-closed
+active-authority discovery, bounded query-only SQLite reads, location probes,
+and exact ``conversation.get`` / compaction-archive projections (zero direct
+SQLite or ``lib.storage_authority_sql`` imports). WAL permits concurrent
 readers, so this is safe against the live SQLite database. For native storage,
 explicit application API reads retain the service authorization boundary. They
 never open database files or start a service; their total deadline is 30 seconds,
@@ -42,11 +42,13 @@ import io
 import json
 import os
 
+from collections.abc import Mapping
 import re
-import sqlite3
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -158,107 +160,66 @@ def _log_match_pattern(value: str) -> re.Pattern:
         raise argparse.ArgumentTypeError(f'invalid regular expression: {exc}') from exc
 
 
-def resolve_readonly_sqlite_authority(*args, **kwargs):
-    from lib.storage_authority_sql.offline import resolve_readonly_sqlite_authority as resolve
-    return resolve(*args, **kwargs)
+class _SQLiteAuthorityDiscoveryError(RuntimeError):
+    """Fail-closed error when the active SQLite authority cannot be proven."""
 
 
-def _open_ro(db_path: Path) -> sqlite3.Connection:
-    from lib.storage_authority_sql.offline import open_readonly_sqlite_authority
-    return open_readonly_sqlite_authority(db_path)
-
-
-def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
-    rows = connection.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table,)).fetchall()
-    if not rows:
-        return set()
-    return {row[1] for row in connection.execute(
-        f'PRAGMA table_info({table})')}
-
-
-def _probe_locations(connection: sqlite3.Connection, conv_id: str) -> list:
-    """Count rows tied to ``conv_id`` in every known store."""
-    report = []
-    for table, candidates in PROBES:
-        columns = _table_columns(connection, table)
-        if not columns:
-            report.append((table, None, 'table absent'))
-            continue
-        hits = []
-        for column in candidates:
-            if column not in columns:
-                continue
-            count = connection.execute(
-                f'SELECT count(*) FROM {table} WHERE {column} = ?',
-                (conv_id,)).fetchone()[0]
-            if count:
-                hits.append(f'{column}: {count} row(s)')
-        report.append((table, bool(hits), '; '.join(hits) or 'no rows'))
-    return report
-
-
-def _load_sidecar_document(connection: sqlite3.Connection, conv_id: str,
-                           user_id: int | None) -> dict | None:
-    """Read via the sidecar's own ``conversation.get`` operation.
-
-    Turn-native conversations keep the transcript in
-    ``storage_conversation_turns`` and leave ``messages_json`` empty;
-    ``derive_messages`` makes the sidecar project the turns into the legacy
-    message shape — identical to what the server renders.
-    """
-    if not _table_columns(connection, 'storage_conversations'):
-        return None
-
-    from lib.storage_authority_sql import operations as ops
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-
-    session = SQLiteSession(connection)
-    if user_id is None:
-        row = session.fetch_one(
-            'SELECT user_id FROM storage_conversations WHERE id = ?',
-            (conv_id,))
-        if row is None:
-            return None
-        user_id = int(row['user_id'])
-    return ops._conversation_get(session, {
-        'conv_id': conv_id,
-        'user_id': user_id,
-        'derive_messages': True,
-    })
-
-
-def _load_compaction_archives(
-    connection: sqlite3.Connection,
+def _rust_inspect_sqlite(
     conv_id: str,
-    user_id: int,
-) -> list[dict]:
-    """Read archive summaries/receipts through their semantic operations."""
-    if not _table_columns(connection, 'storage_compaction_archives'):
-        return []
+    *,
+    data_dir: Path,
+    explicit_db: Path | None,
+    user_id: int | None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Delegate read-only SQLite authority discovery + inspection to Rust."""
+    from lib.storage.supervisor import _resolve_sql_authority_binary
 
-    from lib.storage_authority_sql import operations as ops
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-
-    session = SQLiteSession(connection)
-    listed = ops._archive_list(session, {
-        'conversation_id': conv_id,
-        'user_id': user_id,
-        'limit': 1000,
-    })
-    archives = []
-    for metadata in listed.get('archives') or []:
-        loaded = ops._archive_get(session, {
-            'conversation_id': conv_id,
-            'user_id': user_id,
-            'archive_id': metadata.get('id'),
-            'include_messages': False,
-        })
-        archive = (loaded or {}).get('archive')
-        if isinstance(archive, dict):
-            archives.append(archive)
-    return archives
+    rust_binary = _resolve_sql_authority_binary()
+    if rust_binary is None:
+        raise RuntimeError(
+            'SQLite conversation inspection requires the compiled Rust '
+            'tofu-sql-authority binary; build packages/tofu-sql-authority '
+            'or place tofu-sql-authority on PATH')
+    command = [rust_binary, 'inspect', '--conv-id', conv_id]
+    if explicit_db is not None:
+        command.extend(['--db', str(explicit_db)])
+    else:
+        command.extend(['--data-dir', str(data_dir)])
+    if user_id is not None:
+        command.extend(['--user-id', str(user_id)])
+    command.append('--json')
+    child_env = dict(environ) if environ is not None else None
+    completed = subprocess.run(
+        command,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if completed.returncode != 0:
+        error_kind = ''
+        message = ''
+        raw_err = (completed.stderr or '').strip()
+        if raw_err:
+            try:
+                parsed = json.loads(raw_err)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                error_kind = str(parsed.get('error') or '')
+                message = str(parsed.get('message') or '')
+        diagnostic = message or raw_err or 'tofu-sql-authority inspect failed'
+        if error_kind == 'FileNotFoundError':
+            raise FileNotFoundError(diagnostic)
+        if error_kind == 'SQLiteAuthorityDiscoveryError':
+            raise _SQLiteAuthorityDiscoveryError(diagnostic)
+        raise RuntimeError(diagnostic)
+    payload = json.loads(completed.stdout)
+    if not isinstance(payload, dict) or not isinstance(payload.get('authority'), dict):
+        raise RuntimeError('invalid inspect response from tofu-sql-authority')
+    return payload
 
 
 def _format_ts(value) -> str:
@@ -629,15 +590,18 @@ def _turn_anomaly(message: dict) -> dict | None:
     }
 
 
-def _load_anomalies(connection: sqlite3.Connection | None, conv_id: str,
-                    document: dict | None) -> list[dict]:
+def _load_anomalies(connection: Any, conv_id: str,
+                    document: dict | None,
+                    *,
+                    attempt_errors: list[dict] | None = None) -> list[dict]:
     """Collect debugging red flags from the projected transcript + attempts.
 
     Projected tool rounds include display verdicts and structured child result
     outcomes; failed Turn settlement remains available on native API reads.
-    ``storage_generation_attempts.error_json`` adds separate attempt evidence
-    when a direct SQLite read is available (offline mode).
+    ``attempt_errors`` adds separate attempt evidence returned by Rust
+    ``tofu-sql-authority inspect`` (offline SQLite mode).
     """
+    del connection, conv_id
     anomalies = []
     for message in (document or {}).get('messages') or []:
         if not isinstance(message, dict):
@@ -652,32 +616,22 @@ def _load_anomalies(connection: sqlite3.Connection | None, conv_id: str,
         for entry in rounds:
             if isinstance(entry, dict):
                 anomalies.extend(_tool_round_anomalies(entry))
-    if connection is not None and _table_columns(
-            connection, 'storage_generation_attempts'):
-        try:
-            rows = connection.execute(
-                "SELECT attempt_id, operation, status, error_json "
-                "FROM storage_generation_attempts WHERE conversation_id = ? "
-                "AND error_json IS NOT NULL",
-                (conv_id,))
-        except sqlite3.Error:
-            rows = []
-        for attempt_id, operation, status, error_json in rows:
-            if isinstance(error_json, (bytes, bytearray, memoryview)):
-                error_json = bytes(error_json).decode('utf-8', 'replace')
-            text = str(error_json or '').strip()
-            if not text or text in ('{}', 'null', '[]', '""'):
-                continue
-            anomalies.append({
-                'kind': 'attempt',
-                'tool': operation,
-                'status': status,
-                'rejection': False,
-                'round': None,
-                'args': '',
-                'error': _short(text, ANOMALY_TEXT_CAP),
-                'taskId': str(attempt_id or '')[:8],
-            })
+    for item in attempt_errors or ():
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get('error_json') or '').strip()
+        if not text or text in ('{}', 'null', '[]', '""'):
+            continue
+        anomalies.append({
+            'kind': 'attempt',
+            'tool': item.get('operation'),
+            'status': item.get('status'),
+            'rejection': False,
+            'round': None,
+            'args': '',
+            'error': _short(text, ANOMALY_TEXT_CAP),
+            'taskId': str(item.get('attempt_id') or '')[:8],
+        })
     # The same command completion can be shown by poll and an injection receipt.
     seen_commands = set()
     unique = []
@@ -1141,21 +1095,6 @@ def _conversation_runs(document: dict, attempt_ids=()) -> frozenset[str]:
     return frozenset(runs)
 
 
-def _load_attempt_ids(connection: sqlite3.Connection, conv_id: str) -> list[str]:
-    """Every attempt row of the conversation, settled or not (offline SQLite)."""
-    columns = _table_columns(connection, 'storage_generation_attempts')
-    selected = [name for name in ('attempt_id', 'task_id') if name in columns]
-    if 'conversation_id' not in columns or not selected:
-        return []
-    try:
-        rows = connection.execute(
-            f"SELECT {', '.join(selected)} FROM storage_generation_attempts "
-            'WHERE conversation_id = ?', (conv_id,)).fetchall()
-    except sqlite3.Error:
-        return []
-    return [value for row in rows for value in row if value]
-
-
 class _LogAttribution:
     """Which log lines are one conversation's, judged by whole ids.
 
@@ -1477,10 +1416,11 @@ class _DiagnosticAPI:
             missing_candidate = response.status == 404 and missing_ok
 
             conflict_candidate = response.status == 409 and snapshot_read
+            storage_candidate = response.status == 422
             unavailable = ('Diagnostic endpoint unavailable or incompatible (HTTP 404); '
                            'update the running application and storage service before retrying. '
                            'This does not establish that the conversation is missing.')
-            if response.status != 200 and not (missing_candidate or conflict_candidate):
+            if response.status != 200 and not (missing_candidate or conflict_candidate or storage_candidate):
                 if 500 <= response.status <= 599:
                     raise DiagnosticAPIError(
                         f'API read failed with HTTP {response.status}: a server-side application '
@@ -1489,9 +1429,13 @@ class _DiagnosticAPI:
             if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
                 raise DiagnosticAPIError('API returned unsupported compressed content')
             media_type = response.getheader('Content-Type', '').split(';', 1)[0].strip().lower()
-            expected_type = ('application/problem+json' if missing_candidate or conflict_candidate
+            expected_type = ('application/problem+json'
+                             if missing_candidate or conflict_candidate or storage_candidate
                              else 'application/json')
             if media_type != expected_type:
+                if storage_candidate:
+                    raise DiagnosticAPIError(
+                        'API refused read (HTTP 422); verify endpoint and conversation-scoped authorization')
                 raise DiagnosticAPIError(unavailable if missing_candidate
                                          else 'API returned a non-JSON response')
             declared = response.getheader('Content-Length')
@@ -1534,6 +1478,21 @@ class _DiagnosticAPI:
                         and envelope.get('code') == 'diagnostic_conversation_not_found'):
                     return None
                 raise DiagnosticAPIError(unavailable)
+            if storage_candidate:
+                # v4 _db_safe maps StorageError to HTTP 422 code=storage_unavailable
+                # with the storage code as detail; only allowlisted codes are reported.
+                if (isinstance(envelope, dict) and envelope.get('status') == 422
+                        and envelope.get('code') == 'storage_unavailable'):
+                    if envelope.get('detail') == 'database_unsupported':
+                        raise DiagnosticAPIError(
+                            'Diagnostic endpoint is unsupported by the running storage engine '
+                            '(HTTP 422 storage_unavailable / database_unsupported); '
+                            'rebuild or restart the storage engine so it matches the application source.')
+                    raise DiagnosticAPIError(
+                        'API diagnostic read failed because storage is unavailable '
+                        '(HTTP 422 storage_unavailable); check storage service health and logs/error.log.')
+                raise DiagnosticAPIError(
+                    'API refused read (HTTP 422); verify endpoint and conversation-scoped authorization')
             if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
                 raise DiagnosticAPIError('API returned an invalid v4 success envelope')
             return envelope['data']
@@ -1595,10 +1554,148 @@ def _diagnostic_header(page: dict, conv_id: str) -> tuple[dict, int, int]:
     return metadata, revision, total
 
 
+_PROJECTION_HEAD_MAX_PATCHES = 64
+_STORAGE_PROJECTION_CODEC_KEY = '_tofuStorageProjectionCodec'
+_STORAGE_PROJECTION_CODEC_VERSION = 1
+
+
+def _decode_projection_from_storage(projection: Any) -> Any:
+    """Hydrate one encoded projection, failing closed on invalid references."""
+    if not isinstance(projection, dict):
+        return projection
+    codec = projection.get(_STORAGE_PROJECTION_CODEC_KEY)
+    if codec is None:
+        return projection
+    segments = projection.get('segments')
+    tool_rounds = projection.get('toolRounds')
+    if not isinstance(segments, list) or not isinstance(tool_rounds, list):
+        raise ValueError('invalid stored projection codec: projection shape is missing')
+    if not isinstance(codec, dict):
+        raise ValueError('invalid stored projection codec: codec envelope is not an object')
+    version = codec.get('version')
+    if not isinstance(version, int) or isinstance(version, bool) or version != _STORAGE_PROJECTION_CODEC_VERSION:
+        raise ValueError('invalid stored projection codec: unsupported codec version')
+    references = codec.get('segmentToolRoundReferences')
+    if not isinstance(references, list) or not references or len(references) > len(segments):
+        raise ValueError('invalid stored projection codec: reference list is invalid')
+    indexed: dict[str, dict[str, Any]] = {}
+    duplicates: set[str] = set()
+    for candidate in tool_rounds:
+        if not isinstance(candidate, dict):
+            continue
+        tcid = candidate.get('toolCallId')
+        if not isinstance(tcid, str) or not tcid:
+            continue
+        if tcid in indexed:
+            duplicates.add(tcid)
+            continue
+        indexed[tcid] = candidate
+    for tcid in duplicates:
+        indexed.pop(tcid, None)
+    decoded_segments = list(segments)
+    referenced_indexes: set[int] = set()
+    referenced_ids: set[str] = set()
+    for reference in references:
+        if not isinstance(reference, dict):
+            raise ValueError('invalid stored projection codec: reference is not an object')
+        seg_idx = reference.get('segmentIndex')
+        if (not isinstance(seg_idx, int) or isinstance(seg_idx, bool)
+                or seg_idx < 0 or seg_idx >= len(segments) or seg_idx in referenced_indexes):
+            raise ValueError('invalid stored projection codec: segment index is invalid')
+        referenced_indexes.add(seg_idx)
+        tcid = reference.get('toolCallId')
+        if not isinstance(tcid, str) or not tcid or tcid in referenced_ids:
+            raise ValueError('invalid stored projection codec: tool-call identity is invalid')
+        referenced_ids.add(tcid)
+        candidate = decoded_segments[seg_idx]
+        cand_id = (candidate.get('id') or candidate.get('toolCallId')) if isinstance(candidate, dict) else ''
+        if not isinstance(candidate, dict) or (cand_id if isinstance(cand_id, str) else '') != tcid:
+            raise ValueError('invalid stored projection codec: segment identity does not match reference')
+        tool_round = indexed.get(tcid)
+        if tool_round is None:
+            raise ValueError('invalid stored projection codec: referenced tool round is absent or ambiguous')
+        restore_input = reference.get('inputFromToolRound') is True
+        restore_content = reference.get('resultContentFromToolRound') is True
+        if not restore_input and not restore_content:
+            raise ValueError('invalid stored projection codec: reference contains no restorable field')
+        decoded_segment = dict(candidate)
+        if restore_input and 'input' not in decoded_segment:
+            if 'toolArgs' not in tool_round:
+                raise ValueError('invalid stored projection codec: referenced tool arguments are absent')
+            decoded_segment['input'] = tool_round['toolArgs']
+        if restore_content:
+            result = decoded_segment.get('result')
+            if not isinstance(result, dict):
+                raise ValueError('invalid stored projection codec: segment result is not an object')
+            decoded_result = dict(result)
+            if 'content' not in decoded_result:
+                if 'toolContent' not in tool_round:
+                    raise ValueError('invalid stored projection codec: referenced tool result is absent')
+                decoded_result['content'] = tool_round['toolContent']
+            decoded_segment['result'] = dict(sorted(decoded_result.items()))
+        decoded_segments[seg_idx] = dict(sorted(decoded_segment.items()))
+    decoded = dict(projection)
+    decoded.pop(_STORAGE_PROJECTION_CODEC_KEY, None)
+    decoded['segments'] = decoded_segments
+    return dict(sorted(decoded.items()))
+
+
+def _turn_to_legacy_message(turn: Mapping[str, Any]) -> dict[str, Any]:
+    """One canonical turn row -> one legacy v1 message document."""
+    projection = dict(turn.get('projection') or {})
+    projection.pop('role', None)
+    compaction = projection.get('compaction')
+    if isinstance(compaction, Mapping) and compaction.get('blockId') == 'compaction':
+        projection['_isCompactionSummary'] = True
+        archive_id = compaction.get('archiveId')
+        if archive_id not in (None, ''):
+            projection['_compactionArchiveId'] = str(archive_id)
+        estimated = compaction.get('estimatedPromptTokens')
+        if isinstance(estimated, (int, float)) and not isinstance(estimated, bool):
+            projection['_estimatedPromptTokens'] = max(0, int(estimated))
+        folded = compaction.get('foldedToolRounds')
+        if isinstance(folded, (int, float)) and not isinstance(folded, bool):
+            projection['_foldedToolRounds'] = max(0, int(folded))
+        marker_names = {
+            'archiveId': 'archiveId',
+            'conversationId': 'convId',
+            'trigger': 'trigger',
+            'timestamp': 'ts',
+            'tokensBefore': 'tokensBefore',
+            'tokensAfter': 'tokensAfter',
+            'messagesBefore': 'msgsBefore',
+            'messagesAfter': 'msgsAfter',
+            'reductionPercent': 'reductionPct',
+            'foldedToolRounds': 'foldedToolRounds',
+        }
+        marker = {
+            legacy_name: compaction[canonical_name]
+            for canonical_name, legacy_name in marker_names.items()
+            if compaction.get(canonical_name) not in (None, '')
+        }
+        if marker:
+            projection['_compactions'] = [marker]
+    created_at = int(turn.get('createdAt') or 0)
+    actor = str(turn.get('actor') or '')
+    projection.update({
+        'role': 'user' if actor in ('human', 'critic', 'virtual_user') else 'assistant',
+        '_turnId': turn.get('turnId'),
+        '_attemptId': turn.get('currentAttemptId'),
+        '_turnActor': turn.get('actor'),
+        '_turnKind': turn.get('kind'),
+        '_turnLaneId': turn.get('laneId') or 'main',
+        '_turnStatus': turn.get('status'),
+        '_turnSettlement': turn.get('settlement') or {},
+        '_commandPending': None,
+        '_projectionRevision': int(turn.get('projectionRevision') or 0),
+        'timestamp': projection.get('timestamp') or created_at,
+    })
+    return projection
+
+
 def _validate_turn_descriptor(page: dict, *, conv_id: str, revision: int, total: int,
                               index: int) -> tuple[int, str]:
     """Return ``(source bytes, source token)`` of one fenced Turn descriptor."""
-    from lib.storage_authority_sql.turn_projection_head import PROJECTION_HEAD_MAX_PATCHES
     turn, source, patches = page.get('turn'), page.get('source'), page.get('patches')
     if (page.get('revision') != revision or page.get('index') != index
             or page.get('totalCount') != total or not isinstance(turn, dict)
@@ -1608,7 +1705,7 @@ def _validate_turn_descriptor(page: dict, *, conv_id: str, revision: int, total:
             or type(turn.get('projectionRevision')) is not int or turn['projectionRevision'] < 0
             or not isinstance(source, dict) or source.get('format') not in {'projection', 'turn'}
             or type(source.get('totalBytes')) is not int or source['totalBytes'] < 2
-            or not isinstance(patches, list) or len(patches) > PROJECTION_HEAD_MAX_PATCHES):
+            or not isinstance(patches, list) or len(patches) > _PROJECTION_HEAD_MAX_PATCHES):
         raise DiagnosticAPIError('API returned invalid diagnostic turn identity or bounds')
     token = source.get('token')
     if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{64}', token):
@@ -1645,8 +1742,6 @@ def _chunk_data(page: dict, *, revision: int, index: int, size: int, offset: int
 
 def _decode_api_turn(page: dict, raw: bytearray) -> tuple[dict, int]:
     """Decode joined source bytes and replay the patch head with the authority codecs."""
-    from lib.storage_authority_sql.projection_codec import decode_projection_from_storage
-    from lib.storage_authority_sql.operations_pkg._conversations import _turn_to_legacy_message
     from lib.turn_projection_patch import apply_projection_patch
     from lib.conversations.diagnostic import terminalize_restored_projection
     turn, source, patches = page['turn'], page['source'], page['patches']
@@ -1660,7 +1755,7 @@ def _decode_api_turn(page: dict, raw: bytearray) -> tuple[dict, int]:
                         'turnId', 'conversationId', 'laneId', 'projectionRevision'))):
                 raise ValueError('inline turn source identity changed')
             encoded = encoded.get('projection')
-        projection = decode_projection_from_storage(encoded)
+        projection = _decode_projection_from_storage(encoded)
         del encoded
         if not isinstance(projection, dict):
             raise ValueError('projection must be an object')
@@ -2286,59 +2381,58 @@ def _inspect(parser: argparse.ArgumentParser, args: argparse.Namespace,
                 print('  logs: omitted because this endpoint does not prove ownership of local log files')
             args.no_logs = True
     else:
-        from lib.storage_authority_sql.offline import SQLiteAuthorityDiscoveryError
+        archives = []
+        target_label = args.db if args.db is not None else data_dir
         try:
-            location = resolve_readonly_sqlite_authority(
-                data_dir, explicit_path=args.db, environ=environment)
+            inspected = _rust_inspect_sqlite(
+                conv_id,
+                data_dir=data_dir,
+                explicit_db=args.db,
+                user_id=args.user_id,
+                environ=environment,
+            )
         except FileNotFoundError as exc:
-            missing = args.db if args.db is not None else data_dir
-            print(f'error: database not found: {missing}', file=sys.stderr)
+            print(f'error: database not found: {target_label}', file=sys.stderr)
             print(f'detail: {exc}', file=sys.stderr)
             return 1
-        except SQLiteAuthorityDiscoveryError as exc:
+        except _SQLiteAuthorityDiscoveryError as exc:
             print(f'error: cannot identify the active SQLite authority: {exc}',
                   file=sys.stderr)
             print('hint: do not assume data/tofu.db while a fastpath shadow exists; '
                   'start the Sidecar or pass an explicitly verified --db path.',
                   file=sys.stderr)
             return 1
-        db_path = location.path
-        from lib.storage.errors import StorageError
-        connection = None
-        archives: list[dict] = []
-        try:
-            connection = _open_ro(db_path)
-            conv_id = args.conv_id
-
-            print(f'== Authority == ({db_path})')
-            print(f'  discovery:  {location.source}')
-            print(f'  fastpath:   {location.fastpath_active}')
-            print('== Location probes ==')
-            probes = _probe_locations(connection, conv_id)
-            found_anywhere = False
-            for table, present, detail in probes:
-                marker = 'HIT ' if present else '    '
-                print(f'  {marker} {table}: {detail}')
-                found_anywhere = found_anywhere or bool(present)
-
-            document = _load_sidecar_document(connection, conv_id, args.user_id)
-            if document is not None:
-                owner = args.user_id
-                if owner is None:
-                    owner = int((document.get('metadata') or {}).get('user_id'))
-                archives = _load_compaction_archives(
-                    connection, conv_id, int(owner))
-                anomalies = _load_anomalies(connection, conv_id, document)
-                attempt_ids = _load_attempt_ids(connection, conv_id)
-        except (OSError, sqlite3.Error, StorageError) as exc:
-            print(f'error: cannot inspect database {db_path}: {exc}', file=sys.stderr)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f'error: cannot inspect database {target_label}: {exc}',
+                  file=sys.stderr)
             print('hint: verify --db, file permissions, and SQLite integrity; '
                   'run `python serverctl.py doctor` for host diagnostics.',
                   file=sys.stderr)
             return 1
-        finally:
-            if connection is not None:
-                connection.close()
+
+        authority = inspected['authority']
+        db_path = Path(str(authority.get('path') or target_label))
+        print(f'== Authority == ({db_path})')
+        print(f"  discovery:  {authority.get('source')}")
+        print(f"  fastpath:   {bool(authority.get('fastpath_active'))}")
+        print('== Location probes ==')
+        found_anywhere = False
+        for probe in inspected.get('probes') or []:
+            table = probe.get('table')
+            present = probe.get('present')
+            detail = probe.get('detail')
+            marker = 'HIT ' if present else '    '
+            print(f'  {marker} {table}: {detail}')
+            found_anywhere = found_anywhere or bool(present)
+
+        document = inspected.get('document')
+        if document is not None:
+            archives = list(inspected.get('archives') or [])
+            anomalies = _load_anomalies(
+                None, conv_id, document,
+                attempt_errors=inspected.get('attempt_errors') or [],
+            )
+            attempt_ids = list(inspected.get('attempt_ids') or [])
 
     collected['document'] = document
     if document is None:

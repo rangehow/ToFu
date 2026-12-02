@@ -732,6 +732,34 @@ pub(crate) fn get_value_with_version_bounded(
     Ok(Some((value, document.version)))
 }
 
+/// Read one versioned document whose blob envelope is owned by an explicit
+/// (usually tenant-global) owner rather than the transaction owner.
+pub(crate) fn get_value_with_version_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+    namespace: &str,
+    logical_key: &str,
+    blob_owner_user_id: u64,
+    maximum_bytes: usize,
+) -> io::Result<Option<(Vec<u8>, u64)>> {
+    let Some(raw) = database.entity_get(transaction, key)? else {
+        return Ok(None);
+    };
+    let document = Document::decode(&raw)?;
+    if document.namespace != namespace || document.key != logical_key {
+        return Err(invalid_data("versioned document identity mismatch"));
+    }
+    let value = materialize_value(
+        database,
+        transaction.tenant_id(),
+        blob_owner_user_id,
+        &document.value,
+        maximum_bytes,
+    )?;
+    Ok(Some((value, document.version)))
+}
+
 /// Hot-path header store for callers that hold the current physical version
 /// from an earlier read *in the same transaction* and produced `value_json`
 /// from an in-memory `serde_json::Value`. The earlier read already registered

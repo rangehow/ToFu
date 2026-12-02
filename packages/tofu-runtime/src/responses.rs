@@ -177,7 +177,8 @@ pub fn convert_usage(value: &Value) -> Result<Value, Error> {
 }
 pub(crate) fn reported_cache_counts(usage: &Value) -> (Option<u64>, Option<u64>) {
     let input = usage["input_tokens"].as_u64();
-    let cached = usage["input_tokens_details"]["cached_tokens"].as_u64()
+    let cached = usage["input_tokens_details"]["cached_tokens"]
+        .as_u64()
         .filter(|cached| input.is_some_and(|total| *cached <= total));
     (input, cached)
 }

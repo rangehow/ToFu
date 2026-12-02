@@ -409,7 +409,6 @@ def _add_shape(slide, el: dict, deck: Deck) -> None:
 
 def _add_custom_shape(slide, el, deck, x, y, w, h):
     """shapeName=custom: SVG path → freeform polyline (curves sampled)."""
-    from lib.slides.render_html import _shape_path  # noqa: F401  (unused: custom uses its own path)
     path = str(el.get('path') or '')
     vb = el.get('viewBox') or [w, h]
     pts = _sample_svg_path(path, float(vb[0]), float(vb[1]))
@@ -422,111 +421,12 @@ def _add_custom_shape(slide, el, deck, x, y, w, h):
 
 def _sample_svg_path(d: str, vbw: float, vbh: float, *, per_curve: int = 12):
     """Sample an SVG path (M/L/H/V/C/Q/A→polyline) into viewBox points."""
-    import math
-    tokens = re.findall(r'[MLHVCQAZ]|-?\d*\.?\d+', d or '')
-    pts: list = []
-    cur = (0.0, 0.0)
-    start = None
-    i = 0
-    cmd = ''
-
-    def num():
-        nonlocal i
-        v = float(tokens[i])
-        i += 1
-        return v
-
-    while i < len(tokens):
-        if re.match(r'[MLHVCQAZ]', tokens[i]):
-            cmd = tokens[i]
-            i += 1
-            continue
-        try:
-            if cmd == 'M':
-                cur = (num(), num())
-                pts.append(cur)
-                start = cur
-                cmd = 'L'
-            elif cmd == 'L':
-                cur = (num(), num())
-                pts.append(cur)
-            elif cmd == 'H':
-                cur = (num(), cur[1])
-                pts.append(cur)
-            elif cmd == 'V':
-                cur = (cur[0], num())
-                pts.append(cur)
-            elif cmd == 'C':
-                c1 = (num(), num())
-                c2 = (num(), num())
-                end = (num(), num())
-                p0 = cur
-                for k in range(1, per_curve + 1):
-                    t = k / per_curve
-                    mt = 1 - t
-                    bx = (mt**3 * p0[0] + 3 * mt**2 * t * c1[0]
-                          + 3 * mt * t**2 * c2[0] + t**3 * end[0])
-                    by = (mt**3 * p0[1] + 3 * mt**2 * t * c1[1]
-                          + 3 * mt * t**2 * c2[1] + t**3 * end[1])
-                    pts.append((bx, by))
-                cur = end
-            elif cmd == 'Q':
-                c = (num(), num())
-                end = (num(), num())
-                p0 = cur
-                for k in range(1, per_curve + 1):
-                    t = k / per_curve
-                    mt = 1 - t
-                    pts.append((mt**2 * p0[0] + 2 * mt * t * c[0]
-                                + t**2 * end[0],
-                                mt**2 * p0[1] + 2 * mt * t * c[1]
-                                + t**2 * end[1]))
-                cur = end
-            elif cmd == 'A':
-                # Arc → sample as a circle/ellipse segment.
-                rx, ry = num(), num()
-                num()                     # rotation
-                large, sweep = num(), num()
-                end = (num(), num())
-                p0 = cur
-                # Endpoint → center parametrisation (SVG spec F.6.5).
-                x1p = (p0[0] - end[0]) / 2
-                y1p = (p0[1] - end[1]) / 2
-                lam = (x1p**2 / rx**2 + y1p**2 / ry**2) if rx and ry else 99
-                if lam > 1:
-                    s = math.sqrt(lam)
-                    rx, ry = rx * s, ry * s
-                num_ = (rx**2 * ry**2 - rx**2 * y1p**2 - ry**2 * x1p**2)
-                den = (rx**2 * y1p**2 + ry**2 * x1p**2) or 1
-                coef = math.sqrt(max(0.0, num_ / den))
-                if large == sweep:
-                    coef = -coef
-                cxp, cyp = coef * rx * y1p / (ry or 1), -coef * ry * x1p / (rx or 1)
-                cx, cy = cxp + (p0[0] + end[0]) / 2, cyp + (p0[1] + end[1]) / 2
-                a1 = math.atan2((p0[1] - cy) / (ry or 1),
-                                (p0[0] - cx) / (rx or 1))
-                a2 = math.atan2((end[1] - cy) / (ry or 1),
-                                (end[0] - cx) / (rx or 1))
-                if sweep and a2 < a1:
-                    a2 += 2 * math.pi
-                if not sweep and a2 > a1:
-                    a2 -= 2 * math.pi
-                for k in range(1, per_curve + 1):
-                    a = a1 + (a2 - a1) * k / per_curve
-                    pts.append((cx + rx * math.cos(a),
-                                cy + ry * math.sin(a)))
-                cur = end
-            elif cmd == 'Z':
-                if start:
-                    pts.append(start)
-                break
-            else:
-                i += 1
-        except (ValueError, IndexError) as e:
-            logger.debug('[Slides→PPTX] svg path sampling stopped at %d: %s',
-                         i, e)
-            break
-    return pts
+    from lib.slides._rust_bridge import call as _rust_call
+    pts = _rust_call('slides_export_sample_svg_path', {
+        'd': str(d or ''),
+        'per_curve': int(per_curve),
+    })
+    return [(float(p[0]), float(p[1])) for p in pts]
 
 
 def _add_freeform(slide, points_pt, el, deck, *, close: bool = False):
@@ -582,7 +482,6 @@ def _add_straight_connector(slide, points_pt, el: dict, deck: Deck) -> None:
 
 
 def _add_line(slide, el: dict, deck: Deck) -> None:
-    from lib.slides.render_html import _line_path  # noqa: F401
     x, y, w, h = [float(v) for v in el['bounds']]
     vb = el.get('viewBox') or [w, h]
     pts = []
@@ -597,21 +496,11 @@ def _add_line(slide, el: dict, deck: Deck) -> None:
     if len(pts) < 2:
         raise ExportError('native line has fewer than two valid points')
     if str(el.get('curve') or 'round') == 'smooth' and len(pts) >= 3:
-        sampled: list = [pts[0]]
-        for i in range(len(pts) - 1):
-            p0 = pts[i - 1] if i > 0 else pts[i]
-            p1, p2 = pts[i], pts[i + 1]
-            p3 = pts[i + 2] if i + 2 < len(pts) else p2
-            for k in range(1, 9):
-                t = k / 8
-                c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
-                c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
-                mt = 1 - t
-                sampled.append((mt**3 * p1[0] + 3 * mt**2 * t * c1[0]
-                                + 3 * mt * t**2 * c2[0] + t**3 * p2[0],
-                                mt**3 * p1[1] + 3 * mt**2 * t * c1[1]
-                                + 3 * mt * t**2 * c2[1] + t**3 * p2[1]))
-        pts = sampled
+        from lib.slides._rust_bridge import call as _rust_call
+        sampled = _rust_call('slides_export_sample_smooth_line', {
+            'points': [[p[0], p[1]] for p in pts],
+        })
+        pts = [(float(p[0]), float(p[1])) for p in sampled]
     sx, sy = w / float(vb[0] or w), h / float(vb[1] or h)
     points_pt = [(px * sx + x, py * sy + y) for px, py in pts]
     if len(points_pt) == 2:
@@ -1259,78 +1148,28 @@ def _add_text_font_usage(usage: dict, content: dict, theme: dict) -> None:
 
 def _collect_font_usage(deck: Deck) -> dict:
     """``{family: {PowerPoint slot: set(characters)}}`` actually exported."""
-    usage: dict = {}
-    for page in deck.pages:
-        for el in page.elements:
-            if not isinstance(el, dict):
-                continue
-            if el.get('elementType') == 'text':
-                _add_text_font_usage(usage, el.get('content') or {},
-                                     deck.theme)
-                continue
-            if el.get('elementType') == 'chart':
-                # Axis ticks are generated by Office; keep their numeric alphabet
-                # as well as source category/series labels in the embedded subset.
-                data = el.get('data') or {}
-                characters = set('0123456789.,%+-−eE ')
-                for category in data.get('categories') or []:
-                    characters.update(str(category))
-                for series in data.get('series') or []:
-                    if not isinstance(series, dict):
-                        continue
-                    characters.update(str(series.get('name') or ''))
-                    for value in series.get('values') or []:
-                        characters.update(str(value))
-                family = chart_font_family(deck.theme)
-                usage.setdefault(family, {}).setdefault('regular', set()).update(
-                    characters)
-                continue
-            if el.get('elementType') != 'table':
-                continue
-            rows = table_rows(el)
-            n_rows = len(rows)
-            n_cols = max((len(r) for r in rows), default=0)
-            tstyle = table_style(el.get('style'), deck.theme)
-            # The renderer/exporter share this exact table priority chain.
-            from lib.slides.render_html import _cell_style
-            grid = [[None] * n_cols for _ in range(n_rows)]
-            covered = set()
-            for ri, row in enumerate(rows):
-                ci = 0
-                for cell in row:
-                    while (ri, ci) in covered:
-                        ci += 1
-                    if ci >= n_cols or not isinstance(cell, dict):
-                        continue
-                    grid[ri][ci] = cell
-                    rs = int(cell.get('rowSpan') or 1)
-                    cs = int(cell.get('colSpan') or 1)
-                    for dr in range(rs):
-                        for dc in range(cs):
-                            if dr or dc:
-                                covered.add((ri + dr, ci + dc))
-                    ci += cs
-            for ri in range(n_rows):
-                for ci in range(n_cols):
-                    if (ri, ci) in covered:
-                        continue
-                    cell = grid[ri][ci]
-                    if not isinstance(cell, dict):
-                        continue
-                    st = _cell_style(cell, ri, ci, n_rows, n_cols, tstyle,
-                                     deck.theme)
-                    from lib.slides.pptd import cell_content
-                    cc = cell_content(cell)
-                    content = {
-                        'text': cc.get('text') or '',
-                        'align': cc.get('align') or st.get('align')
-                                 or ['center', 'middle'],
-                        **{k: v for k, v in st.items() if k in (
-                            'color', 'fontSize', 'fontFamily', 'bold',
-                            'italic', 'lineHeight', 'letterSpacing')},
-                    }
-                    _add_text_font_usage(usage, content, deck.theme)
-    return usage
+    from lib.design_sys.fonts import canonical_font_family
+    from lib.slides._rust_bridge import call as _rust_call
+    from lib.slides.pptd import DEFAULT_TEXT_STYLE
+    from lib.slides.render_html import _raw_families
+
+    raw_fams = _raw_families(deck)
+    font_map = {
+        raw: canonical_font_family(raw, fallback=DEFAULT_TEXT_STYLE['fontFamily'])
+        for raw in raw_fams
+    }
+    raw_usage = _rust_call('slides_export_collect_font_usage', {
+        'deck': {
+            'theme': deck.theme or {},
+            'pages': [{'elements': p.elements} for p in deck.pages],
+        },
+        'font_map': font_map,
+        'chart_font': chart_font_family(deck.theme),
+    }, sanitize=True)
+    return {
+        fam: {slot: set(chars) for slot, chars in slots.items()}
+        for fam, slots in raw_usage.items()
+    }
 
 
 def _glyphs_to_quadratic(glyphs, *, max_err: float = 1.0) -> dict:

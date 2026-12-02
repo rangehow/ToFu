@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from lib.research import _rust_bridge as _rb
+
 RESULT_NAME = 'result.json'
 
 
@@ -40,23 +42,9 @@ class Cell:
 
 
 def _decode_result(payload):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError('Duplicate result JSON key')
-            result[key] = value
-        return result
-
-    def nonfinite(_):
-        raise ValueError('Nonfinite result JSON value')
-
-    def finite(value):
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError('Nonfinite result JSON value')
-        return number
-    return json.loads(payload, object_pairs_hook=unique, parse_constant=nonfinite, parse_float=finite)
+    if not isinstance(payload, str):
+        raise TypeError('result JSON payload must be a string')
+    return _rb.call('longform_decode_result_json', {'payload': payload})
 
 
 @dataclass(frozen=True)
@@ -120,30 +108,16 @@ def _link_output(path, payload, directory, temporary):
 
 
 def _same_json_value(left, right):
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _same_json_value(value, right[key]) for key, value in left.items())
-    if isinstance(left, list):
-        return len(left) == len(right) and all(map(_same_json_value, left, right))
-    return left == right
+    return bool(_rb.call('longform_same_json_value', {'left': left, 'right': right}, sanitize=True))
 
 
 def validate_observation(data, arm, seed, metric_names):
     """One scientific observation contract for fresh collection and resume."""
-    if (not isinstance(data, dict) or data.get('arm') != arm
-            or type(data.get('seed')) is not int or data['seed'] != seed):
-        raise ValueError('Collected arm/seed does not match sealed cell')
-    metrics = data.get('metrics')
-    try:
-        invalid = (not isinstance(metrics, dict) or any(name not in metrics for name in metric_names)
-                   or any(type(value) not in (int, float) or not math.isfinite(value)
-                          for value in metrics.values()))
-    except OverflowError:
-        invalid = True
-    if invalid:
-        raise ValueError('Collected metrics do not match registered plan')
+    _rb.call(
+        'longform_validate_observation',
+        {'data': data, 'arm': arm, 'seed': seed, 'metric_names': list(metric_names)},
+        sanitize=True,
+    )
 
 
 def _registered_metrics(cell):

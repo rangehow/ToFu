@@ -36,7 +36,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from lib.agent_core.events import EventType, Phase
+from lib.conversation_sync.event_vocabulary import EventType, Phase
 from lib.conversation_sync.settled_rows import (
     SettledDict,
     compact_json_bytes,

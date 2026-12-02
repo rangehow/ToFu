@@ -12,14 +12,35 @@ an undocumented second source of product policy.
   mode where practical, and identify generated files. Update source, generator,
   output, and drift test together.
 - Contract generators move to the Rust `packages/tofu-xtask` (Rust rewrite
-  Phase 7): `make contracts` renders everything `contracts/api_v1.yaml`,
-  `events_v1.json` and `storage_operations_v1.json` derive, `make
-  contracts-check` rejects a stale output. The scripts named after them
-  (`gen_api_v1_contract.py`, `gen_api_endpoint_index.py`,
-  `gen_event_contract.py`, `gen_storage_operation_catalog.py`) render nothing:
-  they check the Python owner that still implements each contract (route
-  assembly, event registry, sidecar registry) in both directions. Port a
-  generator by matching its outputs byte for byte, then delete its Python
+  Phase 7): `make contracts` renders all 81 artefacts derived from
+  `contracts/api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json`,
+  `storage_v2.json`, `api_v4.yaml`, `api_v1_model_routing.yaml`,
+  `conversation_sync_v3.yaml`, `tofudb_ir_v1.json`, and the 27 standalone
+  JSON/JSON-Schema contracts (`tofusql-catalog`, `automation`, `oauth-accounts`,
+  `oauth-usage`, `project-dispatch`, `project-continuity`,
+  `project-dispatch-storage`, `channels`, `artifact-review`, `working-facts`,
+  `paper-build`, `research-progress`, `model-context-projection`,
+  `task-event-delivery`, `worker-control`, `request-inspector-projection`,
+  `native-checkpoint-control`, `resource-policy`, `tool-result-surfaces`,
+  `command-control`, `native-token-count-abi`, `tool-result-query`,
+  `native-flow-abi`, `execution-account-frontier`,
+  `native-checkpoint-storage-abi`, `native-html-projection-abi`,
+  `native-usage-aggregate`); `make contracts-check` rejects any stale
+  output. The scripts named after the first three (`gen_api_v1_contract.py`,
+  `gen_api_endpoint_index.py`, `gen_event_contract.py`,
+  `gen_storage_operation_catalog.py`) render nothing: they check the Python
+  owner that still implements each contract (route assembly, event registry,
+  sidecar registry) in both directions. `gen_storage_v2_contract.py`,
+  `gen_api_v4_contract.py`, `gen_api_v1_model_routing_contract.py`,
+  `gen_conversation_sync_contract.py`, and `gen_tofudb_ir_contract.py` keep
+  each contract's own validation and delegate writing/checking to `tofu-xtask`
+  (`storage-v2`, `api-v4`, `api-v1-model-routing`, `conversation-sync`,
+  `tofudb-ir`). The 27 standalone JSON-contract wrappers delegate pure
+  contract validation and rendering through `scripts/generated_rust.py::run_xtask_*`
+  (`gen_native_checkpoint_storage_abi.py` and `gen_native_html_projection_abi.py`
+  retain only their Python `cffi` compilation; `gen_native_usage_aggregate.py`
+  retains only its `lib/cost.py` owner check and Python oracle fixture).
+  Port a generator by matching its outputs byte for byte, then delete its Python
   renderer. `contracts/storage_operations_v1.json` is authored and never
   written; never maintain a separate handshake version in the Python wire
   client.
@@ -29,9 +50,10 @@ an undocumented second source of product policy.
 - `gen_tofudb_ir_contract.py` also consumes `conversation_search_v2.json` for
   native projection limits. Search benchmarks measure a complete logical query,
   including every continuation needed to reach its requested result limit.
-  Its authored owner is `tofudb_contract_codegen/`: per-invocation input capture,
-  ordered domain validation and output projection. Read that directory's guide
-  before changing the generator; the CLI owns only check/write publication.
+  Its Python validation owner is `tofudb_contract_codegen/`: per-invocation
+  input capture and ordered domain validation, delegating output rendering to
+  `tofu-xtask tofudb-ir`. Read that directory's guide before changing the
+  generator; the CLI owns only check/write publication.
 - Validation scripts are read-only and return actionable nonzero failures.
   Avoid network access and machine-specific assumptions in release gates.
 - Migration and maintenance tools require explicit targets, preflight,

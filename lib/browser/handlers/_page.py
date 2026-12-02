@@ -6,6 +6,7 @@ Every bridge call uses an explicit request-scoped runtime.
 
 import json
 
+from lib.browser import _rust_bridge
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -25,48 +26,35 @@ def _summarize_page(fn_args, runtime):
     if isinstance(result, dict):
         from lib.browser.presentation import BrowserPresentation
         presentation = BrowserPresentation(runtime.owner_user_id)
-        sum_title = presentation.text(result.get('title', 'Untitled'))
-        lines = [f"Page Summary: {sum_title}"]
-        lines.append(f"   URL: {presentation.url(result.get('url', ''))}")
-        lines.append(f"   Framework: {result.get('framework', 'Unknown')}")
-        lines.append(f"   Canvas: {result.get('canvasCount', 0)}, SVG: {result.get('svgCount', 0)}, DOM elements: {result.get('domElementCount', 0):,}")
-
-        buttons = result.get('mainButtons', [])
-        if buttons:
-            lines.append(f"\n   Buttons ({len(buttons)}):")
-            for b in buttons[:10]:
-                shown_text = presentation.text(str(b.get('text', '(no text)')))
-                shown_selector = presentation.text(str(b.get('selector', '')))[:512]
-                lines.append(f"      - {shown_text} -> {shown_selector}")
-
-        links = result.get('mainLinks', [])
-        if links:
-            lines.append(f"\n   Links ({len(links)}):")
-            for lnk in links[:10]:
-                href = presentation.url(lnk.get('href', ''))
-                shown_text = presentation.text(str(lnk.get('text', '(no text)')))
-                lines.append(f"      - {shown_text} -> {href[:80]}")
-
-        forms = result.get('forms', [])
-        if forms:
-            lines.append(f"\n   Forms ({len(forms)}):")
-            for frm in forms:
-                action = presentation.url(frm.get('action', ''))
-                lines.append(f"      - {frm.get('method', 'GET').upper()} {action} ({frm.get('inputCount', 0)} inputs)")
-
-        tables = result.get('tables', [])
-        if tables:
-            lines.append(f"\n   Tables ({len(tables)}):")
-            for tbl in tables:
-                lines.append(f"      - {tbl.get('rows', 0)} rows x {tbl.get('cols', 0)} cols")
-
-        if result.get('hasModal'):
-            lines.append("\n   Modal/Dialog detected on page")
-
-        if result.get('canvasCount', 0) > 0:
-            lines.append("\n   TIP: This page uses Canvas rendering. For interaction, use browser_screenshot to see the layout, then browser_execute_js to access app data or simulate clicks.")
-
-        return '\n'.join(lines)
+        projected = {
+            'title': presentation.text(result.get('title', 'Untitled')),
+            'url': presentation.url(result.get('url', '')),
+            'framework': result.get('framework', 'Unknown'),
+            'canvasCount': result.get('canvasCount', 0),
+            'svgCount': result.get('svgCount', 0),
+            'domElementCount': result.get('domElementCount', 0),
+            'mainButtons': [
+                {'text': presentation.text(str(b.get('text', '(no text)'))),
+                 'selector': presentation.text(str(b.get('selector', '')))[:512]}
+                for b in (result.get('mainButtons') or [])[:10]
+            ],
+            'mainLinks': [
+                {'text': presentation.text(str(lnk.get('text', '(no text)'))),
+                 'href': presentation.url(lnk.get('href', ''))}
+                for lnk in (result.get('mainLinks') or [])[:10]
+            ],
+            'forms': [
+                {'method': frm.get('method', 'GET'),
+                 'action': presentation.url(frm.get('action', '')),
+                 'inputCount': frm.get('inputCount', 0)}
+                for frm in (result.get('forms') or [])
+            ],
+            'tables': result.get('tables') or [],
+            'hasModal': bool(result.get('hasModal')),
+        }
+        return str(_rust_bridge.call(
+            'handlers_format_page_summary', {'projected': projected}, sanitize=True,
+        ))
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -336,42 +324,21 @@ def _read_app_state(fn_args, runtime):
     if isinstance(result, dict):
         from lib.browser.presentation import BrowserPresentation
         presentation = BrowserPresentation(runtime.owner_user_id)
-        lines = [f"App State (Framework: {result.get('framework', 'Unknown')})"]
-
-        if result.get('vueInstance'):
-            vue = result['vueInstance']
-            lines.append("\n   Vue detected:")
-            lines.append(f"      Router: {'Yes' if vue.get('hasRouter') else 'No'}")
-            lines.append(f"      Store: {'Yes' if vue.get('hasStore') else 'No'}")
-            comp_tree = vue.get('componentTree', [])
-            if comp_tree:
-                lines.append("      Component tree:")
-                for c in comp_tree[:10]:
-                    lines.append(f"         - {c.get('name', 'Anonymous')} {'(has children)' if c.get('hasChildren') else ''}")
-
-        if result.get('chartLib'):
-            lines.append(f"\n   Chart Library: {result['chartLib']}")
-            chart_data = result.get('chartData')
-            if chart_data:
-                if chart_data.get('nodes'):
-                    lines.append(f"      Nodes: {len(chart_data['nodes'])}")
-                    for n in chart_data['nodes'][:5]:
-                        lines.append(f"         - {n.get('id', '?')}: {n.get('label', '')}")
-                if chart_data.get('edges'):
-                    lines.append(f"      Edges: {len(chart_data['edges'])}")
-
-        global_vars = result.get('globalVars', {})
-        if global_vars:
-            lines.append(f"\n   Global variables found: {', '.join(global_vars.keys())}")
-            for k, v in list(global_vars.items())[:5]:
-                full_value = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
-                v_display = presentation.content(full_value)[:200]
-                lines.append(f"      {k} = {v_display}")
-
+        projected = dict(result)
+        global_vars = result.get('globalVars')
+        if isinstance(global_vars, dict) and global_vars:
+            projected['globalVars'] = {
+                k: presentation.content(
+                    json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                )[:200]
+                for k, v in list(global_vars.items())[:5]
+            }
+            projected['globalVarKeys'] = list(global_vars.keys())
         if result.get('vueError'):
-            lines.append(f"\n   Vue extraction error: {presentation.text(str(result['vueError']))}")
+            projected['vueError'] = presentation.text(str(result['vueError']))
         if result.get('chartError'):
-            lines.append(f"\n   Chart extraction error: {presentation.text(str(result['chartError']))}")
-
-        return '\n'.join(lines)
+            projected['chartError'] = presentation.text(str(result['chartError']))
+        return str(_rust_bridge.call(
+            'handlers_format_app_state', {'projected': projected}, sanitize=True,
+        ))
     return json.dumps(result, ensure_ascii=False, indent=2)

@@ -74,6 +74,21 @@ def _snapshot_directories(paths):
 _SNAPSHOT_DIRS = _snapshot_directories(_SNAPSHOT_PATHS)
 _audit_thread = threading.local()
 _IGNORED_PREFIXES = ('.venv/', 'node_modules/', '.git/')
+_IMMUTABLE_EXTERNAL_PREFIXES = (
+    '/etc/localtime',
+    '/usr/share/zoneinfo/',
+    '/dev/null',
+    '/dev/urandom',
+    '/dev/random',
+    '/proc/self/',
+    '/sys/fs/cgroup/',
+)
+_SESSION_TEMP_ROOT: str | None = None
+_INTERPRETER_ROOTS: tuple[str, ...] = tuple(dict.fromkeys(
+    os.path.realpath(prefix)
+    for prefix in (sys.prefix, sys.base_prefix, getattr(sys, 'exec_prefix', ''))
+    if prefix
+))
 _SPAWN_EVENTS = frozenset({'subprocess.Popen', 'os.posix_spawn', 'os.exec', 'os.system',
                            'os.fork', 'os.forkpty', 'os.spawn'})
 _LISTING_EVENTS = frozenset({'os.listdir', 'os.scandir'})
@@ -251,6 +266,30 @@ def _audit(event, args):
         return log_exception(error)
 
 
+def _is_hermetic_external(path: str) -> bool:
+    """External paths that cannot introduce untracked repo-external drift.
+
+    Reads inside the test session's own isolated basetemp (tmp_path), the
+    pinned interpreter prefix (hashed into the cache's environment key), and
+    immutable OS metadata (/dev/urandom, /etc/localtime, /proc/self) do not
+    make a test opaque. Any other external read stays strictly opaque.
+    """
+    if not path:
+        return False
+    absolute = os.path.realpath(os.path.abspath(path))
+    if _SESSION_TEMP_ROOT and (
+            absolute == _SESSION_TEMP_ROOT
+            or absolute.startswith(_SESSION_TEMP_ROOT + os.sep)):
+        return True
+    for prefix in _INTERPRETER_ROOTS:
+        if absolute == prefix or absolute.startswith(prefix + os.sep):
+            return True
+    for prefix in _IMMUTABLE_EXTERNAL_PREFIXES:
+        if absolute == prefix.rstrip('/') or absolute.startswith(prefix):
+            return True
+    return False
+
+
 def _observe(bucket: _Bucket, event, args) -> None:
     if not _STATE_OK:
         return
@@ -266,7 +305,9 @@ def _observe(bucket: _Bucket, event, args) -> None:
                     if (relative not in _SNAPSHOT_PATHS
                             and (len(args) < 3 or args[2] & os.O_ACCMODE != os.O_WRONLY)):
                         bucket.opaque = True
-                elif relative is None and (len(args) < 3 or args[2] & os.O_ACCMODE != os.O_WRONLY):
+                elif (relative is None
+                      and (len(args) < 3 or args[2] & os.O_ACCMODE != os.O_WRONLY)
+                      and not _is_hermetic_external(path)):
                     bucket.opaque = True
     elif event in _LISTING_EVENTS:
         path = args[0] if args else '.'
@@ -290,7 +331,7 @@ def _observe(bucket: _Bucket, event, args) -> None:
                     else:
                         if names != _SNAPSHOT_DIRS.get(relative, set()):
                             bucket.opaque = True
-                else:
+                elif not _is_hermetic_external(path):
                     bucket.opaque = True
     elif event in _SPAWN_EVENTS and _starts_unobserved_reader(event, args):
         bucket.opaque = True
@@ -307,11 +348,18 @@ def _fixture_key(fixturedef) -> str:
 
 
 def pytest_configure(config):
+    global _SESSION_TEMP_ROOT
     if not _STATE_OK or _state['recording']:
         return
     tool = next((tool for tool in _TOOL_IDS if _monitoring.get_tool(tool) is None), None)
     if tool is None:
         return
+    try:
+        factory = getattr(config, '_tmp_path_factory', None)
+        if factory is not None:
+            _SESSION_TEMP_ROOT = os.path.realpath(str(factory.getbasetemp()))
+    except Exception:
+        _SESSION_TEMP_ROOT = None
     _monitoring.use_tool_id(tool, 'tofu-test-impact')
     _monitoring.register_callback(tool, _monitoring.events.PY_START, _on_start)
     _monitoring.set_events(tool, _monitoring.events.PY_START)

@@ -1,33 +1,17 @@
 """Bound overlapping browser snapshot reads by owner, page, and conversation.
 
-Responsibility
---------------
-Contain a broken or stale browser page that recursively requests the same
-multi-megabyte conversation snapshot before its first request completes. The
-gate is process-local, keeps only fixed-size identity digests, and fails open
-when its bounded registry is full so admission can never make snapshots
-globally unavailable.
-
-Entry points
-------------
-``ConversationSnapshotAdmission.enter`` returns an explicit decision and
-``release`` closes an admitted request in the route's ``finally`` boundary.
-
-Dependencies
-------------
-The HTTP adapter owns browser-page identity validation. This module owns only
-concurrency state; storage and authorization remain outside this boundary.
+Admission state, SHA-256 identity hashing, generation leases, and bounded
+counters execute in `packages/tofu-conversation-sync`.
 """
 
 from __future__ import annotations
 
-import hashlib
-import threading
 from dataclasses import dataclass
+import threading
 
+from lib.conversation_sync import _rust_bridge as _rb
 from lib.log import get_logger
 from runtime_guards import resolve_resource_budget
-
 
 _MAX_ACTIVE_SNAPSHOTS = 256
 logger = get_logger(__name__)
@@ -62,110 +46,90 @@ class ConversationSnapshotAdmission:
         )
         self.max_active = max(1, min(_MAX_ACTIVE_SNAPSHOTS, resolved))
         self._lock = threading.Lock()
-        self._active: dict[bytes, int] = {}
-        self._generation = 0
-        self._rejected = 0
-        self._capacity_bypassed = 0
-        self._peak_active = 0
+        self._epoch = -1
+        self._reg_id = 0
+
+    def _ensure_registry(self) -> int:
+        epoch = _rb.daemon_epoch()
+        if self._epoch != epoch or not self._reg_id:
+            created = _rb.call("snapshot_admission", {
+                "action": "create", "max_active": self.max_active,
+            })
+            self._reg_id = int(created["id"])
+            self._epoch = _rb.daemon_epoch()
+        return self._reg_id
 
     @staticmethod
     def _identity_digest(
-        *,
-        user_id: int,
-        conversation_id: str,
-        page_id: str,
-        representation: str,
+        *, user_id: int, conversation_id: str, page_id: str, representation: str,
     ) -> bytes:
-        material = "\0".join((
-            str(int(user_id)),
-            str(conversation_id),
-            str(page_id),
-            str(representation),
-        )).encode("utf-8", errors="replace")
-        return hashlib.sha256(material).digest()
+        hex_digest = _rb.call("snapshot_admission", {
+            "action": "identity_digest",
+            "user_id": int(user_id),
+            "conversation_id": str(conversation_id),
+            "page_id": str(page_id),
+            "representation": str(representation),
+        })
+        return bytes.fromhex(hex_digest)
 
     def enter(
-        self,
-        *,
-        user_id: int,
-        conversation_id: str,
-        page_id: str,
-        representation: str,
+        self, *, user_id: int, conversation_id: str, page_id: str, representation: str,
     ) -> SnapshotAdmissionDecision:
-        """Admit one request or reject an exact active-page overlap."""
-        identity = self._identity_digest(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            page_id=page_id,
-            representation=representation,
-        )
-        should_log = False
-        rejection_count = 0
         with self._lock:
-            if identity in self._active:
-                self._rejected += 1
-                rejection_count = self._rejected
-                should_log = (
-                    rejection_count <= 2
-                    or (rejection_count & (rejection_count - 1)) == 0
-                )
-                decision = SnapshotAdmissionDecision(
-                    allowed=False,
-                    reason="snapshot_in_flight",
-                )
-            elif len(self._active) >= self.max_active:
-                # The registry itself is a memory budget, never an availability
-                # ceiling. Unknown identities continue through the normal read.
-                self._capacity_bypassed += 1
-                decision = SnapshotAdmissionDecision(
-                    allowed=True,
-                    reason="capacity_bypass",
-                )
-            else:
-                self._generation += 1
-                lease = SnapshotAdmissionLease(identity, self._generation)
-                self._active[identity] = lease.generation
-                self._peak_active = max(self._peak_active, len(self._active))
-                decision = SnapshotAdmissionDecision(
-                    allowed=True,
-                    reason="admitted",
-                    lease=lease,
-                )
-        if should_log:
+            res = _rb.call("snapshot_admission", {
+                "action": "enter",
+                "id": self._ensure_registry(),
+                "user_id": int(user_id),
+                "conversation_id": str(conversation_id),
+                "page_id": str(page_id),
+                "representation": str(representation),
+            })
+        if res["shouldLog"]:
             logger.warning(
                 "[ConversationSnapshotAdmission] rejected overlapping "
                 "snapshot count=%d active=%d",
-                rejection_count,
-                self.active_count(),
+                res["rejectionCount"], res["activeCount"],
             )
-        return decision
+        lease_raw = res["lease"]
+        lease = (
+            SnapshotAdmissionLease(
+                bytes.fromhex(lease_raw["identityHex"]), int(lease_raw["generation"])
+            )
+            if lease_raw is not None else None
+        )
+        return SnapshotAdmissionDecision(
+            allowed=bool(res["allowed"]), reason=res["reason"], lease=lease,
+        )
 
     def release(self, lease: SnapshotAdmissionLease | None) -> None:
-        """Release exactly the generation acquired by ``enter``; idempotent."""
         if lease is None:
             return
         with self._lock:
-            if self._active.get(lease.identity_digest) == lease.generation:
-                self._active.pop(lease.identity_digest, None)
+            if not self._reg_id or self._epoch != _rb.daemon_epoch():
+                return
+            _rb.call("snapshot_admission", {
+                "action": "release",
+                "id": self._reg_id,
+                "identity_hex": lease.identity_digest.hex(),
+                "generation": int(lease.generation),
+            })
 
     def active_count(self) -> int:
         with self._lock:
-            return len(self._active)
+            if not self._reg_id or self._epoch != _rb.daemon_epoch():
+                return 0
+            return int(_rb.call("snapshot_admission", {
+                "action": "active_count", "id": self._reg_id,
+            }))
 
     def snapshot(self) -> dict[str, int]:
-        """Return bounded counters without owner, page, or conversation IDs."""
         with self._lock:
-            return {
-                "capacity": self.max_active,
-                "active": len(self._active),
-                "peakActive": self._peak_active,
-                "rejected": self._rejected,
-                "capacityBypassed": self._capacity_bypassed,
-            }
+            return dict(_rb.call("snapshot_admission", {
+                "action": "snapshot", "id": self._ensure_registry(),
+            }))
 
 
 snapshot_admission = ConversationSnapshotAdmission()
-
 
 __all__ = [
     "ConversationSnapshotAdmission",

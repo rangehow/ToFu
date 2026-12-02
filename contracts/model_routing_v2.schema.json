@@ -67,7 +67,7 @@
           "alias": {"type": "string", "maxLength": 128},
           "is_default": {"type": "boolean"},
           "expires_at": {"type": "number", "minimum": 0},
-          "method": {"enum": ["browser", "device", "api_key"]},
+          "method": {"enum": ["browser", "device", "api_key", "local_cli", "api_credit"]},
           "credential_id": {"type": "string", "maxLength": 256}
         }
       }
@@ -493,6 +493,17 @@
         "region": {"type": "string", "maxLength": 128},
         "gateway_namespace": {"type": "string", "maxLength": 256},
         "adapter": {"$ref": "#/$defs/desktopAdapter"},
+        "location": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["node_id", "service_id", "transport"],
+          "properties": {
+            "node_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+            "service_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+            "transport": {"enum": ["direct", "node_service", "egress"]}
+          },
+          "description": "Optional Resource Fabric service location. Names where the model service runs and how the Home reaches it; credentials remain in the existing vault."
+        },
         "extra_headers": {
           "type": "object",
           "maxProperties": 32,

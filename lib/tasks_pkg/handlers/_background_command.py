@@ -45,20 +45,11 @@ from lib.project_mod.foreground_command_slots import (
 )
 from lib.tools.poll import AUTO_BACKGROUND_AFTER_S
 from lib.tasks_pkg.generated_command_control import ACKNOWLEDGEMENT_SECONDS
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
 BACKGROUND_COMMAND_MARKER = '[Command moved to background:'
-# AUTO_BACKGROUND_AFTER_S (lib/tools/poll.py, owner decision 2026-11-03) is
-# read through this module so a test can shorten it; reaper_safe_wait_s keeps
-# the handoff ahead of the reaper's silent-command interrupt. Measured from
-# process spawn, not handler admission.
-
-# Concurrent tool calls (docs/contracts/TOOL_EXECUTION_POLICY.md, "Concurrent
-# tool rounds") can run several foreground commands in one task. Their task
-# slots -- the PID mirror and ``_cmd_handoff_control`` read by the background
-# route -- are per-command views kept by lib/project_mod/foreground_command_slots.py
-# for every execution path; this module adds only conversation handoff.
 
 
 def _awaiting_stdin(task: dict[str, Any], round_num: int | None, tool_call_id: str) -> bool:
@@ -247,44 +238,25 @@ def _provisional_result(command: str, command_id: str, *, task: dict[str, Any]) 
     return background_command_result(command, command_id, task=task)
 
 
+def _completion_envelope(command_id: str, command: str, result: str) -> dict[str, Any]:
+    from lib.background_command_projection import command_result_status
+    return _rust_bridge.call(
+        'handlers.build_background_completion_envelope',
+        {'command_id': command_id, 'command': command, 'result': result,
+         'status_fields': command_result_status(result)},
+        sanitize=True)
+
+
 def _completion_payload(command_id: str, command: str, result: str) -> str:
-    return (
-        f'<background-command id="{command_id}" status="completed">\n'
-        'A background command has finished. '
-        'This is its authoritative result; do not rerun it merely to obtain '
-        'the exit status.\n\n'
-        f'{result or f"$ {command}\\n\\n[no result returned]"}\n'
-        '</background-command>'
-    )
+    return str(_completion_envelope(command_id, command, result)['payload'])
 
 
 def _completion_record(command_id: str, command: str, result: str) -> dict[str, Any]:
-    from lib.background_command_projection import command_result_status
-    return {
-        'commandId': command_id[:128],
-        'status': 'completed',
-        'command': command[:2000],
-        'resultPreview': result[:2000],
-        'resultTruncated': len(result) > 2000,
-
-        **command_result_status(result),
-    }
+    return dict(_completion_envelope(command_id, command, result)['record'])
 
 
 def run_completion_item(command_id: str, command: str, result: str) -> dict[str, Any]:
-    """The round-boundary inbox item for a finished command of a conversation-less run.
-
-    Same carrier and receipt shape as a conversation's volatile twin, without a
-    durable queue row: the command registry is this lane's authority.
-    """
-    return {
-        'value': _completion_payload(command_id, command, result),
-        'mode': 'background-command',
-        'priority': 'next',
-        'commandId': command_id,
-        'command': command,
-        'backgroundCommand': _completion_record(command_id, command, result),
-    }
+    return dict(_completion_envelope(command_id, command, result)['item'])
 
 
 def _delivery_config(config: dict | None) -> dict:
@@ -342,10 +314,6 @@ def _queue_completion(*, task: dict[str, Any], config: dict | None,
         logger.info(
             '[BackgroundCommand:%s] completion queued conv=%s row=%s',
             command_id, conv_id, queue_id[:8])
-        # Fast-path twin: a still-running turn drains this at its next round
-        # boundary (deferred-confirm then deletes the durable row). Loss or
-        # refusal (tombstoned slot) is harmless — the row above remains the
-        # authority and is dispatched on settlement / startup redispatch.
         try:
             from lib.agent_inbox import enqueue as inbox_enqueue
 
@@ -407,11 +375,6 @@ def run_with_steer_handoff(
     # conversation and no live poll control) keeps its commands foreground.
     if completion_delivery(task) == 'none':
         return execute(task)
-    # Fixed at launch; empty when the launching run itself collects the
-    # result. Only that conversation's own steer moves the command: a child
-    # invocation merely borrows its parent's conversation, so a steer there
-    # never moves a worker's command (a coordinator message waits in the run
-    # mailbox instead).
     delivery_conv = completion_conversation_id(task)
 
     from lib.tasks_pkg.manager import reaper_safe_wait_s
@@ -503,10 +466,6 @@ def run_with_steer_handoff(
                               handoff.requested_for(command_task.get('_subprocess_pid')))
         if not timed_handoff and not steered and not manually_requested:
             continue
-        # Finish cheap validation/fast paths synchronously. Handoff begins
-        # only after a real subprocess existed, so restriction context,
-        # command rewriting, and pre-execution display callbacks have already
-        # run on the worker before the original round can settle.
         if not command_task.has_spawned:
             continue
         # An explicit stdin prompt remains foreground-owned. Its response has
@@ -518,9 +477,6 @@ def run_with_steer_handoff(
         with state_lock:
             if state['finished']:
                 break
-            # The worker clears its PID while holding this lock. A request
-            # observed before cleanup must not adopt a finished subprocess or
-            # drift onto a later subprocess in the same tool call.
             with command_task.slot_lock:
                 pid = command_task.get('_subprocess_pid')
                 if not pid or not foreground_pid_is_live(task, pid):
@@ -546,9 +502,6 @@ def run_with_steer_handoff(
                 register_handed_off_command(
                     command_id=command_id, task=command_task,
                     command=command, done=done)
-                # Stop can be signalled while controls are being registered.
-                # If it won before detach, remove the control entry. A Stop
-                # after detach still cancels the already adopted subprocess.
                 if (task.get('aborted') or task.get('status', 'running') != 'running'
                         or (abort_event is not None and abort_event.is_set())):
                     unregister_handed_off_command(command_id=command_id, task=command_task)

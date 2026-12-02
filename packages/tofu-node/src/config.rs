@@ -436,12 +436,72 @@ pub fn attachments() -> Result<Vec<Map<String, Value>>, String> {
 
 /// Insert or replace one attachment of this host by `id`.
 pub fn save_attachment(record: Map<String, Value>) -> Result<(), String> {
-    let id = record.get("id").cloned();
-    attachment_transaction(move |rows| {
+    save_attachment_renew(record, false).map(|_| ())
+}
+
+fn route_list(row: &Map<String, Value>) -> Vec<String> {
+    let mut routes = Vec::new();
+    if let Some(url) = row
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    {
+        routes.push(url.to_string());
+    }
+    if let Some(candidates) = row.get("candidates").and_then(Value::as_array) {
+        for cand in candidates {
+            if let Some(url) = cand.as_str().filter(|u| !u.is_empty()) {
+                routes.push(url.to_string());
+            }
+        }
+    }
+    routes
+}
+
+/// Insert or replace one attachment, optionally renewing an existing attachment
+/// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
+pub fn save_attachment_renew(
+    mut record: Map<String, Value>,
+    renew_route: bool,
+) -> Result<Map<String, Value>, String> {
+    let outcome = attachment_transaction(move |rows| {
+        if renew_route {
+            let target_url = record
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let matches: Vec<Map<String, Value>> = rows
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|row| route_list(row).iter().any(|r| r == &target_url))
+                .cloned()
+                .collect();
+            if matches.len() > 1 {
+                return (
+                    Err("Pairing route belongs to multiple saved attachments".to_string()),
+                    false,
+                );
+            }
+            if let Some(previous) = matches.first() {
+                if let Some(prev_id) = previous.get("id").cloned() {
+                    record.insert("id".into(), prev_id);
+                }
+                let mut merged: Vec<String> = Vec::new();
+                for route in route_list(previous).into_iter().chain(route_list(&record)) {
+                    if route != target_url && !merged.contains(&route) {
+                        merged.push(route);
+                    }
+                }
+                record.insert("candidates".into(), json!(merged));
+            }
+        }
+        let id = record.get("id").cloned();
         rows.retain(|r| r.is_object() && r.get("id") != id.as_ref());
-        rows.push(Value::Object(record));
-        ((), true)
-    })
+        rows.push(Value::Object(record.clone()));
+        (Ok(record), true)
+    })?;
+    outcome
 }
 
 /// Change fields of one attachment; returns it, or None when absent.
@@ -449,10 +509,37 @@ pub fn update_attachment(
     attachment_id: &str,
     fields: Map<String, Value>,
 ) -> Result<Option<Map<String, Value>>, String> {
+    update_attachment_checked(attachment_id, None, fields)
+}
+
+/// Atomically change one attachment, optionally verifying `expected_secret`
+/// and promoting the previous `url` into `candidates` when `url` changes.
+pub fn update_attachment_checked(
+    attachment_id: &str,
+    expected_secret: Option<&str>,
+    fields: Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, String> {
     attachment_transaction(|rows| {
         for row in rows.iter_mut() {
             if let Some(obj) = row.as_object_mut() {
                 if obj.get("id").and_then(Value::as_str) == Some(attachment_id) {
+                    if let Some(expected) = expected_secret {
+                        if obj.get("secret").and_then(Value::as_str) != Some(expected) {
+                            return (None, false);
+                        }
+                    }
+                    if let Some(new_url) = fields.get("url").and_then(Value::as_str) {
+                        let old_url = obj.get("url").and_then(Value::as_str).unwrap_or("");
+                        if new_url != old_url {
+                            let mut merged: Vec<String> = Vec::new();
+                            for route in route_list(obj) {
+                                if route != new_url && !merged.contains(&route) {
+                                    merged.push(route);
+                                }
+                            }
+                            obj.insert("candidates".into(), json!(merged));
+                        }
+                    }
                     obj.extend(fields);
                     return (Some(obj.clone()), true);
                 }
@@ -460,6 +547,70 @@ pub fn update_attachment(
         }
         (None, false)
     })
+}
+
+/// Atomically replace the agent config with an explicit full snapshot.
+pub fn save_snapshot(snapshot: Config) -> Result<Config, String> {
+    update(
+        |cfg| {
+            *cfg = snapshot.clone();
+            snapshot
+        },
+        |_| true,
+    )
+}
+
+/// Read `(enabled, perms)` for tray computer-control state, keeping only canonical
+/// `allow_*` permission keys from `contracts/desktop_node_v1.schema.json`.
+pub fn load_computer_control_from(cfg: &Config) -> (bool, Map<String, Value>) {
+    let Some(cc) = cfg.get("computer_control").and_then(Value::as_object) else {
+        return (false, Map::new());
+    };
+    let enabled = cc.get("enabled").is_some_and(json_truthy);
+    let mut perms = Map::new();
+    if let Some(raw) = cc.get("perms").and_then(Value::as_object) {
+        let key_map = crate::contract::permission_keys();
+        let canonical: Vec<&str> = key_map.values().filter_map(Value::as_str).collect();
+        for key in canonical {
+            if let Some(val) = raw.get(key) {
+                perms.insert(key.to_string(), Value::Bool(json_truthy(val)));
+            }
+        }
+    }
+    (enabled, perms)
+}
+
+/// Persist tray computer-control state with values coerced to plain booleans.
+pub fn save_computer_control_raw(
+    enabled: bool,
+    perms: &Map<String, Value>,
+) -> Result<Value, String> {
+    let mut coerced = Map::new();
+    for (k, v) in perms {
+        coerced.insert(k.clone(), Value::Bool(json_truthy(v)));
+    }
+    let state = json!({
+        "enabled": enabled,
+        "perms": Value::Object(coerced),
+    });
+    update(
+        |cfg| {
+            cfg.insert("computer_control".into(), state.clone());
+            state
+        },
+        |_| true,
+    )
+}
+
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 /// Leave one joined server: drop its attachment; returns whether it existed.
@@ -600,5 +751,16 @@ mod tests {
             ]
         );
         assert!(merge_cli_roots(&json!([]), &["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn route_list_collects_url_and_candidates() {
+        let mut row = Map::new();
+        row.insert("url".into(), json!("https://a.example"));
+        row.insert("candidates".into(), json!(["http://10.0.0.1:15000"]));
+        assert_eq!(
+            route_list(&row),
+            vec!["https://a.example", "http://10.0.0.1:15000"]
+        );
     }
 }

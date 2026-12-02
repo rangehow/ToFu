@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[path = "authority_query_view.rs"]
 mod query_view;
 pub use query_view::PublishedQueryObserver;
-pub(crate) use query_view::PublishedQueryView;
+pub(crate) use query_view::{CachedQueryResult, PublishedQueryView};
 
 use crate::authority_gc::{
     AuthorityGarbageCollectionBudget, AuthorityGarbageCollectionMetrics,
@@ -300,6 +300,7 @@ pub struct AuthorityDatabase {
     preparation: Option<Arc<preparation::PreparedBlobStore>>,
     entities: EntityDatabase,
     foreground_admissions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    authority_admission: std::sync::Arc<crate::authority_admission::AuthorityAdmission>,
     logical_outbox: Option<LogicalOutboxRuntime>,
     timer_live_capacity: usize,
     online_gc: std::sync::Mutex<Option<crate::authority_gc_online::OnlineGarbageCollectionHandle>>,
@@ -366,6 +367,14 @@ impl AuthorityDatabase {
         std::sync::Arc::clone(&self.foreground_admissions)
     }
 
+    /// Per-authority foreground FIFO admission and mutex-release Condvar
+    /// shared across listeners, embedded runtimes, and background drivers.
+    pub(crate) fn authority_admission(
+        &self,
+    ) -> std::sync::Arc<crate::authority_admission::AuthorityAdmission> {
+        std::sync::Arc::clone(&self.authority_admission)
+    }
+
     pub(crate) fn note_foreground_admission(&self) {
         self.foreground_admissions
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -380,6 +389,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -404,6 +414,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -439,6 +450,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -468,6 +480,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -492,6 +505,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -525,6 +539,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
             published_query_options: None,
@@ -591,6 +606,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::clone(&self.worker_lease_clock),
             worker_control: Arc::clone(&self.worker_control),
             foreground_admissions: std::sync::Arc::clone(&self.foreground_admissions),
+            authority_admission: std::sync::Arc::clone(&self.authority_admission),
             canonical_json_cache: Arc::clone(&self.canonical_json_cache),
             decoded_chunk_cache: Arc::clone(&self.decoded_chunk_cache),
             published_query_options: None,
@@ -2602,7 +2618,32 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledge_search_dirty(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        tokens: &[crate::search_dirty::DirtyToken],
+    ) -> io::Result<usize> {
+        if tokens.is_empty() || tokens.len() > 2 {
+            return Err(invalid_input("invalid search dirty acknowledgement batch"));
+        }
+        self.acknowledge_search_dirty_inner(tenant_id, owner_user_id, tokens)
+    }
+
+    pub(crate) fn acknowledge_search_dirty_batch(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        tokens: &[crate::search_dirty::DirtyToken],
+    ) -> io::Result<usize> {
+        if tokens.is_empty() || tokens.len() > crate::search_dirty::DIRTY_BATCH * 2 {
+            return Err(invalid_input("invalid search dirty acknowledgement batch"));
+        }
+        self.acknowledge_search_dirty_inner(tenant_id, owner_user_id, tokens)
+    }
+
+    fn acknowledge_search_dirty_inner(
         &mut self,
         tenant_id: u64,
         owner_user_id: u64,
@@ -2612,9 +2653,6 @@ impl AuthorityDatabase {
             CONVERSATION_SEARCH_DIRTY_NAMESPACE, TURN_SEARCH_DIRTY_NAMESPACE,
         };
 
-        if tokens.is_empty() || tokens.len() > 2 {
-            return Err(invalid_input("invalid search dirty acknowledgement batch"));
-        }
         let mut transaction = self.begin(tenant_id, owner_user_id)?;
         let mut acknowledged = 0usize;
         for token in tokens {

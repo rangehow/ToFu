@@ -1,0 +1,558 @@
+//! Deterministic daily digest assembly and formatting.
+//!
+//! Ported from `lib/router/proactive/digest.py`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
+use crate::rpc::RpcError;
+use crate::util::{
+    format_iso_ymd_hm, format_template, local_mmdd_hhmm, py_int_or_zero, py_str_or_empty,
+};
+
+pub fn project_name(path: Option<&Value>) -> String {
+    let raw = py_str_or_empty(path);
+    let trimmed = raw.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+}
+
+pub fn stamp(milliseconds: Option<&Value>) -> String {
+    let ms = match milliseconds {
+        None | Some(Value::Null) => return "\u{2014}".to_string(),
+        Some(Value::Bool(false)) => return "\u{2014}".to_string(),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i == 0 {
+                    return "\u{2014}".to_string();
+                }
+                i
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 || !f.is_finite() {
+                    return "\u{2014}".to_string();
+                }
+                f as i64
+            } else {
+                return "\u{2014}".to_string();
+            }
+        }
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                return "\u{2014}".to_string();
+            }
+            match s.parse::<i64>() {
+                Ok(0) | Err(_) => return "\u{2014}".to_string(),
+                Ok(v) => v,
+            }
+        }
+        _ => return "\u{2014}".to_string(),
+    };
+    local_mmdd_hhmm(ms)
+}
+
+pub fn window_since(value: Option<&Value>) -> String {
+    let raw = match value {
+        None | Some(Value::Null) => "None".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    format_iso_ymd_hm(&raw)
+}
+
+pub fn fault_section(
+    signals: &[Value],
+    copy: &Map<String, Value>,
+    titles: &Map<String, Value>,
+) -> Option<String> {
+    struct Group {
+        count: usize,
+        subjects: BTreeMap<(String, String), usize>,
+        first: i64,
+        projects: BTreeSet<String>,
+    }
+
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for signal in signals {
+        let error = signal.get("error").and_then(Value::as_object);
+        let kind = py_str_or_empty(error.and_then(|m| m.get("kind")));
+        let subject = signal.get("subject").and_then(Value::as_object);
+        let conversation = py_str_or_empty(subject.and_then(|m| m.get("conversationId")));
+        let role = py_str_or_empty(subject.and_then(|m| m.get("role")));
+        let project = py_str_or_empty(subject.and_then(|m| m.get("projectPath")));
+        let created = py_int_or_zero(signal.get("createdAt"));
+
+        let group = groups.entry(kind).or_insert_with(|| Group {
+            count: 0,
+            subjects: BTreeMap::new(),
+            first: created,
+            projects: BTreeSet::new(),
+        });
+        group.count += 1;
+        *group
+            .subjects
+            .entry((conversation, role.clone()))
+            .or_insert(0) += 1;
+        if created != 0 && (group.first == 0 || created < group.first) {
+            group.first = created;
+        }
+        if !project.is_empty() && role != "global_router" && role != "watchdog" {
+            let trimmed = project.trim_end_matches('/');
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            group.projects.insert(name);
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+
+    let count_str = signals.len().to_string();
+    let mut lines = vec![format_template(
+        copy_str(copy, "faults_title"),
+        &[("count", &count_str)],
+    )];
+
+    let mut entries: Vec<(String, Group)> = groups.into_iter().collect();
+    entries.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+
+    let sep = copy_str(copy, "list_separator");
+    for (kind, group) in entries {
+        let title_key = format!("err.k.{kind}.title");
+        let title = titles
+            .get(&title_key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format_template(copy_str(copy, "unknown_fault"), &[("kind", &kind)])
+            });
+        let gcount = group.count.to_string();
+        lines.push(format_template(
+            copy_str(copy, "fault_group"),
+            &[("title", &title), ("count", &gcount)],
+        ));
+
+        let mut subj_entries: Vec<((String, String), usize)> = group.subjects.into_iter().collect();
+        subj_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut formatted_subjects = Vec::with_capacity(subj_entries.len());
+        for ((conversation, role), cnt) in subj_entries {
+            let label = if role.is_empty() {
+                copy_str(copy, "role_task")
+            } else {
+                let role_key = format!("role_{role}");
+                copy.get(&role_key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| copy_str(copy, "role_task"))
+            };
+            let conv_display = if conversation.is_empty() {
+                copy_str(copy, "unknown_subject")
+            } else {
+                conversation.as_str()
+            };
+            let cnt_str = cnt.to_string();
+            formatted_subjects.push(format_template(
+                copy_str(copy, "fault_conversation"),
+                &[
+                    ("conversation", conv_display),
+                    ("role", label),
+                    ("count", &cnt_str),
+                ],
+            ));
+        }
+        let subjects_joined = formatted_subjects.join(sep);
+        let first_val = Value::from(group.first);
+        let first_str = stamp(Some(&first_val));
+        lines.push(format_template(
+            copy_str(copy, "fault_subjects"),
+            &[("subjects", &subjects_joined), ("first", &first_str)],
+        ));
+
+        if !group.projects.is_empty() {
+            let projects_joined: String = group.projects.into_iter().collect::<Vec<_>>().join(sep);
+            lines.push(format_template(
+                copy_str(copy, "fault_projects"),
+                &[("projects", &projects_joined)],
+            ));
+        }
+    }
+
+    Some(lines.join("\n"))
+}
+
+pub fn select_deliveries(projects: &[Value]) -> Vec<Value> {
+    let mut deliveries = Vec::new();
+    for entry in projects {
+        let Some(last_report) = entry.get("last_report").and_then(Value::as_object) else {
+            continue;
+        };
+        let is_delivery = last_report.get("kind").and_then(Value::as_str) == Some("delivery");
+        let is_unread = last_report
+            .get("unread")
+            .map(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                Value::String(s) => !s.is_empty(),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_delivery && is_unread {
+            deliveries.push(json!({
+                "title": last_report.get("title").cloned().unwrap_or(Value::Null),
+                "project": entry.get("project_path").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    deliveries
+}
+
+pub fn select_silent(projects: &[Value]) -> Vec<String> {
+    let mut silent = Vec::new();
+    for entry in projects {
+        let active = entry
+            .get("active_workers")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(0);
+        let has_report = match entry.get("last_report") {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(m)) => !m.is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
+        };
+        if active > 0 && !has_report {
+            silent.push(project_name(entry.get("project_path")));
+        }
+    }
+    silent
+}
+
+fn render_digest_body(payload: &Value) -> Value {
+    let lang = normalize_language(payload.get("language").and_then(Value::as_str));
+    let copy = messages_for(Some(lang));
+    let now_ms = py_int_or_zero(payload.get("now_ms"));
+    let stamp_str = payload.get("stamp").and_then(Value::as_str).unwrap_or("");
+    let date_str = payload.get("date").and_then(Value::as_str).unwrap_or("");
+    let previous = payload.get("previous_run").filter(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Bool(b) => *b,
+        _ => true,
+    });
+
+    let questions = payload
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let overdue = payload
+        .get("overdue")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let faults = payload
+        .get("faults")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let fault_section_override = payload.get("fault_section").and_then(Value::as_str);
+    let titles = payload.get("error_titles").and_then(Value::as_object);
+    let deliveries = payload
+        .get("deliveries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let silent = payload
+        .get("silent")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let portfolio_section = payload
+        .get("portfolio_section")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let portfolio_counts = payload.get("portfolio_counts").and_then(Value::as_object);
+
+    let mut sections: Vec<String> = Vec::new();
+
+    // 1. Open decisions (blocking first, then non-blocking).
+    if !questions.is_empty() {
+        let mut ordered: Vec<&Value> = Vec::with_capacity(questions.len());
+        for q in questions {
+            if q.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+                ordered.push(q);
+            }
+        }
+        for q in questions {
+            if !q.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+                ordered.push(q);
+            }
+        }
+        let qcount = questions.len().to_string();
+        let mut lines = vec![format_template(
+            copy_str(copy, "questions_title"),
+            &[("count", &qcount)],
+        )];
+        for q in ordered {
+            let created = py_int_or_zero(q.get("createdAt"));
+            // Python `int((now_ms - created) / 3_600_000)` truncates toward zero.
+            let age_h = (now_ms - created) / 3_600_000;
+            let age = if age_h < 48 {
+                let c = age_h.max(0).to_string();
+                format_template(copy_str(copy, "age_hours"), &[("count", &c)])
+            } else {
+                let c = age_h.div_euclid(24).to_string();
+                format_template(copy_str(copy, "age_days"), &[("count", &c)])
+            };
+            let marker = if q.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+                "⏸ "
+            } else {
+                ""
+            };
+            let qtext = py_str_or_empty(q.get("question"));
+            lines.push(format_template(
+                copy_str(copy, "question_line"),
+                &[("marker", marker), ("question", &qtext), ("age", &age)],
+            ));
+            let coord = py_str_or_empty(q.get("coordinatorId"));
+            if !coord.is_empty() {
+                lines.push(format_template(
+                    copy_str(copy, "question_source"),
+                    &[("conversation", &coord)],
+                ));
+            }
+            let def = py_str_or_empty(q.get("default"));
+            if !def.is_empty() {
+                lines.push(format_template(
+                    copy_str(copy, "question_default"),
+                    &[("default", &def)],
+                ));
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    // 2. Overdue commitments.
+    if !overdue.is_empty() {
+        let ocount = overdue.len().to_string();
+        let mut lines = vec![format_template(
+            copy_str(copy, "overdue_title"),
+            &[("count", &ocount)],
+        )];
+        for item in overdue {
+            let proj_raw = py_str_or_empty(item.get("project"));
+            let project = if proj_raw.is_empty() {
+                String::new()
+            } else {
+                let pname = project_name(item.get("project"));
+                format_template(copy_str(copy, "project_suffix"), &[("project", &pname)])
+            };
+            let slips_n = py_int_or_zero(item.get("slips"));
+            let slips = if slips_n != 0 {
+                let sc = slips_n.to_string();
+                format_template(copy_str(copy, "commitment_slips"), &[("count", &sc)])
+            } else {
+                String::new()
+            };
+            let title = py_str_or_empty(item.get("title"));
+            let due = stamp(item.get("dueAt"));
+            lines.push(format_template(
+                copy_str(copy, "commitment_line"),
+                &[
+                    ("title", &title),
+                    ("project", &project),
+                    ("due", &due),
+                    ("slips", &slips),
+                ],
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    // 3. Open faults.
+    if let Some(over) = fault_section_override {
+        if !over.is_empty() {
+            sections.push(over.to_string());
+        }
+    } else if !faults.is_empty() {
+        let empty_titles = Map::new();
+        if let Some(sec) = fault_section(faults, copy, titles.unwrap_or(&empty_titles)) {
+            sections.push(sec);
+        }
+    }
+
+    // 4. Verified deliveries.
+    if !deliveries.is_empty() {
+        let dcount = deliveries.len().to_string();
+        let mut lines = vec![format_template(
+            copy_str(copy, "deliveries_title"),
+            &[("count", &dcount)],
+        )];
+        for item in deliveries {
+            let proj_raw = py_str_or_empty(item.get("project"));
+            let project = if proj_raw.is_empty() {
+                String::new()
+            } else {
+                let pname = project_name(item.get("project"));
+                format_template(copy_str(copy, "project_suffix"), &[("project", &pname)])
+            };
+            let title = py_str_or_empty(item.get("title"));
+            lines.push(format_template(
+                copy_str(copy, "delivery_line"),
+                &[("title", &title), ("project", &project)],
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    // 5. Active but silent projects.
+    if !silent.is_empty() {
+        let sep = copy_str(copy, "list_separator");
+        let joined = silent
+            .iter()
+            .map(|v| v.as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(sep);
+        sections.push(format_template(
+            copy_str(copy, "silent_title"),
+            &[("projects", &joined)],
+        ));
+    }
+
+    // 6. Portfolio section.
+    if let Some(psec) = portfolio_section {
+        sections.push(psec.to_string());
+    }
+
+    if sections.is_empty() {
+        return json!({ "text": Value::Null, "counts": {} });
+    }
+
+    let window = if let Some(prev) = previous {
+        let since = window_since(Some(prev));
+        format_template(
+            copy_str(copy, "window_since"),
+            &[("since", &since), ("now", stamp_str)],
+        )
+    } else {
+        format_template(copy_str(copy, "window_day"), &[("date", date_str)])
+    };
+    let text = format!(
+        "📋 {} — {stamp_str}\n{window}\n\n{}",
+        copy_str(copy, "title"),
+        sections.join("\n\n")
+    );
+    let mut counts = Map::new();
+    counts.insert("questions".to_string(), json!(questions.len()));
+    counts.insert("overdue".to_string(), json!(overdue.len()));
+    counts.insert("faults".to_string(), json!(faults.len()));
+    counts.insert("deliveries".to_string(), json!(deliveries.len()));
+    counts.insert("silent_projects".to_string(), json!(silent.len()));
+    counts.insert("language".to_string(), json!(lang));
+    if let Some(pc) = portfolio_counts {
+        for (k, v) in pc {
+            counts.insert(format!("portfolio_{k}"), v.clone());
+        }
+    }
+    json!({ "text": text, "counts": Value::Object(counts) })
+}
+
+fn format_outbox_results(payload: &Value) -> Value {
+    let entries = payload
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut returned: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut observed: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let label = entry.get("label").and_then(Value::as_str).unwrap_or("");
+        let ok = entry.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let detail = entry
+                .get("error_detail")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            observed.push(format!(
+                "{label}=enqueue failed ({detail}; commit/delivery unknown)"
+            ));
+            failed.push(label.to_string());
+            continue;
+        }
+        returned.push(label.to_string());
+        let state = entry.get("state").and_then(Value::as_str);
+        let display = match state {
+            Some("sent") => "marked sent",
+            Some(s @ ("draft" | "queued" | "sending" | "unknown" | "failed" | "discarded")) => s,
+            _ => "status unavailable",
+        };
+        observed.push(format!("{label}={display}"));
+        if matches!(state, Some("failed" | "discarded")) {
+            failed.push(label.to_string());
+        }
+    }
+    let details = observed.join(", ");
+    let prefix = if failed.is_empty() { "" } else { "FAILED: " };
+    let reason = if !failed.is_empty() {
+        format!("FAILED: Digest enqueue results: {details}")
+    } else {
+        "No available command chat".to_string()
+    };
+    json!({
+        "returned": returned,
+        "failed": failed,
+        "details": details,
+        "prefix": prefix,
+        "reason": reason,
+    })
+}
+
+pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
+    match sub_op {
+        "project_name" => Ok(json!({ "name": project_name(payload.get("path")) })),
+        "stamp" => Ok(json!({ "stamp": stamp(payload.get("milliseconds")) })),
+        "window_since" => Ok(json!({ "window": window_since(payload.get("value")) })),
+        "fault_section" => {
+            let signals = payload
+                .get("signals")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let copy = payload
+                .get("copy")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| {
+                    messages_for(payload.get("language").and_then(Value::as_str)).clone()
+                });
+            let empty_titles = Map::new();
+            let titles = payload
+                .get("titles")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_titles);
+            Ok(json!({ "section": fault_section(signals, &copy, titles) }))
+        }
+        "select_deliveries" => {
+            let projects = payload
+                .get("projects")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!({ "deliveries": select_deliveries(projects) }))
+        }
+        "select_silent" => {
+            let projects = payload
+                .get("projects")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!({ "silent": select_silent(projects) }))
+        }
+        "render" => Ok(render_digest_body(payload)),
+        "format_outbox_results" => Ok(format_outbox_results(payload)),
+        _ => Err(RpcError::unknown_op(format!("router.digest.{sub_op}"))),
+    }
+}

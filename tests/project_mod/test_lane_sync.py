@@ -84,6 +84,58 @@ def test_checkpoint_moves_the_branch_and_leaves_the_files(lane):
     assert git(lane, 'show', 'HEAD:notes.txt') == 'dirty work\n'
 
 
+def test_checkpoint_refuses_to_replay_a_state_the_branch_left(lane):
+    original = (lane / 'notes.txt').read_text()
+    (lane / 'notes.txt').write_text('dirty work\n')
+    checkpoint = lanes.commit_checkpoint(lane, message='checkpoint')
+    git(lane, 'checkout', 'HEAD~1', '--', 'notes.txt')
+
+    with pytest.raises(lanes.StaleCheckoutError, match='reproduces the tree of'):
+        lanes.commit_checkpoint(lane)
+
+    assert rev(lane) == checkpoint
+    assert (lane / 'notes.txt').read_text() == original
+
+
+def test_save_wip_refuses_to_replay_a_state_the_branch_left(lane):
+    (lane / 'notes.txt').write_text('dirty work\n')
+    lanes.commit_checkpoint(lane, message='checkpoint')
+    git(lane, 'checkout', 'HEAD~1', '--', 'notes.txt')
+
+    with pytest.raises(lanes.StaleCheckoutError):
+        lanes.save_wip(lane)
+
+    assert try_git(lane, 'rev-parse', '--verify', '--quiet',
+                   'refs/tofu/lanes/feature').returncode != 0
+
+
+def test_a_dangling_lane_alias_does_not_force_a_suffixed_path(shared):
+    repo = lanes.repository(shared)
+    alias = lanes.lane_root(repo) / 'feature'
+    alias.symlink_to(shared / 'gone')
+
+    checkout, _recycled = lanes.create_lane(shared, 'feature')
+
+    assert checkout == alias
+    assert checkout.is_dir() and not checkout.is_symlink()
+
+
+def test_restore_does_not_apply_saved_work_that_replays_an_old_state(shared, lane):
+    (lane / 'notes.txt').write_text('dirty work\n')
+    checkpoint = lanes.commit_checkpoint(lane, message='checkpoint')
+    base_tree = git(lane, 'rev-parse', 'HEAD~1^{tree}').strip()
+    stale = git(lane, 'commit-tree', base_tree, '-p', checkpoint,
+                '-m', 'stale saved work').strip()
+    git(lane, 'update-ref', 'refs/tofu/lanes/feature', stale)
+    git(shared, 'worktree', 'remove', str(lane))
+
+    restored, message = lanes.restore_lane(shared, 'feature')
+
+    assert 'reproduces the tree of' in message
+    assert (restored / 'notes.txt').read_text() == 'dirty work\n'
+    assert rev(restored) == checkpoint
+
+
 def test_sync_merges_clean_trunk_content_into_the_lane(shared, lane):
     (shared / 'other.txt').write_text('landed elsewhere\n')
     commit_all(shared, 'shared work')

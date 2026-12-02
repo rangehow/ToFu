@@ -117,36 +117,20 @@ class WaitInterruption:
     def waiting(self) -> list[dict[str, Any]]:
         """What waits for the next round: kind, source and the bounded injection preview."""
         from lib.agent_inbox import pending_items
+        from lib.tasks_pkg import _core_rust_bridge as _core_bridge
         from lib.tasks_pkg.committed_steers import INJECTION_PREVIEW_CHARS
         items = (pending_items(self._conversation_id, modes=PENDING_INPUT_MODES)
                  if self._conversation_id else [])
-        blocks = {item.get('blockId') for item in items}
-        items += [item for item in self.committed if item['blockId'] not in blocks]
-        waiting = []
-        for item in items:
-            preview = str(item.get('value') or '')[:INJECTION_PREVIEW_CHARS]
-            if item.get('mode') == 'background-command':
-                waiting.append({'kind': 'background_command', 'source': item.get('command') or 'run_command',
-                                'id': item.get('commandId'), 'preview': preview})
-                continue
-            author = item.get('steerAuthor')
-            if isinstance(author, dict):
-                origin = author.get('origin') if isinstance(author.get('origin'), dict) else {}
-                channel = origin.get('channel') if isinstance(origin.get('channel'), dict) else None
-                source = ('Global Router forward' if origin.get('forwardedFrom')
-                          else f"{channel.get('channel') or 'external'} channel" if channel
-                          else 'typed in this conversation')
-                waiting.append({'kind': 'human', 'source': source, 'preview': preview})
-                continue
-            message = item.get('_user_msg') if isinstance(item.get('_user_msg'), dict) else {}
-            origin = message.get('origin') if isinstance(message.get('origin'), dict) else {}
-            initiator = origin.get('initiator') or message.get('_initiator') or 'unattributed'
-            sender = origin.get('sourceConversationId')
-            waiting.append({'kind': 'nonhuman', 'source': f'{initiator} {sender}' if sender else initiator,
-                            'preview': preview})
-        waiting += [{'kind': 'project_message', 'source': message['sender'], 'id': message['id'],
-                     'preview': message['content'][:INJECTION_PREVIEW_CHARS]} for message in self.arrived]
-        return waiting
+        return _core_bridge.call(
+            'runtime_and_workspace.format_waiting_inputs',
+            {
+                'pending_items': list(items),
+                'committed': list(self.committed),
+                'arrived': list(self.arrived),
+                'preview_chars': INJECTION_PREVIEW_CHARS,
+            },
+            sanitize=True,
+        )
 
 
 def _committed_steers(task: dict[str, Any]) -> list[dict[str, Any]]:

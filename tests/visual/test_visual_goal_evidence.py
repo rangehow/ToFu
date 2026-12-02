@@ -109,6 +109,7 @@ def test_goal_history_and_inspector_survive_settlement_reload(
           openToolDebugPanel(data.ref.taskId,1,anchor);
       });
       paint(); window.firstThinking=document.querySelector('.thinking-block');
+      window.firstText=document.querySelector('[data-block-kind="text"]');
       window.evidenceBlocks=()=>Array.from(document.querySelectorAll('[data-block-id]'))
         .filter(node=>['thinking','text','tool'].includes(node.dataset.blockKind));
       window.firstBlocks=evidenceBlocks();
@@ -116,21 +117,26 @@ def test_goal_history_and_inspector_survive_settlement_reload(
     assert 'Checking the actual files' in frame.locator('#chat').inner_text()
 
     live_blocks = frame.evaluate('evidenceBlocks().map(n=>({id:n.dataset.blockId,kind:n.dataset.blockKind}))')
-    assert [block['kind'] for block in live_blocks] == ['thinking', 'text', 'tool']
+    assert [block['kind'] for block in live_blocks] == ['thinking', 'tool', 'text']
     if late_ref:
         assert frame.locator('.ri-tool-anchor').count() == 0
     frame.evaluate('goalPaint()')
     assert frame.evaluate('firstThinking === document.querySelector(".thinking-block")')
+    assert frame.evaluate('firstText === document.querySelector(\'[data-block-kind="text"]\')')
+    # A settled agentic input folds its calls; open the panel to inspect them.
+    frame.locator('.conversation-tool-panel__toggle').click()
 
-    assert frame.evaluate('firstBlocks.every((node,i)=>node===evidenceBlocks()[i])')
     settled_blocks = frame.evaluate('evidenceBlocks().map(n=>({id:n.dataset.blockId,kind:n.dataset.blockKind}))')
     assert settled_blocks[:len(live_blocks)] == live_blocks
-    assert [block['kind'] for block in settled_blocks] == ['thinking', 'text', 'tool', 'text']
+    assert [block['kind'] for block in settled_blocks] == ['thinking', 'tool', 'text', 'text']
     assert len({block['id'] for block in settled_blocks}) == len(settled_blocks)
     thinking = frame.locator('.thinking-block')
     thinking.locator('summary').click()
     assert thinking.locator('.thinking-text').inner_text() == 'Verify carefully'
-    for text in ('Checking the actual files', 'Fix the remaining test', 'Exact full result'):
+    # Interim narration folds into its well but stays mounted; the answer and
+    # the call evidence remain on the open page.
+    assert frame.evaluate('firstText.isConnected && firstText.textContent.includes("Checking the actual files")')
+    for text in ('Fix the remaining test', 'Exact full result'):
         assert text in frame.locator('#chat').inner_text()
     anchor = frame.locator('.ri-tool-anchor')
     assert anchor.get_attribute('data-ri-turn') == ref['turn']
@@ -146,6 +152,7 @@ def test_goal_history_and_inspector_survive_settlement_reload(
     assert frame.evaluate('payloadCalls') == [dict(task=ref['taskId'], round=1, turn=ref['turn'], kind='state')]
     # Navigation/cold hydration reconstructs from the same durable blocks.
     frame.evaluate('goalPaint(true)')
+    frame.locator('.conversation-tool-panel__toggle').click()
 
     assert frame.evaluate('evidenceBlocks().map(n=>({id:n.dataset.blockId,kind:n.dataset.blockKind}))') == settled_blocks
     assert frame.evaluate('firstBlocks.every(node=>!node.isConnected)')

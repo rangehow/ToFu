@@ -21,6 +21,7 @@ from lib.tasks_pkg.executor import tool_registry
 from lib.tasks_pkg.handlers.paper_build import (_conv_id, _latest_receipt,
                                                 _resolve_document)
 from lib.tasks_pkg.manager._registry import task_user_id
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tools.paper_quality import PAPER_QUALITY_TOOL_NAMES
 
 logger = get_logger(__name__)
@@ -71,25 +72,28 @@ def _scaffold_verdict(fn_args: dict) -> str:
     scaffold = build_scaffold(
         title, [str(s) for s in sections] if isinstance(sections, list) else [])
     target = str(fn_args.get('path') or '').strip()
-    lines = ['论文骨架提案（确认后用 write_file 逐文件创建%s）：'
-             % ('，目标目录 `%s`' % target if target else '')]
-    lines.append('`main.tex`：\n```latex\n%s```' % scaffold['main_tex'])
-    for stub in scaffold['files']:
-        lines.append('`%s`：\n```latex\n%s```' % (stub['path'], stub['content']))
-    lines.append('确认后可增删章节；文件创建完成后用 paper_build 编译验证。')
-    return '\n\n'.join(lines)
+    return str(
+        _rust_bridge.call(
+            'handlers.paper_scaffold_verdict',
+            {'scaffold': scaffold, 'target': target},
+            sanitize=True,
+        )
+    )
 
 
 def _error_text(exc) -> str:
-    if isinstance(exc, StorageError):
-        return '论文检查存储暂不可用（%s）：%s' % (exc.code, exc)
-    hints = {
-        'project_root': '请先为会话挂载包含 TeX 项目的目录。',
-        'source_path': '源文件路径不可用或不在会话项目内。',
-        'main_ambiguous': '主文档不唯一，请用 path 参数明确指定。',
-        'document_not_found': '论文文档记录不可用，请重新选择主文档。',
-    }
-    return '无法检查：%s。%s' % (exc, hints.get(getattr(exc, 'code', ''), ''))
+    return str(
+        _rust_bridge.call(
+            'handlers.paper_error_text',
+            {
+                'domain': 'quality',
+                'is_storage': isinstance(exc, StorageError),
+                'code': str(getattr(exc, 'code', '') or ''),
+                'message': str(exc),
+            },
+            sanitize=True,
+        )
+    )
 
 
 @tool_registry.tool_set(

@@ -64,8 +64,10 @@ pub fn decode_command_receipt_lookup(rows: &[Row]) -> Result<Option<Value>, Stor
         _ => return Err(StorageError::new("database_integrity", "Stored command receipt format is invalid")),
     }
     match row.get("request_matches") {
-        SqlValue::Integer(1) => {}
-        SqlValue::Integer(0) => return Err(StorageError::new("database_conflict", COMMAND_ID_REUSED_MESSAGE)),
+        SqlValue::Integer(1) | SqlValue::Bool(true) => {}
+        SqlValue::Integer(0) | SqlValue::Bool(false) => {
+            return Err(StorageError::new("database_conflict", COMMAND_ID_REUSED_MESSAGE))
+        }
         _ => return Err(StorageError::new("database_integrity", "Stored command receipt match is invalid")),
     }
     decode_receipt_response(row.get("response_json")).map(Some)
@@ -94,7 +96,7 @@ fn decode_json(bytes: &[u8]) -> Result<Value, StorageError> {
 
 pub fn decode_receipt_response(value: &SqlValue) -> Result<Value, StorageError> {
     let encoded: &[u8] = match value {
-        SqlValue::Blob(bytes) => bytes,
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => bytes,
         SqlValue::Text(text) => text.as_bytes(),
         _ => return Err(StorageError::new("database_integrity", "Stored command receipt has an invalid type")),
     };

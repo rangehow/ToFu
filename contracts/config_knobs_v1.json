@@ -22,6 +22,16 @@
       "owner": "",
       "status": "legacy"
     },
+    "BOCHA_API_KEY": {
+      "description": "Optional BYOK API key for the Bocha web search provider in standalone tofu-search (SearchConfig.bocha_api_key, excluded from repr). Inactive when empty; active providers appear as API:bocha engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
+    "BRAVE_API_KEY": {
+      "description": "Optional BYOK API key for the Brave Search API provider in standalone tofu-search (SearchConfig.brave_api_key, excluded from repr). Inactive when empty; active providers appear as API:brave engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "CACHE_ACCEPT_MIN_SAMPLES": {
       "description": "",
       "owner": "",
@@ -62,16 +72,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "CHROME": {
-      "description": "External tooling location, not a tuning knob: path of the Chrome/Chromium binary that the game-art authoring tool scripts/gen_world_art.py launches through Playwright to rasterise its atlases; unset means Playwright's bundled browser. Authoring-time only: the server and the test gates never read it.",
-      "owner": "scripts/gen_world_art.py",
-      "status": "documented"
-    },
-    "CHROME_LD_LIBRARY_PATH": {
-      "description": "External tooling location, not a tuning knob: library directories that scripts/gen_world_art.py passes as LD_LIBRARY_PATH only to the $CHROME browser it launches (a browser whose libraries are outside the system path); unset leaves the browser's environment unchanged. Authoring-time only: the server and the test gates never read it.",
-      "owner": "scripts/gen_world_art.py",
-      "status": "documented"
-    },
     "CHROMIUM_EXTRA_LIB_DIRS": {
       "description": "",
       "owner": "",
@@ -86,11 +86,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "COMSPEC": {
-      "description": "External, not a tuning knob: the command interpreter Windows itself sets. The desktop agent runs shell=\"cmd\" commands with it and falls back to cmd.exe when it is unset.",
-      "owner": "lib/desktop_agent/_exec.py",
-      "status": "documented"
     },
     "CONDA_DEFAULT_ENV": {
       "description": "",
@@ -212,6 +207,11 @@
       "owner": "evaluations/edit_file/forced_operation/scripts/run_bench.py",
       "status": "documented"
     },
+    "EXA_API_KEY": {
+      "description": "Optional BYOK API key for the Exa neural search API provider in standalone tofu-search (SearchConfig.exa_api_key, excluded from repr). Inactive when empty; active providers appear as API:exa engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "FALLBACK_MODEL": {
       "description": "Existing fallback model environment override, read through the local configuration adapter in lib/__init__.py; defaults and validation remain owned there.",
       "owner": "lib/__init__.py",
@@ -237,17 +237,27 @@
       "owner": "",
       "status": "legacy"
     },
-    "FEISHU_DEFAULT_PROJECT": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
+    "FAKE_ACP_TRACE": {
+      "description": "Test-only scripted ACP peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_acp.py",
+      "status": "documented"
+    },
+    "FAKE_CODEX_MODE": {
+      "description": "Test-only scripted Codex peer behavior selector (ok|fail); never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_codex.py",
+      "status": "documented"
+    },
+    "FAKE_CODEX_TRACE": {
+      "description": "Test-only scripted Codex peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_codex.py",
+      "status": "documented"
+    },
+    "FAKE_OPENCODE_TRACE": {
+      "description": "Test-only scripted OpenCode ACP peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_opencode_acp.py",
+      "status": "documented"
     },
     "FEISHU_USER_OWNER_MAP": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "FEISHU_WORKSPACE_ROOT": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -307,6 +317,11 @@
       "owner": "",
       "status": "legacy"
     },
+    "GH_TOKEN": {
+      "description": "Optional fallback GitHub personal access token read after GITHUB_TOKEN by tofu-search GitHub API reader (fetch/readers.py) and GitHub code vertical (search/vertical/github.py) to authenticate api.github.com requests and raise rate limits.",
+      "owner": "packages/tofu-search/tofu_search/fetch/readers.py",
+      "status": "documented"
+    },
     "GITHUB_EVENT_NAME": {
       "description": "GitHub Actions-provided event name used by the existing CI qualification selector; schedule, manual and tag events require full qualification. Set by the runner, never by the application; not a product tuning setting.",
       "owner": ".github/scripts/verification_scope.py",
@@ -320,6 +335,11 @@
     "GITHUB_OUTPUT": {
       "description": "GitHub Actions-provided step-output file receiving the existing qualification profile and comparison revision identifiers. Set by the runner, never by the application; contains no repository credential values.",
       "owner": ".github/scripts/verification_scope.py",
+      "status": "documented"
+    },
+    "GITHUB_TOKEN": {
+      "description": "Optional GitHub personal access token read before GH_TOKEN by tofu-search GitHub API reader (fetch/readers.py) and GitHub code vertical (search/vertical/github.py) to authenticate api.github.com requests and raise rate limits.",
+      "owner": "packages/tofu-search/tofu_search/fetch/readers.py",
       "status": "documented"
     },
     "GIT_CONFIG_COUNT": {
@@ -402,11 +422,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "LLM_MCP_SRC": {
-      "description": "External tooling location, not a tuning knob: the src/ directory of an llm-mcp source checkout that the legacy canvas submitter imports for its native platform API. Defaults to the FMG copy /mnt/your-fs (the INS volume is quota-frozen). Evaluation-only: the server never reads it.",
-      "owner": "evaluations/swebench/yourprovider_sandbox/tb21_switch.py",
-      "status": "documented"
-    },
     "LLM_MODEL": {
       "description": "",
       "owner": "",
@@ -432,11 +447,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "MEITUAN_SSO_COOKIE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "MINIMAX_MODEL": {
       "description": "Existing minimax model environment override, read through the local configuration adapter in lib/__init__.py; defaults and validation remain owned there.",
       "owner": "lib/__init__.py",
@@ -452,62 +462,12 @@
       "owner": "",
       "status": "legacy"
     },
-    "MTSSO_AUTH_MODE": {
-      "description": "Existing MTSSO authentication selection: auto (default), official or legacy; other values refuse configuration.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__init__.py",
-      "status": "documented"
-    },
-    "MTSSO_ENV": {
-      "description": "Existing MTSSO environment fallback when no explicit environment is supplied; defaults to PROD and participates in the owner/environment authentication cache key.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__init__.py",
-      "status": "documented"
-    },
-    "MTSSO_LOGIN_REQUESTED_AT_MS": {
-      "description": "Hand-off, not a setting: the owner's last explicit login request (ms since the epoch) for one `python -m tofu_mtsso_auth exec` launch. After an unapproved 大象 approval request, the launch may send one new request only for an owner request newer than it; malformed or absent means no request, and the value never reaches the launched command. The 大象 supervisor sets it from the account's loginRequestedAtMs (bundles/yourprovider/tofu_yourprovider/dx/login.py with_login_request).",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__main__.py",
-      "status": "documented"
-    },
-    "MTSSO_NODE_EXECUTABLE": {
-      "description": "Authoritative Node executable override for the official MTSSO agent bridge; automatic selection is used only without this override. An MCP server's field sets it for that server only; the 大象 launcher always receives TOFU_NODE's verified Node here (bundles/yourprovider/tofu_yourprovider/dx/runtime.py).",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__init__.py",
-      "status": "documented"
-    },
-    "MTSSO_NODE_VERIFIED": {
-      "description": "Hand-off, not a setting: a parent's node_runtime() record (realpath, file identity, version) for MTSSO_NODE_EXECUTABLE. While that file's identity is unchanged the child runs it without probing it again; the 大象 launcher receives it from bundles/yourprovider/tofu_yourprovider/dx/runtime.py.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__init__.py",
-      "status": "documented"
-    },
-    "MTSSO_OFFICIAL_EXECUTABLE": {
-      "description": "Existing executable override for the official MTSSO authentication command.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/__init__.py",
-      "status": "documented"
-    },
-    "MTSSO_SESSION_SDK": {
-      "description": "Existing absolute path to the installed DataFE shared SSO auth module. An explicitly configured missing or relative path is rejected; otherwise discovery uses locally installed CLI locations without network installation.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/session.py",
-      "status": "documented"
-    },
-    "MTSSO_SESSION_TOKEN_FILE": {
-      "description": "Existing absolute path to a shared SSO session file. Relative paths are rejected; when unset, the session owner resolves the existing MLP or LLM CLI token file in the user home.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/session.py",
-      "status": "documented"
-    },
-    "MTSSO_SHARED_SESSION": {
-      "description": "Existing shared SSO selection: value 1 explicitly selects shared authentication even with incomplete configuration. Otherwise local SDK and usable same-identity session evidence govern automatic selection.",
-      "owner": "packages/tofu-mtsso-auth/src/tofu_mtsso_auth/session.py",
-      "status": "documented"
-    },
     "NEUTER": {
       "description": "",
       "owner": "",
       "status": "legacy"
     },
     "NOVITA_API_KEY": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "NO_COLOR": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -727,6 +687,11 @@
       "owner": "",
       "status": "legacy"
     },
+    "SERPER_API_KEY": {
+      "description": "Optional BYOK API key for the Serper (Google SERP) API provider in standalone tofu-search (SearchConfig.serper_api_key, excluded from repr). Inactive when empty; active providers appear as API:serper engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
+      "status": "documented"
+    },
     "SHELL_PREFIX": {
       "description": "",
       "owner": "",
@@ -745,6 +710,11 @@
     "SystemRoot": {
       "description": "External, not a tuning knob: the Windows installation directory the operating system sets. It locates Windows PowerShell (System32\\WindowsPowerShell\\v1.0) when neither pwsh nor powershell is on PATH; unset means C:\\Windows.",
       "owner": "lib/compat/_platform.py",
+      "status": "documented"
+    },
+    "TAVILY_API_KEY": {
+      "description": "Optional BYOK API key for the Tavily search API provider in standalone tofu-search (SearchConfig.tavily_api_key, excluded from repr). Inactive when empty; active providers appear as API:tavily engines governed by free_engines.",
+      "owner": "packages/tofu-search/tofu_search/config.py",
       "status": "documented"
     },
     "TB_NATIVE_PI_RUNTIME": {
@@ -1157,11 +1127,6 @@
       "owner": "benchmarks/native_http_cli.py",
       "status": "documented"
     },
-    "TOFU_BENCHMARK_SAMPLES": {
-      "description": "Native event microbenchmark sample count; default 1000 and fewer than 100 samples are refused by its measurement entry point.",
-      "owner": "benchmarks/native_event/runtime_measure.py",
-      "status": "documented"
-    },
     "TOFU_BILLING_JANITOR": {
       "description": "",
       "owner": "",
@@ -1517,16 +1482,6 @@
       "owner": "lib/project_mod/content_shadow.py",
       "status": "documented"
     },
-    "TOFU_CONTEXT_COMPILER_OUTPUT": {
-      "description": "Destination path for the standalone context compiler benchmark JSON report.",
-      "owner": "benchmarks/context_compiler/measure.py",
-      "status": "documented"
-    },
-    "TOFU_CONTEXT_NATIVE_ENGINE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_CONTROL_RPC_WORKERS": {
       "description": "",
       "owner": "",
@@ -1792,11 +1747,6 @@
       "owner": "lib/tasks_pkg/event_log.py",
       "status": "documented"
     },
-    "TOFU_EVENT_NATIVE_ENGINE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_EVENT_PRUNE_BATCHES": {
       "description": "Existing event prune batches environment override, read through the local configuration adapter in lib/tasks_pkg/event_log.py; defaults and validation remain owned there.",
       "owner": "lib/tasks_pkg/event_log.py",
@@ -1811,11 +1761,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_EXPORT_API_URL": {
-      "description": "Origin of the running application's API from which an internal export reads the current model-routing authority and audited credential reveals. Unset uses http://127.0.0.1:$PORT (default port 15000). Only http(s) on 127.0.0.1, ::1 or localhost is accepted; requests use no proxy and follow no redirect.",
-      "owner": "export_pkg/_live_state.py",
-      "status": "documented"
     },
     "TOFU_EXPORT_SOURCE_REF": {
       "description": "",
@@ -1883,11 +1828,6 @@
       "status": "legacy"
     },
     "TOFU_GH_RELEASE_BASE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_GH_TOKEN": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -2097,11 +2037,6 @@
       "owner": "lib/integration_control.py",
       "status": "documented"
     },
-    "TOFU_INTEGRATION_TEST_CMD": {
-      "description": "Optional integration test command recorded in the application's source Git common-dir (including linked worktrees). Unset uses the repository's default integration verification; TOFU_INTEGRATION_STABLE_TEST_CMD and TOFU_LINEAR_GIT_CHECKPOINT_TEST_CMD fall back to it.",
-      "owner": "lib/git_checkpoint_policy.py",
-      "status": "documented"
-    },
     "TOFU_INTEGRATION_TEST_ROOT": {
       "description": "",
       "owner": "",
@@ -2151,11 +2086,6 @@
       "description": "Existing journal rotate threshold environment override, read through the local configuration adapter in lib/project_mod/journal.py; defaults and validation remain owned there.",
       "owner": "lib/project_mod/journal.py",
       "status": "documented"
-    },
-    "TOFU_JSON_BENCH_CPU": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
     },
     "TOFU_KIMI_PROVIDER_FACE": {
       "description": "",
@@ -2432,21 +2362,6 @@
       "owner": "server_manager.py",
       "status": "documented"
     },
-    "TOFU_MANAGER_FAILURE_WINDOW_SECS": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_INTERVAL": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_MANAGER_MAX_FAILURES": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_MANUAL_RECONCILE_BUDGET_SEC": {
       "description": "",
       "owner": "",
@@ -2661,16 +2576,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_NATIVE_EVENT_LIBRARY": {
-      "description": "Path to the native event benchmark library; the harness also records its content digest.",
-      "owner": "benchmarks/native_event/runtime_measure.py",
-      "status": "documented"
-    },
-    "TOFU_NATIVE_EVENT_OUTPUT": {
-      "description": "Destination path for the native event runtime benchmark JSON report.",
-      "owner": "benchmarks/native_event/runtime_measure.py",
-      "status": "documented"
     },
     "TOFU_NATIVE_EXTRACTION_BINARY": {
       "description": "",
@@ -3222,11 +3127,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_REPOSITORY_INDEX_OUTPUT": {
-      "description": "Destination path for the repository index benchmark JSON report.",
-      "owner": "benchmarks/repository_index/measure.py",
-      "status": "documented"
-    },
     "TOFU_REPO_GRAMMAR_BUNDLE": {
       "description": "Build-only path to an explicit optional native grammar bundle with grammars.json and NOTICES.txt. Must be supplied together with TOFU_REPO_GRAMMAR_MANIFEST_SHA256; packaging verifies declared library sizes and hashes rather than discovering a user cache.",
       "owner": "packages/tofu-repo-kernel/setup.py",
@@ -3442,6 +3342,11 @@
       "owner": "packages/tofu-search/tofu_search/config.py",
       "status": "documented"
     },
+    "TOFU_SEARCH_MARGINALIA_API_KEY": {
+      "description": "Optional personal API key for Marginalia Search JSON API v2 (https://api2.marginalia-search.com/search, API-Key header); falls back to the rate-limited shared public key when unset or blank.",
+      "owner": "packages/tofu-search/tofu_search/search/engines/marginalia.py",
+      "status": "documented"
+    },
     "TOFU_SEARCH_MCP_MAX_CONCURRENCY": {
       "description": "",
       "owner": "",
@@ -3607,11 +3512,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_ENABLE_FAULT_INJECTION": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_STORAGE_FASTPATH": {
       "description": "",
       "owner": "",
@@ -3622,55 +3522,10 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB": {
-      "description": "Existing storage fastpath wal rebase max mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_FAULT_ONCE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_IDLE_TRIM_COOLDOWN_SECONDS": {
-      "description": "Existing storage idle trim cooldown seconds environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_IDLE_TRIM_RSS_MIB": {
-      "description": "Existing storage idle trim rss mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_KEEP_WARM_INTERVAL_SECONDS": {
       "description": "Existing storage keep warm interval seconds environment override, read through the local configuration adapter in lib/storage/warmup.py; defaults and validation remain owned there.",
       "owner": "lib/storage/warmup.py",
       "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_ACCESS": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_LOGICAL_PUBLISH_BATCH": {
-      "description": "Positive cursor page size for durable logical publication, without a fixed count-admission ceiling.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_SEGMENT_MIB": {
-      "description": "Positive logical-shadow segment rotation target in MiB; large records own a segment, and this setting never rejects a record.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_SHADOW": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_LOGICAL_SHADOW_DIR": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
     },
     "TOFU_STORAGE_MIN_FREE_BYTES": {
       "description": "",
@@ -3681,16 +3536,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_STORAGE_PG_READ_POOL": {
-      "description": "Existing storage pg read pool environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_PG_WRITE_POOL": {
-      "description": "Existing storage pg write pool environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
     },
     "TOFU_STORAGE_PROJECT_ROOT": {
       "description": "",
@@ -3715,11 +3560,6 @@
     "TOFU_STORAGE_RECLAIM_PAGES": {
       "description": "Existing storage reclaim pages environment override, read through the local configuration adapter in lib/tasks_pkg/event_log.py; defaults and validation remain owned there.",
       "owner": "lib/tasks_pkg/event_log.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_RECOVERY_COPY_BUDGET_MIB": {
-      "description": "Cataloged process resource budget (MiB); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
-      "owner": "runtime_guards.py",
       "status": "documented"
     },
     "TOFU_STORAGE_RESTART_CRASH_LIMIT": {
@@ -3757,39 +3597,9 @@
       "owner": "lib/storage_authority_sql/native_launch.py",
       "status": "documented"
     },
-    "TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES": {
-      "description": "Existing storage sqlite backup reserve bytes environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_BACKUP_RETENTION": {
-      "description": "Existing storage sqlite backup retention environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS": {
-      "description": "Existing storage sqlite backup temp ttl seconds environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_SQLITE_BACKUP_TIMEOUT_SECONDS": {
       "description": "Cataloged process resource budget (seconds); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
       "owner": "runtime_guards.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_READ_POOL": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_SQLITE_ROLLBACK_RETENTION": {
-      "description": "Existing storage sqlite rollback retention environment override, read through the local configuration adapter in lib/storage_authority_sql/backup_policy.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/backup_policy.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_SQLITE_WRITER_CACHE_MIB": {
-      "description": "Existing storage sqlite writer cache mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
       "status": "documented"
     },
     "TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY": {
@@ -3817,16 +3627,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_TRANSACTION_TIMEOUT_S": {
-      "description": "Existing storage transaction timeout s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB": {
-      "description": "Existing storage turn projection cache mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_WARMUP_BOOT_BUDGET_SECONDS": {
       "description": "Existing storage warmup boot budget seconds environment override, read through the local configuration adapter in lib/storage/warmup.py; defaults and validation remain owned there.",
       "owner": "lib/storage/warmup.py",
@@ -3836,16 +3636,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_STORAGE_WRITER_HARD_KILL_S": {
-      "description": "Existing storage writer hard kill s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_WRITER_STALL_GRACE_S": {
-      "description": "Existing storage writer stall grace s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
     },
     "TOFU_STREAMING_PERF_OUTPUT": {
       "description": "Opt-in output path for raw streaming Markdown DOM performance evidence; the measurement test skips when absent.",
@@ -3883,11 +3673,6 @@
       "status": "legacy"
     },
     "TOFU_SUPERVISOR_PORT": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_SUPERVISOR_PYTHON": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -4025,11 +3810,6 @@
     "TOFU_TEST_IMPACT_ROOT": {
       "description": "Checkout whose files the impact recorder attributes code execution, reads and directory listings to (defaults to the test process working directory). Internal instrumentation, not a product setting.",
       "owner": "lib/project_mod/impact_recorder.py",
-      "status": "documented"
-    },
-    "TOFU_TEST_POSTGRES_DSN": {
-      "description": "Explicit PostgreSQL DSN for optional diagnostic repository integration checks; absent configuration skips that test backend.",
-      "owner": "tests/storage/test_conversation_diagnostic_sql.py",
       "status": "documented"
     },
     "TOFU_TEST_TOFUDB_BIN": {
@@ -4227,16 +4007,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_TURN_SEARCH_BACKFILL_DELAY_S": {
-      "description": "Existing turn search backfill delay s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_TURN_SEARCH_PROJECTION_DIR": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_TURN_STRUCTURAL_RECORD_MS": {
       "description": "",
       "owner": "",
@@ -4357,11 +4127,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "USERNAME": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "VLM_API_KEY": {
       "description": "",
       "owner": "",
@@ -4462,26 +4227,6 @@
       "owner": "tests/evaluations/test_frontier_harness_native.py",
       "status": "documented"
     },
-    "FAULTFS_STATS": {
-      "status": "documented",
-      "owner": "benchmarks/agent_storage/faultfs.c",
-      "description": "Optional path of the shim's shared 4 KiB counter file (barrier counts and time, surviving SIGKILL). Benchmark/test-time only; the server never reads it and it tunes no product behavior."
-    },
-    "FAULTFS_COUNT_IO": {
-      "status": "documented",
-      "owner": "benchmarks/agent_storage/faultfs.c",
-      "description": "\"1\" (with FAULTFS_STATS) makes the shim also count in-scope read/write calls, bytes and time, as read by benchmarks/sqlite_write_pattern.py. Benchmark/test-time only; the server never reads it and it tunes no product behavior."
-    },
-    "FAULTFS_ROOT": {
-      "status": "documented",
-      "owner": "benchmarks/agent_storage/faultfs.c",
-      "description": "Absolute path prefix the LD_PRELOAD fault-injection shim acts on; descriptors outside it are untouched and unset disables injection. Benchmark/test-time only; the server never reads it and it tunes no product behavior."
-    },
-    "TOFU_BENCH_CHECKOUT": {
-      "status": "documented",
-      "owner": "benchmarks/startup_recovery_batch.py",
-      "description": "Tree whose lib the startup-recovery benchmark imports (an exported pre-change tree for the before arm); unset measures this checkout. Benchmark/test-time only; the server never reads it and it tunes no product behavior."
-    },
     "SLIDES_BENCH_MODEL": {
       "status": "documented",
       "owner": "evaluations/slides_bench/llm_bridge.py",
@@ -4557,13 +4302,243 @@
       "owner": "evaluations/terminal_bench/runner.py",
       "description": "External identity, not a tuning knob: the lane name (e.g. EVAL-MATRIX-2) under which the sandbox-857 lease ledger records this runner's VM leases. Read with TOFU_857_LEASES by SandboxLeases.from_env; unset disables ledger admission. Evaluation runner only; the server never reads it."
     },
-    "TB_RELAY_AUTH_TOOLS": {
-      "status": "documented",
-      "owner": "tests/evaluations/test_tb_watch_relay_auth.py",
-      "description": "External tooling location, not a tuning knob: the eval-matrix tools directory (watch_relay_auth.py, adopt_relay_auth.py) the relay-auth adoption spec exercises; it defaults to the lane's tools directory, and pointing it at another copy (e.g. the pre-fix tools) replays the spec against them. Test-only; the server never reads it."
+    "AUDIT_CANARY": {
+      "description": "Audit-only synthetic external canary file path verified as unreadable by the pre-import isolation guards in audit/a28afe12 and audit/tofudb-sync-e2ec9ec; never read by the server.",
+      "owner": "audit/a28afe12/bridge_unknown_probe.py",
+      "status": "documented"
+    },
+    "AUDIT_DEPENDENCIES": {
+      "description": "Audit-only os.pathsep-delimited read-only dependency roots admitted by the pre-import guard in audit/a28afe12; never read by the server.",
+      "owner": "audit/a28afe12/session/sitecustomize.py",
+      "status": "documented"
+    },
+    "AUDIT_SANDBOX": {
+      "description": "Audit-only symlink-free scratch root admitted by the pre-import isolation guard for the audit/tofudb-sync-e2ec9ec probes; never read by the server.",
+      "owner": "audit/tofudb-sync-e2ec9ec/sitecustomize.py",
+      "status": "documented"
+    },
+    "AUDIT_SCRATCH": {
+      "description": "Audit-only scratch directory admitted for reads and writes by the pre-import guard in audit/a28afe12; never read by the server.",
+      "owner": "audit/a28afe12/session/sitecustomize.py",
+      "status": "documented"
+    },
+    "AUDIT_VARIANT": {
+      "description": "Audit-only scenario selector for audit/a28afe12/bridge_unknown_probe.py (e.g. unknown-host); never read by the server.",
+      "owner": "audit/a28afe12/bridge_unknown_probe.py",
+      "status": "documented"
+    },
+    "ISOLATION_CHECKOUT": {
+      "description": "Test-only worktree checkout root enforced by the perf_project_owner isolation guard; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation_guard/sitecustomize.py",
+      "status": "documented"
+    },
+    "ISOLATION_ROOT": {
+      "description": "Test-only scratch isolation root enforced by the perf_project_owner isolation guard; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation_guard/sitecustomize.py",
+      "status": "documented"
+    },
+    "LC_ALL": {
+      "description": "Standard POSIX locale variable verified to equal C.UTF-8 by the offline fault-runner clean-environment check; test-only and not a product tuning knob.",
+      "owner": "tests/perf_project_owner/fault_offline_runner.py",
+      "status": "documented"
+    },
+    "OWNER_EVAL_CANARY": {
+      "description": "Test-only canary file path that tests/perf_project_owner/isolation verifies stays inaccessible under the evaluation isolation guard; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation/sitecustomize.py",
+      "status": "documented"
+    },
+    "OWNER_EVAL_PACKAGES": {
+      "description": "Test-only Python site-packages root admitted read-only by the tests/perf_project_owner/isolation pre-import guard; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation/sitecustomize.py",
+      "status": "documented"
+    },
+    "OWNER_EVAL_REPO": {
+      "description": "Test-only assessment repository checkout path enforced by tests/perf_project_owner/isolation; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation/bootstrap.py",
+      "status": "documented"
+    },
+    "OWNER_EVAL_ROOT": {
+      "description": "Test-only scratch root directory enforced by tests/perf_project_owner/isolation for HOME, TMPDIR, and loopback port registry isolation; never read by the server.",
+      "owner": "tests/perf_project_owner/isolation/bootstrap.py",
+      "status": "documented"
+    },
+    "PROBE_CANARY": {
+      "description": "Audit-only external canary file path used by audit/ca3bb2-contract-probe.py to verify isolation-guard read denial; never read by the server.",
+      "owner": "audit/ca3bb2-contract-probe.py",
+      "status": "documented"
+    },
+    "PROBE_SCRATCH": {
+      "description": "Audit-only scratch directory enforced as the working directory and writable root by the audit/ca3bb2-* probe scripts; never read by the server.",
+      "owner": "audit/ca3bb2-contract-guard.py",
+      "status": "documented"
+    },
+    "PROBE_SOURCE": {
+      "description": "Audit-only source checkout path inside PROBE_SCRATCH read by the audit/ca3bb2-* contract probes; never read by the server.",
+      "owner": "audit/ca3bb2-contract-guard.py",
+      "status": "documented"
+    },
+    "RUSTUP_HOME": {
+      "description": "External Rustup toolchain location, not a tuning knob: overrides the rustup home directory inspected by scripts/cargo_footprint.py when reporting Rust cache disk usage; defaults to CARGO_HOME's sibling .rustup.",
+      "owner": "scripts/cargo_footprint.py",
+      "status": "documented"
+    },
+    "SCCACHE_DIR": {
+      "description": "External sccache directory, not a tuning knob: optional sccache cache path included in scripts/cargo_footprint.py disk-usage reporting when set.",
+      "owner": "scripts/cargo_footprint.py",
+      "status": "documented"
+    },
+    "SCRATCH": {
+      "description": "Test-only scratch root verified by tests/perf_project_owner/fault_offline_runner.py and fault_guard_selftest.py to contain HOME, TMPDIR, XDG_*, TOFU_DATA_DIR, and TOFU_PROJECT_PATH; never read by the server.",
+      "owner": "tests/perf_project_owner/fault_offline_runner.py",
+      "status": "documented"
+    },
+    "TESSDATA_PREFIX": {
+      "description": "External Tesseract OCR language-data directory reported verbatim in OCR runtime diagnostics (empty string when unset); not a Tofu tuning knob.",
+      "owner": "lib/pdf_parser/ocr_geometry.py",
+      "status": "documented"
+    },
+    "TOFU_AGENT_RUNTIME_BIN": {
+      "description": "Explicit executable path override for the compiled Rust tofu-agent-runtime binary; fails closed if set to a non-executable path, otherwise resolves from repository build locations.",
+      "owner": "lib/tasks_pkg/external_runtime_bridge.py",
+      "status": "documented"
+    },
+    "TOFU_AUDIT_ALLOWED_ROOTS": {
+      "description": "Audit-only os.pathsep-delimited writable archive/scratch roots admitted by the audit/project_owner_review pre-import guard; never read by the server.",
+      "owner": "audit/project_owner_review/guard/sitecustomize.py",
+      "status": "documented"
+    },
+    "TOFU_AUDIT_ARCHIVES": {
+      "description": "Audit-only directory containing archived base/candidate source trees for audit/project_owner_review/benchmark.py; never read by the server.",
+      "owner": "audit/project_owner_review/benchmark.py",
+      "status": "documented"
+    },
+    "TOFU_AUDIT_READ_DENY": {
+      "description": "Audit-only os.pathsep-delimited host roots denied for reading by the audit/project_owner_review pre-import guard; never read by the server.",
+      "owner": "audit/project_owner_review/guard/sitecustomize.py",
+      "status": "documented"
+    },
+    "TOFU_AUDIT_REPRODUCERS": {
+      "description": "Audit-only opt-in switch (set to 1) enabling isolated reproducer and bit-flip probes in audit/project_owner_review; never read by the server.",
+      "owner": "audit/project_owner_review/correctness.py",
+      "status": "documented"
+    },
+    "TOFU_BUILD_REVISION": {
+      "description": "Explicit Git build-revision override for source snapshots built without .git metadata; used only when no bundled BUILD_REVISION marker is present, before falling back to git rev-parse HEAD.",
+      "owner": "lib/runtime/build_identity.py",
+      "status": "documented"
+    },
+    "TOFU_COMMAND_RECEIPT_PRUNE_INTERVAL": {
+      "description": "Retention-pruning cadence in seconds for expired command-receipt rows in lib/tasks_pkg/event_log.py (default 300s, floor 30s).",
+      "owner": "lib/tasks_pkg/event_log.py",
+      "status": "documented"
+    },
+    "TOFU_COMMAND_RECEIPT_PRUNE_MAX_ROWS": {
+      "description": "Maximum expired command-receipt rows deleted per pruning pass in lib/tasks_pkg/event_log.py (default 512, bounded 16..20000).",
+      "owner": "lib/tasks_pkg/event_log.py",
+      "status": "documented"
+    },
+    "TOFU_CONV_ID": {
+      "description": "Conversation ID context propagated into git landing commit trailers when no explicit lane owner conversation is supplied; runtime hand-off, not a tuning knob.",
+      "owner": "lib/project_mod/branch_landing.py",
+      "status": "documented"
+    },
+    "TOFU_CORE_RS_BIN": {
+      "description": "Test-only path to an explicitly built tofu-core-rs binary for CLI parity integration tests; tests skip when unset.",
+      "owner": "tests/llm/test_core_rs_parity_integration.py",
+      "status": "documented"
+    },
+    "TOFU_E2E_PYTHON": {
+      "description": "Test-only Python interpreter path used by tests/server/rust_manager_parity/isolated_instance.py when launching the isolated test instance; defaults to <checkout>/.venv/bin/python3.",
+      "owner": "tests/server/rust_manager_parity/isolated_instance.py",
+      "status": "documented"
+    },
+    "TOFU_FAULT_SECCOMP": {
+      "description": "Test-only marker set to 1 by fault_offline_runner.py after installing the offline seccomp network filter and asserted by fault_guard_selftest.py; never read by the server.",
+      "owner": "tests/perf_project_owner/fault_offline_runner.py",
+      "status": "documented"
+    },
+    "TOFU_FIRST_PAINT_OUTPUT": {
+      "description": "Test-only optional output directory for cold-start first-paint browser timing diagnostics; does not alter test assertions.",
+      "owner": "tests/visual/test_visual_first_paint.py",
+      "status": "documented"
+    },
+    "TOFU_LAND_BIN": {
+      "description": "Explicit executable path override for the compiled Rust tofu-land Green Spine binary; checked before repository build locations.",
+      "owner": "lib/project_mod/green_spine.py",
+      "status": "documented"
+    },
+    "TOFU_LOAD_RECOVERY_OUTPUT": {
+      "description": "Test-only optional output directory for conversation load-recovery browser timing diagnostics; does not alter test assertions.",
+      "owner": "tests/visual/test_visual_conversation_load_recovery.py",
+      "status": "documented"
+    },
+    "TOFU_MANAGER_BINARY": {
+      "description": "Test-only path override for the compiled Rust tofu-manager binary exercised by rust_manager_parity tests; defaults to <repo>/target/debug/tofu-manager and skips when absent.",
+      "owner": "tests/server/rust_manager_parity/conftest.py",
+      "status": "documented"
+    },
+    "TOFU_MCP_OWNER_ID": {
+      "description": "Runtime identity hand-off verifying that the local Antigravity MCP server is launched for the private single-user Tofu owner (tofu:<PERSONAL_USER_ID>); fails closed otherwise.",
+      "owner": "lib/mcp/antigravity_local.py",
+      "status": "documented"
+    },
+    "TOFU_MISANS_FIXTURE": {
+      "description": "Test-only directory containing pre-provisioned MiSans font files (keyed by sha256) for offline font-cache tests; fails closed when unset and no explicit fixture path is passed.",
+      "owner": "tests/support/misans_fixture.py",
+      "status": "documented"
+    },
+    "TOFU_PORTABILITY_ENDPOINT": {
+      "description": "Evaluation-only base HTTP endpoint URL for the portability benchmark harness (default http://127.0.0.1:15000); never read by the server.",
+      "owner": "evaluations/portability/models.py",
+      "status": "documented"
+    },
+    "TOFU_REMOTE_BINARY_SHA256": {
+      "description": "Test-only expected SHA-256 digest checked against running native binaries (/proc/<pid>/exe or loopback client) during differential and native-account verification; unset skips the digest check where optional.",
+      "owner": "tests/tofudb/test_tofudb_differential.py",
+      "status": "documented"
+    },
+    "TOFU_STORAGE_CLIENT_DIFF_BIN": {
+      "description": "Test-only path override for the compiled Rust tofu-storage-client-diff differential driver; when unset, tests build packages/tofu-storage-client via Cargo.",
+      "owner": "tests/support/tofudb_binary.py",
+      "status": "documented"
+    },
+    "TOFU_STORAGE_POLICY_BIN": {
+      "description": "Test-only path override for the compiled Rust storage-client policy example binary; when unset, tests build it via Cargo.",
+      "owner": "tests/support/storage_policy_binary.py",
+      "status": "documented"
+    },
+    "TOFU_TEST_DBUS_DAEMON": {
+      "description": "Test-only executable path override for dbus-daemon used by tests/desktop/test_rust_node_tray.py; falls back to PATH and skips when absent.",
+      "owner": "tests/desktop/test_rust_node_tray.py",
+      "status": "documented"
+    },
+    "TOFU_TEST_GDBUS": {
+      "description": "Test-only executable path override for gdbus used by tests/desktop/test_rust_node_tray.py; falls back to PATH and skips when absent.",
+      "owner": "tests/desktop/test_rust_node_tray.py",
+      "status": "documented"
+    },
+    "TOFU_TEST_SQL_AUTHORITY_BIN": {
+      "description": "Test-only path to an explicitly built Rust SQL authority binary exercised by differential, release-load, and semantic-authority tests; tests never implicitly compile it.",
+      "owner": "tests/storage_authority_sql/test_rust_sql_authority_differential.py",
+      "status": "documented"
+    },
+    "TOFU_TEST_XVFB": {
+      "description": "Test-only executable path override for Xvfb used by tests/desktop/test_rust_node_gui.py; falls back to PATH and skips when absent.",
+      "owner": "tests/desktop/test_rust_node_gui.py",
+      "status": "documented"
+    },
+    "TOFU_TEX_ROOT": {
+      "description": "Test-only TeX Live toolchain root directory used by tests/desktop/test_rust_node_paper.py; falls back to ~/.cache/tofu-test-tools/tinytex/.TinyTeX and skips real-engine tests when absent.",
+      "owner": "tests/desktop/test_rust_node_paper.py",
+      "status": "documented"
+    },
+    "TOFU_USER_ID": {
+      "description": "Numeric owner user ID context propagated into git landing commit trailers when no explicit lane owner user ID is supplied; runtime hand-off, not a tuning knob.",
+      "owner": "lib/project_mod/branch_landing.py",
+      "status": "documented"
     }
   },
-  "legacy_count": 578,
+  "legacy_count": 558,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

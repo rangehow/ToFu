@@ -1,16 +1,188 @@
 //! Search-index runtime: capacity admission, deferred open, read-your-writes
 //! coverage and shared GC ports.
 //! The index remains disposable; its errors never select another source authority.
-use crate::authority::AuthorityDatabase;
+use crate::authority::{AuthorityDatabase, CachedQueryResult, PublishedQueryView};
 use crate::authority_gc_online::{OnlineGarbageCollectionHandle, OnlineGcDatabase};
 use crate::turn_search_projection::{
-    ConversationSearchHit, ConversationSearchPage, ConversationSearchRequest,
-    OpenTurnSearchProjection, ScopeDiff, ScopeItem, ScopeItemKey,
+    ConversationSearchHit, ConversationSearchPage, ConversationSearchPageWithCoverage,
+    ConversationSearchRequest, OpenTurnSearchProjection, ScopeDiff, ScopeItem, ScopeItemKey,
 };
 use crate::vfs::{RealVfs, Vfs};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+#[derive(Default)]
+struct PublishedSearchSlot {
+    view: Option<PublishedQueryView>,
+    admission_source: Option<uuid::Uuid>,
+    admitted_owners: BTreeSet<(u64, u64)>,
+    search_invalidations: Option<Arc<crate::search_dirty::SearchInvalidations>>,
+}
+
+impl PublishedSearchSlot {
+    fn owner_admitted(&self, tenant_id: u64, owner_id: u64) -> bool {
+        self.admission_source.is_none() || self.admitted_owners.contains(&(tenant_id, owner_id))
+    }
+
+    fn pending_indexing(&self, tenant_id: u64, owner_id: u64) -> bool {
+        self.search_invalidations
+            .as_ref()
+            .is_some_and(|invalidations| invalidations.pending(tenant_id, owner_id))
+    }
+}
+
+/// Concurrent published read view and exact snapshot-certified result cache for
+/// `TurnSearchProjection`. Reuses `PublishedQueryView` (`PublishedEntityReads`)
+/// and `QueryResultCache` so searches never block each other or contend on the
+/// projection mutex once an owner is admitted. Any commit to the projection
+/// advances its `EntitySnapshot`, and any pending authority write sets
+/// `SearchInvalidations::pending`, immediately bypassing cached `"ready"` pages.
+pub(crate) struct PublishedSearchView {
+    slot: RwLock<PublishedSearchSlot>,
+    results: crate::query_result_cache::QueryResultCache,
+}
+
+impl PublishedSearchView {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slot: RwLock::new(PublishedSearchSlot::default()),
+            results: crate::query_result_cache::QueryResultCache::new(capacity),
+        }
+    }
+
+    pub(crate) fn configure_cache_capacity(&self, capacity: usize) {
+        self.results.configure(capacity);
+    }
+
+    fn set_opened(
+        &self,
+        view: Option<PublishedQueryView>,
+        admission_source: Option<uuid::Uuid>,
+        admitted_owners: BTreeSet<(u64, u64)>,
+        search_invalidations: Option<Arc<crate::search_dirty::SearchInvalidations>>,
+    ) {
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        slot.view = view;
+        slot.admission_source = admission_source;
+        slot.admitted_owners = admitted_owners;
+        slot.search_invalidations = search_invalidations;
+    }
+
+    fn sync_admission(
+        &self,
+        admission_source: Option<uuid::Uuid>,
+        admitted_owners: BTreeSet<(u64, u64)>,
+    ) {
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        slot.admission_source = admission_source;
+        slot.admitted_owners = admitted_owners;
+    }
+
+    fn set_invalidations(
+        &self,
+        search_invalidations: Option<Arc<crate::search_dirty::SearchInvalidations>>,
+    ) {
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        slot.search_invalidations = search_invalidations;
+    }
+
+    fn clear_view(&self) {
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        slot.view = None;
+    }
+
+    pub(crate) fn try_cached(
+        &self,
+        key: crate::query_result_cache::Lookup<'_>,
+    ) -> Option<CachedQueryResult> {
+        let tenant_id = key.tenant_id?;
+        let slot = self.slot.try_read().ok()?;
+        let view = slot.view.as_ref()?;
+        if !slot.owner_admitted(tenant_id, key.owner_id)
+            || slot.pending_indexing(tenant_id, key.owner_id)
+        {
+            return None;
+        }
+        let (stored, response) = self.results.candidate(key)?;
+        if !view.is_healthy_current_snapshot(stored) {
+            return None;
+        }
+        Some(CachedQueryResult::from_response(response))
+    }
+
+    pub(crate) fn try_with_cache_only<T>(
+        &self,
+        tenant_id: u64,
+        owner_id: u64,
+        f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase, bool) -> Option<T>,
+    ) -> Option<T> {
+        let slot = self.slot.try_read().ok()?;
+        let view = slot.view.as_ref()?;
+        if !slot.owner_admitted(tenant_id, owner_id) {
+            return None;
+        }
+        let pending = slot.pending_indexing(tenant_id, owner_id);
+        view.try_with_cache_only(|snapshot, replica| f(snapshot, replica, pending))
+    }
+
+    pub(crate) fn try_build_replica(
+        &self,
+        tenant_id: u64,
+        owner_id: u64,
+    ) -> Option<io::Result<(AuthorityDatabase, bool)>> {
+        let slot = self.slot.try_read().ok()?;
+        let view = slot.view.as_ref()?;
+        if !slot.owner_admitted(tenant_id, owner_id) {
+            return None;
+        }
+        let pending = slot.pending_indexing(tenant_id, owner_id);
+        view.try_build()
+            .map(|result| result.map(|replica| (replica, pending)))
+    }
+
+    pub(crate) fn remember(
+        &self,
+        request: &crate::protocol::Request,
+        snapshot: crate::entity::EntitySnapshot,
+        response_bytes: &[u8],
+        pending_before: bool,
+    ) {
+        if request.command_id.is_some() || pending_before {
+            return;
+        }
+        let Some(tenant_id) = request.tenant_id else {
+            return;
+        };
+        let Ok(slot) = self.slot.try_read() else {
+            return;
+        };
+        if !slot.owner_admitted(tenant_id, request.owner_id)
+            || slot.pending_indexing(tenant_id, request.owner_id)
+        {
+            return;
+        }
+        let Some(view) = slot.view.as_ref() else {
+            return;
+        };
+        if view.is_healthy_current_snapshot(snapshot) {
+            let admission = crate::query_result_cache::Admission::RepeatedSnapshot;
+            self.results.insert(
+                request.into(),
+                snapshot,
+                response_bytes.len(),
+                admission,
+                || {
+                    Some(crate::transaction_ir::IrResponse::from_snapshot_cache(
+                        response_bytes.to_vec(),
+                        admission,
+                    ))
+                },
+            );
+        }
+    }
+}
 
 /// One history retirement slice of the search index and the longer of its
 /// two holds of the index mutex.
@@ -30,16 +202,55 @@ pub struct TurnSearchProjection {
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     opening: bool,
     search_invalidations: Option<Arc<crate::search_dirty::SearchInvalidations>>,
+    published: Arc<PublishedSearchView>,
+}
+
+impl Drop for TurnSearchProjection {
+    fn drop(&mut self) {
+        self.published.clear_view();
+    }
 }
 
 impl TurnSearchProjection {
+    pub(crate) fn published_view(&self) -> Arc<PublishedSearchView> {
+        Arc::clone(&self.published)
+    }
+
+    fn publish_opened_view(&mut self) {
+        let view = self
+            .opened
+            .as_mut()
+            .and_then(|opened| opened.database.enable_published_queries().ok());
+        let (admission_source, admitted_owners) = self
+            .opened
+            .as_ref()
+            .map(OpenTurnSearchProjection::admission_snapshot)
+            .unwrap_or((self.source, BTreeSet::new()));
+        self.published.set_opened(
+            view,
+            admission_source,
+            admitted_owners,
+            self.search_invalidations.clone(),
+        );
+    }
+
+    fn sync_published_admission(&self) {
+        let (admission_source, admitted_owners) = self
+            .opened
+            .as_ref()
+            .map(OpenTurnSearchProjection::admission_snapshot)
+            .unwrap_or((self.source, BTreeSet::new()));
+        self.published
+            .sync_admission(admission_source, admitted_owners);
+    }
+
     fn from_opened(
         opened: OpenTurnSearchProjection,
         directory: &Path,
         vfs: Arc<dyn Vfs>,
         maximum_logical_bytes_per_owner: u64,
     ) -> Self {
-        Self {
+        let mut runtime = Self {
             opened: Some(opened),
             directory: directory.to_path_buf(),
             vfs,
@@ -50,7 +261,10 @@ impl TurnSearchProjection {
             stop: None,
             opening: false,
             search_invalidations: None,
-        }
+            published: Arc::new(PublishedSearchView::new(0)),
+        };
+        runtime.publish_opened_view();
+        runtime
     }
     pub fn initialize(directory: &Path, maximum_logical_bytes_per_owner: u64) -> io::Result<Self> {
         crate::search_volume::require_capacity(&RealVfs, directory)?;
@@ -161,7 +375,9 @@ impl TurnSearchProjection {
             stop: None,
             opening: false,
             search_invalidations: None,
+            published: Arc::new(PublishedSearchView::new(0)),
         };
+        runtime.sync_published_admission();
         Ok(runtime)
     }
     fn ensure_open(&mut self) -> io::Result<()> {
@@ -236,6 +452,7 @@ impl TurnSearchProjection {
                 .set_online_garbage_collection(handle.clone());
         }
         self.opened = Some(opened);
+        self.publish_opened_view();
         Ok(())
     }
     /// Open on the existing maintenance worker without retaining the query/GC
@@ -267,6 +484,7 @@ impl TurnSearchProjection {
                 stop: index.stop.clone(),
                 opening: false,
                 search_invalidations: None,
+                published: Arc::new(PublishedSearchView::new(0)),
             }
         };
         let result = crate::engine_log::lifecycle_step(
@@ -292,6 +510,7 @@ impl TurnSearchProjection {
             candidate.install_stop(stop);
         }
         index.opened = candidate.opened.take();
+        index.publish_opened_view();
         Ok(())
     }
     /// One automatic history retirement slice on the opened index, the same
@@ -356,7 +575,8 @@ impl TurnSearchProjection {
         &mut self,
         invalidations: Arc<crate::search_dirty::SearchInvalidations>,
     ) {
-        self.search_invalidations = Some(invalidations);
+        self.search_invalidations = Some(Arc::clone(&invalidations));
+        self.published.set_invalidations(Some(invalidations));
     }
     pub(crate) fn search_invalidations(
         &self,
@@ -421,6 +641,7 @@ impl TurnSearchProjection {
         if let Some(opened) = self.opened.as_mut() {
             opened.require_source_admission(source);
         }
+        self.sync_published_admission();
     }
     pub(crate) fn owner_admitted(&self, tenant: u64, owner: u64) -> bool {
         self.opened
@@ -434,8 +655,19 @@ impl TurnSearchProjection {
         }
     }
 
+    pub(crate) fn set_wal_durability(
+        &mut self,
+        durability: crate::wal::WalDurability,
+    ) -> io::Result<()> {
+        match self.opened.as_mut() {
+            Some(opened) => opened.set_wal_durability(durability),
+            None => Ok(()),
+        }
+    }
+
     /// Coverage is READY only after the worker consumed every invalidation
     /// committed for this owner before the query.
+    #[cfg(test)]
     pub(crate) fn owner_indexing(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         Ok(self.opened()?.owner_indexing(tenant, owner)?
             || self
@@ -449,8 +681,11 @@ impl TurnSearchProjection {
         owner: u64,
         indexing: bool,
     ) -> io::Result<()> {
-        self.writable()?.set_owner_indexing(tenant, owner, indexing)
+        let result = self.writable()?.set_owner_indexing(tenant, owner, indexing);
+        self.sync_published_admission();
+        result
     }
+    #[cfg(test)]
     pub(crate) fn source_incomplete(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         self.opened()?.source_incomplete(tenant, owner)
     }
@@ -470,8 +705,11 @@ impl TurnSearchProjection {
         source: uuid::Uuid,
         authority_activation: Option<uuid::Uuid>,
     ) -> io::Result<(uuid::Uuid, bool)> {
-        self.writable()?
-            .prepare_owner(tenant, owner, source, authority_activation)
+        let result =
+            self.writable()?
+                .prepare_owner(tenant, owner, source, authority_activation);
+        self.sync_published_admission();
+        result
     }
     #[cfg(test)]
     pub(crate) fn gram_index_state_for_test(
@@ -610,6 +848,25 @@ impl TurnSearchProjection {
     ) -> io::Result<ConversationSearchPage> {
         self.readable(request)?
             .search_page_until(request, cursor, deadline_elapsed)
+    }
+    pub(crate) fn search_page_with_coverage_until(
+        &self,
+        request: &ConversationSearchRequest,
+        cursor: Option<&str>,
+        include_coverage: bool,
+        deadline_elapsed: impl FnMut() -> bool,
+    ) -> io::Result<(ConversationSearchPageWithCoverage, bool)> {
+        let pending = self
+            .search_invalidations
+            .as_ref()
+            .is_some_and(|inv| inv.pending(request.tenant_id, request.owner_user_id));
+        let result = self.readable(request)?.search_page_with_coverage_until(
+            request,
+            cursor,
+            include_coverage,
+            deadline_elapsed,
+        )?;
+        Ok((result, pending))
     }
 }
 
@@ -1305,5 +1562,61 @@ mod tests {
         assert_eq!(observer.metrics().total_reclaimed_blocks, 1);
         assert!(observer.require_healthy().is_err());
         assert_eq!(index.lock().unwrap().search(&request()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn published_search_view_caches_exact_snapshot_and_invalidates_on_dirty_or_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = TurnSearchProjection::initialize(dir.path(), 1 << 24).unwrap();
+        let invalidations = Arc::new(crate::search_dirty::SearchInvalidations::new(
+            [(7, 11)],
+            |_| {},
+        ));
+        index.install_search_invalidations(Arc::clone(&invalidations));
+        publish(&mut index, "c1");
+
+        let published = index.published_view();
+        published.configure_cache_capacity(1 << 20);
+        let req = crate::protocol::Request {
+            correlation_id: [1; 16],
+            deadline_unix_ms: u64::MAX,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
+            operation: "conversation.search".into(),
+            payload: br#"{"user_id":11,"query":"searchable","limit":10,"page":true}"#.to_vec(),
+        };
+
+        // First two observations traverse probation + populate the cache on the exact snapshot.
+        let (snapshot, pending) = published
+            .try_with_cache_only(7, 11, |snap, _replica, pending| Some((snap, pending)))
+            .expect("published cache-only view should be ready");
+        assert!(!pending);
+        let answer = br#"{"coverage":"ready","coverage_reasons":[],"incomplete":false,"items":[{"id":"c1"}],"next_cursor":null}"#;
+        published.remember(&req, snapshot, answer, false);
+        assert!(published.try_cached((&req).into()).is_none());
+        published.remember(&req, snapshot, answer, false);
+        let hit = published
+            .try_cached((&req).into())
+            .expect("second observation should admit into exact snapshot cache");
+        assert_eq!(hit.payload_bytes(), answer);
+
+        // An authority write immediately marks the owner pending -> cache bypassed immediately.
+        invalidations.note_commit(7, 11);
+        assert!(published.try_cached((&req).into()).is_none());
+        let observed = invalidations.committed(7, 11).unwrap();
+
+        // Committing a new conversation into the projection advances EntitySnapshot -> old cache entry cannot hit even after consumption.
+        publish(&mut index, "c2");
+        invalidations.mark_consumed(7, 11, observed);
+        assert!(published.try_cached((&req).into()).is_none());
+
+        // Dropping the projection clears the published view.
+        drop(index);
+        assert!(published.try_cached((&req).into()).is_none());
+        assert!(published
+            .try_with_cache_only(7, 11, |_, _, _| Some(()))
+            .is_none());
     }
 }

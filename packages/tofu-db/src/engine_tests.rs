@@ -187,7 +187,11 @@
     fn full_catalog_merge_uses_smallest_source_without_global_block_lookup() {
         let (vfs, mut engine) = initialized_simulated_engine();
         let store = engine.blocks.payload_segment_store().unwrap();
-        let large_bytes = vec![7; 64 * 1024];
+        let mut large_bytes = vec![0_u8; 64 * 1024];
+        blake3::Hasher::new()
+            .update(b"full_catalog_merge_large_segment")
+            .finalize_xof()
+            .fill(&mut large_bytes);
         let large_id = BlockId::for_payload(&large_bytes);
         let large = store.create(Uuid::new_v4(), vec![large_id],
             |_| Ok(large_bytes.clone())).unwrap();
@@ -3183,11 +3187,11 @@
             .iter()
             .filter(|operation| matches!(operation, Operation::Read))
             .count();
-        // Carried-first replay touches only LOCK/CONTROL/active.wal: the file
-        // operation count of a reopen must never scale with the number of
-        // WAL-carried block references (one open+read each on the old path).
+        // Carried-first replay touches only LOCK/CONTROL/store-format.v1/active.wal:
+        // the file operation count of a reopen must never scale with the number
+        // of WAL-carried block references (one open+read each on the old path).
         assert!(
-            opens <= 4 && reads <= 4,
+            opens <= 5 && reads <= 4,
             "reopen probed loose files: opens={opens} reads={reads}"
         );
         for (payload, block_id) in payloads.iter().zip(block_ids.iter()) {
@@ -4034,7 +4038,17 @@
         vfs.crash().unwrap();
         vfs.arm_fault(None).unwrap();
         let mut reopened = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        assert!(!vfs.trace().unwrap().contains(&Operation::ReadDirectory));
+        // The open-time block-format guard lists `blocks/` and its shards; WAL
+        // retirement must still resolve its exact predecessor without scanning
+        // the data root for generations.
+        assert!(
+            !vfs
+                .directory_reads()
+                .unwrap()
+                .iter()
+                .any(|path| path == Path::new("/data")),
+            "reopen scanned the data root instead of resolving the exact predecessor"
+        );
         assert_eq!(reopened.state.durable_sequence, 2);
         assert_eq!(reopened.read_block(id).unwrap(), b"retained-payload");
         // Reopen reconstructs exactly the last predecessor without scanning.

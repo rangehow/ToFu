@@ -4,7 +4,6 @@ Extracted from tools.py for modularity. Re-exported via tools.py for backward co
 """
 
 import base64
-import fnmatch
 import os
 import re
 import shutil
@@ -27,12 +26,11 @@ from lib.project_mod.config import (
     _state as _project_state,
 )
 from lib.project_mod.scanner import (
-    _estimate_lines,
     _fmt_size,
     _safe_path,
 )
 from lib.project_mod.grep_engine import SearchRequest, run_search
-from lib.project_mod import glob_match, grep_timeout_circuit, tree_index
+from lib.project_mod import _rust_bridge, glob_match, grep_timeout_circuit, tree_index
 from lib.tools.execution_timing import timing_phase
 
 logger = get_logger(__name__)
@@ -150,64 +148,18 @@ def _scan_directory_entries(target, *, show_hidden=False,
                             include_directory_stat=False,
                             respect_project_ignores=True,
                             include_non_regular=False):
-    """Return a bounded, sorted directory snapshot.
-
-    The limits bound both hostile/FUSE directories and response growth. The
-    scan still reports truncation instead of presenting a partial list as
-    complete. Symlinks and special files are skipped because this backend is a
-    project navigator, not an authority-expanding replacement for arbitrary
-    GNU ``ls`` shapes. ``run_command`` can disable project-ignore filtering
-    and retain non-regular entries for its shell-compatible listing view.
-    """
-    rows = []
-    scanned = 0
-    truncated = False
-    with os.scandir(target) as iterator:
-        for entry in iterator:
-            if scanned >= _LIST_DIR_SCAN_LIMIT:
-                truncated = True
-                break
-            scanned += 1
-            name = entry.name
-            if not show_hidden and name.startswith('.'):
-                continue
-            try:
-                is_symlink = entry.is_symlink()
-                is_dir = entry.is_dir(follow_symlinks=False)
-                is_file = entry.is_file(follow_symlinks=False)
-            except OSError:
-                logger.debug('[Tools] list_dir type check failed for %s', name)
-                continue
-            if respect_project_ignores and is_dir and name in IGNORE_DIRS:
-                continue
-            if not is_dir and not is_file and not include_non_regular:
-                continue
-            size = None
-            modified = None
-            if is_file or include_directory_stat or include_non_regular:
-                try:
-                    stat_result = entry.stat(follow_symlinks=False)
-                    size = None if is_dir else stat_result.st_size
-                    modified = stat_result.st_mtime
-                except OSError:
-                    logger.debug('[Tools] list_dir stat failed for %s', name)
-                    if is_file:
-                        continue
-            rows.append({
-                'name': name,
-                'path': entry.path,
-                'is_dir': is_dir,
-                'is_file': is_file,
-                'is_symlink': is_symlink,
-                'size': size,
-                'modified': modified,
-            })
-    rows.sort(key=lambda row: (not row['is_dir'], row['name'].lower(),
-                               row['name']))
-    if len(rows) > _LIST_DIR_ENTRY_LIMIT:
-        rows = rows[:_LIST_DIR_ENTRY_LIMIT]
-        truncated = True
-    return rows, truncated, scanned
+    """Return a bounded, sorted directory snapshot (Rust engine)."""
+    try:
+        rows, truncated, scanned = _rust_bridge.call('read_scan_dir_entries', {
+            'target': target, 'show_hidden': bool(show_hidden),
+            'include_directory_stat': bool(include_directory_stat),
+            'respect_project_ignores': bool(respect_project_ignores),
+            'include_non_regular': bool(include_non_regular), 'ignore_dirs': list(IGNORE_DIRS),
+            'scan_limit': _LIST_DIR_SCAN_LIMIT, 'entry_limit': _LIST_DIR_ENTRY_LIMIT,
+        })
+    except RuntimeError as exc:
+        raise OSError(str(exc)) from exc
+    return rows, bool(truncated), int(scanned)
 
 
 def tool_list_dir(base, rel_path='.', *, show_hidden=False,
@@ -230,99 +182,35 @@ def tool_list_dir(base, rel_path='.', *, show_hidden=False,
         logger.debug('[Tools] list_dir unable to scan %s', rel_path,
                      exc_info=True)
         return f'Unable to list directory: {rel_path}'
-    dirs_out, files_out = [], []
-    output_chars = 0
-    for entry in entries:
-        name = entry['name']
-        if entry['is_dir']:
-            # NOTE: the per-subdir child count was dropped — it cost one
-            # nested os.scandir per subdir per call (O(subdirs) FUSE
-            # readdirs). The tree_index indexes files only, so listing into a
-            # subdir remains the bounded way to inspect it.
-            rendered = f'  {name}/'
-            dirs_out.append(rendered)
-        elif entry['is_file']:
-            sz = int(entry['size'] or 0)
-            ext = os.path.splitext(name)[1].lower()
-            if ext not in BINARY_EXTENSIONS and sz > 0:
-                lc = _estimate_lines(sz, ext)
-                rendered = f'  {name} ({lc}L, {_fmt_size(sz)})'
-            else:
-                rendered = f'  {name} ({_fmt_size(sz)})'
-            files_out.append(rendered)
-        else:
-            kind = 'symlink' if entry['is_symlink'] else 'special'
-            rendered = f'  {name} [{kind}]'
-            files_out.append(rendered)
-        output_chars += len(rendered) + 1
-        if output_chars >= _LIST_DIR_OUTPUT_CHAR_LIMIT:
-            if entry['is_dir']:
-                dirs_out.pop()
-            else:
-                files_out.pop()
-            truncated = True
-            break
-    result = f'Directory: {rel_path or "."}\n\n'
-    if dirs_out:
-        result += 'Directories:\n' + '\n'.join(dirs_out) + '\n\n'
-    if files_out:
-        result += 'Files:\n' + '\n'.join(files_out)
-    if not dirs_out and not files_out:
-        result += '(empty or all files ignored)'
-    if truncated:
-        result += (f'\n\n… [listing truncated: scanned at most {scanned} '
-                   f'entries; returned {len(dirs_out) + len(files_out)}. '
-                   'Use a narrower relative path.]')
-    # ── Project Summary when listing root ──
-    if not shell_compatible and rel_path in ('.', '', None) and target == base:
+    summary = None
+    is_root = rel_path in ('.', '', None) and target == base
+    if not shell_compatible and is_root:
         try:
-            fc = _project_state.get('fileCount', 0)
-            dc = _project_state.get('dirCount', 0)
-            ts = _project_state.get('totalSize', 0)
-            langs = _project_state.get('languages', {})
-            if fc > 0:
-                result += '\n\n── Project Summary ──\n'
-                result += f'Total: {fc} files, {dc} dirs, {_fmt_size(ts)}\n'
-                if langs:
-                    lang_parts = [f'{ext}: {c}' for ext, c in sorted(langs.items(), key=lambda x: -x[1])[:8]]
-                    result += f'Languages: {", ".join(lang_parts)}\n'
+            summary = {
+                'fileCount': _project_state.get('fileCount', 0),
+                'dirCount': _project_state.get('dirCount', 0),
+                'totalSize': _project_state.get('totalSize', 0),
+                'languages': dict(_project_state.get('languages') or {}),
+            }
         except Exception as e:
             logger.debug('[ProjectTools] Non-critical: project summary unavailable for list_dir: %s', e, exc_info=True)
-    return result
+    return _rust_bridge.call('rt_render_list_dir', {
+        'rel_path': rel_path or '.', 'entries': entries, 'truncated': bool(truncated),
+        'scanned': int(scanned), 'char_limit': _LIST_DIR_OUTPUT_CHAR_LIMIT,
+        'shell_compatible': bool(shell_compatible), 'is_root': bool(is_root),
+        'project_summary': summary, 'binary_exts': list(BINARY_EXTENSIONS),
+    })
 
 
 # ═══════════════════════════════════════════════════════
 #  Symbol extraction for code files
 # ═══════════════════════════════════════════════════════
 
-_SYMBOL_RE = re.compile(
-    r'^(?:'
-    r'(?:def|class|async\s+def)\s+(\w+)'
-    r'|([A-Z][A-Z_0-9]{2,})\s*='
-    r'|(?:function|const|let|var)\s+(\w+)'
-    r'|(?:export\s+(?:default\s+)?(?:function|class|const))\s+(\w+)'
-    r')',
-    re.MULTILINE,
-)
-
-
 def _extract_symbols(text, ext, max_symbols=20):
-    """Extract top-level symbol names (def/class/CONSTANT) from source code."""
-    if ext not in ('.py', '.js', '.ts', '.jsx', '.tsx', '.mjs'):
-        return ''
-    symbols = []
-    for m in _SYMBOL_RE.finditer(text):
-        name = m.group(1) or m.group(2) or m.group(3) or m.group(4)
-        if name and name not in symbols:
-            symbols.append(name)
-            if len(symbols) >= max_symbols:
-                break
-    if not symbols:
-        return ''
-    sym_str = ', '.join(symbols)
-    if len(symbols) >= max_symbols:
-        sym_str += ', …'
-    return f'  Symbols: {sym_str}\n'
+    """Extract top-level symbol names (def/class/CONSTANT) from source code (Rust engine)."""
+    return _rust_bridge.call('read_extract_symbols', {
+        'text': text, 'ext': ext, 'max_symbols': int(max_symbols),
+    })
 
 
 # ═══════════════════════════════════════════════════════
@@ -347,15 +235,12 @@ def _has_explicit_line_range(start_line, end_line) -> bool:
 
 
 def _line_range_validation_error(path, start_line, end_line) -> str:
-    """Reject invalid 1-based bounds before any file body is materialized."""
-    for name, value in (('start_line', start_line), ('end_line', end_line)):
-        if value is None:
-            continue
-        if (isinstance(value, bool) or not isinstance(value, int)
-                or value < 1):
-            return (f'Error: {name} must be a positive 1-based integer for '
-                    f'{path}; got {value!r}.')
-    return ''
+    """Reject invalid 1-based bounds before any file body is materialized (Rust)."""
+    if start_line is None and end_line is None:
+        return ''
+    return _rust_bridge.call('rt_validate_line_range', {
+        'path': str(path), 'start_line': start_line, 'end_line': end_line,
+    }, sanitize=True)
 
 
 def _unrooted_text_snapshot(path: str):
@@ -432,27 +317,17 @@ def _read_absolute_file(path: str, start_line=None, end_line=None, *, read_obser
     if isinstance(result, dict) and result.get('__screenshot__'):
         return result
 
-    # For extracted text results, apply the range to the DOCUMENT BODY, not to
-    # read_local_file's decorative ``File/PDF/Document`` header. Slicing the
-    # rendered wrapper shifted absolute-path reads by two or three lines while
-    # claiming the requested bounds in the replacement header.
     if (isinstance(result, str)
             and _has_explicit_line_range(start_line, end_line)
             and not result.startswith('Error:')):
-        body = result.split('\n\n', 1)[1] if '\n\n' in result else result
-        lines = body.splitlines()
-        total = len(lines)
-        s = max(1, start_line or 1) - 1
-        e = min(total, end_line or total)
-        expanded_path = os.path.expanduser(path)
-        expanded_path = os.path.abspath(expanded_path)
-        filename = os.path.basename(expanded_path)
-        if s >= e:
-            return (f'Error: requested line range {start_line or 1}-{end_line or total} '
-                    f'is empty or out of bounds for {filename} ({total} lines).')
-        sliced = '\n'.join(lines[s:e])
-        header = f'File: {filename} (lines {s + 1}-{e} of {total})\n'
-        result = header + sliced
+        filename = os.path.basename(os.path.abspath(os.path.expanduser(path)))
+        sliced = _rust_bridge.call('rt_slice_text_lines', {
+            'mode': 'absolute', 'text': result, 'display_name': filename,
+            'start_line': start_line, 'end_line': end_line,
+        })
+        result = sliced['rendered']
+        if not sliced['ok']:
+            return result
 
     if (snapshot is not None and isinstance(read_observations, list)
             and not result.startswith('Error:')):
@@ -536,26 +411,20 @@ def _read_project_file(base, rel_path, start_line=None, end_line=None, _pre_stat
         # not descriptor/root-bound evidence and must not issue a token.
         logger.debug('[Tools] read snapshot unavailable for %s: %s', rel_path, error)
 
-    # ── Content-based binary sniff ──
-    # Catches binaries whose extension is NOT image/pdf/office (e.g. .so,
-    # .zip, a mislabelled blob, or an image read with the wrong suffix) and
-    # stops raw bytes from being decoded as U+FFFD text.  Clean text files
-    # — including .svg / minified JS — pass this fine.
     try:
         if snapshot is not None:
             _head = snapshot.content[:8192]
         else:
             with open(target, 'rb') as _bf:
                 _head = _bf.read(8192)
-        if _head:
-            _nontext = sum(1 for b in _head if b < 8 or (13 < b < 32 and b != 27))
-            if b'\x00' in _head or _nontext > len(_head) * 0.30:
-                from lib.file_reader import video_reader_hint
-                return (f'[Binary file: {rel_path} ({_fmt_size(sz)}) — not shown. '
-                        f'Content is not valid text.{video_reader_hint(_head, rel_path)} '
-                        f'Images are read via the native '
-                        f'image protocol; other binaries (archives, compiled objects) '
-                        f'cannot be read as text.]')
+        if _head and _rust_bridge.call('rt_binary_sniff', {
+            'head_b64': base64.b64encode(_head).decode('ascii'),
+        }):
+            from lib.file_reader import video_reader_hint
+            return _rust_bridge.call('rt_format_binary_notice', {
+                'rel_path': rel_path, 'size_str': _fmt_size(sz),
+                'video_hint': video_reader_hint(_head, rel_path),
+            })
     except OSError as e:
         logger.debug('[Tools] read_file binary sniff failed for %s: %s', rel_path, e)
 
@@ -564,33 +433,20 @@ def _read_project_file(base, rel_path, start_line=None, end_line=None, _pre_stat
         reader = (io.TextIOWrapper(io.BytesIO(snapshot.content), encoding='utf-8')
                   if snapshot is not None else open(target, errors='replace'))
         with timing_phase('read_render'), reader as f:
-            if _has_explicit_line_range(start_line, end_line):
-                all_lines = f.readlines()
-                total = len(all_lines)
-                s = max(1, start_line or 1) - 1
-                e = min(total, end_line or total)
-                if s >= e:
-                    return (f'Error: requested line range {start_line or 1}-{end_line or total} '
-                            f'is empty or out of bounds for {rel_path} ({total} lines).')
-                text = ''.join(all_lines[s:e])
-                header = f'File: {rel_path} (lines {s + 1}-{e} of {total})\n'
-            else:
-                text = f.read()
-                total = text.count('\n') + 1
-                # One-shot big read: hint its pages out of the page cache so
-                # they stop counting against a shared cgroup limit (no-op
-                # off-Linux). Ranged reads stay cached — likely re-read soon.
-                if sz >= 8 << 20:
-                    try:
-                        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                    except (OSError, AttributeError) as e:
-                        logger.debug('[Tools] fadvise skipped for %s: %s', rel_path, e)
-
-                header = f'File: {rel_path} ({total} lines, {_fmt_size(sz)})\n'
-                ext = os.path.splitext(rel_path)[1].lower()
-                sym_toc = _extract_symbols(text, ext)
-                if sym_toc:
-                    header += sym_toc
+            raw_text = f.read()
+            if not _has_explicit_line_range(start_line, end_line) and sz >= 8 << 20:
+                try:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except (OSError, AttributeError) as e:
+                    logger.debug('[Tools] fadvise skipped for %s: %s', rel_path, e)
+            sliced = _rust_bridge.call('rt_slice_text_lines', {
+                'mode': 'project', 'text': raw_text, 'display_name': rel_path,
+                'start_line': start_line, 'end_line': end_line,
+                'size_bytes': int(sz), 'ext': os.path.splitext(rel_path)[1].lower(),
+            })
+            if not sliced['ok']:
+                return sliced['rendered']
+            header, text = sliced['header'], sliced['body']
         if snapshot is None:
             header = '[Unverified file read: descriptor/root-bound snapshot unavailable]\n' + header
         if snapshot is not None and source_capture is not None:
@@ -607,24 +463,11 @@ def _read_project_file(base, rel_path, start_line=None, end_line=None, _pre_stat
 
 
 def _normalize_line_range(start_line, end_line):
-    """Return ``(start, end, swapped)`` with a reversed range corrected.
-
-    A range whose start exceeds its end (``start_line=6171,
-    end_line=6162``) is UNAMBIGUOUS — there is exactly one interval the
-    caller can mean, and an inverted interval is never a legitimate
-    request. Models emit these regularly (transposed digits, or naming a
-    grep hit bottom-up), so we repair rather than reject.
-
-    ONLY the reversed case is repaired. A range that is merely OUT OF
-    BOUNDS (lines 20000-20100 of a 9000-line file) is a real error and is
-    left untouched for the readers to report — swapping cannot rescue it,
-    and silently "fixing" it would mask a genuinely wrong request.
-    Single-sided (one bound ``None``) and equal bounds cannot be reversed
-    and pass through unchanged, so the helper is idempotent.
-    """
-    if start_line is None or end_line is None or start_line <= end_line:
-        return start_line, end_line, False
-    return end_line, start_line, True
+    """Return ``(start, end, swapped)`` with a reversed range corrected (Rust engine)."""
+    res = _rust_bridge.call('read_normalize_line_range', {
+        'start_line': start_line, 'end_line': end_line,
+    })
+    return res[0], res[1], bool(res[2])
 
 
 
@@ -663,37 +506,11 @@ def _read_attachment_text_ref(ref, start_line, end_line, *, task):
     if resolved.get('truncated'):
         text += ('\n[attachment text beyond the read-back limit is not '
                  'addressable]')
-    lines = text.split('\n')
-    total = len(lines)
-
-    if _has_explicit_line_range(start_line, end_line):
-        s = max(1, start_line or 1) - 1
-        e = min(total, end_line or total)
-        if s >= e:
-            return (f'Error: requested line range {start_line or 1}-'
-                    f'{end_line or total} is empty or out of bounds for '
-                    f'{name} ({total} lines).')
-        header = (f'File: {name} (user-uploaded attachment{page_part}, '
-                  f'lines {s + 1}-{e} of {total})\n')
-        return header + '\n'.join(lines[s:e])
-
-    if len(text) > _ATTACHMENT_READ_CHARS:
-        cut = text[:_ATTACHMENT_READ_CHARS]
-        nl = cut.rfind('\n')
-        if nl > 0:
-            cut = cut[:nl]
-        shown_lines = cut.count('\n') + 1
-        header = (f'File: {name} (user-uploaded attachment{page_part}, '
-                  f'{total} lines) [showing first {shown_lines} lines]\n')
-        return (header + cut +
-                f'\n\n… [{total - shown_lines} more lines not shown. Call '
-                f'read_files again with path="{ref}" and '
-                f'start_line={shown_lines + 1} (optionally end_line) to '
-                f'continue reading.]')
-
-    header = (f'File: {name} (user-uploaded attachment{page_part}, '
-              f'{total} lines)\n')
-    return header + text
+    return _rust_bridge.call('rt_slice_text_lines', {
+        'mode': 'attachment', 'text': text, 'display_name': name,
+        'start_line': start_line, 'end_line': end_line,
+        'page_part': page_part, 'max_chars': _ATTACHMENT_READ_CHARS, 'ref_id': str(ref),
+    })['rendered']
 
 
 def tool_read_files(base, reads, *, result_items=None, task=None, source_capture=None,
@@ -721,35 +538,23 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
             'Example: {"reads": [{"path": "src/main.py"}]}'
         )
 
-    # Coerce LLM-emitted string line numbers to int. Preserve malformed
-    # values as invalid explicit bounds instead of silently turning them
-    # into ``None`` (a whole-file request).
-    for spec in reads:
-        if not isinstance(spec, dict):
-            continue
-        for k in ('start_line', 'end_line'):
-            v = spec.get(k)
-            if v is None or (isinstance(v, int) and not isinstance(v, bool)):
-                continue
-            try:
-                spec[k] = int(v) if not isinstance(v, bool) else 0
-            except (ValueError, TypeError) as e:
-                logger.debug('[Tools] read_files: rejecting non-numeric %s=%r (%s)', k, v, e)
-                spec[k] = 0
-
-    # Repair reversed ranges independently and note each correction. Each
-    # original spec remains a separate ordered read: even overlapping or
-    # identical intervals can have independent failures and receipts.
-    swapped_paths = []
-    for spec in reads:
-        if not isinstance(spec, dict):
-            continue
-        s, e_, was_swapped = _normalize_line_range(spec.get('start_line'), spec.get('end_line'))
-        if was_swapped:
-            spec['start_line'], spec['end_line'] = s, e_
-            swapped_paths.append(f'{spec.get("path", "?")} ({e_}→{s} read as {s}-{e_})')
-            logger.info('[Tools] read_files: reversed line range %s=%s-%s corrected to %s-%s',
-                        spec.get('path'), e_, s, s, e_)
+    norm = _rust_bridge.call('rt_normalize_read_specs', {
+        'reads': [
+            {k: spec[k] for k in ('path', 'start_line', 'end_line') if k in spec}
+            if isinstance(spec, dict) else None
+            for spec in reads
+        ],
+    }, sanitize=True)
+    for orig, cleaned in zip(reads, norm['reads']):
+        if isinstance(orig, dict) and isinstance(cleaned, dict):
+            for k in ('start_line', 'end_line'):
+                if k in cleaned:
+                    orig[k] = cleaned[k]
+    swapped_paths = norm['swapped_paths']
+    for item in norm['swapped_log']:
+        logger.info('[Tools] read_files: reversed line range %s=%s-%s corrected to %s-%s',
+                    item['path'], item['orig_start'], item['orig_end'],
+                    item['orig_end'], item['orig_start'])
 
     parts = []
     image_results = {}  # index → dict for __screenshot__ results
@@ -796,12 +601,12 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
                 _record_result(i, spec, result, status='error')
                 continue
             absolute = os.path.abspath(os.path.expanduser(rel_path))
-            roots = source_roots or ([base] if base else [])
-            matching = [root for root in roots
-                        if os.path.commonpath([root, absolute]) == root and root != absolute]
-            if matching:
-                spec_base = max(matching, key=len)
-                rel_path = os.path.relpath(absolute, spec_base)
+            roots = list(source_roots) if source_roots else ([base] if base else [])
+            matched_root = _rust_bridge.call('rt_resolve_abs_within_roots', {
+                'absolute': absolute, 'roots': roots,
+            })
+            if matched_root:
+                spec_base, rel_path = matched_root['base'], matched_root['rel_path']
 
         # Route: uploaded-attachment reference (att_media_ / att_txt_) → the
         # durable attachment store, read as a virtual line-paged text file.
@@ -874,12 +679,9 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
         parts.append(result)
         _record_result(i, spec, result)
 
-    text_result = '\n\n'.join(parts)
-
-    if swapped_paths:
-        text_result = ('[Note] read_files: reversed line range(s) auto-corrected — '
-                       + '; '.join(swapped_paths[:5])
-                       + '. start_line must be <= end_line.\n\n') + text_result
+    text_result = _rust_bridge.call('rt_format_read_files_text', {
+        'parts': parts, 'swapped_paths': swapped_paths,
+    })
 
     # If any image results, return a mixed result with __batch_images__
     if image_results:
@@ -913,14 +715,13 @@ def tool_inspect_image(base, path, *, crop=None, rotate=0, zoom=None, grid=False
     """
     from lib.attachments import is_attachment_ref, resolve_attachment
     if is_attachment_ref(path):
-        resolved = resolve_attachment(
-            path, messages=messages, user_id=user_id)
-        if not resolved:
-            return (f'Error: could not resolve attachment reference {path!r}. '
-                    'The uploaded file may no longer be available.')
-        if resolved.get('kind') != 'image':
-            return (f'Error: reference {path!r} is a text attachment, not an image; '
-                    'inspect_image only works on images.')
+        resolved = resolve_attachment(path, messages=messages, user_id=user_id)
+        chk = _rust_bridge.call('rt_check_attachment_error', {
+            'tool': 'image', 'path': str(path), 'resolved_present': bool(resolved),
+            'resolved_kind': str((resolved or {}).get('kind') or ''), 'has_path': True,
+        })
+        if not chk['ok']:
+            return chk['text']
         from lib.file_reader import inspect_image_bytes
         return inspect_image_bytes(resolved['raw'], source_name=os.path.basename(path) or 'image',
                                    crop=crop, rotate=rotate, zoom=zoom, grid=grid)
@@ -968,33 +769,22 @@ def tool_inspect_video(base, path, *, start=None, end=None, messages=None,
         return typed_tool_error(code, retryable=retryable, next_action=next_action,
                                 message=message).to_model_text()
 
-    if not isinstance(path, str) or not path.strip():
-        return _error('video_path_required', 'inspect_video requires a "path" string.',
-                      'Pass a video or audio path (project-relative or absolute) '
-                      'or an att_media_<id> chat video reference.')
-    path = path.strip()
-    if path.startswith('file://'):
-        path = path[7:]
-    try:
-        owner_user_id = int(user_id) if user_id else None
-    except (TypeError, ValueError):
-        owner_user_id = None
+    vargs = _rust_bridge.call('rt_normalize_video_args', {'path': path, 'user_id': user_id}, sanitize=True)
+    if not vargs['ok']:
+        return _error(vargs['code'], vargs['message'], vargs['next_action'])
+    path, owner_user_id = vargs['path'], vargs['owner_user_id']
 
     source_name = ''
     from lib.attachments import is_attachment_ref, resolve_attachment
     if is_attachment_ref(path):
         resolved = resolve_attachment(path, messages=messages, user_id=owner_user_id)
-        if not resolved:
-            return _error('video_attachment_unresolved',
-                          f'Could not resolve attachment reference {path!r}.',
-                          'Use the exact att_media_<id> reference shown with the chat '
-                          'attachment; the upload may be deleted or still processing.')
-        if resolved.get('kind') != 'video' or not resolved.get('path'):
-            return _error('video_not_a_video',
-                          f'Reference {path!r} is a {resolved.get("kind") or "non-video"} '
-                          'attachment, not a video.',
-                          'Use inspect_image for image attachments and read_files for '
-                          'documents.')
+        chk = _rust_bridge.call('rt_check_attachment_error', {
+            'tool': 'video', 'path': str(path), 'resolved_present': bool(resolved),
+            'resolved_kind': str((resolved or {}).get('kind') or ''),
+            'has_path': bool((resolved or {}).get('path')),
+        })
+        if not chk['ok']:
+            return _error(chk['code'], chk['message'], chk['next_action'])
         target = str(resolved['path'])
         source_name = str(resolved.get('name') or '')
     elif _is_absolute_path(path):
@@ -1052,14 +842,11 @@ def tool_grep(base, pattern, rel_path=None, include=None, context_lines=None,
             glob_match.compile_glob(include)
         except glob_match.GlobPatternError as error:
             return _format_glob_rejection('include', include, error)
-    ctx_n = max(0, min(10, int(context_lines))) if context_lines else 0
-    cap = max(1, min(int(max_results), 500)) if max_results else MAX_GREP_RESULTS
-    floor = None
-    if from_line is not None:
-        try:
-            floor = max(1, int(from_line))
-        except (TypeError, ValueError):
-            floor = None
+    gp = _rust_bridge.call('rt_normalize_grep_params', {
+        'context_lines': context_lines, 'max_results': max_results,
+        'default_cap': MAX_GREP_RESULTS, 'from_line': from_line,
+    }, sanitize=True)
+    ctx_n, cap, floor = gp['ctx_n'], gp['cap'], gp['floor']
 
     # ── Fast path: persistent tree index (zero directory traversal) ──
     io_timeout = _get_io_timeout(base)
@@ -1103,382 +890,78 @@ def tool_grep(base, pattern, rel_path=None, include=None, context_lines=None,
 
 
 def _build_rg_cmd(base, target, pattern, include, ctx_n, cap=MAX_GREP_RESULTS, count_only=False):
-    """Build ripgrep command with equivalent behavior to our grep usage."""
-    if count_only:
-        cmd = ['rg', '-ci', '--color=never', '--no-heading']
-    else:
-        # --null ends every printed path at NUL; see _RG_MATCH_LINE.
-        cmd = ['rg', '-ni', '--null', '--color=never', '--no-heading']
-    # Hidden files are project sources (.github/, .gitignore, .env.example);
-    # ignore rules and IGNORE_DIRS (which include .git) decide what is pruned.
-    cmd.append('--hidden')
-    # Silent per-file errors leave stderr for rejected requests only (see
-    # _backend_rejected_request). Never shorten: rg's -s means case-sensitive.
-    cmd.append('--no-messages')
-    # Skip ignored dirs — ALL of them, in a deterministic order.
-    # (Was list(IGNORE_DIRS)[:30]: once the set grew past 30 entries the
-    # per-process hash order silently dropped arbitrary exclusions, so
-    # node_modules & co. leaked back into grep results ~nondeterministically.)
-    for d in sorted(IGNORE_DIRS):
-        cmd.extend(['-g', f'!{d}/'])
-    # rg auto-respects .gitignore only inside a git repo (.git/ present).
-    #   When there's no .git/ (e.g. exported projects, workdir copies),
-    #   explicitly point rg at the .gitignore file so it still honors it.
-    #   This is critical — without it, rg crawls into huge ignored dirs
-    #   (swebench_workdir, conda_envs, etc.) and times out.
-    if base:
-        gitignore = os.path.join(base, '.gitignore')
-        if os.path.isfile(gitignore) and not os.path.isdir(os.path.join(base, '.git')):
-            cmd.extend(['--ignore-file', gitignore])
-    if include:
-        # --iglob: include globs are case-insensitive on every backend.
-        cmd.extend(['--iglob', include])
-    if ctx_n > 0 and not count_only:
-        cmd.extend(['-C', str(ctx_n)])
-    # Do not use rg -m here: it is a PER-FILE limit. The shared executor
-    # enforces ``cap`` globally and terminates the backend once reached.
-    cmd.extend(['--', pattern, target])
-    return cmd
+    """Build ripgrep command with equivalent behavior to our grep usage (Rust engine)."""
+    return _rust_bridge.call('read_build_rg_cmd', {
+        'base': base or '', 'target': target, 'pattern': pattern, 'include': include,
+        'ctx_n': int(ctx_n), 'count_only': bool(count_only), 'ignore_dirs': list(IGNORE_DIRS),
+    })
 
 
 def _build_grep_cmd(base, target, pattern, include, ctx_n, cap=MAX_GREP_RESULTS, count_only=False):
-    """Build GNU grep command, or None when GNU ``--include`` cannot select
-    exactly the files *include* selects.
-
-    ``-E`` is required: rg (the preferred backend) and the pure-Python
-    fallback both read the pattern as a regex, but GNU grep's default is a
-    BASIC regex. Without it a pattern such as ``AKIA|ASIA`` is matched as the
-    literal text ``AKIA|ASIA`` and the tool reports "No matches found" for
-    matches that exist — a false negative the model then acts on. GNU ERE
-    supports the documented alternation/grouping/quantifier subset; rg-only
-    constructs (look-around, non-greedy) still fail loudly through
-    ``_backend_rejected_request`` rather than returning an empty result.
-    """
-    if count_only:
-        cmd = ['grep', '-rciE', '--color=never', '-I']
-    else:
-        cmd = ['grep', '-rniE', '--null', '--color=never', '-I']
-    cmd.append('--no-messages')  # same stderr contract as _build_rg_cmd
-    # See _build_rg_cmd: complete, deterministic exclusions (no [:30] cap).
-    # GNU grep searches hidden files by default and also applies
-    # --exclude-dir to a command-line directory, so the explicitly requested
-    # target's own name must never be among the exclusions.
-    target_name = os.path.basename(os.path.normpath(target))
-    excluded = sorted(IGNORE_DIRS)
-    # GNU grep doesn't have --ignore-file, so parse the ignore files manually
-    #   and add --exclude-dir for directory patterns found there.
-    if base:
-        for rule_file in tree_index.IGNORE_RULE_FILES:
-            rule_path = os.path.join(base, rule_file)
-            if os.path.isfile(rule_path):
-                excluded.extend(_load_gitignore_dirs(rule_path))
-    for d in excluded:
-        if d != target_name:
-            cmd.extend(['--exclude-dir', d])
-    if include:
-        # GNU --include matches base names without alternation; the shared
-        # glob spells the include as an exact union of such globs, if any,
-        # within the argv budget the index lane also gives one grep process.
-        includes = glob_match.compile_glob(include).grep_includes(
-            argv_budget=_GREP_INDEX_ARGV_BUDGET)
-        if includes is None:
-            return None
-        cmd.extend(f'--include={glob}' for glob in includes)
-    if ctx_n > 0 and not count_only:
-        cmd.extend(['-C', str(ctx_n)])
-    # GNU grep -m is also per file. Global limiting belongs to grep_engine.
-    cmd.extend(['--', pattern, target])
-    return cmd
+    """Build GNU grep command, or None when GNU ``--include`` cannot match *include* (Rust engine)."""
+    return _rust_bridge.call('read_build_grep_cmd', {
+        'base': base or '', 'target': target, 'pattern': pattern, 'include': include,
+        'ctx_n': int(ctx_n), 'count_only': bool(count_only), 'ignore_dirs': list(IGNORE_DIRS),
+        'argv_budget': _GREP_INDEX_ARGV_BUDGET, 'ignore_rule_files': list(tree_index.IGNORE_RULE_FILES),
+    })
 
 
 def _backend_rejected_request(result):
-    """True when rg/grep refused the request itself and searched nothing.
-
-    Both backends run with ``--no-messages``, which silences per-file errors,
-    so exit status 2 with stderr text means an invalid regex or include glob.
-    The empty stdout of such a run is not a "no matches" result.
-    """
     return (result is not None and result.returncode == 2
             and bool(result.stderr.strip()) and not result.stdout.strip())
 
 
-_REJECTION_HINTS = {
-    'rg': ('`pattern` is a Rust regex: escape ( ) [ ] { } . * + ? | ^ $ \\ '
-           'with a backslash to match them literally; `include` is a glob '
-           'such as `*.py`.'),
-    'grep': ('This fallback runs GNU grep basic regular expressions, where '
-             '`(` is literal and `\\(` opens a group.'),
-}
-
-
 def _format_glob_rejection(field, glob, error):
-    """Model-facing text for a glob refused before any backend ran."""
-    return (f"Invalid pattern: `{field}` glob '{glob}': {error}.\n"
-            'Nothing was searched. Globs use ripgrep syntax: `*`, `?`, '
-            '`[abc]`, `\\` escapes and `{a,b}` alternatives, e.g. '
-            '`*.{ts,js}`.')
+    return _rust_bridge.call('read_format_glob_rejection', {
+        'field': field, 'glob': glob, 'error': str(error),
+    })
 
 
 def _format_backend_rejection(result, backend):
-    """Model-facing text for a request the search backend refused to run."""
-    lines = result.stderr.decode('utf-8', errors='replace').strip().splitlines()
-    detail = '\n'.join(re.sub(r'^(?:rg|grep): ', '', line) for line in lines)
-    if len(detail) > 1000:
-        detail = detail[:1000] + '…'
-    return (f'Invalid pattern: {detail}\n'
-            f'Nothing was searched. {_REJECTION_HINTS[backend]}')
-
-
-_RECORD_MATCH_LINE_NUMBER = re.compile(r'(?P<line>\d+):')
+    return _rust_bridge.call('read_format_backend_rejection', {
+        'stderr': result.stderr.decode('utf-8', errors='replace'), 'backend': backend,
+    })
 
 
 def _parse_display_match(stripped):
-    """``(path, lineno)`` for one match record; '' path when bare."""
-    path, nul, rest = stripped.partition('\0')
-    if not nul:
-        path, rest = '', stripped
-    match = _RECORD_MATCH_LINE_NUMBER.match(rest)
-    if match:
-        return path, int(match.group('line'))
-    return None, None
-
-
-def _merge_file_stats(target, path, count, lo, hi):
-    stats = target.get(path)
-    if stats is None:
-        target[path] = [count, lo, hi]
-        return
-    stats[0] += count
-    if lo:
-        stats[1] = min(stats[1], lo) if stats[1] else lo
-    if hi:
-        stats[2] = max(stats[2], hi)
-
-
-# Withheld-evidence rendering bounds: at most this many files are named
-# before a "+N more files" tail.  The line pair stays a bounded, clean
-# prose summary — never JSON.
-_WITHHELD_LIST_MAX = 8
-
-
-def _render_withheld(shown, fired, max_total_chars, last_lineno,
-                     unshown_files, unshown_total, withheld, base):
-    """Render truncation evidence as one summary line plus one recovery hint.
-
-    *fired* names the formatter limit that stopped display (``'cap'`` for the
-    match cap, ``'chars'`` for the char budget); *withheld* carries the
-    engine's post-cap remainder drain (``limit_hit``/``total``/``files``/
-    ``capped``).  Together they answer the only questions a truncated reader
-    has: what was withheld, where, and how to reach it (narrow by
-    path/include, or page one file with ``from_line``).
-    """
-    eng_files = tuple(withheld.get('files') or ()) if withheld else ()
-    eng_total = int(withheld.get('total') or 0) if withheld else 0
-    eng_capped = bool(withheld.get('capped')) if withheld else False
-    bp = base + '/'
-    merged: dict[str, list[int]] = {}
-    for path, stats in unshown_files.items():
-        _merge_file_stats(merged, path, stats[0], stats[1], stats[2])
-    for path, count, lo, hi in eng_files:
-        if path.startswith(bp):
-            path = path[len(bp):]
-        _merge_file_stats(merged, path, count, lo, hi)
-    total_more = unshown_total + eng_total
-    if total_more > 0:
-        ranked = sorted(merged.items(), key=lambda kv: (-kv[1][0], kv[0]))
-        listed, rest = ranked[:_WITHHELD_LIST_MAX], ranked[_WITHHELD_LIST_MAX:]
-        parts = []
-        for path, stats in listed:
-            entry = f"{path} ({stats[0]}" if path else f"this file ({stats[0]}"
-            if stats[2]:
-                entry += (f', line {stats[1]}' if stats[1] == stats[2]
-                          else f', lines {stats[1]}\u2013{stats[2]}')
-            parts.append(entry + ')')
-        if rest:
-            parts.append(f'+{len(rest)} more files')
-        ge = '+' if eng_capped else ''
-        lead = (f'\u2026 ({shown} shown at {max_total_chars}-char limit'
-                if fired == 'chars' else f'\u2026 ({shown} shown')
-        line1 = f'{lead} \u2014 {total_more}{ge} more matches: {"; ".join(parts)})'
-        if len(ranked) == 1 and last_lineno:
-            line2 = f'[page with from_line={last_lineno + 1}]'
-        else:
-            line2 = ('[narrow with path= or include=; '
-                     'page within one file with from_line=N]')
-        return [line1, line2]
-    # The cap fired but nothing could be counted (backend died before the
-    # drain gathered evidence): still refuse to imply completeness.
-    line1 = (f'\u2026 ({shown} shown \u2014 stopped at the match cap; '
-             f'more matches may exist)')
-    line2 = ('[narrow with path= or include=; '
-             'page within one file with from_line=N]')
-    return [line1, line2]
+    res = _rust_bridge.call('read_parse_display_match', {'stripped': stripped})
+    return res[0], res[1]
 
 
 def _group_grep_lines(rel_lines):
-    """Collapse per-line path prefixes into one header per file run.
-
-    Multi-file searches print ``path\\0lineno:content`` (match) and
-    ``path\\0lineno-content`` (context) records; consecutive lines from one
-    file share a single header instead, which removes the largest structural
-    repetition of a capped result (a 40-char path x 50 matches is ~2 KB).
-    ``--`` group separators close the current run so a file with disjoint
-    match groups re-announces itself. Single-file searches print bare
-    records without a path, which pass through unchanged.
-    """
-    grouped = []
-    current = None
-    for line in rel_lines:
-        path, nul, rest = line.partition('\0')
-        if not nul:
-            grouped.append(line)
-            if line == '--':
-                current = None
-            continue
-        if path != current:
-            grouped.append(path)
-            current = path
-        grouped.append(rest)
-    return grouped
+    return _rust_bridge.call('read_group_grep_lines', {'rel_lines': list(rel_lines)})
 
 
 def _format_grep_output(base, raw_output, pattern, include, ctx_n,
                         cap=MAX_GREP_RESULTS, count_only=False, withheld=None,
                         from_line=None):
-    """Format grep/rg output into user-facing result string."""
-    output = raw_output.strip()
-    if not output:
-        hint = f'No matches found for: {pattern}'
-        if include:
-            hint += f' in {include}'
-        if from_line and from_line > 1:
-            hint += (f' at line {from_line} or later; earlier lines may '
-                     f'still hold matches')
-        if '\\' in pattern or '.*' in pattern or '|' in pattern:
-            hint += '\nHint: pattern looks like complex regex. Try a simpler literal substring instead.'
-        else:
-            hint += '\nHint: try a shorter/broader substring, or check spelling. Search is case-insensitive.'
-        return hint
-
-    # count_only mode: sum per-file counts from grep -c / rg -c output
-    if count_only:
-        total = 0
-        for line in output.split('\n'):
-            # rg -c / grep -c output: "file:count" or just "count"
-            parts = line.rsplit(':', 1)
-            try:
-                total += int(parts[-1])
-            except (ValueError, IndexError) as _e_audit:
-                logger.debug('[read_tools] _format_grep_output caught %s: %s', type(_e_audit).__name__, _e_audit)
-                continue
-        hdr = f'grep "{pattern}"'
-        if include:
-            hdr += f' ({include})'
-        return f'{hdr} \u2014 {total} matches (count only)'
-
-    lines = output.split('\n')
-    rel_lines = []
-    truncated = False
-    fired = ''
-    total_chars = 0
-    max_line_len = 300
-    max_total_chars = 20000 if ctx_n > 0 else 12000
-    bp = base + '/'
-    # rg/grep with -C N emits three kinds of lines (no "<path>\0" prefix when
-    # searching a single file):
-    #   match     "<path>\0<lineno>:<content>"   (separator ':')
-    #   context   "<path>\0<lineno>-<content>"   (separator '-')
-    #   group sep "--"
-    # `cap` must apply to MATCH lines only — otherwise context inflates the
-    # apparent count and prematurely truncates real results when ctx_n>0.
-    match_count = 0
-    last_lineno = 0
-    cut = len(lines)
-    for idx, line in enumerate(lines):
-        stripped = line[len(bp):] if line.startswith(bp) else line
-        is_match = bool(_RG_MATCH_LINE.match(stripped))
-        if is_match:
-            if match_count >= cap:
-                # Hit the per-formatter cap on real matches; drop the rest
-                # (including any trailing context that would follow).
-                truncated, fired, cut = True, 'cap', idx
-                break
-            match_count += 1
-            _path, _lineno = _parse_display_match(stripped)
-            if _lineno:
-                last_lineno = _lineno
-        if len(stripped) > max_line_len:
-            stripped = stripped[:max_line_len] + '  \u2026(truncated)'
-        total_chars += len(stripped) + 1
-        if total_chars > max_total_chars:
-            truncated, fired, cut = True, 'chars', idx
-            break
-        rel_lines.append(stripped)
-    rel_lines = _group_grep_lines(rel_lines)
-    if truncated:
-        # The char/cap branch hides raw lines the engine did deliver; count
-        # them per file so the withheld map covers them too (in-memory only).
-        unshown_files: dict[str, list[int]] = {}
-        unshown_total = 0
-        for line in lines[cut:]:
-            stripped = line[len(bp):] if line.startswith(bp) else line
-            if not _RG_MATCH_LINE.match(stripped):
-                continue
-            path, lineno = _parse_display_match(stripped)
-            unshown_total += 1
-            if path is not None:
-                _merge_file_stats(
-                    unshown_files, path, 1, lineno or 0, lineno or 0)
-        rel_lines.extend(_render_withheld(
-            match_count, fired, max_total_chars, last_lineno,
-            unshown_files, unshown_total, withheld, base))
-    elif withheld and withheld.get('limit_hit'):
-        # The engine stopped the scan at the cap even though everything it
-        # forwarded fits: completeness is unknown and must be said so.
-        rel_lines.extend(_render_withheld(
-            match_count, 'cap', max_total_chars, last_lineno,
-            {}, 0, withheld, base))
-    hdr = f'grep "{pattern}"'
-    if include:
-        hdr += f' ({include})'
-    if from_line and from_line > 1:
-        hdr += f' (from line {from_line})'
-    hdr += f' \u2014 {match_count} matches:\n\n'
-    return hdr + '\n'.join(rel_lines)
-
-
-_GREP_TRUNCATION_MARKERS = (
-    "\u2026 (",
-    "\u2026 [truncated \u2014 batch budget exceeded]",
-    "more searches skipped \u2014 batch budget exceeded]",
-    "[partial results \u2014 grep timed out after ",
-)
+    """Format grep/rg output into user-facing result string (Rust engine)."""
+    w_payload = None
+    if withheld:
+        w_payload = {
+            'limit_hit': bool(withheld.get('limit_hit')),
+            'total': int(withheld.get('total') or 0),
+            'files': [list(r) for r in (withheld.get('files') or ())],
+            'capped': bool(withheld.get('capped')),
+        }
+    return _rust_bridge.call('read_format_grep_output', {
+        'base': base or '', 'raw_output': raw_output or '', 'pattern': pattern or '',
+        'include': include, 'ctx_n': int(ctx_n), 'cap': int(cap), 'count_only': bool(count_only),
+        'withheld': w_payload, 'from_line': from_line,
+    })
 
 
 def grep_result_was_truncated(result):
-    """Whether grep omitted producer-side evidence before result budgeting."""
-    return isinstance(result, str) and any(
-        marker in result for marker in _GREP_TRUNCATION_MARKERS)
+    """Whether grep omitted producer-side evidence before result budgeting (Rust engine)."""
+    if not isinstance(result, str):
+        return False
+    return bool(_rust_bridge.call('read_grep_was_truncated', {'result': result}))
 
 
-# Real-match line discriminator for rg/grep output. Path-printing searches
-# run with --null, so two record shapes are emitted:
-#   multi-file : "<path>\0<lineno>:<content>"  (path ends at NUL)
-#   single-file: "<lineno>:<content>"          (rg/grep omit the path when
-#                                              searching exactly one file)
-# Context lines use '-' after the line number and group separators are
-# literal "--", so neither matches. Because the path is NUL-terminated, a
-# ':' inside a path or the content (log timestamps, host:port) cannot shift
-# the split or make a context line look like a match.
 _RG_MATCH_LINE = re.compile(r'^(?:[^\0]*\0)?\d+:')
 
 
 def _get_io_timeout(base, default=60):
-    """Get adjusted I/O timeout for the given base path (cross-DC aware).
-
-    The base default is 60s (increased from 30s to accommodate large
-    projects on FUSE filesystems).
-    """
     try:
         from lib.cross_dc import get_timeout_multiplier
         return int(default * get_timeout_multiplier(base))
@@ -1487,136 +970,60 @@ def _get_io_timeout(base, default=60):
         return default
 
 
-
 def _load_gitignore_dirs(gitignore_path):
-    """Extract directory names from a .gitignore file for GNU grep --exclude-dir.
-
-    Only returns simple directory entries (e.g. 'swebench_workdir/' or
-    'swebench_workdir') — NOT glob patterns, negations, or complex paths.
-    This is a lightweight parser for the specific case of feeding exclude
-    dirs to GNU grep, which doesn't support --ignore-file natively.
-    """
-    dirs = []
-    try:
-        with open(gitignore_path, errors='replace') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#') or line.startswith('!'):
-                    continue
-                # Strip leading / (anchored to repo root)
-                line = line.lstrip('/')
-                # Skip glob patterns and complex entries
-                if '*' in line or '?' in line or '**' in line:
-                    continue
-                # Directory entries: either explicit 'dir/' or bare 'dir' name
-                name = line.rstrip('/')
-                # Only take simple names (no nested paths like 'a/b')
-                if '/' in name:
-                    continue
-                if name and name not in IGNORE_DIRS:
-                    dirs.append(name)
-    except OSError as e:
-        logger.debug('[Tools] Failed to read .gitignore dirs: %s', e)
-    return dirs
+    return _rust_bridge.call('read_load_gitignore_dirs', {
+        'gitignore_path': gitignore_path, 'ignore_dirs': list(IGNORE_DIRS),
+    })
 
 
 def _load_gitignore_patterns(base):
-    """Load root ``.gitignore``/``.ignore`` patterns for Python fallback walkers.
-
-    Returns a list of (pattern, is_negation) tuples, or an empty list when
-    neither file exists.  Supports basic glob patterns and directory
-    markers (trailing /).  Does NOT support full gitignore spec (nested
-    files, ** globstar, etc.) — this is a best-effort optimization
-    for the rare case when rg/fd are unavailable.
-    """
-    patterns = []
-    for rule_file in tree_index.IGNORE_RULE_FILES:
-        gi_path = os.path.join(base, rule_file)
-        if not os.path.isfile(gi_path):
-            continue
-        try:
-            with open(gi_path, errors='replace') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-                    negated = line.startswith('!')
-                    if negated:
-                        line = line[1:]
-                    # Normalize: strip leading / (anchored patterns → treat as relative)
-                    line = line.lstrip('/')
-                    patterns.append((line, negated))
-        except OSError as e:
-            logger.debug('[Tools] Failed to read %s: %s', rule_file, e)
-    return patterns
+    rows = _rust_bridge.call('read_load_gitignore_patterns', {
+        'base': base, 'ignore_rule_files': list(tree_index.IGNORE_RULE_FILES),
+    })
+    return [(p, bool(neg)) for p, neg in rows]
 
 
 def _gitignore_match(rel_path, is_dir, patterns):
-    """Check if rel_path matches any .gitignore pattern.
-
-    Returns True if the path should be ignored.
-    """
     if not patterns:
         return False
-    ignored = False
-    for pat, negated in patterns:
-        # Directory-only pattern (trailing /)
-        dir_only = pat.endswith('/')
-        if dir_only:
-            if not is_dir:
-                continue
-            pat = pat.rstrip('/')
-        basename = os.path.basename(rel_path)
-        if '/' not in pat:
-            # gitignore: a slash-free pattern names one path component. The
-            # walkers test every component as they descend, so matching the
-            # basename alone keeps an explicitly requested subtree of an
-            # ignored directory searchable (fnmatch's * also matches '/').
-            matched = fnmatch.fnmatch(basename, pat)
-        else:
-            matched = (fnmatch.fnmatch(rel_path, pat)
-                       or fnmatch.fnmatch(rel_path, f'**/{pat}'))
-        if matched:
-            ignored = not negated
-    return ignored
+    return bool(_rust_bridge.call('read_gitignore_match', {
+        'rel_path': rel_path, 'is_dir': bool(is_dir),
+        'patterns': [[p, bool(neg)] for p, neg in patterns],
+    }))
 
 
 def _withheld_from_result(result):
-    """Engine remainder evidence, only when the cap stopped the scan early.
-
-    A drain that reached the backend's natural EOF proves the page complete
-    even when the cap was hit exactly — no truncation may be claimed then.
-    """
-    if result is None or not result.limit_reached:
+    if result is None:
         return None
-    if result.remainder_complete and not result.remainder_total:
-        return None
-    return {
-        'limit_hit': True,
-        'total': result.remainder_total,
-        'files': result.remainder_files,
-        'capped': result.remainder_capped,
-    }
+    w = _rust_bridge.call('rt_withheld_from_result', {
+        'limit_reached': bool(result.limit_reached),
+        'remainder_complete': bool(result.remainder_complete),
+        'remainder_total': int(result.remainder_total),
+        'remainder_files': [list(r) for r in result.remainder_files],
+        'remainder_capped': bool(result.remainder_capped),
+    })
+    if w is not None:
+        w['files'] = tuple(tuple(r) for r in w['files'])
+    return w
 
 
 def _merge_withheld(base_w, extra):
-    """Combine two withheld-evidence dicts (scan remainder + count pass)."""
     if base_w is None:
         return extra
     if extra is None:
         return base_w
-    files: dict[str, list[int]] = {}
-    for row in tuple(base_w.get('files') or ()) + tuple(extra.get('files') or ()):
-        path, count, lo, hi = row
-        _merge_file_stats(files, path, count, lo, hi)
-    return {
-        'limit_hit': True,
-        'total': int(base_w.get('total') or 0) + int(extra.get('total') or 0),
-        'files': tuple(sorted(
-            ((p, s[0], s[1], s[2]) for p, s in files.items()),
-            key=lambda r: (-r[1], r[0]))),
-        'capped': bool(base_w.get('capped')) or bool(extra.get('capped')),
-    }
+    def _ser(w):
+        return {
+            'limit_hit': bool(w.get('limit_hit', True)),
+            'total': int(w.get('total') or 0),
+            'files': [list(r) for r in (w.get('files') or ())],
+            'capped': bool(w.get('capped')),
+        }
+    merged = _rust_bridge.call('read_merge_withheld', {'base_w': _ser(base_w), 'extra': _ser(extra)})
+    if merged is None:
+        return None
+    merged['files'] = tuple(tuple(r) for r in merged['files'])
+    return merged
 
 
 def _run_grep_subprocess(cmd, base, io_timeout, max_matches=None, from_line=None):
@@ -1656,13 +1063,7 @@ def _run_grep_subprocess(cmd, base, io_timeout, max_matches=None, from_line=None
 
 def _format_grep_timeout(base, target, pattern, include, ctx_n, cap, count_only,
                          io_timeout, partial_stdout, reason):
-    """Build the user-facing message for a timed-out grep run.
-
-    If ``partial_stdout`` has any bytes, formats them as a normal result
-    block and prepends a banner so the model knows to treat them as
-    incomplete. If empty, falls back to the original "Grep timed out"
-    hint.
-    """
+    """Build the user-facing message for a timed-out grep run (Rust)."""
     rel_target = os.path.relpath(target, base) if target != base else '.'
     footer = ''
     try:
@@ -1670,49 +1071,26 @@ def _format_grep_timeout(base, target, pattern, include, ctx_n, cap, count_only,
         footer = format_footer(record_timeout_and_probe(base, reason=reason))
     except Exception as e:
         logger.debug('[Tools] gitignore-suggest probe failed: %s', e, exc_info=True)
-    if partial_stdout and partial_stdout.strip():
-        formatted = _format_grep_output(base, partial_stdout, pattern, include, ctx_n,
-                                        cap, count_only)
-        banner = (f'[partial results — grep timed out after {io_timeout}s '
-                  f'searching "{rel_target}"; some matches may be missing. '
-                  f'Narrow with a subdirectory path or include= glob to get '
-                  f'complete results.]\n\n')
-        return banner + formatted + footer
-    return (f'Grep timed out after {io_timeout}s searching "{rel_target}". '
-            f'Try a more specific subdirectory path or narrower file glob (include parameter).' + footer)
+    formatted = (_format_grep_output(base, partial_stdout, pattern, include, ctx_n, cap, count_only)
+                 if partial_stdout and partial_stdout.strip() else None)
+    return _rust_bridge.call('rt_format_grep_timeout', {
+        'rel_target': rel_target, 'io_timeout': int(io_timeout),
+        'formatted_partial': formatted, 'footer': footer,
+    })
 
 
 def _format_grep_circuit_open(base, target, include, remaining_seconds):
-    """Explain a proven-slow scan rejection without implying search results."""
-    base_abs = os.path.abspath(base)
-    target_abs = os.path.abspath(target)
-    if target_abs == base_abs or target_abs.startswith(base_abs + os.sep):
-        display_target = os.path.relpath(target_abs, base_abs)
-    else:
-        display_target = target_abs
-    retry_seconds = max(1, int(remaining_seconds + 0.999))
-    include_note = f' with include={include!r}' if include else ''
-    return (
-        f'Grep scan skipped for "{display_target}"{include_note}: an equivalent '
-        f'full-directory scan already timed out, so this owner-scoped resource '
-        f'circuit remains open for up to {retry_seconds}s. Search a narrower '
-        f'subdirectory or use a different include glob now; otherwise retry after '
-        f'the cooldown. No filesystem scan was dispatched for this request.'
-    )
+    """Explain a proven-slow scan rejection without implying search results (Rust engine)."""
+    return _rust_bridge.call('read_format_circuit_open', {
+        'base_abs': os.path.abspath(base), 'target_abs': os.path.abspath(target), 'include': include,
+        'remaining_seconds': float(remaining_seconds),
+    })
 
 
 def _tree_index_freshness_notice(entry):
-    """Compact visible evidence for an adaptively retained index snapshot."""
+    """Compact visible evidence for an adaptively retained index snapshot (Rust)."""
     evidence = tree_index.freshness_evidence(entry)
-    if not evidence:
-        return ''
-    age = max(1, int(evidence['ageSeconds'] + 0.999))
-    scheduled = max(1, int(evidence['scheduledRefreshSeconds'] + 0.999))
-    return (
-        f'[tree index age {age}s/{scheduled}s; existing contents are read live '
-        f'and Tofu tool writes are synced; external path/size changes may not '
-        f'yet be reflected]'
-    )
+    return _rust_bridge.call('rt_tree_index_freshness_notice', {'evidence': evidence}) if evidence else ''
 
 
 def _with_tree_index_freshness(result, entry):
@@ -1721,52 +1099,31 @@ def _with_tree_index_freshness(result, entry):
 
 
 # ── Index-backed grep (zero directory traversal) ─────────────────────
-# rg costs ~130ms fixed per PROCESS plus per-file opens whose latency is
-# mount-dependent (≈0.005ms warm local, ≥0.5ms FUSE/cross-DC).  No static
-# chunk/jobs profile wins on both: big argv-bound chunks minimize process
-# overhead (fast disks), many small chunks maximize latency-hiding process
-# parallelism (slow mounts).  So the runner PROBES with one 600-file chunk,
-# measures ms/file, and picks the profile for the rest of the candidates
-# from that measurement — self-calibrating per mount, per query.
 _GREP_INDEX_PROBE_FILES = 600
-# Probe wall-time below which the mount is "fast" (few big argv-bound chunks
-# win).  The probe inherently pays one ~130ms process setup, so the
-# comparison is on TOTAL probe seconds — fast mounts finish 600 files plus
-# setup well under this bound; latency-bound mounts blow past it on opens
-# alone (per-file arithmetic would wrongly blame setup on small chunks).
 _GREP_INDEX_PROBE_FAST_S = float(os.environ.get('TOFU_GREP_INDEX_PROBE_FAST_S', '0.25') or 0.25)
-# Candidate volume above which a (non-latency-bound) search parallelizes
-# content reads across 8 processes.
 _GREP_INDEX_CONTENT_BYTES = int(os.environ.get('TOFU_GREP_INDEX_CONTENT_BYTES',
                                                str(20 * 1024 * 1024)) or 20 * 1024 * 1024)
-
 _GREP_INDEX_ARGV_BUDGET = max(64 * 1024, min(1024 * 1024,
                               int(os.environ.get('TOFU_GREP_INDEX_ARGV_BUDGET',
                                                  str(512 * 1024)) or 512 * 1024)))
 
 
 def _index_chunk_env_override():
-    """Explicit operator profile ``(jobs, chunk_cap)`` or None (auto-probe)."""
-    if 'TOFU_GREP_INDEX_JOBS' not in os.environ and 'TOFU_GREP_INDEX_CHUNK' not in os.environ:
-        return None
-    jobs = max(1, int(os.environ.get('TOFU_GREP_INDEX_JOBS', '4') or 4))
-    cap = max(1, min(100_000, int(os.environ.get('TOFU_GREP_INDEX_CHUNK', '1500') or 1500)))
-    return jobs, cap
+    """Explicit operator profile ``(jobs, chunk_cap)`` or None (auto-probe, Rust)."""
+    res = _rust_bridge.call('rt_index_chunk_env_override', {
+        'has_jobs': 'TOFU_GREP_INDEX_JOBS' in os.environ,
+        'has_chunk': 'TOFU_GREP_INDEX_CHUNK' in os.environ,
+        'jobs_raw': os.environ.get('TOFU_GREP_INDEX_JOBS', ''),
+        'chunk_raw': os.environ.get('TOFU_GREP_INDEX_CHUNK', ''),
+    })
+    return (int(res[0]), int(res[1])) if res is not None else None
 
 
 def _chunk_paths(paths, byte_budget, count_budget):
-    """Split *paths* into argv-safe chunks (byte AND count bounded)."""
-    chunks, cur, cur_bytes = [], [], 0
-    for p in paths:
-        need = len(p) + 1
-        if cur and (cur_bytes + need > byte_budget or len(cur) >= count_budget):
-            chunks.append(cur)
-            cur, cur_bytes = [], 0
-        cur.append(p)
-        cur_bytes += need
-    if cur:
-        chunks.append(cur)
-    return chunks
+    """Split *paths* into argv-safe chunks (byte AND count bounded, Rust)."""
+    return _rust_bridge.call('rt_chunk_paths', {
+        'paths': list(paths), 'byte_budget': int(byte_budget), 'count_budget': int(count_budget),
+    })
 
 
 def _run_index_chunks(base, pattern, ctx_n, cap, count_only, cands, deadline,
@@ -1863,13 +1220,10 @@ def _run_index_chunks(base, pattern, ctx_n, cap, count_only, cands, deadline,
     else:
         i0, probe_out, probe_to, probe_un, probe_dt, probe_res = _run_one(
             0, cands[:probe_size])
-        content_heavy = total_bytes > _GREP_INDEX_CONTENT_BYTES
-        if probe_dt >= _GREP_INDEX_PROBE_FAST_S:
-            jobs, chunk_cap = 8, 600       # latency-bound mount
-        elif content_heavy:
-            jobs, chunk_cap = 8, 1500      # cheap opens, heavy content reads
-        else:
-            jobs, chunk_cap = 2, 100_000   # fast mount, little content
+        jobs, chunk_cap = _rust_bridge.call('rt_pick_index_profile', {
+            'probe_dt': float(probe_dt), 'probe_fast_s': float(_GREP_INDEX_PROBE_FAST_S),
+            'total_bytes': int(total_bytes), 'content_bytes': int(_GREP_INDEX_CONTENT_BYTES),
+        })
         logger.debug('[Tools] index grep probe: %.0fms for %d files, %.1fMB candidates '
                      '→ profile jobs=%d chunk=%d',
                      probe_dt * 1000, probe_size, total_bytes / 1048576, jobs, chunk_cap)
@@ -1949,7 +1303,7 @@ def _count_skipped_chunks(base, pattern, chunks, deadline):
         return None
     total = 0
     capped = False
-    files: dict[str, list[int]] = {}
+    withheld = None
     cancel_event = threading.Event()
 
     def _run_count(_index, chunk):
@@ -1977,32 +1331,29 @@ def _count_skipped_chunks(base, pattern, chunks, deadline):
                 logger.debug('[Tools] grep count pass chunk failed: %s', e)
                 capped = True
                 continue
-            for line in out.decode('utf-8', errors='replace').splitlines():
-                path, _sep, num = line.rpartition(':')
-                try:
-                    count = int(num)
-                except ValueError:
-                    continue
-                if not path or count <= 0:
-                    continue
-                _merge_file_stats(files, path, count, 0, 0)
-                total += count
+            parsed = _rust_bridge.call('rt_parse_count_lines', {
+                'stdout': out.decode('utf-8', errors='replace'),
+            })
+            chunk_files, chunk_total = parsed['files'], int(parsed['total'])
+            if chunk_files:
+                total += chunk_total
+                withheld = _merge_withheld(withheld, {
+                    'limit_hit': True, 'total': chunk_total,
+                    'files': chunk_files, 'capped': False,
+                })
             if to or total >= _COUNT_PASS_TOTAL_CEILING:
                 capped = True
                 break
     finally:
         cancel_event.set()
         pool.shutdown(wait=True, cancel_futures=True)
-    if not files and not capped:
+    if withheld is None and not capped:
         return None
-    return {
-        'limit_hit': True,
-        'total': total,
-        'files': tuple(sorted(
-            ((p, s[0], s[1], s[2]) for p, s in files.items()),
-            key=lambda r: (-r[1], r[0]))),
-        'capped': capped,
-    }
+    if withheld is None:
+        return {'limit_hit': True, 'total': 0, 'files': (), 'capped': True}
+    withheld['capped'] = bool(withheld.get('capped') or capped)
+    withheld['files'] = tuple(tuple(r) for r in withheld.get('files', ()))
+    return withheld
 
 
 def _run_pool(_run_one, chunks, jobs, results, offset, count_only, cap, match_re,
@@ -2020,11 +1371,8 @@ def _run_pool(_run_one, chunks, jobs, results, offset, count_only, cap, match_re
     unavailable = False
     cap_stop = False
     last = offset - 1
-    limit_hit = False
     complete = True
-    remainder_total = 0
-    remainder_capped = False
-    remainder_files: dict[str, list[int]] = {}
+    withheld = None
     pool = InstrumentedThreadPoolExecutor(max_workers=max(1, jobs),
         metric_pool='project-read', thread_name_prefix='project-read')
     try:
@@ -2044,13 +1392,14 @@ def _run_pool(_run_one, chunks, jobs, results, offset, count_only, cap, match_re
             if res is None:
                 complete = False  # failed chunk: coverage unknown
             elif res.limit_reached:
-                limit_hit = True
                 complete = complete and res.remainder_complete \
                     and not res.remainder_total
-                remainder_total += res.remainder_total
-                remainder_capped = remainder_capped or res.remainder_capped
-                for path, count, lo, hi in res.remainder_files:
-                    _merge_file_stats(remainder_files, path, count, lo, hi)
+                withheld = _merge_withheld(withheld, {
+                    'limit_hit': True,
+                    'total': res.remainder_total,
+                    'files': [list(r) for r in res.remainder_files],
+                    'capped': res.remainder_capped,
+                })
             if to:
                 timed_out = True
                 break  # later chunks unreliable — report partial
@@ -2066,17 +1415,9 @@ def _run_pool(_run_one, chunks, jobs, results, offset, count_only, cap, match_re
         if cancel_event is not None:
             cancel_event.set()
         pool.shutdown(wait=True, cancel_futures=True)
-    withheld = None
-    if limit_hit:
-        withheld = {
-            'limit_hit': True,
-            'total': remainder_total,
-            'files': tuple(sorted(
-                ((p, s[0], s[1], s[2]) for p, s in remainder_files.items()),
-                key=lambda r: (-r[1], r[0]))),
-            'capped': remainder_capped,
-            'complete': complete,
-        }
+    if withheld is not None:
+        withheld['files'] = tuple(tuple(r) for r in withheld.get('files', ()))
+        withheld['complete'] = complete
     return results, timed_out, unavailable, cap_stop, withheld, last
 
 
@@ -2213,96 +1554,14 @@ def _glob_path(path, base):
 
 def _python_grep(base, target, pattern, include=None, cap=MAX_GREP_RESULTS,
                  count_only=False, from_line=None):
-    capability_note = (
-        '[limited Python fallback: rg is unavailable and GNU grep is missing '
-        'or cannot apply this include glob; supports case-insensitive Python '
-        'regex, one include glob, and text files only]\n')
-    try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error as e:
-        logger.debug('[Tools] python_grep invalid regex pattern: %s', e, exc_info=True)
-        return capability_note + f'Invalid pattern: {e}'
-    include_glob = glob_match.compile_glob(include) if include else None
-    gi_patterns = _load_gitignore_patterns(base)
-    match_count = 0
-    matches = []
-    timeout_val = _get_io_timeout(base, default=40)
-    deadline = time.time() + timeout_val
-    for root, dirs, files in os.walk(target):
-        # Prune IGNORE_DIRS and ignore-rule-matched directories
-        pruned = []
-        for d in dirs:
-            if d in IGNORE_DIRS:
-                continue
-            if gi_patterns:
-                d_rel = os.path.relpath(os.path.join(root, d), base)
-                if _gitignore_match(d_rel, True, gi_patterns):
-                    continue
-            pruned.append(d)
-        dirs[:] = pruned
-        for fname in files:
-            if include_glob is not None and not include_glob.matches(
-                    fname if include_glob.name_only
-                    else _glob_path(os.path.join(root, fname), base)):
-                continue
-            if (fname in IGNORE_FILES
-                    or os.path.splitext(fname)[1].lower() in BINARY_EXTENSIONS):
-                continue
-            fp = os.path.join(root, fname)
-            # .gitignore check for files
-            if gi_patterns:
-                f_rel = os.path.relpath(fp, base)
-                if _gitignore_match(f_rel, False, gi_patterns):
-                    continue
-            try:
-                with open(fp, errors='replace') as f:
-                    for i, line in enumerate(f, 1):
-                        if from_line and i < from_line:
-                            continue
-                        if regex.search(line):
-                            match_count += 1
-                            if not count_only:
-                                rel = os.path.relpath(fp, base)
-                                matches.append(f'{rel}:{i}:{line.rstrip()}')
-                            if not count_only and len(matches) >= cap:
-                                break
-            except Exception as e:
-                logger.debug('[Tools] grep file read failed for %s: %s', fp, e, exc_info=True)
-                continue
-            if not count_only and len(matches) >= cap:
-                break
-        if not count_only and len(matches) >= cap:
-            break
-        if time.time() > deadline:
-            if not count_only:
-                matches.append(f'[grep timed out after {timeout_val}s - '
-                               f'try a more specific path or pattern]')
-            logger.warning('[Tools] python_grep timed out after %ds', timeout_val)
-            break
-
-    if count_only:
-        hdr = f'grep "{pattern}"'
-        if include:
-            hdr += f' ({include})'
-        return capability_note + f'{hdr} \u2014 {match_count} matches (count only)'
-
-    if not matches:
-        return capability_note + f'No matches found for: {pattern}'
-    max_line_len = 300
-    max_total_chars = 12000
-    truncated = []
-    total = 0
-    for m in matches:
-        if len(m) > max_line_len:
-            m = m[:max_line_len] + '  \u2026(truncated)'
-        total += len(m) + 1
-        if total > max_total_chars:
-            truncated.append(f'\u2026 (output truncated at {max_total_chars} chars)')
-            break
-        truncated.append(m)
-    return (capability_note
-            + f'grep results ({len(matches)} matches):\n\n'
-            + '\n'.join(truncated))
+    """Bounded regex fallback search when rg and GNU grep cannot serve the query (Rust engine)."""
+    return _rust_bridge.call('read_fallback_grep', {
+        'base': base, 'target': target, 'pattern': pattern, 'include': include, 'cap': int(cap),
+        'count_only': bool(count_only), 'from_line': from_line,
+        'timeout_s': float(_get_io_timeout(base, default=40)), 'ignore_dirs': list(IGNORE_DIRS),
+        'ignore_files': list(IGNORE_FILES), 'binary_exts': list(BINARY_EXTENSIONS),
+        'ignore_rule_files': list(tree_index.IGNORE_RULE_FILES),
+    })
 
 
 def _find_via_index(base, target, pattern, cap, *, case_sensitive=False):
@@ -2340,30 +1599,13 @@ def _find_via_index(base, target, pattern, cap, *, case_sensitive=False):
 
 def _fd_find(target, base, pattern, cap, *, case_sensitive=False,
              respect_project_ignores=True):
-    """Find files using fd-find (3-4x faster than os.walk on large dirs).
-
-    Returns ``(relative_path, size)`` rows, or ``None`` if fd fails.
-    """
+    """Find files using fd-find; argv building & result parsing in Rust."""
     io_timeout = _get_io_timeout(target, default=30)
-    cmd = [_FD_BIN, '-g', pattern, target,
-           '--type', 'f',
-           '--max-results', str(cap)]
-    cmd.append('--case-sensitive' if case_sensitive else '--ignore-case')
-    # Hidden files are searched in both modes; only ignore handling differs.
-    cmd.append('--hidden')
-    if respect_project_ignores:
-        for d in sorted(IGNORE_DIRS):
-            cmd.extend(['--exclude', d])
-    else:
-        # A translated shell ``find`` must not silently omit ignored files
-        # merely because the project navigation index does.
-        cmd.append('--no-ignore')
-    # fd auto-respects .gitignore only inside a git repo (.git/ present).
-    # Explicitly point fd at .gitignore when there is no .git/ dir.
-    if respect_project_ignores and base:
-        gitignore = os.path.join(base, '.gitignore')
-        if os.path.isfile(gitignore) and not os.path.isdir(os.path.join(base, '.git')):
-            cmd.extend(['--ignore-file', gitignore])
+    cmd = _rust_bridge.call('rt_build_fd_cmd', {
+        'fd_bin': _FD_BIN, 'target': target, 'base': base or '', 'pattern': pattern, 'cap': int(cap),
+        'case_sensitive': bool(case_sensitive),
+        'respect_project_ignores': bool(respect_project_ignores), 'ignore_dirs': list(IGNORE_DIRS),
+    })
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=io_timeout,
@@ -2371,18 +1613,10 @@ def _fd_find(target, base, pattern, cap, *, case_sensitive=False,
         if result.returncode not in (0, 1):  # 1 = no matches (normal)
             logger.debug('[Tools] fd returned code %d: %s', result.returncode, result.stderr[:200])
             return None
-        lines = [l.strip() for l in result.stdout.strip().split('\n') if l.strip()]
-        matches = []
-        for line in lines[:cap]:
-            full = line if os.path.isabs(line) else os.path.join(target, line)
-            rel = os.path.relpath(full, base)
-            try:
-                sz = os.path.getsize(full)
-            except Exception as e:
-                logger.debug('[Tools] getsize failed for %s: %s', rel, e, exc_info=True)
-                sz = 0
-            matches.append((rel, sz))
-        return matches
+        rows = _rust_bridge.call('rt_parse_fd_output', {
+            'stdout': result.stdout or '', 'target': target, 'base': base, 'cap': int(cap),
+        })
+        return [(r[0], int(r[1])) for r in rows]
     except subprocess.TimeoutExpired:
         logger.warning('[Tools] fd timed out after %ds for pattern=%s in %s',
                        io_timeout, pattern, os.path.relpath(target, base))
@@ -2398,158 +1632,51 @@ def _fd_find(target, base, pattern, cap, *, case_sensitive=False,
 
 def _python_find(target, base, pattern, cap, *, case_sensitive=False,
                  respect_project_ignores=True, shell_glob=False):
-    """Find files using a bounded ``scandir`` DFS + glob fallback.
-
-    Unlike ``os.walk``, this does not first materialize every name in a huge
-    directory. Traversal retains a directory stack; notices and returned matches have
-    explicit presentation bounds. Directory depth does not discard candidates.
-    *pattern* is a project glob (``glob_match``); ``shell_glob`` instead keeps
-    GNU ``find -name`` fnmatch on the entry name for a translated shell find.
-    """
-    gi_patterns = (
-        _load_gitignore_patterns(base) if respect_project_ignores else [])
-    matches = []
-    scanned = 0
-    timeout_val = _get_io_timeout(base, default=30)
-    deadline = time.time() + timeout_val
-    if shell_glob:
-        comparable_pattern = pattern if case_sensitive else pattern.lower()
-
-        def selected(name, path):
-            return fnmatch.fnmatchcase(
-                name if case_sensitive else name.lower(), comparable_pattern)
-    else:
-        name_glob = glob_match.compile_glob(
-            pattern, case_sensitive=case_sensitive)
-
-        def selected(name, path):
-            return name_glob.matches(
-                name if name_glob.name_only else _glob_path(path, base))
-    stack = [(target, 0)]
-    error_notices = 0
-    while stack:
-        root, depth = stack.pop()
-        child_directories = []
-        try:
-            with os.scandir(root) as iterator:
-                for entry in iterator:
-                    scanned += 1
-                    if scanned % 256 == 0 and time.time() > deadline:
-                        matches.append((
-                            None,
-                            f'[search timed out after {timeout_val}s - '
-                            'try a more specific path]',
-                        ))
-                        return matches
-                    name = entry.name
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        is_file = entry.is_file(follow_symlinks=False)
-                    except OSError as exc:
-                        logger.debug('[Tools] find type check failed for %s: %s',
-                                     entry.path, exc)
-                        continue
-                    if is_dir:
-                        if respect_project_ignores and name in IGNORE_DIRS:
-                            continue
-                        rel = os.path.relpath(entry.path, base)
-                        if gi_patterns and _gitignore_match(
-                                rel, True, gi_patterns):
-                            continue
-                        child_directories.append((entry.path, depth + 1))
-                        continue
-                    if not is_file:
-                        continue
-                    if not selected(name, entry.path):
-                        continue
-                    rel = os.path.relpath(entry.path, base)
-                    if gi_patterns and _gitignore_match(
-                            rel, False, gi_patterns):
-                        continue
-                    try:
-                        stat_result = entry.stat(follow_symlinks=False)
-                    except OSError as exc:
-                        logger.debug('[Tools] find stat failed for %s: %s',
-                                     entry.path, exc)
-                        continue
-                    matches.append((rel, stat_result.st_size))
-                    if len(matches) >= cap:
-                        return matches
-        except OSError as exc:
-            logger.debug('[Tools] find scan failed for %s: %s', root, exc)
-            if error_notices < 8:
-                error_notices += 1
-                matches.append((
-                    None,
-                    f'[unable to scan {os.path.relpath(root, base)}: {exc}]',
-                ))
-        # Reverse restores the directory encounter order under LIFO traversal.
-        stack.extend(reversed(child_directories))
-        if time.time() > deadline:
-            matches.append((
-                None,
-                f'[search timed out after {timeout_val}s - '
-                'try a more specific path]',
-            ))
-            return matches
-    return matches
+    """Find files using a bounded DFS + glob fallback (Rust engine)."""
+    rows = _rust_bridge.call('read_fallback_find', {
+        'target': target, 'base': base, 'pattern': pattern, 'cap': int(cap),
+        'case_sensitive': bool(case_sensitive),
+        'respect_project_ignores': bool(respect_project_ignores), 'shell_glob': bool(shell_glob),
+        'timeout_s': float(_get_io_timeout(base, default=30)), 'ignore_dirs': list(IGNORE_DIRS),
+        'ignore_rule_files': list(tree_index.IGNORE_RULE_FILES),
+    })
+    return [(r[0], r[1]) for r in rows]
 
 
 
 def tool_grep_batch(base, searches, *, owner_user_id=None):
-    """Batch grep: run multiple searches in one call.
-
-    Each spec in *searches* is ``{pattern, path?, include?, context_lines?, max_results?, count_only?, from_line?}``.
-    Returns combined results separated by headers.
-
-    Args:
-        base: Project root directory.
-        searches: List of search spec dicts.
-    """
-    if not searches or not isinstance(searches, list):
-        return 'Error: "searches" must be a non-empty array of {pattern, ...} objects.'
-
+    """Batch grep: run multiple searches in one call (Rust spec validation)."""
+    plan = _rust_bridge.call('rt_validate_batch_searches', {'searches': searches}, sanitize=True)
+    if not plan['ok']:
+        return plan['error']
     parts = []
-    for i, spec in enumerate(searches):
-        if not isinstance(spec, dict) or 'pattern' not in spec:
-            parts.append(f'[{i+1}] Error: each entry must have a "pattern" field')
+    for item in plan['items']:
+        if not item['valid']:
+            parts.append(item['error'])
             continue
-        result = tool_grep(
-            base,
-            spec['pattern'],
-            rel_path=spec.get('path'),
-            include=spec.get('include'),
-            context_lines=spec.get('context_lines'),
-            max_results=spec.get('max_results'),
+        spec = searches[item['index']]
+        parts.append(tool_grep(
+            base, spec['pattern'], rel_path=spec.get('path'), include=spec.get('include'),
+            context_lines=spec.get('context_lines'), max_results=spec.get('max_results'),
             count_only=bool(spec.get('count_only', False)),
-            owner_user_id=owner_user_id,
-            from_line=spec.get('from_line'),
-        )
-        parts.append(result)
-
+            owner_user_id=owner_user_id, from_line=spec.get('from_line'),
+        ))
     return '\n\n'.join(parts)
 
 
 def tool_find_files_batch(base, searches):
-    """Batch find: run multiple find operations in one call.
-
-    Each spec in *searches* is ``{pattern, path?, max_results?}``.
-    Returns combined results separated by headers.
-
-    Args:
-        base: Project root directory.
-        searches: List of find spec dicts.
-    """
-    if not searches or not isinstance(searches, list):
-        return 'Error: "searches" must be a non-empty array of {pattern, ...} objects.'
-
+    """Batch find: run multiple find operations in one call (Rust spec validation)."""
+    plan = _rust_bridge.call('rt_validate_batch_searches', {'searches': searches}, sanitize=True)
+    if not plan['ok']:
+        return plan['error']
     parts = [None] * len(searches)
     pending = {}
-    for i, spec in enumerate(searches):
-        if not isinstance(spec, dict) or 'pattern' not in spec:
-            parts[i] = f'[{i+1}] Error: each entry must have a "pattern" field'
+    for item in plan['items']:
+        i = item['index']
+        if not item['valid']:
+            parts[i] = item['error']
         else:
-            pending[i] = spec
+            pending[i] = searches[i]
     if len(pending) == 1:
         i, spec = next(iter(pending.items()))
         parts[i] = tool_find_files(
@@ -2598,18 +1725,10 @@ def tool_find_files(base, pattern, rel_path=None, max_results=None, *,
         return f'Not a directory: {rel_path or "."}'
     cap = max(1, min(int(max_results), 500)) if max_results else 100
     query_cap = cap + 1
-    # A recursive name glob includes files directly under the search root.
-    # Canonicalize this shared case before selecting index/fd/walk, keeping
-    # directory-bearing patterns on the existing project-relative path lane.
     match_pattern = pattern
     name_glob = None  # shell_output keeps GNU find -name semantics instead
     if not shell_output:
-        prefix_chars = 0
-        while pattern.startswith('**/', prefix_chars):
-            prefix_chars += 3
-        candidate = pattern[prefix_chars:]
-        if '/' not in candidate:
-            match_pattern = candidate
+        match_pattern = _rust_bridge.call('rt_canonicalize_find_pattern', {'pattern': pattern})
         try:
             name_glob = glob_match.compile_glob(
                 match_pattern, case_sensitive=case_sensitive)
@@ -2625,10 +1744,7 @@ def tool_find_files(base, pattern, rel_path=None, max_results=None, *,
 
     if matches is None:
         if respect_project_ignores:
-            # No index yet — build it behind the live walk. A shell-compatible
-            # search deliberately skips the filtered index instead.
             tree_index.warm(base)
-        # fd globs match names only; a project-relative glob walks instead.
         if _FD_BIN and (name_glob is None or name_glob.name_only):
             t0 = time.perf_counter()
             matches = _fd_find(
@@ -2636,8 +1752,7 @@ def tool_find_files(base, pattern, rel_path=None, max_results=None, *,
                 case_sensitive=case_sensitive,
                 respect_project_ignores=respect_project_ignores)
             if matches is not None:
-                elapsed = (time.perf_counter() - t0) * 1000
-                logger.debug('[Tools] fd found %d files in %.1fms', len(matches), elapsed)
+                logger.debug('[Tools] fd found %d files in %.1fms', len(matches), (time.perf_counter() - t0) * 1000)
 
     if matches is None:
         t0 = time.perf_counter()
@@ -2646,37 +1761,9 @@ def tool_find_files(base, pattern, rel_path=None, max_results=None, *,
             case_sensitive=case_sensitive,
             respect_project_ignores=respect_project_ignores,
             shell_glob=shell_output)
-        elapsed = (time.perf_counter() - t0) * 1000
-        logger.debug('[Tools] os.walk found %d files in %.1fms', len(matches), elapsed)
+        logger.debug('[Tools] os.walk found %d files in %.1fms', len(matches), (time.perf_counter() - t0) * 1000)
 
-    if not matches:
-        return '' if shell_output else f'No files matching: {pattern}'
-    real_matches = [row for row in matches if row[0] is not None]
-    notices = [row[1] for row in matches if row[0] is None]
-    was_capped = len(real_matches) > cap
-    real_matches = real_matches[:cap]
-    capped_notice = (
-        f'[results capped at {cap}; narrow the pattern or path]'
-        if was_capped else '')
-    if shell_output:
-        requested_path = str(rel_path or '.')
-        dot_prefixed = requested_path == '.' or requested_path.startswith('./')
-        lines = [
-            (f'./{rel}' if dot_prefixed and not str(rel).startswith('./')
-             else str(rel))
-            for rel, _size in real_matches
-        ]
-        lines.extend(f'find: {notice}' for notice in notices)
-        if capped_notice:
-            lines.append(f'find: {capped_notice}')
-        return '\n'.join(lines)
-    hdr = f'Files matching "{pattern}"'
-    if rel_path:
-        hdr += f' in {rel_path}'
-    rendered = [f'  {rel} ({_fmt_size(size)})'
-                for rel, size in real_matches]
-    rendered.extend(f'  {notice}' for notice in notices)
-    if capped_notice:
-        rendered.append(f'  {capped_notice}')
-    return (hdr + f' ({len(real_matches)} found):\n\n'
-            + '\n'.join(rendered))
+    return _rust_bridge.call('rt_render_find_results', {
+        'pattern': pattern, 'rel_path': rel_path, 'matches': [list(row) for row in (matches or ())],
+        'cap': cap, 'shell_output': bool(shell_output),
+    })

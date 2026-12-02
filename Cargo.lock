@@ -1340,6 +1340,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tofu-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "tofu-cli"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tofu-manager",
+]
+
+[[package]]
+name = "tofu-licensing"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "tofu-manager"
 version = "0.1.0"
 dependencies = [
@@ -1360,6 +1392,18 @@ dependencies = [
  "rand_xorshift",
  "scoped-tls",
  "wasm_sync",
+]
+
+[[package]]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

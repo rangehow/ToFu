@@ -19,6 +19,7 @@ from typing import Callable
 
 from lib.agent_core.events import EventType, build_event
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 
 
 logger = get_logger(__name__)
@@ -80,11 +81,6 @@ class BoundedTextDeltaCoalescer:
         with self._condition:
             if self._closed:
                 raise RuntimeError('text delta coalescer is closed')
-            # The cumulative task projection and this event buffer are one
-            # ordering boundary. Updating projection state before acquiring
-            # this lock lets a worker snapshot bytes whose delta has not yet
-            # entered the buffer; updating it afterward makes the first
-            # synchronous emit persist a stale projection.
             if self._accumulate is not None:
                 self._accumulate(content, thinking)
             self._raw_chunks += 1
@@ -111,10 +107,6 @@ class BoundedTextDeltaCoalescer:
             if self._closed:
                 return
             if not self._first_emitted:
-                # Use the same retained buffer as every later flush. If the
-                # synchronous leading-edge emit fails, close/error handling
-                # can retry without losing bytes already accumulated in the
-                # task projection.
                 self._flush_locked()
                 self._first_emitted = True
             elif self._pending_chars >= self._max_chars:
@@ -254,16 +246,16 @@ class TaskTextDeltaCoalescer:
             from lib.turn_lifecycle import next_progress_projection_deadline
             deadline = lambda: next_progress_projection_deadline(attempt_id)
             if max_chars is None:
-                from lib.agent_core.storage_event_policy import (
-                    resolve_storage_event_budget, STORAGE_EVENT_FRAME_HEADROOM_BYTES,
-                )
                 from lib.agent_core.generated_task_event_delivery_contract import PROGRESS_BATCH_MAX_WIRE_BYTES
-                # Reuse both existing frame envelopes and metadata headroom.
-                # JSON control characters need six bytes; the short deadline,
-                # not a tiny character cap, sets ordinary streaming cadence.
-                frame_bytes = min(resolve_storage_event_budget().event_max_bytes,
-                    max(1, PROGRESS_BATCH_MAX_WIRE_BYTES - STORAGE_EVENT_FRAME_HEADROOM_BYTES))
-                max_chars = max(1, frame_bytes // 6)
+                from lib.agent_core.storage_event_policy import (
+                    STORAGE_EVENT_FRAME_HEADROOM_BYTES, resolve_storage_event_budget,
+                )
+                max_chars = int(_rust_bridge.call(
+                    'manager.compute_coalescer_max_chars',
+                    {'event_max_bytes': int(resolve_storage_event_budget().event_max_bytes),
+                     'batch_max_wire_bytes': int(PROGRESS_BATCH_MAX_WIRE_BYTES),
+                     'headroom_bytes': int(STORAGE_EVENT_FRAME_HEADROOM_BYTES)},
+                    sanitize=True))
         if max_chars is None:
             max_chars = TEXT_DELTA_MAX_CHARS
         self._coalescer = BoundedTextDeltaCoalescer(

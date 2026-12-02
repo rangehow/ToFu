@@ -19,18 +19,11 @@ before the verdict is settled.
 
 from __future__ import annotations
 
-import re
 from typing import Any, NamedTuple
 
 from lib.log import get_logger
 
 logger = get_logger(__name__)
-
-# Mirrors the model-view composition in conv_message_builder._transform: the
-# authored text has its notranslate tags stripped, quotes/references precede
-# it and inline document blocks follow this separator.
-_NOTRANSLATE_TAGS = re.compile(r'</?(?:notranslate|nt)>', re.IGNORECASE)
-_DOCUMENT_SEPARATOR = '\n\n' + '═' * 50
 
 
 class SettledInput(NamedTuple):
@@ -206,98 +199,56 @@ def _rebind(task: dict[str, Any], settled: SettledInput) -> None:
             task.get('id') or '?', exc, exc_info=True)
 
 
-def _model_text(text: str) -> str:
-    if '<notranslate>' in text or '<nt>' in text:
-        return _NOTRANSLATE_TAGS.sub('', text)
-    return text
-
-
-def _authored_span(text: str, authored: str) -> tuple[int, int] | None:
-    """Locate authored text after any quote/reference prefix, before documents."""
-    cut = text.find(_DOCUMENT_SEPARATOR)
-    end = len(text) if cut < 0 else cut
-    start = end - len(authored)
-    if (not authored or start < 0 or text[start:end] != authored
-            or (start and not text[:start].endswith('\n\n'))):
-        return None
-    return start, end
-
-
-def _rewrite(text: str, original: str, translated: str) -> str | None:
-    # Checked first: every later request re-applies the substitution, and a
-    # translation ending in its own source must not be substituted again.
-    if _authored_span(text, translated) is not None:
-        # The committed translation was already read into this model view.
-        return text
-    span = _authored_span(text, original)
-    if span is None:
-        return None
-    return text[:span[0]] + translated + text[span[1]:]
-
-
-def _rewrite_input(messages, input_turn_id, original, translated) -> str | None:
-    """Rewrite the input Turn's model message; return its text for ``lastUserQuery``.
-
-    The message is found by the Turn identity the model-view builder keeps on
-    it, so steers and context carriers appended after it are never mistaken
-    for the input.
-    """
-    message = next((item for item in reversed(messages or ())
-                    if isinstance(item, dict) and item.get('role') == 'user'
-                    and item.get('_turnId') == input_turn_id), None)
-    content = None if message is None else message.get('content')
-    if isinstance(content, str):
-        replaced = _rewrite(content, original, translated)
-        if replaced is None:
-            return None
-        message['content'] = replaced
-        return replaced[:500]
-    if isinstance(content, list):
-        for block in reversed(content):
-            if not isinstance(block, dict) or block.get('type') != 'text':
-                continue
-            replaced = _rewrite(str(block.get('text') or ''), original, translated)
-            if replaced is not None:
-                block['text'] = replaced
-                return ' '.join(
-                    str(item.get('text') or '') for item in content
-                    if isinstance(item, dict) and item.get('type') == 'text')[:500]
-    return None
-
-
 def _carry(task: dict[str, Any], input_turn_id: str, original: str,
            translated: str) -> None:
-    """Substitute the translation into the task's model view."""
-    model_original = _model_text(original)
-    model_translated = _model_text(translated)
-    query = _rewrite_input(
-        task.get('messages'), input_turn_id, model_original, model_translated)
-    if query is None:
+    """Substitute the translation into the task's model view via Rust."""
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    messages = task.get('messages')
+    if not isinstance(messages, list):
+        messages = []
+    slim = [
+        {'role': m.get('role'), '_turnId': m.get('_turnId'), 'content': m.get('content')}
+        if isinstance(m, dict) else None
+        for m in messages
+    ]
+    res = _bridge.call(
+        'execution_and_rounds.rewrite_input_messages',
+        {
+            'messages': slim,
+            'input_turn_id': str(input_turn_id),
+            'original': str(original),
+            'translated': str(translated),
+        },
+        sanitize=True,
+    )
+    if res is None:
         logger.warning(
             '[Task %s] translated input not found in the model view; '
             'the model sees the authored text', task.get('id') or '?')
         return
-    task['lastUserQuery'] = query
+    target = messages[int(res['message_index'])]
+    if res['block_index'] is None:
+        target['content'] = res['new_text']
+    else:
+        target['content'][int(res['block_index'])]['text'] = res['new_text']
+    task['lastUserQuery'] = res['query']
 
 
 def model_view_carries(task: dict[str, Any], text: Any) -> bool:
     """Whether the latest user message of the model view holds ``text``."""
     if not isinstance(text, str) or not text:
         return False
-    authored = _model_text(text)
-    for message in reversed(task.get('messages') or []):
-        if not isinstance(message, dict) or message.get('role') != 'user':
-            continue
-        content = message.get('content')
-        if isinstance(content, str):
-            return _authored_span(content, authored) is not None
-        if isinstance(content, list):
-            return any(
-                isinstance(block, dict) and block.get('type') == 'text'
-                and _authored_span(str(block.get('text') or ''), authored) is not None
-                for block in content)
-        return False
-    return False
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    slim = [
+        {'role': m.get('role'), 'content': m.get('content')}
+        if isinstance(m, dict) else None
+        for m in (task.get('messages') or [])
+    ]
+    return bool(_bridge.call(
+        'execution_and_rounds.model_view_carries',
+        {'messages': slim, 'text': text},
+        sanitize=True,
+    ))
 
 
 __all__ = [

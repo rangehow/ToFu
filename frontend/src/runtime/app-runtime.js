@@ -8,7 +8,7 @@ import { createSelectionBranch } from '../selection-branch';
 import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
 
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
@@ -155,7 +155,6 @@ import { createExplicitFallbackRecovery } from '../conversation/application/expl
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createPreferenceActionsController } from '../features/memory/preference-actions';
 import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
 import { createGlobalRouterEntry } from '../features/global-router';
 import { createRouterWatchdogEntry } from '../features/router-watchdog';
@@ -940,40 +939,51 @@ function _removeTranslatingBubble(conversationId) {
   sendPreparationOverlay.remove(conversationId);
 }
 
-const preferenceActionsController = createPreferenceActionsController({
-  resolvePendingPreference: async (pendingId, accept) => {
-    await Api.profile.resolvePending(pendingId, accept);
-  },
-  undoContextChange: async (changeId) => {
-    await Api.userContext.undo(changeId);
-  },
-  translate: (key) => t(key),
-  iconHtml: (name, size) => Icon(name, size),
-  reportResolveFailure: (error) => {
-    console.warn('[resolvePreference] failed', error);
-    if (typeof showToast === 'function') {
-      showToast('⚠️', 'Error', String(error), 4000);
-    }
-  },
-  reportUndoFailure: (error) => {
-    const detail = error && typeof error === 'object' && 'message' in error
-      ? error.message : error;
-    if (typeof showToast === 'function') {
-      showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
-    }
-  },
-});
+let _preferenceActionsPromise = null;
+function _getPreferenceActionsController() {
+  if (!_preferenceActionsPromise) {
+    _preferenceActionsPromise = loadLazyFeature(
+      'preferenceActions', () => import('../features/memory/preference-actions'),
+    ).then(({ createPreferenceActionsController }) => createPreferenceActionsController({
+      resolvePendingPreference: async (pendingId, accept) => {
+        await Api.profile.resolvePending(pendingId, accept);
+      },
+      undoContextChange: async (changeId) => {
+        await Api.userContext.undo(changeId);
+      },
+      translate: (key) => t(key),
+      iconHtml: (name, size) => Icon(name, size),
+      reportResolveFailure: (error) => {
+        console.warn('[resolvePreference] failed', error);
+        if (typeof showToast === 'function') {
+          showToast('⚠️', 'Error', String(error), 4000);
+        }
+      },
+      reportUndoFailure: (error) => {
+        const detail = error && typeof error === 'object' && 'message' in error
+          ? error.message : error;
+        if (typeof showToast === 'function') {
+          showToast('⚠️', t('context.undoFailed'), String(detail), 4000);
+        }
+      },
+    })).catch((error) => {
+      _preferenceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _preferenceActionsPromise;
+}
 
 /** @param {Element|null} button @param {string} pendingId @param {boolean} accept */
 async function resolvePreference(button, pendingId, accept) {
-  await preferenceActionsController.resolvePreference(
-    button, pendingId, Boolean(accept),
-  );
+  const controller = await _getPreferenceActionsController();
+  await controller.resolvePreference(button, pendingId, Boolean(accept));
 }
 
 /** @param {HTMLButtonElement|null} button @param {string} changeId */
 async function undoContextChange(button, changeId) {
-  await preferenceActionsController.undoContextChange(button, changeId);
+  const controller = await _getPreferenceActionsController();
+  await controller.undoContextChange(button, changeId);
 }
 
 /** @param {any} conversation */
@@ -1548,6 +1558,10 @@ let fetchEnabled = true,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
    * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
   delegateMode = false,
+  /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
+   * or namespace:<ns>). Enforced authoritatively on backend with soft wire
+   * revocation so prompt-cache prefixes stay intact. */
+  disabledTools = [],
   debugVisible = false,
   sidebarSearchQuery = "";
 Object.defineProperty(runtimeScope, 'memoryEnabled', {
@@ -1588,7 +1602,7 @@ let config = _safeJsonParse(
 function _configForPersist() {
   if (!config || !config._modelIsProvisional) return config;
   return Object.assign({}, config, {
-    model: '', modelRef: null, preferredProviderId: '', routing: {},
+    model: '', modelRef: null, preferredProviderId: '', externalRuntime: null, routing: {},
   });
 }
 
@@ -2715,77 +2729,36 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
       ? Object.assign({}, settings.modelRef) : null;
   if (settings.preferredProviderId !== undefined)
     conv.preferredProviderId = settings.preferredProviderId || '';
-  /* The provider that actually served this conv (stamped server-side at
-   * task persist). The context gauge's limit lookup keys on
-   * provider::model — without this mapping the gauge could never resolve
-   * a legacy conv's window and showed "—" forever. */
-  if (settings.provider_id) conv.provider_id = settings.provider_id;
-  if (settings.thinkingDepth) conv.thinkingDepth = settings.thinkingDepth;
-  if (settings.searchMode) conv.searchMode = settings.searchMode;
-  if (settings.fetchEnabled !== undefined)
-    conv.fetchEnabled = settings.fetchEnabled;
-  if (settings.codeExecEnabled !== undefined)
-    conv.codeExecEnabled = settings.codeExecEnabled;
-  if (settings.browserEnabled !== undefined)
-    conv.browserEnabled = settings.browserEnabled;
-  if (settings.desktopEnabled !== undefined)
-    conv.desktopEnabled = settings.desktopEnabled;
-  if (settings.memoryEnabled !== undefined)
-    conv.memoryEnabled = settings.memoryEnabled;
-  if (settings.schedulerEnabled !== undefined)
-    conv.schedulerEnabled = settings.schedulerEnabled;
-  if (settings.autopilotEnabled !== undefined)
-    conv.autopilotEnabled = settings.autopilotEnabled;
-  if (settings.activeFlow !== undefined)
-    conv.activeFlow = settings.activeFlow;
-  if (settings.imageGenEnabled !== undefined)
-    conv.imageGenEnabled = settings.imageGenEnabled;
-  if (settings.imageGenMode !== undefined)
-    conv.imageGenMode = settings.imageGenMode;
-  if (settings.humanGuidanceEnabled !== undefined)
-    conv.humanGuidanceEnabled = settings.humanGuidanceEnabled;
-  if (settings.planMode !== undefined)
-    conv.planMode = settings.planMode === true;
-  if (settings.delegateMode !== undefined)
-    conv.delegateMode = settings.delegateMode === true;
-  /* Per-conversation write approval: only an explicit false means Manual. */
-  if (settings.autoApply !== undefined)
-    conv.autoApply = settings.autoApply !== false;
-  if (settings.imageGenModel)
-    conv.imageGenModel = settings.imageGenModel;
-  if (settings.imageGenProviderId !== undefined)
-    conv.imageGenProviderId = settings.imageGenProviderId || '';
-  if (settings.imageGenCount !== undefined)
-    conv.imageGenCount = settings.imageGenCount;
-  if (settings.imageGenAspect)
-    conv.imageGenAspect = settings.imageGenAspect;
-  if (settings.imageGenResolution)
-    conv.imageGenResolution = settings.imageGenResolution;
-  if (settings.projectPath !== undefined)
-    conv.projectPath = settings.projectPath;
-
-  // Passive creation provenance is navigation evidence, never role authority.
+  if (settings.externalRuntime !== undefined)
+    conv.externalRuntime = settings.externalRuntime && typeof settings.externalRuntime === 'object'
+      ? Object.assign({}, settings.externalRuntime) : null;
+  for (const key of ['provider_id', 'thinkingDepth', 'searchMode', 'imageGenModel', 'source', 'clonedFrom']) {
+    if (settings[key]) conv[key] = settings[key];
+  }
+  for (const key of [
+    'fetchEnabled', 'codeExecEnabled', 'browserEnabled', 'desktopEnabled',
+    'memoryEnabled', 'schedulerEnabled', 'autopilotEnabled', 'activeFlow',
+    'imageGenEnabled', 'imageGenMode', 'humanGuidanceEnabled',
+    'imageGenCount', 'imageGenAspect', 'imageGenResolution',
+    'projectPath', 'projectPaths', 'readOnlyPaths', 'autoTranslate',
+    'pinned', 'pinnedAt', 'folderId', 'autopilotSummaries',
+  ]) {
+    if (settings[key] !== undefined) conv[key] = settings[key];
+  }
+  if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
+  if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
+  if (settings.disabledTools !== undefined) {
+    conv.disabledTools = Array.isArray(settings.disabledTools)
+      ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
+      : [];
+  }
+  if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
+  if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
   if (settings._coordinatorSource !== undefined)
     conv._coordinatorSource = typeof settings._coordinatorSource === 'string'
       && settings._coordinatorSource.length <= 256 ? settings._coordinatorSource : null;
-  if (settings.projectPaths !== undefined)
-    conv.projectPaths = settings.projectPaths;
   if (projection === 'full' || settings.paperDocument !== undefined)
     conv.paperDocument = settings.paperDocument || null;
-  if (settings.readOnlyPaths !== undefined)
-    conv.readOnlyPaths = settings.readOnlyPaths;
-  if (settings.autoTranslate !== undefined)
-    conv.autoTranslate = settings.autoTranslate;
-  if (settings.pinned !== undefined) conv.pinned = settings.pinned;
-  if (settings.pinnedAt !== undefined) conv.pinnedAt = settings.pinnedAt;
-  if (settings.folderId !== undefined) conv.folderId = settings.folderId;
-  if (settings.source) conv.source = settings.source;
-  if (settings.clonedFrom) conv.clonedFrom = settings.clonedFrom;
-  /* Autopilot run summaries — human-only sidecar (runId → {content,
-   * translatedContent?, ts}). Not Turns; rendered as the run fold's
-   * read-only report panel. Round-trips via the settings column. */
-  if (settings.autopilotSummaries !== undefined)
-    conv.autopilotSummaries = settings.autopilotSummaries;
 }
 /* ===== migrated source: core/conversation_catalog.js ===== */
 /* Conversation catalog and metadata persistence.
@@ -4261,7 +4234,8 @@ const _FEATURE_ENTRY_POINTS = [
   'toggleDebug', 'closeDebug', 'copyDebugContent',
   'openRequestInspectorForTask', 'openToolDebugPanel',
   'openCompactionViewer', 'openSlidesEditor',
-  'resolveWriteApproval', 'submitStdinInput', 'submitStdinEof',
+  'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
+  'toggleConvToolsPopover',
   'submitHumanGuidanceChoice', 'submitHumanGuidanceFreeText',
   'selectBatchChoice', 'submitBatchAnswers',
   'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
@@ -4282,1697 +4256,101 @@ const _FEATURE_ENTRY_POINTS = [
 _FEATURE_ENTRY_POINTS.forEach(_installFeatureStub);
 runtimeScope._FEATURE_ENTRY_POINTS = Object.freeze(_FEATURE_ENTRY_POINTS.slice());
 /* ===== migrated source: export-images.js ===== */
-/* ══════════════════════════════════════════════════════════════
-   Export Assistant Message to Phone-Screen Images (9:16, 1080×1920)
-   ══════════════════════════════════════════════════════════════ */
-
+/* Lazy adapter for phone-screen image export (frontend/src/features/export-images.ts). */
 const ExportImages = (() => {
-  // ── Lazy-load html2canvas (199KB) on first use ─────────────
-  let _html2canvasReady = null;
-  function _ensureHtml2Canvas() {
-    if (html2canvas) return Promise.resolve();
-    if (_html2canvasReady) return _html2canvasReady;
-    _html2canvasReady = loadHtml2Canvas().then((module) => { html2canvas = module; });
-    return _html2canvasReady;
+  function _ports() {
+    return {
+      getActiveConv: () => (typeof getActiveConv === 'function' ? getActiveConv() : null),
+      getTurn: (convId, turnId) => runtimeScope.ConversationTurnStore
+        ?.ensureRuntimeStore?.(convId)?.getState?.().turnsById?.[turnId],
+      icon: (name, size) => (typeof Icon === 'function' ? Icon(name, size) : ''),
+      showToast: (iconOrMsg, title, detail) => {
+        if (typeof showToast === 'function') showToast(iconOrMsg, title, detail);
+      },
+    };
   }
-
-  // ── Constants ──────────────────────────────────────────────
-  const PAGE_W = 1080;
-  const PAGE_H = 1920;
-  const PAD_X = 72;
-  const PAD_TOP = 100;
-  const PAD_BOT = 120; // extra room for page number footer
-  const CONTENT_W = PAGE_W - PAD_X * 2;
-  const CONTENT_H = PAGE_H - PAD_TOP - PAD_BOT;
-  const SCALE = 2; // render at 2x for crisp text
-
-  // ── Theme colors (dark) ────────────────────────────────────
-  const THEME = {
-    bg:       '#0a0a0c',
-    bgCard:   '#111115',
-    text:     '#e8e8ed',
-    textSec:  '#9898a8',
-    textTer:  '#6a6a7a',
-    accent:   '#6e56cf',
-    border:   '#2a2a35',
-    codeBg:   '#111115',
-    blockBg:  '#1a1a21',
+  function _load() {
+    return loadLazyFeature('exportImages', () => import('../features/export-images'));
+  }
+  return {
+    exportMessage: (turnId) => _load().then((mod) => mod.exportMessage(turnId, _ports())),
+    exportMessageWithPreview: (turnId) => _load().then((mod) => mod.exportMessageWithPreview(turnId, _ports())),
   };
-
-  /**
-   * Main entry: export an assistant Turn by stable identity.
-   */
-  async function exportMessage(turnId) {
-    const conv = getActiveConv();
-    if (!conv) return;
-    const turn = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)
-      ?.getState?.().turnsById?.[turnId];
-    if (!turn || !['assistant', 'planner'].includes(turn.actor)) return;
-
-    // Show progress toast
-    const toastId = _showProgress('Preparing export…', 0);
-
-    try {
-      // 1. Get the rendered HTML from the DOM
-      const msgEl = Array.from(document.querySelectorAll('[data-turn-id]'))
-        .find(node => node.dataset.turnId === turnId);
-      if (!msgEl) throw new Error('Message element not found');
-
-      const mdEl = msgEl.querySelector('.md-content');
-      if (!mdEl) throw new Error('No content to export');
-
-      // 2. Build the offscreen container
-      const { container, contentDiv } = _createOffscreenContainer();
-      document.body.appendChild(container);
-
-      // 3. Clone content into the measurement container
-      const clonedContent = mdEl.cloneNode(true);
-      // Remove any user-content class (it changes white-space handling)
-      clonedContent.classList.remove('user-content');
-      contentDiv.appendChild(clonedContent);
-
-      // 4. Wait for any images/fonts to settle
-      await new Promise(r => setTimeout(r, 200));
-
-      // 5. Measure & split into pages
-      const pages = _splitIntoPages(contentDiv);
-      _updateProgress(toastId, `Rendering ${pages.length} page(s)…`, 10);
-
-      // 6. Render each page to canvas
-      const images = [];
-      for (let i = 0; i < pages.length; i++) {
-        const pct = 10 + Math.round((i / pages.length) * 80);
-        _updateProgress(toastId, `Rendering page ${i + 1}/${pages.length}…`, pct);
-
-        const canvas = await _renderPage(contentDiv, pages[i], i, pages.length);
-        images.push(canvas);
-      }
-
-      // 7. Download
-      _updateProgress(toastId, 'Downloading…', 95);
-      await _downloadImages(images);
-
-      // 8. Cleanup
-      document.body.removeChild(container);
-      _updateProgress(toastId, `✅ Exported ${images.length} image(s)`, 100);
-      setTimeout(() => _removeProgress(toastId), 2500);
-
-    } catch (err) {
-      console.error('[ExportImages] Error:', err);
-      _updateProgress(toastId, `❌ Export failed: ${err.message}`, -1);
-      setTimeout(() => _removeProgress(toastId), 4000);
-    }
-  }
-
-  // ── Create offscreen measuring/rendering container ─────────
-  function _createOffscreenContainer() {
-    const container = document.createElement('div');
-    container.id = 'export-offscreen';
-    container.style.cssText = `
-      position: fixed; left: -9999px; top: 0; z-index: -1;
-      width: ${CONTENT_W}px; overflow: hidden;
-      background: ${THEME.bg}; color: ${THEME.text};
-      font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
-    `;
-
-    const contentDiv = document.createElement('div');
-    contentDiv.className = 'md-content export-md-content';
-    contentDiv.style.cssText = `
-      width: ${CONTENT_W}px;
-      font-size: 17px;
-      line-height: 1.8;
-      color: ${THEME.text};
-      overflow: visible;
-    `;
-
-    container.appendChild(contentDiv);
-    return { container, contentDiv };
-  }
-
-  // ── Split content into page ranges ─────────────────────────
-  // Returns array of { startY, endY } for each page slice
-  function _splitIntoPages(contentDiv) {
-    const totalHeight = contentDiv.scrollHeight;
-    if (totalHeight <= CONTENT_H) {
-      return [{ startY: 0, endY: totalHeight }];
-    }
-
-    const pages = [];
-    let currentY = 0;
-
-    while (currentY < totalHeight) {
-      let endY = currentY + CONTENT_H;
-      if (endY >= totalHeight) {
-        pages.push({ startY: currentY, endY: totalHeight });
-        break;
-      }
-
-      // Try to find a good break point (between block elements)
-      const breakY = _findBreakPoint(contentDiv, currentY, endY);
-      pages.push({ startY: currentY, endY: breakY });
-      currentY = breakY;
-    }
-
-    return pages;
-  }
-
-  // ── Find a good break point near targetY ───────────────────
-  function _findBreakPoint(contentDiv, startY, targetY) {
-    // Walk all top-level children and find the last one that ends before targetY
-    const children = contentDiv.children;
-    let bestBreak = targetY;
-
-    // Check all descendant elements for break points
-    const allElements = contentDiv.querySelectorAll('p, h1, h2, h3, h4, li, pre, blockquote, table, hr, .code-header, .katex-display, br');
-    let lastGoodBreak = startY + CONTENT_H * 0.3; // minimum 30% fill
-
-    for (const el of allElements) {
-      const rect = el.getBoundingClientRect();
-      const containerRect = contentDiv.getBoundingClientRect();
-      const elBottom = rect.bottom - containerRect.top;
-      const elTop = rect.top - containerRect.top;
-
-      // We want elements that end within our page range
-      if (elBottom > startY && elBottom <= targetY) {
-        // Break after this element
-        if (elBottom > lastGoodBreak) {
-          lastGoodBreak = elBottom;
-        }
-      }
-      // If element starts before target but extends past, break before it
-      if (elTop > startY + CONTENT_H * 0.3 && elTop <= targetY && elBottom > targetY) {
-        if (elTop > startY + CONTENT_H * 0.2) {
-          bestBreak = elTop;
-          return bestBreak;
-        }
-      }
-    }
-
-    return lastGoodBreak > startY ? lastGoodBreak : targetY;
-  }
-
-  // ── Render a single page to canvas ─────────────────────────
-  async function _renderPage(contentDiv, pageRange, pageIdx, totalPages) {
-    const { startY, endY } = pageRange;
-    const sliceH = endY - startY;
-
-    // Create a wrapper with exact page dimensions
-    const pageDiv = document.createElement('div');
-    pageDiv.style.cssText = `
-      width: ${PAGE_W}px;
-      height: ${PAGE_H}px;
-      background: ${THEME.bg};
-      position: fixed;
-      left: -9999px;
-      top: 0;
-      z-index: -1;
-      overflow: hidden;
-    `;
-
-    // ── Decorative header gradient bar ──
-    const headerBar = document.createElement('div');
-    headerBar.style.cssText = `
-      position: absolute; top: 0; left: 0; right: 0; height: 4px;
-      background: linear-gradient(90deg, ${THEME.accent}, #a78bfa, #6e56cf);
-    `;
-    pageDiv.appendChild(headerBar);
-
-    // ── Page number / branding (top-right) ──
-    if (totalPages > 1) {
-      const pageLabel = document.createElement('div');
-      pageLabel.style.cssText = `
-        position: absolute; top: 24px; right: ${PAD_X}px;
-        font-size: 13px; color: ${THEME.textTer};
-        font-family: 'JetBrains Mono', monospace;
-        letter-spacing: 0.05em;
-      `;
-      pageLabel.textContent = `${pageIdx + 1} / ${totalPages}`;
-      pageDiv.appendChild(pageLabel);
-    }
-
-    // ── Brand label (top-left) ──
-    const brand = document.createElement('div');
-    brand.style.cssText = `
-      position: absolute; top: 22px; left: ${PAD_X}px;
-      font-size: 14px; font-weight: 700; letter-spacing: -0.02em;
-      background: linear-gradient(135deg, ${THEME.accent}, #a78bfa);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
-    `;
-    brand.textContent = '✦ Claude';
-    pageDiv.appendChild(brand);
-
-    // ── Content viewport ──
-    const viewport = document.createElement('div');
-    viewport.style.cssText = `
-      position: absolute;
-      left: ${PAD_X}px;
-      top: ${PAD_TOP}px;
-      width: ${CONTENT_W}px;
-      height: ${CONTENT_H}px;
-      overflow: hidden;
-    `;
-
-    // Clone the full content and offset it
-    const contentClone = contentDiv.cloneNode(true);
-    contentClone.style.cssText = `
-      position: absolute;
-      top: ${-startY}px;
-      left: 0;
-      width: ${CONTENT_W}px;
-      font-size: 17px;
-      line-height: 1.8;
-      color: ${THEME.text};
-    `;
-    viewport.appendChild(contentClone);
-    pageDiv.appendChild(viewport);
-
-    // ── Footer watermark ──
-    const footer = document.createElement('div');
-    footer.style.cssText = `
-      position: absolute;
-      bottom: 32px;
-      left: 0; right: 0;
-      text-align: center;
-      font-size: 11px;
-      color: ${THEME.textTer};
-      font-family: 'JetBrains Mono', monospace;
-      opacity: 0.5;
-    `;
-    footer.textContent = 'Generated by Tofu';
-    pageDiv.appendChild(footer);
-
-    // ── Bottom gradient bar (mirror of top) ──
-    const footerBar = document.createElement('div');
-    footerBar.style.cssText = `
-      position: absolute; bottom: 0; left: 0; right: 0; height: 3px;
-      background: linear-gradient(90deg, #a78bfa, ${THEME.accent});
-      opacity: 0.5;
-    `;
-    pageDiv.appendChild(footerBar);
-
-    document.body.appendChild(pageDiv);
-
-    // Lazy-load & use html2canvas to render
-    await _ensureHtml2Canvas();
-    const canvas = await html2canvas(pageDiv, {
-      width: PAGE_W,
-      height: PAGE_H,
-      scale: SCALE,
-      backgroundColor: THEME.bg,
-      useCORS: true,
-      logging: false,
-      // Ensure fonts are rendered
-      onclone: (doc) => {
-        // Copy computed styles for code blocks, etc.
-        const styles = doc.querySelectorAll('style, link[rel="stylesheet"]');
-        // html2canvas handles this automatically
-      }
-    });
-
-    document.body.removeChild(pageDiv);
-    return canvas;
-  }
-
-  // ── Download images ────────────────────────────────────────
-  async function _downloadImages(canvases) {
-    const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-    const prefix = `chat-export-${timestamp}`;
-
-    if (canvases.length === 1) {
-      // Single image — direct download
-      const blob = await _canvasToBlob(canvases[0]);
-      _downloadBlob(blob, `${prefix}.png`);
-    } else {
-      // Multiple images — download individually with slight delay
-      for (let i = 0; i < canvases.length; i++) {
-        const blob = await _canvasToBlob(canvases[i]);
-        _downloadBlob(blob, `${prefix}-${String(i + 1).padStart(2, '0')}.png`);
-        // Small delay to avoid browser throttling
-        if (i < canvases.length - 1) {
-          await new Promise(r => setTimeout(r, 300));
-        }
-      }
-    }
-  }
-
-  function _canvasToBlob(canvas) {
-    return new Promise(resolve => {
-      canvas.toBlob(blob => resolve(blob), 'image/png');
-    });
-  }
-
-  // Synchronous blob creation for preview (avoids async per-card)
-  function _canvasToBlobSync(canvas) {
-    try {
-      const dataUrl = canvas.toDataURL('image/png');
-      const parts = dataUrl.split(',');
-      const mime = parts[0].match(/:(.*?);/)[1];
-      const bstr = atob(parts[1]);
-      const n = bstr.length;
-      const u8 = new Uint8Array(n);
-      for (let i = 0; i < n; i++) u8[i] = bstr.charCodeAt(i);
-      return new Blob([u8], { type: mime });
-    } catch {
-      return null;
-    }
-  }
-
-  function _downloadBlob(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 100);
-  }
-
-  // ── Progress toast helpers ─────────────────────────────────
-  let _toastCounter = 0;
-
-  function _showProgress(text, pct) {
-    const id = `export-progress-${++_toastCounter}`;
-    const el = document.createElement('div');
-    el.id = id;
-    el.className = 'export-progress-toast';
-    el.innerHTML = `
-      <div class="export-progress-icon">${Icon('image', 18)}</div>
-      <div class="export-progress-body">
-        <div class="export-progress-text">${text}</div>
-        <div class="export-progress-bar-wrap">
-          <div class="export-progress-bar-fill" style="width:${Math.max(pct, 0)}%"></div>
-        </div>
-      </div>
-    `;
-    const container = document.getElementById('toastContainer');
-    if (container) container.appendChild(el);
-    return id;
-  }
-
-  function _updateProgress(id, text, pct) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const textEl = el.querySelector('.export-progress-text');
-    const barEl = el.querySelector('.export-progress-bar-fill');
-    if (textEl) textEl.textContent = text;
-    if (barEl) barEl.style.width = `${Math.max(pct, 0)}%`;
-    if (pct >= 100 || pct < 0) {
-      el.classList.add(pct >= 100 ? 'done' : 'error');
-    }
-  }
-
-  function _removeProgress(id) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.style.opacity = '0';
-      el.style.transform = 'translateX(100%)';
-      setTimeout(() => el.remove(), 300);
-    }
-  }
-
-  // ── Preview modal (optional — shows all pages before download) ──
-  async function exportMessageWithPreview(turnId) {
-    const conv = getActiveConv();
-    if (!conv) return;
-    const turn = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)
-      ?.getState?.().turnsById?.[turnId];
-    if (!turn || !['assistant', 'planner'].includes(turn.actor)) return;
-
-    const toastId = _showProgress('Preparing preview…', 0);
-
-    try {
-      const msgEl = Array.from(document.querySelectorAll('[data-turn-id]'))
-        .find(node => node.dataset.turnId === turnId);
-      if (!msgEl) throw new Error('Message element not found');
-      const mdEl = msgEl.querySelector('.md-content');
-      if (!mdEl) throw new Error('No content to export');
-
-      const { container, contentDiv } = _createOffscreenContainer();
-      document.body.appendChild(container);
-
-      const clonedContent = mdEl.cloneNode(true);
-      clonedContent.classList.remove('user-content');
-      contentDiv.appendChild(clonedContent);
-      await new Promise(r => setTimeout(r, 200));
-
-      const pages = _splitIntoPages(contentDiv);
-      _updateProgress(toastId, `Rendering ${pages.length} page(s)…`, 10);
-
-      const canvases = [];
-      for (let i = 0; i < pages.length; i++) {
-        const pct = 10 + Math.round((i / pages.length) * 80);
-        _updateProgress(toastId, `Rendering page ${i + 1}/${pages.length}…`, pct);
-        const canvas = await _renderPage(contentDiv, pages[i], i, pages.length);
-        canvases.push(canvas);
-      }
-
-      document.body.removeChild(container);
-      _updateProgress(toastId, '✅ Preview ready', 100);
-      setTimeout(() => _removeProgress(toastId), 1500);
-
-      // Show preview modal
-      _showPreviewModal(canvases);
-
-    } catch (err) {
-      console.error('[ExportImages] Error:', err);
-      _updateProgress(toastId, `❌ Export failed: ${err.message}`, -1);
-      setTimeout(() => _removeProgress(toastId), 4000);
-    }
-  }
-
-  let _previewModalEscHandler = null;
-  function _showPreviewModal(canvases) {
-    // Remove any existing modal
-    const existing = document.getElementById('export-preview-modal');
-    if (existing) {
-      // Revoke any old blob URLs to free memory
-      existing.querySelectorAll('img[src^="blob:"]').forEach(img => URL.revokeObjectURL(img.src));
-      existing.remove();
-    }
-    if (_previewModalEscHandler) {
-      document.removeEventListener('keydown', _previewModalEscHandler);
-      _previewModalEscHandler = null;
-    }
-
-    const overlay = document.createElement('div');
-    overlay.id = 'export-preview-modal';
-    overlay.className = 'export-preview-overlay';
-
-    // Track blob URLs so we can revoke on close
-    const blobUrls = [];
-    function _cleanup() {
-      blobUrls.forEach(u => URL.revokeObjectURL(u));
-      blobUrls.length = 0;
-      overlay.remove();
-      document.removeEventListener('keydown', escHandler);
-      if (_previewModalEscHandler === escHandler) _previewModalEscHandler = null;
-    }
-
-    overlay.onclick = (e) => {
-      if (e.target === overlay) _cleanup();
-    };
-
-    // ── Toolbar (matches CSS .epv-toolbar) ──
-    const toolbar = document.createElement('div');
-    toolbar.className = 'epv-toolbar';
-    toolbar.innerHTML = `
-      <span style="font-size:15px;display:flex;align-items:center;gap:6px">
-        ${Icon('image', 16)} <strong>Export Preview</strong>
-        <span style="opacity:0.6;font-weight:400">${canvases.length} page${canvases.length > 1 ? 's' : ''}</span>
-      </span>
-      <button class="primary" id="exportDownloadAll">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-          <polyline points="7 10 12 15 17 10"/>
-          <line x1="12" y1="15" x2="12" y2="3"/>
-        </svg>
-        Download All
-      </button>
-      <button id="exportCloseBtn">✕ Close</button>
-    `;
-    overlay.appendChild(toolbar);
-
-    // ── Pages grid (matches CSS .epv-grid > .epv-card) ──
-    const grid = document.createElement('div');
-    grid.className = 'epv-grid';
-
-    canvases.forEach((canvas, i) => {
-      const card = document.createElement('div');
-      card.className = 'epv-card';
-
-      // Use blob URL instead of data URL — far less memory pressure
-      const img = document.createElement('img');
-      const blob = _canvasToBlobSync(canvas);
-      if (blob) {
-        const blobUrl = URL.createObjectURL(blob);
-        blobUrls.push(blobUrl);
-        img.src = blobUrl;
-      } else {
-        // Fallback: toDataURL (synchronous but heavier)
-        img.src = canvas.toDataURL('image/png');
-      }
-      img.alt = `Page ${i + 1}`;
-      img.loading = 'lazy';
-
-      const label = document.createElement('div');
-      label.className = 'epv-label';
-      label.innerHTML = `
-        <span>Page ${i + 1}</span>
-        <button class="epv-card-dl" data-idx="${i}" title="Download this page">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-        </button>
-      `;
-
-      card.appendChild(img);
-      card.appendChild(label);
-      grid.appendChild(card);
-    });
-
-    overlay.appendChild(grid);
-    document.body.appendChild(overlay);
-
-    // Event listeners
-    document.getElementById('exportCloseBtn').onclick = () => _cleanup();
-    document.getElementById('exportDownloadAll').onclick = async () => {
-      await _downloadImages(canvases);
-      showToast('✅', 'Downloaded', `${canvases.length} image(s) saved`);
-    };
-
-    // Individual page download
-    grid.querySelectorAll('.epv-card-dl').forEach(btn => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const i = parseInt(btn.dataset.idx);
-        const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-        const blob = await _canvasToBlob(canvases[i]);
-        _downloadBlob(blob, `chat-export-${timestamp}-${String(i + 1).padStart(2, '0')}.png`);
-      };
-    });
-
-    // ESC to close
-    const escHandler = (e) => {
-      if (e.key === 'Escape') _cleanup();
-    };
-    _previewModalEscHandler = escHandler;
-    document.addEventListener('keydown', escHandler);
-  }
-
-  // Public API
-  return { exportMessage, exportMessageWithPreview };
 })();
-/* ===== migrated source: artifacts.js ===== */
-/* artifacts.js — Retained right-side panel bridge for published artifacts.
- *
- * Backend: lib/artifacts/* persists each artifact to the chat_artifacts
- * table.  Producers (write_file post-hook + inline scanner) call
- * create_artifact + emit a metadata-only "artifact" SSE event.  This
- * module:
- *
- *   1. Keeps one related-files list for the active conversation (latest
- *      version per source path) behind the topbar #convFilesBtn, which
- *      opens it in this panel. Turns render no per-turn artifact chips.
- *   2. Rich-response deliverables emit an open-artifact intent back to
- *      this panel.
- *   3. Fetches /api/artifacts/<id>/raw lazily on open and renders it:
- *        markdown → renderMarkdown() (DOMPurify-cleaned, see core.js)
- *        html     → <iframe sandbox srcdoc>  (NO scripts by default)
- *        svg      → script-blocked document iframe
- *        file     → typed inert metadata + server-authorized download controls
- *
- * Security invariants — see lib/artifacts/__init__.py and routes/artifacts.py.
- *   • NEVER innerHTML model HTML into the main document.
- *   • Iframe must NOT have allow-scripts unless the user explicitly opts in
- *     (and we then drop allow-same-origin to keep the spec-safe combo).
- *   • The /raw endpoint already ships a strict CSP — this is defense in depth.
- */
-
-// Temporary lexical presenters; remove with the retained artifact-panel migration.
-import { renderPublishedFile, renderScriptWarning } from '../rich-response/artifact-delivery';
-import { mountArtifactReview } from '../rich-response/artifact-review';
-
+/* ===== migrated source: artifacts_proxy.js ===== */
+/* Demand-loaded proxy for the Artifacts side panel (`artifacts-runtime.generated.js`).
+ * Keeps conversations with `hasArtifacts === false` from fetching the ~50 KiB
+ * artifact viewer + review/delivery presenters on first screen while preserving
+ * the exact `runtimeScope.Artifacts` contract and hydration epoch fencing. */
 (function () {
   "use strict";
 
-  // ── Module state ────────────────────────────────────────────────────
-  // Presentation metadata is conv-scoped, never an authorization receipt.
-  // Only the active body is retained; close/switch releases multi-MiB source.
-  const _metaCache = new Map();    // id → meta dict
-  const _contentCache = new Map(); // at most one active id → raw string
-  // A newer snapshot hint must win over an older metadata request that settles
-  // late. Weak keys keep the fence tied to the catalog shell lifecycle.
-  const _hydrateEpoch = new WeakMap();
-  // Background snapshots may arrive before a Surface exists. Retain only
-  // their optional hint; the existing mount lifecycle triggers the owned read.
-  const _artifactHints = new WeakMap();
-
-  // The currently open artifact (if any), so SSE updates can refresh.
-  let _activeId = null;
-  let _disposeReview = null;
-  let _openEpoch = 0;
-
-  // Per-session script-allow consent (NOT persisted).
-  // Set<id>  — present means user clicked "Run scripts".
-  const _scriptsAllowed = new Set();
-
-  let _disposeDeliveryWarning = null; // typed confirmation lifecycle; remove when panel migrates
-  let _disposePublishedFile = null; // typed page-preview reads; same lifecycle as the warning
-
-  // What the panel is currently showing: 'doc' | 'library' | 'files'.
-  let _panelMode = "doc";
-
-  // Related files of one conversation; shown only while it is active.
-  let _convFiles = { convId: null, items: [] };
-  let _renderedFiles = null;
-
-  // ── Inline SVG icons (24×24 viewBox, currentColor stroke/fill) ─────
-  // No emojis anywhere in the panel chrome per design guideline.
-  const ICON = {
-    close:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
-    pinOff:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 17 .01 5"/><path d="M9 10v3.6a1 1 0 0 1-.4.8L6 16h12l-2.6-1.6a1 1 0 0 1-.4-.8V10"/><path d="M5 8h14l-1.7-3.4a1 1 0 0 0-.9-.6H7.6a1 1 0 0 0-.9.6Z"/></svg>',
-    pinOn:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M12 2.4 9.05 5.36a4 4 0 0 0-1.17 2.83v1.7L4 13.77l1.41 1.42 4.6-4.6V22h2v-11.4l4.59 4.59L18 13.78l-3.88-3.89v-1.7a4 4 0 0 0-1.17-2.83L10 2.4Z" fill-opacity=".18"/><path d="M12 22V12"/><path d="m9 6 3-3 3 3v3.2a3 3 0 0 0 .88 2.12L19 14H5l3.12-2.68A3 3 0 0 0 9 9.2V6Z"/></svg>',
-    source:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
-    copy:     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
-    download: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
-    print:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8" rx="1"/></svg>',
-    library:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>',
-    docOpen:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg>',
-    chevronDown: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
-    arrowLeft: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>',
-    warn:     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
-    search:   '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>',
-    // Format-specific icons used by chips and library rows.
-    fmtMarkdown: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h.01"/><path d="M8 17h.01"/><path d="M12 17v-4l1.6 2 1.4-2v4"/></svg>',
-    fmtHtml:     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
-    fmtSvg:      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
-  };
-
-  const _IMAGE_KINDS = new Set(["svg", "png", "jpg", "jpeg", "gif", "webp"]);
-
-  /** Display kind: the artifact format, or a published file's extension. */
-  function _formatKind(meta) {
-    const fmt = meta?.format || "doc";
-    if (fmt !== "file") return fmt;
-    const name = (typeof meta.source_ref?.path === "string" && meta.source_ref.path) || meta.title || "";
-    const ext = /\.([a-z0-9]{1,5})$/i.exec(name);
-    return ext ? ext[1].toLowerCase() : "file";
-  }
-
-  function _formatIcon(kind) {
-    if (kind === "html") return ICON.fmtHtml;
-    if (kind === "markdown" || kind === "md") return ICON.fmtMarkdown;
-    if (_IMAGE_KINDS.has(kind)) return ICON.fmtSvg;
-    return ICON.docOpen;
-  }
-
-  function _formatLabel(kind) {
-    if (kind === "markdown") return "MD";
-    return (kind || "DOC").toUpperCase();
-  }
-
-  // ── DOM helpers ─────────────────────────────────────────────────────
-
-  function _ensurePanel() {
-    let panel = document.getElementById("artifact-panel");
-    if (panel) return panel;
-
-    panel = document.createElement("aside");
-    panel.id = "artifact-panel";
-    panel.className = "artifact-panel artifact-panel-hidden";
-    panel.setAttribute("aria-hidden", "true");
-    panel.innerHTML =
-      '<div class="artifact-panel-resize" data-art-resize title="Drag to resize"></div>' +
-      '<header class="artifact-panel-header">' +
-        '<div class="artifact-panel-titleblock">' +
-          '<button class="artifact-iconbtn artifact-iconbtn-back" data-art-action="library" title="Open library" aria-label="Open library" data-art-mode-icon="doc">' +
-            ICON.library +
-          '</button>' +
-          '<button class="artifact-iconbtn artifact-iconbtn-back" data-art-action="back-to-doc" title="Back to current artifact" aria-label="Back to current artifact" data-art-mode-icon="library" hidden>' +
-            ICON.arrowLeft +
-          '</button>' +
-          '<div class="artifact-panel-titleinfo">' +
-            '<div class="artifact-panel-titlerow">' +
-              '<span class="artifact-format-pill" data-art-format></span>' +
-              '<span class="artifact-panel-title" data-art-title></span>' +
-            '</div>' +
-            '<div class="artifact-panel-subtitle" data-art-subtitle hidden></div>' +
-          '</div>' +
-          '<select class="artifact-version-select" data-art-version hidden aria-label="Version"></select>' +
-        '</div>' +
-        '<div class="artifact-panel-actions" role="toolbar" aria-label="Artifact actions">' +
-          '<button class="artifact-iconbtn" data-art-action="toggle-source" title="Toggle source view" aria-label="Toggle source view">' +
-            ICON.source +
-          '</button>' +
-          '<button class="artifact-iconbtn" data-art-action="copy" title="Copy source" aria-label="Copy source">' +
-            ICON.copy +
-          '</button>' +
-          '<button class="artifact-iconbtn" data-art-action="download" title="Download original" aria-label="Download">' +
-            ICON.download +
-          '</button>' +
-          '<button class="artifact-iconbtn artifact-iconbtn-text" data-art-action="export-pdf" title="Export as PDF" aria-label="Export as PDF">PDF</button>' +
-          '<button class="artifact-iconbtn" data-art-action="print" title="Print (Ctrl/Cmd+P)" aria-label="Print">' +
-            ICON.print +
-          '</button>' +
-          '<span class="artifact-actions-sep" aria-hidden="true"></span>' +
-          '<button class="artifact-iconbtn" data-art-action="pin" title="Pin" aria-label="Pin">' +
-            ICON.pinOff +
-          '</button>' +
-          '<button class="artifact-iconbtn artifact-iconbtn-close" data-art-action="close" title="Close (Esc)" aria-label="Close">' +
-            ICON.close +
-          '</button>' +
-        '</div>' +
-      '</header>' +
-      '<div class="artifact-panel-banner" data-art-banner hidden></div>' +
-      '<div data-art-review-host hidden></div>' +
-      '<div class="artifact-panel-body" data-art-body></div>';
-    document.body.appendChild(panel);
-
-    _restorePanelWidth(panel);
-    panel.addEventListener("click", _onPanelClick);
-    panel.addEventListener("change", _onPanelChange);
-    panel.addEventListener("input", _onPanelInput);
-    _wireResize(panel);
-    return panel;
-  }
-
-  // ── Resizable panel (persisted to localStorage) ────────────────────
-  const _PANEL_WIDTH_KEY = "tofu.artifactPanel.width";
-
-  function _restorePanelWidth(panel) {
-    try {
-      const stored = parseInt(localStorage.getItem(_PANEL_WIDTH_KEY) || "", 10);
-      if (Number.isFinite(stored) && stored >= 320 && stored <= window.innerWidth - 200) {
-        panel.style.width = stored + "px";
-      }
-    } catch (e) { console.debug("[Artifacts] restore width failed:", e); }
-  }
-
-  function _wireResize(panel) {
-    const handle = panel.querySelector("[data-art-resize]");
-    if (!handle) return;
-    let startX = 0, startW = 0;
-    const onMove = (e) => {
-      const dx = startX - e.clientX;
-      const w = Math.max(320, Math.min(window.innerWidth - 200, startW + dx));
-      panel.style.width = w + "px";
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      document.body.style.userSelect = "";
-      try { localStorage.setItem(_PANEL_WIDTH_KEY, String(panel.offsetWidth)); }
-      catch (e) { console.debug("[Artifacts] persist width failed:", e); }
-    };
-    handle.addEventListener("mousedown", (e) => {
-      startX = e.clientX;
-      startW = panel.offsetWidth;
-      document.body.style.userSelect = "none";
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      e.preventDefault();
-    });
-  }
-
-  function _onPanelClick(e) {
-    const libBtn = e.target.closest("[data-art-lib-id]");
-    if (libBtn) {
-      const id = libBtn.getAttribute("data-art-lib-id");
-      if (id) open(id);
-      return;
-    }
-    const pinChip = e.target.closest("[data-art-pin-id]");
-    if (pinChip) {
-      const id = pinChip.getAttribute("data-art-pin-id");
-      e.stopPropagation();
-      _togglePinById(id);
-      return;
-    }
-    const richArtifact = e.target.closest('[data-conversation-action="open-artifact"]');
-    if (richArtifact?.dataset.operation) { open(richArtifact.dataset.operation); return; }
-    const btn = e.target.closest("[data-art-action]");
-    if (!btn) return;
-    const action = btn.getAttribute("data-art-action");
-    if (action === "close") {
-      closePanel();
-    } else if (action === "library") {
-      _showLibrary();
-    } else if (action === "back-to-doc") {
-      if (_activeId) open(_activeId);
-    } else if (action === "copy") {
-      _copySource();
-    } else if (action === "download") {
-      _download();
-    } else if (action === "export-pdf") {
-      _exportPdf();
-    } else if (action === "print") {
-      _print();
-    } else if (action === "pin") {
-      _togglePin();
-    } else if (action === "toggle-source") {
-      _toggleSourceView();
-    } else if (action === "allow-scripts") {
-      _allowScripts();
-    }
-  }
-
-  function _onPanelChange(e) {
-    const sel = e.target.closest("[data-art-version]");
-    if (sel && sel.value && sel.value !== _activeId) {
-      open(sel.value);
-    }
-  }
-
-  function _onPanelInput(e) {
-    const search = e.target.closest("[data-art-lib-search]");
-    if (search) {
-      _filterLibrary(search.value || "");
-    }
-  }
-
-  // ── Open / close ────────────────────────────────────────────────────
-
-  /**
-   * Open an artifact with fresh metadata, versions and raw content reads.
-   * Raw content is reused only by actions within the current navigation.
-   */
-  async function open(id) {
-    if (!id) return;
-    const panel = _ensurePanel();
-    const openEpoch = ++_openEpoch;
-    _activeId = id;
-    _disposeReview?.(); _disposeReview = null;
-    const reviewHost = panel.querySelector('[data-art-review-host]');
-    if (reviewHost) reviewHost.hidden = true;
-
-    _contentCache.clear();
-    _scriptsAllowed.clear(); // consent belongs to this explicit preview session
-    _panelMode = "doc";
-    panel.dataset.mode = "doc";
-
-    // Reveal the panel + adjust layout immediately so the user gets feedback.
-    panel.classList.remove("artifact-panel-hidden");
-    panel.setAttribute("aria-hidden", "false");
-    document.body.classList.add("artifact-panel-open");
-
-    const titleEl = panel.querySelector("[data-art-title]");
-    const fmtEl   = panel.querySelector("[data-art-format]");
-    const subEl   = panel.querySelector("[data-art-subtitle]");
-    const bodyEl  = panel.querySelector("[data-art-body]");
-    const versionSel = panel.querySelector("[data-art-version]");
-
-    if (versionSel) { versionSel.hidden = true; versionSel.innerHTML = ""; }
-    if (bodyEl) disposeRichResponse(bodyEl);
-
-    _disposeDeliveryWarning?.(); _disposeDeliveryWarning = null;
-    _disposePublishedFile?.(); _disposePublishedFile = null;
-    if (titleEl) titleEl.textContent = "Loading…";
-    if (fmtEl) { fmtEl.textContent = ""; fmtEl.dataset.format = ""; }
-    if (subEl) { subEl.hidden = true; subEl.textContent = ""; }
-    if (bodyEl) bodyEl.innerHTML = '<div class="artifact-loading">' + ICON.docOpen + '<span>Loading artifact…</span></div>';
-
-    try {
-      const meta = await _ensureMeta(id);
-      if (_activeId !== id || _openEpoch !== openEpoch) return;
-      _renderHeader(panel, meta);
-      if (reviewHost) {
-        reviewHost.hidden = false;
-        _disposeReview = mountArtifactReview(reviewHost, {
-          load: signal => Api.artifacts.review(id, signal),
-          save: (command, signal) => Api.artifacts.saveReview(id, command, signal),
-          loadFacts: signal => Api.conversations.workingFacts(meta.conv_id, signal),
-          text: (key, fallback) => typeof t === 'function' ? t(key) || fallback : fallback,
-        });
-      }
-
-      const content = meta.format === "file" ? "" : await _ensureContent(id);
-      if (_activeId !== id || _openEpoch !== openEpoch) return;
-      _renderBody(panel, meta, content, /*sourceView=*/ false);
-    } catch (err) {
-      console.warn("[Artifacts] open failed:", err);
-
-      if (_activeId !== id || _openEpoch !== openEpoch) return;
-      if (bodyEl) {
-        bodyEl.innerHTML =
-          '<div class="artifact-error">' + ICON.warn +
-          '<div><strong>Could not load artifact</strong>' +
-          '<div class="artifact-error-detail">' +
-          (typeof escapeHtml === "function" ? escapeHtml(String(err)) : String(err)) +
-          '</div></div></div>';
-      }
-    }
-  }
-
-  function closePanel() {
-    const panel = document.getElementById("artifact-panel");
-    if (!panel) return;
-    ++_openEpoch;
-    _disposeReview?.(); _disposeReview = null;
-
-    _disposeDeliveryWarning?.(); _disposeDeliveryWarning = null;
-    _disposePublishedFile?.(); _disposePublishedFile = null;
-    const richBody = panel.querySelector('[data-art-body]');
-    if (richBody) { disposeRichResponse(richBody); richBody.replaceChildren(); }
-    panel.classList.add("artifact-panel-hidden");
-    panel.setAttribute("aria-hidden", "true");
-    document.body.classList.remove("artifact-panel-open");
-    _contentCache.clear();
-    _scriptsAllowed.clear();
-    _activeId = null;
-    _panelMode = "doc";
-    _renderedFiles = null;
-    _syncFilesButton();
-  }
-
-  // ── Fetch helpers ───────────────────────────────────────────────────
-
-  async function _ensureMeta(id) {
-    // Visibility/cache is never authorization, including for legacy artifacts.
-    const meta = await Api.artifacts.meta(id);
-    if (!meta) throw new Error("artifact meta not found");
-    _metaCache.set(id, meta);
-    return meta;
-  }
-
-  async function _ensureContent(id) {
-    if (_contentCache.has(id)) return _contentCache.get(id);
-    const openEpoch = _openEpoch;
-    const text = await Api.artifacts.contentText(id);
-    if (_activeId === id && _openEpoch === openEpoch) {
-      _contentCache.clear(); // one active body, including multi-MiB prototypes
-      _contentCache.set(id, text);
-    }
-    return text;
-  }
-
-  // ── Rendering ───────────────────────────────────────────────────────
-
-  function _setMode(panel, mode) {
-    panel.dataset.mode = mode;
-    _panelMode = mode;
-    if (mode !== 'doc') {
-      ++_openEpoch;
-      _disposeReview?.(); _disposeReview = null;
-      const reviewHost = panel.querySelector('[data-art-review-host]');
-      if (reviewHost) reviewHost.hidden = true;
-    }
-    // Toggle the leading icon (library button vs back-to-doc).
-    panel.querySelectorAll('[data-art-mode-icon]').forEach(function (el) {
-      const want = el.getAttribute("data-art-mode-icon");
-      // Show "back-to-doc" only in library mode AND only if we have an
-      // active doc to go back to.
-      if (want === "library") {
-        el.hidden = !(mode === "library" && _activeId);
-      } else {
-        el.hidden = (mode === "library");
-      }
-    });
-    // Hide doc-specific actions in library mode (no doc to act on).
-    const docOnly = ["toggle-source", "copy", "download", "export-pdf", "print", "pin"];
-    panel.querySelectorAll(".artifact-panel-actions [data-art-action]").forEach(function (el) {
-      const a = el.getAttribute("data-art-action");
-      if (a === "close") return;
-      el.hidden = (mode !== "doc") && docOnly.indexOf(a) !== -1;
-    });
-    panel.querySelectorAll(".artifact-actions-sep").forEach(function (el) {
-      el.hidden = (mode !== "doc");
-    });
-    _syncFilesButton();
-  }
-
-  function _renderHeader(panel, meta) {
-    _setMode(panel, "doc");
-    const titleEl = panel.querySelector("[data-art-title]");
-    const fmtEl   = panel.querySelector("[data-art-format]");
-    const subEl   = panel.querySelector("[data-art-subtitle]");
-    const titleStr = meta.title || ("artifact-" + (meta.id || "").slice(0, 8));
-    if (titleEl) titleEl.textContent = titleStr;
-    if (fmtEl) {
-      const kind = _formatKind(meta);
-      fmtEl.textContent = _formatLabel(kind);
-      fmtEl.dataset.format = kind;
-    }
-    if (subEl) {
-      const parts = [];
-      if (meta.size_bytes) parts.push(_formatBytes(meta.size_bytes));
-      if (meta.created_at) parts.push(_relativeTime(meta.created_at));
-      if ((meta.version || 1) > 1) parts.push("v" + meta.version);
-      if (parts.length) {
-        subEl.hidden = false;
-        subEl.textContent = parts.join(" · ");
-      } else {
-        subEl.hidden = true;
-        subEl.textContent = "";
-      }
-    }
-    for (const action of ["toggle-source", "copy", "print", "export-pdf"]) {
-      const control = panel.querySelector('[data-art-action="' + action + '"]');
-      if (control) control.hidden = meta.format === "file";
-    }
-    const pinBtn = panel.querySelector('[data-art-action="pin"]');
-    if (pinBtn) {
-      pinBtn.innerHTML = meta.pinned ? ICON.pinOn : ICON.pinOff;
-      pinBtn.classList.toggle("artifact-iconbtn-active", !!meta.pinned);
-      pinBtn.setAttribute("aria-pressed", meta.pinned ? "true" : "false");
-    }
-    _populateVersionSelect(panel, meta).catch(function (e) {
-      console.debug("[Artifacts] version select populate failed:", e);
-    });
-  }
-
-  async function _populateVersionSelect(panel, meta) {
-    const sel = panel.querySelector("[data-art-version]");
-    if (!sel) return;
-    const openEpoch = _openEpoch;
-    const isCurrent = () => _activeId === meta.id && _openEpoch === openEpoch;
-    try {
-      const payload = await Api.artifacts.versions(meta.id);
-      if (!isCurrent()) return;
-      if (!payload) throw new Error("versions fetch failed");
-      const chain = (payload && payload.versions) || [];
-      if (chain.length <= 1) {
-        sel.hidden = true;
-        sel.innerHTML = "";
-        return;
-      }
-      sel.innerHTML = chain.map(function (v) {
-        const sel_attr = v.id === meta.id ? " selected" : "";
-        return '<option value="' + v.id + '"' + sel_attr + '>' +
-          'v' + (v.version || 1) +
-          '</option>';
-      }).join("");
-      sel.hidden = false;
-    } catch (e) {
-      if (!isCurrent()) return;
-      console.debug("[Artifacts] versions fetch failed:", e);
-      sel.hidden = true;
-      sel.innerHTML = "";
-    }
-  }
-
-  function _renderBody(panel, meta, content, sourceView) {
-
-    _disposeDeliveryWarning?.(); _disposeDeliveryWarning = null;
-    _disposePublishedFile?.(); _disposePublishedFile = null;
-    const bodyEl = panel.querySelector("[data-art-body]");
-    const banner = panel.querySelector("[data-art-banner]");
-    if (!bodyEl) return;
-
-    disposeRichResponse(bodyEl);
-    bodyEl.classList.remove('rich-response');
-    // Reset state from previous artifact
-
-    if (banner) {
-      banner.hidden = true;
-      banner.innerHTML = "";
-    }
-    bodyEl.innerHTML = "";
-    bodyEl.dataset.sourceView = sourceView ? "1" : "0";
-
-    if (sourceView) {
-      const pre = document.createElement("pre");
-      pre.className = "artifact-source-view";
-      pre.textContent = content;
-      bodyEl.appendChild(pre);
-      return;
-    }
-
-    const fmt = meta.format;
-    if (fmt === "file") {
-      _disposePublishedFile = renderPublishedFile(bodyEl, meta.meta?.responseFile, {
-        text: (key, fallback) => t(key) || fallback,
-        download: _download,
-        preview: {
-          pages: signal => Api.artifacts.previewPages(meta.id, signal),
-          page: (index, signal) => Api.artifacts.previewPage(meta.id, index, signal),
-        },
-      });
-    } else if (fmt === "rich") {
-      renderRichResponse(bodyEl, meta.contentJSON || content, { conversationId: meta.conv_id, text: (key, fallback) => t(key) || fallback });
-    } else if (fmt === "markdown") {
-      _renderMarkdown(bodyEl, content);
-    } else if (fmt === "html") {
-      _renderHtml(panel, banner, bodyEl, meta, content);
-    } else if (fmt === "svg") {
-      _renderSvg(panel, banner, bodyEl, meta, content);
-    } else {
-      const pre = document.createElement("pre");
-      pre.className = "artifact-source-view";
-      pre.textContent = content;
-      bodyEl.appendChild(pre);
-    }
-  }
-
-  function _renderMarkdown(bodyEl, content) {
-    // renderMarkdown (core.js:2906) already runs DOMPurify.sanitize on the
-    // marked.parse output, so it's safe to inject as HTML.
-    let html;
-    try {
-      html = (typeof renderMarkdown === "function")
-        ? renderMarkdown(content)
-        : (typeof escapeHtml === "function" ? "<pre>" + escapeHtml(content) + "</pre>"
-                                            : "<pre>" + content + "</pre>");
-    } catch (e) {
-      console.warn("[Artifacts] renderMarkdown failed, falling back to escapeHtml:", e);
-      html = (typeof escapeHtml === "function" ? "<pre>" + escapeHtml(content) + "</pre>"
-                                                : "<pre>" + content + "</pre>");
-    }
-    const wrap = document.createElement("article");
-    wrap.className = "artifact-md md-content";
-    wrap.innerHTML = html;
-    bodyEl.appendChild(wrap);
-  }
-
-  function _renderHtml(panel, banner, bodyEl, meta, content) {
-    const allowScripts = _scriptsAllowed.has(meta.id);
-    const hasScripts = ["html", "svg"].includes(meta.format) || meta.meta?.responseFile?.scriptRisk || /<script[\s>]|\son\w+\s*=|javascript:/i.test(content);
-
-    if (hasScripts && banner) {
-      banner.hidden = false;
-      _disposeDeliveryWarning = renderScriptWarning(banner,
-        () => { if (_activeId === meta.id) _allowScripts(); },
-        (key, fallback) => t(key) || fallback, {
-        scriptsAllowed: allowScripts,
-        interactiveDownload: () => _download(true, meta.id),
-      });
-    }
-
-    const iframe = document.createElement("iframe");
-    iframe.className = "artifact-iframe";
-
-    iframe.title = meta.title || "Artifact preview";
-    iframe.setAttribute("referrerpolicy", "no-referrer");
-    iframe.setAttribute("loading", "lazy");
-    // ── /view (default) vs /raw + srcdoc (opt-in) ──────────────────
-    // Default path uses ``/api/artifacts/<id>/view`` which:
-    //   • Wraps the artifact in a minimal HTML shell that injects our
-    //     trusted KaTeX bundle so $..$ / $$..$$ / \(..\) / \[..\] in
-    //     the model HTML render as proper math even when the model's
-    //     own <script> tags are blocked.
-    //   • Ships ``Content-Security-Policy: sandbox allow-scripts;
-    //     default-src 'self'; script-src 'self'; …`` so ONLY our
-    //     same-origin KaTeX scripts run.  Inline + remote model
-    //     <script> blocks are forbidden by ``script-src 'self'``;
-    //     inline ``on*=`` handlers and ``javascript:`` href are too.
-    //   • The iframe sandbox ``allow-scripts`` (NO allow-same-origin)
-    //     is the second layer — even if a script slipped through, the
-    //     iframe is an opaque origin and can't reach parent
-    //     localStorage / cookies / DOM.
-    //   • Has a real document URL, so <a href="#anchor"> resolves to
-    //     a same-document fragment scroll (TOC works), and relative
-    //     URLs stay scoped to /api/artifacts/* — see memory
-    //     ``artifacts-iframe-srcdoc-anchor-trap``.
-    //
-    // The user-opt-in allow-scripts path keeps using srcdoc + /raw
-    // because the more permissive /view CSP still blocks model
-    // scripts; opt-in needs the broader sandbox model.
-    if (allowScripts) {
-      iframe.setAttribute("sandbox", "allow-scripts");
-      iframe.srcdoc = content;
-    } else {
-      iframe.setAttribute("sandbox", "allow-scripts");
-      iframe.src = Api.artifacts.viewUrl(meta.id);
-    }
-    bodyEl.appendChild(iframe);
-  }
-
-  function _renderSvg(panel, banner, bodyEl, meta, content) {
-    const hasScripts = ["html", "svg"].includes(meta.format) || meta.meta?.responseFile?.scriptRisk || /<script[\s>]|\son\w+\s*=|javascript:/i.test(content);
-    if (hasScripts) {
-      // Reuse the HTML iframe path so the script-block consent flow
-      // (and the trusted-KaTeX wrapper) handle the dynamic case.
-      _renderHtml(panel, banner, bodyEl, meta, content);
-      return;
-    }
-    // Static SVG — render as an <img> via data: URL (sandboxed by browser).
-    const wrap = document.createElement("div");
-    wrap.className = "artifact-svg";
-    const img = document.createElement("img");
-    img.alt = meta.title || "SVG artifact";
-    img.src = "data:image/svg+xml;utf8," + encodeURIComponent(content);
-    wrap.appendChild(img);
-    bodyEl.appendChild(wrap);
-  }
-
-  // ── Header actions ──────────────────────────────────────────────────
-
-  async function _copySource() {
-    if (!_activeId) return;
-    try {
-      const text = await _ensureContent(_activeId);
-      await _safeClipboardWrite(text);
-      if (typeof showToast === "function") {
-        showToast("", "Copied", "Source copied to clipboard.", 1800);
-      }
-    } catch (e) {
-      console.warn("[Artifacts] copy failed:", e);
-    }
-  }
-
-  async function _download(interactive = false, id = _activeId) {
-    if (!id || id !== _activeId) return;
-    try {
-      const meta = await _ensureMeta(id);
-      if (_activeId !== id) return; // a switched/closed panel cannot reuse consent
-      const link = document.createElement("a");
-      link.href = Api.artifacts.downloadUrl(id) + (interactive === true ? "?interactive=1" : "");
-      link.rel = "noopener noreferrer";
-      // Every source follows the server's live owner/deleted checks and safe
-      // attachment MIME/filename policy; never download a warm cached Blob.
-      document.body.append(link); link.click(); link.remove();
-    } catch (e) {
-      console.warn("[Artifacts] download failed:", e);
-    }
-  }
-
-  async function _togglePin() {
-    const id = _activeId;
-    const openEpoch = _openEpoch;
-    if (!id) return;
-    try {
-      const meta = await _ensureMeta(id);
-      if (_activeId !== id || _openEpoch !== openEpoch) return;
-      await _setPinned(id, !meta.pinned, openEpoch);
-    } catch (e) {
-      console.warn("[Artifacts] pin failed:", e);
-    }
-  }
-
-  async function _togglePinById(id) {
-    if (!id) return;
-    try {
-      const meta = await _ensureMeta(id);
-      const updated = await _setPinned(id, !meta.pinned);
-      // Re-render the library row in place if visible.
-      const panel = document.getElementById("artifact-panel");
-      if (panel && _panelMode !== "doc") {
-        const row = panel.querySelector('[data-art-lib-id="' + CSS.escape(id) + '"]');
-        if (row) {
-          const pinBtn = row.querySelector('[data-art-pin-id]');
-          if (pinBtn) {
-            pinBtn.innerHTML = updated.pinned ? ICON.pinOn : ICON.pinOff;
-            pinBtn.classList.toggle("is-pinned", !!updated.pinned);
-            pinBtn.setAttribute("aria-pressed", updated.pinned ? "true" : "false");
-          }
-        }
-      }
-    } catch (e) {
-      console.warn("[Artifacts] pin failed:", e);
-    }
-  }
-
-  async function _setPinned(id, pinned, openEpoch = _openEpoch) {
-    const updated = await Api.artifacts.pin(id, pinned);
-    if (!updated) throw new Error("pin failed");
-    _metaCache.set(id, updated);
-    if (id === _activeId && _openEpoch === openEpoch) {
-      const panel = document.getElementById("artifact-panel");
-      if (panel) _renderHeader(panel, updated);
-    }
-    return updated;
-  }
-
-  async function _toggleSourceView() {
-    const id = _activeId;
-    const openEpoch = _openEpoch;
-    if (!id) return;
-    const panel = document.getElementById("artifact-panel");
-    if (!panel) return;
-    const bodyEl = panel.querySelector("[data-art-body]");
-    const cur = (bodyEl && bodyEl.dataset.sourceView === "1");
-    const meta = await _ensureMeta(id);
-    if (_activeId !== id || _openEpoch !== openEpoch) return;
-    const content = await _ensureContent(id);
-    if (_activeId !== id || _openEpoch !== openEpoch) return;
-    _renderBody(panel, meta, content, /*sourceView=*/ !cur);
-    const srcBtn = panel.querySelector('[data-art-action="toggle-source"]');
-    if (srcBtn) srcBtn.classList.toggle("artifact-iconbtn-active", !cur);
-  }
-
-  async function _exportPdf() {
-    if (!_activeId) return;
-    try {
-      // Trigger a download via an anchor — preserves the server-supplied
-      // Content-Disposition filename and avoids buffering the PDF in JS.
-      const a = document.createElement("a");
-      a.href = Api.artifacts.exportPdfUrl(_activeId);
-      a.target = "_blank";
-      a.rel = "noopener";
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      if (typeof showToast === "function") {
-        showToast("", "Export started", "Generating PDF…", 2200);
-      }
-    } catch (e) {
-      console.warn("[Artifacts] export PDF failed:", e);
-    }
-  }
-
-  function _print() {
-    const panel = document.getElementById("artifact-panel");
-    if (!panel) return;
-    const iframe = panel.querySelector("iframe.artifact-iframe");
-    if (iframe && iframe.contentWindow) {
-      try {
-        iframe.contentWindow.focus();
-        iframe.contentWindow.print();
-        return;
-      } catch (e) {
-        console.debug("[Artifacts] iframe print failed, falling back:", e);
-      }
-    }
-    // Markdown / SVG: print via PDF download (server renders it).
-    _exportPdf();
-  }
-
-  // ── Library ─────────────────────────────────────────────────────────
-
-  async function _showLibrary() {
-    const panel = _ensurePanel();
-
-    _disposeDeliveryWarning?.(); _disposeDeliveryWarning = null;
-    _disposePublishedFile?.(); _disposePublishedFile = null;
-    _contentCache.clear(); _scriptsAllowed.clear();
-    _activeId = null;
-    panel.classList.remove("artifact-panel-hidden");
-    panel.setAttribute("aria-hidden", "false");
-    document.body.classList.add("artifact-panel-open");
-    _setMode(panel, "library");
-
-    const titleEl   = panel.querySelector("[data-art-title]");
-    const fmtEl     = panel.querySelector("[data-art-format]");
-    const subEl     = panel.querySelector("[data-art-subtitle]");
-    const bodyEl    = panel.querySelector("[data-art-body]");
-    const banner    = panel.querySelector("[data-art-banner]");
-    const versionSel= panel.querySelector("[data-art-version]");
-    if (titleEl) titleEl.textContent = "Library";
-    if (fmtEl) { fmtEl.textContent = ""; fmtEl.dataset.format = ""; }
-    if (subEl) { subEl.hidden = true; subEl.textContent = ""; }
-    if (banner) { banner.hidden = true; banner.innerHTML = ""; }
-    if (versionSel) { versionSel.hidden = true; versionSel.innerHTML = ""; }
-
-    if (bodyEl) bodyEl.innerHTML = '<div class="artifact-loading">' + ICON.library + '<span>Loading library…</span></div>';
-    try {
-      const payload = await Api.artifacts.library(120);
-      if (!payload) throw new Error("library load failed");
-      _renderLibrary(bodyEl, (payload && payload.artifacts) || []);
-    } catch (e) {
-      console.warn("[Artifacts] library load failed:", e);
-      if (bodyEl) bodyEl.innerHTML =
-        '<div class="artifact-error">' + ICON.warn +
-        '<div><strong>Failed to load library.</strong>' +
-        '<div class="artifact-error-detail">' +
-        (typeof escapeHtml === "function" ? escapeHtml(String(e)) : String(e)) +
-        '</div></div></div>';
-    }
-  }
-
-  function _renderLibrary(bodyEl, items) {
-    if (!bodyEl) return;
-    if (!items.length) {
-      bodyEl.innerHTML =
-        '<div class="artifact-empty">' +
-          '<div class="artifact-empty-icon">' + ICON.library + '</div>' +
-          '<div class="artifact-empty-title">No artifacts yet</div>' +
-          '<div class="artifact-empty-text">Saved reports, generated HTML, and pinned outputs show up here.</div>' +
-        '</div>';
-      return;
-    }
-    const _esc = (typeof escapeHtml === "function") ? escapeHtml : function (s) { return String(s); };
-    const rows = items.map(function (a) {
-      const id = _esc(a.id || "");
-      const title = _esc(a.title || ("artifact-" + (a.id || "").slice(0, 8)));
-      const kind = _formatKind(a);
-      const fmtLabel = _formatLabel(kind);
-      const ts = a.created_at ? _relativeTime(a.created_at) : "";
-      const sz = a.size_bytes ? _formatBytes(a.size_bytes) : "";
-      const meta = [fmtLabel, sz, ts].filter(Boolean).map(_esc).join(" · ");
-      const pinClass = a.pinned ? "is-pinned" : "";
-      const pinIcon = a.pinned ? ICON.pinOn : ICON.pinOff;
-      return (
-        '<button class="artifact-lib-row" data-format="' + _esc(kind) + '" data-art-lib-id="' + id + '" data-art-search="' + (title + " " + meta).toLowerCase().replace(/"/g, "&quot;") + '">' +
-          '<span class="artifact-lib-icon">' + _formatIcon(kind) + '</span>' +
-          '<span class="artifact-lib-main">' +
-            '<span class="artifact-lib-title">' + title + '</span>' +
-            '<span class="artifact-lib-meta">' +
-              '<span class="artifact-format-pill" data-format="' + _esc(kind) + '">' + _esc(fmtLabel) + '</span>' +
-              (sz ? '<span class="artifact-lib-dim">' + _esc(sz) + '</span>' : '') +
-              (ts ? '<span class="artifact-lib-dim">' + _esc(ts) + '</span>' : '') +
-            '</span>' +
-          '</span>' +
-          '<span class="artifact-lib-pin ' + pinClass + '" data-art-pin-id="' + id + '" role="button" tabindex="-1" title="' + (a.pinned ? "Unpin" : "Pin") + '" aria-pressed="' + (a.pinned ? "true" : "false") + '">' + pinIcon + '</span>' +
-        '</button>'
-      );
-    }).join("");
-    bodyEl.innerHTML =
-      '<div class="artifact-lib">' +
-        '<div class="artifact-lib-search">' +
-          '<span class="artifact-lib-search-icon">' + ICON.search + '</span>' +
-          '<input type="search" placeholder="Filter artifacts…" data-art-lib-search aria-label="Filter artifacts">' +
-        '</div>' +
-        '<div class="artifact-lib-list">' + rows + '</div>' +
-      '</div>';
-  }
-
-  function _filterLibrary(query) {
-    const panel = document.getElementById("artifact-panel");
-    if (!panel) return;
-    const q = (query || "").trim().toLowerCase();
-    const rows = panel.querySelectorAll(".artifact-lib-row");
-    let visible = 0;
-    rows.forEach(function (r) {
-      const hay = r.getAttribute("data-art-search") || "";
-      const match = !q || hay.indexOf(q) !== -1;
-      r.style.display = match ? "" : "none";
-      if (match) visible++;
-    });
-    /* When a filter matches nothing, every row is display:none — show an
-     * explicit "no matches" line so the list doesn't look blank/broken
-     * (sibling of the conv-list collapse bug: never leave a control with
-     * zero visible items and no fallback). */
-    const listEl = panel.querySelector(".artifact-lib-list");
-    if (!listEl) return;
-    let noResult = listEl.querySelector(".artifact-lib-noresult");
-    if (visible === 0 && rows.length > 0) {
-      if (!noResult) {
-        noResult = document.createElement("div");
-        noResult.className = "artifact-lib-noresult";
-        listEl.appendChild(noResult);
-      }
-      const _esc = (typeof escapeHtml === "function") ? escapeHtml : function (s) { return String(s); };
-      noResult.textContent = "No artifacts match \u201c" + _esc(q) + "\u201d";
-      noResult.style.display = "";
-    } else if (noResult) {
-      noResult.style.display = "none";
-    }
-  }
-
-  async function _allowScripts() {
-    const id = _activeId;
-    if (!id) return;
-    try {
-      const meta = await _ensureMeta(id);
-      const content = await _ensureContent(id);
-      if (_activeId !== id) return;
-      _scriptsAllowed.add(id);
-      _renderBody(_ensurePanel(), meta, content, false);
-    } catch (error) {
-      console.warn("[Artifacts] consent failed:", error);
-      return;
-    }
-    // Audit: best-effort, fire and forget.
-    try {
-      Api.clientError.report({
-        message: "[debugLog][info] artifact_scripts_allowed id=" + _activeId,
-        url: location.href,
-        extra: { artifactId: _activeId },
-      });
-    } catch (e) {
-      console.debug("[Artifacts] consent log build failed:", e);
-    }
-
-  }
-
-  // ── Formatting helpers ─────────────────────────────────────────────
-
-  function _formatBytes(n) {
-    if (!Number.isFinite(n) || n <= 0) return "";
-    if (n < 1024) return n + " B";
-    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
-    return (n / (1024 * 1024)).toFixed(1) + " MB";
-  }
-
-  function _relativeTime(epochMs) {
-    if (!Number.isFinite(epochMs) || epochMs <= 0) return "";
-    const diff = Date.now() - epochMs;
-    if (diff < 0) return "just now";
-    const sec = Math.round(diff / 1000);
-    if (sec < 30)   return "just now";
-    if (sec < 60)   return sec + "s ago";
-    const min = Math.round(sec / 60);
-    if (min < 60)   return min + "m ago";
-    const hr  = Math.round(min / 60);
-    if (hr  < 24)   return hr + "h ago";
-    const day = Math.round(hr / 24);
-    if (day < 7)    return day + "d ago";
-    const wk  = Math.round(day / 7);
-    if (wk  < 5)    return wk + "w ago";
-    try {
-      return new Date(epochMs).toLocaleDateString();
-    } catch (_) {
-      return "";
-    }
-  }
-
-  // ── Related files: one list for the whole active conversation ──────
-
-  function _relatedFilesLabel() {
-    return (typeof t === "function" && t("topbar.relatedFiles")) || "Related files";
-  }
-
-  function _isNewerArtifact(candidate, previous) {
-    const version = Number(candidate.version) || 0;
-    const previousVersion = Number(previous.version) || 0;
-    if (version !== previousVersion) return version > previousVersion;
-    return (Number(candidate.created_at) || 0) > (Number(previous.created_at) || 0);
-  }
-
-  /** Latest version per source path, newest first; pathless artifacts stay distinct. */
-  function _relatedFiles(rows) {
-    const byKey = new Map();
-    for (const meta of rows) {
-      if (!meta?.id) continue;
-      const path = typeof meta.source_ref?.path === "string" ? meta.source_ref.path : "";
-      const key = path ? "path:" + path : "id:" + meta.id;
-      const previous = byKey.get(key);
-      if (!previous || _isNewerArtifact(meta, previous)) byKey.set(key, meta);
-    }
-    return Object.freeze([...byKey.values()].sort(
-      (left, right) => (Number(right.created_at) || 0) - (Number(left.created_at) || 0),
-    ));
-  }
-
-  function _activeFiles() {
-    const activeId = runtimeScope.activeConvId || null;
-    return activeId && _convFiles.convId === activeId ? _convFiles.items : [];
-  }
-
-  function _syncFilesButton() {
+  const _hints = new WeakMap();
+  const _epochs = new WeakMap();
+  let _loading = null;
+  let _loaded = null;
+
+  function _hideFilesButton() {
     const button = document.getElementById("convFilesBtn");
-    if (!button) return;
-    const open = _filesPanelOpen();
-    button.classList.toggle("active", open);
-    button.setAttribute("aria-expanded", open ? "true" : "false");
+    if (button) button.style.display = "none";
   }
 
-  function _filesPanelOpen() {
-    const panel = document.getElementById("artifact-panel");
-    return Boolean(panel && _panelMode === "files"
-      && !panel.classList.contains("artifact-panel-hidden"));
-  }
-
-  /** Sync the topbar entry (and an open list) with the active conversation. */
-  function _paintConversationFiles() {
-    const items = _activeFiles();
-    const button = document.getElementById("convFilesBtn");
-    if (button) {
-      button.style.display = items.length ? "" : "none";
-      const count = button.querySelector("[data-conv-files-count]");
-      if (count) count.textContent = String(items.length);
-    }
-    if (!_filesPanelOpen() || _renderedFiles === items) return;
-    if (!items.length) { closePanel(); return; }
-    _renderedFiles = items;
-    _renderLibrary(document.querySelector("#artifact-panel [data-art-body]"), items);
-  }
-
-  function _showConversationFiles() {
-    const items = _activeFiles();
-    if (!items.length) return;
-    const panel = _ensurePanel();
-    const bodyEl = panel.querySelector("[data-art-body]");
-    if (bodyEl) disposeRichResponse(bodyEl);
-    _disposeDeliveryWarning?.(); _disposeDeliveryWarning = null;
-    _disposePublishedFile?.(); _disposePublishedFile = null;
-    _contentCache.clear(); _scriptsAllowed.clear();
-    _activeId = null;
-    panel.classList.remove("artifact-panel-hidden");
-    panel.setAttribute("aria-hidden", "false");
-    document.body.classList.add("artifact-panel-open");
-    _setMode(panel, "files");
-
-    const titleEl    = panel.querySelector("[data-art-title]");
-    const fmtEl      = panel.querySelector("[data-art-format]");
-    const subEl      = panel.querySelector("[data-art-subtitle]");
-    const banner     = panel.querySelector("[data-art-banner]");
-    const versionSel = panel.querySelector("[data-art-version]");
-    if (titleEl) titleEl.textContent = _relatedFilesLabel();
-    if (fmtEl) { fmtEl.textContent = ""; fmtEl.dataset.format = ""; }
-    if (subEl) { subEl.hidden = true; subEl.textContent = ""; }
-    if (banner) { banner.hidden = true; banner.innerHTML = ""; }
-    if (versionSel) { versionSel.hidden = true; versionSel.innerHTML = ""; }
-    _renderedFiles = items;
-    _renderLibrary(bodyEl, items);
-  }
-
-  document.addEventListener("click", function (e) {
-    if (!e.target?.closest?.("#convFilesBtn")) return;
-    if (_filesPanelOpen()) closePanel();
-    else _showConversationFiles();
-  });
-
-  /** Replace the conversation's bounded related-files list. */
-  async function hydrateConversation(conv, hasArtifacts) {
-    if (!conv || !conv.id) return;
-    const epoch = (_hydrateEpoch.get(conv) || 0) + 1;
-    _hydrateEpoch.set(conv, epoch);
-    _artifactHints.set(conv, hasArtifacts);
-    // A mounted host is enough for bounded presentation reads. It need not
-    // have acknowledged its in-progress canonical DOM commit yet.
-    if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(conv.id)) return;
-    if (hasArtifacts === false) {
-      _convFiles = { convId: conv.id, items: Object.freeze([]) };
-      _paintConversationFiles();
-      return;
-    }
-    try {
-      const payload = await Api.artifacts.forConv(conv.id);
-      if (_hydrateEpoch.get(conv) !== epoch) return;
-      const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
-      for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
-      _convFiles = { convId: conv.id, items: _relatedFiles(rows) };
-      _paintConversationFiles();
-    } catch (e) {
-      console.debug("[Artifacts] hydrateConversation failed:", e);
-    }
-  }
-
-  // ── Keyboard: Esc closes the panel; Ctrl/Cmd+P prints when panel open
-  document.addEventListener("keydown", function (e) {
-
-    if (document.querySelector('dialog[open]')) return; // native modal owns Escape/focus
-    if (e.key === "Escape" && _activeId) {
-      closePanel();
-      return;
-    }
-    // Print only when the panel is open AND focus isn't in a text input
-    if ((e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "P")) {
-      const panel = document.getElementById("artifact-panel");
-      if (panel && !panel.classList.contains("artifact-panel-hidden")) {
-        const tag = (e.target && e.target.tagName) || "";
-        if (tag !== "INPUT" && tag !== "TEXTAREA" && _metaCache.get(_activeId)?.format !== "file") {
-          e.preventDefault();
-          _print();
-        }
+  function _load() {
+    if (_loaded) return Promise.resolve(_loaded);
+    if (!_loading) {
+      const loader = runtimeScope._loadArtifactsRuntime;
+      if (typeof loader !== "function") {
+        return Promise.reject(new Error("Artifacts runtime loader is unavailable"));
       }
+      _loading = Promise.resolve(loader()).then(function () {
+        _loaded = runtimeScope.Artifacts;
+        return _loaded;
+      }, function (err) {
+        _loading = null;
+        throw err;
+      });
     }
-  });
+    return _loading;
+  }
 
-  // ── Public façade ──────────────────────────────────────────────────
   runtimeScope.Artifacts = {
-    open: open,
-    closePanel: closePanel,
-    showLibrary: _showLibrary,
-    hydrateConversation: hydrateConversation,
-    activateConversation: conv => {
-      _paintConversationFiles();
-      if (_artifactHints.has(conv)) void hydrateConversation(conv, _artifactHints.get(conv));
+    open: function (id) {
+      return _load().then(function (artifacts) { return artifacts.open(id); });
     },
-    refreshConversationFiles: _paintConversationFiles,
-    // Exposed for tests / debug
-    _meta: _metaCache,
-    _content: _contentCache,
-    _filterLibrary: _filterLibrary,
+    closePanel: function () {
+      if (_loaded) _loaded.closePanel();
+      else if (_loading) void _loading.then(function (artifacts) { artifacts.closePanel(); });
+    },
+    showLibrary: function () {
+      return _load().then(function (artifacts) { return artifacts.showLibrary(); });
+    },
+    hydrateConversation: async function (conv, hasArtifacts) {
+      if (!conv || !conv.id) return;
+      const epoch = (_epochs.get(conv) || 0) + 1;
+      _epochs.set(conv, epoch);
+      _hints.set(conv, hasArtifacts);
+      if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(conv.id)) return;
+      if (hasArtifacts === false) {
+        _hideFilesButton();
+        return;
+      }
+      const artifacts = await _load();
+      if (_epochs.get(conv) !== epoch) return;
+      return artifacts.hydrateConversation(conv, _hints.get(conv));
+    },
+    activateConversation: function (conv) {
+      _hideFilesButton();
+      if (!conv || !_hints.has(conv) || _hints.get(conv) === false) return;
+      const epoch = (_epochs.get(conv) || 0) + 1;
+      _epochs.set(conv, epoch);
+      void _load().then(function (artifacts) {
+        if (_epochs.get(conv) !== epoch) return;
+        return artifacts.hydrateConversation(conv, _hints.get(conv));
+      });
+    },
+    refreshConversationFiles: function () {
+      _hideFilesButton();
+    },
   };
 })();
 /* ===== migrated source: ui/conversation_list.js ===== */
@@ -7440,6 +5818,11 @@ function restorePendingConvRefs(refs) {
 function _renderConvRefChips() {
   let container = document.getElementById("conv-ref-container");
   if (!container) {
+    if (!_pendingConvRefs.length) {
+      const refBtn = document.getElementById("convRefBtn");
+      if (refBtn) refBtn.classList.remove("has-refs");
+      return;
+    }
     container = document.createElement("div");
     container.id = "conv-ref-container";
     container.className = "conv-ref-container";
@@ -7447,34 +5830,52 @@ function _renderConvRefChips() {
     const inputActions = document.querySelector(".input-box .input-actions");
     if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
   }
-  if (!_pendingConvRefs.length) {
-    container.innerHTML = "";
-    return;
-  }
-  container.innerHTML = _pendingConvRefs.map((ref, i) => {
-    const title = escapeHtml(ref.title.length > 45 ? ref.title.slice(0, 42) + "…" : ref.title);
-    // Show message count instead of raw ID
+  const items = _pendingConvRefs.map((ref) => {
     const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
     const msgCount = localConv
       ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
         || localConv._serverTurnCount || 0)
       : 0;
-    const subtitle = msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef');
-    return `<div class="conv-ref-chip" data-index="${i}">
-      <span class="conv-ref-chip-icon">@</span>
-      <span class="conv-ref-chip-info">
-        <span class="conv-ref-chip-title">${title}</span>
-        <span class="conv-ref-chip-id">${escapeHtml(subtitle)}</span>
-      </span>
-      <button class="conv-ref-chip-remove" data-index="${i}" title="${escapeHtml(t('convRef.removeRef'))}">×</button>
-    </div>`;
-  }).join("");
-  container.querySelectorAll(".conv-ref-chip-remove").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeConvRef(parseInt(btn.dataset.index));
-    });
+    return {
+      id: ref.id,
+      title: ref.title || "Untitled",
+      subtitle: msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef'),
+    };
   });
+  if (typeof runtimeScope.renderConvRefChipsSurface === "function") {
+    runtimeScope.renderConvRefChipsSurface(container, items, t('convRef.removeRef'), removeConvRef);
+  } else {
+    container.textContent = "";
+    items.forEach((item, i) => {
+      const chip = document.createElement("div");
+      chip.className = "conv-ref-chip";
+      chip.dataset.index = String(i);
+      const icon = document.createElement("span");
+      icon.className = "conv-ref-chip-icon";
+      icon.textContent = "@";
+      const info = document.createElement("span");
+      info.className = "conv-ref-chip-info";
+      const titleEl = document.createElement("span");
+      titleEl.className = "conv-ref-chip-title";
+      titleEl.textContent = item.title.length > 45 ? item.title.slice(0, 42) + "…" : item.title;
+      const subEl = document.createElement("span");
+      subEl.className = "conv-ref-chip-id";
+      subEl.textContent = item.subtitle;
+      info.append(titleEl, subEl);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "conv-ref-chip-remove";
+      btn.dataset.index = String(i);
+      btn.title = t('convRef.removeRef');
+      btn.textContent = "×";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeConvRef(i);
+      });
+      chip.append(icon, info, btn);
+      container.append(chip);
+    });
+  }
   // Update toolbar @ button active state
   const refBtn = document.getElementById("convRefBtn");
   if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);
@@ -8497,6 +6898,21 @@ function _renderNativeAgentPill(round, noColon) {
   return `<span class="ptool-root" title="Native multi-agent worker: ${escapeHtml(full)}">agent ${escapeHtml(label)}${sep}</span>`;
 }
 
+/* Resource Fabric execution-location pill: surfaces which node and access path
+ * (e.g. "Server B · ssh") actually executed a distributed-workspace tool call. */
+function _renderExecutionLocationPill(round, noColon) {
+  const results = round && Array.isArray(round.results) ? round.results : [];
+  const meta = results[0] || {};
+  const loc = meta && meta.executionLocation;
+  if (!loc || typeof loc !== "object") return "";
+  const node = String(loc.nodeName || loc.nodeId || "").trim();
+  if (!node) return "";
+  const access = String(loc.accessKind || "").trim();
+  const label = access ? `${node} · ${access}` : node;
+  const sep = noColon ? "" : ":";
+  return `<span class="ptool-root ptool-exec-loc" title="Execution node: ${escapeHtml(label)}">${escapeHtml(label)}${sep}</span>`;
+}
+
 
 /**
  * Render the "auto-fixed" badge shown when the harness repaired a tool
@@ -8753,11 +7169,14 @@ function _renderUnifiedToolLine(round, isSearching) {
       : _recoveryRoundFallbackTitle(round, td));
   const results = round.results || [];
   const meta = results[0] || {};
-  const rootPill = _renderNativeAgentPill(round) + _renderToolRootPill(round);
+  const rootPill = _renderNativeAgentPill(round)
+    + _renderExecutionLocationPill(round)
+    + _renderToolRootPill(round);
   /* run_command / code_exec render the root prefix inline on the title
    * line (alongside the description), where a trailing colon reads as if
    * it introduces the description — so the command-header variant drops it. */
   const cmdRootPill = _renderNativeAgentPill(round, true)
+    + _renderExecutionLocationPill(round, true)
     + _renderToolRootPill(round, true);
   /* Harness self-repair badge — the backend auto-corrected this call's
    *   malformed arguments (truncated/invalid JSON, or schema-shape coercion).
@@ -9375,10 +7794,20 @@ function _renderBatchProgress(round) {
   if (total <= 1) return "";           // a 1-item "batch" adds no information
   const done = Number(round._batchDone) || 0;
   const failed = Number(round._batchFailed) || 0;
+  // Paper folds only observed unsuccessful receipts: push/replay can omit an
+  // earlier frame, and an unsuccessful occurrence may be invalid or cancelled.
+  // Other surfaces keep their existing failure copy.
+  const lowerBound = round._batchFailureLowerBound === true;
+  const count = lowerBound ? `≥${failed}` : String(failed);
+  const failureLabel = lowerBound
+    ? (typeof t === "function"
+      ? t("ptc.calls.unsuccessful", { n: count })
+      : `${count} did not complete successfully`)
+    : `${count} failed`;
   const failHtml = failed
-    ? `<span class="ptool-batch-failed" title="${escapeHtml(String(failed))} failed">${escapeHtml(String(failed))} failed</span>`
+    ? `<span class="ptool-batch-failed" title="${escapeHtml(failureLabel)}">${escapeHtml(failureLabel)}</span>`
     : "";
-  return `<span class="ptool-batch-progress" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
+  return `<span class="ptool-batch-progress" role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
 }
 
 /* Command interaction state remains lifecycle-owned. The typed presenter
@@ -9575,6 +8004,7 @@ const _SEG_NOTE_REASON_CHIP = {
   branch_context: { labelKey: 'systemNote.reasonBranch', tone: 'info' },
   credential_vault: { labelKey: 'systemNote.reasonCredentialVault', tone: 'info' },
   current_date: { labelKey: 'systemNote.reasonCurrentDate', tone: 'info' },
+  deferred_capabilities: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   delegate_mode: { labelKey: 'systemNote.reasonDelegateMode', tone: 'info' },
   disclosed_tools: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   environment: { labelKey: 'systemNote.reasonEnvironment', tone: 'info' },
@@ -9616,6 +8046,7 @@ const _SEG_NOTE_REASON_CHIP = {
   task_state_v1: { labelKey: 'systemNote.reasonTaskState', tone: 'info' },
   terminal_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
   todo_incomplete: { labelKey: 'systemNote.reasonTodoIncomplete', tone: 'ok' },
+  tool_catalog_delta: { labelKey: 'systemNote.reasonToolCatalogDelta', tone: 'info' },
   tool_progress: { labelKey: 'systemNote.reasonToolProgress', tone: 'warn' },
   tool_repeat_reminder: { labelKey: 'systemNote.reasonToolRepeat', tone: 'warn' },
   tool_stagnation: { labelKey: 'systemNote.reasonToolStagnation', tone: 'err' },
@@ -10876,986 +9307,88 @@ function _cvRefreshContextGauge() {
     runtimeScope.updateContextBar();
   }
 }
-/* ===== migrated source: log-clean.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   log-clean.js — Log Noise Detection & Cleaning (UI layer only)
+/* ===== migrated source: translation_proxy.js ===== */
+/* Demand-loaded proxy for async conversation translation (`translation-runtime.generated.js`).
+ * Keeps idle/non-translated conversations from downloading the 15.6 KiB translation
+ * polling and projection adapter on first screen while preserving every sync/async seam. */
 
-   The detection heuristic, regex policy, and cleaning algorithms now
-   live server-side at lib/log_clean.py exposed via:
-     POST /api/v4/logs/clean   { text }   → CleaningResult | {no_noise:true}
-     POST /api/v4/logs/compress { text }  → LLM-compressed text
-
-   This file is a *pure render layer* per CLAUDE.md §16:
-     - detectLogNoise(text)  →  fetch wrapper, returns the same shape
-                                 the old client-side impl returned
-     - showLogCleanBanner()  →  DOM render of the structured result
-     - applyLogClean()       →  splice cleanedText into the textarea
-     - aiCompressLog()       →  LLM compression path (unchanged)
-     - previewLogClean()     →  before/after modal
-
-   Going from 740 LOC → ~290 LOC, plus parity with the headless API:
-   SDK callers see exactly the same heuristic the UI renders.
-   ═══════════════════════════════════════════════════════════════════ */
-
-var _pendingLogClean = null;  // shared with main.js — must be var
-
-// Generation counter used to ignore stale fetches when the user keeps
-// typing while a request is in-flight.
-let _logCleanReqGen = 0;
-
-/**
- * Detect log noise. Returns a CleaningResult or null.
- * Mirrors the previous client-side function shape, but the policy
- * lives server-side now.
- *
- * Returns a Promise<Object|null>.  Callers that previously did
- *   const result = detectLogNoise(text);
- *   if (result) showLogCleanBanner(result);
- * must now await it (callers in main.js have been updated).
- */
-async function detectLogNoise(text) {
-  if (!text || typeof text !== 'string') return null;
-  // Fast-path: avoid round-trips for trivially short input.
-  if (text.split('\n').length < 5) return null;
-
-  const myGen = ++_logCleanReqGen;
-  try {
-    // Api.logs.clean uses onError:'null' → null on HTTP/network error, matching
-    // the old !resp.ok / catch paths (the per-status warn is dropped; the
-    // unified client already console.warns failures).
-    const body = await Api.logs.clean(text);
-    if (myGen !== _logCleanReqGen) return null;  // superseded
-    if (!body || body.no_noise) return null;
-    if (!body.cleanedText) return null;
-    // Server returns dataclass-shaped object; it's already in the
-    // shape the old client-side detectLogNoise produced.
-    return body;
-  } catch (err) {
-    if (myGen !== _logCleanReqGen) return null;
-    if (typeof debugLog === 'function') {
-      debugLog(`[LogClean] detection failed: ${err && err.message}`, 'warn');
-    }
-    return null;
-  }
-}
-
-// ── Banner UI ───────────────────────────────────────────────────
-
-function showLogCleanBanner(result) {
-  _pendingLogClean = result;
-  const banner = document.getElementById('logCleanBanner');
-  const info = document.getElementById('logCleanInfo');
-  const details = document.getElementById('logCleanDetails');
-  if (!banner || !info || !details) return;
-
-  info.innerHTML = t('logClean.banner', {
-    chars: result.savedChars.toLocaleString(), pct: result.savedPct,
-  });
-
-  const tagsHtml = (result.ops || []).map(op =>
-    `<span class="log-clean-tag">• ${_escForBanner(op.desc)}</span>`
-  ).join('');
-  details.innerHTML = tagsHtml;
-  banner.style.display = 'flex';
-}
-
-function hideLogCleanBanner() {
-  const banner = document.getElementById('logCleanBanner');
-  if (banner) banner.style.display = 'none';
-  _pendingLogClean = null;
-}
-
-function _escForBanner(s) {
-  return escapeHtml(s);
-}
-
-// ── Active textarea resolution ──────────────────────────────────
-
-function _getActiveTextarea() {
-  return document.getElementById('userInput');
-}
-
-// ── Rule-based replace (uses server-cleaned text) ───────────────
-
-function applyLogClean() {
-  if (!_pendingLogClean) return;
-  const input = _getActiveTextarea();
-  if (!input) return;
-  input.value = input.value.replace(
-    _pendingLogClean.originalText,
-    _pendingLogClean.cleanedText,
-  );
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
-  if (typeof debugLog === 'function') {
-    debugLog(
-      `Log noise cleaned: saved ${_pendingLogClean.savedChars} chars` +
-      ` (${_pendingLogClean.savedPct}%)`,
-      'success',
-    );
-  }
-  hideLogCleanBanner();
-}
-
-// ── LLM compression path (unchanged endpoint) ───────────────────
-
-async function aiCompressLog() {
-  if (!_pendingLogClean) return;
-  const btn = document.getElementById('aiCompressBtn');
-  if (!btn) return;
-  const originalText = _pendingLogClean.originalText;
-
-  btn.disabled = true;
-  const origLabel = btn.innerHTML;
-  btn.innerHTML = _aiBtnIconHtml() + ' ' + t('logClean.compressing');
-
-  try {
-    // Api.logs.compress throws Error(data.error || 'API error') on non-OK,
-    // exactly like the old inline handling.
-    const data = await Api.logs.compress(originalText);
-    const compressed = data.compressed || '';
-    if (!compressed.trim()) throw new Error('LLM returned empty result');
-
-    const input = _getActiveTextarea();
-    if (!input) throw new Error('No active textarea');
-    input.value = input.value.replace(originalText, compressed);
-    input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 200) + 'px';
-
-    const savedChars = originalText.length - compressed.length;
-    const savedPct = Math.round((savedChars / originalText.length) * 100);
-    if (typeof debugLog === 'function') {
-      debugLog(
-        `AI log compress: ${originalText.length} → ${compressed.length}` +
-        ` chars (saved ${savedPct}%, model: ${data.model || '?'})`,
-        'success',
-      );
-    }
-    hideLogCleanBanner();
-  } catch (err) {
-    if (typeof debugLog === 'function') {
-      debugLog(`[AI Compress] failed: ${err.message}`, 'error');
-    }
-    btn.innerHTML = _aiBtnIconHtml() + ' ' + t('logClean.retry');
-    btn.disabled = false;
-  }
-}
-
-function _aiBtnIconHtml() {
-  return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" ' +
-         'stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
-         'stroke-linejoin="round" style="vertical-align:-1px">' +
-         '<rect width="16" height="16" x="4" y="4" rx="2"/>' +
-         '<rect width="6" height="6" x="9" y="9" rx="1"/>' +
-         '<path d="M15 2v2"/><path d="M15 20v2"/>' +
-         '<path d="M2 15h2"/><path d="M2 9h2"/>' +
-         '<path d="M20 15h2"/><path d="M20 9h2"/>' +
-         '<path d="M9 2v2"/><path d="M9 20v2"/></svg>';
-}
-
-// ── Before/after preview modal ──────────────────────────────────
-
-function previewLogClean() {
-  if (!_pendingLogClean) return;
-  const r = _pendingLogClean;
-  const beforeLen = r.originalText.length;
-  const afterLen = r.cleanedText.length;
-
-  const breakdownHtml =
-    '<div class="log-clean-breakdown">' +
-    (r.ops || []).map(op =>
-      '<div class="log-clean-breakdown-item">' +
-        '<span class="log-clean-breakdown-icon">•</span>' +
-        '<span>' + _escForBanner(op.desc) + '</span>' +
-      '</div>'
-    ).join('') +
-    '</div>';
-
-  const _esc = escapeHtml;
-
-  const previewHtml = `
-    <div class="log-clean-compare">
-      ${breakdownHtml}
-      <div class="log-clean-section">
-        <div class="log-clean-section-header">
-          <span class="log-clean-section-title">${_esc(t('logClean.before'))}</span>
-          <span class="log-clean-section-meta">${_esc(t('logClean.metaBefore', { chars: beforeLen.toLocaleString(), lines: r.totalLines }))}</span>
-        </div>
-        <pre class="log-clean-code">${_esc(r.originalText.slice(0, 3000))}${beforeLen > 3000 ? '\n... (' + (beforeLen - 3000).toLocaleString() + ' more chars)' : ''}</pre>
-      </div>
-      <div class="log-clean-section">
-        <div class="log-clean-section-header">
-          <span class="log-clean-section-title">${_esc(t('logClean.after'))}</span>
-          <span class="log-clean-section-meta">${_esc(t('logClean.metaAfter', { chars: afterLen.toLocaleString(), pct: r.savedPct }))}</span>
-        </div>
-        <pre class="log-clean-code">${_esc(r.cleanedText.slice(0, 3000))}${afterLen > 3000 ? '\n... (' + (afterLen - 3000).toLocaleString() + ' more chars)' : ''}</pre>
-      </div>
-    </div>`;
-
-  const previewBody = document.getElementById('previewBody');
-  const previewModal = document.getElementById('previewModal');
-  if (!previewBody || !previewModal) return;
-  previewBody.innerHTML =
-    `<div class="preview-text-panel" style="width:min(900px,90vw)">` +
-    `<div class="preview-text-header">` +
-    `<span class="preview-text-title">${_esc(t('logClean.previewTitle'))}</span>` +
-    `<span class="preview-text-meta">${_esc(t('logClean.previewMeta', { chars: r.savedChars.toLocaleString(), pct: r.savedPct }))}</span>` +
-    `</div>` +
-    `<div style="padding:16px 20px;overflow-y:auto;max-height:calc(85vh - 60px)">${previewHtml}</div>` +
-    `</div>`;
-  previewModal.classList.add('open');
-}
-
-// Expose for cross-script access (settings/main.js attach to globals).
-runtimeScope.detectLogNoise = detectLogNoise;
-runtimeScope.showLogCleanBanner = showLogCleanBanner;
-runtimeScope.hideLogCleanBanner = hideLogCleanBanner;
-runtimeScope.applyLogClean = applyLogClean;
-runtimeScope.aiCompressLog = aiCompressLog;
-runtimeScope.previewLogClean = previewLogClean;
-/* ===== migrated source: translation.js ===== */
-/* Async translation application adapter.
- *
- * The translation worker commits completed/skipped facts to the backend Turn
- * with CAS. This module owns only task initiation, polling and lifecycle-local
- * presentation; it never mutates a projected message or TurnStore document.
- */
-
-const _TRANSLATE_POLL_FAST_DELAY = 1000;
-const _TRANSLATE_POLL_SLOW_DELAY = 2500;
-const _translationTasksByTurn = new Map();
-const _translationPollersByTask = new Map();
-
-const _UILANG_TO_TARGET = {
+const _UILANG_TO_TARGET_PROXY = {
   zh: 'Chinese', 'zh-cn': 'Chinese', 'zh-tw': 'Chinese',
   en: 'English', ja: 'Japanese', ko: 'Korean',
   fr: 'French', de: 'German', es: 'Spanish', ru: 'Russian',
 };
-const _TARGET_TO_CODE = {
-  Chinese: 'zh', English: 'en', Japanese: 'ja', Korean: 'ko',
-  French: 'fr', German: 'de', Spanish: 'es', Russian: 'ru',
-};
-
-function _translationTaskKey(convId, turnId) {
-  return String(convId || '') + ':' + String(turnId || '');
-}
 
 function _uiTranslateTarget() {
   const language = (typeof _i18nLang !== 'undefined' && _i18nLang)
     ? String(_i18nLang).toLowerCase() : 'zh';
-  return _UILANG_TO_TARGET[language] || 'Chinese';
+  return _UILANG_TO_TARGET_PROXY[language] || 'Chinese';
 }
 
-async function _isAlreadyChinese(text) {
-  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) {
-    return false;
+let _translationLoadPromise = null;
+let _translationLoaded = false;
+
+function _ensureTranslationRuntime() {
+  if (_translationLoaded) return Promise.resolve();
+  if (!_translationLoadPromise) {
+    const loader = runtimeScope._loadTranslationRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Translation runtime loader is unavailable'));
+    }
+    _translationLoadPromise = Promise.resolve(loader()).then(() => {
+      _translationLoaded = true;
+    }, (error) => {
+      _translationLoadPromise = null;
+      throw error;
+    });
   }
-  const result = await Api.text.detectLanguage(text);
-  return Boolean(result?.is_chinese);
+  return _translationLoadPromise;
 }
 
 async function _isAlreadyInTarget(text, targetLanguage) {
-  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) {
-    return false;
-  }
-  const expected = _TARGET_TO_CODE[targetLanguage];
-  if (!expected) return false;
-  const result = await Api.text.detectLanguage(text, { forceFasttext: true });
-  return result?.detected?.code === expected;
+  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) return false;
+  await _ensureTranslationRuntime();
+  return runtimeScope._isAlreadyInTarget(text, targetLanguage);
 }
 
-/* Retained generic (non-conversation) translation client used by project and
- * stream helpers. It returns text and owns no conversation state. */
 async function _callTranslateAPI(text, targetLang, sourceLang) {
-  const result = await Api.translate.run({ text, targetLang, sourceLang });
-  if (!result?._ok) {
-    const detail = (typeof errorEnvelopeMessage === 'function'
-      ? errorEnvelopeMessage(result?.error) : '')
-      || (typeof result?.error === 'string' ? result.error : '')
-      || 'Translation failed';
-    throw new Error(detail);
-  }
-  return result.translated;
-}
-
-function _translationTurn(convId, turnId) {
-  return runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId)
-    ?.getState?.().turnsById?.[turnId] || null;
-}
-
-function _setTranslationActivity(convId, turnId, activity) {
-  runtimeScope.ConversationSurfacePresentation?.setTranslationActivity?.(
-    convId, turnId, activity || null,
-  );
+  await _ensureTranslationRuntime();
+  return runtimeScope._callTranslateAPI(text, targetLang, sourceLang);
 }
 
 async function _runManualTurnTranslation(conv, turnId, sourceText) {
   if (!conv || !turnId || !String(sourceText || '').trim()) return;
-  _setTranslationActivity(conv.id, turnId, {
-    status: 'pending', message: 'Translating…',
-  });
-  try {
-    const alreadyChinese = await _isAlreadyChinese(sourceText);
-    await _runTranslationPipeline(conv, turnId, {
-      sourceLang: '',
-      targetLang: alreadyChinese ? 'English' : 'Chinese',
-      field: 'translatedContent',
-      skipTargetProbe: true,
-    });
-  } catch (error) {
-    const messageText = error?.message || 'Translation failed';
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'failed', message: messageText, error: messageText,
-    });
-    if (typeof showToast === 'function') showToast(messageText, 'error');
-  }
+  await _ensureTranslationRuntime();
+  return runtimeScope._runManualTurnTranslation(conv, turnId, sourceText);
 }
 
-function _translationErrorText(result) {
-  return (typeof errorEnvelopeMessage === 'function'
-    ? errorEnvelopeMessage(result?.error) : '')
-    || (typeof result?.error === 'string' ? result.error : '')
-    || 'Translation failed';
-}
-
-function _translationPendingActivity(frame) {
-  const partial = typeof frame?.partial === 'string' ? frame.partial : undefined;
-  const partialByRound = frame?.partialByRound
-      && typeof frame.partialByRound === 'object'
-    ? frame.partialByRound : undefined;
-  return {
-    status: 'pending',
-    message: frame?.statusMessage || 'Translating…',
-    ...(partial !== undefined ? { partial } : {}),
-    ...(partialByRound !== undefined ? { partialByRound } : {}),
-  };
-}
-
-async function _hydrateTranslatedTurn(conv) {
-  if (!conv) return;
-  await runtimeScope.ConversationTurnStore?.hydrateConversation?.(conv);
-}
-
-async function _startTranslateTask(
-  text, targetLang, sourceLang, convId, turnId, field, msgId,
-) {
-  if (convId && !turnId) {
-    throw new Error(
-      'Message is not attached to an authoritative turn; reload and retry.',
-    );
-  }
-  const result = await Api.translate.start({
-    text, targetLang, sourceLang, convId, turnId, field,
-    ...(msgId ? { msgId } : {}),
-  });
-  if (!result?.taskId) throw new Error('Translation task did not start');
-  return result.taskId;
-}
-
-async function _pollTranslateTask(taskId) {
-  return Api.translate.poll(taskId);
-}
-
-async function _pollTranslateTaskBatch(taskIds) {
-  if (!taskIds.length) return [];
-  const results = await Api.translate.pollBatch(taskIds);
-  return Array.isArray(results) ? results : [];
-}
-
-async function _settleTranslationTask(conv, turnId, taskId, result) {
-  const key = _translationTaskKey(conv.id, turnId);
-  const current = _translationTasksByTurn.get(key);
-  if (current?.taskId && current.taskId !== taskId) return false;
-  _translationTasksByTurn.delete(key);
-  if (result?.status === 'done' || result?.noop === true) {
-
-    if (current?.translationWait) composerTranslationStatus.finish(
-      current.translationWait, 'completed', result?.model);
-    _setTranslationActivity(conv.id, turnId, null);
-    await _hydrateTranslatedTurn(conv);
-    return true;
-  }
-  if (current?.translationWait) composerTranslationStatus.finish(
-    current.translationWait, result?.status === 'aborted' ? 'cancelled' : 'failed');
-  const error = _translationErrorText(result);
-  _setTranslationActivity(conv.id, turnId, {
-    status: 'failed', message: error, error,
-  });
-  if (typeof showToast === 'function') showToast(error, 'error');
-  return false;
-}
-
-async function _runTranslationPollLoop({
-  conv, turnId, taskId, field, sourceLang, targetLang,
-}) {
-  const taskKey = _translationTaskKey(conv.id, turnId);
-  let pollCount = 0;
-  while (_translationTasksByTurn.get(taskKey)?.taskId === taskId) {
-    const delay = pollCount < 5
-      ? _TRANSLATE_POLL_FAST_DELAY : _TRANSLATE_POLL_SLOW_DELAY;
-    pollCount += 1;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    // A terminal push may settle the task while this poller is sleeping.
-    // Re-check ownership before issuing a redundant request.
-    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return;
-    const result = await _pollTranslateTask(taskId);
-    if (result?.status === 'running') {
-      _setTranslationActivity(
-        conv.id, turnId, _translationPendingActivity(result),
-      );
-      continue;
-    }
-    if (result?.status === 'not_found') {
-      try { await _hydrateTranslatedTurn(conv); }
-      catch (_ignored) { /* terminal presentation below remains actionable */ }
-    }
-    await _settleTranslationTask(conv, turnId, taskId, result);
-    return;
-  }
-}
-
-function _pollTranslationUntilSettled(options) {
-  const taskId = options?.taskId;
-  const existing = _translationPollersByTask.get(taskId);
-  if (existing) return existing;
-
-  const poller = _runTranslationPollLoop(options);
-  _translationPollersByTask.set(taskId, poller);
-  const release = () => {
-    if (_translationPollersByTask.get(taskId) === poller) {
-      _translationPollersByTask.delete(taskId);
-    }
-  };
-  // Attach both handlers so cleanup itself cannot create an unhandled
-  // rejection. The original poller remains the caller-visible authority.
-  void poller.then(release, release);
-  return poller;
-}
-
-async function _markTranslationSkipped(conv, turn, targetLanguage) {
-  const projection = {
-    ...turn.projection,
-    translation: {
-      status: 'skipped',
-      skippedReason: 'already_target_language',
-      targetLanguage,
-    },
-  };
-  await runtimeScope.ConversationTurnStore.updateConversationTurn(
-    conv, turn.turnId, projection,
-  );
-}
-
-async function _runTranslationPipeline(conv, turnId, options) {
-  if (!conv) return;
-  const turn = typeof turnId === 'string'
-    ? _translationTurn(conv.id, turnId) : null;
-  if (!turn) {
-    const error = 'Message is not attached to an authoritative turn; reload and retry.';
-    _setTranslationActivity(conv.id, turnId, null);
-    if (typeof showToast === 'function') showToast(error, 'error');
-    return;
-  }
-  const field = options?.field || 'translatedContent';
-  const sourceText = options?.text != null
-    ? String(options.text) : String(turn.projection.content || '');
-  if (!sourceText.trim()) return;
-  const targetLanguage = options?.targetLang || _uiTranslateTarget();
-  const sourceLanguage = options?.sourceLang || '';
-  const key = _translationTaskKey(conv.id, turnId);
-
-  if (!options?.existingTaskId && !options?.skipTargetProbe
-      && await _isAlreadyInTarget(sourceText, targetLanguage)) {
-    try {
-      await _markTranslationSkipped(conv, turn, targetLanguage);
-      _setTranslationActivity(conv.id, turnId, null);
-    } catch (error) {
-      _setTranslationActivity(conv.id, turnId, {
-        status: 'failed', message: error?.message || 'Translation failed',
-        error: error?.message || error,
-      });
-    }
-    return;
-  }
-
-  if (!options?.existingTaskId
-      && !TRANSLATION_CLAIMS.claim(conv.id, turnId)) return;
-
-
-  const translationWait = composerTranslationStatus.begin(conv.id, 'turn');
-
-  try {
-    const taskId = options?.existingTaskId || await _startTranslateTask(
-      sourceText,
-      targetLanguage,
-      sourceLanguage,
-      conv.id,
-      turnId,
-      field,
-      '',
-    );
-    _translationTasksByTurn.set(key, {
-      taskId, field, sourceLang: sourceLanguage, targetLang: targetLanguage,
-      translationWait,
-    });
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'pending', message: 'Translating…',
-    });
-    await _pollTranslationUntilSettled({
-      conv, turnId, taskId, field,
-      sourceLang: sourceLanguage, targetLang: targetLanguage,
-    });
-
-  } catch (error) {
-    _translationTasksByTurn.delete(key);
-    const messageText = error?.message || 'Translation failed';
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'failed', message: messageText, error: messageText,
-    });
-    if (typeof showToast === 'function') showToast(messageText, 'error');
-  } finally {
-    TRANSLATION_CLAIMS.release(conv.id, turnId);
-
-    composerTranslationStatus.finish(translationWait, 'failed');
-  }
-}
-
-/* Running-turn previews are pushed once per block and stay task-local until
- * the Turn settles, so a reload, a reconnect or frames that arrived while the
- * page showed something else would leave already translated blocks in the
- * source language until the turn ends. Re-read the completed previews of
- * running turns; later push frames keep extending the same index. */
-async function _rehydrateRunningTurnPreviews(convId) {
-  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) return;
-  try {
-    const previews = await Api.translate.previews(convId);
-    for (const preview of Array.isArray(previews) ? previews : []) {
-      if (preview?.turnId) {
-        _setTranslationActivity(
-          convId, preview.turnId, _translationPendingActivity(preview),
-        );
-      }
-    }
-  } catch (error) {
-    console.debug(
-      '[Translate] preview rehydration failed:', error?.message || error,
-    );
-  }
-}
-
-/* Page/tab activation resumes tasks initiated in this browser lifetime and
- * re-reads live previews of running turns. Durable results converge
- * independently through Conversation Sync v3. */
 async function _resumePendingTranslations(convId) {
   const conv = conversations.find((item) => item?.id === convId);
   if (!conv) return;
-  const previews = _rehydrateRunningTurnPreviews(convId);
-  const pending = [..._translationTasksByTurn.entries()]
-    .filter(([key]) => key.startsWith(String(convId) + ':'));
-  if (!pending.length) {
-    await previews;
-    return;
-  }
-  const results = await _pollTranslateTaskBatch(
-    pending.map(([, task]) => task.taskId),
+  const hasActiveAttempts = Boolean(
+    runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length,
   );
-  const byTask = new Map(results.map((result) => [result.taskId, result]));
-  for (const [key, task] of pending) {
-    const turnId = key.slice(String(convId).length + 1);
-    const result = byTask.get(task.taskId);
-    if (result?.status === 'running') {
-      _setTranslationActivity(
-        convId, turnId, _translationPendingActivity(result),
-      );
-      void _pollTranslationUntilSettled({
-        conv, turnId, taskId: task.taskId, field: task.field,
-        sourceLang: task.sourceLang, targetLang: task.targetLang,
-      });
-    } else {
-      await _settleTranslationTask(
-        conv, turnId, task.taskId,
-        result || { status: 'not_found', error: 'Translation task expired' },
-      );
-    }
-  }
-  await previews;
+  if (!_translationLoaded && !hasActiveAttempts) return;
+  await _ensureTranslationRuntime();
+  return runtimeScope._resumePendingTranslations(convId);
 }
 
-(function wireServerTranslationProjection() {
-  if (typeof pushSubscribe !== 'function'
-      || runtimeScope.__translatePushWired) return;
-  runtimeScope.__translatePushWired = true;
-  pushSubscribe('translate', '*', async (frame) => {
-    try {
-      if (!frame?.convId || !frame.turnId) return;
-      const conv = conversations.find((item) => item?.id === frame.convId);
-      if (!conv) return;
-      if (frame.status === 'running' || frame.type === 'running') {
-
-        _setTranslationActivity(
-          frame.convId, frame.turnId, _translationPendingActivity(frame),
-        );
-        return;
-      }
-      const currentTask = _translationTasksByTurn.get(
-        _translationTaskKey(frame.convId, frame.turnId));
-      if (currentTask?.taskId && frame.taskId && currentTask.taskId !== frame.taskId) return;
-      if (frame.status === 'done' || frame.type === 'done'
-          || frame.noop === true) {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'completed', frame.model);
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        await _hydrateTranslatedTurn(conv);
-        return;
-      }
-      if (frame.status === 'error' || frame.type === 'error') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'failed');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        const error = _translationErrorText(frame);
-        _setTranslationActivity(frame.convId, frame.turnId, {
-          status: 'failed', message: error, error,
-        });
-        return;
-      }
-      if (frame.status === 'aborted' || frame.type === 'aborted') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'cancelled');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-      }
-    } catch (error) {
-      console.debug(
-        '[Translate] authority adoption failed:', error?.message || error,
-      );
-    }
-  });
-  if (typeof pushOnReconnect === 'function') {
-    // Frames published while the socket was down are not replayed.
-    pushOnReconnect(() => {
-      if (typeof activeConvId !== 'undefined' && activeConvId) {
-        void _rehydrateRunningTurnPreviews(activeConvId);
-      }
+if (typeof pushSubscribe === 'function') {
+  pushSubscribe('translate', '*', (frame) => {
+    if (!frame?.convId || !frame.turnId || runtimeScope.__translatePushWired) return;
+    void _ensureTranslationRuntime().then(() => {
+      return runtimeScope._handleTranslatePushFrame?.(frame);
+    }).catch((error) => {
+      console.debug('[Translate] lazy push load failed:', error?.message || error);
     });
-  }
-})();
-/* ===== migrated source: upload.js ===== */
-/* ═══════════════════════════════════════════
-   upload.js — File Upload, Preview & VLM
-   ═══════════════════════════════════════════ */
-var pendingPdfTexts = [];  // shared with main.js — must be var for cross-script access
-var pendingVideos = [];    // video attachments (analysis pipeline) — same window-scope rule
-
-// ── VLM sessionStorage persistence ──
-// Key: 'tofu_vlm_pending' → JSON array of {name, text, pages, textLength,
-// isScanned, method, vlmStatus, vlmTaskId, vlmProgress, vlmError}
-// Migrate from legacy 'chatui_vlm_pending' once on load so users mid-VLM-batch
-// don't lose their pending state when they refresh after the rename rollout.
-var _VLM_STORAGE_KEY = 'tofu_vlm_pending';
-(function _migrateLegacyVlmKey() {
-  try {
-    const _legacy = sessionStorage.getItem('chatui_vlm_pending');
-    if (_legacy && sessionStorage.getItem(_VLM_STORAGE_KEY) == null) {
-      sessionStorage.setItem(_VLM_STORAGE_KEY, _legacy);
-      sessionStorage.removeItem('chatui_vlm_pending');
-    }
-  } catch (_e) { /* sessionStorage may be disabled — no-op */ }
-})();
-
-/** Save current pendingPdfTexts + VLM task state to sessionStorage. */
-function _vlmSaveState() {
-  try {
-    // An in-flight upload cannot resume after reload (its File is gone), and an
-    // archive chip is only a label for an already-mounted project root.
-    var items = pendingPdfTexts.filter(function(p) {
-      return p && p.method !== 'parsing' && !p._archive;
-    }).map(function(p) {
-      return {
-        name: p.name, text: p.text, pages: p.pages,
-        textLength: p.textLength, isScanned: p.isScanned,
-        method: p.method, vlmStatus: p.vlmStatus || '',
-        vlmTaskId: p._vlmTaskId || '', vlmProgress: p.vlmProgress || '',
-        vlmError: p.vlmError || '',
-        _docIcon: p._docIcon || '',
-        attachmentId: p.attachmentId || '', kind: p.kind || '',
-        status: p.status || '', mimeType: p.mimeType || '',
-        sizeBytes: p.sizeBytes || 0, sourceUrl: p.sourceUrl || '',
-        previewUrl: p.previewUrl || '', textChars: p.textChars || 0,
-      };
-    });
-    if (items.length > 0) {
-      sessionStorage.setItem(_VLM_STORAGE_KEY, JSON.stringify(items));
-    } else {
-      sessionStorage.removeItem(_VLM_STORAGE_KEY);
-    }
-  } catch (e) { /* quota exceeded — ignore */ }
-}
-
-/** Clear VLM persistence from sessionStorage. */
-function _vlmClearState() {
-  try { sessionStorage.removeItem(_VLM_STORAGE_KEY); } catch (e) { /* ignore */ }
-}
-
-/**
- * Restore pendingPdfTexts from sessionStorage after page refresh.
- * For entries that were VLM-parsing, attempt to reconnect to the server task.
- * Call this once on page load (before initActiveTasks).
- */
-async function _vlmRestoreState() {
-  var raw;
-  try { raw = sessionStorage.getItem(_VLM_STORAGE_KEY); } catch (e) { return; }
-  if (!raw) return;
-  _vlmClearState();  // consume once — will re-save as polling progresses
-  var items;
-  try { items = JSON.parse(raw); } catch (e) { return; }
-  if (!Array.isArray(items) || items.length === 0) return;
-
-  console.log('%c[VLM-Restore] Recovering %d PDF(s) from sessionStorage', 'color:#f59e0b;font-weight:bold', items.length);
-
-  for (var i = 0; i < items.length; i++) {
-    var saved = items[i];
-    var pdfObj = {
-      name: saved.name, text: saved.text || '', pages: saved.pages || 0,
-      textLength: saved.textLength || 0, isScanned: !!saved.isScanned,
-      method: saved.method || 'text',
-      vlmStatus: saved.vlmStatus || '', vlmProgress: saved.vlmProgress || '',
-      vlmError: saved.vlmError || '',
-      _vlmAlive: true, _docIcon: saved._docIcon || '',
-      attachmentId: saved.attachmentId || '', kind: saved.kind || '',
-      status: saved.status || '', mimeType: saved.mimeType || '',
-      sizeBytes: saved.sizeBytes || 0, sourceUrl: saved.sourceUrl || '',
-      previewUrl: saved.previewUrl || '', textChars: saved.textChars || 0,
-    };
-    pendingPdfTexts.push(pdfObj);
-
-    // If VLM was in progress, try to reconnect
-    if (saved.vlmStatus === 'parsing' && saved.vlmTaskId) {
-      pdfObj._vlmTaskId = saved.vlmTaskId;
-      pdfObj.vlmStatus = 'parsing';
-      // Resume polling in background
-      _vlmResumePoll(pdfObj, saved.vlmTaskId);
-    } else if (saved.vlmStatus === 'parsing' && saved.name) {
-      // No taskId saved — try to find by filename on server
-      _vlmReconnectByFilename(pdfObj, saved.name);
-    }
-    // For done/failed/timeout/unavailable entries, just restore as-is
-  }
-  renderImagePreviews();
-}
-
-/** Resume VLM polling for a known taskId (after refresh). */
-function _vlmResumePoll(entry, taskId) {
-  console.log('[VLM-Restore] Resuming poll for task %s (%s)', taskId, entry.name);
-  var onUpdate = function() { renderImagePreviews(); _vlmSaveState(); };
-  var isAlive = function() { return entry._vlmAlive !== false; };
-  // Run the polling part of _vlmParseEntry (no need to re-upload the file)
-  _vlmPollTask(entry, taskId, isAlive, onUpdate);
-}
-
-/** Try to reconnect to a VLM task by filename when taskId was lost. */
-async function _vlmReconnectByFilename(entry, filename) {
-  try {
-    var data = await Api.pdf.vlmTasks(filename);
-    if (!data) {
-      console.warn('[VLM-Restore] Task lookup failed for %s', filename);
-      entry.vlmStatus = 'unavailable';
-      renderImagePreviews();
-      return;
-    }
-    if (!data.tasks || data.tasks.length === 0) {
-      console.warn('[VLM-Restore] No active VLM task found for %s', filename);
-      // Task may have completed and expired — keep text parse result
-      if (entry.text) {
-        entry.vlmStatus = '';  // clear stale parsing status
-      } else {
-        entry.vlmStatus = 'unavailable';
-      }
-      renderImagePreviews();
-      return;
-    }
-    // Use the most recent task
-    var task = data.tasks[0];
-    console.log('[VLM-Restore] Found task %s for %s (status=%s)', task.taskId, filename, task.status);
-    entry._vlmTaskId = task.taskId;
-    if (task.status === 'processing') {
-      entry.vlmStatus = 'parsing';
-      entry.vlmProgress = task.progress;
-      var onUpdate = function() { renderImagePreviews(); _vlmSaveState(); };
-      var isAlive = function() { return entry._vlmAlive !== false; };
-      _vlmPollTask(entry, task.taskId, isAlive, onUpdate);
-    } else if (task.status === 'done') {
-      // Fetch full result
-      var taskData = await Api.pdf.vlmPoll(task.taskId);
-      if (taskData && taskData.result) {
-        entry.text = taskData.result;
-        entry.textLength = taskData.textLength || taskData.result.length;
-        entry.method = 'vlm';
-        entry.vlmStatus = 'done';
-      }
-    } else if (task.status === 'error') {
-      entry.vlmStatus = 'failed';
-      entry.vlmError = errorEnvelopeMessage(task.error);
-    }
-    renderImagePreviews();
-    _vlmSaveState();
-  } catch (e) {
-    console.warn('[VLM-Restore] Reconnect failed for %s:', filename, e);
-    entry.vlmStatus = 'unavailable';
-    renderImagePreviews();
-  }
-}
-
-
-
-// ── Image/PDF upload ──
-async function uploadImageToServer(imgObj) {
-  try {
-    const data = await Api.images.upload({ base64: imgObj.base64, mediaType: imgObj.mediaType });
-    if (data && data.url) {
-      // Store the CANONICAL server-relative URL ('/api/images/<f>'), NOT
-      // apiUrl(data.url) — apiUrl() bakes in BASE_PATH (under a reverse proxy
-      // that is '/proxy/<port>'), which was persisted into the DB and later
-      // broke inspect_image's ref resolution (it expected a bare /api/images/
-      // path). Prefixing for display/fetch is done at the consumer via
-      // apiUrl(); the stored value stays environment-independent (§3.5).
-      imgObj.url = data.url;
-    }
-  } catch (e) {
-    debugLog("Image upload failed: " + e.message, "warn");
-  }
-}
-/**
- * Client-side image pre-shrink. Downscales only when the image exceeds the
- * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
- * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
- * within the cap is sent as its exact source bytes: a canvas re-encode at the
- * same dimensions would add a lossy generation (and PNG screenshots would be
- * flattened) without changing anything the server needs. The server applies
- * the same boundary, so an image downscaled here is not encoded again on
- * arrival.
- *
- * @param {File}   file
- * @param {number} userMaxWidth  Optional user override from Settings.
- *                               `0` / falsy  → follow server policy.
- *                               `>0`         → TIGHTEN only (min with server cap).
- */
-function compressImage(file, userMaxWidth) {
-  // ── Resolve policy from server, with safe fallbacks that match the backend
-  //    defaults in routes/upload.py. If the /api/server-config request hasn't
-  //    returned yet, these fallbacks keep us consistent instead of guessing. ──
-  const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
-  const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
-  const SRV_QUALITY   = (policy.jpeg_quality     || 90) / 100;
-
-  // User override can only TIGHTEN the cap (smaller = stricter). A 0/negative
-  // value means "trust the server policy" — the new default.
-  const effectiveMaxPx = (userMaxWidth && userMaxWidth > 0)
-    ? Math.min(userMaxWidth, SRV_MAX_PX)
-    : SRV_MAX_PX;
-
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const dataUrl = String(ev.target.result || "");
-      const originalBytes = Math.round((dataUrl.length * 3) / 4);
-      const passthrough = () => resolve({
-        base64: dataUrl.split(",")[1],
-        mediaType: file.type,
-        preview: dataUrl,
-        sizeKB: Math.round(originalBytes / 1024),
-      });
-
-      // ── Load image to inspect dimensions ──
-      const img = new Image();
-      img.onload = () => {
-        const { width: origW, height: origH } = img;
-        const longSide = Math.max(origW, origH);
-
-        // No downscale needed → send the exact bytes we read. The backend
-        // keeps them unchanged for the same reason (same long-side boundary),
-        // so the file never takes an unnecessary lossy generation.
-        if (longSide <= effectiveMaxPx) {
-          passthrough();
-          return;
-        }
-
-        const scale = effectiveMaxPx / longSide;
-        const w = Math.max(1, Math.round(origW * scale));
-        const h = Math.max(1, Math.round(origH * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-        // PNG stays PNG (lossless); other formats take one JPEG generation.
-        const t = file.type === "image/png" ? "image/png" : "image/jpeg";
-        const d = canvas.toDataURL(t, SRV_QUALITY);
-        resolve({
-          base64: d.split(",")[1],
-          mediaType: t,
-          preview: d,
-          sizeKB: Math.round(Math.round((d.length * 3) / 4) / 1024),
-        });
-      };
-      img.onerror = () => {
-        // Couldn't decode in browser — just send original, server will re-check.
-        passthrough();
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
   });
 }
-// ── Shared core: process an image file (compress + upload) ──
-// Returns a fully-formed imgObj with base64, mediaType, preview, sizeKB, url.
-// Used by: handleFileUpload, paste handler, drag-drop, edit mode.
-async function processImageFile(file) {
-  // imageMaxWidth is now an OPTIONAL user override that can only TIGHTEN
-  // the server's policy (lower = stricter). 0 / unset = follow server.
-  // Legacy default of 1024 was the bug behind the "uploaded image is blurry"
-  // complaint — we no longer hardcode any cap on the client.
-  const d = await compressImage(file, config.imageMaxWidth || 0);
-  await uploadImageToServer(d);
-  return d;
-}
+/* ===== migrated source: upload_proxy.js ===== */
+/* Demand-loaded proxy for file upload, image shrink, PDF/VLM, archive, and video
+ * pipelines (`upload-runtime.generated.js`, ~55 KiB). Ordinary text chats and
+ * fresh boots with no pending VLM session pay zero chunk download cost. */
 
-// ── Shared core: persist + index a PDF through the unified attachment API ──
-// The composer keeps only canonical display metadata; parsed text and page
-// images remain server-side and are projected into a model request on demand.
-// Used by: handlePDFUpload, drag-drop, edit mode.
-async function parsePdfToServer(file, pdfObj, opts) {
-  const { onUpdate } = opts || {};
-  const formData = new FormData();
-  formData.append("file", file);
-  const data = await Api.media.upload(formData);
-  const attachment = data && data.attachment;
-  if (!attachment || !attachment.attachmentId)
-    throw new Error((data && data.error) || "Attachment indexing failed");
-  Object.assign(pdfObj, attachment, {
-    text: "",
-    pages: attachment.pages || 0,
-    textLength: attachment.textChars || 0,
-    isScanned: false,
-    method: attachment.method || "indexed",
-  });
-  if (onUpdate) onUpdate();
-  _vlmSaveState();  // Persist text parse result so it survives refresh
-  return { data: {
-    textLength: pdfObj.textLength, totalPages: pdfObj.pages,
-    isScanned: false, method: pdfObj.method, warnings: [],
-  } };
-}
-
-// ── Document extensions recognized for server-side parsing ──
+var pendingPdfTexts = [];
+var pendingVideos = [];
 var _DOC_EXTS = new Set([
   '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls',
   '.txt', '.md', '.markdown', '.csv', '.tsv',
@@ -11866,976 +9399,183 @@ var _DOC_EXTS = new Set([
   '.go', '.rs', '.rb', '.php', '.sh', '.bash', '.zsh',
   '.css', '.scss', '.less', '.sql', '.r', '.m', '.swift',
 ]);
-function _getFileExt(name) {
-  const i = name.lastIndexOf('.');
-  return i >= 0 ? name.slice(i).toLowerCase() : '';
-}
-
-// Document MIME types (mirrors the `application/*` half of #fileInput's accept).
-// Needed because Android content:// URIs handed to <input type=file> often
-// carry a display name with NO extension (or a placeholder like "document"),
-// so extension-only routing silently drops the file. The ContentResolver
-// almost always supplies a MIME type though, so we classify on that too.
-var _DOC_MIMES = new Set([
-  'application/json', 'application/xml', 'application/x-yaml', 'application/yaml',
-  'application/rtf', 'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-powerpoint',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-]);
-/**
- * True when a picked file should go through the server-side document parser.
- * Extension first (fast, precise), then MIME fallback for extensionless
- * content:// files. `text/*` covers .txt/.md/.csv/.html/source code whose
- * name may lack a suffix on some Android pickers.
- */
-function _looksLikeDoc(f) {
-  if (_DOC_EXTS.has(_getFileExt(f.name))) return true;
-  const mt = (f.type || '').toLowerCase();
-  if (!mt) return false;
-  if (mt.startsWith('text/')) return true;
-  return _DOC_MIMES.has(mt);
-}
-
-// MIME → canonical extension. The SERVER's doc parser (lib/doc_parser: both
-// is_supported_document and extract_document_text) dispatches PURELY on the
-// filename extension — it has NO magic-byte fallback like the PDF route does.
-// So an extensionless content:// file (common on Android pickers) would sail
-// past the client _looksLikeDoc reroute only to be 400'd server-side. We fix
-// that here rather than in the server: synthesize a supported extension on the
-// upload filename from the MIME type. `text/*` subtypes we can't map default
-// to .txt (the plaintext extractor handles any UTF-8 payload).
-var _MIME_TO_EXT = {
-  'application/json': '.json', 'application/xml': '.xml',
-  'application/x-yaml': '.yaml', 'application/yaml': '.yaml',
-  'application/rtf': '.txt', 'application/msword': '.doc',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-  'application/vnd.ms-excel': '.xls',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-  'application/vnd.ms-powerpoint': '.ppt',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
-  'text/html': '.html', 'text/csv': '.csv', 'text/markdown': '.md',
-  'text/xml': '.xml', 'text/plain': '.txt',
-};
-/**
- * Filename to send to the server so its extension-based dispatch works.
- * If the picked file already has a supported extension, keep the name as-is;
- * otherwise append an extension derived from the MIME type.
- * @returns {string} a filename ending in a server-supported extension.
- */
-function _uploadDocFilename(f) {
-  const name = f.name || 'document';
-  if (_DOC_EXTS.has(_getFileExt(name))) return name;
-  const mt = (f.type || '').toLowerCase();
-  let ext = _MIME_TO_EXT[mt];
-  if (!ext && mt.startsWith('text/')) ext = '.txt';
-  if (!ext) ext = '.txt';  // reached only when _looksLikeDoc already matched
-  return name + ext;
-}
-
-/* One classifier for the picker and drag-and-drop: every file becomes a
- * composer chip or a visible "unsupported" notice, never a silent no-op. */
-function _routeComposerFile(f) {
-  if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))
-    return handlePDFUpload(f);
-  if (f.type.startsWith("image/"))
-    return _handleImageDrop(f);
-  if (_looksLikeVideo(f))
-    return _handleVideoDrop(f);
-  if (_isArchiveFile(f))
-    return handleArchiveUpload(f);
-  if (_looksLikeDoc(f))
-    return handleDocUpload(f);
-  const message = t('upload.unsupported', { name: f.name || '' });
-  if (typeof showToast === 'function') showToast(message, 'warning');
-  else debugLog(message, 'warn');
-  return Promise.resolve();
-}
-
-async function handleFileUpload(e) {
-  const files = Array.from(e.target.files);
-  // 2026-05-06 (Option C): launch ALL uploads in parallel. Previously we
-  // serialized via `for...of await` so a slow first PDF blocked everything.
-  // Each call already manages its own UI state, and the server is threaded.
-  const tasks = files.map(_routeComposerFile);
-  e.target.value = "";  // reset picker immediately so user can queue more
-  await Promise.allSettled(tasks);
-}
-
-// 2026-05-06 (Option C): PDFs upload in PARALLEL. The legacy single-flight
-// `pdfProcessing` mutex serialized N PDFs, so a slow 60-page paper blocked
-// every subsequent upload — making the second card look "stuck" while the
-// first text-extracted. The Werkzeug server is already threaded=True, and
-// each upload runs on its own request thread, so true parallelism is fine.
-// `pdfProcessing` is now an integer counter for "any text parse in flight"
-// (used by sendMessage's precondition + global progress bar). VLM stage is
-// tracked separately via per-entry `vlmStatus`.
-
-/** Returns true while ANY pdf entry is still in the text-extract phase. */
-function _isAnyPdfTextParsing() {
-  return pendingPdfTexts.some(p => p && p.method === 'parsing');
-}
-
-/** Repaint the shared progress bar based on active text-parses. */
-function _refreshPdfProgressBar() {
-  const pEl = document.getElementById("pdfProgress");
-  const pText = document.getElementById("pdfProgressText");
-  const pFill = document.getElementById("pdfProgressFill");
-  if (!pEl || !pText || !pFill) return;
-  const inFlight = pendingPdfTexts.filter(p => p && p.method === 'parsing');
-  if (inFlight.length === 0) return;  // hidden by per-call cleanup
-  pEl.style.display = "flex";
-  if (inFlight.length === 1) {
-    pText.textContent = `Extracting text from "${inFlight[0].name}"…`;
-  } else {
-    const names = inFlight.map(p => p.name.length > 18 ? p.name.slice(0, 16) + '…' : p.name);
-    pText.textContent = `Extracting text from ${inFlight.length} PDFs: ${names.join(', ')}`;
-  }
-  pFill.style.width = "30%";
-}
-
-async function handlePDFUpload(file) {
-  // Track via global counter so the send-precondition can still ask
-  // "any text parses in flight?" without being a single-flight gate.
-  if (typeof pdfProcessing !== 'number') pdfProcessing = 0;
-  pdfProcessing += 1;
-  const pEl = document.getElementById("pdfProgress"),
-    pText = document.getElementById("pdfProgressText"),
-    pFill = document.getElementById("pdfProgressFill");
-  // Optimistic placeholder card — appears IMMEDIATELY so the user sees
-  // the second/third PDF acknowledged even while the first is still parsing.
-  const pdfObj = { name: file.name, text: "", pages: 0, textLength: 0, isScanned: false, method: "parsing" };
-  pendingPdfTexts.push(pdfObj);
-  renderImagePreviews();
-  _refreshPdfProgressBar();
-  try {
-    const { data } = await parsePdfToServer(file, pdfObj, {
-      onUpdate: () => renderImagePreviews(),
-      isAlive: () => pdfObj._vlmAlive !== false,
-    });
-    debugLog(
-      `PDF text: ${file.name} — ${data.textLength.toLocaleString()} chars, ${data.totalPages} pages`,
-      "success",
-    );
-    renderImagePreviews();
-    // Only print the per-file success line in the global bar if no other
-    // parse is in flight (otherwise the multi-file message takes over).
-    if (!_isAnyPdfTextParsing()) {
-      const parts = [];
-      if (data.textLength > 0)
-        parts.push(`${data.textLength.toLocaleString()} chars text`);
-      if (data.isScanned) parts.push("scanned");
-      parts.push(`method: ${data.method}`);
-      if (data.warnings?.length > 0) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-      pText.textContent = `✓ ${file.name}: ${data.totalPages} pages — ${parts.join(" · ")}`;
-      pFill.style.width = "100%";
-      if (data.isScanned && data.textLength < 100)
-        pText.textContent = `⚠️ "${file.name}" is a scanned PDF with minimal extractable text.`;
-      setTimeout(() => {
-        if (!_isAnyPdfTextParsing()) pEl.style.display = "none";
-      }, 3000);
-    } else {
-      _refreshPdfProgressBar();
-    }
-  } catch (err) {
-    console.error(
-      "[PDF] Backend parse failed for '%s':",
-      file.name, err.message, err,
-    );
-    // Remove this PDF's placeholder entry on failure; a send that captured it
-    // stops waiting and drops it.
-    pdfObj.method = "failed";
-    const failIdx = pendingPdfTexts.indexOf(pdfObj);
-    if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
-    renderImagePreviews();
-    const is413 = err.message && (err.message.includes('413') || err.message.toLowerCase().includes('too large'));
-    const reason = is413
-      ? 'File too large for server (413)'
-      : `Server error: ${err.message}`;
-    pFill.style.width = "0%";
-    pText.textContent = `⚠️ PDF parse failed for "${file.name}": ${reason}.`;
-    console.error("[PDF] Upload failed — reason: %s, file: %s, size: %d bytes", reason, file.name, file.size);
-    debugLog(`PDF upload failed: ${file.name} — ${reason}`, "error");
-    setTimeout(() => {
-      if (!_isAnyPdfTextParsing()) pEl.style.display = "none";
-    }, 5000);
-  } finally {
-    pdfProcessing = Math.max(0, (pdfProcessing | 0) - 1);
-  }
-}
-
-
-
-// ── Shared helper: process an image from drag-drop, paste or file picker ──
-// Optimistic: push a preview chip IMMEDIATELY (via an object URL) so the image
-// appears the instant it is selected, then compress + upload in the background
-// and reconcile the entry in place. The entry carries `_status:'processing'`
-// until both stages finish — sendMessage's _waitForImageProcessing() gate
-// blocks on this flag so a still-decoding 2nd/3rd image is never dropped.
-async function _handleImageDrop(f) {
-  const imgObj = {
-    base64: '', mediaType: f.type || 'image/png',
-    preview: '', sizeKB: 0, _status: 'processing',
-  };
-  try {
-    imgObj._objectUrl = URL.createObjectURL(f);
-    imgObj.preview = imgObj._objectUrl;
-  } catch (e) {
-    debugLog('createObjectURL failed: ' + e.message, 'warn');
-  }
-  pendingImages.push(imgObj);
-  renderImagePreviews();
-  if (typeof runtimeScope._igUpdateGenButton === 'function') {
-    runtimeScope._igUpdateGenButton();
-  }
-  await _processPendingImage(f, imgObj);
-}
-
-// Compress + upload an already-previewed image entry, mutating it in place.
-async function _processPendingImage(f, imgObj) {
-  try {
-    const d = await compressImage(f, config.imageMaxWidth || 0);
-    if (!pendingImages.includes(imgObj)) return;  // chip removed mid-flight
-    imgObj.base64 = d.base64;
-    imgObj.mediaType = d.mediaType;
-    imgObj.sizeKB = d.sizeKB;
-    if (imgObj._objectUrl) {
-      try { URL.revokeObjectURL(imgObj._objectUrl); } catch (e) { /* ignore */ }
-    }
-    imgObj.preview = d.preview;   // canonical data URL (survives reload)
-    renderImagePreviews();
-    await uploadImageToServer(imgObj);   // sets imgObj.url on success
-  } catch (e) {
-    debugLog('Image processing failed: ' + e.message, 'warn');
-  } finally {
-    if (imgObj._objectUrl) {
-      try { URL.revokeObjectURL(imgObj._objectUrl); } catch (e) { /* ignore */ }
-    }
-    if (pendingImages.includes(imgObj)) {
-      delete imgObj._status;
-      delete imgObj._objectUrl;
-      renderImagePreviews();
-    }
-  }
-}
-
-/** Wait until optimistic image chips have durable payloads before capture. */
-async function _waitForImageProcessing() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingImages.some((image) => image?._status === 'processing')) {
-    if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  const before = pendingImages.length;
-  const ready = [];
-  for (const image of pendingImages) {
-    if (image && image._status !== 'processing' && (image.base64 || image.url)) {
-      ready.push(image);
-      continue;
-    }
-    if (image?._objectUrl) {
-      try { URL.revokeObjectURL(image._objectUrl); } catch (e) { /* ignore */ }
-    }
-  }
-  pendingImages = ready;
-  if (pendingImages.length < before) {
-    const message = t('upload.imageSkipped');
-    if (typeof showToast === 'function') showToast(message, 'warning');
-    else debugLog(message, 'warn');
-    renderImagePreviews();
-  }
-}
-
-// ── Video upload + analysis (P1: frames + transcript) ─────────────
-// The video is processed ENTIRELY at upload time (owner ruling 2026-08-04):
-// POST → durable attachment ref → background poll. A send waits only for the
-// upload to establish that ref, never for frame/transcript analysis; turns stay
-// small and later model requests resolve the latest server-side evidence.
-var _VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi']);
-
-function _looksLikeVideo(f) {
-  const mt = (f.type || '').toLowerCase();
-  if (mt.startsWith('video/')) return true;
-  // Some pickers (notably .mkv) hand an empty/odd MIME — extension fallback.
-  return _VIDEO_EXTS.has(_getFileExt(f.name || ''));
-}
-
-// ── Archive drop (ChatGPT-style: drop a .zip/.tar.gz on the composer) ──
-// The archive is stored verbatim in a fresh managed workspace directory that
-// is then mounted as a project root; nothing is extracted. The model unpacks
-// it with its own workspace tools when the task needs the contents, so an
-// upload is one sequential write whatever its member count. The mount reuses
-// the tested set_paths path.
-var _ARCHIVE_EXTS = new Set([
+var _ARCHIVE_EXTS_PROXY = new Set([
   '.zip', '.tar', '.tgz', '.tbz2', '.txz', '.gz', '.bz2', '.xz',
 ]);
+
+function _getFileExt(name) {
+  const s = String(name || '');
+  const i = s.lastIndexOf('.');
+  return i >= 0 ? s.slice(i).toLowerCase() : '';
+}
+
 function _isArchiveFile(f) {
-  const mt = (f.type || '').toLowerCase();
+  const mt = (f?.type || '').toLowerCase();
   if (mt === 'application/zip' || mt === 'application/x-zip-compressed'
       || mt === 'application/x-tar' || mt === 'application/gzip'
       || mt === 'application/x-gzip' || mt === 'application/x-bzip2'
       || mt === 'application/x-xz') return true;
-  const n = (f.name || '').toLowerCase();
-  return _ARCHIVE_EXTS.has(_getFileExt(n)) || n.endsWith('.tar.gz')
+  const n = (f?.name || '').toLowerCase();
+  return _ARCHIVE_EXTS_PROXY.has(_getFileExt(n)) || n.endsWith('.tar.gz')
     || n.endsWith('.tar.bz2') || n.endsWith('.tar.xz');
 }
 
-var _ARCHIVE_MIME_EXTS = {
-  'application/zip': '.zip', 'application/x-zip-compressed': '.zip',
-  'application/x-tar': '.tar', 'application/gzip': '.gz',
-  'application/x-gzip': '.gz', 'application/x-bzip2': '.bz2',
-  'application/x-xz': '.xz',
-};
-/** The server keys the stored archive on its suffix; restore one from MIME. */
-function _archiveUploadName(f) {
-  const name = f.name || 'archive';
-  const lowered = name.toLowerCase();
-  if (_ARCHIVE_EXTS.has(_getFileExt(lowered))) return name;
-  return name + (_ARCHIVE_MIME_EXTS[(f.type || '').toLowerCase()] || '.zip');
-}
+let _uploadLoadPromise = null;
+let _uploadLoaded = false;
 
-/** Format an approximate byte count for the chip meta line. */
-function _fmtBytes(b) {
-  b = Math.max(0, Math.round(b || 0));
-  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
-  if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
-  return b + ' B';
-}
-
-/**
- * Drop / pick an archive on the composer. Shows a chip immediately, stores the
- * archive unextracted in a managed workspace directory, then mounts that
- * directory as a project root (reusing _addDropDirAsRoot → set_paths). The
- * chip stays `parsing` until the mount settles: a send waits for it because
- * the turn captures project roots before submission.
- */
-async function handleArchiveUpload(f) {
-  const uploadName = _archiveUploadName(f);
-  const controller = new AbortController();
-  const chip = {
-    name: uploadName,
-    text: '', pages: 0, textLength: f.size || 0, isScanned: false,
-    method: 'parsing',
-    kind: 'archive', _archive: true,
-    _docIcon: Icon('archive', 22),
-    _uploadAbort: controller,
-  };
-  pendingPdfTexts.push(chip);
-  renderImagePreviews();
-  const fd = new FormData();
-  fd.append('file', f, uploadName);
-  let data;
-  try {
-    data = await Api.media.storeArchive(fd, { signal: controller.signal });
-    if (!data || data.ok === false || !data.path)
-      throw new Error((data && (data.error || data.message)) || 'upload failed');
-  } catch (e) {
-    chip.method = 'failed';
-    delete chip._uploadAbort;
-    const idx = pendingPdfTexts.indexOf(chip);
-    if (idx >= 0) pendingPdfTexts.splice(idx, 1);
-    renderImagePreviews();
-    if (chip._removed) return;
-    const msg = String((e && e.message) || e);
-    if (typeof showToast === 'function') showToast(t('archive.failed'), 'error', chip.name + ': ' + msg, 6000);
-    else debugLog('Archive upload failed: ' + chip.name + ' — ' + msg, 'error');
-    return;
-  }
-  delete chip._uploadAbort;
-  Object.assign(chip, {
-    textLength: data.bytes || chip.textLength,
-    sizeBytes: data.bytes || chip.textLength,
-    name: data.archiveName || chip.name,
-    _path: data.path,
-    _archivePath: data.archivePath,
-  });
-  if (!chip._removed) {
-    // Primary root if none yet, else an extra root; existing roots are kept.
-    try {
-      if (typeof _addDropDirAsRoot === 'function') await _addDropDirAsRoot(data.path);
-      debugLog(t('archive.stored', { name: chip.name }), 'success');
-    } catch (e) {
-      debugLog('Archive stored but project mount failed: ' + ((e && e.message) || e), 'warn');
+function _ensureUploadRuntime() {
+  if (_uploadLoaded) return Promise.resolve();
+  if (!_uploadLoadPromise) {
+    const loader = runtimeScope._loadUploadRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Upload runtime loader is unavailable'));
     }
-  }
-  chip.method = 'archive';
-  renderImagePreviews();
-}
-
-/* The turn records the archive like any other attachment so it stays visible
- * in the sent message, and the model learns where the unextracted bytes live.
- * It rides the file lane typed as `kind:'archive'`: never a text document. */
-function _archivePayloadForSend(chip) {
-  return {
-    kind: 'archive',
-    name: chip.name || 'archive',
-    method: 'archive',
-    sizeBytes: chip.sizeBytes || chip.textLength || 0,
-    archivePath: chip._archivePath || '',
-    workspacePath: chip._path || '',
-  };
-}
-
-// Send gate: the turn captures project roots before submission, so an archive
-// still uploading or mounting would be invisible to the model in this turn.
-async function _waitForPendingArchives() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingPdfTexts.some(p => p && p._archive && p.method === 'parsing')) {
-    if (Date.now() > deadline) break;
-    await new Promise(r => setTimeout(r, 100));
-  }
-}
-
-function _fmtVideoDur(s) {
-  s = Math.max(0, Math.round(s || 0));
-  const m = Math.floor(s / 60), ss = s % 60;
-  return (m < 10 ? '0' + m : m) + ':' + (ss < 10 ? '0' + ss : ss);
-}
-
-function _applyVideoAttachment(vObj, attachment) {
-  if (!attachment || !attachment.attachmentId) return;
-  Object.assign(vObj, attachment);
-  // Pending-chip aliases only; _videoPayloadForSend emits the unified shape.
-  vObj.video_id = attachment.attachmentId;
-  vObj.video_url = attachment.sourceUrl || '';
-  vObj.poster = attachment.previewUrl || '';
-  vObj.duration_s = attachment.durationSeconds || 0;
-  vObj.frame_count = attachment.frameCount || 0;
-  vObj.transcript_status = attachment.transcriptStatus || 'none';
-}
-
-async function _handleVideoDrop(f) {
-  const vObj = { name: f.name || 'video', sizeKB: Math.round((f.size || 0) / 1024), _status: 'uploading' };
-  pendingVideos.push(vObj);
-  renderImagePreviews();
-  try {
-    const fd = new FormData();
-    fd.append('file', f);
-    const up = await Api.videos.upload(fd);
-    if (!up || up.ok === false || !up.video_id)
-      throw new Error((up && up.error) || 'upload failed');
-    _applyVideoAttachment(vObj, up.attachment || up);
-    vObj.video_id = up.video_id;
-    vObj._status = up.status === 'ready' ? '' : 'processing';
-    renderImagePreviews();
-    if (up.status !== 'ready') await _pollVideoReady(vObj);
-  } catch (e) {
-    if (!pendingVideos.includes(vObj)) return;  // chip removed mid-flight
-    vObj._status = 'failed';
-    vObj._error = String((e && e.message) || e);
-    renderImagePreviews();
-    debugLog(t('upload.videoFailed') + ': ' + vObj.name + ' — ' + vObj._error, 'error');
-  }
-}
-
-async function _pollVideoReady(vObj) {
-  while (true) {  // Retain the attachment owner until actual completion or removal.
-    await new Promise(r => setTimeout(r, 4000));
-    if (!pendingVideos.includes(vObj)) throw new Error('removed');
-    let rec = null;
-    try { rec = await Api.videos.status(vObj.video_id); } catch (_e) { rec = null; }
-    if (!pendingVideos.includes(vObj)) throw new Error('removed');
-    if (!rec) continue;  // transient network — keep polling
-    if (rec.status === 'ready') {
-      _applyVideoAttachment(vObj, rec.attachment || rec);
-      delete vObj._status;
-      delete vObj._phase;
-      renderImagePreviews();
-      debugLog('Video ready: ' + vObj.name + ' — ' + vObj.frame_count + ' frames, transcript=' + vObj.transcript_status, 'success');
-      return;
-    }
-    if (rec.status === 'failed') throw new Error(rec.error || 'analysis failed');
-    if (rec.phase && rec.phase !== vObj._phase) {
-      vObj._phase = rec.phase;  // probe → persist → frames → audio
-      renderImagePreviews();
-    }
-  }
-}
-
-function removeVideo(i) {
-  const removed = pendingVideos.splice(i, 1)[0];
-  if (removed?.attachmentId && Api.media?.remove) {
-    void Api.media.remove(removed.attachmentId).catch((error) => {
-      debugLog('Video attachment cleanup failed: ' + error.message, 'warn');
+    _uploadLoadPromise = Promise.resolve(loader()).then(() => {
+      _uploadLoaded = true;
+    }, (error) => {
+      _uploadLoadPromise = null;
+      throw error;
     });
   }
-  renderImagePreviews();
+  return _uploadLoadPromise;
 }
 
-function openVideoUrl(url) {
-  if (!url) return;
-  window.open(apiUrl(url), '_blank', 'noopener');
+function _vlmSaveState() {
+  if (_uploadLoaded) return runtimeScope._vlmSaveState?.();
+  if (pendingPdfTexts.length === 0) _vlmClearState();
 }
 
-// The payload embedded into the conversation message at send time — runtime
-// fields (_status/_phase/_error) stripped, everything needed for durability
-// + server-side model-aware frame clamping kept.
-function _videoPayloadForSend(v) {
-  return {
-    attachmentId: v.attachmentId || v.video_id || '',
-    kind: 'video',
-    name: v.name || 'video',
-    status: v.status || (v._status === 'processing' ? 'processing' : 'ready'),
-    mimeType: v.mimeType || '',
-    sizeBytes: v.sizeBytes || 0,
-    sourceUrl: v.sourceUrl || v.video_url || '',
-    previewUrl: v.previewUrl || v.poster || '',
-    durationSeconds: v.durationSeconds || v.duration_s || 0,
-    width: v.width || 0,
-    height: v.height || 0,
-    frameCount: v.frameCount || v.frame_count || 0,
-    avgFrameBytes: v.avgFrameBytes || 0,
-    transcriptStatus: v.transcriptStatus || v.transcript_status || 'none',
-  };
+function _vlmClearState() {
+  if (_uploadLoaded) return runtimeScope._vlmClearState?.();
+  try { sessionStorage.removeItem('tofu_vlm_pending'); } catch (_e) { /* ignore */ }
 }
 
-function _documentPayloadForSend(documentAttachment) {
-  return {
-    attachmentId: documentAttachment.attachmentId || '',
-    kind: 'document',
-    name: documentAttachment.name || 'document',
-    status: documentAttachment.status || 'ready',
-    mimeType: documentAttachment.mimeType || '',
-    sizeBytes: documentAttachment.sizeBytes || 0,
-    sourceUrl: documentAttachment.sourceUrl || '',
-    previewUrl: documentAttachment.previewUrl || '',
-    pages: documentAttachment.pages || 0,
-    textChars: documentAttachment.textChars
-      || documentAttachment.textLength || 0,
-    method: documentAttachment.method || '',
-  };
-}
-
-// Send gate: wait only until the upload has a durable reference. Analysis is
-// a server-owned dependency and may continue after the turn is submitted.
-async function _waitForPendingVideos() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingVideos.some(v => v && v._status === 'uploading')) {
-    if (Date.now() > deadline) break;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  const before = pendingVideos.length;
-  pendingVideos = pendingVideos.filter(v =>
-    v && v.attachmentId && v._status !== 'failed');
-  if (pendingVideos.length < before) {
-    const msg = t('upload.videoSkipped');
-    if (typeof showToast === 'function') showToast(msg, 'warning');
-    else debugLog(msg, 'warn');
-    renderImagePreviews();
-  }
-}
-
-// ── Document upload (Word, Excel, PPT, plain text) → server-side parse ──
-// Optimistic like PDFs: the chip appears at once in the `parsing` state (a send
-// waits for it), removing the chip aborts the request, and a failure removes
-// the chip with a visible reason. Indexing a large text can take a long time.
-async function handleDocUpload(file) {
-  const pEl = document.getElementById("pdfProgress"),
-    pText = document.getElementById("pdfProgressText"),
-    pFill = document.getElementById("pdfProgressFill");
-  pEl.style.display = "flex";
-  pText.textContent = `Parsing "${file.name}"…`;
-  pFill.style.width = "10%";
-
-  // The server dispatches on the filename extension only, so ensure the
-  // uploaded part carries a supported one (Android content:// names may lack
-  // an extension entirely). Icons follow the effective extension too.
-  const uploadName = _uploadDocFilename(file);
-  const ext = _getFileExt(uploadName);
-  const iconMap = {'.docx':Icon('file',22), '.pptx':Icon('slides',22), '.xlsx':Icon('fileSheet',22), '.txt':Icon('file',22), '.md':Icon('file',22),
-                   '.csv':Icon('fileSheet',22), '.json':Icon('fileCode',22), '.xml':Icon('fileCode',22), '.py':Icon('fileCode',22), '.js':Icon('fileCode',22),
-                   '.html':Icon('fileCode',22), '.yaml':Icon('cog',22), '.yml':Icon('cog',22)};
-  const icon = iconMap[ext] || Icon('file',22);
-  const controller = new AbortController();
-  const docObj = {
-    name: file.name || uploadName, text: "", pages: 0, textLength: 0,
-    isScanned: false, method: "parsing", _docIcon: icon,
-    _uploadAbort: controller,
-  };
-  pendingPdfTexts.push(docObj);
-  renderImagePreviews();
-
+async function _vlmRestoreState() {
+  let hasSaved = false;
   try {
-    const formData = new FormData();
-    formData.append("file", file, uploadName);
-    const data = await Api.media.upload(formData, { signal: controller.signal });
-    const attachment = data && data.attachment;
-    if (!attachment || !attachment.attachmentId)
-      throw new Error((data && data.error) || "Attachment indexing failed");
-    delete docObj._uploadAbort;
-    if (docObj._removed) {
-      // Removed while the response was already in flight: release the copy.
-      docObj.method = "failed";
-      void Api.media.remove(attachment.attachmentId).catch((error) => {
-        debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
-      });
-      pEl.style.display = "none";
-      return;
-    }
-    // Mutate in place: a send that captured the chip mid-upload holds this object.
-    Object.assign(docObj, attachment, {
-      name: attachment.name || docObj.name,
-      text: "",
-      pages: attachment.pages || 1,
-      textLength: attachment.textChars || 0,
-      isScanned: false,
-      method: attachment.method || ext,
-    });
-    renderImagePreviews();
-    _vlmSaveState();  // Persist doc upload for refresh recovery
-
-    pFill.style.width = "100%";
-    const sizeStr = docObj.textLength >= 1024
-      ? `${(docObj.textLength / 1024).toFixed(1)}KB` : `${docObj.textLength} chars`;
-    const parts = [sizeStr];
-    if (data.warnings?.length) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-    pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
-    debugLog(`Doc parsed: ${file.name} — ${sizeStr}, method: ${data.method}`, "success");
-    setTimeout(() => { pEl.style.display = "none"; }, 2500);
-  } catch (err) {
-    delete docObj._uploadAbort;
-    docObj.method = "failed";
-    const failIdx = pendingPdfTexts.indexOf(docObj);
-    if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
-    renderImagePreviews();
-    if (docObj._removed) {
-      pEl.style.display = "none";
-      return;
-    }
-    console.warn("[Doc] Parse failed:", err.message);
-    pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
-    pFill.style.width = "0%";
-    setTimeout(() => { pEl.style.display = "none"; }, 4000);
-  }
+    const raw = sessionStorage.getItem('tofu_vlm_pending')
+      || sessionStorage.getItem('chatui_vlm_pending');
+    hasSaved = Boolean(raw && raw !== '[]');
+  } catch (_e) { hasSaved = false; }
+  if (!hasSaved && !_uploadLoaded) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._vlmRestoreState?.();
 }
 
 function renderImagePreviews() {
-  let html = "";
-  html += pendingPdfTexts
-    .map((pdf, i) => {
-      const sizeStr = pdf._archive
-        ? _fmtBytes(pdf.textLength)
-        : pdf.textLength >= 1024
-          ? `${(pdf.textLength / 1024).toFixed(1)}KB`
-          : `${pdf.textLength} chars`;
-      const badge = pdf.isScanned ? " (scanned)" : "";
-      // VLM status indicator
-      const vlmS = pdf.vlmStatus || "";
-      const vlmBadge =
-        vlmS === "parsing"
-          ? `<div class="pdf-vlm-badge parsing">${Icon('refresh',11)} VLM ${pdf.vlmProgress || "..."}</div>`
-          : vlmS === "done"
-            ? `<div class="pdf-vlm-badge done">${Icon('file',11)} VLM</div>`
-            : vlmS === "failed" || vlmS === "timeout"
-              ? `<div class="pdf-vlm-badge failed" title="${escapeHtml(pdf.vlmError || '')}">${Icon('zap',11)} VLM</div>`
-              : "";
-      const methodLabel = pdf.method === "vlm" ? "VLM" : (pdf._archive ? "ZIP" : "TEXT");
-      const docIcon = pdf._docIcon || Icon('file',22);
-      // An archive chip reports its stored size, not a text parse.
-      const archiveMeta = pdf._archive
-        ? (pdf.method === 'parsing'
-            ? t('archive.uploading')
-            : `${sizeStr} · ${t('archive.notExtracted')}`)
-        : (pdf.method === 'parsing'
-            ? t('upload.processing')
-            : `${pdf.pages}p · ${sizeStr}${badge}`);
-      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name.length > 20 ? pdf.name.slice(0, 18) + "…" : pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button class="remove-img" data-tofu-action="event.stopPropagation();removePdfText(${i})">✕</button><div class="img-size">${methodLabel}</div></div>`;
-    })
-    .join("");
-  html += pendingImages
-    .map((img, i) => {
-      const isPdf = !!img.pdfPage;
-      const srcMap = {
-        clip_render: "CLIP",
-        vector_clip: "VEC",
-        page_render: "SCAN",
-        embedded: "RAW",
-        pixmap_fallback: "PIX",
-        pymupdf4llm: "FIG",
-        figure_page_render: "FIG",
-      };
-      const srcLabel = srcMap[img.pdfImageSource] || (isPdf ? "PDF" : "");
-      const label = isPdf
-        ? `P${img.pdfPage}/${img.pdfTotal} · ${img.sizeKB}KB`
-        : `${img.sizeKB || "?"}KB`;
-      const tip = img.caption
-        ? `Page ${img.pdfPage}: ${img.caption}`.replace(/"/g, "&quot;")
-        : isPdf
-          ? `PDF page ${img.pdfPage}`
-          : "";
-      const processing = img._status === 'processing';
-      const overlay = processing
-        ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>`
-        : "";
-      const dragAttr = processing ? "" : ' draggable="true"';
-      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button class="remove-img" data-tofu-action="event.stopPropagation();removeImage(${i})">✕</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
-    })
-    .join("");
-  html += pendingVideos
-    .map((v, i) => {
-      const busy = v._status === 'uploading' || v._status === 'processing';
-      const failed = v._status === 'failed';
-      const statusLabel = v._status === 'uploading'
-        ? t('upload.videoUploading')
-        : v._status === 'processing'
-          ? t('upload.videoProcessing') + (v._phase ? ' · ' + v._phase : '')
-          : failed ? t('upload.videoFailed') : '';
-      const meta = failed ? (v._error || statusLabel)
-        : busy ? statusLabel
-        : (_fmtVideoDur(v.duration_s) + ' · ' + (v.frame_count || 0) + ' ' + t('upload.videoFrames')
-           + (v.transcript ? ' · ' + t('upload.videoTranscript') : ''));
-      const thumb = v.poster
-        ? `<img src="${apiUrl(v.poster)}" alt="video" draggable="false">`
-        : '';
-      const click = (!busy && !failed && v.video_url)
-        ? ` data-tofu-action="openVideoUrl('${String(v.video_url).replace(/'/g, "\\'")}')"` : '';
-      const overlay = busy
-        ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>` : '';
-      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button class="remove-img" data-tofu-action="event.stopPropagation();removeVideo(${i})">✕</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
-    })
-    .join("");
-  const targetEl = document.getElementById("imagePreviews");
-  if (targetEl) targetEl.innerHTML = html;
-  if (typeof updateSendButton === 'function') updateSendButton();
-}
-function removeImage(i) {
-  const gone = pendingImages.splice(i, 1)[0];
-  if (gone && gone._objectUrl) {
-    try { URL.revokeObjectURL(gone._objectUrl); } catch (e) { /* ignore */ }
-  }
-  renderImagePreviews();
-  if (typeof runtimeScope._igUpdateGenButton === 'function') {
-    runtimeScope._igUpdateGenButton();
-  }
-}
-
-// ── Drag-to-reorder image preview chips ──────────────
-// Image chips carry draggable="true" + data-img-idx. We move the dragged
-// entry within pendingImages on drop. Document-level delegation is used so
-// the handlers survive renderImagePreviews()'s innerHTML rebuilds.
-var _imgDragFromIdx = null;
-// Floating dashed-square indicator that trails the cursor during a reorder
-// drag (desktop mouse), positioned just below-right of the pointer like a
-// subscript. Created on dragstart, moved on dragover, removed on dragend/drop.
-var _imgDragGhost = null;
-function _imgDragGhostShow() {
-  if (_imgDragGhost) return;
-  _imgDragGhost = document.createElement('div');
-  _imgDragGhost.className = 'img-drag-ghost';
-  document.body.appendChild(_imgDragGhost);
-}
-function _imgDragGhostMove(x, y) {
-  if (!_imgDragGhost || (!x && !y)) return;  // (0,0) fires on drag-end in some browsers
-  _imgDragGhost.style.left = (x + 14) + 'px';
-  _imgDragGhost.style.top = (y + 14) + 'px';
-}
-function _imgDragGhostHide() {
-  if (_imgDragGhost) {
-    try { _imgDragGhost.remove(); } catch (_e) { /* ignore */ }
-    _imgDragGhost = null;
-  }
-}
-function _imgChipFrom(target) {
-  const chip = target && target.closest ? target.closest('.img-preview[data-img-idx]') : null;
-  if (!chip) return null;
-  // Only chips inside an image-previews container are reorderable images
-  // (pdf-text-card lacks data-img-idx, so closest already filters those out).
-  const idx = parseInt(chip.dataset.imgIdx, 10);
-  return Number.isInteger(idx) ? { chip, idx } : null;
-}
-document.addEventListener('dragstart', (e) => {
-  const hit = _imgChipFrom(e.target);
-  if (!hit) return;
-  _imgDragFromIdx = hit.idx;
-  hit.chip.classList.add('img-dragging');
-  _imgDragGhostShow();
-  _imgDragGhostMove(e.clientX, e.clientY);
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move';
-    // Required for Firefox to initiate the drag.
-    try { e.dataTransfer.setData('text/plain', String(hit.idx)); } catch (_e) { /* ignore */ }
-  }
-});
-document.addEventListener('dragend', (e) => {
-  const hit = _imgChipFrom(e.target);
-  if (hit) hit.chip.classList.remove('img-dragging');
-  document.querySelectorAll('.img-preview.img-drop-target')
-    .forEach((el) => el.classList.remove('img-drop-target'));
-  _imgDragGhostHide();
-  _imgDragFromIdx = null;
-});
-document.addEventListener('dragover', (e) => {
-  if (_imgDragFromIdx === null) return;
-  // A reorder drag is in flight → accept it EVERYWHERE, not only when the
-  // pointer is over a sibling chip. dropEffect='move' is what makes the OS
-  // show the reposition ("move") cursor; if dragover goes unhandled over the
-  // gaps between chips or the surrounding input area, the browser falls back
-  // to the no-drop/copy cursor and the gesture feels like a file upload
-  // instead of a reposition. Highlight still tracks only the chip under it.
-  e.preventDefault();  // allow drop → keeps the move cursor across the whole drag
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-  _imgDragGhostMove(e.clientX, e.clientY);
-  const hit = _imgChipFrom(e.target);
-  document.querySelectorAll('.img-preview.img-drop-target')
-    .forEach((el) => { if (!hit || el !== hit.chip) el.classList.remove('img-drop-target'); });
-  if (hit && hit.idx !== _imgDragFromIdx) hit.chip.classList.add('img-drop-target');
-});
-document.addEventListener('drop', (e) => {
-  if (_imgDragFromIdx === null) return;
-  // A reorder drag is in flight. Because dragover now accepts the drop
-  // EVERYWHERE (to keep the move cursor), we MUST also swallow the drop
-  // everywhere — otherwise releasing over the #userInput textarea (or any
-  // gap) runs the browser's native text-drop default and inserts our
-  // text/plain index payload straight into the input box. Reordering must
-  // NEVER mutate anything but the chip order.
-  e.preventDefault();
-  e.stopPropagation();
-  _imgDragGhostHide();
-  const from = _imgDragFromIdx;
-  _imgDragFromIdx = null;
-  const hit = _imgChipFrom(e.target);
-  // Off-chip release → no move, just repaint (drop already swallowed above).
-  if (!hit || from < 0 || from >= pendingImages.length || hit.idx === from) {
-    renderImagePreviews();
+  if (_uploadLoaded) return runtimeScope.renderImagePreviews?.();
+  if (pendingImages.length === 0 && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
+    const c = document.getElementById('imagePreviews');
+    if (c) c.innerHTML = '';
     return;
   }
-  const moved = pendingImages.splice(from, 1)[0];
-  pendingImages.splice(hit.idx, 0, moved);
+  void _ensureUploadRuntime().then(() => runtimeScope.renderImagePreviews?.());
+}
+
+async function _waitForImageProcessing() {
+  if (!_uploadLoaded && pendingImages.length === 0) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForImageProcessing?.();
+}
+
+async function _waitForPendingArchives() {
+  if (!_uploadLoaded && !pendingPdfTexts.some((e) => e?._archive)) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForPendingArchives?.();
+}
+
+async function _waitForPendingVideos() {
+  if (!_uploadLoaded && pendingVideos.length === 0) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForPendingVideos?.();
+}
+
+function _archivePayloadForSend(archive) {
+  if (_uploadLoaded && typeof runtimeScope._archivePayloadForSend === 'function') {
+    return runtimeScope._archivePayloadForSend(archive);
+  }
+  return archive;
+}
+
+function _documentPayloadForSend(entry) {
+  if (_uploadLoaded && typeof runtimeScope._documentPayloadForSend === 'function') {
+    return runtimeScope._documentPayloadForSend(entry);
+  }
+  return entry;
+}
+
+function _videoPayloadForSend(entry) {
+  if (_uploadLoaded && typeof runtimeScope._videoPayloadForSend === 'function') {
+    return runtimeScope._videoPayloadForSend(entry);
+  }
+  return entry;
+}
+
+async function handleFileUpload(e) {
+  const input = e?.target;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (input) input.value = '';
+  if (!files.length) return;
+  await _ensureUploadRuntime();
+  return runtimeScope.handleFileUpload?.({ target: { files, value: '' } });
+}
+
+async function _handleImageDrop(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope._handleImageDrop?.(file);
+}
+
+async function handlePDFUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handlePDFUpload?.(file);
+}
+
+async function handleArchiveUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handleArchiveUpload?.(file);
+}
+
+async function handleDocUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handleDocUpload?.(file);
+}
+
+async function _routeComposerFile(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope._routeComposerFile?.(file);
+}
+
+async function processImageFile(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.processImageFile?.(file);
+}
+
+async function openVideoUrl(url) {
+  await _ensureUploadRuntime();
+  return runtimeScope.openVideoUrl?.(url);
+}
+
+async function removeImage(i) {
+  if (_uploadLoaded) return runtimeScope.removeImage?.(i);
+  pendingImages.splice(i, 1);
   renderImagePreviews();
-}, true);  // capture: run before the full-page file-drop handler
-function removePdfText(i) {
-  const entry = pendingPdfTexts[i];
-  if (entry) {
-    entry._vlmAlive = false; // Kill VLM polling for this entry
-    entry._removed = true;
-    entry._uploadAbort?.abort();
-  }
-  if (entry?._vlmTaskId && Api.pdf?.vlmCancel) {
-    void Api.pdf.vlmCancel(entry._vlmTaskId).catch((error) => {
-      debugLog('VLM task cancellation failed: ' + error.message, 'warn');
-    });
-  }
+}
+
+async function removePdfText(i) {
+  if (_uploadLoaded) return runtimeScope.removePdfText?.(i);
   pendingPdfTexts.splice(i, 1);
-  if (entry?.attachmentId && Api.media?.remove) {
-    void Api.media.remove(entry.attachmentId).catch((error) => {
-      debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
-    });
-  }
   renderImagePreviews();
-  _vlmSaveState();  // Update persistence
 }
 
-// ── VLM PDF async parse (shared core) ────────────────
-
-/**
- * Shared VLM polling loop — used by both fresh parse and refresh-resume.
- * @param entry    - pdf entry object to mutate
- * @param taskId   - server task ID
- * @param isAlive  - () => boolean
- * @param onUpdate - () => void
- */
-async function _vlmPollTask(entry, taskId, isAlive, onUpdate) {
-  for (let i = 0; i < 150; i++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    if (!isAlive()) { _vlmSaveState(); return; }
-    try {
-      const task = await Api.pdf.vlmPoll(taskId);
-      if (!task) break;
-      if (task.status === "processing") {
-        entry.vlmStatus = "parsing";
-        entry.vlmProgress = task.progress;
-        onUpdate();
-        continue;
-      }
-      if (task.status === "done" && task.result) {
-        // Quality gate: count pipe-tables in old vs new text
-        const countTables = (s) => (s.match(/^\|.+\|$/gm) || []).length;
-        const oldTables = countTables(entry.text || "");
-        const newTables = countTables(task.result);
-        if (oldTables > 2 && newTables === 0) {
-          console.warn(
-            `[VLM] ${entry.name}: VLM result dropped ${oldTables} table rows → keeping original`,
-          );
-          entry.vlmStatus = "done-skipped";
-          onUpdate();
-          debugLog(
-            `[VLM] ${entry.name}: VLM dropped tables (${oldTables}→${newTables}), kept original`,
-            "warn",
-          );
-          return;
-        }
-        entry.text = task.result;
-        entry.textLength = task.textLength || task.result.length;
-        entry.method = "vlm";
-        entry.vlmStatus = "done";
-        onUpdate();
-        debugLog(
-          `[VLM] ${entry.name}: upgraded to VLM parse, ${entry.textLength} chars`,
-        );
-        return;
-      }
-      if (task.status === "error") {
-        console.warn("[VLM] parse error:", task.error);
-        entry.vlmStatus = "failed";
-        entry.vlmError = errorEnvelopeMessage(task.error);
-        onUpdate();
-        return;
-      }
-    } catch (pollErr) {
-      console.warn("[VLM] poll error:", pollErr);
-    }
-  }
-  // timeout
-  entry.vlmStatus = "timeout";
-  onUpdate();
+async function removeVideo(i) {
+  if (_uploadLoaded) return runtimeScope.removeVideo?.(i);
+  pendingVideos.splice(i, 1);
+  renderImagePreviews();
 }
 
-// Generic VLM parse: works for both main input and edit mode.
-// @param file      - File object
-// @param entry     - pdf entry object to mutate (vlmStatus, text, etc.)
-// @param isAlive   - () => boolean, returns false if entry was removed/cancelled
-// @param onUpdate  - () => void, called after each entry mutation to refresh UI
-runtimeScope._vlmParseEntry = async function(file, entry, isAlive, onUpdate) {
-  if (!entry) return;
-  entry.vlmStatus = "parsing";
-  onUpdate();
-  _vlmSaveState();
-  try {
-    const fd = new FormData();
-    fd.append("file", file);
-    let startData;
-    try {
-      startData = await Api.pdf.vlmStart(fd);
-    } catch (startErr) {
-      console.warn("[VLM] start failed:", startErr.message);
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-      return;
-    }
-    const { taskId } = (startData || {});
-    if (!taskId) {
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-      return;
-    }
-    // Persist taskId so we can reconnect after page refresh
-    entry._vlmTaskId = taskId;
-    _vlmSaveState();
-    // Poll for result using shared loop
-    await _vlmPollTask(entry, taskId, isAlive, onUpdate);
-    _vlmSaveState();
-  } catch (err) {
-    console.warn("[VLM] error:", err);
-    if (isAlive()) {
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-    }
-  }
+runtimeScope._vlmParseEntry = async function (...args) {
+  await _ensureUploadRuntime();
+  return runtimeScope._vlmParseEntry?.(...args);
 };
 /* ===== migrated source: upload_preview.js ===== */
 /* ════════════════════════════════════
@@ -13196,6 +9936,14 @@ function _enrichConvProjectContext(conv, eligible) {
   const id = conv && conv.id;
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
+  const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
+  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const pathsKey = JSON.stringify([primaryPath, extraPaths]);
+  const last = _enrichConvProjectContext._last;
+  if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
+    return;
+  }
+  _enrichConvProjectContext._last = { eligible, id, pathsKey };
   const current = _conversationProjectController.beginEnrichment();
   const stillCurrent = () => current() && activeConvId === id
     && conversations.some(x => x && x.id === id)
@@ -15568,7 +12316,7 @@ function newChat() {
 
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.removeItem('tofu_activeConvId');
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
@@ -15609,7 +12357,8 @@ function newChat() {
     `</div>`;
   /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
   document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div>${_welcomeBrowserInstallHtml()}</div>`;
+    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div><div id="welcomeStudioLaunchpadHost"></div>${_welcomeBrowserInstallHtml()}</div>`;
+  runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -15663,6 +12412,7 @@ function loadConversation(id) {
       imageGenEnabled: !!imageGenEnabled,
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
+      disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
@@ -15678,10 +12428,14 @@ function loadConversation(id) {
     /* Project bindings change only through explicit selection or send.
      * Compare only the captured fields, before mutating the shell: viewing an
      * unchanged conversation needs neither metadata reconciliation nor a PATCH. */
-    _needsDeferredSave = Object.entries(outgoingSettings).some(
-      ([key, value]) => prevConv[key] !== value,
-    );
-    Object.assign(prevConv, outgoingSettings);
+    _needsDeferredSave = Object.entries(outgoingSettings).some(([key, value]) => {
+      if (Array.isArray(value)) {
+        const prev = Array.isArray(prevConv[key]) ? prevConv[key] : [];
+        return prev.length !== value.length || prev.some((item, idx) => item !== value[idx]);
+      }
+      return prevConv[key] !== value;
+    });
+    if (_needsDeferredSave) Object.assign(prevConv, outgoingSettings);
   }
   activeConvId = id;
   runtimeScope.ConversationSurfacePresentation?.activateConversation?.(id);
@@ -15694,7 +12448,7 @@ function loadConversation(id) {
     delete draftOwner._unsentComposerDraft;
     _restoreCapturedComposerDraft(draft);
   }
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.setItem('tofu_activeConvId', id);
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
@@ -16239,6 +12993,9 @@ function _buildToolbarOverrides() {
     modelRef: config._modelIsProvisional
       ? null
       : (config.modelRef ? Object.assign({}, config.modelRef) : null),
+    externalRuntime: config._modelIsProvisional
+      ? null
+      : (config.externalRuntime ? Object.assign({}, config.externalRuntime) : null),
     routing: config._modelIsProvisional
       ? {}
       : (config.preferredProviderId
@@ -16472,6 +13229,14 @@ function _withoutCapturedItems(current, captured) {
  * after acknowledgement — both passes are idempotent, so content or
  * attachments added while the request was in flight stay in the composer.
  */
+function _replacePendingArray(target, next) {
+  if (Array.isArray(target) && Array.isArray(next)) {
+    target.splice(0, target.length, ...next);
+    return target;
+  }
+  return next;
+}
+
 function _clearCapturedComposerDraft(draft) {
   if (activeConvId !== draft.convId) return;
   const input = document.getElementById('userInput');
@@ -16479,9 +13244,9 @@ function _clearCapturedComposerDraft(draft) {
     input.value = '';
     input.style.height = 'auto';
   }
-  pendingImages = _withoutCapturedItems(pendingImages, draft.images);
-  pendingPdfTexts = _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = _withoutCapturedItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, _withoutCapturedItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, _withoutCapturedItems(pendingVideos, draft.videos));
   if (typeof consumePendingReplyQuotes === 'function') {
     consumePendingReplyQuotes(draft.replyQuotes);
   }
@@ -16531,9 +13296,9 @@ function _restoreCapturedComposerDraft(draft) {
     }
     return restored;
   };
-  pendingImages = restoreItems(pendingImages, draft.images);
-  pendingPdfTexts = restoreItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = restoreItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, restoreItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, restoreItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, restoreItems(pendingVideos, draft.videos));
   if (typeof restorePendingReplyQuotes === 'function') {
     restorePendingReplyQuotes(draft.replyQuotes);
   }
@@ -16668,6 +13433,21 @@ async function sendMessage() {
     showToast(t('boot.sendPaused'), 'info');
     return;
   }
+  // Local composer slash command: `/tools` opens the conversation tools
+  // manager popover directly without sending a chat message.
+  {
+    const _slashInput = document.getElementById('userInput');
+    const _slashText = (_slashInput?.value || '').trim().toLowerCase();
+    if ((_slashText === '/tools' || _slashText === '/mcp')
+        && pendingImages.length === 0 && pendingVideos.length === 0) {
+      if (_slashInput) {
+        _slashInput.value = '';
+        _slashInput.style.height = 'auto';
+      }
+      runtimeScope.toggleConvToolsPopover?.(null, _slashText === '/mcp' ? 'mcp' : '');
+      return;
+    }
+  }
   /* A stale restore can carry both flags. Plan wins so direct artifact
    * generation cannot bypass the backend's read-only authority. */
   if (imageGenMode && !planMode) {
@@ -16683,7 +13463,7 @@ async function sendMessage() {
       if (pendingImages.length > 0) await _waitForImageProcessing();
       if (!text && pendingImages.length === 0) return;
       const imgs = [...pendingImages];
-      pendingImages = [];
+      pendingImages = _replacePendingArray(pendingImages, []);
       renderImagePreviews();
       input.value = '';
       input.style.height = 'auto';
@@ -16734,8 +13514,10 @@ async function _submitComposerDraft() {
     return;
   }
 
-  if (_pendingLogClean) {
-    const cleanup = _pendingLogClean;
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
+    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  if (pendingLogClean) {
+    const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
     const applyCleanup = await showConfirm(
       t('send.logNoiseConfirm', {
@@ -16753,7 +13535,11 @@ async function _submitComposerDraft() {
         'success',
       );
     }
-    hideLogCleanBanner();
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
+      runtimeScope.hideLogCleanBanner();
+    } else if (typeof hideLogCleanBanner === 'function') {
+      hideLogCleanBanner();
+    }
   }
 
   if (pendingVideos.length > 0 && typeof _waitForPendingVideos === 'function') {
@@ -17606,44 +14392,26 @@ if (typeof window !== 'undefined') {
 }
 
 function _setAgentModeLocked(on) {
-  const locked = !!on;
+  const locked = !!on, ariaDisabled = String(locked);
   const trigger = document.getElementById('agentModeToggle');
-  /* Every projected Turn change re-applies the lock, several times a second
-   * while a reply streams; an unchanged state never rewrites an attribute. */
-  const ariaDisabled = locked ? 'true' : 'false';
-  [trigger, document.getElementById('flowToggle')].forEach((control) => {
-    if (!control) return;
-    if (control.disabled !== locked) control.disabled = locked;
-    if (control.getAttribute('aria-disabled') !== ariaDisabled) {
-      control.setAttribute('aria-disabled', ariaDisabled);
-    }
-  });
-  /* A disabled trigger swallows the click outright — swap the tooltip so the
-   * locked state explains itself instead of reading as a dead button. Ride
-   * data-i18n-title so a language repaint keeps the locked copy while the
-   * lock holds and restores the base copy after it lifts. */
+  for (const c of [trigger, document.getElementById('flowToggle')]) {
+    if (!c) continue;
+    if (c.disabled !== locked) c.disabled = locked;
+    if (c.getAttribute('aria-disabled') !== ariaDisabled) c.setAttribute('aria-disabled', ariaDisabled);
+  }
   if (trigger) {
-    const titleKey = locked
-      ? 'toolbar.agentModeLockedTooltip' : 'toolbar.agentModeTooltip';
-    if (trigger.getAttribute('data-i18n-title') !== titleKey) {
-      trigger.setAttribute('data-i18n-title', titleKey);
-    }
+    const titleKey = locked ? 'toolbar.agentModeLockedTooltip' : 'toolbar.agentModeTooltip';
+    if (trigger.getAttribute('data-i18n-title') !== titleKey) trigger.setAttribute('data-i18n-title', titleKey);
     const title = typeof t === 'function' ? t(titleKey) : trigger.title;
     if (trigger.title !== title) trigger.title = title;
   }
-  document.querySelectorAll(
-    '#agentModeMenu button, .mobile-agent-mode-item, #mobileFlow, '
-      + '#flowMenuList button',
-  )
-    .forEach((item) => { if (item.disabled !== locked) item.disabled = locked; });
+  document.querySelectorAll('#agentModeMenu button, .mobile-agent-mode-item, #mobileFlow, #flowMenuList button')
+    .forEach(item => { if (item.disabled !== locked) item.disabled = locked; });
   if (locked) {
-    const submenu = document.getElementById('submenuAgentMode');
-    const submenuTrigger = submenu?.querySelector('.submenu-trigger');
-    if (submenu?.classList.contains('open')) submenu.classList.remove('open');
-    if (submenuTrigger?.classList.contains('open')) submenuTrigger.classList.remove('open');
-    if (trigger && trigger.getAttribute('aria-expanded') !== 'false') {
-      trigger.setAttribute('aria-expanded', 'false');
-    }
+    const sm = document.getElementById('submenuAgentMode');
+    sm?.classList.remove('open');
+    sm?.querySelector('.submenu-trigger')?.classList.remove('open');
+    if (trigger?.getAttribute('aria-expanded') !== 'false') trigger?.setAttribute('aria-expanded', 'false');
     _flowMenuRenderGeneration++;
   }
 }
@@ -17687,11 +14455,18 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
 /* Temporary picker seam; delete when toolbar model actions migrate. Display,
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
+let _extRuntimes = [];
+let _extWarmed = false;
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
     window, document, list,
-    selection: () => ({ modelId: config.model || serverModel, preferredProviderId: config.preferredProviderId || '', modelRef: config.modelRef }),
+    selection: () => ({
+      modelId: config.model || serverModel,
+      preferredProviderId: config.preferredProviderId || '',
+      modelRef: config.modelRef,
+      externalRuntime: config.externalRuntime || null,
+    }),
     hiddenModels: () => _hiddenModels,
     isChatModel: model => { if (typeof runtimeScope.isChatModel === 'function') return runtimeScope.isChatModel(model); _warnModelCapsMissing(); return true; },
     groupKey: model => model.routing_v2 ? (model.pending_identity ? '__pending_identity__' : (model.creator_id || '__models__'))
@@ -17710,13 +14485,28 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
         : (typeof _detectBrand === 'function' ? _detectBrand(model.model_id) : 'generic');
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
-    select: model => model.routing_v2 ? selectModelRoute(model) : selectModel(model.model_id),
+    select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
     openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
 }
-function _modelRoutingDropdownModels(documentValue) { return projectModelPickerCatalog(documentValue, _reasoningControls); }
+function _modelRoutingDropdownModels(doc) {
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : []).concat(projectExternalRuntimeCatalog(_extRuntimes));
+}
+function _setExtRuntime(entry) {
+  if (!entry?.subscription) return;
+  _extRuntimes = _extRuntimes.filter(x => x?.subscription !== entry.subscription);
+  if (entry.connected) _extRuntimes.push(entry);
+  const rows = _modelRoutingDropdownModels(_modelPickerLastRouting);
+  _populateModelDropdown(rows, Boolean(_modelPickerLastRouting || rows.length));
+  _applyModelUI(config._modelIsProvisional ? null : config.model);
+}
+if (typeof window !== 'undefined') {
+  const onExt = e => e?.detail?.subscription ? _setExtRuntime(e.detail) : _refreshServerConfigAfterSave?.();
+  window.addEventListener('tofu:ext-models', onExt);
+  if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
+}
 function _refreshModelPickerSelection() { _modelPickerUi?.refreshSelection(); }
 /* `authoritative`: the list comes from accepted routing (current or last-good).
  * The config phase can populate before any routing has arrived; that
@@ -17806,76 +14596,31 @@ const _modelPickerStartup = createModelPickerStartup({
        * startup response. It must never fetch full MCP schemas just to count
        * them; the owner is loaded later in the composed script but registered
        * before this promise continuation can run. */
-      if (data.mcp_tool_summary
-          && typeof runtimeScope.applyMcpToolSummary === 'function') {
-        runtimeScope.applyMcpToolSummary(data.mcp_tool_summary);
-      }
-      /* Build pricing cache from models data if available.
-       * Used ONLY by settings.js to render the model-picker pricing
-       * column. Cost-from-usage math is server-authoritative now
-       * (lib/cost.py + the batched message-cost endpoint). */
-      if (data.model_pricing) {
-        _modelPricingCache = data.model_pricing;
-      }
-      /* (Per-provider pricing overrides used to be cached here for the
-       * old client-side calcCostCny.  That's been migrated to
-       * lib/pricing.py — provider overrides are resolved server-side
-       * via lookup_pricing(model, provider_id).  Settings.js doesn't
-       * need provider scoping for its display.) */
-      /* Capture upload-shrink policy so compressImage() mirrors the backend.
-       * See routes/upload.py:get_upload_policy(). Single source of truth — no
-       * more frontend-vs-backend threshold drift (was 1024/q=0.85 vs 2048/q=0.90). */
-      if (data.upload && typeof data.upload === 'object') {
-        runtimeScope._uploadShrinkPolicy = data.upload;
-      }
-      /* Capture context-window policy so the Context Health Bar mirrors the
-       * backend exactly. See lib/tasks_pkg/compaction.build_context_policy().
-       * Single source of truth — no more frontend-vs-backend limit/threshold
-       * drift (the JS table was stuck at 0.82 vs the real 0.90, and a stale
-       * per-model regex table). */
+      if (data.mcp_tool_summary) runtimeScope.applyMcpToolSummary?.(data.mcp_tool_summary);
+      if (data.model_pricing) _modelPricingCache = data.model_pricing;
+      if (data.upload && typeof data.upload === 'object') runtimeScope._uploadShrinkPolicy = data.upload;
       if (data.context && typeof data.context === 'object') {
         runtimeScope._contextPolicy = data.context;
-        if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
+        runtimeScope.updateContextBar?.();
       }
-      /* Capture translation policy (stale-partial heuristic threshold) so
-       * translation.js mirrors the backend. See lib/text_lang.py. */
-      if (data.translation && typeof data.translation === 'object') {
-        runtimeScope._translationPolicy = data.translation;
-      }
-      /* Ingest capability taxonomy (SSOT for chat / non-chat capability
-       * classification). Applied BEFORE the model-list filters below so
-       * isChatModel(m) uses the server's shape, not the hardcoded fallback.
-       * See lib/model_info/capability_taxonomy.py and the typed browser owner. */
-      if (data.capability_taxonomy
-          && typeof runtimeScope.applyCapabilityTaxonomy === 'function') {
-        runtimeScope.applyCapabilityTaxonomy(data.capability_taxonomy);
-      }
-      /* Load hidden models from server config */
+      if (data.translation && typeof data.translation === 'object') runtimeScope._translationPolicy = data.translation;
+      if (data.capability_taxonomy) runtimeScope.applyCapabilityTaxonomy?.(data.capability_taxonomy);
       _hiddenModels = new Set(data.hidden_models || []);
       _hiddenIgModels = new Set(data.hidden_ig_models || []);
-      /* Refresh an already-demanded image picker now that hidden-model policy
-       * is authoritative. An unopened image feature stays unloaded and makes
-       * no model-catalogue request on the first screen. */
-      if (typeof runtimeScope._loadIgModels === 'function') {
-        void runtimeScope._loadIgModels();
+      runtimeScope._loadIgModels?.();
+      const cfgDefault = data.model_defaults?.default_model;
+      if (cfgDefault) serverModel = cfgDefault;
+      _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
+      if (Array.isArray(data.external_runtimes)) {
+        _extRuntimes = data.external_runtimes;
+        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.refreshing && !e.models?.length);
+        if (p && Api?.oauth?.antigravityStatus) {
+          _extWarmed = true;
+          Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        }
       }
-      /* Sync serverModel with the configured default model from Settings.
-       * Without this, _resetToolsToDefaults() (called on new chat) would always
-       * use the hardcoded initial serverModel instead of the user's configured
-       * default model from the Settings "默认模型" dropdown. */
-      const cfgDefault = data.model_defaults && data.model_defaults.default_model;
-      if (cfgDefault) {
-        serverModel = cfgDefault;
-      }
-      /* Public server-config authority only. Settings' draft/cache is not a
-       * selectable route, and an unregistered ID must never be submitted. */
-      _configuredFallbackModelId = String(
-        data.model_defaults?.fallback_model || '',
-      ).trim();
-      // Re-filter last-good authority under the new policy during refresh.
-      // The retired dropdown_models shim is never selectable authority.
-      _populateModelDropdown(_modelPickerLastRouting
-        ? _modelRoutingDropdownModels(_modelPickerLastRouting) : [], !!_modelPickerLastRouting);
+      const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
+      _populateModelDropdown(_configModels, Boolean(_modelPickerLastRouting || _configModels.length));
 
       /* The routing GET was launched in parallel; the coordinator applies
        * it only after hidden-model and capability policies above are ready. */
@@ -17960,8 +14705,8 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const noKeys = !accesses.some(access => access.enabled)
-    || !credentials.some(credential => credential.enabled);
+  const noKeys = !_extRuntimes.some(e => e?.connected)
+    && (!accesses.some(a => a.enabled) || !credentials.some(c => c.enabled));
 
   if (fromBootstrap || noKeys) {
     // Clean up the URL so ?setup=1 doesn't persist on reload
@@ -17976,12 +14721,12 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
        * answer (API key vs subscription) and drives the existing surfaces
        * from there. ?setup=1 forces it past the dismissal flag; the no-keys
        * trigger respects it so a skipped wizard never re-nags. */
-      if (typeof maybeShowOnboarding === 'function') {
+      if (typeof runtimeScope.maybeShowOnboarding === 'function') {
         // The owner exists: either it opened the wizard or the user already
         // dismissed it. Both outcomes are authoritative. Falling through on
         // the latter used to reopen the legacy Settings modal after every
         // reload, contradicting the durable onboarding dismissal.
-        maybeShowOnboarding({ force: fromBootstrap });
+        runtimeScope.maybeShowOnboarding({ force: fromBootstrap });
         return;
       }
       // Wizard module absent (stale bundle) — the old surface still works.
@@ -18005,187 +14750,111 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
 }
 
 function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
-function selectModel(modelId) {
-  const registered = _registeredModels.find(m => m.model_id === modelId);
-  if (registered && registered.routing_v2) {
-    return selectModelRoute(registered);
-  }
-  config.modelRef = null;
-  config.preferredProviderId = '';
-  config.routing = {};
+function _commitSelectedModel(modelId, logLine) {
   _applyModelUI(modelId);
-  /* Record the pick through the bounded recent-model controller. An isolated
-   * fixture without the composition port simply omits the recents strip. */
-  if (typeof runtimeScope.pushRecentModel === 'function') {
-    runtimeScope.pushRecentModel(modelId);
-  }
-  try { localStorage.setItem("claude_client_config", JSON.stringify(_configForPersist())); }
-  catch (e) { debugLog(`[selectModel] localStorage save failed: ${e.message}`, 'error'); }
-  commitComposerModel(getActiveConv(), captureComposerModel(config));
-  captureActiveConversationSettings();
-  const depthSuffix = _isThinkingCapable(config.model) && config.thinkingDepth
-    ? ` [${config.thinkingDepth.toUpperCase()}]`
-    : '';
-  debugLog(`Model: ${config.model}${depthSuffix}`, "success");
-}
-
-function selectModelRoute(modelRow) {
-  if (!modelRow || !modelRow.model_id) return false;
-  if (modelRow.pending_identity) {
-    config.modelRef = {
-      provider_id: modelRow.provider_id,
-      offering_id: modelRow.offering_id,
-    };
-  } else {
-    config.modelRef = {
-      creator_id: modelRow.creator_id,
-      model_id: modelRow.model_id,
-    };
-  }
-  config.preferredProviderId = modelRow.provider_id || '';
-  config.routing = config.preferredProviderId
-    ? { preferred_provider_id: config.preferredProviderId }
-    : {};
-  _applyModelUI(modelRow.model_id);
   _refreshModelPickerSelection();
   commitComposerModel(getActiveConv(), captureComposerModel(config));
-  if (typeof runtimeScope.pushRecentModel === 'function') {
-    runtimeScope.pushRecentModel(modelRow.model_id);
-  }
+  runtimeScope.pushRecentModel?.(modelId);
   try { localStorage.setItem('claude_client_config', JSON.stringify(_configForPersist())); }
-  catch (error) { debugLog(`[selectModelRoute] localStorage save failed: ${error.message}`, 'error'); }
+  catch (e) { debugLog(`[selectModel] localStorage save failed: ${e.message}`, 'error'); }
   captureActiveConversationSettings();
-  debugLog(`服务商: ${modelRow.provider_name || '自动'} · 模型: ${modelRow.model_id}`, 'success');
+  debugLog(logLine, 'success');
+}
+function selectModel(modelId) {
+  const registered = _registeredModels.find(m => m.model_id === modelId);
+  if (registered && (registered.external_runtime || registered.routing_v2)) return selectModelRoute(registered);
+  Object.assign(config, { modelRef: null, preferredProviderId: '', externalRuntime: null, routing: {} });
+  const depthSuffix = _isThinkingCapable(modelId) && config.thinkingDepth ? ` [${config.thinkingDepth.toUpperCase()}]` : '';
+  _commitSelectedModel(modelId, `Model: ${modelId}${depthSuffix}`);
+}
+function selectModelRoute(modelRow) {
+  if (!modelRow?.model_id) return false;
+  const preferredProviderId = modelRow.external_runtime ? '' : (modelRow.provider_id || '');
+  Object.assign(config, modelRow.external_runtime ? {
+    modelRef: null, preferredProviderId: '', routing: {}, externalRuntime: { ...modelRow.external_runtime },
+  } : {
+    externalRuntime: null,
+    modelRef: modelRow.pending_identity
+      ? { provider_id: modelRow.provider_id, offering_id: modelRow.offering_id }
+      : { creator_id: modelRow.creator_id, model_id: modelRow.model_id },
+    preferredProviderId,
+    routing: preferredProviderId ? { preferred_provider_id: preferredProviderId } : {},
+  });
+  _commitSelectedModel(modelRow.model_id, `服务商: ${modelRow.provider_name || '自动'} · 模型: ${modelRow.model_id}`);
   return true;
 }
 
 /* Explicit 429 recovery selects through the real picker, but the successor's
  * model is not a new composer preference. Snapshot and restore every ordinary
  * selection side effect, including the recent-model and local-config caches. */
+function _cloneModelFields(src) {
+  return {
+    model: src.model,
+    modelRef: src.modelRef ? { ...src.modelRef } : null,
+    preferredProviderId: src.preferredProviderId || '',
+    externalRuntime: src.externalRuntime ? { ...src.externalRuntime } : null,
+  };
+}
 function _captureFallbackSelectionEffects() {
   const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const readLs = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
   return {
-    config: {
-      model: config.model,
-      modelRef: config.modelRef ? { ...config.modelRef } : null,
-      preferredProviderId: config.preferredProviderId || '',
-      routing: { ...(config.routing || {}) },
-      provisional: config._modelIsProvisional,
-    },
-    conv: conv ? {
-      value: conv,
-      model: conv.model,
-      modelRef: conv.modelRef ? { ...conv.modelRef } : null,
-      preferredProviderId: conv.preferredProviderId || '',
-      thinkingDepth: conv.thinkingDepth,
-    } : null,
-    recentStored: (() => { try { return localStorage.getItem('tofu_recent_models'); }
-      catch (_error) { return null; } })(),
-    stored: (() => { try { return localStorage.getItem('claude_client_config'); }
-      catch (_error) { return null; } })(),
+    config: { ..._cloneModelFields(config), routing: { ...(config.routing || {}) }, provisional: config._modelIsProvisional },
+    conv: conv ? { value: conv, ..._cloneModelFields(conv), thinkingDepth: conv.thinkingDepth } : null,
+    recentStored: readLs('tofu_recent_models'),
+    stored: readLs('claude_client_config'),
   };
 }
 function _restoreFallbackSelectionEffects(snapshot) {
-  Object.assign(config, {
-    model: snapshot.config.model,
-    modelRef: snapshot.config.modelRef,
-    preferredProviderId: snapshot.config.preferredProviderId,
-    routing: snapshot.config.routing,
-    _modelIsProvisional: snapshot.config.provisional,
+  Object.assign(config, _cloneModelFields(snapshot.config), {
+    routing: snapshot.config.routing, _modelIsProvisional: snapshot.config.provisional,
   });
-  if (snapshot.conv?.value) {
-    Object.assign(snapshot.conv.value, {
-      model: snapshot.conv.model,
-      modelRef: snapshot.conv.modelRef,
-      preferredProviderId: snapshot.conv.preferredProviderId,
-      thinkingDepth: snapshot.conv.thinkingDepth,
-    });
-  }
-  try {
-    if (snapshot.recentStored === null) localStorage.removeItem('tofu_recent_models');
-    else localStorage.setItem('tofu_recent_models', snapshot.recentStored);
-  } catch (_error) { /* recent-model cache is best-effort */ }
-  try {
-    if (snapshot.stored === null) localStorage.removeItem('claude_client_config');
-    else localStorage.setItem('claude_client_config', snapshot.stored);
-  } catch (_error) { /* local preference cache is best-effort */ }
+  if (snapshot.conv?.value) Object.assign(snapshot.conv.value, _cloneModelFields(snapshot.conv), { thinkingDepth: snapshot.conv.thinkingDepth });
+  const writeLs = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (_) {} };
+  writeLs('tofu_recent_models', snapshot.recentStored);
+  writeLs('claude_client_config', snapshot.stored);
   _applyModelUI(snapshot.config.provisional ? null : snapshot.config.model);
   _refreshModelPickerSelection();
 }
 function toggleAutoTranslate() {
-  autoTranslate = !autoTranslate;
-  localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
-  const btn = document.getElementById("translateToggle");
-  const badge = document.getElementById("translateBadge");
-  if (btn) btn.classList.toggle("active", autoTranslate);
-  if (badge) badge.style.display = autoTranslate ? "" : "none";
+  _applyAutoTranslateUI(!autoTranslate);
   captureActiveConversationSettings();
-  // Tool cards show model-authored text translated under the same setting.
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-
-  // One-time hint about <notranslate> when first enabling
   if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
     localStorage.setItem("claude_translate_hint_shown", "1");
-    showToast(
-      "", "Translation Tip",
-      "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.",
-      8000
-    );
+    showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
-  if (typeof enabled !== "undefined") {
+  if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem(
-      "claude_auto_translate",
-      JSON.stringify(autoTranslate),
-    );
+    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
   }
-  const btn = document.getElementById("translateToggle");
+  document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
-  if (btn) btn.classList.toggle("active", autoTranslate);
   if (badge) badge.style.display = autoTranslate ? "" : "none";
 }
 
-// ══════════════════════════════════════════════════════
-// Toolbar Sub-menus — dropdown grouping for tool toggles
-// ══════════════════════════════════════════════════════
+function _closeToolbarSubmenus() {
+  document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
+    s.classList.remove("open");
+    const tr = s.querySelector(".submenu-trigger");
+    if (tr) { tr.classList.remove("open"); tr.setAttribute('aria-expanded', 'false'); }
+  });
+}
 function toggleSubmenu(id) {
   const el = document.getElementById(id);
   if (!el) return;
   const wasOpen = el.classList.contains("open");
-  // close all sub-menus first
-  document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
-    s.classList.remove("open");
-    const t = s.querySelector(".submenu-trigger");
-    if (t) {
-      t.classList.remove("open");
-      t.setAttribute('aria-expanded', 'false');
-    }
-  });
+  _closeToolbarSubmenus();
   if (!wasOpen) {
     el.classList.add("open");
-    const t = el.querySelector(".submenu-trigger");
-    if (t) {
-      t.classList.add("open");
-      t.setAttribute('aria-expanded', 'true');
-    }
+    const tr = el.querySelector(".submenu-trigger");
+    if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-// Close sub-menus on outside click
-document.addEventListener("click", (e) => {
-  if (!e.target.closest(".toolbar-submenu")) {
-    document.querySelectorAll(".toolbar-submenu.open").forEach(s => {
-      s.classList.remove("open");
-      const t = s.querySelector(".submenu-trigger");
-      if (t) {
-        t.classList.remove("open");
-        t.setAttribute('aria-expanded', 'false');
-      }
-    });
-  }
-});
+document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
 
 function updateSubmenuCounts() {
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
@@ -18537,34 +15206,19 @@ function _renderFlowMenu(custom) {
       document.getElementById('flowMenuStatus'), catalog, t);
   }
   const items = projectOrchestrationFlowPickerItems(custom, t, {
-    includeNone: false,
-    includeBuiltins: false,
+    includeNone: false, includeBuiltins: false,
   });
-  list.innerHTML = items.length ? items.map(it =>
-    '<button type="button" class="flow-menu-item' + ((it.flow === activeFlow) ? ' selected' : '') + '" '
-    + 'role="radio" aria-checked="' + (it.flow === activeFlow ? 'true' : 'false') + '" '
-    + 'aria-selected="' + (it.flow === activeFlow ? 'true' : 'false') + '" '
-    + 'data-flow="' + escapeHtml(it.flow) + '">'
-    + '<span class="flow-menu-icon">' + orchestrationFlowPickerIcon(it.flow) + '</span>'
-    + '<span class="flow-menu-text"><span class="flow-menu-name">' + escapeHtml(it.name) + '</span>'
-    + '<span class="flow-menu-desc">' + escapeHtml(it.desc) + '</span></span>'
-    + '<span class="flow-menu-check">✓</span>'
-    + '</button>'
-  ).join('') : (catalogNoticeVisible ? ''
-    : '<div class="agent-workflow-empty">'
-      + escapeHtml(t('toolbar.noSavedWorkflows')) + '</div>');
+  list.innerHTML = items.length ? items.map(it => {
+    const sel = it.flow === activeFlow;
+    const on = sel ? 'true' : 'false';
+    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
+  }).join('') : (catalogNoticeVisible ? ''
+    : `<div class="agent-workflow-empty">${escapeHtml(t('toolbar.noSavedWorkflows'))}</div>`);
   if (typeof wireOrchestrationFlowPicker === 'function') {
+    const focusTrigger = () => document.getElementById('agentModeToggle')?.focus();
     wireOrchestrationFlowPicker(list, {
-      onSelect: function (flow) {
-        setActiveFlow(flow);
-        const trigger = document.getElementById('agentModeToggle');
-        if (trigger) trigger.focus();
-      },
-      onEscape: function () {
-        if (!_closeAgentModeMenu()) return;
-        const trigger = document.getElementById('agentModeToggle');
-        if (trigger) trigger.focus();
-      },
+      onSelect(flow) { setActiveFlow(flow); focusTrigger(); },
+      onEscape() { if (_closeAgentModeMenu()) focusTrigger(); },
     });
   }
   if (focused !== null) {
@@ -19730,6 +16384,15 @@ const _DEPTH_ICON_FALLBACK = '';
 let _reasoningControls; // undefined only for rolling-upgrade backends without controls
 /* Controls for one route selection ({model, modelRef, preferredProviderId}). */
 function _reasoningOptionsFor(selection) {
+  if (selection?.externalRuntime && typeof selection.externalRuntime === 'object') {
+    return {
+      levels: ['default'],
+      visible: false,
+      defaultDepth: 'default',
+      available: true,
+      notice: '',
+    };
+  }
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
@@ -19819,53 +16482,37 @@ function _applyModelUI(modelId) {
   }
   config.model = modelId;
   config._modelIsProvisional = _provisional;
-  const brand = typeof _modelBrand === 'function'
-    ? _modelBrand(modelId)
-    : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic');
-  const shortName = _modelShortName(modelId);
+  const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
+    ? config.externalRuntime : null;
+  const _matchedRow = _registeredModels.find(m => m.model_id === modelId
+    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+  const brand = _extRuntime
+    ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
+    : (typeof _modelBrand === 'function'
+      ? _modelBrand(modelId)
+      : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
+  const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
+    ? _matchedRow.display_name
+    : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  /* Ensure thinkingDepth is always set for thinking models, null for non-thinking.
-   * This prevents the || "medium" fallback from leaking depth to non-thinking models. */
-  // Rendering never rewrites saved depth, including before authority arrives.
   const depth = _composerDepthIntent(config.thinkingDepth);
-  /* Metadata controls available choices; it never rewrites saved intent.
-   * During loading/unknown capability, max must not become an explicit off.
-   * The compatibility toggle is server-derived from thinkingDepth. */
-
-  /* PERF: Skip all DOM work + reflow if model hasn't actually changed.
-   * This is the common case when switching between conversations that use
-   * the same model (e.g. the default model). Saves:
-   *   - querySelectorAll(".preset-dropdown-item").forEach (N items)
-   *   - _scheduleReflow → _reflowToolbar (toolbar width recalc)
-   *   - depth bar show/hide DOM manipulation
-   * Still update config.model / config.thinkingDepth above so state is correct. */
-  const thinkingChanged = _lastAppliedIsThinking !== isThinking;
-  if (_lastAppliedModelId === modelId && !thinkingChanged) {
-    /* Model unchanged, but depth might have changed — just update badges */
-    _updateDepthButtons(depth);
+  const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
+  const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (modelBadge) {
-      if (isThinking && depth !== 'off') {
-        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-      } else {
-        modelBadge.textContent = shortName;
-      }
-    }
+    if (!modelBadge) return;
+    if (isThinking && depth !== 'off') {
+      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+    } else modelBadge.textContent = shortName;
+  };
+  if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
+    _updateDepthButtons(depth);
+    paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
   }
-  _lastAppliedModelId = modelId;
+  _lastAppliedModelId = _modelPaintKey;
   _lastAppliedIsThinking = isThinking;
-
-  // Update model badge
-  const modelBadge = document.getElementById("modelBadge");
-  if (modelBadge) {
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else {
-      modelBadge.textContent = shortName;
-    }
-  }
+  paintBadge();
 
   // Update toggle button
   const toggle = document.getElementById("presetToggle");
@@ -19933,6 +16580,8 @@ function _scheduleReflow() {
  *   3. Set --toolbar-w to that measured value (clamped to viewport - padding).
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
+let _lastToolbarReflowSig = '';
+
 function _reflowToolbar() {
   const inputBox = document.querySelector('.input-box');
   const isIgMode = inputBox && inputBox.classList.contains('ig-active');
@@ -19948,6 +16597,21 @@ function _reflowToolbar() {
    * persists after returning to chat. Skip entirely; exitPaperMode()
    * re-runs the reflow once the area is visible again. */
   if (inputInner.offsetParent === null) return;
+
+  /* Skip the 9999px blow-out + forced synchronous layout when neither the
+   * toolbar's visible child structure/labels nor viewport/theme/font status
+   * changed since the last settled measurement. */
+  const vw = document.documentElement.clientWidth;
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
+  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
 
   /* 1. Blow out max-width so toolbar lays out naturally */
   inputInner.style.transition = 'none';
@@ -19997,7 +16661,6 @@ function _reflowToolbar() {
    *    browser's gap/margin computation that getBoundingClientRect
    *    might not perfectly capture. */
   w = Math.ceil(w) + 1;
-  const vw = document.documentElement.clientWidth;
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -20031,6 +16694,7 @@ function _reflowToolbar() {
     : 3;
   w += boxBorder;
 
+  _lastToolbarReflowSig = sig;
   inputInner.style.setProperty('--toolbar-w', w + 'px');
 
   /* Re-enable transition after a frame so the initial set is instant */
@@ -20290,6 +16954,97 @@ function toggleImageGenTool() {
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
+const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+function _normalizeDisabledToolRules(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const rule = item.trim();
+    if (!rule || rule.length > 160 || _GATEWAY_TOOLS.has(rule)) continue;
+    seen.add(rule);
+  }
+  return Array.from(seen).sort();
+}
+function _applyDisabledToolsUI(list) {
+  disabledTools = _normalizeDisabledToolRules(list);
+  const count = disabledTools.length;
+  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  const badge = document.getElementById('convToolsDisabledBadge');
+  if (badge) {
+    badge.textContent = count > 0 ? `-${count}` : '';
+    badge.classList.toggle('visible', count > 0);
+    badge.hidden = count === 0;
+  }
+  document.querySelectorAll('.ptool-tool-search-disable-btn[data-tool-name]').forEach((el) => {
+    const off = _isConversationToolDisabled(el.dataset.toolName || '');
+    el.classList.toggle('is-disabled', off);
+    el.setAttribute('aria-pressed', off ? 'true' : 'false');
+    el.textContent = typeof t === 'function'
+      ? t(off ? 'toolSearch.enableInConv' : 'toolSearch.disableInConv')
+      : (off ? 'Disabled' : 'Disable');
+  });
+  runtimeScope._onConversationDisabledToolsChanged?.(disabledTools.slice());
+}
+function _isConversationToolDisabled(name, ns = '') {
+  const clean = String(name || '').trim();
+  if (!clean) return false;
+  if (disabledTools.includes(clean)) return true;
+  if (clean.startsWith('mcp__')) {
+    const srv = clean.split('__')[1];
+    if (srv && (disabledTools.includes(`mcp__${srv}__*`) || disabledTools.includes(`namespace:${srv.toLowerCase()}`))) return true;
+    if (disabledTools.includes('namespace:mcp')) return true;
+  }
+  return Boolean(ns && disabledTools.includes(`namespace:${String(ns).trim().toLowerCase()}`));
+}
+function _persistDisabledTools(nextList) {
+  _applyDisabledToolsUI(nextList);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.disabledTools = disabledTools.slice();
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+}
+function getConversationDisabledTools() { return disabledTools.slice(); }
+function setConversationToolDisabled(rule, disable) {
+  const clean = String(rule || '').trim();
+  if (!clean || _GATEWAY_TOOLS.has(clean)) return false;
+  const next = new Set(disabledTools);
+  if (disable ? next.has(clean) : !next.has(clean)) return false;
+  if (disable) next.add(clean); else next.delete(clean);
+  _persistDisabledTools(Array.from(next));
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t(disable ? 'convTools.toastDisabled' : 'convTools.toastEnabled', { name: clean }), disable ? 'info' : 'success');
+  }
+  return true;
+}
+function toggleConversationToolDisabled(rule, buttonEl) {
+  const clean = String(rule || '').trim();
+  if (!clean) return false;
+  const off = disabledTools.includes(clean);
+  const ok = setConversationToolDisabled(clean, !off);
+  buttonEl?.classList?.toggle('is-disabled', !off);
+  return ok;
+}
+function restoreAllConversationTools() {
+  if (!disabledTools.length) return false;
+  _persistDisabledTools([]);
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t('convTools.toastRestoredAll'), 'success');
+  }
+  return true;
+}
+if (typeof window !== 'undefined') {
+  Object.assign(runtimeScope, {
+    _applyDisabledToolsUI,
+    _getActiveConvId: () => getActiveConv()?.id || '',
+    getConversationDisabledTools,
+    setConversationToolDisabled,
+    toggleConversationToolDisabled,
+    restoreAllConversationTools,
+  });
+}
 function _applyHumanGuidanceUI(enabled) {
   humanGuidanceEnabled = !!enabled;
   const row = document.getElementById("humanGuidanceToggle");
@@ -20372,6 +17127,7 @@ function captureActiveConversationSettings() {
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
+  conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -20433,6 +17189,8 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   config.modelRef = (conv.modelRef && typeof conv.modelRef === 'object')
     ? Object.assign({}, conv.modelRef) : null;
   config.preferredProviderId = conv.preferredProviderId || '';
+  config.externalRuntime = (conv.externalRuntime && typeof conv.externalRuntime === 'object')
+    ? Object.assign({}, conv.externalRuntime) : null;
   config.routing = config.preferredProviderId
     ? { preferred_provider_id: config.preferredProviderId } : {};
   /* Pass the conversation's OWN value only — no `|| serverModel` here. A conv
@@ -20450,6 +17208,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -20502,6 +17261,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
 }
 function _resetToolsToDefaults() {
   config.thinkingDepth = config.defaultThinkingDepth;   // ← reset to default depth BEFORE applying model UI (let _applyModelUI normalize)
+  config.externalRuntime = null;
   /* A brand-new chat has stored nothing — pass nothing, so the default is
    * painted as provisional rather than immediately owned. */
   _applyModelUI();
@@ -20523,6 +17283,7 @@ function _resetToolsToDefaults() {
    * any single Plan use left it ON for every subsequent new chat. Same
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
@@ -20674,9 +17435,10 @@ function _startBuildWatch() {
     },
     composer: {
       contextIdentity: () => activeConvId,
-      pendingCleanOriginalText: () => _pendingLogClean?.originalText || null,
+      pendingCleanOriginalText: () => runtimeScope._pendingLogClean?.originalText || null,
       handleImage: _handleImageDrop, detectLogNoise: text => runtimeScope.detectLogNoise(text),
-      showLogClean: showLogCleanBanner, hideLogClean: hideLogCleanBanner,
+      showLogClean: result => runtimeScope.showLogCleanBanner?.(result),
+      hideLogClean: () => runtimeScope.hideLogCleanBanner?.(),
       reportFailure: reportInteractionFailure,
     },
     files: {
@@ -21932,12 +18694,14 @@ let backgroundConversationActivity = new Map();
   }
 
   /* ── Poll loop ────────────────────────────────────────────────── */
+  let _fetched = false;
 
   const controller = createBackgroundActivityController({
     hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
     read: () => Promise.resolve().then(() =>
       typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
     apply(data) {
+        _fetched = true;
         _last = data;
         const next = backgroundActivityByConversation(data);
         const changedIds = changedBackgroundActivityConversations(backgroundConversationActivity, next);
@@ -21980,14 +18744,17 @@ let backgroundConversationActivity = new Map();
   const _unsubscribeNativeVisibility = runtimeScope.nativeVisibility?.subscribe?.(
     () => controller.visibilityChanged());
 
-  function updateBackgroundActivity() {
+  function updateBackgroundActivity(options) {
 
     if (_disposed) return;
     _closePopover();
     const sum = _summarize(_last);
     _lastSig = _sigOf(sum);
+    _updateDock();
     _apply(sum);
-    controller.refresh(true);
+    if (!options || options.refresh !== false || !_fetched) {
+      controller.refresh(true);
+    }
   }
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
@@ -22027,6 +18794,7 @@ let backgroundConversationActivity = new Map();
       _state.el.remove();
     }
     _state = null;
+    _fetched = false;
     _last = { swarms: [], backgroundCommands: [] };
     backgroundConversationActivity = new Map();
   }
@@ -22092,10 +18860,27 @@ let backgroundConversationActivity = new Map();
     var api = typeof Api !== 'undefined' ? Api.project : null;
     if (!root || !api) return null;
     // Every surface reads through one join: identical reads in one task share a request.
+    // While subscribed to project push invalidations at the same epoch, non-Coordinator
+    // conversation switches inside the same project reuse settled project-level facts
+    // without repeating coordination/reports/progress requests on every click.
     function sharedRead(endpoint, args, signal) {
-      return joinRead([projectReadEpoch, endpoint].concat(args), signal, function (shared) {
+      if (signal && signal.aborted) return Promise.reject(signal.reason);
+      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
+      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
+      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
+      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
+      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
+        return Promise.resolve(epochReadCache.get(cacheKey));
+      }
+      var epoch = projectReadEpoch;
+      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
         return api[endpoint].apply(api, args.concat([shared]));
       }, projectReadRecovery);
+      if (!cacheable) return flight;
+      return flight.then(function (value) {
+        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
+        return value;
+      });
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -22168,7 +18953,7 @@ let backgroundConversationActivity = new Map();
 
           reports: {
             read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
-            markRead: function (body) { return api.markCoordinatorReportRead(body); },
+            markRead: function (body) { return Promise.resolve(api.markCoordinatorReportRead(body)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
           },
           budget: {
             read: function (path, signal) { return sharedRead('coordinatorBudget', [path], signal); },
@@ -22190,11 +18975,11 @@ let backgroundConversationActivity = new Map();
           },
           messages: function (path, id, beforeId) { return api.coordinationMessages(path, id, beforeId); },
           board: function (path, signal) { return sharedRead('board', [path], signal); },
-          bind: function (path, id, revision) { return api.bindCoordinator(path, id, revision); },
+          bind: function (path, id, revision) { return Promise.resolve(api.bindCoordinator(path, id, revision)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
 
           create: function (path, revision) {
             var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-            return api.createCoordinator(path, folderId, revision);
+            return Promise.resolve(api.createCoordinator(path, folderId, revision)).then(function (r) { resetProjectReadEpoch(false); return r; });
           },
           navigate: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
 
@@ -22247,19 +19032,27 @@ let backgroundConversationActivity = new Map();
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
+  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
+  var epochReadCache = new Map();
   var projectReadEpoch = 0;
   var projectReadRecovery = false;
   var projectReadListeners = new Set();
   var projectReadOwnerWired = false;
   var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  function resetProjectReadEpoch(recovery) {
+    projectReadEpoch++;
+    projectReadRecovery = !!recovery;
+    epochReadCache.clear();
+    joinRead.beginEpoch();
+  }
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
     projectReadPushHandler = function (frame) {
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
-      projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
+      resetProjectReadEpoch(false);
       for (var listener of Array.from(projectReadListeners)) listener('frame');
     };
     var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
@@ -22272,8 +19065,7 @@ let backgroundConversationActivity = new Map();
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
-      projectReadEpoch++; projectReadRecovery = true;
-      joinRead.beginEpoch();
+      resetProjectReadEpoch(true);
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }
@@ -22310,7 +19102,7 @@ let backgroundConversationActivity = new Map();
       if (created.availability === 'available') ports.navigate(created.conversationId);
     },
     details: function (ports) {
-      openProjectCoordinationWorkspace(ports).then(function () { surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
+      openProjectCoordinationWorkspace(ports).then(function () { resetProjectReadEpoch(false); surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
         if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
       });
     },
@@ -22393,10 +19185,12 @@ let backgroundConversationActivity = new Map();
   };
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
+    resetProjectReadEpoch(false);
     surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
   };
   // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
   runtimeScope.recoverProjectCoordination = function () {
+    resetProjectReadEpoch(false);
     surface.recover(); sidebarSurface.recover();
   };
   // Reached from the main coordinator's card and settings, never as list rows.
@@ -22486,6 +19280,7 @@ let backgroundConversationActivity = new Map();
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
+      epochReadCache.clear();
       projectReadListeners.clear();
       surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
       coordinatorConversationGroups.destroy();
@@ -22848,60 +19643,80 @@ let backgroundConversationActivity = new Map();
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
-   * which resizes an observed box, so it is safe inside a resize callback. */
+   * which resizes an observed box, so it is safe inside a resize callback.
+   * Strict two-phase read-then-write: reading offsetParent / rects / computed
+   * style after setting --tctx-pane-h or rail.style.height forces a full-tree
+   * style recalc + layout on every container and rail. */
   function _measureRailTracks() {
-    for (const cont of document.querySelectorAll('.chat-container')) {
-      const paneHeight = cont.clientHeight + 'px';
-      if (cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight) {
-        cont.style.setProperty('--tctx-pane-h', paneHeight);
-      }
+    const containers = document.querySelectorAll('.chat-container');
+    if (!containers.length) return;
+    const plan = [];
+    for (const cont of containers) {
+      const paneClientH = cont.clientHeight;
+      const paneHeight = paneClientH + 'px';
+      const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
+      const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) {
-          /* Fold mode / empty rail: drop its track so a re-granted rail
-           * never resurrects a stale length. toggle(false) leaves an absent
-           * class untouched; remove() rewrites the class attribute. */
-          _setRailTrack(rail, null);
-          rail.classList.toggle('tctx-no-space', false);
-          continue;
-        }
-        live.push(rail);
+        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        else live.push(rail);
       }
-      const transcript = cont.querySelector('.chat-inner');
-      if (!live.length || !transcript) continue;
-      const contR = cont.getBoundingClientRect();
-      /* The last track ends with the transcript's in-flow content, or at the
-       * pane's bottom while the transcript is shorter than the pane. Never
-       * the scroll height, which a track's own extent could feed. */
-      const end = Math.max(transcript.getBoundingClientRect().bottom,
-        contR.top + cont.clientTop + cont.clientHeight - cont.scrollTop);
-      const railedHosts = new Set(live.map((rail) => rail.parentElement));
-      const tracks = live.map((rail) => {
-        const host = rail.parentElement;
-        let nextTop = end;
-        /* The next visible card, a new round's or a railed assistant's,
-         * ends this one. Sibling hosts keep independent lanes from
-         * constraining each other. Hidden/empty rails never reserve a
-         * boundary. */
-        for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-          if (railedHosts.has(el)) {
-            nextTop = el.getBoundingClientRect().top;
-            break;
+      const transcript = live.length ? cont.querySelector('.chat-inner') : null;
+      let tracks = null;
+      if (live.length && transcript) {
+        const contR = cont.getBoundingClientRect();
+        /* The last track ends with the transcript's in-flow content, or at the
+         * pane's bottom while the transcript is shorter than the pane. Never
+         * the scroll height, which a track's own extent could feed. */
+        const end = Math.max(transcript.getBoundingClientRect().bottom,
+          contR.top + cont.clientTop + paneClientH - cont.scrollTop);
+        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Every .tctx-card inside one container shares the same padding/border
+         * tokens, so read computed insets once per container instead of per rail. */
+        let sharedInsets = null;
+        tracks = live.map((rail) => {
+          const host = rail.parentElement;
+          let nextTop = end;
+          /* The next visible card, a new round's or a railed assistant's,
+           * ends this one. Sibling hosts keep independent lanes from
+           * constraining each other. Hidden/empty rails never reserve a
+           * boundary. */
+          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
+            if (railedHosts.has(el)) {
+              nextTop = el.getBoundingClientRect().top;
+              break;
+            }
           }
-        }
-        const card = rail.querySelector(':scope > .tctx-card');
-        const style = card ? getComputedStyle(card) : null;
-        const insets = style
-          ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-            + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
-          : 0;
-        /* From the track's own top: its grid placement inside the host may
-         * start below the host's border edge, and its top never depends on
-         * the length written below. */
-        return { rail, insets,
-          length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
-      });
-      for (const { rail, length, insets } of tracks) {
+          const card = rail.querySelector(':scope > .tctx-card');
+          let insets = 0;
+          if (card) {
+            if (sharedInsets === null) {
+              const style = getComputedStyle(card);
+              sharedInsets = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+                + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+            }
+            insets = sharedInsets;
+          }
+          /* From the track's own top: its grid placement inside the host may
+           * start below the host's border edge, and its top never depends on
+           * the length written below. */
+          return { rail, insets,
+            length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
+        });
+      }
+      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+    }
+    for (const item of plan) {
+      if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
+      for (const rail of item.hidden) {
+        /* Fold mode / empty rail: drop its track so a re-granted rail
+         * never resurrects a stale length. toggle(false) leaves an absent
+         * class untouched; remove() rewrites the class attribute. */
+        _setRailTrack(rail, null);
+        rail.classList.toggle('tctx-no-space', false);
+      }
+      if (!item.tracks) continue;
+      for (const { rail, length, insets } of item.tracks) {
         _setRailTrack(rail, length);
         /* A card cannot shrink below its padding, so a shorter track would
          * paint a sliver of it over the next card. Suppress it without
@@ -23305,292 +20120,6 @@ let backgroundConversationActivity = new Map();
     _scheduleRailTracks();
   }
 })();
-/* ===== migrated source: onboarding.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   onboarding.js — first-run setup wizard.
-
-   Shown once when the server has ZERO configured API keys (fresh install),
-   or unconditionally when bootstrap redirects here with ?setup=1. It asks
-   the ONE question a new user can actually answer — "API key or
-   subscription?" — and then drives the EXISTING surfaces:
-
-     API path   → probe (Api.providers.probe) compiles a secret-free v2 draft,
-                  then Api.modelRouting.createProvider stores the draft and
-                  its one credential through the owner-scoped CAS boundary.
-     OAuth path → closes itself and hands off to Settings → 订阅登录, where
-                  the battle-tested flow (popup / manual paste / curl helper
-                  / egress line) takes over. Re-implementing any of that
-                  inside the wizard would fork a surface that already works.
-
-   ── Dismissal contract ──
-   Skipping (or completing) the wizard sets a localStorage flag so a keyless
-   server does not re-nag on every reload. ?setup=1 from bootstrap ignores
-   the flag — that redirect is an explicit setup intent.
-
-   ── e2e contract (DO NOT regress) ──
-   The overlay element MUST carry the classes `modal-overlay open`:
-   tests/conftest.py::_dismiss_onboarding_modals strips `.open` from exactly
-   that selector to keep clicks from being intercepted on keyless test
-   servers. A custom overlay class would resurrect the 12-failure class that
-   helper exists to kill.
-
-   This file is concatenated by Vite's module graph — symbols share the same
-   window scope as every other frontend/src/runtime/*.js file. No imports/exports.
-   ═══════════════════════════════════════════════════════════════════ */
-
-var _OB_DISMISS_KEY = 'tofu_onboarding_v1_done';
-
-function _obDismissed() {
-  try { return localStorage.getItem(_OB_DISMISS_KEY) === '1'; }
-  catch (e) { return false; }
-}
-
-function _obMarkDismissed() {
-  try { localStorage.setItem(_OB_DISMISS_KEY, '1'); }
-  catch (e) { /* private mode — the wizard simply reappears next load */ }
-}
-
-/* Entry point called by _maybeAutoOpenSettings. Returns true when the
- * wizard took over (so the caller skips the legacy open-Settings fallback).
- * `opts.force` (?setup=1 from bootstrap) bypasses the dismissal flag. */
-function maybeShowOnboarding(opts) {
-  opts = opts || {};
-  if (!opts.force && _obDismissed()) return false;
-  if (document.getElementById('onboardingModal')) return true;
-  _obRender('choose');
-  return true;
-}
-
-function _obClose() {
-  var m = document.getElementById('onboardingModal');
-  if (m) m.remove();
-  _obMarkDismissed();
-}
-
-function _obT(key) { return t(key); }
-
-// ══════════════════════════════════════════════════════
-//  Step renderer
-// ══════════════════════════════════════════════════════
-
-function _obRender(step, data) {
-  data = data || {};
-  var existing = document.getElementById('onboardingModal');
-  if (existing) existing.remove();
-
-  var steps = { choose: 1, api: 2, oauth: 2, apiDone: 3 };
-  var totals = { choose: 3, api: 3, oauth: 3, apiDone: 3 };
-  var body = '';
-  var footer = '';
-
-  if (step === 'choose') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.chooseTitle')) + '</p>' +
-      '<div class="ob-cards">' +
-        '<div class="ob-card" id="obCardApi" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('plug', 20) + '</div>' +
-          '<div class="ob-card-title">' + escapeHtml(_obT('onboard.apiCardTitle')) + '</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.apiCardDesc')) + '</div>' +
-        '</div>' +
-        '<div class="ob-card" id="obCardOauth" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('star', 20) + '</div>' +
-          '<div class="ob-card-title">' + escapeHtml(_obT('onboard.oauthCardTitle')) + '</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthCardDesc')) + '</div>' +
-        '</div>' +
-      '</div>';
-    footer =
-      '<button class="stg-btn-secondary" id="obSkip">' + escapeHtml(_obT('onboard.skip')) + '</button>';
-  } else if (step === 'api') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.apiTitle')) + '</p>' +
-      '<div class="stg-field">' +
-        '<label>' + escapeHtml(_obT('onboard.apiUrlLabel')) + ' <span class="stg-required">*</span></label>' +
-        '<input type="text" id="obApiUrl" placeholder="https://api.deepseek.com" autocomplete="url">' +
-        '<span class="stg-hint">' + escapeHtml(_obT('onboard.apiUrlHint')) + '</span>' +
-      '</div>' +
-      '<div class="stg-field">' +
-        '<label>' + escapeHtml(_obT('onboard.apiKeyLabel')) + ' <span class="stg-required">*</span></label>' +
-        '<input type="password" id="obApiKey" placeholder="sk-..." autocomplete="off">' +
-      '</div>' +
-      '<div id="obApiStatus" class="stg-auto-status" style="display:none"></div>';
-    footer =
-      '<button class="stg-btn-secondary" id="obBack">' + escapeHtml(_obT('onboard.back')) + '</button>' +
-      '<button class="stg-btn-primary" id="obApiGo">' + Icon('search', 13) + ' ' + escapeHtml(_obT('onboard.apiProbe')) + '</button>';
-  } else if (step === 'oauth') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.oauthTitle')) + '</p>' +
-      '<div class="ob-cards">' +
-        '<div class="ob-card" id="obCardClaude" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('brain', 20) + '</div>' +
-          '<div class="ob-card-title">Claude Pro / Max</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthClaudeDesc')) + '</div>' +
-        '</div>' +
-        '<div class="ob-card" id="obCardCodex" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('messageCircle', 20) + '</div>' +
-          '<div class="ob-card-title">ChatGPT Plus / Pro</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthCodexDesc')) + '</div>' +
-        '</div>' +
-      '</div>' +
-      '<p class="ob-note">' + escapeHtml(_obT('onboard.oauthNote')) + '</p>';
-    footer =
-      '<button class="stg-btn-secondary" id="obBack">' + escapeHtml(_obT('onboard.back')) + '</button>';
-  } else if (step === 'apiDone') {
-    body =
-      '<div class="ob-done">' +
-        '<div class="ob-done-icon">' + Icon('check', 28) + '</div>' +
-        '<div class="ob-done-title">' + escapeHtml(_obT('onboard.doneTitle')) + '</div>' +
-        '<p class="stg-modal-desc">' +
-          escapeHtml(t('onboard.doneApiDesc', { name: data.name || '', n: data.n || 0 })) +
-        '</p>' +
-      '</div>';
-    footer =
-      '<button class="stg-btn-primary" id="obStart">' + escapeHtml(_obT('onboard.doneStart')) + '</button>';
-  }
-
-  var stepLine = (steps[step] && step !== 'choose')
-    ? '<span class="ob-step-line">' + escapeHtml(t('onboard.stepOf', { a: steps[step], b: totals[step] })) + '</span>'
-    : '';
-
-  var html =
-    '<div id="onboardingModal" class="modal-overlay open">' +
-      '<div class="stg-modal ob-modal">' +
-        '<div class="stg-modal-header">' +
-          '<span class="stg-modal-title">' + Icon('rocket', 15) + ' ' + escapeHtml(_obT('onboard.title')) + '</span>' +
-          '<button class="stg-modal-close" id="obCloseX">✕</button>' +
-        '</div>' +
-        '<div class="stg-modal-body">' + stepLine + body + '</div>' +
-        (footer ? '<div class="stg-modal-footer">' + footer + '</div>' : '') +
-      '</div>' +
-    '</div>';
-
-  document.body.insertAdjacentHTML('beforeend', html);
-  _obWire(step, data);
-}
-
-function _obWire(step, data) {
-  var modal = document.getElementById('onboardingModal');
-  if (!modal) return;
-  // Overlay click = dismiss (same affordance as every other modal here).
-  modal.addEventListener('click', function(ev) {
-    if (ev.target === modal) _obClose();
-  });
-  var byId = function(id) { return document.getElementById(id); };
-  if (byId('obCloseX')) byId('obCloseX').onclick = _obClose;
-  if (byId('obSkip')) byId('obSkip').onclick = _obClose;
-  if (byId('obBack')) byId('obBack').onclick = function() { _obRender('choose'); };
-  if (byId('obCardApi')) byId('obCardApi').onclick = function() { _obRender('api'); };
-  if (byId('obCardOauth')) byId('obCardOauth').onclick = function() { _obRender('oauth'); };
-  if (byId('obCardClaude')) byId('obCardClaude').onclick = function() { _obStartOAuth('claude'); };
-  if (byId('obCardCodex')) byId('obCardCodex').onclick = function() { _obStartOAuth('codex'); };
-  if (byId('obApiGo')) byId('obApiGo').onclick = _obApiSubmit;
-  if (byId('obStart')) byId('obStart').onclick = _obClose;
-  if (step === 'api') {
-    setTimeout(function() {
-      var u = document.getElementById('obApiUrl');
-      if (u) u.focus();
-    }, 100);
-  }
-}
-
-// ══════════════════════════════════════════════════════
-//  API path — probe, then create one owner-scoped ProviderAccess
-// ══════════════════════════════════════════════════════
-
-function _obApiStatus(type, msg) {
-  var div = document.getElementById('obApiStatus');
-  if (!div) return;
-  div.style.display = 'block';
-  div.className = 'stg-auto-status stg-auto-' + type;
-  div.textContent = msg;
-}
-
-async function _obApiSubmit() {
-  var urlEl = document.getElementById('obApiUrl');
-  var keyEl = document.getElementById('obApiKey');
-  var goBtn = document.getElementById('obApiGo');
-  var baseUrl = ((urlEl && urlEl.value) || '').trim();
-  var apiKey = ((keyEl && keyEl.value) || '').trim();
-
-  if (!baseUrl || !apiKey) {
-    _obApiStatus('error', _obT('onboard.apiFillBoth'));
-    return;
-  }
-  if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
-    baseUrl = 'https://' + baseUrl;
-    urlEl.value = baseUrl;
-  }
-
-  if (goBtn) { goBtn.disabled = true; goBtn.textContent = _obT('onboard.apiProbing'); }
-  _obApiStatus('loading', _obT('onboard.apiProbing'));
-
-  try {
-    var data = await Api.providers.probe(baseUrl, apiKey, '');
-    if (!data || !data.ok) {
-      _obApiStatus('error', t('onboard.apiProbeFailed', { msg: (data && data.error) || 'network' }));
-      return;
-    }
-
-    var bundle = data.provider_bundle;
-    var credentialId = data.credential_id;
-    if (!bundle || !credentialId || !bundle.provider) {
-      _obApiStatus('error', t('onboard.apiProbeFailed', { msg: 'invalid provider draft' }));
-      return;
-    }
-    bundle = JSON.parse(JSON.stringify(bundle));
-    bundle.credential_secrets = {};
-    bundle.credential_secrets[credentialId] = apiKey;
-
-    var authority = await Api.modelRouting.get();
-    var revision = Number(authority && authority.revision);
-    if (!Number.isInteger(revision) || revision < 0) {
-      _obApiStatus('error', t('onboard.apiSaveFailed', { msg: 'routing authority unavailable' }));
-      return;
-    }
-    var created = await Api.modelRouting.createProvider(bundle, revision);
-    if (!created || !created.ok) {
-      _obApiStatus('error', t('onboard.apiSaveFailed', { msg: (created && created.error) || 'unknown' }));
-      return;
-    }
-
-    // Refresh the toolbar model dropdown so the new models are selectable
-    // the moment the wizard closes.
-    if (typeof _loadServerConfigAndPopulate === 'function') {
-      _loadServerConfigAndPopulate();
-    }
-    _obRender('apiDone', {
-      name: bundle.provider.name,
-      n: Number(data.model_count || (bundle.offerings || []).length),
-    });
-  } catch (e) {
-    _obApiStatus('error', t('onboard.apiProbeFailed', { msg: e.message }));
-  } finally {
-    if (goBtn) { goBtn.disabled = false; goBtn.textContent = _obT('onboard.apiProbe'); }
-  }
-}
-
-// ══════════════════════════════════════════════════════
-//  OAuth path — hand off to the existing Settings → 订阅登录 surface
-// ══════════════════════════════════════════════════════
-
-function _obStartOAuth(provider) {
-  _obClose();
-  if (typeof runtimeScope.openSettings !== 'function') return;
-  runtimeScope.openSettings();
-  if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('oauth');
-  /* Auto-kick the login so the wizard's one click is the ONLY click before
-   * the provider's own auth page. _oauthLogin drives the full existing flow
-   * (popup + manual paste + curl helper), and the card's egress line keeps
-   * explaining WHY a login cannot reach the provider when egress is down. */
-  if (typeof runtimeScope._oauthLogin === 'function') runtimeScope._oauthLogin(provider);
-}
-
-if (typeof window !== 'undefined') {
-  runtimeScope.maybeShowOnboarding = maybeShowOnboarding;
-  runtimeScope._obClose = _obClose;
-  runtimeScope._obRender = _obRender;
-  runtimeScope._obApiSubmit = _obApiSubmit;
-  runtimeScope._obStartOAuth = _obStartOAuth;
-}
 /* ===== migrated source: mobile_panels.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    mobile_panels.js — make desktop-anchored popovers usable on phones.
@@ -25461,6 +21990,14 @@ async function resolveWriteApproval(approvalId, approved) {
   }
 }
 
+async function rejectAndDisableTool(approvalId, toolName) {
+  const cleanTool = String(toolName || '').trim();
+  await resolveWriteApproval(approvalId, false);
+  if (cleanTool && typeof runtimeScope.setConversationToolDisabled === 'function') {
+    runtimeScope.setConversationToolDisabled(cleanTool, true);
+  }
+}
+
 // ══════════════════════════════════════════════════════
 //  Interactive Stdin — subprocess waiting for keyboard input
 // ══════════════════════════════════════════════════════
@@ -25630,445 +22167,6 @@ async function confirmApplyCode() {
     btn.textContent = "Write File";
   }
 }
-/* ===== migrated source: ui/finish_info_rich.js ===== */
-/* ui/finish_info_rich.js — DEFERRED cost-popover family (Epic-E
- *  sub-8, split out of ui/finish_info.js 2026-08-01).
- *
- * _buildCostPopover (19KB per-round cost/cache-break breakdown) + the
- * popover interaction cluster (_toggleCostPopover / _hideCostPopover /
- * outside-click / scroll-dismiss). The finish bar used to embed the
- * fully-built popover HTML into every painted message; now
- * renderFinishInfo (core) stashes the build ctx in _costCtxByTurnId and
- * the popover builds on FIRST open after the feature bridge prepares this
- * lazy ESM domain → _toggleCostPopover builds + shows. The cache-break
- * phrase family (_CACHE_CAUSE_PHRASES / _translateCacheCause /
- * _cacheBreakReason / _cacheBreakState / _cacheBreakCulprits / _CP_*_SVG)
- * STAYS in core (the collapsed bar's warn tooltip renders at paint).
- */
-
-function _buildCostPopover(ctx) {
-  const { rounds, numRounds, u, thk, mid, pid, taskId, toolRounds } = ctx;
-  const costInfo = ctx.costInfo || {};
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : (n || 0).toString());
-  const tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-  const fCny = (v) => typeof v !== 'number' || !Number.isFinite(v)
-    ? t('finishInfo.pendingValue')
-    : (v >= 0.01 ? "¥" + v.toFixed(3) : v > 0 ? "¥" + v.toFixed(4) : "¥0");
-  const _dbg = (typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode);
-
-  let html = '';
-
-  // ── Per-round breakdown table ──
-  if (numRounds > 0) {
-    const _mainCalls = rounds.filter((rd) => rd?.kind !== 'compaction').length;
-    const _compactionCalls = rounds.filter((rd) => rd?.kind === 'compaction').length;
-    const _titleKey = _compactionCalls
-      ? 'finishInfo.apiCallsWithCompactionTitle' : 'finishInfo.apiRoundsTitle';
-    html += `<div class="cp-section-title">${escapeHtml(t(_titleKey, {
-      n: numRounds, main: _mainCalls, compaction: _compactionCalls,
-    }))}</div>`;
-    html += `<div class="cp-rounds">`;
-    // Per-round tool names. The backend stamps `rd.toolCalls` (authoritative,
-    //   exactly the tool_calls the model emitted), but it's absent on every
-    //   message persisted before that stamp shipped. Derive a fallback from
-    //   the message's toolRounds[] — each carries toolName + llmRound (0-based),
-    //   and a displayed round with numeric `round` (1-based) maps as
-    //   round === llmRound + 1. This makes the activity line work for EVERY
-    //   message (old + new) with zero backend round-trip.
-    const _toolsByLlmRound = {};
-    // Per-llmRound tool RESULT token metadata — drives the "工具结果流入" line.
-    // Each entry: {name, tokens}. tokens come from toolRounds[].toolTokens
-    // (the same local count the ptool panel badge shows), 0 when absent.
-    const _toolMetaByLlmRound = {};
-    for (const tr of (Array.isArray(toolRounds) ? toolRounds : [])) {
-      if (!tr || typeof tr !== 'object') continue;
-      const _lr = tr.llmRound;
-      const _nm = tr.toolName || tr.name;
-      if (typeof _lr !== 'number' || !_nm) continue;
-      (_toolsByLlmRound[_lr] = _toolsByLlmRound[_lr] || []).push(_nm);
-      (_toolMetaByLlmRound[_lr] = _toolMetaByLlmRound[_lr] || [])
-        .push({ name: _nm, tokens: (typeof tr.toolTokens === 'number' ? tr.toolTokens : 0) });
-    }
-    const _roundToolNames = rounds.map((rd) => {
-      if (Array.isArray(rd.toolCalls) && rd.toolCalls.length) return rd.toolCalls;
-      const _rnum = rd.round;
-      if (typeof _rnum === 'number' && _toolsByLlmRound[_rnum - 1]) {
-        return _toolsByLlmRound[_rnum - 1];
-      }
-      return [];
-    });
-    // Parallel to _roundToolNames, but with per-tool RESULT token sizes (the
-    // same numbers the ptool panel badges show). A round whose apiRound `round`
-    // is R maps to llmRound R-1, so display-round index i (round R=i+1) carries
-    // the tools tagged llmRound i. Used to render the concrete inflow line —
-    // these results flow into the NEXT round's context/write.
-    const _roundToolMeta = rounds.map((rd) => {
-      const _rnum = rd.round;
-      if (typeof _rnum === 'number' && _toolMetaByLlmRound[_rnum - 1]) {
-        return _toolMetaByLlmRound[_rnum - 1];
-      }
-      return [];
-    });
-    // Format a tool-meta list as "name S、name S（计 T）" with token sizes.
-    const _fmtToolMeta = (meta) => {
-      let _sum = 0;
-      const _parts = meta.map((m) => {
-        _sum += (m.tokens || 0);
-        return m.tokens ? `${m.name} ${fmt(m.tokens)}` : m.name;
-      });
-      const _body = _parts.join(t('finishInfo.listSepDot'));
-      return _sum > 0 ? `${_body}${t('finishInfo.metaSum', { v: fmt(_sum) })}` : _body;
-    };
-    let _compactionCallIndex = 0;
-    rounds.forEach((rd, i) => {
-      const ru = rd.usage || {};
-      const rdCost = rd.cost || calcCostCny(ru, mid, rd.provider_id || rd.providerId || pid);
-      const tokens = normalizeTokenUsage(ru, rdCost);
-      const ri = tokens.totalInputTokens;
-      const rUncached = tokens.inputTokens;
-      const ro = tokens.outputTokens;
-      const rt = tokens.thinkingTokens;
-      const rcw = tokens.cacheWriteTokens;
-      const rcr = tokens.cacheReadTokens;
-      // Honest cost label. calcCostCny returns null for BOTH "genuinely no
-      // charge" AND "couldn't obtain the server number" (fetch pending or
-      // failed). Only print ¥0 in the FIRST case — when the round consumed no
-      // billable tokens at all. If the round DID consume tokens but we have no
-      // server cost yet, show "…" (待计算), never a fabricated ¥0 for a round
-      // that cost money. The only source of truth is the backend.
-      let rdCnyStr;
-      if (rdCost) {
-        rdCnyStr = fCny(rdCost.costCny);
-      } else {
-        const knownZero = ri === 0 && ro === 0
-          && !(rt > 0 || rcw > 0 || rcr > 0);
-        rdCnyStr = knownZero ? "¥0" : t('finishInfo.pendingValue');
-      }
-      let rdLabel;
-      if (rd.kind === 'compaction') {
-        _compactionCallIndex += 1;
-        rdLabel = t('finishInfo.compactionCallLabel', {
-          n: _compactionCallIndex,
-        });
-      } else {
-        rdLabel = t("toolPanel.roundTag", { n: i + 1 - _compactionCallIndex });
-      }
-      if (rd.tag && rd.tag.includes("FALLBACK")) rdLabel += t('finishInfo.fallbackSuffix');
-      // API key that served this round (from dispatch metadata).
-      const _disp = ru._dispatch || {};
-      const _keyTail = _disp.key_tail;
-      const _keyStr = _keyTail ? ('••' + _keyTail) : (_disp.key || '');
-      const _model = _disp.model || rd.model || '';
-      // Cache-break reason stamped by the backend onto this round.
-      const cbReason = _cacheBreakReason(rd.cacheBreak);
-      // New structured reasons carry evidence, not provider causality.
-      // Keep legacy verdict/changed-field presentation for persisted rows.
-      const cbState = _cacheBreakState(rd.cacheBreak);
-      const cbCulprits = _cacheBreakCulprits(rd.cacheBreak);
-
-      html += `<div class="cp-round">`;
-      html += `<div class="cp-round-head">`;
-      html += `<span class="cp-round-label">${escapeHtml(rdLabel)}</span>`;
-      html += `<span class="cp-round-cost">${escapeHtml(rdCnyStr)}</span>`;
-      html += `</div>`;
-      html += `<div class="cp-round-tokens">`;
-      html += `<span>${escapeHtml(t('finishInfo.inputSplit', {
-        total: tokenText(ri), uncached: tokenText(rUncached),
-        cache: tokenText(rcr), output: tokenText(ro),
-      }))}</span>`;
-      if (rt > 0) html += `<span class="cp-think">${Icon('brain', 11)}${escapeHtml(fmt(rt))}</span>`;
-      if (rcr > 0) html += `<span class="cp-hit">cache ${escapeHtml(fmt(rcr))}</span>`;
-      if (rcw > 0) html += `<span class="cp-write">write ${escapeHtml(fmt(rcw))}</span>`;
-      html += `</div>`;
-
-      const _admission = rd.promptAdmission;
-      if (_admission && Number(_admission.totalTokens) > 0) {
-        const _admissionKey = _admission.action === 'compact_then_admit'
-          ? 'finishInfo.promptAdmissionCompacted'
-          : 'finishInfo.promptAdmissionAdmitted';
-        html += `<div class="cp-round-meta"><span>${escapeHtml(t(_admissionKey, {
-          total: fmt(Number(_admission.totalTokens) || 0),
-          messages: fmt(Number(_admission.messageTokens) || 0),
-          tools: fmt(Number(_admission.toolSchemaTokens) || 0),
-          target: fmt(Number(_admission.targetTokens) || 0),
-        }))}</span></div>`;
-      }
-      // Inflow line: the tool RESULTS that flowed INTO this round's
-      //   context (= the PREVIOUS round's tool calls, fed back). This is ONE
-      //   component of this round's `write` — NOT the whole thing. The write
-      //   also covers the previous round's assistant turn (reasoning text +
-      //   the serialized tool_call argument blocks) plus per-message JSON/role
-      //   envelope overhead. We reconcile EXPLICITLY against `rcw` so the two
-      //   numbers visibly add up instead of looking contradictory: the seam is
-      //   end-to-end traceable: ptool badge → 工具结果 → +其余 = this round's write.
-      const _inflowMeta = i > 0 ? (_roundToolMeta[i - 1] || []) : [];
-      // Backend writeBreakdown allocates provider-reported write among
-      // estimated components. Its sum is reconciled, NOT provider-measured
-      // attribution. Local tokenizer tool sizes remain tooltip context only.
-      const _wb = rd.writeBreakdown;
-      let _wbShown = false;
-      if (_wb && _wb.write > 0) {
-        const _terms = [];
-        if (_wb.prevOutput > 0)   _terms.push(t('finishInfo.wbPrevOutput', { v: fmt(_wb.prevOutput) }));
-        if (_wb.toolResults > 0) {
-          // Make the offset-by-one explicit ON THE ROW (not buried in the
-          // tooltip): the tool RESULTS in round (i+1)'s write came from the
-          // PREVIOUS round's tool batch, which the tool panel labels 第i轮.
-          // Round display index i maps to llmRound i; its inflow is llmRound
-          // i-1 = tool batch label i. Annotating the batch number lets a
-          // reader cross-check the two panels directly instead of inferring
-          // the offset (the "第3轮 vs 批次3 never matches" confusion).
-          let _tr = t('finishInfo.wbToolResults', { v: fmt(_wb.toolResults) });
-          if (i > 0) _tr += t('finishInfo.wbBatchRef', { n: i });
-          _terms.push(_tr);
-        }
-        if (_wb.contextWrite > 0) _terms.push(t('finishInfo.wbContextWrite', { v: fmt(_wb.contextWrite) }));
-        if (_wb.recacheBody > 0)  _terms.push(t('finishInfo.wbRecacheBody', { v: fmt(_wb.recacheBody) }));
-        if (_wb.envelope > 0)     _terms.push(t('finishInfo.wbEnvelope', { v: fmt(_wb.envelope) }));
-        if (_terms.length) {
-          let _tip = t('finishInfo.wbTipHead', { v: fmt(_wb.write) });
-          if (_wb.prevOutput > 0)  _tip += t('finishInfo.wbTipPrevOutput', { v: fmt(_wb.prevOutput) });
-          if (_wb.toolResults > 0) {
-            _tip += t('finishInfo.wbTipToolResults', { v: fmt(_wb.toolResults) });
-            if (_inflowMeta.length) _tip += t('finishInfo.wbTipToolResultsDetail', { detail: _fmtToolMeta(_inflowMeta) });
-          }
-          if (_wb.contextWrite > 0) _tip += t('finishInfo.wbTipContextWrite', { v: fmt(_wb.contextWrite) });
-          if (_wb.recacheBody > 0) {
-            _tip += t('finishInfo.wbTipRecacheBody', { v: fmt(_wb.recacheBody) });
-            if (_wb.readDrop > 0) _tip += t('finishInfo.wbTipReadDrop', { v: fmt(_wb.readDrop) });
-            if (cbReason) _tip += t('finishInfo.wbTipSeeBreak');
-          }
-          if (_wb.envelope > 0)    _tip += t('finishInfo.wbTipEnvelope', { v: fmt(_wb.envelope) });
-          if (_wb.capped) _tip += t('finishInfo.wbTipCapped');
-          // An exact sum does not measure the allocation. Treat legacy
-          // breakdowns without allocation:'estimated' as estimates too.
-          const _sumLabel = t('finishInfo.wbSumApprox', {
-            v: fmt(_wb.write), terms: escapeHtml(_terms.join(' + ')),
-          });
-          html += `<div class="cp-round-act cp-round-inflow" title="${escapeHtml(_tip)}">${_sumLabel}</div>`;
-          _wbShown = true;
-        }
-        // Show estimated recache allocation even without a cacheBreak banner.
-        // Keep it distinct from the provider-reported read drop: an exact
-        // allocation sum cannot prove repeated billing or its cause. The
-        // existing diagnostic line below avoids duplicating this disclosure.
-        if (_wb.recacheBody > 0 && !cbReason) {
-          const _wasteTip = t('finishInfo.wbWasteTip', {
-            v: fmt(_wb.recacheBody), drop: fmt(_wb.readDrop || 0) });
-          html += `<div class="cp-round-waste" title="${escapeHtml(_wasteTip)}">${escapeHtml(t('finishInfo.wbWasteLabel', { v: fmt(_wb.recacheBody), drop: fmt(_wb.readDrop || 0) }))}</div>`;
-        }
-      }
-      if (!_wbShown && _inflowMeta.length) {
-        // Legacy fallback (rounds persisted before writeBreakdown shipped):
-        // just name the previous round's tool results that flowed in. No `=`,
-        // no fake equation — these local counts don't equal write.
-        const _inflowStr = _fmtToolMeta(_inflowMeta);
-        const _tip = t('finishInfo.inflowTip', { n: _inflowMeta.length });
-        html += `<div class="cp-round-act cp-round-inflow" title="${escapeHtml(_tip)}">${escapeHtml(t('finishInfo.inflowLabel', { detail: _inflowStr }))}</div>`;
-      }
-      // Activity line: what the model DID this round (the tool calls it
-      //   emitted). This is the causal driver of the NEXT round's `write`.
-      const _tcNames = _roundToolNames[i] || [];
-      if (_tcNames.length) {
-        const _counts = {};
-        for (const n of _tcNames) _counts[n] = (_counts[n] || 0) + 1;
-        const _actStr = Object.keys(_counts)
-          .map(n => _counts[n] > 1 ? `${n}×${_counts[n]}` : n).join(t('finishInfo.listSepDot'));
-        html += `<div class="cp-round-act" title="${escapeHtml(t('finishInfo.actTip', { n: _tcNames.length }))}">${escapeHtml(t('finishInfo.actLabel', { n: _tcNames.length, tools: _actStr }))}</div>`;
-      } else if (i === rounds.length - 1) {
-        // Last round with no tool calls = the model's final text answer.
-        // Tag it so a user doesn't wonder why the round count (API rounds)
-        // exceeds the tool-batch count in the ptool panel.
-        html += `<div class="cp-round-act cp-round-final" title="${escapeHtml(t('finishInfo.finalTip'))}">${escapeHtml(t('finishInfo.finalLabel'))}</div>`;
-      }
-      // Explain a write that's much larger than this round's own output:
-      //   the `write` is NOT what the model generated — it's the PREVIOUS
-      //   round's output + the tool RESULTS that came back, newly cached.
-      //   Only annotate when the gap is real (write ≫ output) to avoid noise.
-      const _prev = i > 0 ? rounds[i - 1] : null;
-      const _prevTcs = i > 0 ? (_roundToolNames[i - 1] || []).length : 0;
-      // Suppress the "healthy warming write" note when this round is flagged
-      // as a real cache miss (cbReason) OR the authoritative writeBreakdown
-      // equation was already shown (_wbShown). The legacy heuristic note used
-      // to fire redundantly ON TOP of the exact breakdown — worse, on a turn's
-      // round-1 it claimed "上一轮产出 + 工具结果" for a round that has no
-      // previous output, directly contradicting the equation above it. The
-      // breakdown row is authoritative; only fall back to the heuristic note
-      // when NO breakdown was rendered (legacy rounds persisted before it).
-      if (!cbReason && !_wbShown && !_inflowMeta.length && rcw > 2000 && rcw > ro * 2 && (_prev || _prevTcs)) {
-        const _why = _prevTcs
-          ? t('finishInfo.writeNoteTipTools', { v: fmt(rcw), n: _prevTcs })
-          : t('finishInfo.writeNoteTipPlain', { v: fmt(rcw) });
-        html += `<div class="cp-round-note" title="${escapeHtml(_why)}">${escapeHtml(t('finishInfo.writeNoteLabel'))}</div>`;
-      }
-      // Meta line: key + (debug) trace.
-      const metaBits = [];
-      if (_keyStr) metaBits.push(`<span class="cp-key" title="${escapeHtml('Key: ' + _keyStr + (_model ? '  ·  Model: ' + _model : ''))}">${_CP_KEY_SVG}${escapeHtml(_keyStr)}</span>`);
-      if (_dbg && ru.trace_id) metaBits.push(`<span class="cp-trace">${escapeHtml(ru.trace_id.slice(0, 8))}</span>`);
-      if (metaBits.length) html += `<div class="cp-round-meta">${metaBits.join('')}</div>`;
-      if (cbReason) {
-        // State-tagged line: green-ish 'proven server' (not our fault),
-        // amber 'unproven' (unknown), red 'culprit' (our fault, actionable).
-        const _stCls = cbState ? ` cp-break-${cbState}` : '';
-        const _stLabel = cbState ? `<span class="cp-break-badge cp-break-badge-${cbState}">${t('finishInfo.cbState.' + cbState)}</span>` : '';
-        // The reason prose MUST be wrapped in its own span: as a bare text
-        // node it becomes an anonymous flex item whose CJK min-content is ONE
-        // character, so a long state badge (e.g. 'upstream') squeezes it to a
-        // 1-char-per-line column (2026-07-24 overflow bug).
-        html += `<div class="cp-round-break${_stCls}">${_CP_WARN_SVG}${_stLabel}<span class="cp-break-text">${t('finishInfo.cacheBreakLabel', { reason: cbReason })}</span></div>`;
-        // The named culprit — WHICH message(s) broke cache — surfaced on its
-        // own line so the user can act on it, not hunt error.log.
-        if (cbCulprits) {
-          html += `<div class="cp-break-culprit">${t('finishInfo.cbCulpritLabel', { culprits: escapeHtml(cbCulprits) })}</div>`;
-        }
-      }
-      html += `</div>`;
-    });
-    html += `</div>`;
-    // Legend — explains the cache/write/→ semantics so a user isn't
-    //   puzzled why "531 output" becomes "1.5k write" next round.
-    html += `<div class="cp-legend">`
-      + `<span class="cp-legend-item">${t('finishInfo.legendXY')}</span>`
-      + `<span class="cp-legend-item">${t('finishInfo.legendCache')}</span>`
-      + `<span class="cp-legend-item">${t('finishInfo.legendWrite')}</span>`
-      + `</div>`;
-  }
-
-  // ── Aggregate cost rows ──
-  html += `<div class="cp-totals">`;
-  const aggregate = normalizeTokenUsage(u, costInfo);
-  const row = (label, val, cls) =>
-    `<div class="cp-row${cls ? ' ' + cls : ''}"><span class="cp-row-label">${label}</span><span class="cp-row-val">${escapeHtml(val)}</span></div>`;
-  html += row(t('finishInfo.totalInput'), tokenText(aggregate.totalInputTokens));
-  html += row('Input', `${tokenText(aggregate.inputTokens)} → ${fCny(costInfo.inputCostCny)}`);
-  if (aggregate.cacheWriteTokens > 0) html += row('Cache write', `${tokenText(aggregate.cacheWriteTokens)} → ${fCny(costInfo.cacheWriteCostCny)}`);
-  if (aggregate.cacheReadTokens > 0) html += row('Cache read', `${tokenText(aggregate.cacheReadTokens)} → ${fCny(costInfo.cacheReadCostCny)}`);
-  html += row('Output', `${tokenText(aggregate.outputTokens)} → ${fCny(costInfo.outputCostCny)}`);
-  if (thk > 0) html += row('Thinking', `${fmt(thk)} ${t('finishInfo.thinkingInOutput')}`, 'cp-row-sub');
-  if (costInfo.cacheSavingsCny > 0) html += row(t('finishInfo.cacheSavings'), fCny(costInfo.cacheSavingsCny), 'cp-row-save');
-  html += `</div>`;
-
-  // ── Total ──
-  html += `<div class="cp-total-row"><span>Total</span><span class="cp-total-val">${escapeHtml(fCny(costInfo.costCny))}</span></div>`;
-
-  // ── Task ID (the whole user→assistant turn, across ALL tool rounds) ──
-  //   Always shown (not debug-gated): this is the single id the user quotes
-  //   back to us so we can grep the matching '[Task:<id>]' lines in app.log
-  //   for root-cause analysis. Click to copy.
-  if (taskId) {
-    const _tidSafe = String(taskId).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    html += `<div class="cp-taskid-row" title="${escapeHtml(t('finishInfo.taskIdTip', { id: taskId }))}" data-tofu-action="event.stopPropagation();_safeClipboardWrite('${_tidSafe}');this.classList.add('cp-copied')">Task ID: <span class="cp-taskid-val">${escapeHtml(taskId)}</span></div>`;
-  }
-
-  // ── Trace ids (debug only) ──
-  if (_dbg) {
-    const traceIds = rounds.map(rd => (rd.usage || {}).trace_id).filter(Boolean);
-    const lastTrace = traceIds.length ? traceIds[traceIds.length - 1] : (u.trace_id || '');
-    if (lastTrace) {
-      html += `<div class="cp-trace-row" title="${escapeHtml(traceIds.join('\n') || lastTrace)}">TraceId: ${escapeHtml(lastTrace)}</div>`;
-    }
-  }
-
-  return html;
-}
-
-// One floating popover element, reused across cost tags.
-let _costPopoverEl = null;
-
-function _hideCostPopover() {
-  if (_costPopoverEl) { _costPopoverEl.remove(); _costPopoverEl = null; }
-  document.removeEventListener('click', _costPopoverOutside, true);
-  window.removeEventListener('scroll', _costPopoverScroll, true);
-  window.removeEventListener('resize', _hideCostPopover, true);
-}
-
-function _costPopoverOutside(e) {
-  if (_costPopoverEl && !_costPopoverEl.contains(e.target) && !e.target.closest('.cost-tag-detail')) {
-    _hideCostPopover();
-  }
-}
-
-// Scroll-dismiss handler. Registered with capture:true so it fires for
-// ANY scroll on the page — but a scroll INSIDE the popover (its own
-// .cp-rounds / body overflow) must NOT close it, else the panel can never
-// be scrolled. Ignore scrolls whose target is within the popover.
-function _costPopoverScroll(e) {
-  if (_costPopoverEl && _costPopoverEl.contains(e.target)) return;
-  _hideCostPopover();
-}
-
-/** Toggle the floating cost popover anchored to the clicked cost tag. */
-function _toggleCostPopover(ev, tagEl) {
-  ev.stopPropagation();
-  const wasOpen = _costPopoverEl && _costPopoverEl._anchor === tagEl;
-  _hideCostPopover();
-  if (wasOpen) return;
-
-  const data = tagEl.querySelector('.cost-popover-data');
-  if (!data) return;
-  /* Lazy build (Epic-E sub-8): the core bar no longer embeds pre-built
-   * popover HTML — renderFinishInfo stashes the build ctx in the
-   * _costCtxByTurnId Map and this module (deferred) builds on FIRST
-   * open. Embedded content (a mixed-shape bundle where core still
-   * embeds) wins when present. */
-  if (!data.innerHTML.trim()) {
-    const _turnId = tagEl.closest('[data-turn-id]')?.dataset?.turnId || '';
-    const _ctx = _turnId && (typeof _costCtxByTurnId !== 'undefined')
-      ? _costCtxByTurnId.get(_turnId) : null;
-    if (_ctx) data.innerHTML = _buildCostPopover(_ctx);
-  }
-  if (!data.innerHTML.trim()) return;
-
-  const pop = document.createElement('div');
-  pop.className = 'cost-popover';
-  pop._anchor = tagEl;
-  pop.innerHTML = data.innerHTML;
-  pop.style.position = 'fixed';
-  pop.style.top = '-9999px';
-  pop.style.left = '-9999px';
-  document.body.appendChild(pop);
-
-  const M = 8;                       // viewport margin
-  const GAP = 8;                     // gap between tag and popover
-  const vh = window.innerHeight;
-  const r = tagEl.getBoundingClientRect();
-  const pw = pop.offsetWidth || 320;
-  let ph = pop.offsetHeight || 200;
-
-  // Horizontal: align left edge to the tag, clamp into the viewport.
-  let left = Math.round(r.left);
-  const maxLeft = window.innerWidth - pw - M;
-  if (left > maxLeft) left = Math.max(M, maxLeft);
-  if (left < M) left = M;
-
-  // Vertical: pick the side (above / below) with more room, then cap the
-  // popover's max-height to the available space so a tall breakdown gets an
-  // internal scrollbar instead of overflowing off-screen.
-  const spaceAbove = r.top - GAP - M;
-  const spaceBelow = vh - r.bottom - GAP - M;
-  let top;
-  if (ph <= spaceAbove) {
-    top = Math.round(r.top - ph - GAP);          // fits above
-  } else if (ph <= spaceBelow) {
-    top = Math.round(r.bottom + GAP);            // fits below
-  } else if (spaceAbove >= spaceBelow) {
-    pop.style.maxHeight = `${Math.max(120, Math.floor(spaceAbove))}px`;
-    ph = pop.offsetHeight;
-    top = Math.round(Math.max(M, r.top - ph - GAP));
-  } else {
-    pop.style.maxHeight = `${Math.max(120, Math.floor(spaceBelow))}px`;
-    top = Math.round(r.bottom + GAP);
-  }
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
-  _costPopoverEl = pop;
-
-  setTimeout(() => {
-    document.addEventListener('click', _costPopoverOutside, true);
-    window.addEventListener('scroll', _costPopoverScroll, true);
-    window.addEventListener('resize', _hideCostPopover, true);
-  }, 0);
-}
 // Install the generated typed endpoint catalogue only after the retained Api
 // facade has created its stable `orchestrations` placeholder. The lightweight
 // saved-Flow catalogue remains available without loading Studio or Task Mode.
@@ -26131,9 +22229,6 @@ const runtimeActions = Object.freeze({
   _timerPollToggle,
   _timerWatcherToggle,
   _toggleConvGroup,
-  _toggleCostPopover,
-  aiCompressLog,
-  applyLogClean,
   cancelAutopilotMarker,
   clearProject,
   closeApplyModal,
@@ -26148,15 +22243,14 @@ const runtimeActions = Object.freeze({
   handleAgentModeMenuTriggerKey,
   handleFileUpload,
   handleKeyDown,
-  hideLogCleanBanner,
   loadConversation,
   newChat,
   openApplyModal,
   openOrchestrationFromAgentMode,
   openVideoUrl,
-  previewLogClean,
   previewPendingImage,
   previewPendingPdfText,
+  rejectAndDisableTool,
   removeImage,
   removePdfText,
   removeVideo,
@@ -26178,6 +22272,7 @@ const runtimeActions = Object.freeze({
   toggleAutoTranslate,
   toggleChatModeMenu,
   toggleCodeBlock,
+  toggleConversationToolDisabled,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,
@@ -26202,7 +22297,9 @@ const ImageGenerationComposerState = Object.freeze({
   },
   get conversations() { return conversations; },
   get pendingImages() { return pendingImages; },
-  set pendingImages(value) { if (Array.isArray(value)) pendingImages = value; },
+  set pendingImages(value) {
+    if (Array.isArray(value)) pendingImages.splice(0, pendingImages.length, ...value);
+  },
   get imageGenMode() { return imageGenMode; },
   get planMode() { return planMode; },
   get delegateMode() { return delegateMode; },
@@ -26307,10 +22404,18 @@ Object.assign(runtimeScope, {
   _applyImageGenUI,
   _applyMemoryUI,
   _buildConvSettings,
+  _cacheBreakCulprits,
+  _cacheBreakReason,
+  _cacheBreakState,
+  _costCtxByTurnId,
+  _CP_KEY_SVG,
+  _CP_WARN_SVG,
   _scheduleReflow,
   _waitForImageProcessing,
   brandLogoImgAttrs,
+  calcCostCny,
   captureActiveConversationSettings,
+  composerTranslationStatus,
   config,
   buildTurnNav,
   debugLog,
@@ -26330,11 +22435,19 @@ Object.assign(runtimeScope, {
   loadCompactionHistory,
   newChat,
   normalizeErrorEnvelope,
+  normalizeTokenUsage,
   onProjectAttached,
   onProjectCleared,
+  openImagePreview,
+  openTextPreview,
+  pendingImages,
+  pendingPdfTexts,
+  pendingVideos,
   prefersReducedMotion,
+  pushOnReconnect,
   pushSubscribe,
   pushUnsubscribe,
+  TRANSLATION_CLAIMS,
   reconcileConversationCatalogMetadata,
   refreshInputSendHint,
   resolveOrchestrationApiClient,

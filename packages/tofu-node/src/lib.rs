@@ -3,17 +3,21 @@
 //! ("Nodes and pairing", "Device routing and permissions") and
 //! packages/tofu-node/README.md.
 
+pub mod autostart;
+pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod contract;
 pub mod host_identity;
 pub mod http;
+pub mod inventory;
 pub mod journal;
 pub mod links;
 pub mod log;
 pub mod pairing;
 pub mod permissions;
 pub mod poll;
+pub mod post_install;
 pub mod relay;
 pub mod runtime;
 pub mod tray;

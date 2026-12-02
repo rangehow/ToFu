@@ -316,6 +316,56 @@ def _system_facts(value):
     return facts
 
 
+def _merge_manifest_frame(agent_id: str, meta: dict, prev: dict, now: float) -> tuple[dict | None, bool]:
+    """Validate/apply optional Resource Fabric 2.0 manifest or delta via Rust authority.
+
+    Never infers features for legacy nodes, never trusts secret-bearing manifests,
+    and returns ``(manifest, resync_required)``.
+    """
+    raw_manifest = meta.get('manifest')
+    raw_delta = meta.get('manifest_delta')
+    prev_manifest = prev.get('manifest')
+    if raw_manifest is None and raw_delta is None:
+        return prev_manifest, False
+    from lib.desktop import fabric
+    if not fabric.available():
+        return prev_manifest, False
+    if isinstance(raw_manifest, dict):
+        try:
+            validated = fabric.apply_manifest(raw_manifest)
+            if (validated.get('node') or {}).get('id') == agent_id:
+                return validated, False
+        except fabric.FabricError as exc:
+            logger.warning('[Desktop] rejected manifest from %s: %s', agent_id[:8], exc)
+            return prev_manifest, False
+    if isinstance(raw_delta, dict):
+        if not isinstance(prev_manifest, dict):
+            return None, True
+        try:
+            outcome = fabric.apply_delta(prev_manifest, raw_delta, now=now)
+            if outcome.get('status') == 'applied':
+                return outcome.get('manifest'), False
+            return prev_manifest, True
+        except fabric.FabricError as exc:
+            logger.warning('[Desktop] rejected manifest delta from %s: %s', agent_id[:8], exc)
+            return prev_manifest, True
+    return prev_manifest, False
+
+
+def _sanitize_protocol_features(value) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key in (
+        'resource_manifest', 'inventory_delta', 'network_observation',
+        'workspace_binding', 'service_export', 'execution_receipt',
+    ):
+        raw = value.get(key)
+        if type(raw) is int and raw >= 0:
+            out[key] = raw
+    return out
+
+
 def register_agent(agent_id, meta=None, user_id='', key_id='') -> dict | None:
     """Upsert a v2 agent in the registry and heartbeat it.
 
@@ -334,6 +384,10 @@ def register_agent(agent_id, meta=None, user_id='', key_id='') -> dict | None:
     """
     meta = meta if isinstance(meta, dict) else {}
     connection = None
+    now = time.time()
+    with command_queue_lock:
+        prev = dict(_agents.get(agent_id) or {})
+    merged_manifest, resync_required = _merge_manifest_frame(agent_id, meta, prev, now)
     with command_queue_lock:
         prev = _agents.get(agent_id) or {}
         now = time.time()
@@ -343,9 +397,26 @@ def register_agent(agent_id, meta=None, user_id='', key_id='') -> dict | None:
         epoch = (prev.get('connection_epoch') or 0) + 1 if reconnected else prev['connection_epoch']
         connected_at = now if reconnected else prev['connected_at']
         caps = meta.get('capabilities')
+        protocol_features = (
+            _sanitize_protocol_features(meta.get('protocol_features'))
+            if 'protocol_features' in meta
+            else dict(prev.get('protocol_features') or {})
+        )
+        raw_obs = meta.get('network_observations')
+        if isinstance(raw_obs, list):
+            observations = [o for o in raw_obs if isinstance(o, dict) and o.get('source_node_id') == agent_id]
+        else:
+            observations = list(prev.get('network_observations') or [])
+        dyn = meta.get('dynamic_state')
+        dynamic_state = dict(dyn) if isinstance(dyn, dict) else prev.get('dynamic_state')
         _agents[agent_id] = {
             'agent_id': agent_id,
             'protocol_version': meta.get('protocol_version'),
+            'protocol_features': protocol_features,
+            'manifest': merged_manifest,
+            'manifest_resync_required': resync_required,
+            'network_observations': observations,
+            'dynamic_state': dynamic_state,
             'execution_slots': meta.get('execution_slots', 0),
             'active_command_ids': (set(meta.get('active_command_ids') or [])
                                    if isinstance(meta.get('active_command_ids'), list)
@@ -390,6 +461,14 @@ def register_agent(agent_id, meta=None, user_id='', key_id='') -> dict | None:
     if connection is not None:
         _notify_devices_changed(owner)
     return connection
+
+
+def agent_needs_manifest_resync(agent_id: str, user_id: str = '') -> bool:
+    with command_queue_lock:
+        agent = _agents.get(agent_id)
+        if not agent or (user_id and agent.get('user_id') != str(user_id)):
+            return False
+        return bool(agent.get('manifest_resync_required'))
 
 
 def _public_agent(agent):

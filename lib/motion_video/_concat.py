@@ -1,21 +1,4 @@
-"""lib/motion_video/_concat.py — Scene MP4 normalization + concatenation.
-
-Final assembly of the motion-video pipeline: take the per-scene silent MP4s
-and produce ``final.mp4``. Three paths, mirroring auto-motion's rule
-("confirm uniform specs first; transcode-normalize when they differ"):
-
-  * **uniform specs** (same codec/size/fps, no audio) → concat demuxer with
-    ``-c copy`` (fast + lossless);
-  * **mismatched specs** → single-pass re-encode to the first input's spec
-    (scale + fps + yuv420p + silent).
-  * **overlap transitions** → normalize every input in one filter graph, then
-    chain xfade/concat edits. The caller supplies visual handles, so subtracting
-    overlaps preserves the program duration used by narration and subtitles.
-
-The output is written atomically (tmp file + ``os.replace``) and the result
-is probe-verified: total duration ≈ Σ rendered clips − Σ overlaps (±0.5s),
-no audio track. With timeline visual handles that equals program duration.
-"""
+"""lib/motion_video/_concat.py — Scene MP4 normalization + concatenation (Rust-backed contracts; thin FFmpeg I/O)."""
 
 from __future__ import annotations
 
@@ -26,6 +9,7 @@ import time
 
 from lib.log import get_logger
 from lib.runtime.work_process_priority import work_process_argv
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -34,18 +18,7 @@ __all__ = ['concat_mp4s', 'burn_in_subtitles']
 
 def _uniform_spec(probes: list[dict]) -> bool:
     """True when every probe shares codec/size/fps and carries no audio."""
-    if not probes or any(not p for p in probes):
-        return False
-    first = probes[0]
-    for p in probes:
-        if p.get('has_audio'):
-            return False
-        if (p.get('codec') != first.get('codec')
-                or p.get('width') != first.get('width')
-                or p.get('height') != first.get('height')
-                or abs(float(p.get('fps') or 0) - float(first.get('fps') or 0)) > 0.6):
-            return False
-    return True
+    return bool(_rust_call('motion_concat_uniform_spec', {'probes': list(probes or [])}))
 
 
 def _run_ffmpeg(args: list[str], *, timeout: int, abort_event=None,
@@ -94,93 +67,30 @@ def _run_ffmpeg(args: list[str], *, timeout: int, abort_event=None,
             'elapsed': time.time() - start, 'category': category}
 
 
-_XFADE_NAMES = frozenset({
-    'fade', 'wipeleft', 'wiperight', 'wipeup', 'wipedown',
-    'slideleft', 'slideright', 'slideup', 'slidedown',
-})
-
-
 def _normalise_transitions(transitions, count: int) -> list[dict]:
-    if transitions is None:
-        return [{'duration_s': 0.0, 'ffmpeg': ''}
-                for _ in range(max(0, count - 1))]
-    if not isinstance(transitions, (list, tuple)) or len(transitions) != count - 1:
-        raise ValueError(f'transitions must contain exactly {max(0, count - 1)} '
-                         'boundary entries')
-    out = []
-    for index, raw in enumerate(transitions, 1):
-        item = raw if isinstance(raw, dict) else {}
-        try:
-            duration = max(0.0, float(item.get('duration_s') or 0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f'transition #{index} has invalid duration') from exc
-        name = str(item.get('ffmpeg') or '')
-        if duration > 0.8:
-            raise ValueError(
-                f'transition #{index} exceeds the 0.8s overlap ceiling')
-        if duration and name not in _XFADE_NAMES:
-            raise ValueError(f'transition #{index} has unsupported xfade {name!r}')
-        out.append({'duration_s': round(duration, 4), 'ffmpeg': name})
-    return out
+    payload_t = list(transitions) if isinstance(transitions, tuple) else transitions
+    return list(_rust_call('motion_concat_normalise_transitions', {
+        'transitions': payload_t,
+        'count': int(count),
+    }))
 
 
 def _transition_args(ffmpeg: str, inputs: list[str], probes: list[dict],
                      transitions: list[dict], tmp_out: str) -> tuple[list[str], float]:
     """Build one deterministic video-only xfade/concat filter graph."""
-    first = probes[0]
-    width = int(first['width'])
-    height = int(first['height'])
-    fps = max(1, int(round(float(first.get('fps') or 30))))
-    args = [ffmpeg, '-y']
-    for path in inputs:
-        args += ['-i', path]
-    filters = []
-    for index in range(len(inputs)):
-        filters.append(
-            f'[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,'
-            f'scale={width}:{height},setsar=1,fps={fps},format=yuv420p[v{index}]')
-    current = 'v0'
-    current_duration = float(probes[0].get('duration') or 0)
-    for index, transition in enumerate(transitions, 1):
-        incoming_duration = float(probes[index].get('duration') or 0)
-        overlap = float(transition['duration_s'])
-        out = f'vx{index}'
-        if overlap:
-            if overlap >= min(current_duration, incoming_duration):
-                raise ValueError(
-                    f'transition #{index} duration {overlap:.3f}s exceeds a clip')
-            offset = current_duration - overlap
-            filters.append(
-                f'[{current}][v{index}]xfade=transition={transition["ffmpeg"]}:'
-                f'duration={overlap:.4f}:offset={offset:.4f}[{out}]')
-            current_duration += incoming_duration - overlap
-        else:
-            filters.append(
-                f'[{current}][v{index}]concat=n=2:v=1:a=0[{out}]')
-            current_duration += incoming_duration
-        current = out
-    args += [
-        '-filter_complex', ';'.join(filters), '-map', f'[{current}]',
-        '-an', '-r', str(fps), '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-        '-crf', '18', '-preset', 'medium', '-movflags', '+faststart', tmp_out,
-    ]
-    return args, current_duration
+    res = _rust_call('motion_concat_transition_args', {
+        'ffmpeg': str(ffmpeg or ''),
+        'inputs': list(inputs or []),
+        'probes': list(probes or []),
+        'transitions': list(transitions or []),
+        'tmp_out': str(tmp_out or ''),
+    })
+    return list(res['args']), float(res['expected_duration'])
 
 
 def concat_mp4s(inputs: list[str], output: str, *, timeout: int = 1800,
                 abort_event=None, transitions=None) -> dict:
-    """Concatenate scene MP4s into ``final.mp4`` (atomic + probe-verified).
-
-    Args:
-        inputs: ordered scene MP4 paths (≥1).
-        output: final MP4 path.
-        timeout: wall-clock seconds for each ffmpeg invocation.
-        abort_event: optional threading.Event for cooperative cancel.
-
-    ``transitions`` is an optional ordered N-1 list of
-    ``{duration_s, ffmpeg}`` boundary records. Returns a result dict; on
-    success mode is ``copy``, ``reencode`` or ``transition``.
-    """
+    """Concatenate scene MP4s into ``final.mp4`` (atomic + probe-verified)."""
     from lib.motion_video._env import ffmpeg_bin
     from lib.motion_video._gates import probe_video
 
@@ -269,9 +179,7 @@ def concat_mp4s(inputs: list[str], output: str, *, timeout: int = 1800,
                     logger.debug(
                         '[MotionVideo] concat list cleanup failed: %s', e)
 
-        # Probe the staged candidate before replacing the last good output.
         final_probe = probe_video(tmp_out)
-        detail = ''
         if final_probe is None:
             return {'ok': False, 'category': 'io',
                     'detail': 'post-concat probe failed'}
@@ -295,22 +203,12 @@ def concat_mp4s(inputs: list[str], output: str, *, timeout: int = 1800,
 
 def _escape_filter_path(path: str) -> str:
     """Escape a filesystem path for use inside an ffmpeg filtergraph."""
-    return (path.replace('\\', '\\\\')
-                .replace(':', '\\:')
-                .replace("'", "\\'"))
+    return str(_rust_call('motion_concat_escape_filter_path', {'path': path or ''}))
 
 
 def _font_burn_failed(stderr: str) -> bool:
-    """True when libass told us (stderr only) it could not draw the text.
-
-    libass NEVER fails the ffmpeg run on font problems — the process exits
-    0 with a perfectly valid video that simply has no subtitles rendered
-    (2026-07-26: broken fontconfig → ``failed to find any fallback with
-    glyph 0x0``; font found but missing CJK coverage → ``... glyph
-    0x6D4B``). The only honest signal is this log line, so we promote it
-    to a real failure category instead of shipping a silent no-op burn.
-    """
-    return 'failed to find any fallback' in (stderr or '')
+    """True when libass told us (stderr only) it could not draw the text."""
+    return bool(_rust_call('motion_concat_font_burn_failed', {'stderr': stderr or ''}))
 
 
 def _frame_png(video: str, t: float, dest: str, *, ffmpeg: str,
@@ -329,17 +227,7 @@ def _frame_png(video: str, t: float, dest: str, *, ffmpeg: str,
 
 
 def _subtitle_ink_bbox(before_png: str, after_png: str):
-    """BBox of pixels the burn CHANGED, i.e. the subtitle ink itself.
-
-    Differencing against the pre-burn frame is what makes this work over a
-    real composition: the scene's own artwork is identical in both frames, so
-    whatever moved is the subtitle. Scanning for "bright pixels" instead would
-    just find the scene's own white headline.
-
-    Returns ``(x0, y0, x1, y1)``, None when nothing changed (a no-op burn), or
-    ``'unavailable'`` when numpy/PIL are missing so the caller can tell
-    "cannot check" apart from "check passed".
-    """
+    """BBox of pixels the burn CHANGED, i.e. the subtitle ink itself."""
     try:
         import numpy as np
         from PIL import Image
@@ -354,7 +242,6 @@ def _subtitle_ink_bbox(before_png: str, after_png: str):
         return 'unavailable'
     if a.shape != b.shape:
         return 'unavailable'
-    # 24/255 ignores encoder noise while still catching antialiased outline.
     ys, xs = np.where(np.abs(b - a) > 24)
     if not len(xs):
         return None
@@ -364,28 +251,13 @@ def _subtitle_ink_bbox(before_png: str, after_png: str):
 def _verify_safe_box(video_path: str, burned: str, cues, width: int,
                      height: int, *, ffmpeg: str, env: dict,
                      workdir: str) -> dict:
-    """Assert burned ink lands inside the safe box, by REAL pixel inspection.
-
-    This closes the gate hole that let the overflow ship: the only burn check
-    was :func:`_font_burn_failed`, which detects "no glyph was drawn at all"
-    and is completely blind to "drawn, but running off both edges" (measured
-    2026-07-28: ink bbox ``x[0..1079]`` on a 1080px frame passed every gate).
-
-    Returns ``{'ok': True, 'checked': n}``, or an ``ok=False`` dict with
-    category ``subtitle_overflow`` / ``subtitle_missing``. Inability to
-    inspect (no numpy/PIL, extraction failure) is NOT a failure — it reports
-    ``checked=0`` so a thin environment degrades instead of blocking.
-    Vertical edge contact is ambiguous on an already-cropped frame: those
-    samples are excluded from ``checked`` and returned in
-    ``vertical_inconclusive`` rather than certified or refused.
-    """
+    """Assert burned ink lands inside the safe box, by REAL pixel inspection."""
     from lib.motion_video._subtitle import safe_box, style_for_frame, wrap_line
 
     if not cues or width <= 0 or height <= 0:
         return {'ok': True, 'checked': 0}
     left, right = safe_box(width, height)
     style = style_for_frame(width, height)
-    # Check the cues most likely to overflow: widest wrapped line first.
     ranked = sorted(
         cues,
         key=lambda c: -max((len(ln) for ln in wrap_line(c[2], style)),
@@ -421,8 +293,6 @@ def _verify_safe_box(video_path: str, burned: str, cues, width: int,
                         f'frame edge and is clipped. Text was '
                         f'{len(text)} chars: {text[:40]!r}')}
             if y0 <= 0 or y1 >= height - 1:
-                # Visible pixels cannot distinguish clipped glyphs from ink
-                # intentionally flush with the edge; do not certify either.
                 vertical_inconclusive.append({
                     'time_s': mid, 'bbox': list(box),
                     'detail': 'subtitle ink touches a vertical frame boundary; '
@@ -446,29 +316,7 @@ def burn_in_subtitles(video_path: str, srt_path: str, output: str, *,
                       style_overrides: dict | None = None,
                       timeout: int = 1800, abort_event=None,
                       verify_safe_box: bool = True) -> dict:
-    """Burn a sidecar SRT into the video (hard subtitles), atomic + verified.
-
-    Re-encodes (libx264) — there is no lossless way to hard-sub.
-
-    **The SRT is converted to a geometry-bound ASS document first**
-    (:mod:`lib.motion_video._subtitle`), because a bare SRT is exactly what
-    produced the shipped overflow: with no ``[Script Info]`` header libass
-    assumes a 384x288 reference frame and scales its default style by
-    ``height/288`` (a 5x blow-up at 1440px), and it will not wrap CJK at all,
-    so an unspaced Chinese sentence renders as one line off both edges.
-    ``force_style`` cannot fix either problem — it only reaches
-    ``[V4+ Styles]``, never ``PlayResX``/``PlayResY`` (measured, along with
-    the ``original_size`` option, which also had no effect).
-
-    Frame geometry is read from the VIDEO ITSELF rather than taken from a
-    caller argument, so a new call site cannot forget to pass it and silently
-    reintroduce the 384x288 default.
-
-    ``fontsdir`` adds a font search dir; ``force_style`` still appends for
-    operator overrides. Post-verified: output exists, duration is preserved
-    (±0.5s), and — when ``verify_safe_box`` — the burned ink really lands
-    inside the frame's safe box (a real pixel diff, not a log scan).
-    """
+    """Burn a sidecar SRT into the video (hard subtitles), atomic + verified."""
     from lib.motion_video._env import build_render_env, ffmpeg_bin
     from lib.motion_video._gates import probe_video
 
@@ -481,7 +329,6 @@ def burn_in_subtitles(video_path: str, srt_path: str, output: str, *,
         return {'ok': False, 'category': 'env_missing',
                 'detail': 'ffmpeg not found (pip install imageio-ffmpeg)'}
 
-    # Geometry comes from the real pixels — the authoritative source.
     src_probe = probe_video(video_path)
     frame_w = int((src_probe or {}).get('width') or 0)
     frame_h = int((src_probe or {}).get('height') or 0)
@@ -555,8 +402,6 @@ def burn_in_subtitles(video_path: str, srt_path: str, output: str, *,
             return {'ok': False, 'category': 'io',
                     'detail': 'ffmpeg produced no output'}
 
-        # Safe-box and media probes run before promotion, so a rejected burn
-        # cannot overwrite the last good deliverable.
         safe_checked = 0
         vertical_inconclusive = []
         if verify_safe_box and cues and frame_w > 0 and frame_h > 0:

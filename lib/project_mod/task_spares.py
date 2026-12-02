@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import os
 import shutil
 import threading
@@ -57,6 +56,7 @@ from pathlib import Path
 
 from lib.git_runtime import GIT_STALL_SECONDS
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -87,19 +87,13 @@ def scratch_root() -> Path:
 
 
 def _scratch_path(checkout: Path) -> Path | None:
-    checkout = Path(checkout)
-    owner = checkout.parent
     from lib import integration_control as ic
-    # A checkout lives under one of these owners: the placed local root when
-    # placement selected one, the data root's fallback, or an explicit
-    # TOFU_INTEGRATION_WORKSPACE_DIR. Reading only today's placement misses a
-    # checkout created before placement changed, and any data-root checkout.
-    reciprocal = os.path.realpath(owner.parent.parent)
-    if not owner.name.startswith('u') or not owner.name[1:].isdigit() or not any(
-            os.path.realpath(root) == reciprocal for root in ic.task_workspace_roots()):
-        return None
-    identity = os.path.join(os.path.realpath(owner), checkout.name)
-    return scratch_root() / hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+    resolved = _rust_bridge.call('ts_scratch_path', {
+        'checkout': str(checkout),
+        'workspace_roots': [str(r) for r in ic.task_workspace_roots()],
+        'scratch_root': str(scratch_root()),
+    })
+    return Path(resolved) if resolved is not None else None
 
 
 def checkout_scratch(checkout: Path) -> str | None:
@@ -155,12 +149,10 @@ def retire_scratch(checkout: Path, *, task_id: str = '', user_id: int | None = N
 
 
 def _spares(directory: Path) -> list[Path]:
-    """DIRECTORY's spares, oldest first: a spare's name begins with its creation time."""
-    try:
-        return sorted(entry for entry in directory.iterdir()
-                      if entry.name.startswith(SPARE_PREFIX))
-    except (FileNotFoundError, NotADirectoryError):
-        return []
+    """DIRECTORY's spares, oldest first (Rust)."""
+    return [Path(p) for p in _rust_bridge.call('ts_list_spares', {
+        'directory': str(directory), 'prefix': SPARE_PREFIX,
+    })]
 
 
 def _name() -> str:
@@ -168,13 +160,8 @@ def _name() -> str:
 
 
 def _head(spare: Path) -> str:
-    """The commit SPARE's detached HEAD names, read from its administrative directory."""
-    admin = _administrative_directory(spare)
-    try:
-        value = (admin / 'HEAD').read_text(encoding='ascii').strip() if admin else ''
-    except (OSError, UnicodeError):
-        return ''
-    return value if all(char in '0123456789abcdef' for char in value) else ''
+    """The commit SPARE's detached HEAD names (Rust)."""
+    return _rust_bridge.call('ts_spare_head', {'spare': str(spare)})
 
 
 def _update(checkout: Path, revision: str, *, cancel=None, progress=None) -> None:
@@ -219,10 +206,11 @@ def take(root: Path, destination: Path, revision: str, *, cancel=None,
     if directory is None or not destination.is_relative_to(directory):
         return False
     with measure_task_startup('workspace_spare'):
-        # With the parent in place, a vanished source is the only lost rename.
         destination.parent.mkdir(parents=True, exist_ok=True)
-        for spare in sorted(_spares(directory), reverse=True,
-                            key=lambda spare: (_head(spare) == revision, spare.name)):
+        ordered = [Path(p) for p in _rust_bridge.call('ts_sorted_spares_for_take', {
+            'directory': str(directory), 'prefix': SPARE_PREFIX, 'revision': revision,
+        })]
+        for spare in ordered:
             if not _claim(spare, destination):
                 continue
             try:
@@ -264,16 +252,10 @@ def _start(target, name: str) -> None:
 
 
 def _name_repository(directory: Path, root: Path) -> None:
-    """Record ROOT in its pool DIRECTORY, so a new process can warm the pool."""
-    marker = directory / _REPOSITORY_MARKER
-    try:
-        if marker.read_text(encoding='utf-8') == str(root):
-            return
-    except OSError:
-        pass
-    staged = directory / f'{_REPOSITORY_MARKER}.{uuid.uuid4().hex[:8]}'
-    staged.write_text(str(root), encoding='utf-8')
-    os.replace(staged, marker)
+    """Record ROOT in its pool DIRECTORY, so a new process can warm the pool (Rust)."""
+    _rust_bridge.call('ts_name_repository', {
+        'directory': str(directory), 'root': str(root), 'suffix': uuid.uuid4().hex[:8],
+    })
 
 
 def warm() -> None:
@@ -286,16 +268,11 @@ def _warm() -> None:
     local = ic._placed_local_root()
     if local is None:
         return
-    try:
-        directories = [entry for entry in local.iterdir() if entry.is_dir()]
-    except FileNotFoundError:
-        return
-    for directory in directories:
-        try:
-            root = Path((directory / _REPOSITORY_MARKER).read_text(encoding='utf-8'))
-        except OSError:
-            continue
-        if root.is_dir() and ic._repository_key(root) == directory.name:
+    for item in _rust_bridge.call('ts_discover_warm_roots', {
+        'local_root': str(local), 'marker_name': _REPOSITORY_MARKER,
+    }):
+        root = Path(item['root'])
+        if ic._repository_key(root) == item['dir_name']:
             ensure(root)
 
 
@@ -423,29 +400,12 @@ def _refresh(root: Path, directory: Path, spare: Path, head: str) -> bool:
 
 
 def _administrative_directory(checkout: Path) -> Path | None:
-    try:
-        marker = (checkout / '.git').read_text(encoding='utf-8').strip()
-    except (OSError, UnicodeError):
-        return None
-    if not marker.startswith('gitdir:'):
-        return None
-    admin = Path(marker[len('gitdir:'):].strip())
-    admin = admin if admin.is_absolute() else (checkout / admin).resolve()
-    return admin if admin.is_dir() else None
+    resolved = _rust_bridge.call('ts_admin_dir', {'checkout': str(checkout)})
+    return Path(resolved) if resolved is not None else None
 
 
 def recycle(root: Path, checkout: Path, *, lifecycle_owned: bool = False) -> bool:
-    """Turn a retired task checkout of ROOT into a spare; False leaves it to the caller.
-
-    The caller has proven that Git holds everything CHECKOUT contains. The
-    checkout returns to ROOT's HEAD with nothing untracked or ignored left:
-    dependency bridges, caches, shared-data links and its FileHistory store go
-    (owner decision 2026-11-12), so the next task starts clean. Only a checkout
-    in ROOT's pool, with no unfinished Git operation, is recycled, and only
-    while the volume stays above its reserve once older spares made room.
-    ``lifecycle_owned`` means the caller already holds its destination
-    admission; otherwise a busy checkout is left alone, as removal would.
-    """
+    """Turn a retired task checkout of ROOT into a spare; False leaves it to the caller."""
     from lib import integration_control as ic
     from lib.project_mod.lanes import move_checkout
     from lib.project_mod.workspace_lease import WorkspaceBusyError, workspace_claims_lease
@@ -455,8 +415,10 @@ def recycle(root: Path, checkout: Path, *, lifecycle_owned: bool = False) -> boo
             or Path(os.path.realpath(checkout)).parent.parent
             != Path(os.path.realpath(directory))):
         return False
-    admin = _administrative_directory(checkout)
-    if admin is None or any((admin / marker).exists() for marker in _UNFINISHED_OPERATIONS):
+    check = _rust_bridge.call('ts_has_unfinished_op', {
+        'checkout': str(checkout), 'markers': list(_UNFINISHED_OPERATIONS),
+    })
+    if not check['has_admin'] or check['unfinished']:
         return False
     if not has_free_space(directory) and not make_room():
         return False
@@ -474,18 +436,12 @@ def recycle(root: Path, checkout: Path, *, lifecycle_owned: bool = False) -> boo
 
 
 def _canonical_root(spare: Path) -> Path | None:
-    admin = _administrative_directory(spare)
-    if admin is None or admin.parent.name != 'worktrees' or admin.parent.parent.name != '.git':
-        return None
-    return admin.parent.parent.parent
+    resolved = _rust_bridge.call('ts_canonical_root', {'spare': str(spare)})
+    return Path(resolved) if resolved is not None else None
 
 
 def make_room(required_bytes: int = 0, required_inodes: int = 0) -> bool:
-    """Remove spares, oldest first across repositories, until the placed root has room.
-
-    Spares are reconstructible and hold no task's work, so they are the first
-    space given back when the volume nears its placement reserve.
-    """
+    """Remove spares, oldest first across repositories, until the placed root has room."""
     from lib import integration_control as ic
     from serverctl_pkg.local_placement import has_free_space
     local = ic._placed_local_root()
@@ -495,18 +451,17 @@ def make_room(required_bytes: int = 0, required_inodes: int = 0) -> bool:
     def fits() -> bool:
         return has_free_space(local, required_bytes, required_inodes=required_inodes)
 
-    try:
-        repositories = [entry for entry in local.iterdir() if entry.is_dir()]
-    except FileNotFoundError:
+    listed = _rust_bridge.call('ts_all_spares_oldest_first', {
+        'local_root': str(local), 'prefix': SPARE_PREFIX,
+    })
+    if not listed['exists']:
         return fits()
-    spares = sorted((spare for repository in repositories for spare in _spares(repository)),
-                    key=lambda spare: spare.name)
-    for spare in spares:
+    for spare in (Path(p) for p in listed['spares']):
         if fits():
             return True
         canonical = _canonical_root(spare)
         if canonical is None:
-            shutil.rmtree(spare, ignore_errors=True)  # Git no longer knows it.
+            shutil.rmtree(spare, ignore_errors=True)
         else:
             ic._remove_controlled_worktree(canonical, spare)
         logger.info('[TaskSpares] removed spare %s to keep the placement reserve', spare)

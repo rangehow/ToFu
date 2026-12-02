@@ -344,12 +344,14 @@ let backgroundConversationActivity = new Map();
   }
 
   /* ── Poll loop ────────────────────────────────────────────────── */
+  let _fetched = false;
 
   const controller = createBackgroundActivityController({
     hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
     read: () => Promise.resolve().then(() =>
       typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
     apply(data) {
+        _fetched = true;
         _last = data;
         const next = backgroundActivityByConversation(data);
         const changedIds = changedBackgroundActivityConversations(backgroundConversationActivity, next);
@@ -392,14 +394,17 @@ let backgroundConversationActivity = new Map();
   const _unsubscribeNativeVisibility = runtimeScope.nativeVisibility?.subscribe?.(
     () => controller.visibilityChanged());
 
-  function updateBackgroundActivity() {
+  function updateBackgroundActivity(options) {
 
     if (_disposed) return;
     _closePopover();
     const sum = _summarize(_last);
     _lastSig = _sigOf(sum);
+    _updateDock();
     _apply(sum);
-    controller.refresh(true);
+    if (!options || options.refresh !== false || !_fetched) {
+      controller.refresh(true);
+    }
   }
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
@@ -439,6 +444,7 @@ let backgroundConversationActivity = new Map();
       _state.el.remove();
     }
     _state = null;
+    _fetched = false;
     _last = { swarms: [], backgroundCommands: [] };
     backgroundConversationActivity = new Map();
   }

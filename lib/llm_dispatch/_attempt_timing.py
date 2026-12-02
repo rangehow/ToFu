@@ -1,43 +1,32 @@
-"""Bounded observation of dispatcher transport invocations, not HTTP retries.
+"""Bounded observation of dispatcher transport invocations (Rust-backed label sanitizer)."""
 
-No storage dependencies: callers must supply a nonblocking event sink. Inner
-transport route/retry loops are intentionally included in this scope.
-"""
+from __future__ import annotations
+
 import time
 import uuid
 
 from lib.error_envelope import _classify_exception
-from lib.log import get_logger
 from lib.llm.stream_result import ensure_provider_stream_result
+from lib.llm_dispatch import _rust_bridge as _bridge
+from lib.log import get_logger
 from lib.secret_envelope import secret_hint
 from ._route_trace import RouteAttemptTrace
 
 logger = get_logger(__name__)
 
 
-def _label(value, limit=160):
-    value = str(value or '')
-    # Identifiers only: never serialize endpoints, credentials or free text.
-    if any(token in value.lower() for token in ('://', '?', '@', 'bearer ', 'sk-')):
-        return ''
-    return value[:limit]
+def _label(value, limit: int = 160) -> str:
+    return str(_bridge.call('policy_sanitize_attempt_label', {
+        'value': str(value or ''),
+        'limit': int(limit),
+    }))
 
 
-def _key_hint(slot):
-    """One-way masked credential label (``first4…last4`` form the Settings
-    key card already shows) so a failed attempt names WHICH key served it.
-    By construction the hint can never operate as the credential; slots
-    without key material (OAuth) emit nothing."""
+def _key_hint(slot) -> str:
     return secret_hint(getattr(slot, 'api_key', '') or '')[:64]
 
 
-def _envelope_kind(error):
-    """Closed error-envelope kind of a failed attempt, from the live exception.
-
-    The class name alone is ambiguous: a gateway 503 is raised as
-    RateLimitError only to reuse slot rotation, and the envelope calls it
-    upstream_error. Classification is diagnostic, so a classifier fault must
-    never replace the transport error this observer is reporting."""
+def _envelope_kind(error) -> str:
     try:
         return _classify_exception(error)
     except Exception as e:
@@ -56,11 +45,9 @@ class AttemptObserver:
             try:
                 self.callback(kind=kind, **fields)
             except Exception as e:
-                # Observer failures cannot change retry, health, or billing.
                 logger.debug('[AttemptTiming] observer callback dropped: %s', e)
 
     def note_cause(self, cause):
-        """Record why the next attempt uses a different route (or retried)."""
         self.route_trace.note_cause(cause)
 
     def _start(self, slot):
@@ -76,11 +63,9 @@ class AttemptObserver:
         return fields, started
 
     def _complete(self, fields, started, result=None, error=None):
-        fields = dict(fields, durationMs=max(0, int(
-            (time.monotonic() - started) * 1000)))
+        fields = dict(fields, durationMs=max(0, int((time.monotonic() - started) * 1000)))
         if error is not None:
-            aborted = type(error).__name__ in (
-                'AbortedError', 'CancelledError', 'GeneratorExit')
+            aborted = type(error).__name__ in ('AbortedError', 'CancelledError', 'GeneratorExit')
             fields.update(status='aborted' if aborted else 'failed',
                           errorKind=type(error).__name__[:160])
             envelope_kind = '' if aborted else _envelope_kind(error)

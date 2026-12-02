@@ -72,19 +72,26 @@ class TestMarginaliaParser:
         assert _parse_marginalia(_FakeResp({'results': []})) == []
         assert _parse_marginalia(_FakeResp({})) == []
 
-    def test_query_travels_in_url_path(self, monkeypatch):
-        """search_marginalia must put the (url-encoded) query in the PATH."""
+    def test_uses_v2_api_with_query_param_and_api_key_header(self, monkeypatch):
+        """search_marginalia targets api2.marginalia-search.com with API-Key header."""
         captured = {}
 
-        def _fake_http_search_get(*, url, params, **kwargs):
+        def _fake_http_search_get(*, url, params, headers, **kwargs):
             captured['url'] = url
             captured['params'] = params
+            captured['headers'] = headers
             return []
 
         monkeypatch.setattr(marginalia_mod, 'http_search_get', _fake_http_search_get)
+        monkeypatch.delenv('TOFU_SEARCH_MARGINALIA_API_KEY', raising=False)
         search_marginalia('python asyncio', max_results=5)
-        assert '/public/search/python%20asyncio' in captured['url']
-        assert captured['params'] == {'count': 5}
+        assert captured['url'] == 'https://api2.marginalia-search.com/search'
+        assert captured['params'] == {'query': 'python asyncio', 'count': 5}
+        assert captured['headers']['API-Key'] == 'public'
+
+        monkeypatch.setenv('TOFU_SEARCH_MARGINALIA_API_KEY', 'custom-key-123')
+        search_marginalia('python asyncio', max_results=3)
+        assert captured['headers']['API-Key'] == 'custom-key-123'
 
 
 # ═══════════════════════════════════════════════════════════

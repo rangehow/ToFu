@@ -15,6 +15,7 @@ from contextlib import ExitStack
 from lib.log import audit_log, get_logger
 
 from lib.llm.stream_result import UnverifiedProviderStreamError
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._ownership import compaction_owner_key
 from lib.tasks_pkg.compaction._summary_accounting import summary_model_admission
 from lib.tasks_pkg.persistence_wait import settle_deferred_ready_events
@@ -69,7 +70,9 @@ def _strip_analysis(content, *, tag: str, conv_id: str):
     if not isinstance(content, str):
         return content
     try:
-        return re.sub(r'<analysis>.*?</analysis>\s*', '', content, flags=re.DOTALL)
+        from lib.tasks_pkg.compaction import _rust_bridge
+
+        return str(_rust_bridge.call('l2_strip_analysis', {'content': content}))
     except Exception as exc:
         logger.warning(
             '%s Summary post-processing degraded at analysis stripping '
@@ -80,20 +83,7 @@ def _strip_analysis(content, *, tag: str, conv_id: str):
 
 
 def _summary_cache_affinity_id(conv_id: str, task: dict | None) -> str:
-    """Return one opaque owner/conversation-scoped identity for L2 dispatch.
-
-    Summary requests have a stable system prefix but a completely different
-    wire prefix from the next ordinary agent round.  Reusing the parent
-    conversation affinity makes the Codex settle gate wait behind unrelated
-    writes in both directions, while message-list dispatch otherwise gives the
-    summary a random subscription session id.  A separate stable identity lets
-    summaries reuse their own prefix without perturbing the main conversation.
-
-    Production tasks contribute their validated owner.  Legacy/direct callers
-    without a task still get a conversation-scoped namespace; an explicitly
-    malformed task owner fails closed to no affinity instead of merging owners.
-    The returned value contains no conversation or owner text.
-    """
+    """Return one opaque owner/conversation-scoped identity for L2 dispatch."""
     effective_conv_id = str(compaction_owner_key(task, conv_id)).strip()
     if not effective_conv_id:
         return ''
@@ -109,117 +99,57 @@ def _summary_cache_affinity_id(conv_id: str, task: dict | None) -> str:
                 exc)
             return ''
 
-    digest = hashlib.sha256(
-        ('tofu-l2-summary\0' + owner_scope + '\0' + effective_conv_id)
-        .encode('utf-8')
-    ).hexdigest()[:24]
-    return f'l2s-{digest}'
+    from lib.tasks_pkg.compaction import _rust_bridge
+
+    return str(
+        _rust_bridge.call(
+            'l2_summary_cache_affinity',
+            {'owner_scope': owner_scope, 'effective_conv_id': effective_conv_id},
+        )
+    )
 
 
 def _codex_subscription_provider(task: dict | None) -> str:
-    """Return the active Codex-subscription provider, if this task has one.
-
-    Automatic L2 summaries historically used :func:`dispatch_chat`.  Managed
-    Codex slots are intentionally ``stream_only``, so that path excludes them
-    before picking a slot and can silently spend a different provider's API
-    key for compaction.  Use the already-observed provider (or the
-    conversation's sticky key on a newly resumed task) to keep the summary on
-    the subscription that owns the conversation.
-
-    A pre-existing hard provider pin always wins.  We never replace a
-    non-Codex pin merely because stale task metadata mentions Codex.
-    """
+    """Return the active Codex-subscription provider, if this task has one."""
     if not isinstance(task, dict):
         return ''
-
     try:
         from lib.llm_dispatch.provider_pin import get_pinned_provider
         pinned = get_pinned_provider() or ''
     except Exception as exc:
         logger.debug('[Summary] provider-pin lookup failed: %s', exc)
         pinned = ''
-
     cfg = task.get('config') or {}
-    candidates = [
-        pinned,
-        task.get('provider_id') or '',
-        cfg.get('providerId') or cfg.get('provider_id') or '',
-    ]
-
-    # A resumed conversation can compact before its first dispatch has copied
-    # provider_id back onto the new task.  Its sticky key is the last slot that
-    # actually served the conversation, so it is stronger evidence than model
-    # name guessing (the same model id may exist on multiple providers).
+    explicit = [pinned, task.get('provider_id') or '', cfg.get('providerId') or cfg.get('provider_id') or '']
+    sticky_key = ''
     if not pinned and compaction_owner_key(task):
         try:
-            from lib.llm_dispatch import get_dispatcher
             from lib.llm_dispatch.conv_affinity import get_preferred_key
-            sticky_key = get_preferred_key(compaction_owner_key(task))
-            if sticky_key:
-                dispatcher = get_dispatcher()
-                dispatcher.initialize()
-                # The sticky value is the slot's stable affinity identity
-                # (route credential+deployment), which outlives request-random
-                # key_names; match on the same identity.
-                candidates.extend(
-                    slot.provider_id for slot in dispatcher.slots
-                    if slot.affinity_key() == sticky_key
-                    and slot.oauth == 'codex')
+            sticky_key = str(get_preferred_key(compaction_owner_key(task)) or '')
         except Exception as exc:
-            logger.debug('[Summary] sticky Codex-provider lookup failed: %s',
-                         exc)
-
-    # Crash recovery can rebuild a task before it has dispatched once in this
-    # process: no task.provider_id and no in-memory sticky key exist yet.  The
-    # configured model is still useful evidence when the live dispatcher says
-    # every matching slot belongs to ONE Codex provider.  Refuse to infer when
-    # the model is shared across providers; that preserves the no-name-guessing
-    # rule while closing the recovered-task hole.
-    model_hint = str(
-        task.get('model') or cfg.get('model') or cfg.get('preset') or '')
-    if not pinned and model_hint:
-        try:
-            from lib.llm_dispatch import get_dispatcher
-            dispatcher = get_dispatcher()
-            dispatcher.initialize()
-            matching = [
-                slot for slot in dispatcher.slots
-                if model_hint in {
-                    str(slot.model or ''), str(slot.logical_model or '')
-                }
-            ]
-            providers = {
-                str(slot.provider_id or '') for slot in matching
-                if slot.oauth == 'codex' and slot.provider_id
+            logger.debug('[Summary] sticky Codex-provider lookup failed: %s', exc)
+    model_hint = str(task.get('model') or cfg.get('model') or cfg.get('preset') or '')
+    slots_payload = []
+    try:
+        from lib.llm_dispatch import get_dispatcher
+        dispatcher = get_dispatcher()
+        dispatcher.initialize()
+        slots_payload = [
+            {
+                'providerId': str(getattr(slot, 'provider_id', '') or ''),
+                'oauth': str(getattr(slot, 'oauth', '') or ''),
+                'affinityKey': str(slot.affinity_key()) if callable(getattr(slot, 'affinity_key', None)) else '',
+                'model': str(getattr(slot, 'model', '') or ''),
+                'logicalModel': str(getattr(slot, 'logical_model', '') or ''),
             }
-            if (matching and len(providers) == 1
-                    and all(slot.oauth == 'codex' for slot in matching)):
-                candidates.extend(providers)
-        except Exception as exc:
-            logger.debug('[Summary] model-slot Codex lookup failed: %s', exc)
-
-    def _is_codex_provider(provider_id: str) -> bool:
-        if not provider_id:
-            return False
-        if provider_id == 'oauth_codex':
-            return True
-        try:
-            from lib.llm_dispatch import get_dispatcher
-            dispatcher = get_dispatcher()
-            dispatcher.initialize()
-            return any(slot.provider_id == provider_id and slot.oauth == 'codex'
-                       for slot in dispatcher.slots)
-        except Exception as exc:
-            logger.debug('[Summary] Codex-provider classification failed: %s',
-                         exc)
-            return False
-
-    if pinned:
-        return pinned if _is_codex_provider(pinned) else ''
-    for provider_id in candidates:
-        if _is_codex_provider(provider_id):
-            return provider_id
-    return ''
+            for slot in dispatcher.slots
+        ]
+    except Exception as exc:
+        logger.debug('[Summary] Codex-provider slot lookup failed: %s', exc)
+    return str(_rust_bridge.call('summary_codex_resolve_full', {
+        'pinned': str(pinned), 'explicit_candidates': [str(c) for c in explicit],
+        'sticky_key': sticky_key, 'model_hint': model_hint, 'slots': slots_payload,
+    }))
 
 
 def _summary_authority_evidence(task: dict | None) -> str:
@@ -228,24 +158,21 @@ def _summary_authority_evidence(task: dict | None) -> str:
         return ''
     view = dict(task)
     try:
-        # The owner read stamps an identical compatibility principal onto
-        # older tasks; compare that canonical form, not its presence.
         from lib.tasks_pkg.manager import task_user_id
         task_user_id(view)
     except (ValueError, TypeError, PermissionError):
-        pass  # The ownership boundary below still refuses invalid identity.
+        pass
     config = view.get('config') or {}
-    # Capture before any discovery/accounting read can wait. Initial and
-    # replacement routes share the same owner, parent pins and policy.
-    fields = [view.get(key) for key in (
-        '_userId', '_principalContext', '_tenant_id', 'model',
-        '_pinned_provider_id', 'provider_id', 'disableModelFallback')]
-    fields.append({key: config.get(key) for key in (
-        'model', 'preset', '_pinned_provider_id', 'providerId',
-        'provider_id', 'disableModelFallback', 'compaction')})
     from lib.llm_dispatch.native_context_scope import native_compaction_route_evidence
-    fields.append(native_compaction_route_evidence(view))
-    return json.dumps(fields, sort_keys=True)
+    return str(_rust_bridge.call('summary_authority_evidence', {
+        'view': {k: view.get(k) for k in (
+            '_userId', '_principalContext', '_tenant_id', 'model',
+            '_pinned_provider_id', 'provider_id', 'disableModelFallback')},
+        'config': {k: config.get(k) for k in (
+            'model', 'preset', '_pinned_provider_id', 'providerId',
+            'provider_id', 'disableModelFallback', 'compaction')},
+        'native_evidence': native_compaction_route_evidence(view),
+    }))
 
 
 def _summary_input_ports(task: dict | None = None) -> SummaryInputPorts:
@@ -274,33 +201,14 @@ def _summary_request_input_tokens(
 
 def _summary_route_matches_quote(summary_route: dict, expected_route: dict) -> bool:
     """Keep route identity, capacity and the authorized spending ceiling."""
-    expected_cost = expected_route.get('projectedCostUsd')
-    actual_cost = summary_route.get('projectedCostUsd')
-    same_route = all(summary_route.get(key) == expected_route.get(key)
-                     for key in ('modelId', 'providerId', 'policy', 'requestOwned',
-                                 'routeIdentity', '_parentRouteIdentities'))
-    if any(isinstance(route.get('routeIdentity'), dict)
-           and 'owner_user_id' in route['routeIdentity']
-           and not route.get('_parentRouteIdentities')
-           for route in (summary_route, expected_route)):
-        same_route = False
-    subscription_quote = (
-        summary_route.get('requestOwned') and expected_cost is None
-        and actual_cost is None and summary_route.get('costBasis')
-        == expected_route.get('costBasis'))
-    if summary_route.get('requestOwned'):
-        expected_max = expected_route.get('maximumCostUsd')
-        actual_max = summary_route.get('maximumCostUsd')
-        if expected_max is not None and (actual_max is None or actual_max > expected_max):
-            same_route = False
-        if (summary_route.get('capacityOutputTokens', 0)
-                > expected_route.get('capacityOutputTokens', 0)):
-            same_route = False
-    if (not same_route or (not subscription_quote and (
-            expected_cost is None or actual_cost is None
-            or actual_cost > expected_cost))):
-        return False
-    return True
+    from lib.tasks_pkg.compaction import _rust_bridge
+
+    return bool(
+        _rust_bridge.call(
+            'l2_summary_route_matches_quote',
+            {'summary_route': summary_route, 'expected_route': expected_route},
+        )
+    )
 
 
 _CANDIDATE_MINT_REFUSALS = frozenset({
@@ -314,14 +222,13 @@ def _main_summary_fallback_route(model, pin, policy, excluded_routes):
     from lib.llm_dispatch import get_dispatcher
     main_slots = [slot for slot in get_dispatcher().slots.scope(pin)
                   if model in (slot.logical_model, slot.model)]
-    if not main_slots:
-        return None
-    if any(exclusion['resolver'] == 'codex' for exclusion in excluded_routes) and all(
-            getattr(slot, 'oauth', '') == 'codex' for slot in main_slots):
-        return None
-    return {'modelId': model, 'providerId': pin, 'policy': policy,
-            'reason': 'main_after_auxiliary_credential_outage',
-            'projectedCostUsd': None, 'costBasis': {'source': 'unknown'}, 'selectionBasis': {}}
+    return _rust_bridge.call('summary_main_fallback_route', {
+        'model': str(model or ''),
+        'pin': str(pin or ''),
+        'policy': str(policy or ''),
+        'main_slots_oauth': [str(getattr(slot, 'oauth', '') or '') for slot in main_slots],
+        'excluded_resolvers': [str(ex.get('resolver') or '') for ex in excluded_routes],
+    })
 
 
 def _requalified_summary_plan(task, initial, *, input_tokens, allowance, exclusions, refused):
@@ -331,17 +238,24 @@ def _requalified_summary_plan(task, initial, *, input_tokens, allowance, exclusi
         task, input_tokens=input_tokens, output_tokens=_SUMMARY_MAX_TOKENS,
         capacity_output_tokens=allowance, excluded_routes=exclusions,
         excluded_route_identities=refused)
-    if plan.get('policy') != initial.get('policy'):
-        return None
-    revision = initial['routeIdentity']['revision']
-    parents = initial.get('_parentRouteIdentities')
-    if plan.get('requestOwned'):
-        if (plan['routeIdentity']['revision'] == revision
-                and plan.get('_parentRouteIdentities') == parents):
-            return plan
-    elif parents and plan.get('_exhaustedAuxiliarySupply') == (revision, parents):
-        return plan
-    return None
+    ok = _rust_bridge.call('summary_requalify_check', {
+        'initial': {
+            'policy': initial.get('policy'),
+            'routeIdentity': initial.get('routeIdentity'),
+            '_parentRouteIdentities': list(initial.get('_parentRouteIdentities') or ()),
+        },
+        'plan': {
+            'policy': plan.get('policy'),
+            'requestOwned': plan.get('requestOwned'),
+            'routeIdentity': plan.get('routeIdentity'),
+            '_parentRouteIdentities': list(plan.get('_parentRouteIdentities') or ()),
+            '_exhaustedAuxiliarySupply': (
+                [plan['_exhaustedAuxiliarySupply'][0], list(plan['_exhaustedAuxiliarySupply'][1])]
+                if plan.get('_exhaustedAuxiliarySupply') else None
+            ),
+        },
+    })
+    return plan if ok else None
 
 
 def _summary_request_key(
@@ -350,27 +264,31 @@ def _summary_request_key(
     expected_route: dict | None = None, output_tokens: int | None = None,
 ) -> str:
     """Digest evidence, full issued authority and the current spending constraints."""
-    # Retain only a digest, never a second transcript. Identical requests
-    # share both successful elapsed time and failure across admission stages.
-    # Learned route health may move the plan off a cooled credential;
-    # the identity stays the health-blind leader so repeats still dedupe.
-    key_route = summary_route.get('_requestRoute') or summary_route
-    identity = [messages, owner_user_id, key_route.get('modelId') or model,
-                pinned_provider or key_route.get('providerId') or codex_provider,
-                config.get('compaction') or {}]
-    if key_route.get('requestOwned'):
-        identity.extend([key_route.get('routeIdentity'),
-                         key_route.get('declaredPricing'),
-                         key_route.get('capacityOutputTokens')])
-    quote_constraints = ({key: expected_route.get(key) for key in (
-        'modelId', 'providerId', 'policy', 'requestOwned', 'projectedCostUsd',
-        'routeIdentity', 'declaredPricing', 'capacityOutputTokens', '_parentRouteIdentities')}
-        if expected_route is not None else None)
-    identity.extend([key_route.get('_parentRouteIdentities'), quote_constraints, output_tokens])
-    digest = hashlib.sha256()
-    for chunk in json.JSONEncoder(sort_keys=True).iterencode(identity):
-        digest.update(chunk.encode('utf-8'))
-    return digest.hexdigest()
+    def _route_view(r):
+        if not isinstance(r, dict):
+            return None
+        out = {k: r.get(k) for k in (
+            'modelId', 'providerId', 'policy', 'requestOwned', 'projectedCostUsd',
+            'routeIdentity', 'declaredPricing', 'capacityOutputTokens',
+        ) if k in r}
+        if '_parentRouteIdentities' in r:
+            p = r['_parentRouteIdentities']
+            out['_parentRouteIdentities'] = list(p) if isinstance(p, tuple) else p
+        if '_requestRoute' in r:
+            out['_requestRoute'] = _route_view(r['_requestRoute'])
+        return out
+
+    return str(_rust_bridge.call('summary_build_request_key', {
+        'messages': messages,
+        'owner_user_id': owner_user_id,
+        'summary_route': _route_view(summary_route),
+        'model': model,
+        'pinned_provider': pinned_provider,
+        'codex_provider': str(codex_provider or ''),
+        'compaction_cfg': config.get('compaction') or {},
+        'expected_route': _route_view(expected_route),
+        'output_tokens': output_tokens,
+    }))
 
 
 def _generate_rolling_summary(messages: list, current_query: str, log_prefix: str,
@@ -380,15 +298,7 @@ def _generate_rolling_summary(messages: list, current_query: str, log_prefix: st
                               output_budget_tokens: int | None,
                               input_tokens: int,
                               continuity_fold: frozenset = frozenset()) -> str | None:
-    """Summarize evidence larger than the summarizer window in rolling passes.
-
-    Human evidence stays verbatim, so one request cannot always carry it. Each
-    pass is a complete authorized summary of the next window-sized slice, and
-    its receipt is the following pass's prior receipt, exactly as a later
-    compaction carries an earlier one. Pass count follows the evidence size;
-    usage accumulates in ``usage_out``. Any failed or cancelled pass returns
-    ``None`` with its own settled failure, so the caller preserves source.
-    """
+    """Summarize evidence larger than the summarizer window in rolling passes."""
     from lib.tasks_pkg.compaction._tokens import _estimate_total_tokens
     capacity_tokens = _summary_input_token_capacity(task)
     tag = f'{log_prefix}[Summary]' if log_prefix else '[Summary]'
@@ -444,49 +354,20 @@ def _generate_query_aware_summary(messages: list, current_query: str,
                                    output_budget_tokens: int | None = None,
                                    prior_receipt: str | None = None, planned_pass: bool = False,
                                    continuity_fold: frozenset = frozenset()) -> str | None:
-    """Generate a complete query-aware summary on an authorized route.
-
-    The existing selector owns summary policy, capability, capacity and route
-    pricing. Selection requires verified authority before using another model;
-    strict qualification refuses dispatch rather than crossing the pin.
-    Transport completion and critical-evidence validation precede adoption.
-    Only the explicit legacy utility path can retry a text-capable slot.
-
-    ``on_delta``: optional ``fn(text_chunk)`` callback. When given, the summary
-    is STREAMED (``dispatch_stream``) and every content delta is forwarded to
-    ``on_delta`` as it arrives, so a caller can push the growing summary to a
-    live UI (the manual /compact card). The full accumulated text is still
-    returned — identical result to the non-streaming path — so callers that
-    also want the final string are unaffected. ``on_delta`` exceptions are
-    swallowed (best-effort UI) and never abort generation. When ``on_delta`` is
-    ``None`` the original non-streaming ``dispatch_chat`` path is retained for
-    ordinary providers; Codex subscriptions stream internally because all of
-    their managed slots are streaming-only. ``usage_out`` is an optional
-    mutable dict populated with the observed summary call's raw usage so a
-    proactive caller can account for the cost before committing a rewrite.
-    ``anchor_text`` is the literal text of the earliest-request
-    anchor (pulled out of the lossy region for live re-insertion, so the
-    model would not see it otherwise); ``current_query`` is the newest user
-    message, which lives in the preserved region rather than the summary
-    input. ``source_messages`` is the full pre-fold transcript used to
-    extract the latest wrap-up and prior receipt (those usually sit in the
-    preserved tail or an earlier compact tool pair, not in fold-only
-    history). Both reach the model as VERBATIM EVIDENCE — the model authors
-    the receipt's Objective itself (see ``_ensure_summary_objective``), so
-    the receipt can track goal replacement across a long conversation.
-    Requests over the summarizer window roll (``_generate_rolling_summary``).
-    """
+    """Generate a complete query-aware summary on an authorized route."""
     settle_deferred_ready_events(task)  # ready receipts precede every paid request
     authority_evidence = _summary_authority_evidence(task)
     model_admission = summary_model_admission(task)
     from lib.llm_dispatch import dispatch_chat, dispatch_stream
     from lib.llm.llm_errors import AbortedError, LocalRequestPreparationError
-    dispatch_output_tokens = _SUMMARY_DISPATCH_MAX_TOKENS
-    if output_budget_tokens is not None:
-        if (not isinstance(output_budget_tokens, int)
-                or isinstance(output_budget_tokens, bool) or output_budget_tokens <= 0):
-            raise ValueError('summary output budget must be a positive integer')
-        dispatch_output_tokens = min(dispatch_output_tokens, output_budget_tokens)
+    dispatch_output_tokens = int(_rust_bridge.call('summary_dispatch_output_budget', {
+        'output_budget_tokens': (
+            output_budget_tokens
+            if isinstance(output_budget_tokens, (int, bool, float, str, type(None)))
+            else '__invalid__'
+        ),
+        'default_max': int(_SUMMARY_DISPATCH_MAX_TOKENS),
+    }))
 
     original_output_allowance = dispatch_output_tokens
     conv_id = compaction_owner_key(task, conv_id)

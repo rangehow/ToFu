@@ -8,8 +8,9 @@ workspace lease: tool calls take none.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import math
 import os
+
+from lib.project_mod import _rust_bridge
 
 _control = ContextVar('project_tool_admission', default=None)
 
@@ -49,17 +50,10 @@ class Cancellation:
 
 
 def admission_timeout():
-    """An optional operator bound on internal lease waits; default waits to completion."""
-    raw = os.environ.get('TOFU_WORKSPACE_TOOL_WAIT_SECONDS', '')
-    if not raw.strip():
-        return None
-    try:
-        value = float(raw)
-    except ValueError as error:
-        raise ValueError('TOFU_WORKSPACE_TOOL_WAIT_SECONDS must be nonnegative and finite') from error
-    if not math.isfinite(value) or value < 0:
-        raise ValueError('TOFU_WORKSPACE_TOOL_WAIT_SECONDS must be nonnegative and finite')
-    return value
+    """An optional operator bound on internal lease waits; default waits to completion (Rust)."""
+    return _rust_bridge.call('ta_parse_admission_timeout', {
+        'raw': os.environ.get('TOFU_WORKSPACE_TOOL_WAIT_SECONDS', ''),
+    })
 
 
 @contextmanager

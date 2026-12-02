@@ -58,7 +58,7 @@ ports; backend libraries never import routes or browser owners.
 - Several packages keep a monkeypatch-parity contract: tests patch symbols
   through the package facade, so call sites must resolve through the facade
   rather than deep-importing a private submodule (see
-  `lib/mcp/client/_bridge.py`). Before "simplifying" an indirect import,
+  `lib/mcp/client/_state.py` `_pkg()`). Before "simplifying" an indirect import,
   check `git grep -n monkeypatch tests/` for the owning suite.
 - Cross-process contract modules (sidecar-shared) are marked in their file
   headers and listed in `scripts/check_architecture.py`; they may only import

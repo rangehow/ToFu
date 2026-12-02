@@ -29,13 +29,12 @@ owner-scoped credential passed per request instead.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
-from urllib.parse import urlparse
 
 from lib.config_dir import config_path
 from lib.error_envelope import BadRequest
 from lib.log import get_logger
+from lib.search import _rust_cli as _rc
 
 logger = get_logger(__name__)
 
@@ -51,49 +50,21 @@ __all__ = [
 ]
 
 SEARCH_GATEWAY_VAULT_ENTRY = 'search_gateway_key'
-FREE_ENGINE_POLICIES = ('fallback', 'parallel', 'off')
-_MAX_SOURCES = 32
-_MAX_KEY_BYTES = 8192  # the credentials vault's value bound
-_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,63}$')
-_SOURCE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$')
+FREE_ENGINE_POLICIES = ('fallback', 'free_first', 'parallel', 'off')
 
 
 def _valid_endpoint(value) -> str:
-    endpoint = str(value or '').strip()
-    parsed = urlparse(endpoint)
-    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
-            or parsed.username or parsed.password or len(endpoint) > 2048):
-        raise ValueError('endpoint must be an http(s) URL without credentials')
-    return endpoint
+    return _rc.call('host_search', {
+        'action': 'gateway_valid_endpoint',
+        'value': str(value or ''),
+    })
 
 
 def _normalize_catalog_entry(raw) -> dict:
-    if not isinstance(raw, dict):
-        raise ValueError('gateway description must be an object')
-    gateway_id = str(raw.get('id') or '').strip()
-    if not _ID_RE.match(gateway_id):
-        raise ValueError('gateway id must be a lowercase identifier')
-    sources = []
-    for source in raw.get('sources') or []:
-        if not isinstance(source, dict) or not _SOURCE_RE.match(str(source.get('id') or '')):
-            raise ValueError('every source needs a valid id')
-        sources.append({
-            'id': source['id'],
-            'name': str(source.get('name') or source['id'])[:40],
-            'default': bool(source.get('default', False)),
-            'note': str(source.get('note') or '')[:200],
-        })
-    if not sources:
-        raise ValueError('gateway declares no sources')
-    return {
-        'id': gateway_id,
-        'name': str(raw.get('name') or gateway_id)[:80],
-        'endpoint': _valid_endpoint(raw.get('endpoint')),
-        'key_label': str(raw.get('key_label') or 'API Key')[:40],
-        'key_hint': str(raw.get('key_hint') or '')[:200],
-        'docs_url': str(raw.get('docs_url') or '')[:2048],
-        'sources': sources,
-    }
+    return _rc.call('host_search', {
+        'action': 'gateway_normalize_catalog_entry',
+        'raw': raw,
+    }, sanitize=True, strict=False)
 
 
 def _catalog_directories() -> list[Path]:
@@ -145,54 +116,19 @@ def _vault_hint() -> str:
 
 
 def prepare_gateway_update(incoming) -> tuple[dict, str]:
-    """Validate a Settings payload; return ``(persisted_shape, new_plaintext_key)``.
-
-    The plaintext key (``api_key``) is returned separately for the caller to
-    store in the vault; an empty key keeps the stored one.
-
-    Raises:
-        BadRequest: the payload is malformed.
-    """
-    if not isinstance(incoming, dict):
-        raise BadRequest('must be an object')
-    gateway_id = str(incoming.get('id') or '').strip()
-    if gateway_id and not _ID_RE.match(gateway_id):
-        raise BadRequest('id must be a lowercase identifier', field='id')
-    raw_sources = incoming.get('sources') or []
-    if not isinstance(raw_sources, list):
-        raise BadRequest('sources must be a list', field='sources')
-    sources = list(dict.fromkeys(str(s).strip() for s in raw_sources if str(s).strip()))
-    if len(sources) > _MAX_SOURCES or any(not _SOURCE_RE.match(s) for s in sources):
-        raise BadRequest('sources must be at most %d valid source ids' % _MAX_SOURCES,
-                         field='sources')
-    free_engines = str(incoming.get('free_engines') or 'fallback').strip()
-    if free_engines not in FREE_ENGINE_POLICIES:
-        raise BadRequest('free_engines must be one of %s' % ', '.join(FREE_ENGINE_POLICIES),
-                         field='free_engines')
-    for flag in ('enabled', 'full_content'):
-        if not isinstance(incoming.get(flag, False), bool):
-            raise BadRequest('%s must be a boolean' % flag, field=flag)
-    persisted = {
-        'enabled': incoming.get('enabled', False),
-        'id': gateway_id,
-        'sources': sources,
-        'full_content': incoming.get('full_content', False),
-        'free_engines': free_engines,
-        'credential_vault': SEARCH_GATEWAY_VAULT_ENTRY,
-    }
-    # A gateway this build has no catalog entry for (an export imported from
-    # another deployment) is kept; without an endpoint it simply stays inactive.
-    if gateway_id not in load_gateway_catalog() and incoming.get('endpoint'):
-        try:
-            persisted['endpoint'] = _valid_endpoint(incoming.get('endpoint'))
-        except ValueError as exc:
-            raise BadRequest(str(exc), field='endpoint') from exc
-    key = incoming.get('api_key') or ''
-    if not isinstance(key, str):
-        raise BadRequest('api_key must be a string', field='api_key')
-    if len(key.strip().encode('utf-8')) > _MAX_KEY_BYTES:
-        raise BadRequest('api_key exceeds %d bytes' % _MAX_KEY_BYTES, field='api_key')
-    return persisted, key.strip()
+    """Validate a Settings payload via Rust; return ``(persisted_shape, new_plaintext_key)``."""
+    catalog_ids = list(load_gateway_catalog()) if isinstance(incoming, dict) else []
+    res = _rc.call('host_search', {
+        'action': 'gateway_prepare_update',
+        'incoming': incoming,
+        'catalog_ids': catalog_ids,
+    }, sanitize=True, strict=False)
+    if not res.get('ok'):
+        field = res.get('field')
+        if field is not None:
+            raise BadRequest(res['error'], field=field)
+        raise BadRequest(res['error'])
+    return res['persisted'], res['api_key']
 
 
 def store_gateway_key(key: str) -> None:
@@ -205,53 +141,32 @@ def store_gateway_key(key: str) -> None:
     set_entry(SEARCH_GATEWAY_VAULT_ENTRY, key, note='search gateway API key')
 
 
-def _endpoint_for(gateway: dict) -> str:
-    entry = load_gateway_catalog().get(str(gateway.get('id') or ''))
-    if entry:
-        return entry['endpoint']
-    try:
-        return _valid_endpoint(gateway.get('endpoint'))
-    except ValueError:
-        return ''
-
-
 def public_gateway_settings(saved_search) -> dict:
     """The Settings UI projection: saved choices plus key presence, never the key."""
-    gateway = _saved_gateway(saved_search)
-    hint = _vault_hint()
-    return {
-        'enabled': bool(gateway.get('enabled', False)),
-        'id': str(gateway.get('id') or ''),
-        'endpoint': str(gateway.get('endpoint') or ''),
-        'sources': [str(s) for s in gateway.get('sources') or []],
-        'full_content': bool(gateway.get('full_content', False)),
-        'free_engines': (gateway.get('free_engines')
-                         if gateway.get('free_engines') in FREE_ENGINE_POLICIES else 'fallback'),
-        'has_key': bool(hint),
-        'key_hint': hint,
-    }
+    return _rc.call('host_search', {
+        'action': 'gateway_public_settings',
+        'saved_search': saved_search,
+        'hint': _vault_hint(),
+    }, sanitize=True, strict=False)
 
 
 def engine_settings(saved_search) -> dict:
-    """tofu-search ``configure()`` fields for the saved gateway (inactive when unusable)."""
+    """tofu-search ``configure()`` fields for the saved gateway (Rust-backed)."""
     gateway = _saved_gateway(saved_search)
-    policy = gateway.get('free_engines')
-    settings = {
-        'gateway_url': '',
-        'gateway_api_key': '',
-        'gateway_sources': [],
-        'gateway_full_content': bool(gateway.get('full_content', False)),
-        'free_engines': policy if policy in FREE_ENGINE_POLICIES else 'fallback',
-    }
-    sources = [str(s) for s in gateway.get('sources') or [] if _SOURCE_RE.match(str(s))]
-    if not gateway.get('enabled') or not sources:
-        return settings
-    endpoint = _endpoint_for(gateway)
-    key = _vault_key()
-    if not endpoint or not key:
+    catalog_endpoint = None
+    vault_key = ''
+    if gateway.get('enabled') and gateway.get('sources'):
+        entry = load_gateway_catalog().get(str(gateway.get('id') or ''))
+        if entry:
+            catalog_endpoint = entry['endpoint']
+        vault_key = _vault_key()
+    res = _rc.call('host_search', {
+        'action': 'gateway_engine_settings',
+        'saved_search': saved_search,
+        'catalog_endpoint': catalog_endpoint,
+        'vault_key': vault_key,
+    }, sanitize=True, strict=False)
+    if res.get('inactive_reason'):
         logger.warning('[SearchGateway] enabled gateway %r is inactive: %s',
-                       gateway.get('id') or 'custom',
-                       'no endpoint' if not endpoint else 'no key in the credential vault')
-        return settings
-    settings.update(gateway_url=endpoint, gateway_api_key=key, gateway_sources=sources)
-    return settings
+                       gateway.get('id') or 'custom', res['inactive_reason'])
+    return res['settings']

@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, ToSql};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::control::WorkerLeaseClock;
 use crate::error::{fail, internal, OpResult, StorageError};
@@ -18,10 +19,13 @@ use crate::turn_projection_cache::TurnProjectionCache;
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlValue {
     Null,
+    Bool(bool),
     Integer(i64),
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+    /// UTF-8 JSON document bytes: bound as BLOB on SQLite and JSONB (OID 3802) on PostgreSQL.
+    JsonBytes(Vec<u8>),
 }
 
 impl SqlValue {
@@ -29,9 +33,10 @@ impl SqlValue {
         matches!(self, SqlValue::Null)
     }
 
-    /// Python `int(value)` for an INTEGER/REAL/TEXT column.
+    /// Python `int(value)` for an INTEGER/REAL/TEXT/BOOL column.
     pub fn as_int(&self) -> Option<i64> {
         match self {
+            SqlValue::Bool(flag) => Some(*flag as i64),
             SqlValue::Integer(value) => Some(*value),
             SqlValue::Real(value) => Some(value.trunc() as i64),
             SqlValue::Text(text) => text.trim().parse().ok(),
@@ -41,6 +46,7 @@ impl SqlValue {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            SqlValue::Bool(flag) => Some(*flag as i64 as f64),
             SqlValue::Integer(value) => Some(*value as f64),
             SqlValue::Real(value) => Some(*value),
             SqlValue::Text(text) => text.trim().parse().ok(),
@@ -59,6 +65,13 @@ impl SqlValue {
     pub fn text_or_empty(&self) -> String {
         match self {
             SqlValue::Null => String::new(),
+            SqlValue::Bool(flag) => {
+                if *flag {
+                    "True".to_owned()
+                } else {
+                    String::new()
+                }
+            }
             SqlValue::Integer(value) => {
                 if *value == 0 {
                     String::new()
@@ -74,7 +87,7 @@ impl SqlValue {
                 }
             }
             SqlValue::Text(text) => text.clone(),
-            SqlValue::Blob(bytes) => {
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => {
                 if bytes.is_empty() {
                     String::new()
                 } else {
@@ -86,7 +99,7 @@ impl SqlValue {
 
     pub fn bytes(&self) -> Option<&[u8]> {
         match self {
-            SqlValue::Blob(bytes) => Some(bytes),
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => Some(bytes),
             SqlValue::Text(text) => Some(text.as_bytes()),
             _ => None,
         }
@@ -97,10 +110,11 @@ impl SqlValue {
     pub fn to_json(&self) -> OpResult<Value> {
         Ok(match self {
             SqlValue::Null => Value::Null,
+            SqlValue::Bool(flag) => Value::Bool(*flag),
             SqlValue::Integer(value) => Value::from(*value),
             SqlValue::Real(value) => crate::json::float_value(*value),
             SqlValue::Text(text) => Value::String(text.clone()),
-            SqlValue::Blob(_) => return internal("bytes are not JSON serializable"),
+            SqlValue::Blob(_) | SqlValue::JsonBytes(_) => return internal("bytes are not JSON serializable"),
         })
     }
 
@@ -108,10 +122,11 @@ impl SqlValue {
     pub fn truthy(&self) -> bool {
         match self {
             SqlValue::Null => false,
+            SqlValue::Bool(flag) => *flag,
             SqlValue::Integer(value) => *value != 0,
             SqlValue::Real(value) => *value != 0.0,
             SqlValue::Text(text) => !text.is_empty(),
-            SqlValue::Blob(bytes) => !bytes.is_empty(),
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => !bytes.is_empty(),
         }
     }
 }
@@ -120,10 +135,11 @@ impl ToSql for SqlValue {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(match self {
             SqlValue::Null => ToSqlOutput::Owned(SqliteValue::Null),
+            SqlValue::Bool(flag) => ToSqlOutput::Owned(SqliteValue::Integer(*flag as i64)),
             SqlValue::Integer(value) => ToSqlOutput::Owned(SqliteValue::Integer(*value)),
             SqlValue::Real(value) => ToSqlOutput::Owned(SqliteValue::Real(*value)),
             SqlValue::Text(text) => ToSqlOutput::Borrowed(ValueRef::Text(text.as_bytes())),
-            SqlValue::Blob(bytes) => ToSqlOutput::Borrowed(ValueRef::Blob(bytes)),
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => ToSqlOutput::Borrowed(ValueRef::Blob(bytes)),
         })
     }
 }
@@ -156,7 +172,7 @@ sql_from! {
     i32 => |v| SqlValue::Integer(v as i64),
     u32 => |v| SqlValue::Integer(v as i64),
     usize => |v| SqlValue::Integer(v as i64),
-    bool => |v| SqlValue::Integer(v as i64),
+    bool => SqlValue::Bool,
     f64 => SqlValue::Real,
     String => SqlValue::Text,
     &str => |v| SqlValue::Text(v.to_owned()),
@@ -287,18 +303,87 @@ pub struct LeaseSnapshot {
     pub utc_now_ms: i64,
 }
 
+pub enum SessionConn<'c> {
+    Sqlite(&'c Connection),
+    Postgres(RefCell<&'c mut crate::pg_wire::PgConnection>),
+}
+
 pub struct Session<'c> {
-    connection: &'c Connection,
+    connection: SessionConn<'c>,
     pub backend: &'static str,
     pub event_read_epoch: String,
     pub worker_hints: RefCell<WorkerHints>,
     lease_clock: Option<&'c WorkerLeaseClock>,
-    /// True inside a writer transaction (`BEGIN IMMEDIATE`).
+    /// True inside a writer transaction (`BEGIN IMMEDIATE` / PG read-write tx).
     pub writable: bool,
     /// `session.turn_projection_cache`: the backend's reconstructible cache
     /// (absent during bootstrap, like Python's cache-less startup session).
     pub turn_projection_cache: Option<&'c TurnProjectionCache>,
     logical_mutations: RefCell<Option<Vec<Value>>>,
+    checkpoint_steps: RefCell<Option<Vec<Value>>>,
+}
+
+fn wire_sql_value(value: &SqlValue) -> OpResult<Value> {
+    match value {
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => Ok(crate::codec::wire_bytes(bytes)),
+        other => other.to_json(),
+    }
+}
+
+fn wire_params(params: &[SqlValue]) -> OpResult<Vec<Value>> {
+    params.iter().map(wire_sql_value).collect()
+}
+
+fn normalize_observation_row(row: &Row, params: &[SqlValue]) -> OpResult<Value> {
+    const HEADERS_NS: &str = "native_sql_checkpoint_headers_v1";
+    const CALLBACK_FORMAT: &str = "tofu.native-checkpoint-storage/v1";
+    const PASSIVE_ENVELOPE_FORMAT: &str = "tofu.native-checkpoint-storage-passive/v1";
+    const PASSIVE_COLUMN: &str = "native_replay_passive";
+    const JSON_COLUMNS: [&str; 4] = ["value_json", "header_json", "snapshot_json", "config_json"];
+
+    let headers_in_params = params.iter().any(|param| param.as_str() == Some(HEADERS_NS));
+    let mut map = Map::new();
+    for (key, item) in &row.columns {
+        if key == PASSIVE_COLUMN {
+            continue;
+        }
+        let value = if JSON_COLUMNS.contains(&key.as_str()) && !item.is_null() {
+            let mut decoded = crate::codec::load(item)?;
+            if matches!(key.as_str(), "value_json" | "header_json") && headers_in_params {
+                if let Value::Object(obj) = &decoded {
+                    if obj.get("format").and_then(Value::as_str) == Some(PASSIVE_ENVELOPE_FORMAT) {
+                        if obj.len() != 5
+                            || !["format", "tenant_id", "owner_user_id", "task_id", "value"]
+                                .iter()
+                                .all(|k| obj.contains_key(*k))
+                        {
+                            return fail("database_conflict", "Native checkpoint replay passive envelope is invalid");
+                        }
+                        let key_json = crate::json::dumps(&serde_json::json!([
+                            obj["tenant_id"],
+                            obj["owner_user_id"],
+                            obj["task_id"]
+                        ]));
+                        let digest = hex::encode(Sha256::digest(&key_json));
+                        if params.iter().any(|param| param.as_str() == Some(digest.as_str())) {
+                            let mut patched = obj.clone();
+                            patched.insert("format".into(), Value::String(CALLBACK_FORMAT.into()));
+                            decoded = Value::Object(patched);
+                        }
+                    }
+                }
+            }
+            decoded
+        } else {
+            wire_sql_value(item)?
+        };
+        map.insert(key.clone(), value);
+    }
+    Ok(Value::Object(map))
+}
+
+fn observation_digest_value(normalized: &Value) -> String {
+    hex::encode(Sha256::digest(crate::json::dumps_sorted(normalized)))
 }
 
 impl<'c> Session<'c> {
@@ -309,7 +394,7 @@ impl<'c> Session<'c> {
         writable: bool,
     ) -> Self {
         Self {
-            connection,
+            connection: SessionConn::Sqlite(connection),
             backend: "sqlite",
             event_read_epoch: event_read_epoch.to_owned(),
             worker_hints: RefCell::new(WorkerHints::default()),
@@ -317,6 +402,26 @@ impl<'c> Session<'c> {
             writable,
             turn_projection_cache: None,
             logical_mutations: RefCell::new(None),
+            checkpoint_steps: RefCell::new(None),
+        }
+    }
+
+    pub fn new_postgres(
+        connection: &'c mut crate::pg_wire::PgConnection,
+        event_read_epoch: &str,
+        lease_clock: Option<&'c WorkerLeaseClock>,
+        writable: bool,
+    ) -> Self {
+        Self {
+            connection: SessionConn::Postgres(RefCell::new(connection)),
+            backend: "postgres",
+            event_read_epoch: event_read_epoch.to_owned(),
+            worker_hints: RefCell::new(WorkerHints::default()),
+            lease_clock,
+            writable,
+            turn_projection_cache: None,
+            logical_mutations: RefCell::new(None),
+            checkpoint_steps: RefCell::new(None),
         }
     }
 
@@ -331,6 +436,36 @@ impl<'c> Session<'c> {
 
     pub fn finish_logical_capture(&self) -> Vec<Value> {
         self.logical_mutations.borrow_mut().take().unwrap_or_default()
+    }
+
+    pub fn begin_checkpoint_capture(&self) {
+        *self.logical_mutations.borrow_mut() = Some(Vec::new());
+        *self.checkpoint_steps.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn is_checkpoint_capturing(&self) -> bool {
+        self.checkpoint_steps.borrow().is_some()
+    }
+
+    pub fn finish_checkpoint_capture(&self) -> (Vec<Value>, Vec<Value>) {
+        let mutations = self.logical_mutations.borrow_mut().take().unwrap_or_default();
+        let steps = self.checkpoint_steps.borrow_mut().take().unwrap_or_default();
+        (mutations, steps)
+    }
+
+    fn record_checkpoint_read(&self, method: &str, sql: &str, params: &[SqlValue], normalized: &Value) -> OpResult<()> {
+        if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+            let encoded_params = wire_params(params)?;
+            let digest = observation_digest_value(normalized);
+            steps.push(serde_json::json!({
+                "kind": "read",
+                "method": method,
+                "sql": sql,
+                "params": encoded_params,
+                "digest": digest,
+            }));
+        }
+        Ok(())
     }
 
     fn validate_logical_statement(&self, sql: &str) -> OpResult<()> {
@@ -348,39 +483,204 @@ impl<'c> Session<'c> {
     }
 
     fn record_logical_mutation(&self, sql: &str, params: &[SqlValue], rowcount: usize) -> OpResult<()> {
+        let mut recorded_index = None;
         if let Some(mutations) = self.logical_mutations.borrow_mut().as_mut() {
-            let params: Vec<Value> = params
-                .iter()
-                .map(|value| match value {
-                    SqlValue::Blob(bytes) => Ok(crate::codec::wire_bytes(bytes)),
-                    value => value.to_json(),
-                })
-                .collect::<OpResult<_>>()?;
+            let params = wire_params(params)?;
             mutations.push(serde_json::json!({"params": params, "rowcount": rowcount, "sql": sql}));
+            recorded_index = Some(mutations.len() - 1);
+        }
+        if let Some(index) = recorded_index {
+            if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+                steps.push(serde_json::json!({"kind": "mutation", "index": index}));
+            }
         }
         Ok(())
     }
 
+    /// `session.utf8_bytes_sql(column)`: backend expression yielding UTF-8 bytes
+    /// regardless of SQLite database encoding (UTF-8 / UTF-16LE / UTF-16BE).
+    pub fn utf8_bytes_sql(&self, column: &str) -> OpResult<String> {
+        match &self.connection {
+            SessionConn::Sqlite(conn) => {
+                conn.create_scalar_function(
+                    "tofu_utf8_bytes",
+                    1,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                        | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                    |ctx| {
+                        let text: String = ctx.get(0)?;
+                        Ok(text.into_bytes())
+                    },
+                )?;
+                Ok(format!("tofu_utf8_bytes({column})"))
+            }
+            SessionConn::Postgres(_) => Ok(format!("convert_to({column}, 'UTF8')")),
+        }
+    }
+
+    /// `utf8_byte_order(session, column, descending)`: order a trusted column by
+    /// UTF-8 byte length, then unsigned UTF-8 byte order.
+    pub fn utf8_byte_order(&self, column: &str, descending: bool) -> OpResult<String> {
+        let binary = self.utf8_bytes_sql(column)?;
+        let direction = if descending { " DESC" } else { "" };
+        Ok(format!("length({binary}){direction},{binary}{direction}"))
+    }
+
     /// `session.worker_lease_authority()`.
     pub fn worker_lease_authority(&self) -> Result<LeaseSnapshot, StorageError> {
-        let Some(clock) = self.lease_clock else {
-            return Err(StorageError::new("database_internal", "Worker lease authority is unavailable"));
+        match &self.connection {
+            SessionConn::Sqlite(_) => {
+                let Some(clock) = self.lease_clock else {
+                    return Err(StorageError::new("database_internal", "Worker lease authority is unavailable"));
+                };
+                let (lease_now_ms, utc_now_ms) = clock.snapshot();
+                Ok(LeaseSnapshot { epoch: self.event_read_epoch.clone(), lease_now_ms, utc_now_ms })
+            }
+            SessionConn::Postgres(_) => self.postgres_worker_lease_authority(),
+        }
+    }
+
+    fn postgres_worker_lease_authority(&self) -> Result<LeaseSnapshot, StorageError> {
+        const CLOCK_FORMAT: &str = "tofu.worker-lease-clock/v1";
+        const EPOCH_LEN: usize = 32;
+        const MAX_STATE_BYTES: i64 = 128;
+
+        if let Some(clock) = self.lease_clock {
+            let epoch = self.postgres_injected_worker_lease_epoch()?;
+            let (lease_now_ms, utc_now_ms) = clock.snapshot();
+            return Ok(LeaseSnapshot { epoch, lease_now_ms, utc_now_ms });
+        }
+
+        let row = match self.fetch_one_raw(
+            "SELECT public.tofu_worker_lease_clock_v1() AS clock, \
+             oid AS database_oid FROM pg_database WHERE datname=current_database()",
+            &[],
+        ) {
+            Ok(row) => row,
+            Err(crate::error::Failure::Postgres(err)) if err.sqlstate() == "42883" => {
+                return Err(StorageError::new(
+                    "database_unavailable",
+                    "PostgreSQL worker leases require the shared server clock module",
+                ));
+            }
+            Err(other) => return Err(crate::error::map_failure(other, false)),
         };
-        let (lease_now_ms, utc_now_ms) = clock.snapshot();
-        Ok(LeaseSnapshot { epoch: self.event_read_epoch.clone(), lease_now_ms, utc_now_ms })
+
+        let invalid = || StorageError::new("database_internal", "Invalid shared server worker lease clock");
+        let Some(row) = row else {
+            return Err(invalid());
+        };
+        let database_oid = match row.get("database_oid") {
+            SqlValue::Integer(oid) if *oid > 0 => *oid,
+            _ => return Err(invalid()),
+        };
+        let clock_val = crate::codec::load(row.get("clock")).map_err(|_| invalid())?;
+        let Some(obj) = clock_val.as_object() else {
+            return Err(invalid());
+        };
+        if obj.len() != 5 {
+            return Err(invalid());
+        }
+        for required in ["format", "epoch", "nowMs", "utcMs", "stateBytes"] {
+            if !obj.contains_key(required) {
+                return Err(invalid());
+            }
+        }
+        if obj.get("format").and_then(Value::as_str) != Some(CLOCK_FORMAT) {
+            return Err(invalid());
+        }
+        let Some(raw_epoch) = obj.get("epoch").and_then(Value::as_str) else {
+            return Err(invalid());
+        };
+        if raw_epoch.len() != EPOCH_LEN || !raw_epoch.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(invalid());
+        }
+        let strict_int = |key: &str| -> Option<i64> {
+            match obj.get(key) {
+                Some(Value::Number(n)) if !n.is_f64() || n.as_i64().is_some() => n.as_i64(),
+                _ => None,
+            }
+        };
+        let (Some(now_ms), Some(utc_ms), Some(state_bytes)) =
+            (strict_int("nowMs"), strict_int("utcMs"), strict_int("stateBytes"))
+        else {
+            return Err(invalid());
+        };
+        if !(1..=MAX_STATE_BYTES).contains(&state_bytes) {
+            return Err(invalid());
+        }
+        let material = format!("{CLOCK_FORMAT}\0{database_oid}\0{raw_epoch}");
+        let epoch = hex::encode(Sha256::digest(material.as_bytes()))[..EPOCH_LEN].to_owned();
+        Ok(LeaseSnapshot { epoch, lease_now_ms: now_ms, utc_now_ms: utc_ms })
+    }
+
+    fn postgres_injected_worker_lease_epoch(&self) -> Result<String, StorageError> {
+        let unavailable = || StorageError::new("database_internal", "Worker database lease epoch is unavailable");
+        let row = self
+            .fetch_one_raw(
+                "SELECT to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"') AS started, \
+                 oid AS database_oid FROM pg_database WHERE datname=current_database()",
+                &[],
+            )
+            .map_err(|failure| crate::error::map_failure(failure, false))?;
+        let Some(row) = row else {
+            return Err(unavailable());
+        };
+        let started = row.get("started").as_str().map(str::trim).unwrap_or("");
+        let database_oid = match row.get("database_oid") {
+            SqlValue::Integer(oid) if *oid > 0 => *oid,
+            _ => return Err(unavailable()),
+        };
+        if started.is_empty() {
+            return Err(unavailable());
+        }
+        let normalized_started = normalize_pg_utc_iso_micros(started).ok_or_else(unavailable)?;
+        let material = format!("tofu.worker-lease.postgres/v1\0{database_oid}\0{normalized_started}");
+        Ok(hex::encode(Sha256::digest(material.as_bytes()))[..32].to_owned())
+    }
+
+    pub fn sqlite_connection(&self) -> Option<&'c Connection> {
+        match &self.connection {
+            SessionConn::Sqlite(conn) => Some(conn),
+            SessionConn::Postgres(_) => None,
+        }
     }
 
     pub fn connection(&self) -> &Connection {
-        self.connection
+        match &self.connection {
+            SessionConn::Sqlite(conn) => conn,
+            SessionConn::Postgres(_) => panic!("raw SQLite Connection requested on PostgreSQL session"),
+        }
     }
 
-    /// The single physical writer already serializes every key.
-    pub fn lock_key(&self, _namespace: &str, _key: &str) {}
+    /// SQLite single physical writer already serializes every key; PostgreSQL
+    /// acquires a transaction-scoped two-key advisory lock.
+    pub fn lock_key(&self, namespace: &str, key: &str) {
+        if let SessionConn::Postgres(_) = &self.connection {
+            let _ = self.fetch_one_raw(
+                "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?)) AS locked",
+                &params![namespace, key],
+            );
+        }
+        if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
+            steps.push(serde_json::json!({"kind": "lock", "namespace": namespace, "key": key}));
+        }
+    }
 
     pub fn index_exists(&self, index_name: &str) -> OpResult<bool> {
-        Ok(self
-            .fetch_one("SELECT 1 AS present FROM sqlite_schema WHERE type='index' AND name=?", &params![index_name])?
-            .is_some())
+        match &self.connection {
+            SessionConn::Sqlite(_) => Ok(self
+                .fetch_one(
+                    "SELECT 1 AS present FROM sqlite_schema WHERE type='index' AND name=?",
+                    &params![index_name],
+                )?
+                .is_some()),
+            SessionConn::Postgres(_) => {
+                let row = self.fetch_one("SELECT to_regclass(?) AS registered_name", &params![index_name])?;
+                Ok(row.is_some_and(|r| r.get("registered_name").truthy()))
+            }
+        }
     }
 
     /// `cursor.rowcount` clamped at zero.
@@ -390,22 +690,37 @@ impl<'c> Session<'c> {
     /// Python's sqlite3 passes it; untrimmed text is prepared uncached.
     pub fn execute(&self, sql: &str, params: &[SqlValue]) -> OpResult<usize> {
         self.validate_logical_statement(sql)?;
-        if sql.len() != sql.trim_end().len() {
-            let mut statement = self.connection.prepare(sql)?;
-            let readonly = statement.readonly();
-            let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
-            while rows.next()?.is_some() {}
-            drop(rows);
-            let affected = if readonly { 0 } else { self.connection.changes() as usize };
-            self.record_logical_mutation(sql, params, affected)?;
-            return Ok(affected);
-        }
-        let mut statement = self.connection.prepare_cached(sql)?;
-        let readonly = statement.readonly();
-        let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
-        while rows.next()?.is_some() {}
-        drop(rows);
-        let affected = if readonly { 0 } else { self.connection.changes() as usize };
+        let affected = match &self.connection {
+            SessionConn::Sqlite(connection) => {
+                if sql.len() != sql.trim_end().len() {
+                    let mut statement = connection.prepare(sql)?;
+                    let readonly = statement.readonly();
+                    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                    while rows.next()?.is_some() {}
+                    drop(rows);
+                    if readonly {
+                        0
+                    } else {
+                        connection.changes() as usize
+                    }
+                } else {
+                    let mut statement = connection.prepare_cached(sql)?;
+                    let readonly = statement.readonly();
+                    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                    while rows.next()?.is_some() {}
+                    drop(rows);
+                    if readonly {
+                        0
+                    } else {
+                        connection.changes() as usize
+                    }
+                }
+            }
+            SessionConn::Postgres(conn) => {
+                let translated = crate::pg_backend::translate_sql_for_postgres(sql);
+                conn.borrow_mut().execute(&translated, params)?
+            }
+        };
         self.record_logical_mutation(sql, params, affected)?;
         Ok(affected)
     }
@@ -434,42 +749,96 @@ impl<'c> Session<'c> {
         Ok(affected)
     }
 
-    pub fn fetch_all(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
-        let mut statement = self.connection.prepare_cached(sql)?;
-        let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
-        let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut columns = Vec::with_capacity(names.len());
-            for (index, name) in names.iter().enumerate() {
-                columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
+    fn fetch_all_raw(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
+        match &self.connection {
+            SessionConn::Sqlite(connection) => {
+                let mut statement = connection.prepare_cached(sql)?;
+                let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
+                let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                let mut result = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut columns = Vec::with_capacity(names.len());
+                    for (index, name) in names.iter().enumerate() {
+                        columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
+                    }
+                    result.push(Row { columns });
+                }
+                Ok(result)
             }
-            result.push(Row { columns });
+            SessionConn::Postgres(conn) => {
+                let translated = crate::pg_backend::translate_sql_for_postgres(sql);
+                Ok(conn.borrow_mut().query_rows(&translated, params)?)
+            }
+        }
+    }
+
+    fn fetch_one_raw(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
+        match &self.connection {
+            SessionConn::Sqlite(connection) => {
+                let mut statement = connection.prepare_cached(sql)?;
+                let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
+                let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                let mut columns = Vec::with_capacity(names.len());
+                for (index, name) in names.iter().enumerate() {
+                    columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
+                }
+                Ok(Some(Row { columns }))
+            }
+            SessionConn::Postgres(conn) => {
+                let translated = crate::pg_backend::translate_sql_for_postgres(sql);
+                Ok(conn.borrow_mut().query_one(&translated, params)?)
+            }
+        }
+    }
+
+    fn fetch_one_recorded(&self, method: &str, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
+        let result = self.fetch_one_raw(sql, params)?;
+        if self.is_checkpoint_capturing() {
+            let normalized = match &result {
+                Some(row) => normalize_observation_row(row, params)?,
+                None => Value::Null,
+            };
+            self.record_checkpoint_read(method, sql, params, &normalized)?;
+        }
+        Ok(result)
+    }
+
+    pub fn fetch_all(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
+        let result = self.fetch_all_raw(sql, params)?;
+        if self.is_checkpoint_capturing() {
+            let normalized = Value::Array(
+                result.iter().map(|row| normalize_observation_row(row, params)).collect::<OpResult<Vec<_>>>()?,
+            );
+            self.record_checkpoint_read("fetch_all", sql, params, &normalized)?;
         }
         Ok(result)
     }
 
     pub fn fetch_one(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
-        let mut statement = self.connection.prepare_cached(sql)?;
-        let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
-        let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let mut columns = Vec::with_capacity(names.len());
-        for (index, name) in names.iter().enumerate() {
-            columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
-        }
-        Ok(Some(Row { columns }))
+        self.fetch_one_recorded("fetch_one", sql, params)
     }
 
-    /// The enclosing `BEGIN IMMEDIATE` already serializes this decision.
+    /// SQLite `BEGIN IMMEDIATE` already serializes; PostgreSQL locks the row `FOR UPDATE`.
     pub fn fetch_one_for_update(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
-        self.fetch_one(sql, params)
+        if self.backend == "postgres" {
+            let locked = format!("{} FOR UPDATE", sql.trim_end());
+            self.fetch_one_recorded("fetch_one_for_update", &locked, params)
+        } else {
+            self.fetch_one_recorded("fetch_one_for_update", sql, params)
+        }
     }
 
+    /// PostgreSQL locks one available queue row `FOR UPDATE SKIP LOCKED`.
     pub fn fetch_one_for_update_skip_locked(&self, sql: &str, params: &[SqlValue]) -> OpResult<Option<Row>> {
-        self.fetch_one(sql, params)
+        if self.backend == "postgres" {
+            let locked = format!("{} FOR UPDATE SKIP LOCKED", sql.trim_end());
+            self.fetch_one_recorded("fetch_one_for_update_skip_locked", &locked, params)
+        } else {
+            self.fetch_one_recorded("fetch_one_for_update_skip_locked", sql, params)
+        }
     }
 
     /// `session.worker_hints.queue_changed = True`.
@@ -495,6 +864,33 @@ pub fn require_writable(session: &Session<'_>) -> Result<(), StorageError> {
     } else {
         Err(StorageError::new("database_internal", "attempt to write a readonly database"))
     }
+}
+
+/// Normalize a PostgreSQL UTC timestamp string to Python's
+/// `datetime.astimezone(timezone.utc).isoformat(timespec='microseconds')`.
+pub fn normalize_pg_utc_iso_micros(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let normalized = trimmed.replacen(' ', "T", 1);
+    let (body, tz) = if let Some(b) = normalized.strip_suffix("+00:00") {
+        (b, "+00:00")
+    } else if let Some(b) = normalized.strip_suffix("+00") {
+        (b, "+00:00")
+    } else {
+        (normalized.strip_suffix('Z')?, "+00:00")
+    };
+    let (base, frac) = match body.split_once('.') {
+        Some((b, f)) => (b, f),
+        None => (body, "000000"),
+    };
+    if base.len() != 19 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let padded_frac =
+        if frac.len() >= 6 { frac[..6].to_owned() } else { format!("{frac}{}", "0".repeat(6 - frac.len())) };
+    Some(format!("{base}.{padded_frac}{tz}"))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ from typing import Any
 from lib.agent_core.execution_clock import task_execution_time_ms
 from lib.log import audit_log, get_logger
 from lib.tasks_pkg.executor import _finalize_tool_round, tool_registry
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.tool_dispatch._flags import (
     _call_id_signature,
     _execute_gateway_delegation_scope,
@@ -51,45 +52,38 @@ _PROGRAM_AUTHORING_ERRORS = frozenset({
 
 def _gateway_llm_round(round_entry, fallback_round_num) -> int:
     """Return a non-negative live round or reject ambiguous receipt identity."""
-    row = round_entry if isinstance(round_entry, Mapping) else {}
-    raw_round = row.get('llmRound')
-    if raw_round is None:
-        raw_round = fallback_round_num
-    if (not isinstance(raw_round, int) or isinstance(raw_round, bool)
-            or raw_round < 0):
-        raise ValueError(
-            'execute_tools requires a non-negative integer llmRound')
-    return raw_round
+    row = dict(round_entry) if isinstance(round_entry, Mapping) else None
+    return int(
+        _rust_bridge.call(
+            'handlers.gateway_llm_round',
+            {'round_entry': row, 'fallback_round_num': fallback_round_num},
+            sanitize=True,
+        )
+    )
 
 
 def _execute_gateway_receipt_key(
         task, tc_id, fn_args, round_entry, *, fallback_round_num=0):
-    """Key replay protection by call identity, round/world, and arguments.
-
-    Kimi commonly recycles positional IDs such as ``execute_tools_0`` on every
-    assistant message. An ID-only receipt therefore returns a stale result for
-    a different later call. Canonical argument hashing still deduplicates an
-    exact duplicate frame within the same round, while a new round or world
-    version executes afresh.
-    """
-    try:
-        canonical = json.dumps(
-            fn_args, ensure_ascii=False, sort_keys=True,
-            separators=(',', ':'), default=str)
-    except Exception as exc:
-        logger.debug(
-            '[ToolGateway] canonical argument serialization failed; using repr: %s',
-            exc,
-        )
-        canonical = repr(fn_args)
-    digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
-    llm_round = _gateway_llm_round(round_entry, fallback_round_num)
+    """Key replay protection by call identity, round/world, and arguments."""
+    row = dict(round_entry) if isinstance(round_entry, Mapping) else None
     attempt_id = str(
         task.get('_attemptId') or task.get('attemptId') or task.get('id') or '')
     world_version = str(
         task.get('_worldVersion') or task.get('worldVersion') or '')
-    return (f'{attempt_id}\x00{tc_id}\x00{llm_round}\x00'
-            f'{world_version}\x00{digest}')
+    return str(
+        _rust_bridge.call(
+            'handlers.execute_gateway_receipt_key',
+            {
+                'round_entry': row,
+                'fallback_round_num': fallback_round_num,
+                'attempt_id': attempt_id,
+                'tc_id': str(tc_id or ''),
+                'world_version': world_version,
+                'fn_args': fn_args,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _remember_execute_gateway_receipt(receipts, key, content, *, ok):
@@ -112,20 +106,6 @@ def _replay_execute_gateway_receipt(task, receipt, tc_id, rn, round_entry,
     _finalize(task, rn, round_entry, fn_name, content, ok=ok)
     return tc_id, content, False
 
-# Locks are runtime coordination objects and must never enter the persisted
-# task snapshot. Active callers retain a pooled lock; completed task identities
-# and receipt keys disappear automatically, avoiding both ID reuse and a
-# process-lifetime id(task) registry.
-#
-# Sibling gateway calls of one response run concurrently (owner decision
-# 2026-11-04, docs/contracts/TOOL_EXECUTION_POLICY.md "Sibling gateway calls
-# run concurrently"). ``_gateway_lock`` is the publication lock of the
-# task-shared gateway state: receipt table, child round numbers, program
-# ledger IDs, authoring-failure latches and the direct-sibling delegation
-# registry. It is never held across normalization, a program, a child batch's
-# execution or settlement. Child row allocation also announces those rows, so
-# the lock is taken before the task's event-lane locks and never while holding
-# one. One occurrence executes under its receipt claim.
 _GATEWAY_LOCKS = WeakLockPool(threading.RLock)
 _GATEWAY_RECEIPT_CLAIMS = WeakLockPool(threading.RLock)
 # Concurrent search_tools calls of one round bump the same per-task counts.
@@ -185,43 +165,44 @@ def _executable_catalog(task: dict[str, Any], fallback=None) -> list[dict]:
 def _schema_name(tool: Any) -> str:
     if not isinstance(tool, dict):
         return ''
-    fn = tool.get('function')
-    fn = fn if isinstance(fn, dict) else tool
-    return str(fn.get('name') or '').strip()
+    return str(
+        _rust_bridge.call('handlers.schema_name', {'tool': tool}, sanitize=True)
+    )
 
 
 def model_visible_tool_names(task: dict[str, Any]) -> frozenset[str]:
-    """Return the exact final provider surface, with assembly as fallback.
-
-    ``_tool_schema`` is the pre-transport proposal and can be wider than the
-    provider request after schema-budget fitting. The latest bounded
-    ``tool_wire_projection`` event records what the model actually received.
-    Standalone runners that do not emit request diagnostics fall back to their
-    latched wire schema.
-    """
-    events = task.get('events')
-    if isinstance(events, (list, tuple)):
-        for event in reversed(events):
-            if not isinstance(event, dict) \
-                    or event.get('type') != 'tool_wire_projection':
-                continue
-            names = event.get('toolNames')
-            if isinstance(names, (list, tuple)):
-                return frozenset(
-                    str(name).strip() for name in names if str(name).strip())
+    """Return the exact final provider surface, with assembly as fallback."""
+    raw_events = task.get('events')
+    projected_events = (
+        [
+            {'type': ev.get('type'), 'toolNames': ev.get('toolNames')}
+            for ev in raw_events
+            if isinstance(ev, dict) and ev.get('type') == 'tool_wire_projection'
+        ]
+        if isinstance(raw_events, (list, tuple))
+        else None
+    )
     schemas = task.get('_tool_schema')
-    if not isinstance(schemas, (list, tuple)):
-        return frozenset()
-    return frozenset(name for name in map(_schema_name, schemas) if name)
+    return frozenset(
+        _rust_bridge.call(
+            'handlers.model_visible_tool_names',
+            {
+                'events': projected_events,
+                'tool_schema': list(schemas) if isinstance(schemas, (list, tuple)) else None,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _search_execution_gateway(task):
-    names = model_visible_tool_names(task)
-    if EXECUTE_NAME in names:
-        return EXECUTE_NAME
-    if EXECUTE_PROGRAM_NAME in names and EXECUTE_TOOLS_NAME not in names:
-        return EXECUTE_PROGRAM_NAME
-    return EXECUTE_TOOLS_NAME if EXECUTE_TOOLS_NAME in names else EXECUTE_NAME
+    return str(
+        _rust_bridge.call(
+            'handlers.search_execution_gateway',
+            {'visible_names': list(model_visible_tool_names(task))},
+            sanitize=True,
+        )
+    )
 
 
 def _finalize(task: dict[str, Any], rn: int, round_entry: dict[str, Any],
@@ -234,10 +215,6 @@ def _finalize(task: dict[str, Any], rn: int, round_entry: dict[str, Any],
         'type': 'tool_gateway', 'toolName': name, 'title': name,
         'content': content, 'badge': badge,
     }]
-    # The verdict goes THROUGH the finalize seam so it is stamped before the
-    # tool_result event is built and rides that frame — stamping it after the
-    # emit (the old shape) shipped a verdict-less frame the client settled as
-    # 'done', so a failed gateway call rendered ✓ until the next reload.
     _finalize_tool_round(
         task, rn, round_entry, display_results,
         query_override=query_override or name,
@@ -245,18 +222,21 @@ def _finalize(task: dict[str, Any], rn: int, round_entry: dict[str, Any],
         status='done' if ok else 'error')
 
 
-
-
 def _note_search_query(task: dict[str, Any], fn_args: Any, catalog) -> int:
     """Break repeated searches only while the current catalog is unchanged."""
     if not isinstance(fn_args, dict):
         return 0
-    fingerprint = hashlib.sha256('\x00'.join(
-        sorted(_schema_name(tool) for tool in catalog)).encode()).hexdigest()
-    key = '{}\x00{}\x00{}'.format(
-        fingerprint,
-        str(fn_args.get('namespace') or '').strip().lower(),
-        str(fn_args.get('query') or '').strip().lower())
+    key = str(
+        _rust_bridge.call(
+            'handlers.search_query_key',
+            {
+                'catalog': list(catalog or ()),
+                'namespace': str(fn_args.get('namespace') or ''),
+                'query': str(fn_args.get('query') or ''),
+            },
+            sanitize=True,
+        )
+    )
     with _SEARCH_QUERY_COUNTS_LOCK:
         counts = task.setdefault('_tool_search_query_counts', {})
         if not isinstance(counts, dict):
@@ -269,40 +249,41 @@ def _note_search_query(task: dict[str, Any], fn_args: Any, catalog) -> int:
 
 
 def _with_browser_availability(result, task, catalog, fn_args):
-    """Keep direct and programmatic discovery on the same owner evidence."""
     if result.get('status') == 'ok':
         from lib.browser.availability import browser_search_availability
-        # Owner identity is optional only in offline schema tests. Never probe
-        # the operator/global client view when the task has no authenticated owner.
         availability = browser_search_availability(
             int(task.get('_userId') or 0), str(fn_args.get('query') or ''),
             str(fn_args.get('namespace') or ''),
             (_schema_name(tool) for tool in catalog))
         if availability:
-            result['capability_availability'] = [availability]
-            if availability.get('tool_name'):
-                result.pop('missing_name', None)
-            result['notice'] = (
-                (result['notice'] + ' ' if result.get('missing_name') else '')
-                + availability['message'] + ' ' + availability['recovery_hint'])
+            result = _rust_bridge.call(
+                'handlers.merge_capability_availability',
+                {'result': result, 'evidence': [availability], 'is_browser': True},
+                sanitize=True)
     return result
 
 
 def _with_capability_availability(result, task, catalog, fn_args, task_cfg=None):
-    """Add browser, curated-connector, dormant bundled-plugin and
-    environment-withheld tool evidence."""
     result = _with_browser_availability(result, task, catalog, fn_args)
     if result.get('status') != 'ok':
         return result
     from lib.mcp.connector_guidance import connector_search_availability
-    evidence = connector_search_availability(
-        int(task.get('_userId') or 0), str(fn_args.get('query') or ''),
-        str(fn_args.get('namespace') or ''),
-        (task.get('_executableToolNamespaceByName') or {}).values())
-    from lib.tools.optional_plugins import bundled_plugin_search_availability
     from lib.tools.environment_capabilities import environment_search_availability
+    from lib.tools.gateway import disabled_tool_search_availability
+    from lib.tools.optional_plugins import bundled_plugin_search_availability
+    _disabled_evidence = disabled_tool_search_availability(
+        str(fn_args.get('query') or ''),
+        str(fn_args.get('namespace') or ''),
+        task.get('_disabledTools') or (task_cfg or {}).get('disabledTools') or (),
+        task.get('_disabledCatalogToolNames') or (),
+        task.get('_executableToolNamespaceByName') or {},
+    )
     evidence = [
-        *evidence,
+        *connector_search_availability(
+            int(task.get('_userId') or 0), str(fn_args.get('query') or ''),
+            str(fn_args.get('namespace') or ''),
+            (task.get('_executableToolNamespaceByName') or {}).values()),
+        *_disabled_evidence,
         *bundled_plugin_search_availability(
             task_cfg or {}, fn_args.get('query'),
             fn_args.get('namespace'), (_schema_name(tool) for tool in catalog)),
@@ -311,19 +292,10 @@ def _with_capability_availability(result, task, catalog, fn_args, task_cfg=None)
             (_schema_name(tool) for tool in catalog)),
     ]
     if evidence:
-        result['capability_availability'] = [
-            *(result.get('capability_availability') or []), *evidence]
-        dormant_names = {
-            row['tool_name'] for row in evidence
-            if row.get('reason_code') in (
-                'bundled_plugin_not_enabled', 'environment_capability_missing')}
-        if result.get('missing_name') in dormant_names:
-            # The tool exists: it is gated, not a hallucinated name.
-            result.pop('missing_name', None)
-        result['notice'] = ' '.join(filter(None, [
-            result.get('notice'),
-            *(f"{row['message']} {row['recovery_hint']}" for row in evidence),
-        ]))
+        result = _rust_bridge.call(
+            'handlers.merge_capability_availability',
+            {'result': result, 'evidence': evidence, 'is_browser': False},
+            sanitize=True)
     return result
 
 
@@ -356,89 +328,43 @@ def handle_search_tools(
             disclosed_names=search_disclosed)
     except Exception as exc:
         search_exception = exc
-        # Local retrieval must fail open. Keep native schemas server-owned,
-        # mark subsequent rounds to send the complete catalog, and give this
-        # round a compact hidden-tool directory so it can recover immediately.
         logger.warning('[ToolSearch] local catalog search failed: %s; '
                        'failing open to hidden executable catalog', exc,
                        exc_info=True)
         task['_tool_search_fail_open'] = True
-        items = []
-        for tool in catalog:
-            fn = tool.get('function') if isinstance(tool, dict) else None
-            if not isinstance(fn, dict) or not fn.get('name'):
-                continue
-            if str(fn['name']) in visible_names:
-                continue
-            params = fn.get('parameters') or {}
-            properties = params.get('properties') \
-                if isinstance(params, dict) else {}
-            items.append({
-                'name': str(fn['name']),
-                'description': ' '.join(
-                    str(fn.get('description') or '').split())[:240],
-                'arguments_schema': {
-                    'type': 'object',
-                    'properties': {
-                        str(name): {
-                            'type': str((schema or {}).get('type') or 'any')
-                        }
-                        for name, schema in (properties or {}).items()
-                        if isinstance(schema, dict)
-                    },
-                    'required': list(params.get('required') or [])
-                    if isinstance(params, dict) else [],
+        gateway_name = _search_execution_gateway(task)
+        result = dict(
+            _rust_bridge.call(
+                'handlers.build_fail_open_directory',
+                {
+                    'catalog': list(catalog),
+                    'visible_names': list(visible_names),
+                    'query': str(fn_args.get('query') or ''),
+                    'execution_gateway': gateway_name,
+                    'notice': search_execution_notice(gateway_name),
                 },
-            })
-            if len(items) >= 20:
-                break
-        result = {
-            'status': 'ok', 'query': str(fn_args.get('query') or ''),
-            'items': items, 'total': len(items), 'next_cursor': None,
-            'execute_with': _search_execution_gateway(task),
-            'fail_open': True,
-            'directory_truncated': (
-                len(items) < sum(
-                    _schema_name(tool) not in visible_names
-                    for tool in catalog if _schema_name(tool))),
-            'warning': (
-                'Local search failed; hidden executable catalog restored.'),
-            'notice': search_execution_notice(_search_execution_gateway(task)),
-        }
+                sanitize=True,
+            )
+        )
     if result.get('status') == 'ok':
         result = _with_capability_availability(
             result, task, catalog, fn_args, task_cfg=cfg)
         repeat = _note_search_query(task, fn_args, catalog)
-        # Search result schemas are model disclosures, not imports. Remember
-        # only the page actually returned; pagination can still disclose later
-        # candidates, while an unchanged schema cannot reappear next round.
         from lib.tools.disclosure_state import record_search_items
         record_search_items(task, result.get('items'), catalog=catalog)
-        if repeat >= 2:
+        rep_eval = _rust_bridge.call(
+            'handlers.evaluate_repeated_search_notice',
+            {'result': result, 'repeat': repeat}, sanitize=True)
+        if rep_eval.get('apply'):
             result['repeated_query'] = repeat
-            exact_recovery = bool(
-                result.get('already_disclosed')
-                or result.get('already_visible')
-                or result.get('resolved_name'))
-            if exact_recovery:
-                # Re-reading one schema after compaction dropped it is a
-                # legitimate recovery, not a re-search loop: keep the
-                # recovery notice that says how to call the tool.
-                logger.info(
-                    '[ToolSearch] repeated exact-name recovery x%d task=%s '
-                    'query=%.80r', repeat, task.get('id'),
-                    fn_args.get('query'))
-            elif not result.get('capability_availability'):
-                result['notice'] = (
-                    f'This exact search has already run {repeat} times in this '
-                    'task against an unchanged catalog — the outcome cannot '
-                    'change. Break the loop: act on the results above, or treat '
-                    'the capability as unavailable this turn and proceed without '
-                    're-searching.')
-                logger.warning(
-                    '[ToolSearch] repeated query x%d task=%s query=%.80r — '
-                    're-searching a stable catalog cannot change the outcome',
-                    repeat, task.get('id'), fn_args.get('query'))
+            if rep_eval.get('exact_recovery'):
+                logger.info('[ToolSearch] repeated exact-name recovery x%d task=%s query=%.80r',
+                            repeat, task.get('id'), fn_args.get('query'))
+            elif rep_eval.get('notice'):
+                result['notice'] = rep_eval['notice']
+                logger.warning('[ToolSearch] repeated query x%d task=%s query=%.80r — '
+                               're-searching a stable catalog cannot change the outcome',
+                               repeat, task.get('id'), fn_args.get('query'))
         if result.get('missing_name'):
             logger.info(
                 '[ToolSearch] exact-name miss task=%s query=%.80r total=%s',
@@ -464,89 +390,71 @@ def handle_search_tools(
 
 
 def _gateway_round_base(task: dict[str, Any]) -> int:
-    existing = []
     raw_rounds = task.get('toolRounds')
-    for row in raw_rounds if isinstance(raw_rounds, list) else []:
-        if not isinstance(row, dict):
-            continue
-        round_number = row.get('roundNum')
-        if (isinstance(round_number, int) and not isinstance(round_number, bool)
-                and 8_700_000 <= round_number < 8_800_000):
-            existing.append(round_number)
-    return max(existing, default=8_699_999) + 1
+    projected = [
+        {'roundNum': row.get('roundNum')}
+        for row in (raw_rounds if isinstance(raw_rounds, list) else [])
+        if isinstance(row, dict)
+    ]
+    return int(
+        _rust_bridge.call(
+            'handlers.gateway_round_base', {'tool_rounds': projected}, sanitize=True
+        )
+    )
 
 
 def _approval_summary(round_entry: dict[str, Any] | None) -> dict[str, Any]:
-    row = round_entry or {}
-    required = bool(row.get('approvalId') or row.get('approvalMeta'))
-    if not required:
-        return {'required': False, 'status': 'not_required'}
-    return {'required': True,
-            'status': ('rejected' if row.get('status') == 'rejected'
-                       else 'approved')}
+    projected = (
+        {
+            'approvalId': round_entry.get('approvalId'),
+            'approvalMeta': bool(round_entry.get('approvalMeta')),
+            'status': round_entry.get('status'),
+        }
+        if isinstance(round_entry, dict)
+        else None
+    )
+    return dict(
+        _rust_bridge.call(
+            'handlers.approval_summary', {'round_entry': projected}, sanitize=True
+        )
+    )
 
 
 def _receipt_from_round(call: dict[str, Any], row: dict[str, Any] | None,
                         output: Any, started: float,
                         internal_delivery: dict[str, Any] | None = None,
                         ) -> dict[str, Any]:
-    """Build the ordinary receipt for a child that executed here."""
-    name = str((call.get('function') or {}).get('name') or '')
-    status = str((row or {}).get('status') or 'done')
-    if status in ('searching', 'executing', 'pending_approval'):
-        status = 'done'
     from lib.tools.result_value import CanonicalReceipt
-    receipt = CanonicalReceipt({
-        'call_id': str(call.get('id') or ''), 'name': name,
-        'status': status, 'approval': _approval_summary(row),
-        'duration': max(0, int((time.monotonic() - started) * 1000)),
-        'source': str(call.get('source') or 'execute_calls'),
-    }, canonical=getattr(internal_delivery, 'canonical', None))
     delivered_output = (
         internal_delivery.get('content')
         if isinstance(internal_delivery, dict) and 'content' in internal_delivery else output)
-    if status in ('error', 'rejected', 'aborted'):
-        receipt['error'] = delivered_output
-    else:
-        receipt['output'] = delivered_output
-    if isinstance(internal_delivery, dict):
-        receipt.update({key: internal_delivery[key] for key in
-                        ('canonicalRef', 'resultId', 'retentionError') if key in internal_delivery})
-        receipt['output_truncated'] = bool(
-            internal_delivery.get('truncated') if 'content' in internal_delivery
-            else ((row or {}).get('toolResultEvidence') or {}).get('truncated'))
-        receipt['raw_output_bytes'] = max(
-            0, int(internal_delivery.get('rawBytes') or 0))
-        receipt['output_bytes'] = max(
-            0, int(internal_delivery.get('outputBytes') or 0))
-    repairs = call.get('_normalization_repairs') or []
-    if repairs:
-        receipt['normalization'] = {'repairs': repairs}
-    return receipt
+    built = _rust_bridge.call(
+        'handlers.build_gateway_receipt_from_round',
+        {
+            'call': call, 'row': row,
+            'delivered_output': delivered_output if isinstance(delivered_output, (str, dict, list, int, float, bool, type(None))) else str(delivered_output),
+            'duration_ms': max(0, int((time.monotonic() - started) * 1000)),
+            'approval': _approval_summary(row),
+            'internal_delivery': dict(internal_delivery) if isinstance(internal_delivery, dict) else None,
+        },
+        sanitize=True,
+    )
+    payload_key = 'error' if built['status'] in ('error', 'rejected', 'aborted') else 'output'
+    built[payload_key] = delivered_output
+    return CanonicalReceipt(built, canonical=getattr(internal_delivery, 'canonical', None))
 
 
 def _delegated_child_receipt(
     call: dict[str, Any], direct_call_id: str,
 ) -> dict[str, Any]:
     """Truthfully point at the direct sibling that owns this occurrence."""
-    name = str((call.get('function') or {}).get('name') or '')
-    reason = (
-        'Not executed here: this occurrence is identical to direct sibling '
-        f'{direct_call_id} in the same assistant response. The direct {name} '
-        'call is authoritative; use its separate tool result.')
-    return {
-        'call_id': str(call.get('id') or ''),
-        'name': name,
-        'status': 'delegated',
-        'delegation': {
-            'kind': 'same_response_direct_call',
-            'direct_call_id': str(direct_call_id),
-        },
-        'approval': {'required': False, 'status': 'not_required'},
-        'duration': 0,
-        'source': str(call.get('source') or 'execute_calls'),
-        'output': reason,
-    }
+    return dict(
+        _rust_bridge.call(
+            'handlers.delegated_child_receipt',
+            {'call': call, 'direct_call_id': str(direct_call_id)},
+            sanitize=True,
+        )
+    )
 
 
 def _partition_delegated_gateway_children(
@@ -627,21 +535,15 @@ def _execute_calls_with_direct_delegation(
 
 def _audit_gateway_repairs(task: dict[str, Any], call: dict[str, Any]) -> None:
     name = str((call.get('function') or {}).get('name') or '')
+    model = str(task.get('model') or '')
     for repair in call.get('_normalization_repairs') or ():
-        if not isinstance(repair, dict):
-            continue
-        detail = {
-            'tool': name, 'model': str(task.get('model') or ''),
-            'path': str(repair.get('path') or ''),
-            'kind': str(repair.get('kind') or ''),
-            'confidence': repair.get('confidence'),
-        }
-        # Tool names are public catalog metadata. Argument values may be
-        # sensitive, so their before/after forms stay out of audit logs.
-        if repair.get('path') == '$.name':
-            detail['attempted'] = repair.get('before')
-            detail['resolved'] = repair.get('after')
-        audit_log('tool_gateway_repaired', **detail)
+        detail = _rust_bridge.call(
+            'handlers.build_gateway_repair_audit_detail',
+            {'tool': name, 'model': model, 'repair': repair},
+            sanitize=True,
+        )
+        if isinstance(detail, dict):
+            audit_log('tool_gateway_repaired', **detail)
 
 
 def _execute_call_batch(
@@ -658,20 +560,9 @@ def _execute_call_batch(
         parse_tool_calls,
     )
 
-    # Do not add a gateway-child call-id cache here. The shared execution
-    # pipeline remints every completed/recycled child id and executes the new
-    # response occurrence. Its separate read cache may satisfy an idempotent
-    # read after freshness checks, but a receipt never substitutes for a new
-    # model action merely because name and arguments are equal.
     fresh = list(calls)
     if fresh:
         assistant = {'role': 'assistant', 'content': '', 'tool_calls': fresh}
-        # Key the start-clock map by OBJECT identity, never by call id: the
-        #   shared pipeline REMINTS any call id that already has a completed
-        #   receipt in this task (positional-id recycle / exact re-emit),
-        #   mutating ``call['id']`` in place — an id-keyed ``started`` then
-        #   raised KeyError for every reminted gateway child (latent since the
-        #   remint root fix; reachable by any recycled-id program call).
         started = {id(call): time.monotonic() for call in fresh}
         # Sibling gateway calls allocate child round numbers concurrently;
         # the allocation and its row publication form one step.
@@ -689,15 +580,6 @@ def _execute_call_batch(
             for parsed_call, _name, _call_id, _args, _round_num, parsed_row,
             _parse_error in parsed
         }
-        # ``execute_tool_pipeline`` appends role=tool results to the message
-        # list it receives.  Seed that local transcript with the assistant
-        # carrier that owns those calls, exactly like the top-level
-        # orchestrator does.  Passing an empty list produced a structurally
-        # impossible transcript (tool results with no preceding tool_calls):
-        # the attended post-tool snapshot then had to delete every result as
-        # an orphan, emitting a warning after each ``execute_tools`` child.
-        # Keeping the pair together also makes any future consumer of this
-        # local transcript inherit a valid OpenAI/Anthropic tool protocol.
         nested_messages: list[dict[str, Any]] = [assistant]
         from lib.tools.result_value import CanonicalBatchSink
         from lib.tasks_pkg.manager import task_user_id
@@ -716,15 +598,6 @@ def _execute_call_batch(
         finally:
             if internal_result_sink is not None:
                 internal_result_sink.finish()
-        # Pair by the owning call OBJECT inside this adjacent run. Even though
-        # the shared pipeline remints duplicate/recycled ids, a future repair
-        # regression must not let an id-keyed dict overwrite one sibling's
-        # output with another's.
-        # Multimodal children ride the frozen ``toolModelContent`` projection
-        # (owner-resolvable ``tofu-media:`` refs), never the live nested
-        # message: that one carries inline base64, which used to bloat the
-        # gateway payload (~275KB for one screenshot) until the v2 budget
-        # spilled it into a bare artifact pointer and blinded the model.
         output_by_call_object = {}
         for parsed_call, result_message in adjacent_tool_call_result_pairs(
                 nested_messages):
@@ -768,10 +641,6 @@ def _execute_normalized(
                 program_result_budget=program_result_budget,
                 sibling_turn=sibling_turn))
         return out
-    # ``calls`` is one semantic gateway batch. Keep every ordered occurrence
-    # intact; equal name+argument payloads at different positions are distinct
-    # model actions. The pipeline starts every child at once, retains all
-    # logical receipts and keeps only its call-order exceptions (_ordering).
     return _execute_call_batch(
         task, calls, cfg=cfg, project_path=project_path,
         project_enabled=project_enabled, model=model, llm_round=llm_round,
@@ -780,39 +649,20 @@ def _execute_normalized(
 
 
 def _program_run(task: dict[str, Any], call_id: str, source: str) -> dict[str, Any]:
-    from lib.tools.program_contract import (
-        MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES, MAX_TOOL_CALLS,
-    )
-    provider_call_id = call_id
-    # Sibling programs claim ledger IDs concurrently: lookup and append are
-    # one step.
+    from lib.tools.program_contract import MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES, MAX_TOOL_CALLS
     with _gateway_lock(task):
         runs = task.setdefault('programRuns', [])
         if not isinstance(runs, list):
             runs = []
             task['programRuns'] = runs
-        # Exact duplicate frames are handled by the outer round/world/argument
-        # receipt key before reaching execution. A new execution needs a new
-        # ledger occurrence even when the provider recycles its call ID.
-        used_ids = {
-            str(run.get('callId') or '')
-            for run in runs if isinstance(run, dict)
-        }
-        if call_id in used_ids:
-            ordinal = len(used_ids) + 1
-            base = str(call_id or 'program')[:80]
-            while f'{base}__tofu_local_{ordinal}' in used_ids:
-                ordinal += 1
-            call_id = f'{base}__tofu_local_{ordinal}'
-        run = {
-            'callId': call_id, 'gatewayCallId': provider_call_id,
-            'source': source, 'code': '', 'status': 'running',
-            'result': None, 'childCalls': [], 'tStart': task_execution_time_ms(task),
-            'limits': {
-                'maxSourceBytes': MAX_SOURCE_BYTES, 'maxCalls': MAX_TOOL_CALLS,
-                'maxOutputBytes': MAX_OUTPUT_BYTES,
-            },
-        }
+        used_ids = [str(r.get('callId') or '') for r in runs if isinstance(r, dict)]
+        run = dict(_rust_bridge.call(
+            'handlers.mint_program_run_record',
+            {'provider_call_id': str(call_id or ''), 'source': str(source or ''),
+             'used_ids': used_ids, 't_start': task_execution_time_ms(task),
+             'max_source_bytes': int(MAX_SOURCE_BYTES),
+             'max_calls': int(MAX_TOOL_CALLS), 'max_output_bytes': int(MAX_OUTPUT_BYTES)},
+            sanitize=True))
         runs.append(run)
     return run
 
@@ -848,46 +698,26 @@ def _publish_visible_todo_receipts(value: Any, candidates: dict) -> None:
 
 
 def _program_input_shapes(receipts):
-    """Bounded observed structure for recovery; never reveal child bodies.
-
-    Inspect only complete, inline, post-hook evidence already owned by this
-    program. A first array item is a sample, not an inferred result schema.
-    No repository read, tool execution or new retained cache occurs here.
-    """
-    def shape(value):
-        if isinstance(value, dict):
-            keys = list(value)
-            return {'type': 'object', 'keys': [key[:64] for key in keys[:8]],
-                    'omittedKeys': max(0, len(keys) - 8),
-                    'shortenedKeys': any(len(key) > 64 for key in keys[:8])}
-        if isinstance(value, list):
-            result = {'type': 'array', 'length': len(value)}
-            if value and not isinstance(value[0], list):
-                result['firstItem'] = shape(value[0])
-            return result
-        return {'type': ('null' if value is None else
-                         'boolean' if isinstance(value, bool) else
-                         'number' if isinstance(value, (int, float)) else 'string')}
-
-    inputs = []
+    """Bounded observed structure for recovery; never reveal child bodies."""
+    entries = []
     for receipt in receipts:
         canonical = getattr(receipt, 'canonical', None)
-        row = {'tool': receipt['name'], 'callId': receipt['call_id']}
+        entry = {'tool': receipt['name'], 'callId': receipt['call_id']}
         if canonical is not None:
-            row['executionStatus'] = canonical.execution_status
+            entry['executionStatus'] = canonical.execution_status
             if (canonical.retention_coverage == 'complete'
                     and not canonical.requires_reference()):
-                source = canonical.text()
-                try:
-                    row['shape'] = shape(json.loads(source))
-                except (ValueError, TypeError, RecursionError):
-                    row['shape'] = {'type': 'text', 'chars': len(source)}
+                entry['inlineText'] = canonical.text()
         if receipt.get('canonicalRef'):
-            row['canonicalRef'] = receipt['canonicalRef']
+            entry['canonicalRef'] = receipt['canonicalRef']
         if receipt.get('retentionError'):
-            row['retentionError'] = receipt['retentionError']
-        inputs.append(row)
-    return inputs
+            entry['retentionError'] = receipt['retentionError']
+        entries.append(entry)
+    return list(
+        _rust_bridge.call(
+            'handlers.program_input_shapes', {'entries': entries}, sanitize=True
+        )
+    )
 
 
 def _execute_program(
@@ -943,12 +773,6 @@ def _execute_program(
     logger.info('[PTC] local program start task=%s model=%s source=%.200s',
                 task.get('id'), model, source)
 
-    # ``task['_ptc_local']`` selects the local wire tier; it is not a second
-    # execution authority. JavaScript children use the same immutable task
-    # catalog, request-owned ToolContract validation, approval checks, and
-    # execution pipeline as ordinary ``execute_tools.calls``. In particular,
-    # discovery and the hosted-PTC eligible list never grant or remove local
-    # authority: a model that already knows a valid name/schema may call it.
     latch = task.get('_ptc_local')
     if isinstance(latch, dict) and latch:
         run['ptcLocal'] = {
@@ -988,9 +812,6 @@ def _execute_program(
 
     def call(name, arguments=None, call_id=None):
         nonlocal child_counter
-        # Only absence means an empty argument object. Truthiness coercion
-        # turned explicit invalid values such as ``[]``, ``""``, or ``0``
-        # into a valid no-arg call and could authorize unintended execution.
         raw = {
             'name': name,
             'arguments': {} if arguments is None else arguments,
@@ -1005,6 +826,7 @@ def _execute_program(
                 if '_toolContractDocumentsByName' in task else None))
         child_counter += 1
         if error:
+            error = _annotate_disabled_gateway_error(task, error)
             from lib.tasks_pkg.tool_call_outcome import (
                 audit_gateway_rejected_call)
             audit_gateway_rejected_call(task, error, source='execute_program')
@@ -1039,6 +861,8 @@ def _execute_program(
                     task.get('_toolContractDocumentsByName')
                     if '_toolContractDocumentsByName' in task else None))
             child_counter += 1
+            if error:
+                error = _annotate_disabled_gateway_error(task, error)
             prepared.append((raw, call_row, error))
             if error:
                 errors.append(error)
@@ -1051,25 +875,11 @@ def _execute_program(
                 _audit_gateway_repairs(task, call_row)
                 normalized.append(call_row)
         if errors:
-            # Preflight remains all-or-nothing. Return one ordered receipt
-            # per attempted call so the VM can hand off the actual rejection;
-            # dropping valid siblings makes that rejection look like a broken
-            # callback and obscures the fact that nothing was dispatched.
-            receipts = []
-            for raw, call_row, error in prepared:
-                identity = call_row or (raw if isinstance(raw, dict) else {})
-                function = identity.get('function')
-                name = function.get('name') if isinstance(function, dict) else identity.get('name')
-                receipts.append({
-                    'call_id': str(identity.get('id') or identity.get('call_id') or ''),
-                    'name': str(name or ''), 'status': 'error',
-                    'error': error or {
-                        'code': 'batch_rejected',
-                        'message': 'Batch rejected before execution because a sibling call is invalid',
-                        'cause': errors[0],
-                    }, 'approval': {'required': False, 'status': 'not_required'},
-                    'duration': 0, 'source': 'execute_program'})
-            return receipts
+            return list(_rust_bridge.call(
+                'handlers.build_batch_rejected_receipts',
+                {'prepared': [{'raw': r, 'call_row': c, 'error': e} for r, c, e in prepared],
+                 'first_error': errors[0]},
+                sanitize=True))
         results = _execute_normalized(
             task, normalized, execution if execution in (
                 'auto', 'parallel', 'sequential') else 'auto', cfg=cfg,
@@ -1131,34 +941,28 @@ def _execute_program(
         run['status'] = 'error'
         run['error'] = exc.as_dict()
         error_code = str(run['error'].get('code') or '')
-        if error_code in _PROGRAM_AUTHORING_ERRORS:
-            fallback = 'Correct the reported code error or use other available tools.'
-        elif error_code in {'output_limit', 'memory_limit', 'execution_limit'}:
-            fallback = 'Process or page smaller inputs and return only the needed findings.'
-        elif error_code in {'runtime_unavailable', 'runtime_integrity'}:
-            fallback = ('Use available tools directly or execute calls[]. '
-                        'Repair the reported runtime problem before using JavaScript again.')
-        elif error_code == 'cancelled':
-            fallback = 'Respect cancellation; do not resume the cancelled operation.'
-        else:
-            fallback = ('Inspect the reported cause before retrying; use other '
-                        'available tools for independent work.')
-        # A later authoring error does not undo earlier children. Put this
-        # before the specific hint so the model's 300-character view keeps it.
-        recovery = (
-            'Do not repeat completed child operations; inspect uncertain outcomes. '
-            'Reuse retained data via tools.inputs and tools.result. '
-            if canonical_receipts or run['childCalls'] or retained_inputs else '')
-        if error_code == 'cancelled':
-            recovery = ''
-        run['error']['retry_hint'] = (recovery + str(
-            run['error'].get('retry_hint') or fallback))[:300]
+        hint_spec = _rust_bridge.call(
+            'handlers.program_error_retry_hint',
+            {
+                'error_code': error_code,
+                'existing_hint': (
+                    str(run['error']['retry_hint'])
+                    if run['error'].get('retry_hint')
+                    else None
+                ),
+                'has_child_activity': bool(
+                    canonical_receipts or run['childCalls'] or retained_inputs
+                ),
+            },
+            sanitize=True,
+        )
+        run['error']['retry_hint'] = hint_spec['retryHint']
         native_stats = getattr(exc, 'execution_stats', None)
         if isinstance(native_stats, dict):
             run['stats'] = {**native_stats,
                 'result_delivery': program_result_budget.stats(),
                 'result_bytes': len(_json(run['error']).encode('utf-8'))}
-        if not run['childCalls'] and error_code in _PROGRAM_AUTHORING_ERRORS:
+        if not run['childCalls'] and hint_spec.get('isAuthoringError'):
             # Sibling programs settle concurrently; each update is one step.
             with _gateway_lock(task):
                 failure_count = min(
@@ -1200,6 +1004,39 @@ def _execute_program(
         run['internalResultBudget'] = program_result_budget.stats()
         run['tEnd'] = task_execution_time_ms(task)
         project_program_run(task, run, llm_round=llm_round, terminal=True)
+
+
+def _annotate_disabled_gateway_error(
+    task: dict[str, Any], error: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(error, dict):
+        return error
+    disabled = task.get('_disabledTools')
+    if not disabled:
+        return error
+    attempted = str(error.get('attempted') or error.get('name') or '').strip()
+    if not attempted:
+        return error
+    from lib.tools.gateway import matching_disabled_rule
+    ns = str((task.get('_executableToolNamespaceByName') or {}).get(attempted) or '')
+    matched = matching_disabled_rule(attempted, ns, disabled)
+    if not matched:
+        return error
+    return {
+        **error,
+        'code': 'tool_disabled_by_user',
+        'reason': 'disabled_by_user',
+        'retryable': False,
+        'disabled_rule': matched,
+        'message': (
+            f"Tool '{attempted}' was disabled by the user for this conversation "
+            f"(rule '{matched}') and cannot be executed."
+        ),
+        'retry_hint': (
+            'Do not call this tool again in this conversation unless the user '
+            're-enables it.'
+        ),
+    }
 
 
 def _nonretryable_batch_error(results):
@@ -1250,10 +1087,6 @@ def handle_execute_tools(
             task, receipt, tc_id, rn, round_entry, fn_name)
 
     with _receipt_claim(task, receipt_key):
-        # The first check above is the fast path. This second check is the
-        # race-closing path: two streamed/replayed copies can both miss before
-        # one claims the key, and a write must still execute only once. Only
-        # copies of this occurrence wait here; siblings run concurrently.
         receipt = receipts.get(receipt_key, _NO_RECEIPT)
         if receipt is not _NO_RECEIPT:
             return _replay_execute_gateway_receipt(
@@ -1281,11 +1114,15 @@ def handle_execute_tools(
             'warnings': normalized['warnings'],
         }
         if normalized['errors']:
+            annotated_errors = [
+                _annotate_disabled_gateway_error(task, _norm_error)
+                for _norm_error in normalized['errors']
+            ]
             payload['status'] = 'error'
-            payload['errors'] = normalized['errors']
+            payload['errors'] = annotated_errors
             from lib.tasks_pkg.tool_call_outcome import (
                 audit_gateway_rejected_call)
-            for _norm_error in normalized['errors']:
+            for _norm_error in annotated_errors:
                 audit_gateway_rejected_call(
                     task, _norm_error, source='execute_calls')
         elif normalized['program'] is not None:
@@ -1303,26 +1140,16 @@ def handle_execute_tools(
                 or (isinstance(local_latch, dict)
                     and local_latch.get('tier') == 'batch'))
             if program_disabled:
-                payload['program'] = {
-                    'status': 'error',
-                    'error': {
-                        'code': 'program_disabled',
-                        'reason': ('mode_off' if mode_off else
-                                   'authoring_failures' if authoring_fallback
-                                   else 'batch_tier'),
-                        'message': (
-                            'Program execution is disabled by programmaticCalling=off.'
-                            if mode_off else
-                            'Program execution is disabled for this task '
-                            'after repeated authoring failures.'
-                            if authoring_fallback else
-                            'Program execution is disabled by the configured '
-                            'batch tier.'),
-                        'retry_hint': (
-                            'Use ordinary tools directly, or execute a calls[] '
-                            'batch for independent work.'),
-                    },
-                }
+                payload['program'] = dict(
+                    _rust_bridge.call(
+                        'handlers.program_disabled_payload',
+                        {
+                            'mode_off': bool(mode_off),
+                            'authoring_fallback': bool(authoring_fallback),
+                        },
+                        sanitize=True,
+                    )
+                )
             else:
                 payload['program'] = _execute_program(
                     task, normalized['program'], tc_id, cfg=cfg,
@@ -1363,32 +1190,22 @@ def handle_execute_tools(
                                  **canonical_options,
                                  execution_status='ok' if payload['status'] == 'ok' else 'error')
         if program_entry and program is not None and program['status'] != 'ok':
-            # Project one typed failure while retaining canonical child evidence.
             from dataclasses import replace
             from lib.tools.result_envelope import typed_tool_error
             from lib.tools.result_value import TrustedResultText
-            error = program['error']
-            failure = typed_tool_error(str(error.get('code') or 'program_error'),
-                retryable=str(error.get('code') or '') in (_PROGRAM_AUTHORING_ERRORS
-                          | {'output_limit', 'memory_limit', 'execution_limit'}),
-                message=str(error.get('message') or ''),
-                next_action=str(error.get('retry_hint') or
-                    'Completed child calls remain settled. Use tools.inputs to reuse retained data; '
-                    'process or page large results and return the needed findings. '
-                    'Do not repeat completed tool effects.'))
-            diagnostics = {'detail': {key: value for key, value in error.items()
-                                      if key not in {'code', 'message', 'retry_hint'}}}
-            if program.get('inputShapes'):
-                diagnostics['inputs'] = program['inputShapes']
-            failure = replace(failure, items=(diagnostics,)).with_visible_bytes()
+            spec = _rust_bridge.call(
+                'handlers.build_program_error_envelope_spec',
+                {'error': program['error'], 'input_shapes': program.get('inputShapes')},
+                sanitize=True)
+            failure = typed_tool_error(
+                spec['code'], retryable=bool(spec['retryable']),
+                message=spec['message'], next_action=spec['next_action'])
+            failure = replace(failure, items=(spec['diagnostics'],)).with_visible_bytes()
             content = TrustedResultText(failure.to_envelope_text(),
                                         canonical=content.canonical, envelope=True)
         elif program is None and payload['status'] == 'partial_failure':
             failure = _nonretryable_batch_error(payload['results'])
             if failure is not None:
-                # Keep exact child evidence behind the same canonical result.
-                # Reuse the ordinary model view instead of echoing receipt
-                # transport controls inside this typed recovery envelope.
                 from dataclasses import replace
                 from lib.tools.result_surfaces import project_model_source
                 from lib.tools.result_value import TrustedResultText
@@ -1397,9 +1214,6 @@ def handle_execute_tools(
                 content = TrustedResultText(
                     failure.to_envelope_text(), canonical=content.canonical,
                     envelope=True)
-        # A mixed batch still exposes each successful child in the payload, but
-        # its outer settlement is a failure verdict. Never paint a failed child
-        # batch as a green/done gateway round merely because some work landed.
         ok = payload['status'] == 'ok'
         with _gateway_lock(task):
             _remember_execute_gateway_receipt(

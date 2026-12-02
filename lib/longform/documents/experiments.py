@@ -52,11 +52,13 @@ from pathlib import Path
 from lib.log import get_logger
 from lib.production.stages import Stage
 from lib.production.workflows import AgentToolWorkflow, WorkflowNode, run_workflow
+from lib.research import _rust_bridge as _rb
 
 logger = get_logger(__name__)
 
 __all__ = ['run_experiment_stage', 'EXPERIMENT_STAGES', 'DIRECTION_FILE', 'DIRECTION_SCHEMA',
-           'read_direction', 'log_intervention', 'summarize_cells', 'dossier_from_summary']
+           'read_direction', 'direction_from_research', 'log_intervention',
+           'summarize_cells', 'dossier_from_summary']
 
 DIRECTION_FILE = 'direction.json'
 DIRECTION_SCHEMA = 'tofu.research-direction/v1'
@@ -144,16 +146,73 @@ def log_intervention(run_dir, *, actor: str, stage: str, nature: str, detail: st
 
 
 def read_direction(run_dir) -> dict:
-    """The chosen direction; unknown fields are kept (the ideation stage adds
-    optional ones), missing required fields are refused."""
+    """The chosen direction; missing required fields are refused."""
     path = Path(run_dir) / DIRECTION_FILE
     direction = json.loads(path.read_text(encoding='utf-8'))
-    missing = [field for field in _DIRECTION_REQUIRED if direction.get(field) in (None, '', [])]
-    if missing:
-        raise ValueError(f'{path}: required direction fields missing: {missing}')
-    if direction['schema'] != DIRECTION_SCHEMA:
-        raise ValueError(f'{path}: schema {direction["schema"]!r} is not {DIRECTION_SCHEMA!r}')
-    return direction
+    return _rb.call(
+        'longform_validate_direction',
+        {'direction': direction, 'path_display': str(path)},
+        sanitize=True,
+    )
+
+
+def direction_from_research(
+    research_payload: dict,
+    out_dir: str | Path,
+    *,
+    venue: str = 'arr',
+    venue_year: int | None = None,
+    paper_type: str = 'long',
+    idea_index: int = 0,
+    writer_model: str = '',
+    judge_model: str = 'gpt-5.5',
+    project_lead: str = 'research-lead',
+) -> dict:
+    """Bridge ``produce_research`` output into direction.json, references.bib, and document_brief.json."""
+    from .pipeline import BRIEF_FILE
+
+    resolved_year = venue_year
+    if resolved_year is None:
+        try:
+            from . import venue_registry as reg
+            pinned = [ed for ed in reg.editions(venue) if ed.get('status') == 'pinned' and ed.get('year')]
+            if pinned:
+                resolved_year = max(int(ed['year']) for ed in pinned)
+        except (ImportError, KeyError, TypeError, ValueError) as exc:
+            logger.debug('venue_registry pinned year lookup failed for %r: %s', venue, exc)
+            resolved_year = None
+
+    built = _rb.call(
+        'longform_build_direction_from_research',
+        {
+            'research_payload': research_payload,
+            'venue': venue,
+            'resolved_year': resolved_year,
+            'paper_type': paper_type,
+            'idea_index': int(idea_index),
+            'writer_model': writer_model,
+            'judge_model': judge_model,
+            'project_lead': project_lead,
+        },
+        sanitize=True,
+    )
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    _write_json(out / DIRECTION_FILE, built['direction_doc'])
+    read_direction(out)
+    (out / 'references.bib').write_text(built['bib_text'], encoding='utf-8')
+    if built.get('survey_md'):
+        (out / 'survey.md').write_text(built['survey_md'] + '\n', encoding='utf-8')
+    _write_json(out / BRIEF_FILE, built['brief'])
+    return {
+        'out_dir': str(out),
+        'direction': str(out / DIRECTION_FILE),
+        'brief': str(out / BRIEF_FILE),
+        'references': str(out / 'references.bib'),
+        'bib_entries': int(built['bib_entries']),
+        'title': built['title'],
+    }
 
 
 def _budget_seconds(ctx: dict) -> float | None:
@@ -241,53 +300,11 @@ def _run_plan(ctx: dict) -> dict:
 
 def plan_errors(plan: dict, *, budget_seconds: float | None = None) -> list[str]:
     """Machine checks on a plan (the plan stage gate)."""
-    from lib.research.observation_audit import normalize_decision_rule
-    errors = []
-    for field in ('hypothesis', 'null_hypothesis', 'dataset', 'arms', 'comparison',
-                  'primary_metric', 'seeds', 'decision_rule', 'expected_seconds_per_cell'):
-        if plan.get(field) in (None, '', [], {}):
-            errors.append(f'plan field {field!r} is missing')
-    if errors:
-        return errors
-    arms = [arm for arm in plan['arms'] if isinstance(arm, dict)]
-    names = [str(arm.get('name') or '') for arm in arms]
-    if len(names) != len(plan['arms']) or len(set(names)) != len(names):
-        errors.append('arm names must be present and unique')
-    errors += [f'arm name {name!r} must be an identifier' for name in names
-               if not _NAME_RE.match(name)]
-    roles = {str(arm.get('name')): arm.get('role') for arm in arms}
-    comparison = plan['comparison'] if isinstance(plan['comparison'], dict) else {}
-    if roles.get(comparison.get('method')) != 'method':
-        errors.append('comparison.method must name an arm whose role is method')
-    if roles.get(comparison.get('baseline')) != 'baseline':
-        errors.append('comparison.baseline must name an arm whose role is baseline')
-    metrics = [plan['primary_metric'], *(plan.get('secondary_metrics') or [])]
-    metric_names = [str((m or {}).get('name') or '') for m in metrics if isinstance(m, dict)]
-    if len(metric_names) != len(metrics) or len(set(metric_names)) != len(metric_names):
-        errors.append('metric names must be present and unique')
-    errors += [f'metric name {name!r} must be an identifier' for name in metric_names
-               if not _NAME_RE.match(name)]
-    errors += [f'metric {m.get("name")!r}: direction must be higher or lower'
-               for m in metrics if isinstance(m, dict) and m.get('direction') not in ('higher', 'lower')]
-    try:
-        rule = normalize_decision_rule(plan['decision_rule'])
-        if rule['direction'] != (plan['primary_metric'] or {}).get('direction'):
-            errors.append('decision_rule.direction must equal the primary metric direction')
-    except ValueError:
-        errors.append('decision_rule must be exactly {direction, minimum_effect, '
-                      'uncertainty_multiplier} with finite numbers and a positive multiplier')
-    seeds = plan['seeds']
-    low, high = _seed_bounds()
-    if (not isinstance(seeds, list) or any(type(seed) is not int for seed in seeds)
-            or len(set(seeds)) != len(seeds) or not low <= len(seeds) <= high):
-        errors.append(f'seeds must be {low}-{high} distinct integers')
-    per_cell = plan['expected_seconds_per_cell']
-    if not _number(per_cell) or per_cell <= 0:
-        errors.append('expected_seconds_per_cell must be a positive number')
-    elif budget_seconds and per_cell > budget_seconds:
-        errors.append(f'one cell is expected to take {per_cell}s, over the '
-                      f'{budget_seconds:.0f}s compute budget')
-    return errors
+    return _rb.call(
+        'longform_experiment_plan_errors',
+        {'plan': plan, 'budget_seconds': budget_seconds},
+        sanitize=True,
+    )
 
 
 def _gate_plan(ctx: dict, art: dict) -> list:
@@ -340,8 +357,7 @@ _CELL_CONTRACT = (
 
 
 def _python_block(content: str) -> str:
-    match = re.search(r'```(?:python)?\s*\n(.*?)```', content or '', re.DOTALL)
-    return (match.group(1) if match else content or '').strip() + '\n'
+    return str(_rb.call('longform_python_block', {'content': content or ''}))
 
 
 def _cell_name(arm: str, seed: int) -> str:
@@ -557,87 +573,12 @@ def _checked_run(ctx: dict, art: dict) -> tuple[list, dict]:
 # ── analyze ────────────────────────────────────────────────────────────────
 
 def summarize_cells(plan: dict, cells: dict) -> dict:
-    """Deterministic statistics over ``{cell_name: cell_json}``. Every number
-    is rounded to four significant digits once, here; the paper states these
-    stored values. The decision uses only the pre-registered comparison."""
-    from lib.research.observation_audit import measured_outcome, paired_statistics
-    metrics = [plan['primary_metric'], *(plan.get('secondary_metrics') or [])]
-    arms = {}
-    for arm in plan['arms']:
-        name = arm['name']
-        per_metric = {}
-        for metric in metrics:
-            values = [cells[_cell_name(name, seed)]['metrics'][metric['name']]
-                      for seed in plan['seeds'] if _cell_name(name, seed) in cells]
-            if not values:
-                continue
-            mean = math.fsum(values) / len(values)
-            std = (math.sqrt(math.fsum((v - mean) ** 2 for v in values) / (len(values) - 1))
-                   if len(values) > 1 else 0.0)
-            per_metric[metric['name']] = {'mean': _sig(mean), 'std': _sig(std), 'n': len(values),
-                                          'min': _sig(min(values)), 'max': _sig(max(values))}
-        arms[name] = {'role': arm['role'], 'description': arm.get('description', ''),
-                      'metrics': per_metric}
-    comparisons = []
-    method = plan['comparison']['method']
-    rule = plan['decision_rule']
-    for arm in plan['arms']:
-        if arm['name'] == method:
-            continue
-        for metric in metrics:
-            seeds = [seed for seed in plan['seeds']
-                     if _cell_name(method, seed) in cells and _cell_name(arm['name'], seed) in cells]
-            row = {'method': method, 'baseline': arm['name'], 'metric': metric['name'],
-                   'direction': metric['direction'], 'seeds': seeds, 'n': len(seeds),
-                   'preregistered': (arm['name'] == plan['comparison']['baseline']
-                                     and metric['name'] == plan['primary_metric']['name'])}
-            try:
-                mean, se = paired_statistics(
-                    [cells[_cell_name(method, s)]['metrics'][metric['name']] for s in seeds],
-                    [cells[_cell_name(arm['name'], s)]['metrics'][metric['name']] for s in seeds])
-            except ValueError:
-                row.update(mean_difference=None, standard_error=None, outcome='inconclusive')
-            else:
-                differences = [cells[_cell_name(method, s)]['metrics'][metric['name']]
-                               - cells[_cell_name(arm['name'], s)]['metrics'][metric['name']]
-                               for s in seeds]
-                sign = 1 if metric['direction'] == 'higher' else -1
-                ordered = sorted(differences)
-                middle = len(ordered) // 2
-                median = (ordered[middle] if len(ordered) % 2
-                          else (ordered[middle - 1] + ordered[middle]) / 2)
-                # Reported beside the mean so one extreme seed cannot pass for a
-                # consistent effect (an audit found a mean carried by one seed).
-                largest = max(differences, key=abs)
-                row.update(mean_difference=_sig(mean), standard_error=_sig(se),
-                           median_difference=_sig(median),
-                           largest_seed_difference=_sig(largest),
-                           largest_seed=seeds[differences.index(largest)],
-                           per_seed_differences=[_sig(v) for v in differences],
-                           method_better_seeds=sum(1 for v in differences if sign * v > 0))
-                if row['preregistered']:
-                    row['outcome'] = measured_outcome(mean, se, rule)
-            comparisons.append(row)
-    primary = next(row for row in comparisons if row['preregistered'])
-    oriented = None if primary['mean_difference'] is None else (
-        primary['mean_difference'] if rule['direction'] == 'higher' else -primary['mean_difference'])
-    decision = {
-        'outcome': primary['outcome'], 'method': method,
-        'baseline': plan['comparison']['baseline'], 'metric': plan['primary_metric']['name'],
-        'minimum_effect': rule['minimum_effect'],
-        'uncertainty_multiplier': rule['uncertainty_multiplier'],
-        'direction': rule['direction'], 'n_seeds': primary['n'],
-        'mean_difference': primary['mean_difference'], 'standard_error': primary['standard_error'],
-        'improvement': None if oriented is None else _sig(oriented),
-        'improvement_lower': None if oriented is None else
-        _sig(oriented - rule['uncertainty_multiplier'] * primary['standard_error']),
-        'improvement_upper': None if oriented is None else
-        _sig(oriented + rule['uncertainty_multiplier'] * primary['standard_error']),
-    }
-    return {'schema': 'tofu.experiment-summary/v1', 'hypothesis': plan['hypothesis'],
-            'dataset': plan['dataset'], 'n_seeds': len(plan['seeds']),
-            'seeds': plan['seeds'], 'n_arms': len(plan['arms']),
-            'arms': arms, 'comparisons': comparisons, 'decision': decision}
+    """Deterministic statistics over ``{cell_name: cell_json}``."""
+    return _rb.call(
+        'longform_summarize_cells',
+        {'plan': plan, 'cells': cells},
+        sanitize=True,
+    )
 
 
 _PLOT_SCRIPT = r'''
@@ -762,90 +703,20 @@ def dossier_from_summary(plan: dict, summary: dict, *, summary_path: str = 'resu
                          figure: str = 'figures/main.pdf', bib: str = 'references.bib',
                          plan_path: str = PLAN_FILE,
                          prereg_path: str = PREREGISTRATION_FILE) -> dict:
-    """Dossier facts whose numbers are the stored values of ``summary`` (so
-    the dossier gate finds every stated number in ``summary_path``). The
-    outcome fact states the pre-registered decision as it came out: a refuted
-    or inconclusive hypothesis is written as such, never as a gain."""
-    src = {'path': summary_path}
-    d = summary['decision']
-    primary = d['metric']
-    facts = [{
-        'id': 'setup', 'kind': 'background', 'status': 'sourced', 'source': src,
-        'text': (f'Dataset: {summary["dataset"].get("name")} ({summary["dataset"].get("description", "")}). '
-                 f'Arms compared: {", ".join(_words(a) for a in summary["arms"])}; '
-                 f'{summary["n_seeds"]} seeds per arm, paired by seed.'),
-    }, {
-        'id': 'preregistration', 'kind': 'background', 'status': 'sourced',
-        'source': {'path': [prereg_path, summary_path]},
-        'text': (f'The plan and its success criterion were registered, with the plan\'s '
-                 f'SHA-256 digest and time, before the first run: {_words(d["method"])} is '
-                 f'supported over {_words(d["baseline"])} when its paired mean improvement in '
-                 f'{_words(primary)} minus {_fmt(d["uncertainty_multiplier"])} standard errors '
-                 f'exceeds {_fmt(d["minimum_effect"])}, and refuted when the improvement plus '
-                 f'that margin is below {_fmt(d["minimum_effect"])}.'),
-    }]
-    # How each arm works, in the plan's own words: the writer cannot describe
-    # the method from numbers alone (an audit found the penalty never stated).
-    for arm in plan['arms']:
-        facts.append({'id': f'method-{arm["name"]}', 'kind': 'background', 'status': 'sourced',
-                      'source': {'path': plan_path},
-                      'text': f'{_words(arm["name"])} ({arm["role"]}): {arm.get("description", "")}'})
-    for arm, row in summary['arms'].items():
-        stats = '; '.join(f'{_words(metric)} {_fmt(v["mean"])} (std {_fmt(v["std"])}, n {v["n"]})'
-                          for metric, v in row['metrics'].items())
-        facts.append({'id': f'result-{arm}', 'kind': 'result', 'status': 'sourced', 'source': src,
-                      'text': f'{_words(arm)} ({row["role"]}): {stats}.'})
-    comparison_ids = []
-    for index, row in enumerate(summary['comparisons']):
-        if row['mean_difference'] is None:
-            continue
-        fact_id = f'comparison-{index + 1}'
-        comparison_ids.append(fact_id)
-        facts.append({
-            'id': fact_id, 'kind': 'result', 'status': 'sourced', 'source': src,
-            'text': (f'{_words(row["method"])} minus {_words(row["baseline"])} in '
-                     f'{_words(row["metric"])} ({row["direction"]} is better), paired over '
-                     f'{row["n"]} seeds: mean difference {_fmt(row["mean_difference"])}, standard '
-                     f'error {_fmt(row["standard_error"])}, median {_fmt(row["median_difference"])}, '
-                     f'largest single-seed difference {_fmt(row["largest_seed_difference"])} '
-                     f'(seed {row["largest_seed"]}); {_words(row["method"])} is better on '
-                     f'{row["method_better_seeds"]} of {row["n"]} seeds'
-                     + (' (pre-registered comparison).' if row['preregistered'] else ' (exploratory).')),
-        })
-    primary_id = next((f'comparison-{i + 1}' for i, row in enumerate(summary['comparisons'])
-                       if row['preregistered'] and row['mean_difference'] is not None), None)
-    verdict = {
-        'supported': (f'The pre-registered hypothesis is supported: {_words(d["method"])} improves '
-                      f'{_words(primary)} over {_words(d["baseline"])} by {_fmt(d["improvement"])} '
-                      f'(margin {_fmt(d["improvement_lower"])} to {_fmt(d["improvement_upper"])}), '
-                      f'above the pre-registered minimum effect {_fmt(d["minimum_effect"])}.'),
-        'refuted': (f'The pre-registered hypothesis is refuted: {_words(d["method"])} does not '
-                    f'improve {_words(primary)} over {_words(d["baseline"])} by the pre-registered '
-                    f'minimum effect {_fmt(d["minimum_effect"])}; its improvement is '
-                    f'{_fmt(d["improvement"])} (margin {_fmt(d["improvement_lower"])} to '
-                    f'{_fmt(d["improvement_upper"])}).'),
-        'inconclusive': (f'The pre-registered comparison is inconclusive: the improvement of '
-                         f'{_words(d["method"])} over {_words(d["baseline"])} in {_words(primary)} '
-                         + (f'is {_fmt(d["improvement"])} (margin {_fmt(d["improvement_lower"])} '
-                            f'to {_fmt(d["improvement_upper"])}), which straddles the minimum '
-                            f'effect {_fmt(d["minimum_effect"])}.' if d['improvement'] is not None
-                            else 'could not be measured.')),
-    }[d['outcome']]
-    facts.append({'id': 'outcome', 'kind': 'claim', 'status': 'sourced', 'source': src,
-                  'text': verdict, 'evidence': [primary_id, 'fig:main'] if primary_id else []})
-    facts.append({'id': 'contribution', 'kind': 'contribution', 'status': 'sourced',
-                  'source': src,
-                  'text': (f'A pre-registered, seed-paired test of the hypothesis: '
-                           f'{summary["hypothesis"]} Outcome: {d["outcome"]}.'),
-                  'evidence': ['preregistration', 'setup', *([primary_id] if primary_id else [])]})
-    return {'bib': bib, 'facts': facts,
-            'figures': [{'label': 'fig:main', 'file': figure,
-                         'caption': (f'{_words(primary).capitalize()} per arm '
-                                     f'({summary["decision"]["direction"]} is better): circles are '
-                                     f'means over {summary["n_seeds"]} seeds with one standard '
-                                     'deviation, small dots individual seeds; the two '
-                                     'pre-registered arms are in blue.'),
-                         'supports': [fid for fid in [primary_id] if fid]}]}
+    """Dossier facts whose numbers are the stored values of ``summary``."""
+    return _rb.call(
+        'longform_dossier_from_summary',
+        {
+            'plan': plan,
+            'summary': summary,
+            'summary_path': summary_path,
+            'figure': figure,
+            'bib': bib,
+            'plan_path': plan_path,
+            'prereg_path': prereg_path,
+        },
+        sanitize=True,
+    )
 
 
 def _run_dossier(ctx: dict) -> dict:
@@ -872,22 +743,13 @@ def _run_dossier(ctx: dict) -> dict:
 
 
 def _gate_dossier(ctx: dict, art: dict) -> list:
-    from .rules import numbers_in, stated_numbers
     run_dir = Path(ctx['run_dir'])
     dossier = json.loads((run_dir / 'dossier.json').read_text(encoding='utf-8'))
-    errors = []
-    for fact in dossier['facts']:
-        paths = fact['source']['path']
-        paths = paths if isinstance(paths, list) else [paths]
-        source = '\n'.join((run_dir / path).read_text(encoding='utf-8') for path in paths)
-        missing = sorted(stated_numbers(fact['text']) - numbers_in(source))
-        if missing:
-            errors.append(f'fact {fact["id"]} states {missing} absent from {paths}')
-    if not (run_dir / str(dossier.get('bib'))).is_file():
-        errors.append(f'bibliography {dossier.get("bib")!r} is missing from the run directory')
-    if not art['brief']:
-        errors.append('document_brief.json is missing (pass brief defaults or write it)')
-    return errors
+    return _rb.call(
+        'longform_gate_dossier_checks',
+        {'run_dir': str(run_dir), 'dossier': dossier, 'brief_present': bool(art['brief'])},
+        sanitize=True,
+    )
 
 
 # ── workflow ───────────────────────────────────────────────────────────────

@@ -4,8 +4,10 @@
 
 mod definitions;
 mod goal;
-mod runs;
+pub(crate) mod runs;
 mod swarm;
+mod swarm_admission;
+pub(crate) mod swarm_teardown;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +48,8 @@ pub fn register(registry: &mut Registry) {
         OperationSpec::command(true, swarm::session_quarantine_ownerless),
     );
     add(registry, "swarm.session.delete", OperationSpec::command(true, swarm::session_delete));
+    add(registry, "swarm.session.delete_exact", OperationSpec::command(true, swarm_teardown::delete_exact));
+    add(registry, "swarm.session.lifecycle.get", OperationSpec::query(swarm_teardown::read_lifecycle));
     add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::agent_save));
     add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::agent_append));
     add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::agent_checkpoint_mark));
@@ -144,10 +148,17 @@ fn int_of(value: &SqlValue) -> OpResult<i64> {
 fn sql_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(integer) => integer.to_string(),
         SqlValue::Real(real) => json::python_float_repr(*real),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(_) => {
+        SqlValue::Blob(_) | SqlValue::JsonBytes(_) => {
             let text = value.text_or_empty();
             if text.is_empty() {
                 "b''".into()

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from typing import Protocol
 
-from lib.orchestration._execution_projection import render_role_brief
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.progress import REPLAN_SUMMARY_CHARS
 
 
@@ -64,32 +64,14 @@ class OrchestrationReplanRuntime:
         replan: int,
     ) -> str:
         """Invoke Planner with a defect and progress-aware delta brief."""
-        planner_node = dict(self._nodes[planner_id])
-        progress = self.progress_summary()
-        context_parts = [context] if context else []
-        if defect:
-            context_parts.append('## Structural plan defect to fix\n' + defect)
-        if progress:
-            context_parts.append(
-                '## Progress so far (do NOT discard — produce a DELTA, '
-                'do not regrow the plan)\n' + progress
-            )
-
-        params = dict(planner_node.get('params') or {})
-        base_brief = render_role_brief(planner_node) or 'Plan the work.'
-        params['objective'] = (
-            base_brief
-            + f'\n\n[RE-PLAN #{replan}] Address the structural defect above '
-            'and produce a minimal DELTA to the existing plan — do not '
-            'rewrite or grow it.'
-        )
-        # The structured fields are already folded into ``base_brief``.
-        # Retaining them would render the same instructions twice.
-        for key in list(params):
-            if key not in ('objective', 'tier', 'isolation', 'emits', 'name'):
-                params.pop(key, None)
-        planner_node['params'] = params
-        return self._run_role(planner_node, '\n\n'.join(context_parts))
+        built = _rust_call('runtime.build_replan_payload', {
+            'planner_node': self._nodes[planner_id],
+            'context': context or '',
+            'defect': defect,
+            'progress': self.progress_summary(),
+            'replan': int(replan),
+        })
+        return self._run_role(built['planner_node'], built['context'])
 
 
 __all__ = [

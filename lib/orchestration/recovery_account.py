@@ -57,21 +57,17 @@ def prepare_recovery_account(task, records, *, snapshot=None):
             if not snapshot['usage_known']:
                 raise RecoveryRefused('Flow recovery contains unknown execution consumption')
             snapshots.append(snapshot)
+    from lib.orchestration._rust_bridge import call as _rust_call
     bounded = any(budget.limits[key] is not None for key in ('max_tokens', 'max_tool_calls'))
-    if missing and bounded:
-        raise RecoveryRefused('Bounded Flow recovery has no spent-account evidence')
-    if not snapshots:
+    selected_idx = _rust_call('journal.select_recovery_account_frontier', {
+        'snapshots': snapshots,
+        'whole_index': 0 if whole_snapshot is not None else None,
+        'has_missing': missing,
+        'bounded': bounded,
+    })
+    if selected_idx is None:
         return lambda: None
-    # Every fresh generation starts at the previous total, so snapshots from
-    # inherited generations remain comparable. Paid rows keep their own origins.
-    counters = ('tokens', 'tool_calls', 'model_ordinal', 'tool_ordinal')
-    eligible = [row for row in snapshots if row['complete'] and row['settled']
-        and all(all(row[key] >= prior[key] for key in counters) for prior in snapshots)]
-    if not eligible:
-        raise RecoveryRefused('Flow recovery has no complete settled consumption frontier')
-    if whole_snapshot is not None and whole_snapshot not in eligible:
-        raise RecoveryRefused('Goal whole-account frontier is older than its completed receipts')
-    selected = whole_snapshot if whole_snapshot is not None else eligible[-1]
+    selected = snapshots[selected_idx]
     def restore():
         try:
             budget.restore_replay_snapshot(task, selected, owner=task['_userId'])

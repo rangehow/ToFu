@@ -1,16 +1,13 @@
 """Everyday chat capability defaults; workspace identity is not a chat mode.
 
-The conversation application resolves an explicit project or managed private
-workspace before accepting a turn. Studio, Air and Pro are legacy aliases of
-chat, not capability gates. Unlabelled SDK/headless callers retain their explicit
-atomic flags unchanged; the agent kernel never creates an application workspace.
-Frontend _CHAT_MODE_DEFAULTS mirrors this one table; the parity test guards it.
+Single-path Rust implementation backed by `tofu-tasks-core::model_and_replay`.
 """
 from __future__ import annotations
 
 from typing import Any
 
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -29,16 +26,12 @@ def normalize_chat_mode(cfg: dict | None) -> str | None:
     mode = cfg.get('chatMode')
     if not isinstance(mode, str):
         return None
-    norm = mode.strip().lower()
-    if norm in CHAT_MODES:
-        return norm
-    return _LEGACY_ALIASES.get(norm)
+    return _bridge.call('model_and_replay.normalize_chat_mode', {'cfg': {'chatMode': mode}})
 
 
 def chat_mode_defaults(mode: str) -> dict[str, Any]:
     """Canonical everyday flags. Physical/optional extras remain orthogonal."""
-    return {'searchMode': 'multi', 'fetchEnabled': True,
-            'codeExecEnabled': True, 'memoryEnabled': True}
+    return _bridge.call('model_and_replay.chat_mode_defaults', {'mode': mode})
 
 
 def is_lean_mode(mode: str | None) -> bool:
@@ -52,10 +45,18 @@ def apply_chat_mode(cfg: dict | None) -> dict:
     mode = normalize_chat_mode(base)
     if mode is None:
         return base
-    defaults = chat_mode_defaults(mode)
-    effective = {**base, **defaults, 'chatMode': mode}
-    changed = [key for key in defaults if base.get(key) != defaults[key]]
+    res = _bridge.call('model_and_replay.apply_chat_mode', {
+        'cfg': {
+            'chatMode': base.get('chatMode'),
+            'searchMode': base.get('searchMode'),
+            'fetchEnabled': base.get('fetchEnabled'),
+            'codeExecEnabled': base.get('codeExecEnabled'),
+            'memoryEnabled': base.get('memoryEnabled'),
+        },
+    })
+    effective = {**base, **res['effective']}
+    changed = res.get('changed') or []
     if changed:
         logger.info('[ChatMode] applied mode=%s — set %d flag(s): %s',
-                    mode, len(changed), ', '.join(sorted(changed)))
+                    res['mode'], len(changed), ', '.join(sorted(changed)))
     return effective

@@ -41,6 +41,10 @@
         }
       },
       "description": "Present only while the polling node waits for the owner's confirmation; commands is then empty."
+    },
+    "manifest_resync_required": {
+      "type": "boolean",
+      "description": "When true, the Home detected an inventory-delta generation gap or boot mismatch and requests a full node manifest snapshot on the next poll."
     }
   },
   "additionalProperties": false,
@@ -136,6 +140,36 @@
           "type": "integer",
           "minimum": 0,
           "description": "Round trip of the node's latest exchange that the Home answered without a hold (a poll carrying results or stream frames)."
+        },
+        "protocol_features": {
+          "type": "object",
+          "description": "Optional negotiated Resource Fabric 2.0 feature versions advertised by this node. Omitted features remain unknown/unsupported for backward compatibility with older nodes.",
+          "properties": {
+            "resource_manifest": {"type": "integer", "minimum": 0},
+            "inventory_delta": {"type": "integer", "minimum": 0},
+            "network_observation": {"type": "integer", "minimum": 0},
+            "workspace_binding": {"type": "integer", "minimum": 0},
+            "service_export": {"type": "integer", "minimum": 0},
+            "execution_receipt": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": true
+        },
+        "manifest": {
+          "type": "object",
+          "description": "Optional full Node Resource Manifest snapshot (tofu.node-manifest/v1) sent on connect, generation change or resync."
+        },
+        "manifest_delta": {
+          "type": "object",
+          "description": "Optional incremental manifest update (tofu.node-manifest-delta/v1) carrying base_generation -> generation."
+        },
+        "network_observations": {
+          "type": "array",
+          "description": "Optional fresh node-to-target network reachability observations (tofu.network-observation/v1).",
+          "items": {"type": "object"}
+        },
+        "dynamic_state": {
+          "type": "object",
+          "description": "Optional lightweight heartbeat telemetry (cpu load, memory available, active tasks). Observational only; never gates admission."
         }
       },
       "additionalProperties": true

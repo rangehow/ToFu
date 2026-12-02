@@ -1,11 +1,4 @@
-"""Codex-style full progress snapshots for ``todo_write``.
-
-The schema and pure replacement/validation live here; the task handler persists
-one accepted snapshot for UI and compaction. Progress is not completion authority.
-Historical v2 stacks are read-only migration inputs, never a live state machine.
-A board-keeping Coordinator's plan is its task board: the checklist publishes
-through it (``publish``) and adopts the board's plan (``adopt_todo_projection``).
-"""
+"""Codex-style full progress snapshots for ``todo_write`` (pure-Rust backed)."""
 
 from __future__ import annotations
 
@@ -13,14 +6,15 @@ import copy
 import json as json
 import threading
 
+from lib.tools import _rust_bridge as _bridge
+
 VALID_STATUSES = ('pending', 'in_progress', 'blocked', 'completed')
 TODO_STATE_VERSION = 3
 TODO_MAX_ITEMS = 24
 TODO_MAX_CONTENT_CHARS = 512
 TODO_MAX_EXPLANATION_CHARS = 2048
-# A migrated v2 checkpoint can contain six full frames. Do not truncate its
-# ancestors, or lose their rows on the next save/restore cycle.
 TODO_MAX_RESTORED_ITEMS = 144
+TODO_LIST_COMMANDS = ('create', 'complete', 'load', 'add', 'remove', 'lookup')
 
 TODO_WRITE_TOOL = {
     'type': 'function',
@@ -66,48 +60,27 @@ TODO_WRITE_TOOL = {
 
 
 def _normalize_todos(raw, *, restoring: bool = False, board_projection: bool = False) -> list[dict]:
-    """Validate before copying. Malformed lists never mean an empty plan.
-
-    Old IDs are intentionally discarded. Migration preserves all statuses,
-    including active ancestor rows. The single in_progress convention lives
-    only in the tool description, matching codex/opencode: no runtime
-    rejection, so a model slip never discards the accepted plan.
-    """
-    limit = TODO_MAX_RESTORED_ITEMS if restoring else TODO_MAX_ITEMS
-    if not isinstance(raw, list):
-        raise ValueError('todos must be an array')
-    if not board_projection and len(raw) > limit:
-        raise ValueError(f'todos may contain at most {limit} items')
-    rows = []
-    for item in raw:
-        if not isinstance(item, dict):
-            raise ValueError('each todo must be an object with content and status')
-        content, status = item.get('content'), item.get('status')
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError('todo content must be a non-empty string')
-        if not board_projection and len(content) > TODO_MAX_CONTENT_CHARS:
-            raise ValueError(f'todo content exceeds {TODO_MAX_CONTENT_CHARS} characters')
-        if not isinstance(status, str) or status not in VALID_STATUSES:
-            raise ValueError('todo status must be pending, in_progress, blocked, or completed')
-        rows.append({'content': content if restoring else content.strip(), 'status': status})
-    return rows
+    return list(
+        _bridge.call(
+            'normalize_todos',
+            {
+                'raw': raw,
+                'restoring': bool(restoring),
+                'board_projection': bool(board_projection),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def incomplete_todos(todos) -> list[dict]:
     """Return unfinished progress rows, without imposing continuation policy."""
-    return [t for t in todos if isinstance(t, dict) and t.get('status') != 'completed'] \
-        if isinstance(todos, list) else []
+    return list(_bridge.call('incomplete_todos', {'todos': todos}, sanitize=True))
 
 
 def render_todo_list(todos) -> str:
     """Render flat progress; no hidden identities or lifecycle instructions."""
-    lines = []
-    for item in todos or []:
-        status = item.get('status')
-        box = '[x]' if status == 'completed' else '[ ]'
-        marker = ' ⏳' if status == 'in_progress' else (' [blocked]' if status == 'blocked' else '')
-        lines.append(f'- {box} {item.get("content", "")}{marker}')
-    return '\n'.join(lines)
+    return str(_bridge.call('render_todo_list', {'todos': todos}, sanitize=True))
 
 
 def _empty_state() -> dict:
@@ -115,66 +88,30 @@ def _empty_state() -> dict:
 
 
 def _normalise_state(raw, legacy_todos=None) -> dict:
-    """Detach accepted state; migrate old stacks without losing ancestor work.
-
-    Untrusted durable checkpoints undergo strict preflight in _resume_state
-    before entering this projection. Reject malformed values rather than
-    truthiness-repairing them into a cleared checklist.
-    """
-    state = _empty_state()
-    if raw is None:
-        if legacy_todos is not None:
-            state['todos'] = _normalize_todos(legacy_todos, restoring=True)
-        return state
-    if not isinstance(raw, dict):
-        raise ValueError('todo state must be an object')
-    version = raw.get('version')
-    if type(version) is not int or version not in (2, TODO_STATE_VERSION):
-        raise ValueError('todo state version must be 2 or 3')
-    count = raw.get('update_count', 0)
-    if type(count) is not int or count < 0:
-        raise ValueError('todo update_count must be a non-negative integer')
-    state['update_count'] = count
-    if version == TODO_STATE_VERSION:
-        if 'boardRef' in raw:
-            return _board_projection(state, raw['todos'], raw['explanation'], raw['boardRef'])
-        explanation = raw.get('explanation', '')
-        if not isinstance(explanation, str) or len(explanation) > TODO_MAX_EXPLANATION_CHARS:
-            raise ValueError('todo explanation must be text of at most 2048 characters')
-        state['explanation'] = explanation
-        state['todos'] = _normalize_todos(raw.get('todos'), restoring=True)
-        return state
-    stack = raw.get('stack')
-    if not isinstance(stack, list) or len(stack) > 6:
-        raise ValueError('legacy todo stack must be a list of at most six frames')
-    rows = []
-    for frame in stack:
-        if not isinstance(frame, dict) or not isinstance(frame.get('todos'), list):
-            raise ValueError('legacy todo frame must carry a todo list')
-        if len(frame['todos']) > TODO_MAX_ITEMS:
-            raise ValueError('legacy todo frame exceeds 24 items')
-        rows.extend(frame['todos'])
-    state['todos'] = _normalize_todos(rows, restoring=True)
-    return state
-
-
-def _board_projection(state, todos, explanation, reference):
-    if (not isinstance(reference, dict) or set(reference) != {'bindingRevision', 'revision'}
-            or any(type(value) is not int or value < 1 for value in reference.values())):
-        raise ValueError('boardRef must pin a positive bindingRevision and revision')
-    if not isinstance(explanation, str) or not explanation.strip():
-        raise ValueError('task board summary must be nonblank text')
-    return {**state, 'boardRef': dict(reference), 'explanation': explanation,
-            'todos': _normalize_todos(todos, restoring=True, board_projection=True)}
+    return dict(
+        _bridge.call(
+            'normalise_todo_state',
+            {'raw': raw, 'legacy_todos': legacy_todos},
+            sanitize=True,
+        )
+    )
 
 
 def board_todo_state(state, todos, explanation, *, binding_revision, revision):
-    """Project a committed board into the recoverable UI checklist, without re-admitting its content."""
-    projected = _board_projection(state, todos, explanation,
-                                  {'bindingRevision': binding_revision, 'revision': revision})
-    if projected != state:
-        projected['update_count'] += 1
-    return projected
+    """Project a committed board into the recoverable UI checklist."""
+    return dict(
+        _bridge.call(
+            'board_todo_state',
+            {
+                'state': state,
+                'todos': todos,
+                'explanation': explanation,
+                'binding_revision': binding_revision,
+                'revision': revision,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def public_todo_state(raw) -> dict:
@@ -192,149 +129,34 @@ def _outcome(state: dict, *, reason: str = '', no_op: bool = False) -> dict:
             'rejected': bool(reason), 'no_op': no_op, 'reason': reason}
 
 
-TODO_LIST_COMMANDS = ('create', 'complete', 'load', 'add', 'remove', 'lookup')
-
-
 def _todo_list_command_name(args: dict) -> str:
-    command = args.get('command')
-    command = command.strip().lower() if isinstance(command, str) else ''
-    return command if command in TODO_LIST_COMMANDS else ''
-
-
-def _todo_list_task_texts(raw) -> list[str]:
-    """Read Amazon Q's text/dict task vocabulary (not native todo validation)."""
-    texts = []
-    for item in raw if isinstance(raw, list) else []:
-        if isinstance(item, str):
-            text = item
-        elif isinstance(item, dict):
-            text = next((item[k] for k in ('content', 'description', 'title', 'task', 'text')
-                         if isinstance(item.get(k), str)), '')
-        else:
-            continue
-        if text.strip():
-            texts.append(text.strip())
-    return texts
-
-
-def _todo_list_indices(raw) -> list[int]:
-    indices = []
-    for item in raw if isinstance(raw, list) else []:
-        if isinstance(item, bool):
-            continue
-        if isinstance(item, int):
-            index = item
-        elif isinstance(item, float) and item.is_integer():
-            index = int(item)
-        elif isinstance(item, str) and item.strip().lstrip('-').isdigit():
-            index = int(item.strip())
-        else:
-            continue
-        if index >= 0 and index not in indices:
-            indices.append(index)
-    return indices
-
-
-def _translate_todo_list_command(state: dict, args: dict, command: str):
-    """Compatibility adapter only: expand Amazon Q commands into a snapshot."""
-    current = copy.deepcopy(state['todos'])
-    if command in ('load', 'lookup'):
-        return None, f'todo_list {command}: current checklist (no state change).'
-    if command == 'create':
-        texts = _todo_list_task_texts(args.get('tasks'))
-        if not texts:
-            raise ValueError('todo_list create requires a non-empty tasks array')
-        explanation = args.get('todo_list_description', '')
-        return {'todos': [{'content': text, 'status': 'pending'} for text in texts],
-                'explanation': explanation}, ''
-    if command == 'add':
-        texts = _todo_list_task_texts(args.get('new_tasks'))
-        if not texts:
-            raise ValueError('todo_list add requires a non-empty new_tasks array')
-        positions = _todo_list_indices(args.get('insert_indices'))
-        for i, text in enumerate(texts):
-            row = {'content': text, 'status': 'pending'}
-            current.insert(min(positions[i], len(current)) if i < len(positions) else len(current), row)
-    else:
-        if not current:
-            raise ValueError(f'todo_list {command} found no active checklist; create one first')
-        if command == 'complete':
-            for index in _todo_list_indices(args.get('completed_indices')):
-                if index < len(current):
-                    current[index]['status'] = 'completed'
-        elif command == 'remove':
-            drop = set(_todo_list_indices(args.get('remove_indices')))
-            remaining = [t for i, t in enumerate(current) if i not in drop]
-            if len(remaining) == len(current):
-                raise ValueError('todo_list remove: no remove_indices matched the checklist')
-            current = remaining
-    return {'todos': current, 'explanation': state['explanation']}, ''
+    return str(_bridge.call('todo_list_command_name', {'args': args if isinstance(args, dict) else {}}, sanitize=True))
 
 
 def apply_todo_operation(current_state: dict | None, fn_args: dict | None) -> dict:
-    """Accept a full snapshot with no lifecycle preconditions; reject bad input.
-
-    The historical entry point name remains for callers, not as a public verb.
-    Stale sync/replan arguments are safe full snapshots. A stale push is NOT:
-    its child-only payload cannot silently supersede the unsubmitted parent.
-    """
-    state = _normalise_state(current_state)
-    if not isinstance(fn_args, dict):
-        return _outcome(state, reason='arguments must be an object containing todos')
-    args = fn_args
-    try:
-        operation = args.get('operation')
-        if operation not in (None, '', 'sync', 'replan'):
-            raise ValueError('nested or unknown operations are no longer supported; submit the full todo list')
-        command = _todo_list_command_name(args)
-        if command and ('todos' not in args or args.get('_todo_list_command')):
-            translated, note = _translate_todo_list_command(state, args, command)
-            if translated is None:
-                result = _outcome(state, no_op=True)
-                result['note'] = note
-                return result
-            args = translated
-        if 'todos' not in args:
-            raise ValueError('todos is required; submit the full current plan')
-        todos = _normalize_todos(args['todos'])
-        explanation = args.get('explanation', args.get('reason', ''))
-        if not isinstance(explanation, str):
-            raise ValueError('explanation must be a string')
-        if len(explanation) > TODO_MAX_EXPLANATION_CHARS:
-            raise ValueError(f'explanation exceeds {TODO_MAX_EXPLANATION_CHARS} characters')
-        explanation = explanation.strip()
-    except ValueError as exc:
-        return _outcome(state, reason=str(exc))
-    if (state['update_count'] > 0 and todos == state['todos']
-            and explanation == state['explanation']):
-        return _outcome(state, no_op=True)
-    return _outcome({'version': TODO_STATE_VERSION, 'todos': todos,
-                     'explanation': explanation, 'update_count': state['update_count'] + 1})
+    """Accept a full snapshot with no lifecycle preconditions; reject bad input."""
+    return dict(
+        _bridge.call(
+            'apply_todo_operation',
+            {'current_state': current_state, 'fn_args': fn_args},
+            sanitize=True,
+        )
+    )
 
 
 def render_todo_snapshot(state: dict, *, explanation_label: str = 'Explanation') -> str:
     """Render model context; a canonical board is recoverable without echoing every row."""
-    if state.get('boardRef'):
-        return (f"Task board with {len(state['todos'])} checklist items. Read the current state with "
-                'update_task_progress(read={}); use changes to leave unrelated tasks intact.')
-    body = render_todo_list(state.get('todos')) or 'The accepted todo list is empty.'
-    explanation = state.get('explanation') or ''
-    return body + (f'\n{explanation_label}: {explanation}' if explanation else '')
+    return str(
+        _bridge.call(
+            'render_todo_snapshot',
+            {'state': state, 'explanation_label': str(explanation_label)},
+            sanitize=True,
+        )
+    )
 
 
 def _result_text(outcome: dict) -> str:
-    todos = outcome['todos']
-    if outcome['rejected']:
-        prefix = 'Checklist update rejected: ' + outcome['reason'] + '.'
-    elif outcome['no_op']:
-        prefix = outcome.get('note') or 'Checklist unchanged (identical snapshot).'
-    else:
-        done = sum(t['status'] == 'completed' for t in todos)
-        prefix = f'Checklist updated: {done}/{len(todos)} completed.'
-        note = (outcome.get('publication') or {}).get('note')
-        if note:
-            prefix += ' ' + note
-    return prefix + '\n' + render_todo_snapshot(outcome['state'])
+    return str(_bridge.call('todo_result_text', {'outcome': outcome}, sanitize=True))
 
 
 def apply_todo_write(fn_args: dict) -> tuple[list[dict], str]:
@@ -352,19 +174,10 @@ def todo_lock(task: dict):
 
 def apply_todo_write_to_task(task: dict, fn_args: dict | None, *,
                              publish=None) -> tuple[list[dict], str, dict]:
-    """Validate before atomically replacing accepted progress and its mirror.
-
-    ``publish`` is the plan's durable owner when the task has one (a
-    Coordinator's task board). It receives each accepted change before the task
-    adopts it and returns the publication, whose ``note`` joins the receipt; a
-    ValueError it raises rejects the write and leaves both unchanged.
-    """
+    """Validate before atomically replacing accepted progress and its mirror."""
     with todo_lock(task):
         before = todo_state_from_task(task)
         outcome = apply_todo_operation(before, fn_args)
-        # A board may have changed since this mirror was shown. Even an
-        # identical submitted checklist must be checked by its durable owner;
-        # passive load/lookup commands remain read-only.
         passive = (isinstance(fn_args, dict) and _todo_list_command_name(fn_args) in ('load', 'lookup')
                    and ('todos' not in fn_args or fn_args.get('_todo_list_command')))
         if publish is not None and not outcome['rejected'] and not passive:
@@ -395,34 +208,5 @@ def adopt_todo_projection(task: dict, todos, explanation: str, *, binding_revisi
 
 
 def compact_todo_rounds_for_replay(rounds: list[dict] | None) -> list[dict]:
-    """Retain latest accepted snapshot and latest receipt, not the entire audit.
-
-    A failed/no-op last call must not evict accepted state; durable input rows
-    remain unchanged. Historical metadata remains readable in this projection.
-    """
-    source = list(rounds or [])
-    todo_indexes = [i for i, row in enumerate(source)
-                    if isinstance(row, dict) and row.get('toolName') == 'todo_write']
-    if len(todo_indexes) <= 1:
-        return source
-    effective = []
-    for idx in todo_indexes:
-        row = source[idx]
-        status = str(row.get('status') or '')
-        if status and status != 'done':
-            continue
-        results = row.get('results') or []
-        meta = results[0] if results and isinstance(results[0], dict) else {}
-        result_status = str(meta.get('status') or '').lower()
-        if (meta.get('isError') or meta.get('is_error')
-                or str(meta.get('type') or '').lower() == 'error'
-                or result_status in {'error', 'failed', 'failure', 'rejected', 'aborted'}):
-            continue
-        if not meta.get('todoRejected') and not meta.get('todoNoop'):
-            effective.append(idx)
-    keep_indexes = {todo_indexes[-1]}
-    if effective:
-        keep_indexes.add(effective[-1])
-    todo_set = set(todo_indexes)
-    return [row for idx, row in enumerate(source)
-            if idx not in todo_set or idx in keep_indexes]
+    """Retain latest accepted snapshot and latest receipt, not the entire audit."""
+    return list(_bridge.call('compact_todo_rounds_for_replay', {'rounds': list(rounds or ())}, sanitize=True))

@@ -7,6 +7,7 @@ secret-free; dispatch binds one witness. The route is optional work: selection
 skips credentials its strict billing-stop admission refuses, and its dispatch
 runs under that admission (``SummaryTransport``).
 """
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._summary_routing import (
     _number, _tokens, _project_cost, _project_route_cost)
 from lib.model_routing.dispatch_adapter import (
@@ -52,23 +53,42 @@ def credential_route_exclusion(group, *, owner, tenant):
     }
 
 
+def _serialize_exclusions(excluded_routes):
+    return [
+        {
+            'owner': ex['owner'],
+            'tenant': str(ex['tenant']),
+            'credentialIds': list(ex.get('credentialIds') or ()),
+            'secretReferences': list(ex.get('secretReferences') or ()),
+            'resolver': str(ex.get('resolver') or ''),
+        }
+        for ex in excluded_routes
+    ]
+
+
 def candidate_credential_excluded(candidate, excluded_routes, *, owner, tenant):
+    if not excluded_routes:
+        return False
     credential = candidate.credential
-    return any(exclusion['owner'] == owner
-        and exclusion['tenant'] == str(tenant or '')
-        and (credential['credential_id'] in exclusion['credentialIds']
-             or (credential['secret_reference']
-                 and credential['secret_reference'] in exclusion['secretReferences']))
-        for exclusion in excluded_routes)
+    return bool(_rust_bridge.call('routing_aux_cred_excluded', {
+        'owner': owner,
+        'tenant': str(tenant or ''),
+        'cred_id': str(credential.get('credential_id') or ''),
+        'secret_ref': str(credential.get('secret_reference') or ''),
+        'exclusions': _serialize_exclusions(excluded_routes),
+    }))
 
 
 def group_credential_excluded(group, excluded_routes, *, owner, tenant):
     """Check aliases whose actual resolver is knowable only after minting."""
-    return any(exclusion['owner'] == owner
-        and exclusion['tenant'] == str(tenant or '')
-        and exclusion['resolver'] == 'codex'
-        and group.primary.slot.oauth == 'codex'
-        for exclusion in excluded_routes)
+    if not excluded_routes:
+        return False
+    return bool(_rust_bridge.call('routing_aux_group_excluded', {
+        'owner': owner,
+        'tenant': str(tenant or ''),
+        'primary_oauth': str(group.primary.slot.oauth or ''),
+        'exclusions': _serialize_exclusions(excluded_routes),
+    }))
 
 
 def record_auxiliary_route_success(group, *, owner, tenant):
@@ -125,24 +145,19 @@ def select_auxiliary_route(result, profiles, *, owner, tenant, input_tokens,
                 return result
             resource_parents.append(witnessed[0].credential.get('kind') in _RESOURCE_KINDS)
         subscription_main = all(resource_parents)
+    kept_indices = _rust_bridge.call('routing_aux_filter_profiles', {
+        'profiles': profiles,
+        'owner': owner,
+        'tenant': str(tenant or ''),
+        'authority_revision': authority.revision,
+        'parent_offering_ids': list(parent_offering_ids or ()),
+    })
     candidates = []
-    for profile in profiles:
+    for p_idx in kept_indices:
+        profile = profiles[int(p_idx)]
         provenance = profile.get('provenance') or {}
-        if (profile.get('enabled') is not True or provenance.get('identityState') != 'confirmed'
-                or provenance.get('source') != 'model_routing_v2'
-                or provenance.get('ownerUserId') != owner
-                or str(provenance.get('tenantId') or '') != str(tenant or '')
-                or provenance.get('revision') != authority.revision
-                or provenance.get('offeringId') in parent_offering_ids):
-            continue
         aa_evidence = _bucket_aa({'members': [(None, profile)]})
         aa = aa_evidence[0] if aa_evidence else None
-        declared = (profile.get('evidence') in ('provider_catalog', 'vendor_declaration')
-                    and profile.get('autoSelectable') is True
-                    and (_number(profile.get('confidence')) or 0) >= 0.8
-                    and profile.get('quality') in ('light', 'standard', 'heavy', 'frontier'))
-        # No name/family/quality/benchmark allowlist: registered, authorized
-        # text routes are eligible even before optional profile coverage catches up.
         selection = NativeModelSelection(model=None, provider_offering=ProviderOfferingRef(
             profile['providerId'], provenance['offeringId']))
         compiled = compiler.compile(selection, policy=RoutePolicy(
@@ -150,8 +165,6 @@ def select_auxiliary_route(result, profiles, *, owner, tenant, input_tokens,
             required_context=input_tokens + output_tokens))
         for candidate in compiled:
             identity = route_identity(candidate, authority.revision)
-            # A candidate-local refusal excludes the exact witness, not other
-            # deployments or models that happen to share its credential.
             if (identity in excluded_route_identities
                     or candidate_credential_excluded(candidate, excluded_routes, owner=owner, tenant=tenant)):
                 continue
@@ -159,32 +172,17 @@ def select_auxiliary_route(result, profiles, *, owner, tenant, input_tokens,
             if actual_capacity < output_tokens:
                 continue
             resource = candidate.credential.get('kind') in _RESOURCE_KINDS
-            if resource and not subscription_main and main_serves_summary:
-                # Owner decision 2026-11-02: subscriptions are the owner's own
-                # quota; a paid main that fits is itself the paid fallback.
-                continue
-            quality_rank = {'light': 0, 'standard': 1, 'heavy': 2, 'frontier': 3}.get(
-                profile.get('quality') if declared else None, 4)
+            proxy_cost = None
+            paid_cost, paid_basis, max_cost = None, None, None
             if resource:
-                tier, maximum_cost = 1, None
-                cost, basis = None, {'source': 'authorized_resource_policy',
-                                    'tier': profile.get('quality', 'unknown'),
-                                    'marginalCostKnown': False}
                 from lib.pricing._tables import pricing_for_model
                 reference = pricing_for_model(candidate.model['model_id'])
                 proxy = _project_cost({'providerId': candidate.provider_id,
                                        'declaredPricing': {'currency': 'USD',
                                            'unit': 'per_million_tokens', **reference} if reference else None},
                                       input_tokens, output_tokens)
-                economic_rank = proxy[0] if proxy else float('inf')
-                if proxy:
-                    basis['referenceProxyUsd'] = proxy[0]
-                    basis['referenceSource'] = 'maintained_model_price_table'
+                proxy_cost = float(proxy[0]) if proxy else None
             else:
-                # Credential.kind=subscription can carry an API key envelope;
-                # neither key authentication nor a provider name proves paid
-                # billing. A plain api_key needs a known price: its Offering rate
-                # card, else its model's maintained price; unknown never qualifies.
                 declared_price = candidate.offering.get('actual_pricing')
                 price = _project_route_cost(
                     declared_price, provider_id=candidate.provider_id,
@@ -194,48 +192,49 @@ def select_auxiliary_route(result, profiles, *, owner, tenant, input_tokens,
                     declared_price, provider_id=candidate.provider_id,
                     model_id=candidate.model['model_id'],
                     input_tokens=input_tokens, output_tokens=actual_capacity)
-                # Owner decision 2026-11-02: no cost ceiling, which would refuse
-                # long contexts. A paid main that can serve the summary is the
-                # paid baseline, so only a strictly cheaper known price replaces
-                # it; otherwise the cheapest known-price paid route leads.
-                if (price is None or maximum_price is None
-                        or (not subscription_main and main_serves_summary
-                            and (main_cost is None or price[0] >= main_cost))):
-                    continue
-                cost, basis = price
-                tier, economic_rank, maximum_cost = 0, cost, maximum_price[0]
-            evidence = {
-                'source': 'Artificial Analysis' if aa is not None else
-                          'maintained_declared_rule' if declared else 'routing_admission',
-                'metric': 'intelligence' if aa is not None else
-                          'declared_capability' if declared else 'text_capability',
-                'score': aa if aa is not None else profile.get('qualityScore') if declared else None,
-                'match': 'exact' if aa is not None else 'declared' if declared else 'confirmed',
-                'ranking': _RANKING, 'qualityTier': profile.get('quality', 'unknown'),
-                'resourceTier': tier,
+                if price is not None and maximum_price is not None:
+                    paid_cost, paid_basis = float(price[0]), price[1]
+                    max_cost = float(maximum_price[0])
+            scored = _rust_bridge.call('routing_aux_score_candidate', {
+                'profile': profile,
+                'aa': float(aa) if aa is not None else None,
+                'resource': bool(resource),
+                'proxy_cost': proxy_cost,
+                'paid_cost': paid_cost,
+                'paid_basis': paid_basis,
+                'maximum_cost': max_cost,
+                'subscription_main': bool(subscription_main),
+                'main_serves_summary': bool(main_serves_summary),
+                'main_cost': float(main_cost) if main_cost is not None else None,
+            })
+            if not scored:
+                continue
+            rank_row = {
+                'tier': scored['tier'],
+                'economicRank': scored['economicRank'],
+                'aaIsNone': scored['aaIsNone'],
+                'negAa': scored['negAa'],
+                'qualityRank': scored['qualityRank'],
+                'providerId': candidate.provider_id,
+                'offeringId': candidate.offering['offering_id'],
+                'deploymentId': candidate.deployment['deployment_id'],
+                'credentialId': candidate.credential['credential_id'],
             }
-            # Organization-billed paid APIs first, owner resources second. Known
-            # paid cost or reference proxy first within each class; exact AA
-            # next, declared lightness only as a fallback/tie breaker.
-            rank = (tier, economic_rank, aa is None, -(aa or 0), quality_rank,
-                    candidate.provider_id, candidate.offering['offering_id'],
-                    candidate.deployment['deployment_id'], candidate.credential['credential_id'])
-            candidates.append((rank, candidate, cost, basis, evidence, identity,
-                               maximum_cost, actual_capacity))
+            candidates.append((rank_row, candidate, scored['cost'], scored['basis'],
+                               scored['evidence'], identity, scored['maximumCost'],
+                               actual_capacity))
     if not candidates:
         return _exhausted_auxiliary_supply(result, authority.revision, parent_route_identities)
-    leader = min(candidates, key=lambda row: row[0])
-    # A recorded billing stop (402 key-wide, quota per wire model) or explicit
-    # disable in key-stats is refused by the dispatch admission whatever the
-    # plan says; reading it here keeps every later compaction off a dead route.
+    leader_idx = int(_rust_bridge.call('routing_aux_pick_best', {
+        'rows': [row[0] for row in candidates],
+    }))
+    leader = candidates[leader_idx]
     with key_admission_batch():
         usable = [row for row in candidates
                   if (health is None or not health.candidate_state(row[1])[0])
                   and not is_key_refused_for_optional_work(
                       *candidate_key_stats_identity(row[1], boundary))]
     if leader not in usable:
-        # A learned cooldown or billing stop changes the plan, never the request
-        # identity: an unchanged failed request keeps its SummaryBudget key and bound.
         _, lead, lead_cost, _, _, lead_identity, _, lead_capacity = leader
         result['_requestRoute'] = {
             'requestOwned': True, 'modelId': lead.model['model_id'],
@@ -244,7 +243,10 @@ def select_auxiliary_route(result, profiles, *, owner, tenant, input_tokens,
             'capacityOutputTokens': lead_capacity}
     if not usable:
         return _exhausted_auxiliary_supply(result, authority.revision, parent_route_identities)
-    _, candidate, cost, basis, evidence, identity, maximum_cost, actual_capacity = min(usable, key=lambda row: row[0])
+    best_usable_idx = int(_rust_bridge.call('routing_aux_pick_best', {
+        'rows': [row[0] for row in usable],
+    }))
+    _, candidate, cost, basis, evidence, identity, maximum_cost, actual_capacity = usable[best_usable_idx]
     evidence['eligibleRoutes'] = len(usable)
     # Health can recover at the same revision; count finite authority supply
     # separately from the routes that are usable at this instant.

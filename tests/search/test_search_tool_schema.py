@@ -49,7 +49,16 @@ def test_every_available_domain_is_described_in_the_prose():
     configure(rollinggo_api_key='mcp_test')
     description = search_tool_for_request()['function']['description']
     for entry in describe_domains():
-        assert f"``{entry['domain']}``" in description, entry['domain']
+        assert f"`{entry['domain']}`" in description, entry['domain']
+
+
+@pytest.mark.unit
+def test_depth_parameter_is_declared_on_single_and_batch():
+    tool = search_tool_for_request()
+    props = tool['function']['parameters']['properties']
+    assert props['depth']['enum'] == ['standard', 'scan', 'deep']
+    assert props['queries']['items']['properties']['depth']['enum'] == [
+        'standard', 'scan', 'deep']
 
 
 @pytest.mark.unit
@@ -70,7 +79,7 @@ def test_full_keyless_availability_carries_no_warning():
     configure(rollinggo_api_key='')
     description = search_tool_for_request()['function']['description']
     travel_line = next(line for line in description.splitlines()
-                       if line.startswith('- ``travel``'))
+                       if line.startswith('- `travel`'))
     assert 'do NOT use' not in travel_line
     assert 'only flight' not in travel_line
 
@@ -83,7 +92,7 @@ def test_partial_availability_warning_still_rendered(monkeypatch):
     monkeypatch.setattr(travel_hotel, 'is_available', lambda cfg=None: False)
     description = search_tool_for_request()['function']['description']
     travel_line = next(line for line in description.splitlines()
-                       if line.startswith('- ``travel``'))
+                       if line.startswith('- `travel`'))
     assert 'only flight is available' in travel_line
     assert 'do NOT use this domain for hotel' in travel_line
 
@@ -93,7 +102,7 @@ def test_no_availability_warning_once_the_key_is_present():
     configure(rollinggo_api_key='mcp_test')
     description = search_tool_for_request()['function']['description']
     travel_line = next(line for line in description.splitlines()
-                       if line.startswith('- ``travel``'))
+                       if line.startswith('- `travel`'))
     assert 'do NOT use' not in travel_line
 
 
@@ -103,10 +112,10 @@ def test_schema_is_rebuilt_per_call_not_frozen_at_import(monkeypatch):
     mid-process — so caching the schema at import would lie."""
     configure(rollinggo_api_key='')
     before = search_tool_for_request()['function']['description']
-    assert '``travel``' in before
+    assert '`travel`' in before
     # Both travel types ride the FlyAI latch: once it flips, the whole domain
     # drops out of the schema.
     monkeypatch.setattr(travel_flyai, 'is_available', lambda cfg=None: False)
     after = search_tool_for_request()['function']['description']
-    assert '``travel``' not in after
+    assert '`travel`' not in after
     assert before != after

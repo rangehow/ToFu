@@ -84,9 +84,9 @@ class ReasonTextTest(unittest.TestCase):
 
 
 class LibTokenCensusRatchetTest(unittest.TestCase):
-    """Every machine token _probe.py / _pair.py can return must be mapped
+    """Every machine token attachments.py can return must be mapped
     (or deliberately dialog-handled). NEUTER target: add
-    ``return False, 'dns_poisoned'`` to _probe.py without a key — this goes
+    ``return None, 'dns_poisoned'`` to attachments.py without a key — this goes
     red naming the orphan, instead of a Chinese user reading
    「dns_poisoned」in their dialog."""
 
@@ -105,8 +105,7 @@ class LibTokenCensusRatchetTest(unittest.TestCase):
     def test_probe_and_pair_tokens_are_all_mapped(self):
         theme = _theme()
         mapped = set(theme._REASON_KEYS) | set(theme._JOIN_ERROR_KEYS)
-        for rel in ('lib/desktop_agent/_probe.py',
-                    'lib/desktop_agent/attachments.py'):
+        for rel in ('lib/desktop_agent/attachments.py',):
             for tok in sorted(self._lib_tokens(rel)):
                 if tok == 'http_*':
                     continue  # reason_text handles the http_ family

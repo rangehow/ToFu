@@ -1,7 +1,7 @@
 //! `operations_pkg/_records.py`: generic records and the task-result
 //! projections stored in the `task_results` record namespace.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
@@ -41,6 +41,8 @@ const AUTOMATION_ATOMIC_NAMESPACES: [&str; 8] = [
     "automation.skillSources.v1",
 ];
 const AUTOMATION_DEFINITION_NAMESPACE: &str = "automation.definitions.v1";
+pub(crate) const SWARM_MAILBOX_NAMESPACE: &str = "swarm.run_messages.v1";
+pub(crate) const SWARM_RUN_RESULT_NAMESPACE: &str = "swarm.run_results.v1";
 
 const TASK_RESULT_CHECKPOINT_GUARD_CONTRACT: &str = "tofu.task-results.checkpoint.guard/v1";
 const TASK_RESULT_CACHE_SETTINGS_CONTRACT: &str = "tofu.task-results.checkpoint.cache-settings/v1";
@@ -74,10 +76,17 @@ pub fn now_ms() -> i64 {
 pub fn column_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(integer) => integer.to_string(),
         SqlValue::Real(real) => json::python_float_repr(*real),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(_) => value.text_or_empty(),
+        SqlValue::Blob(_) | SqlValue::JsonBytes(_) => value.text_or_empty(),
     }
 }
 
@@ -125,6 +134,9 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
 
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     guard_dispatch_namespace(payload)?;
+    if eq_str(payload.get("namespace").unwrap_or(&Value::Null), SWARM_RUN_RESULT_NAMESPACE) {
+        return crate::ops::workflows::swarm_teardown::get_archive(session, payload);
+    }
     record_get_owned(session, payload)
 }
 
@@ -136,7 +148,7 @@ pub fn record_get_value(session: &Session<'_>, namespace: &str, key: &str) -> Op
     record_get(session, &payload)
 }
 
-fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
     if reserved_namespace(&namespace) {
         return protocol("Reserved storage namespace");
@@ -304,13 +316,162 @@ pub fn project_task_result_experiment(value: &Value) -> Value {
     Value::Object(projected)
 }
 
+/// `_device_policy_commit`: validate registry witnesses and publish
+/// policy/lifecycle in one transaction.
+pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "owner", None, Some(1), None)?;
+    let version = integer(payload, "expected_version", None, Some(0), None)?;
+    let (Some(Value::Object(policy)), Some(Value::Array(nodes))) = (payload.get("value"), payload.get("nodes")) else {
+        return protocol("Invalid device policy commit");
+    };
+    if policy.get("owner").and_then(strict_int) != Some(owner) || !(1..=2).contains(&nodes.len()) {
+        return protocol("Invalid device policy commit");
+    }
+    let Some(Value::Bool(check_only)) = payload.get("check_only") else {
+        return protocol("Invalid device policy commit mode");
+    };
+    let check_only = *check_only;
+    struct DevicePolicyGuard<'a> {
+        node: &'a Map<String, Value>,
+        expected: i64,
+        state: Option<&'static str>,
+    }
+
+    let namespace = "desktop.node.v1";
+    let mut guards: BTreeMap<String, DevicePolicyGuard<'_>> = BTreeMap::new();
+    for raw_node in nodes {
+        let Value::Object(node) = raw_node else {
+            return protocol("Invalid device policy witness");
+        };
+        let node_id = required_text(node, "id", 128)?;
+        let Some(credential_val) = node.get("credential") else {
+            return protocol("Invalid device policy witness");
+        };
+        let credential = match credential_val {
+            Value::Null => None,
+            Value::String(text) => Some(text.as_str()),
+            _ => return protocol("Invalid device policy witness"),
+        };
+        let Some(Value::Bool(active)) = node.get("active") else {
+            return protocol("Invalid device policy witness");
+        };
+        let active = *active;
+        if guards.contains_key(&node_id) {
+            return protocol("Duplicate device policy witness");
+        }
+        let expected = integer(node, "version", None, Some(0), None)?;
+        let mut state: Option<&'static str> = if active { Some("active") } else { None };
+        if let Some(next_row) = node.get("next") {
+            if check_only {
+                let expected_state = if active { "active" } else { "pending" };
+                state = Some(expected_state);
+                let ok = match next_row {
+                    Value::Object(next_map) if expected != 0 => {
+                        next_map.get("state").and_then(Value::as_str) == Some(expected_state)
+                            && (expected_state != "active"
+                                || (credential.is_some()
+                                    && next_map.get("credentialId").and_then(Value::as_str) == credential))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return protocol("Policy-preserving command cannot change active incarnation");
+                }
+            }
+            if next_row.is_null() {
+                if expected == 0 {
+                    return protocol("Invalid device transition");
+                }
+            } else {
+                let valid = match next_row {
+                    Value::Object(next_map) => {
+                        next_map.get("owner").and_then(strict_int) == Some(owner)
+                            && next_map.get("nodeId").and_then(Value::as_str) == Some(node_id.as_str())
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return protocol("Invalid device transition");
+                }
+            }
+        }
+        guards.insert(node_id, DevicePolicyGuard { node, expected, state });
+    }
+    for (node_id, DevicePolicyGuard { node, expected, state }) in guards {
+        let key = format!("{owner}:{node_id}");
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let mut get_payload = Map::new();
+        get_payload.insert("namespace".into(), Value::from(namespace));
+        get_payload.insert("key".into(), Value::from(key.as_str()));
+        let row = record_get_owned(session, &get_payload)?;
+        let has_row = truthy(&row);
+        let actual = if has_row { row["version"].as_i64().unwrap_or(0) } else { 0 };
+        let empty = empty_object();
+        let value = if has_row { &row["value"] } else { &empty };
+        let cred_expected = node.get("credential").unwrap_or(&Value::Null);
+        if actual != expected
+            || !py_eq(attr_get(value, "credentialId")?, cred_expected)
+            || (has_row
+                && (!py_eq(attr_get(value, "owner")?, &Value::from(owner))
+                    || !py_eq(attr_get(value, "nodeId")?, &Value::String(node_id.clone()))))
+            || (state.is_some() && !py_eq(attr_get(value, "state")?, &Value::String(state.unwrap().into())))
+        {
+            return fail("database_conflict", "Device incarnation changed");
+        }
+        if let Some(next_val) = node.get("next") {
+            let mut update = Map::new();
+            update.insert("namespace".into(), Value::from(namespace));
+            update.insert("key".into(), Value::from(key.as_str()));
+            update.insert("expected_version".into(), Value::from(expected));
+            if next_val.is_null() {
+                let deleted = record_delete_owned(session, &update)?;
+                if !truthy(&deleted["deleted"]) {
+                    return fail("database_conflict", "Device incarnation changed");
+                }
+            } else {
+                update.insert("value".into(), next_val.clone());
+                record_put_owned(session, &update)?;
+            }
+        }
+    }
+    if check_only {
+        let policy_namespace = "desktop.device_policy.v1";
+        session.lock_key("record", &format!("{policy_namespace}:{owner}"));
+        let mut get_payload = Map::new();
+        get_payload.insert("namespace".into(), Value::from(policy_namespace));
+        get_payload.insert("key".into(), Value::from(owner.to_string()));
+        let current = record_get_owned(session, &get_payload)?;
+        let has_current = truthy(&current);
+        let current_version = if has_current { current["version"].as_i64().unwrap_or(0) } else { 0 };
+        if version != current_version
+            || (has_current && !py_eq(attr_get(&current["value"], "owner")?, &Value::from(owner)))
+        {
+            return fail("database_conflict", "Device policy changed");
+        }
+        return Ok(json!({"version": version}));
+    }
+    let mut put_payload = Map::new();
+    put_payload.insert("namespace".into(), Value::from("desktop.device_policy.v1"));
+    put_payload.insert("key".into(), Value::from(owner.to_string()));
+    put_payload.insert("expected_version".into(), Value::from(version));
+    put_payload.insert("value".into(), Value::Object(policy.clone()));
+    record_put_owned(session, &put_payload)
+}
+
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let namespace = payload.get("namespace").unwrap_or(&Value::Null);
+    if eq_str(namespace, SWARM_MAILBOX_NAMESPACE) {
+        return crate::ops::workflows::swarm_teardown::put_mailbox(session, payload);
+    }
+    if eq_str(namespace, SWARM_RUN_RESULT_NAMESPACE) {
+        return crate::ops::workflows::swarm_teardown::put_archive(session, payload);
+    }
     guard_dispatch_namespace(payload)?;
     guard_automation_draft(session, payload, true)?;
     record_put_owned(session, payload)
 }
 
-fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
     if reserved_namespace(&namespace) {
         return protocol("Reserved storage namespace");
@@ -353,8 +514,19 @@ pub fn record_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     record_delete_owned(session, payload)
 }
 
-fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
+    if namespace == SWARM_MAILBOX_NAMESPACE {
+        return protocol("Mailbox deletion requires its retention owner");
+    }
+    if namespace == SWARM_RUN_RESULT_NAMESPACE {
+        let key = required_text_512(payload, "key")?;
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let current = record_get_owned(session, payload)?;
+        if truthy(&current) && attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true) {
+            return fail("database_conflict", "Swarm archive is sealed");
+        }
+    }
     if namespace == "task_results" {
         let key = required_text_512(payload, "key")?;
         if worker_root_for_task(session, &key, None)?.is_some() {
@@ -366,6 +538,9 @@ fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return protocol("Reserved storage namespace");
     }
     let key = required_text_512(payload, "key")?;
+    if namespace == "desktop.node.v1" {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+    }
     let expected = expected_version(payload)?;
     let count = match expected {
         None => session.execute(

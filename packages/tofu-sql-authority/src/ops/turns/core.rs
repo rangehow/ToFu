@@ -13,6 +13,9 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
+pub const WORKER_TERMINAL_STATES: [&str; 3] = ["cancelled", "failed", "succeeded"];
+pub const FINISHED_ATTEMPT_SQL: &str = "EXISTS (SELECT 1 FROM storage_worker_jobs AS w WHERE w.task_id = a.task_id AND w.task_id <> '' AND w.status IN (?,?,?))";
+
 pub type Obj = Map<String, Value>;
 
 pub use crate::attempt_event_metrics::ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES;
@@ -30,10 +33,13 @@ pub const SYNC_PRIVATE_SETTING_KEYS: &[&str] = &[
     "_conversationExecutionIdentity",
     "_conversationWorkerExecution",
     "_conversationWorkspace",
+    "_manualDetectAdmission",
     "_mcpWireDeclarations",
+    "_portableImport",
     "_principal",
     "_principalContext",
     "_projectDispatchAdmission",
+    "_toolWireBaseline",
     "_turnId",
     "_turnOwnerUserId",
     "_turnPrincipalKind",

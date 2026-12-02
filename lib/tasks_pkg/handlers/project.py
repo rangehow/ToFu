@@ -28,7 +28,8 @@ from lib.tasks_pkg.handlers._write_freshness_gate import (
     partition_stale_edits,
     record_read_paths,
 )
-from lib.desktop.remote import remote_worktree_binding
+from lib.tasks_pkg.segments import _rust_bridge
+from lib.desktop.remote import distributed_workspace_binding, remote_worktree_binding
 from lib.tools.meta import build_project_tool_meta
 from lib.tools.project import PROJECT_TOOL_NAMES, retired_edit_operation_error
 from lib.tools.result_projection import (
@@ -39,9 +40,6 @@ from lib.tools.result_projection import (
 logger = get_logger(__name__)
 
 
-# PROJECT_TOOL_NAMES is a schema/disclosure group, not an execution-owner set.
-# Background controls belong to code_exec even in project/remote sessions;
-# registering them here would evict those built-in exact bindings at import.
 PROJECT_HANDLER_TOOL_NAMES = frozenset(PROJECT_TOOL_NAMES) - {
     'check_background_command', 'kill_background_command',
 }
@@ -61,10 +59,6 @@ def _record_producer_result_metadata(fn_name, content, round_entry):
         }
 
 
-# ── RWA P3:远程工作树路由(拍板 3A 同名策略) ──
-# 会话绑定 cfg['project_remote'] = {agent_id, root}(总闸
-# TOFU_REMOTE_WORKTREE)时,同名项目工具翻译为 project_<fn> 命令按
-# agent_id 寻址入队,在用户的本地机器上执行。
 _REMOTE_CMD_MAP = {
     'list_dir': 'project_list_dir',
     'read_files': 'project_read_files',
@@ -179,10 +173,6 @@ def _execute_remote_run_command(task, tc_id, fn_args, rn, round_entry,
     file_find = (
         parse_safe_file_find_command(command)
         if os.environ.get('TOFU_RUN_FIND_FASTPATH', '1') != '0' else None)
-    # Only the legacy subset (single pattern, -type f, unbounded depth, no
-    # pipe tail) maps onto the remote project_find_files delegate; broader
-    # parsed shapes (unions, -type d, depth bounds, head/sort/wc tails) keep
-    # the shell path below.
     if file_find is not None and file_find.get('remote_safe'):
         params = {
             'root': remote['root'],
@@ -288,18 +278,8 @@ def _execute_remote_run_command(task, tc_id, fn_args, rn, round_entry,
                        {'exitCode': 'error'}, badge='remote error')
     result = result if isinstance(result, dict) else {}
     text = format_desktop_result('project_run_command', result)
-    output = (result.get('stdout') or '')
-    if result.get('stderr'):
-        output += ('\n[stderr]\n' if output else '[stderr]\n') + result['stderr']
-    timed_out = bool(result.get('timed_out'))
-    exit_code = result.get('exit_code')
-    text_out = output.strip()
-    meta_extra = {
-        'output': text_out,
-        'exitCode': 'timeout' if timed_out
-                    else (exit_code if exit_code is not None else '?'),
-        'timedOut': timed_out,
-    }
+    meta_extra = _rust_bridge.call('handlers.build_remote_run_command_meta',
+                                   {'result': result}, sanitize=True)
     return _finish(text, meta_extra)
 
 
@@ -353,9 +333,6 @@ def _execute_remote_project_tool(task, fn_name, tc_id, fn_args, rn,
             retired = (retired_edit_operation_error(edit.get('operation'))
                        if isinstance(edit, dict) else None)
             if retired:
-                # The stamp below would run this insert as a replace that
-                # drops its anchor, so a caller bypassing input repair is
-                # refused here, as the local executor refuses it.
                 return _finish(f'Error: {retired}', badge='invalid edit')
         # Deployed desktop agents predating replace-only edit_file refuse an
         # item without ``operation``; current agents accept 'replace' too.
@@ -387,6 +364,265 @@ def _execute_remote_project_tool(task, fn_name, tc_id, fn_args, rn,
         except FileReceiptError:
             logger.warning('[Remote] invalid committed-file receipts for task %s', task_log_tag(task.get('id', '')))
     return _finish(format_desktop_result(cmd_type, result))
+
+
+def _fabric_logical_path(fn_name: str, fn_args: dict) -> str:
+    return str(
+        _rust_bridge.call(
+            'handlers.fabric_logical_path',
+            {'fn_name': fn_name, 'fn_args': fn_args},
+            sanitize=True,
+        )
+    )
+
+
+def _fabric_operation_kind(fn_name: str) -> str:
+    return str(
+        _rust_bridge.call(
+            'handlers.fabric_operation_kind', {'fn_name': fn_name}, sanitize=True
+        )
+    )
+
+
+def _execute_distributed_workspace_tool(
+    task, fn_name, tc_id, fn_args, rn, round_entry, cfg, workspace_binding,
+):
+    """Route one project tool call over a Distributed Workspace via Rust `tofu-fabric`.
+
+    Resolves logical paths (`alias/rel/path`) to their authoritative node,
+    resource and access path (Local / Native / SSH), enforces placement and
+    version checks in Rust, and stamps `executionLocation` on the tool round.
+    """
+    from lib.desktop import fabric
+
+    workspace_id = workspace_binding['workspace_id']
+    owner = task.get('_userId')
+    logical = _fabric_logical_path(fn_name, fn_args)
+
+    def _finish(text: str, location: dict | None = None, *, badge: str = '', status: str = 'done', extra: dict | None = None):
+        meta = build_project_tool_meta(fn_name, fn_args, text)
+        if location:
+            meta['executionLocation'] = location
+            meta['source'] = f"{location.get('nodeName', location.get('nodeId', ''))} · {location.get('accessKind', '')}"
+        if badge:
+            meta['badge'] = badge
+        if extra:
+            meta.update(extra)
+        _finalize_tool_round(task, rn, round_entry, [meta], status=status)
+        return tc_id, text, False
+
+    try:
+        built = fabric.project_owner_inventory(owner)
+        inventory = built['inventory']
+    except fabric.FabricError as exc:
+        return _finish(f'Error: resource fabric unavailable ({exc})', badge='fabric error', status='error')
+
+    # Determine logical target: if bare (e.g. list_dir/run_command without path), pick primary binding.
+    ws = next((w for w in inventory.get('workspaces') or [] if w.get('id') == workspace_id), None)
+    if ws is None:
+        return _finish(f'Error: distributed workspace {workspace_id!r} is not registered', badge='unknown workspace', status='error')
+    if not logical:
+        bindings = ws.get('bindings') or []
+        primary = next((b for b in bindings if b.get('primary')), bindings[0] if bindings else None)
+        if primary is None:
+            return _finish(f'Error: distributed workspace {workspace_id!r} has no bindings', badge='empty workspace', status='error')
+        logical = primary['alias']
+
+    try:
+        resolved = fabric.resolve_path(inventory, workspace_id, logical)
+        decision = fabric.place(
+            inventory,
+            {
+                'policy': {'mode': 'workspace_affinity'},
+                'operation': _fabric_operation_kind(fn_name),
+                'workspace_id': workspace_id,
+                'path': logical,
+            },
+        )
+    except fabric.FabricError as exc:
+        return _finish(f'Error: {exc}', badge='placement refused', status='error')
+
+    node_id = str(decision['node_id'])
+    resource_id = str(decision['resource_id'])
+    access_kind = str((decision.get('access') or {}).get('kind') or '')
+    access_id = str((decision.get('access') or {}).get('id') or '')
+    node = next((n for n in inventory.get('nodes') or [] if n.get('id') == node_id), {})
+    resource = next((r for r in node.get('resources') or [] if r.get('id') == resource_id), {})
+    ws_root = (resource.get('workspace') or {}).get('root') or {}
+    root_path = str(ws_root.get('path') or '')
+    location = {
+        'workspaceId': workspace_id,
+        'alias': resolved.get('alias', ''),
+        'nodeId': node_id,
+        'nodeName': str(node.get('name') or node_id),
+        'resourceId': resource_id,
+        'accessKind': access_kind,
+        'filesystemId': str(resolved.get('filesystem_id') or ''),
+    }
+    rel_inside = str(resolved.get('relative') or '')
+    abs_target = str(resolved.get('absolute') or root_path)
+
+    if access_kind == 'local':
+        local_args = _rust_bridge.call(
+            'handlers.build_fabric_tool_args',
+            {'access_kind': 'local', 'fn_name': fn_name, 'fn_args': fn_args, 'rel_inside': rel_inside},
+            sanitize=True)
+        from lib.project_mod import execute_tool
+        text = execute_tool(
+            fn_name, local_args, root_path,
+            conv_id=task.get('convId'), task_id=task.get('id'), task=task,
+        )
+        return _finish(text, location)
+
+    if access_kind == 'native':
+        native_args = _rust_bridge.call(
+            'handlers.build_fabric_tool_args',
+            {'access_kind': 'native', 'fn_name': fn_name, 'fn_args': fn_args, 'rel_inside': rel_inside},
+            sanitize=True)
+        root_name = str(resource.get('name') or resolved.get('alias') or '')
+        tc_out, text_out, flag = _execute_remote_project_tool(
+            task, fn_name, tc_id, native_args, rn, round_entry,
+            {'agent_id': node_id, 'root': root_name},
+        )
+        for item in round_entry.get('results') or []:
+            if isinstance(item, dict):
+                item['executionLocation'] = location
+        return tc_out, text_out, flag
+
+    # ── SSH / Agentless Node execution: delegated directly to Rust `tofu-fabric ssh-exec` ──
+    if access_kind == 'ssh':
+        access_entry = next(
+            (a for a in node.get('access') or [] if a.get('id') == access_id and a.get('kind') == 'ssh'),
+            None,
+        )
+        ssh_access = (access_entry or {}).get('ssh')
+        if not isinstance(ssh_access, dict):
+            return _finish(f'Error: node {node_id} has no configured SSH access block', location, badge='ssh missing', status='error')
+        version_cache = task.setdefault('_fabricFileVersions', {})
+        version_key = (node_id, resource_id, rel_inside)
+        try:
+            if fn_name == 'read_files':
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='read',
+                    path=abs_target,
+                )
+                if reply.get('version'):
+                    version_cache[version_key] = reply['version']
+                content = str(reply.get('content') or '')
+                header = f'=== {logical} ({location["nodeName"]} · ssh) ===\n'
+                return _finish(header + content, location)
+            if fn_name == 'list_dir':
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='list_dir',
+                    path=abs_target,
+                )
+                entries = reply.get('entries') or []
+                return _finish('\n'.join(entries) if entries else '(empty directory)', location)
+            if fn_name in ('search_files', 'grep_search'):
+                pattern = str(fn_args.get('pattern') or fn_args.get('query') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='grep',
+                    path=abs_target,
+                    pattern=pattern,
+                )
+                out = str(reply.get('output') or '')
+                return _finish(out or 'No matches found.', location)
+            if fn_name == 'find_files':
+                pattern = str(fn_args.get('pattern') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='find_files',
+                    path=abs_target,
+                    pattern=pattern,
+                )
+                files = reply.get('files') or []
+                return _finish('\n'.join(files) if files else 'No files found.', location)
+            if fn_name == 'write_file':
+                content = str(fn_args.get('content') or '')
+                expected = version_cache.get(version_key)
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='write',
+                    path=abs_target,
+                    content=content,
+                    expected_version=expected,
+                )
+                if reply.get('version'):
+                    version_cache[version_key] = reply['version']
+                return _finish(
+                    f'Wrote {logical} on {location["nodeName"]} via SSH (sha256={((reply.get("version") or {}).get("content_sha256") or "")[:12]}).',
+                    location,
+                    extra={'writeOk': True},
+                )
+            if fn_name == 'run_command':
+                cmd = str(fn_args.get('command') or '')
+                reply = fabric.ssh_exec(
+                    ssh_access,
+                    root=root_path,
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    filesystem_id=location['filesystemId'],
+                    action='run',
+                    path=abs_target if rel_inside else root_path,
+                    command=cmd,
+                )
+                exit_code = int(reply.get('exit_code') or 0)
+                combined = (str(reply.get('stdout') or '') + str(reply.get('stderr') or '')).strip()
+                return _finish(
+                    combined or f'(exit {exit_code})',
+                    location,
+                    status='done' if exit_code == 0 else 'error',
+                    extra={'exitCode': exit_code, 'command': cmd},
+                )
+            return _finish(
+                f'Error: {fn_name} is not supported directly over SSH; use read_files/write_file/search_files/find_files/list_dir/run_command',
+                location,
+                badge='ssh unsupported',
+                status='error',
+            )
+        except fabric.FabricError as exc:
+            # Distinguish version conflict & unknown write outcome cleanly (never blind replay!).
+            if exc.code == 'version_unknown':
+                retry_info = fabric.retry_decision('write', {'state': 'unknown', 'detail': exc.message})
+                return _finish(
+                    f'Error: remote write outcome unknown ({exc.message}); action={retry_info["action"]} — re-read {logical} before retrying.',
+                    location,
+                    badge='reconcile required',
+                    status='error',
+                    extra={'writeOk': False},
+                )
+            return _finish(
+                f'Error: {exc}',
+                location,
+                badge=exc.code,
+                status='error',
+                extra={'writeOk': False} if fn_name == 'write_file' else None,
+            )
+
+    return _finish(f'Error: unsupported access kind {access_kind!r}', location, badge='unsupported', status='error')
 
 
 def _admit_project_guidance(task, fn_name, fn_args):
@@ -453,11 +689,6 @@ def _execute_repo_map(task, fn_name, tc_id, fn_args, rn, round_entry, project_pa
     return tc_id, tool_content, False
 
 
-
-# Register read_files independently — it's a global tool that works with or
-# without a project path (absolute paths route to lib.file_reader.read_local_file
-# for PDFs/images/Office docs/text). The shared _handle_project_tool handles
-# it uniformly; the no-project branch below routes via an anchor cwd of '.'.
 @tool_registry.tool('read_files', category='files',
                     description='Read one or more files (relative or absolute)')
 @tool_registry.tool('inspect_image', category='files',
@@ -478,9 +709,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         except (ValueError, PermissionError):
             pass  # Ordinary reads still work; the result declares missing coverage.
 
-    # A file grant never reaches content refs, remote adapters, root rebinding,
-    # the generic preimage/read gate, or custom handlers. Its descriptor-backed
-    # backend revalidates durable ownership again at actual I/O/publication.
     from lib.project_dispatch.scope import tool_scope
     with tool_scope(task, fn_name, fn_args, project_path) as scope:
         if scope is not None:
@@ -514,10 +742,12 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         _finalize_tool_round(task, rn, round_entry, [meta], status='error')
         return tc_id, deferred_refusal, False
 
-    # ── RWA remote-worktree routing (P3) ──
-    # 远程绑定的会话在此分流:同名工具 → 桥命令寻址入队。服务器 FS 门
-    # (下方 ReadGate/FreshGate/abs_path_guard)不适用 —— agent 自守。
     _result_projection_items = [] if fn_name == 'read_files' else None
+    _distributed = distributed_workspace_binding(cfg)
+    if _distributed:
+        return _execute_distributed_workspace_tool(
+            task, fn_name, tc_id, fn_args, rn, round_entry, cfg, _distributed)
+
     _remote = remote_worktree_binding(cfg)
     if _remote:
         if fn_name == 'read_files' and fn_args.get('bind_sources') is True:
@@ -543,9 +773,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         _finalize_tool_round(task, rn, round_entry, [meta], status='error')
         return tc_id, guidance_refusal, False
 
-    # Resumed history and user instructions can still contain canonical
-    # absolute paths. Binding must also cover these structured tool inputs,
-    # rather than just changing the default cwd in task config.
     from lib.tasks_pkg.workspace_delivery import rebind_project_tool_arguments
     with timing_phase('project_admission'):
         fn_args = rebind_project_tool_arguments(task, fn_args)
@@ -553,11 +780,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         from lib.tasks_pkg.workspace_delivery import prepare_worker_command_runtime
         prepare_worker_command_runtime(task, fn_args.get('command') or '')
 
-    # A model occasionally tries to export browser cookies and replay them in
-    # curl/wget for a file download. Detect that narrow shape before any shell
-    # process exists and route it through the canonical browser→server staging
-    # service. Ordinary curl/API inspection and every non-matching command keep
-    # their exact shell semantics.
     if fn_name == 'run_command':
         from lib.tasks_pkg.handlers.authenticated_download import (
             maybe_redirect_authenticated_download,
@@ -586,15 +808,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     if fn_name == 'repo_map':
         return _execute_repo_map(task, fn_name, tc_id, fn_args, rn, round_entry,
                                  project_path, repository_scanner)
-    # ── Read-before-edit gate ──
-    # apply_diff / insert_content built from guessed content are the dominant
-    # source of "Search text not found" failures. Refuse them unless the
-    # target file was read (or written) earlier in the conversation. See
-    # lib/tasks_pkg/handlers/_read_gate.py for the policy.
-    #
-    # Single-edit tools (apply_diff / insert_content) are refused wholesale.
-    # Atomic batches refuse the complete request before effects. Only explicit
-    # partial mode partitions execution, preserving original arguments/indexes.
     _gate_skip_note = None
     _batch_skips = {}
     _execution_args = fn_args
@@ -642,27 +855,15 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
                 logger.info('[ReadGate] Refused all %d edit(s) of %s for unread file(s) %s (task=%s)',
                             len(edits), fn_name, ', '.join(_unread_raw), task_log_tag(task.get('id', '?')))
                 return tc_id, _gate_err, False
-            # Keep the original call/round arguments. Partition only the
-            # execution copy after BOTH gates have checked the original set.
             _batch_skips.update({i: 'read first' for i in _skip_set})
-            _gate_skip_note = (
-                f'Read-before-edit gate: skipped {len(_skip_set)} edit(s) targeting '
-                f'unread file(s): {", ".join(_unread_raw)}. '
-                f'See indexed execution results below. read_files those '
-                f'path(s) this turn, then re-issue the skipped edit(s) NEXT turn '
-                f'(a sibling read_files in the same parallel batch does not count).'
-            )
+            _gate_skip_note = str(_rust_bridge.call(
+                'handlers.build_batch_gate_skip_note',
+                {'kind': 'read_first', 'skipped': len(_skip_set), 'paths': list(_unread_raw)},
+                sanitize=True))
             logger.info('[ReadGate] Partial %s: skipped %d/%d edit(s) for unread file(s) %s (task=%s)',
                         fn_name, len(_skip_set), len(edits), ', '.join(_unread_raw),
                         task_log_tag(task.get('id', '?')))
 
-    # ── Write-freshness guard (shared-HEAD overwrite protection) ──
-    # The read gate above proves "you read this file at SOME point in this
-    # conversation"; this guard proves "it has not changed SINCE". A recorded
-    # read/write fingerprint that no longer matches the disk means ANOTHER
-    # conversation or process touched the file — refuse the write instead of
-    # silently clobbering their change. Same single-refusal / per-path
-    # partition shape as the read gate. See handlers/_write_freshness_gate.py.
     _fresh_skip_note = None
     if fn_name in ('write_file', 'apply_diff', 'insert_content') and project_path:
         try:
@@ -709,14 +910,10 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
                             len(edits), fn_name, ', '.join(_stale_raw), task_log_tag(task.get('id', '?')))
                 return tc_id, _fresh_err, False
             _batch_skips.update({i: 'stale; re-read first' for i in _stale_set})
-            _fresh_skip_note = (
-                f'Write-freshness guard: skipped {len(_stale_set)} edit(s) targeting '
-                f'file(s) changed on disk since this conversation last read/wrote '
-                f'them: {", ".join(_stale_raw)}. '
-                f'See indexed execution results below. read_files the '
-                f'skipped path(s), reconcile against the current content, then '
-                f're-issue the skipped edit(s).'
-            )
+            _fresh_skip_note = str(_rust_bridge.call(
+                'handlers.build_batch_gate_skip_note',
+                {'kind': 'stale', 'skipped': len(_stale_set), 'paths': list(_stale_raw)},
+                sanitize=True))
             logger.info('[FreshGate] Partial %s: skipped %d/%d stale-target edit(s) %s (task=%s)',
                         fn_name, len(_stale_set), len(edits), ', '.join(_stale_raw),
                         task_log_tag(task.get('id', '?')))
@@ -732,22 +929,7 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     from lib.project_mod.abs_path_guard import (
         reset_restricted, set_restricted, task_is_remote,
     )
-    # Remote API callers (agents:run / chat keys, compat adapters) must not
-    # use absolute / ~ paths to read or write outside a registered workspace
-    # root. Cookie-auth UI and the local CLI are unaffected (task_is_remote
-    # is False for them). See lib/project_mod/abs_path_guard.py.
     _abs_token = set_restricted(task_is_remote(task))
-    # Workspace-root resolution conv-id. Roots are REGISTERED under
-    #   ``convId or id`` (orchestrator.ensure_project_state) and read back the
-    #   same way by the streaming executor. The bare ``task['convId']`` used
-    #   here historically was the odd one out: a sub-task with convId=''
-    #   (e.g. the autopilot virtual-user) registers its roots under its TASK
-    #   id but then resolved run_command's read-only / namespaced-path checks
-    #   against convId='' → the globally-shared (concurrency-clobbered)
-    #   _roots registry, which could be marked read-only by an unrelated
-    #   task. Result: the VU's run_command was refused as "READ-ONLY
-    #   workspace root" while its read_files/grep (routed via the streaming
-    #   executor's convId-or-id) worked. Use the same key everywhere.
     _root_conv_id = execution_root_key(task)
     try:
         from lib.tasks_pkg.handlers._project_execution import execute_local_project_tool
@@ -776,11 +958,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         from lib.tasks_pkg.handlers._read_gate import restore_batch_result_indexes
         tool_content = restore_batch_result_indexes(
             tool_content, fn_args['edits'], _admitted_indices, _batch_skips)
-    # ── Drain SVG inline-render signals (same thread as the read) ──
-    # An SVG file is read as text (its markup enters the model stream), but
-    # read_tools ALSO signals its source so the frontend can render it inline
-    # like an image. Drain unconditionally here — even on the image early-
-    # return path — so a signal never leaks into the next read on this thread.
     _svg_renders = []
     if fn_name == 'read_files':
         try:
@@ -789,9 +966,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         except Exception as e:
             logger.debug('[Project] drain_svg_render_signals failed (non-fatal): %s', e)
 
-    # ── Record write-freshness tokens for successful reads ──
-    # A read is authoritative content for THIS conversation: token it so a
-    # later write by us is refused if someone else touches the file first.
     if fn_name in ('read_files', 'inspect_image'):
         try:
             record_read_paths(task, fn_args, project_path, tool_content,
@@ -825,80 +999,52 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
             extra={'url': ''},
         )
 
+    is_bg_result = False
     if fn_name == 'run_command':
-        from lib.tasks_pkg.handlers._background_command import (
-            is_background_command_result,
-        )
-        if is_background_command_result(tool_content):
-            meta.pop('notRun', None)
-            meta.pop('reason', None)
-            meta.update({
-                'exitCode': 'background',
-                'timedOut': False,
-                'backgrounded': True,
-                'badge': 'background',
-                'snippet': f'$ {str(fn_args.get("command") or "")[:120]}',
-            })
-
-    if _response_assets:
-        meta['responseAssets'] = _response_assets
-        if isinstance(tool_content, str):
-            import json as _response_json
-            tool_content += '\nResponse assets: ' + _response_json.dumps(_response_assets, ensure_ascii=False)
-
-    if fn_name == 'run_command' and round_entry.get('backgroundCommandId'):
-        meta['backgroundCommandId'] = round_entry['backgroundCommandId']
-
-    if fn_name == 'run_command' and round_entry.get('grepSearchIntercepted'):
-        meta['grepSearchIntercepted'] = True
+        from lib.tasks_pkg.handlers._background_command import is_background_command_result
+        is_bg_result = is_background_command_result(tool_content)
+    post = _rust_bridge.call(
+        'handlers.project_tool_postprocess_meta',
+        {
+            'fn_name': fn_name,
+            'meta': meta,
+            'is_background_result': is_bg_result,
+            'command': str(fn_args.get('command') or ''),
+            'response_assets': _response_assets,
+            'tool_content_is_str': isinstance(tool_content, str),
+            'background_command_id': str(round_entry.get('backgroundCommandId') or ''),
+            'grep_search_intercepted': bool(round_entry.get('grepSearchIntercepted')),
+            'journal_root': os.path.abspath(project_path) if (fn_name == 'run_command' and project_path) else '',
+            'recorded_file_changes': _recorded_file_changes if fn_name == 'run_command' else [],
+            'has_gate_skip': bool(_gate_skip_note),
+            'unread_paths': list(_unread_raw) if _gate_skip_note else [],
+            'gate_skipped': len(_skip_set) if _gate_skip_note else 0,
+            'has_fresh_skip': bool(_fresh_skip_note),
+            'stale_paths': list(_stale_raw) if _fresh_skip_note else [],
+            'fresh_skipped': len(_stale_set) if _fresh_skip_note else 0,
+            'proceeded': len(_admitted_indices),
+            'svg_renders': _svg_renders,
+        },
+        sanitize=True,
+    )
+    meta = dict(post['meta'])
+    if post.get('append_text') and isinstance(tool_content, str):
+        tool_content += post['append_text']
 
     if fn_name == 'run_command':
         from lib.tasks_pkg.workspace_delivery import record_worker_verification
         try:
             record_worker_verification(task, fn_args, project_path, meta)
         except Exception as error:
-            # Verification evidence is supplementary; a metadata outage must
-            # not rewrite the exact successful command result. Terminal intent
-            # retries the retained host receipt before authorizing publication.
             logger.warning('Workspace verifier receipt pending task=%s: %s', task['id'], error)
 
-    if _gate_skip_note:
-        meta['badge'] = 'partial: read first'
-        meta['refusal'] = {'kind': 'partial_read_first',
-                           'paths': list(_unread_raw),
-                           'skipped': len(_skip_set),
-                           'proceeded': len(_admitted_indices)}
-    if _fresh_skip_note:
-        meta['badge'] = 'partial: stale'
-        meta['refusal'] = {'kind': 'partial_stale',
-                           'paths': list(_stale_raw),
-                           'skipped': len(_stale_set),
-                           'proceeded': len(_admitted_indices)}
-
-    # ── Attach SVG inline-render descriptors (text read path) ──
-    # SVG source rides the model stream as text; these data URIs let the
-    # frontend ALSO render the vector image inline (tool_rounds.js).
-    if _svg_renders:
-        _svg_uris = [s for s in _svg_renders if s.get('uri')]
-        if _svg_uris:
-            meta['imageDataUris'] = _svg_uris
-
-    # ── Promote renderable writes to a chat artifact ──
-    # Best-effort: failure here MUST NOT fail the tool round itself.
     if fn_name in ('write_file', 'edit_file', 'apply_diff', 'apply_diffs', 'insert_content', 'insert_contents') and project_path:
         try:
             from lib.tasks_pkg.handlers._project_presentation import maybe_promote_write_to_artifact
             maybe_promote_write_to_artifact(task, fn_name, fn_args, project_path, meta)
         except Exception as e:
-            logger.debug('[Artifacts] promotion path failed (non-fatal): %s',
-                         e, exc_info=True)
+            logger.debug('[Artifacts] promotion path failed (non-fatal): %s', e, exc_info=True)
 
-    # ── Surface silent workspace-root auto-registration ──
-    # An absolute-path write outside all roots auto-registers the nearest
-    # existing ancestor as a NEW extra root (lib/project_mod/write_tools.py
-    # _resolve_write_path §2). That expansion used to be invisible — only an
-    # app.log line. The write layer signals it via a per-thread collector we
-    # drain HERE (the handler owns ``task``) and emit as a visible event.
     try:
         from lib.project_mod.write_tools import drain_root_added_signals
         _new_roots = drain_root_added_signals()
@@ -906,26 +1052,10 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
             from lib.agent_core.events import EventType, emit
             emit(task, EventType.WORKSPACE_ROOT_ADDED, roots=_new_roots)
             logger.info('[Project] workspace_root_added emitted for %d new root(s): %s',
-                        len(_new_roots),
-                        ', '.join(r.get('rootName', '?') for r in _new_roots))
+                        len(_new_roots), ', '.join(r.get('rootName', '?') for r in _new_roots))
     except Exception as e:
         logger.debug('[Project] workspace_root_added emit failed (non-fatal): %s', e)
 
-    # For run_command: the changes this command recorded for undo. A command
-    # run from another directory records into that directory's journal with
-    # paths relative to it, so only the primary root's changes are listed.
-    if fn_name == 'run_command' and project_path:
-        _journal_root = os.path.abspath(project_path)
-        _file_changes = [{'path': change['path'], 'action': change['action']}
-                         for change in _recorded_file_changes
-                         if change['basePath'] == _journal_root]
-        if _file_changes:
-            meta['fileChanges'] = _file_changes
-
-    # A successful project write is the runtime signal that derives the one
-    # immutable-conversation work item for this physical task.  The same hook
-    # records changed paths/artifacts and emits only in-memory overlap advice.
-    # It runs after this tool returns, never inside it (schedule_file_signal).
     if project_path and (fn_name in (
             'write_file', 'edit_file', 'apply_diff', 'apply_diffs',
             'insert_content', 'insert_contents')
@@ -943,9 +1073,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         except Exception as e:
             logger.debug('[ProjectBrain] file signal skipped: %s', e)
 
-    # Prepend the read-gate skip note so the model sees which path(s) were
-    # dropped. Done AFTER meta is built so the per-edit summaries parse the
-    # unmodified batch header ("Applied N/M edits").
     if _fresh_skip_note and isinstance(tool_content, str):
         tool_content = f'{_fresh_skip_note}\n\n{tool_content}'
     if _gate_skip_note and isinstance(tool_content, str):
@@ -968,9 +1095,6 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
             pass  # No witness crosses a cancellation/scope fence.
     if (fn_name == 'read_files' and isinstance(tool_content, str)
             and _result_projection_items and isinstance(round_entry, dict)):
-        # Ephemeral producer metadata: settlement pops this immediately after
-        # projecting the V2 envelope, so raw per-file previews never become a
-        # second persisted tool-result representation.
         round_entry[TOOL_RESULT_PROJECTION_ITEMS_KEY] = \
             _result_projection_items
     return tc_id, tool_content, False

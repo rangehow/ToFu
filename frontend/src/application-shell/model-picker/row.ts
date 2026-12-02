@@ -10,7 +10,12 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   const document = ports.document, row = document.createElement('div');
   row.className = 'preset-dropdown-item' + (options.sub ? ' ps-dd-sub-item' : '');
   row.dataset.value = model.model_id; row.dataset.section = section;
-  row.dataset.routeKey = [model.provider_id || 'auto', model.creator_id || '', model.offering_id || '', model.model_id].join('::');
+  row.dataset.routeKey = [
+    model.external_runtime
+      ? `${model.external_runtime.runtime}:${model.external_runtime.subscription}`
+      : (model.provider_id || 'auto'),
+    model.creator_id || '', model.offering_id || '', model.model_id,
+  ].join('::');
   /* The Model's registered name beats the pricing-era label: two Models can
    * share one pricing name (DeepSeek V4 Flash vs V4.1), and the pricing table
    * is keyed on ids the model registry may spell differently. A registry row
@@ -33,6 +38,7 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   }
   row.append(choose); row.onclick = () => select(model);
   const haystack = [label, model.model_id, model.creator_name || '',
+    model.provider_name || '', model.external_runtime?.subscription || '',
     ...(model.provider_options || []).map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
   row.dataset.search = haystack;
   const view: ModelRowView = { model, element: row, refresh(selection = ports.selection()) {
@@ -52,8 +58,13 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     chip.append(chipLabel, arrow); chip.onclick = event => { event.stopPropagation(); provider(chip, model); };
     chip.onkeydown = event => { if (event.key !== 'Escape') event.stopPropagation(); };
     view.chipLabel = chipLabel; row.append(chip);
-  } else if (model.pending_identity) {
-    const tag = document.createElement('span'); tag.className = 'ps-dd-provider-tag'; tag.textContent = model.provider_name || model.provider_id || ''; row.append(tag);
+  } else if (model.external_runtime || model.pending_identity) {
+    const tag = document.createElement('span'); tag.className = 'ps-dd-provider-tag';
+    const cli = model.external_runtime ? ports.text('settings.subscriptionAccountMethodCli') : '';
+    tag.textContent = model.external_runtime
+      ? (cli && cli !== 'settings.subscriptionAccountMethodCli' ? cli : 'CLI')
+      : (model.provider_name || model.provider_id || '');
+    row.append(tag);
   }
   view.refresh(); views.push(view);
   const searchRow = { element: row, haystack, section }; filter.addRow(searchRow); return searchRow;

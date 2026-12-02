@@ -98,6 +98,23 @@ export function createSlidesEditor(ports: EditorPorts) {
       if (pageButton) loadPage(Number(pageButton.dataset.sledPage));
       else if (target?.closest('[data-sled-apply]')) void apply();
       else if (target?.closest('[data-sled-ask]')) ask();
+      else if (target?.closest('[data-sled-export]') && session) {
+        const currentSession = session;
+        const activePage = currentSession.visit?.page ?? 1;
+        void import('../licensing/upgrade-gate').then(({ runStudioExportGate }) =>
+          runStudioExportGate({
+            kind: 'slides_pptx',
+            feature: 'slides_morph_clean_export',
+            title: `Slides · ${currentSession.taskId}`,
+            pages: currentSession.total,
+            doc: ports.document,
+            onProceed: () => {
+              const url = currentSession.api.pageFileUrl(currentSession.taskId, activePage, Date.now());
+              ports.document.defaultView?.open(url, '_blank', 'noopener');
+            },
+          }),
+        );
+      }
       else if (target?.closest('.sled-close') || target === view.overlay) close();
     });
     scope.listen(ports.document, 'keydown', event => {

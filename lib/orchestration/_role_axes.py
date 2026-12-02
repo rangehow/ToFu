@@ -1,24 +1,15 @@
-"""Pure role execution-axis vocabulary and fallback resolution."""
+"""Pure role execution-axis vocabulary and fallback resolution (Rust-backed)."""
 
 from __future__ import annotations
 
+from lib.orchestration._rust_bridge import call as _rust_call
 
-#: Role names understood by the current executor/authoring catalogue. Unknown
-#: roles remain a validation warning so rolling or user-defined roles survive.
-KNOWN_ROLES = frozenset({
-    'researcher', 'coder', 'analyst', 'browser', 'reviewer', 'writer', 'general',
-    'planner', 'worker', 'critic', 'synthesizer', 'router', 'virtual_user',
-})
+_TABLES = _rust_call('specs.bootstrap', {})
 
-# Stable presentation order for every execution-axis option exposed to clients.
+KNOWN_ROLES = frozenset(_TABLES['known_roles'])
 EXECUTION_OPTION_ORDER = {
-    'tiers': ('light', 'standard', 'heavy'),
-    'isolation': ('fresh-context', 'shared-context'),
-    'emits': ('assistant', 'user'),
-    # Authoring defaults new Groups to isolated; absent legacy values stay inline.
-    'scopes': ('isolated', 'inline'),
+    k: tuple(v) for k, v in _TABLES['execution_option_order'].items()
 }
-
 VALID_EMITS = frozenset(EXECUTION_OPTION_ORDER['emits'])
 VALID_TIERS = frozenset(EXECUTION_OPTION_ORDER['tiers'])
 VALID_ISOLATION = frozenset(EXECUTION_OPTION_ORDER['isolation'])
@@ -26,46 +17,24 @@ VALID_SCOPES = frozenset(EXECUTION_OPTION_ORDER['scopes'])
 
 DEFAULT_ROLE_TIER = 'standard'
 DEFAULT_ROLE_ISOLATION = 'fresh-context'
-
-# Shared vocabulary for default direction, feedback routing and diagnostics.
-VERIFIER_ROLES = frozenset({'critic', 'reviewer', 'virtual_user'})
-
-def _node_and_params(node: dict) -> tuple[dict, dict]:
-    """Normalize a node and its parameter object at the policy boundary."""
-    normalized = node if isinstance(node, dict) else {}
-    params = normalized.get('params') or {}
-    return normalized, params if isinstance(params, dict) else {}
+VERIFIER_ROLES = frozenset(_TABLES['verifier_roles'])
 
 
 def resolve_emits(node: dict) -> str:
     """Resolve a node's message side, falling back to its role semantics."""
-    node, params = _node_and_params(node)
-    explicit = params.get('emits')
-    if explicit in VALID_EMITS:
-        return explicit
-    return 'user' if (node.get('role') or '') in VERIFIER_ROLES else 'assistant'
+    return _rust_call('specs.resolve_emits', {'node': node})
 
 
 def resolve_tier(node: dict) -> str:
     """Resolve a role's model tier through the shared execution policy."""
-    _, params = _node_and_params(node)
-    tier = params.get('tier')
-    return tier if tier in VALID_TIERS else DEFAULT_ROLE_TIER
+    return _rust_call('specs.resolve_tier', {'node': node})
 
 
 def resolve_isolation(node: dict) -> str:
     """Resolve a role's context isolation through the shared policy."""
-    _, params = _node_and_params(node)
-    isolation = params.get('isolation')
-    return (
-        isolation
-        if isolation in VALID_ISOLATION
-        else DEFAULT_ROLE_ISOLATION
-    )
+    return _rust_call('specs.resolve_isolation', {'node': node})
 
 
 def resolve_scope(node: dict) -> str:
     """Resolve subflow scope; missing/invalid legacy values remain inline."""
-    _, params = _node_and_params(node)
-    scope = params.get('scope')
-    return scope if scope in VALID_SCOPES else 'inline'
+    return _rust_call('specs.resolve_scope', {'node': node})

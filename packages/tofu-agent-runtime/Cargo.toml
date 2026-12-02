@@ -1,0 +1,25 @@
+[package]
+name = "tofu-agent-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External agent runtime contracts and vendor CLI adapters"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tofu-agent-runtime"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

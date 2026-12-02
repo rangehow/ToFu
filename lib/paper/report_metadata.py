@@ -1,12 +1,8 @@
-"""Cross-process report usage and recorded-cost projection, without I/O.
-
-SQL operations validate identity/input and lock the authoritative row before
-calling these reducers. Report hooks also use them for their best-effort local
-projection after a failed write. Callers own persistence and replay; this module only
-updates the supplied metadata. Dependencies must remain standard-library only.
-"""
+"""Cross-process report usage and recorded-cost projection — Rust-backed single path."""
 
 from collections.abc import Mapping
+
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 
 
 REPORT_TOKEN_FIELDS = {
@@ -20,41 +16,50 @@ REPORT_TOKEN_FIELDS = {
 
 def recorded_usage_integer(value) -> int:
     """Read stored integer usage without coercing strings, booleans or floats."""
-    return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
+    return int(_rust_call('recorded_usage_integer', {'value': sanitize_json(value)}))
 
 
-def _recorded_cost(value) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+def _project_metadata(metadata: Mapping) -> dict:
+    projected: dict = {}
+    for field in (*REPORT_TOKEN_FIELDS.values(), 'costCny', 'costUsd',
+                  'totalCostCny', 'totalCostUsd'):
+        if field in metadata:
+            projected[field] = sanitize_json(metadata[field])
+    passes = metadata.get('secondPasses')
+    if isinstance(passes, Mapping):
+        projected['secondPasses'] = {
+            str(key): sanitize_json(dict(entry)) if isinstance(entry, Mapping) else sanitize_json(entry)
+            for key, entry in passes.items()
+        }
+    return projected
 
 
 def recompute_report_totals(metadata: dict) -> None:
     """Sum body and pass records; never look up current model prices."""
-    passes = metadata.get('secondPasses')
-    entries = tuple(entry for entry in passes.values() if isinstance(entry, Mapping)) \
-        if isinstance(passes, Mapping) else ()
-    total = {key: recorded_usage_integer(metadata.get(field))
-             for key, field in REPORT_TOKEN_FIELDS.items()}
-    for entry in entries:
-        usage = entry.get('usage')
-        if isinstance(usage, Mapping):
-            for key in total:
-                total[key] += recorded_usage_integer(usage.get(key))
-    metadata['totalUsage'] = total
-    for suffix in ('Cny', 'Usd'):
-        field = f'cost{suffix}'
-        amount = _recorded_cost(metadata.get(field)) + sum(
-            _recorded_cost(entry.get(field)) for entry in entries)
-        total_field = f'totalCost{suffix}'
-        if amount or total_field in metadata:
-            metadata[total_field] = amount
+    res = _rust_call('recompute_report_totals', {'metadata': _project_metadata(metadata)})
+    metadata['totalUsage'] = res['totalUsage']
+    for total_field in ('totalCostCny', 'totalCostUsd'):
+        if total_field in res:
+            metadata[total_field] = res[total_field]
 
 
 def merge_report_second_pass(metadata: dict, name: str, entry: dict) -> dict:
     """Replace one pass while retaining sibling metadata and recorded costs."""
+    res = _rust_call(
+        'merge_report_second_pass',
+        {
+            'metadata': _project_metadata(metadata),
+            'name': name,
+            'entry': sanitize_json(dict(entry) if isinstance(entry, Mapping) else entry),
+        },
+    )
     passes = metadata.get('secondPasses')
     if not isinstance(passes, dict):
         passes = {}
         metadata['secondPasses'] = passes
     passes[name] = entry
-    recompute_report_totals(metadata)
+    metadata['totalUsage'] = res['totalUsage']
+    for total_field in ('totalCostCny', 'totalCostUsd'):
+        if total_field in res:
+            metadata[total_field] = res[total_field]
     return metadata

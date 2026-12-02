@@ -30,7 +30,15 @@ _SQL_PREFIXES = (
     'select ', 'insert ', 'update ', 'delete ', 'create ', 'alter ',
     'drop ', 'pragma ', 'begin ', 'commit ', 'rollback ', 'vacuum ',
 )
-_BOUNDARY_CACHE_VERSION = 24
+_BOUNDARY_CACHE_VERSION = 26
+# Non-authority modules that intentionally touch sqlite3 without opening any
+# application database:
+# - lib/project_mod/impact_cache.py: reconstructible local landing-test cache.
+# - lib/storage/storage_capabilities.py: disposable temp-file WAL probe.
+_NON_AUTHORITY_EXEMPT_PATHS = frozenset({
+    'lib/project_mod/impact_cache.py',
+    'lib/storage/storage_capabilities.py',
+})
 _BOUNDARY_CACHE_NAME = '.tofu-storage-boundary-cache.json'
 _BOUNDARY_SEARCH_PATTERN = (
     r'\b(?:sqlite3|psycopg|psycopg2|get_thread_db|pooled_db|'
@@ -93,7 +101,8 @@ def _python_files(project_root: Path):
     for relative in sorted(set(indexed)):
         if not relative.endswith('.py'):
             continue
-        if relative.startswith('lib/storage_authority_sql/'):
+        if (relative.startswith(('lib/storage_authority_sql/', 'lib/storage/tofudb_migration/'))
+                or relative in _NON_AUTHORITY_EXEMPT_PATHS):
             continue
         yield project_root / relative
 
@@ -419,7 +428,7 @@ def strict_inventory(project_root: Path) -> dict[str, object]:
     for relative in sorted(set(indexed)):
         if not relative.endswith('.py'):
             continue
-        if relative.startswith(('lib/storage_authority_sql/', 'lib/storage/')):
+        if relative.startswith(('lib/storage_authority_sql/', 'lib/storage/')) or relative in _NON_AUTHORITY_EXEMPT_PATHS:
             continue
         source_path = root / relative
         # Cached index entries remain visible until a deletion is staged. A

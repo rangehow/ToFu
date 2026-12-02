@@ -54,8 +54,33 @@ case "$#:${1:-}" in
         ;;
 esac
 
-# Unified lifecycle owner. Tests and old exported copies that contain only
-# this script fall through to the proven legacy implementation below.
+# Unified lifecycle owner: prefer compiled Rust `tofu ctl stop` directly, then
+# fall back to `serverctl.py`, then the proven legacy lockfile implementation
+# for isolated tests and old exported copies.
+TOFU_BIN=""
+if [[ -n "${TOFU_MANAGER_BINARY:-}" && "${TOFU_MANAGER_BINARY}" != "python" ]]; then
+    _sibling_tofu="$(dirname "$TOFU_MANAGER_BINARY")/tofu"
+    if [[ -f "$_sibling_tofu" && -x "$_sibling_tofu" ]]; then
+        TOFU_BIN="$_sibling_tofu"
+    fi
+fi
+if [[ -z "$TOFU_BIN" ]]; then
+    for _cand in \
+        "$BASE_DIR/target/release/tofu" \
+        "$BASE_DIR/target/debug/tofu" \
+        "$BASE_DIR/packages/tofu-cli/target/release/tofu" \
+        "$BASE_DIR/packages/tofu-cli/target/debug/tofu"
+    do
+        if [[ -f "$_cand" && -x "$_cand" ]]; then
+            TOFU_BIN="$_cand"
+            break
+        fi
+    done
+fi
+if [[ -n "$TOFU_BIN" ]]; then
+    exec "$TOFU_BIN" ctl stop --project "$BASE_DIR" --ensure --require-approval \
+        "${STOP_ARGS[@]}" --source legacy-stop.sh
+fi
 if [[ -f "$BASE_DIR/serverctl.py" ]]; then
     exec "${TOFU_SUPERVISOR_PYTHON:-python3}" "$BASE_DIR/serverctl.py" stop \
         "${STOP_ARGS[@]}" --source legacy-stop.sh

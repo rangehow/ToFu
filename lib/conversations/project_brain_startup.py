@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 from lib.storage import get_storage_client
 from lib.storage.port import query_many
@@ -54,19 +55,8 @@ _RESTART_CANCEL_REPAIR = 'restart-drain-cancelled-to-interrupted'
 
 
 def _replayed_task(task) -> dict:
-    """A task result as ``workspace_outcome`` reads it.
-
-    replay_get stores terminal evidence in metadata, unlike the in-memory task
-    carrier. Copy only verdict fields; never infer a finish reason from a
-    nominal terminal status.
-    """
-    task = dict(task or {})
-    metadata = task.get('metadata')
-    if isinstance(metadata, dict):
-        for key in ('finishReason', 'streamState', 'aborted', '_abort_reason'):
-            if key not in task and key in metadata:
-                task[key] = metadata[key]
-    return task
+    """A task result as ``workspace_outcome`` reads it."""
+    return _rb.invoke('conversations_ext', 'replayed_task_projection', task=dict(task or {}))
 
 
 def repair_restart_cancelled_work_items() -> int:
@@ -180,23 +170,11 @@ def recover_active_work_items() -> int:
                 or next_cursor == cursor):
             raise RuntimeError(
                 'Project Brain capped recovery page has no advancing cursor')
-        # Legacy index rows may repeat a project within this bounded page.
-        # Acknowledge each owner/project/work identity once; failed intents
-        # remain eligible, and the next page still reads fresh authority state.
-        active_work: dict[tuple[int, str, str], str] = {}
-        for project in snapshot.get('projects') or ():
-            owner_user_id = int(project.get('ownerUserId') or 0)
-            project_key = str(project.get('projectKey') or '')
-            if not owner_user_id or not project_key:
-                raise RuntimeError('Malformed Project Brain recovery scope')
-            for work in project.get('workItems') or ():
-                # Older native snapshots included terminal history. It is not
-                # orphaned work: do not replay tasks or issue no-op writes for
-                # it on every boot, even while a pinned binary is upgraded.
-                if work.get('status') != 'active':
-                    continue
-                identity = (owner_user_id, project_key, str(work.get('id') or ''))
-                active_work.setdefault(identity, str(work.get('taskId') or ''))
+        extracted = _rb.invoke('conversations_ext', 'extract_recovery_active_work', snapshot=snapshot)
+        active_work: dict[tuple[int, str, str], str] = {
+            (row['owner_user_id'], row['project_key'], row['work_id']): row['task_id']
+            for row in extracted
+        }
         # The page's task results are independent reads: one pipelined exchange.
         answers = query_many(client, [('task_results.replay_get', {
             'key': task_id, 'user_id': owner_user_id,
@@ -208,13 +186,9 @@ def recover_active_work_items() -> int:
                 raise task
             task = _replayed_task(task)
             status = workspace_outcome(task)
-            if status == 'cancelled':
-                summary = 'Execution was cancelled before server restart recovery.'
-            elif status == 'completed':
-                summary = 'Execution completed before server restart recovery.'
-            else:
-                error = (task or {}).get('error')
-                summary = str(error or 'Execution lacked verified completion before server restart.')
+            summary = _rb.invoke('conversations_ext', 'recovery_finish_summary',
+                status=status, error=(task or {}).get('error'),
+            )
             # Recover only this work item's existing registration. Missing
             # execution evidence never licenses adoption of sibling trees.
             recovery_task = dict(task or {}, id=task_id, _userId=owner_user_id)

@@ -25,14 +25,17 @@ import time
 import uuid
 import zlib
 
-from lib.conversation_sync.settings_policy import MCP_WIRE_DECLARATIONS_SETTING_KEY as SETTING_KEY
+from lib.conversation_sync.settings_policy import (
+    MCP_WIRE_DECLARATIONS_SETTING_KEY as SETTING_KEY,
+    TOOL_WIRE_BASELINE_SETTING_KEY,
+)
 
 from lib.mcp.declarations import (
     MAX_DECLARATION_BYTES,
     MAX_DECLARATIONS as MAX_DECLARATIONS,
     validate_definitions,
 )
-from lib.agent_core.tool_errors import MCPDeclarationError
+from lib.storage_contracts.tool_errors import MCPDeclarationError
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -303,3 +306,88 @@ def stop_legacy_slot_compaction(*, timeout: float = 2.0) -> None:
         # start cannot run a second pass while this one drains.
         if thread is None or not thread.is_alive():
             _compaction_stop, _compaction_thread = None, None
+
+
+def read_tool_wire_baseline(
+    *, user_id: int, conversation_id: str, compaction_boundary: str = '',
+    client=None,
+) -> dict | None:
+    """Read and Rust-validate the conversation's private ``_toolWireBaseline``."""
+    if (isinstance(user_id, bool) or not isinstance(user_id, int)
+            or user_id < 1 or not isinstance(conversation_id, str)
+            or not conversation_id.strip()):
+        return None
+    conv = conversation_id.strip()
+    try:
+        if client is None:
+            from lib.storage import get_storage_client
+            client = get_storage_client(write=False)
+        document = client.query('conversation.get', {
+            'conv_id': conv, 'user_id': user_id, 'derive_messages': False,
+        })
+        if not isinstance(document, dict):
+            return None
+        settings = (document.get('metadata') or {}).get('settings') or {}
+        if not isinstance(settings, dict) or TOOL_WIRE_BASELINE_SETTING_KEY not in settings:
+            return None
+        from lib.tools.gateway import validate_tool_wire_baseline
+        return validate_tool_wire_baseline(
+            settings[TOOL_WIRE_BASELINE_SETTING_KEY],
+            owner_user_id=user_id,
+            conversation_id=conv,
+            compaction_boundary=compaction_boundary,
+        )
+    except Exception as exc:
+        logger.debug('[ToolWireBaseline] read skipped for conv=%s: %s', conv, exc)
+        return None
+
+
+def save_tool_wire_baseline(
+    slot: dict | None, *, user_id: int, conversation_id: str,
+    reset: bool = False, client=None,
+) -> bool:
+    """Persist or reset private ``_toolWireBaseline`` under CAS (fail-soft)."""
+    if (isinstance(user_id, bool) or not isinstance(user_id, int)
+            or user_id < 1 or not isinstance(conversation_id, str)
+            or not conversation_id.strip()):
+        return False
+    conv = conversation_id.strip()
+    try:
+        if client is None:
+            from lib.storage import get_storage_client
+            client = get_storage_client(write=True)
+        for _ in range(_MAX_CAS_ATTEMPTS):
+            document = client.query('conversation.get', {
+                'conv_id': conv, 'user_id': user_id, 'derive_messages': False,
+            })
+            if not isinstance(document, dict):
+                return False
+            before = (document.get('metadata') or {}).get('settings') or {}
+            if not isinstance(before, dict):
+                return False
+            after = copy.deepcopy(before)
+            if reset:
+                if TOOL_WIRE_BASELINE_SETTING_KEY not in after:
+                    return True
+                after[TOOL_WIRE_BASELINE_SETTING_KEY] = {
+                    'version': 1, 'ownerUserId': user_id,
+                    'conversationId': conv, 'reset': True,
+                }
+            else:
+                if not isinstance(slot, dict):
+                    return False
+                after[TOOL_WIRE_BASELINE_SETTING_KEY] = dict(slot)
+            if after == before:
+                return True
+            result = client.command('conversation.settings.update', {
+                'conv_id': conv, 'user_id': user_id,
+                'updates': after, 'replace': True, 'expected_settings': before,
+            }, f'tool-wire-baseline:{uuid.uuid4().hex}')
+            if result.get('missing'):
+                return False
+            if result.get('applied'):
+                return True
+        return False
+    except Exception as exc:
+        logger.debug('[ToolWireBaseline] save skipped for conv=%s: %s', conv, exc)
+        return False

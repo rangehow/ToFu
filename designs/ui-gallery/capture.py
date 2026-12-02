@@ -167,6 +167,23 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(REPO_ROOT), **kwargs)
 
 
+def _use_cjk_fontconfig() -> None:
+    """Export a fontconfig containing CJK faces so Chinese UI renders cleanly."""
+    if os.environ.get("FONTCONFIG_FILE") or not shutil.which("fc-list"):
+        return
+    prefixes = (sys.prefix, sys.base_prefix, os.environ.get("CONDA_PREFIX", ""))
+    for prefix in dict.fromkeys(p for p in prefixes if p):
+        conf = Path(prefix, "etc", "fonts", "fonts.conf")
+        if not conf.is_file():
+            continue
+        env = {**os.environ, "FONTCONFIG_FILE": str(conf), "FONTCONFIG_PATH": str(conf.parent)}
+        listed = subprocess.run(["fc-list", ":lang=zh", "family"], env=env, capture_output=True, text=True, check=False)
+        if listed.returncode == 0 and listed.stdout.strip():
+            os.environ["FONTCONFIG_FILE"] = env["FONTCONFIG_FILE"]
+            os.environ["FONTCONFIG_PATH"] = env["FONTCONFIG_PATH"]
+            return
+
+
 def main() -> None:
     ensure_bundle()
     OUT_DIR.mkdir(exist_ok=True)
@@ -177,6 +194,7 @@ def main() -> None:
 
     try:
         ensure_chromium_env()  # rootless-conda GUI libs + fontconfig
+        _use_cjk_fontconfig()
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=chromium_executable() or None, args=["--no-sandbox", "--disable-gpu"])
             for theme in THEMES:

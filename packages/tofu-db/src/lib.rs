@@ -65,6 +65,7 @@ mod embed_job_queue;
 pub mod engine;
 pub mod engine_log;
 pub mod entity;
+pub mod entity_branch;
 pub(crate) mod entity_overlay;
 #[cfg(test)]
 mod entity_overlay_tests;
@@ -164,6 +165,7 @@ pub mod semantic;
 pub mod semantic_executor;
 pub mod sequencer;
 pub mod server;
+mod store_format;
 pub mod stream;
 mod swarm;
 mod task_result;

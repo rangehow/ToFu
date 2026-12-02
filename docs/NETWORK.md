@@ -147,11 +147,23 @@ and fights subscription-managed rules); switching mihomo to global mode
 (affects unrelated traffic); a second route selector; replaying the failed
 request; a second mihomo process (duplicate providers and credentials).
 
+Problem (2026-12-01): `MihomoController._request` capped all controller
+responses at 1 MiB (`_MAX_RESPONSE_BYTES`), silently truncating live `/rules`
+tables (~9,800 rules / ~2.37 MiB) into invalid JSON and breaking every
+`MachineEgress` auto-repair attempt (`GET /rules returned non-JSON`). Decision:
+raise the `/rules` response bound to 16 MiB (`_MAX_RULES_RESPONSE_BYTES`) and
+read `max_bytes + 1` bytes so an oversized response raises an explicit
+`MihomoError` instead of silent JSON truncation. Alternatives rejected:
+streaming partial JSON (loses late `Match` rules) or removing the cap entirely
+(unbounded memory on a misbehaving loopback service).
+
 Verification: `tests/proxy/test_machine_egress.py` (rule/group explanation,
 runtime-payload provisioning, file immutability, selection restore, opaque-rule
-safety, exhaustion coalescing, route-plan membership) and
-`tests/proxy/test_websocket_routing.py` (connect-only failover, non-replay of a
-server refusal, explicit proxy, `wss` probe mapping).
+safety, exhaustion coalescing, route-plan membership),
+`tests/proxy/test_proxy_node_rotation.py` (including >1 MiB `/rules` tables and
+explicit overflow refusal), and `tests/proxy/test_websocket_routing.py`
+(connect-only failover, non-replay of a server refusal, explicit proxy, `wss`
+probe mapping).
 
 ## Provider pacing
 

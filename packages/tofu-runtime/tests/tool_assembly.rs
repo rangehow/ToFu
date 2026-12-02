@@ -70,10 +70,18 @@ fn fresh_ids_under_one_upstream_index_keep_independent_occurrences() {
     let mut stream = ChatStream::with_tool_limit(budget(), 2).unwrap();
     for i in 0..3 {
         let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("c{i}"),"function":{"name":"lookup","arguments":"{}"}}]}}]});
-        assert_eq!(stream.feed(format!("data: {event}\n\n").as_bytes()), Ok(false));
+        assert_eq!(
+            stream.feed(format!("data: {event}\n\n").as_bytes()),
+            Ok(false)
+        );
     }
     let result = stream.finish(false).unwrap();
-    let ids: Vec<_> = result.message["tool_calls"].as_array().unwrap().iter().map(|call| call["id"].as_str().unwrap()).collect();
+    let ids: Vec<_> = result.message["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids, vec!["c0", "c1", "c2"]);
 }
 #[test]

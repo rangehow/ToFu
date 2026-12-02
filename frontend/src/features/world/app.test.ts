@@ -195,3 +195,33 @@ it('keeps a valid router team when folder discovery alone fails instead of showi
     expect(page.office()!.people.has('router-lead')).toBe(true);
   } finally { page.dispose(); }
 });
+
+it('shows Studio quick-start actions on a clean empty office and hides them on discovery failure', async () => {
+  const activateOffice = vi.fn(async () => {});
+  const openPaper = vi.fn();
+  const openSubscriptions = vi.fn();
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://tofu.invalid').pathname;
+    if (path === '/api/v4/folders') return Promise.resolve(answer({ items: [] }));
+    if (path === '/api/v4/router' || path === '/api/v4/router/watchdog') return Promise.resolve(answer(null, 404));
+    return Promise.resolve(answer(null, 404));
+  }));
+  const root = document.createElement('div');
+  document.body.append(root);
+  const page = mountWorld(root, { ...SHELL, activateOffice, openPaper, openSubscriptions });
+  try {
+    await vi.advanceTimersByTimeAsync(1_000);
+    shown(root);
+    const emptyEl = root.querySelector<HTMLElement>('.w-empty')!;
+    const actionsEl = root.querySelector<HTMLElement>('.w-empty-actions')!;
+    expect(emptyEl.hidden).toBe(false);
+    expect(actionsEl.hidden).toBe(false);
+    expect(root.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!.hidden).toBe(true);
+    root.querySelector<HTMLButtonElement>('[data-office-activate]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-office-open-paper]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-office-connect-subs]')!.click();
+    expect(activateOffice).toHaveBeenCalledTimes(1);
+    expect(openPaper).toHaveBeenCalledTimes(1);
+    expect(openSubscriptions).toHaveBeenCalledTimes(1);
+  } finally { page.dispose(); }
+});

@@ -1,26 +1,43 @@
-//! Buffered engine binding for canonical requests, sealed wire and the P4 parser.
+//! Buffered and incremental streaming engine bindings for canonical requests,
+//! sealed wire and the P4 parser.
 //!
-//! Entry points: `prepare`, `decode`, and `WireProvider` (`ProviderPort`).
-//! Transport is explicitly injected: production bindings must use the shared
-//! network authority in `docs/NETWORK.md`; this module never connects or retries.
+//! Entry points:
+//! - Buffered: `prepare`, `decode`, and `WireProvider` (`ProviderPort`).
+//! - Incremental streaming: `read_http1_head`, `Http1BodyReader`,
+//!   `StreamingTransportPort`, `Http1LoopbackTransport`, `HttpStreamingTransport`,
+//!   `ParsedHttpUrl`, `stream_decode`, and `StreamingWireProvider` (`ProviderPort`).
+//!
+//! Transport is explicitly injected: production bindings must supply route and
+//! proxy selection from the shared network authority (`docs/NETWORK.md`); this
+//! module never performs ambient env-var route selection or blind retries.
+//! `Http1LoopbackTransport` enforces loopback-only socket addresses for local
+//! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
+//! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
+//! certificate verification and immediate `CancelToken` socket shutdown.
 //! Supports the text/tool history expressible by engine `Message` and the three
 //! API-key wire protocols within canonical/wire's declared scope. No OAuth,
 //! images or native reasoning-history replay is synthesized.
 //!
-//! The landed parser consumes a whole body. Callbacks are buffered, not live;
-//! cancellation during I/O belongs to the transport. `ProviderReport` preserves
-//! parser evidence and received bytes because engine outcomes cannot represent
-//! every usage/refusal/error attribute. In particular Raised has no partial text
-//! in the parser API; its bytes, not an invented partial projection, are retained.
+//! `ProviderReport` preserves parser evidence and received bytes because engine
+//! outcomes cannot represent every usage/refusal/error attribute. In particular
+//! Raised has no partial text in the parser API; its bytes, not an invented
+//! partial projection, are retained.
 
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 
 use crate::canonical::{self, BodySpec};
 use crate::route::RouteSpec;
-use crate::stream::{self, StreamOutcome};
+use crate::stream::{self, FeedResult, IncrementalDelta, StreamOutcome, StreamParser};
 use crate::wire::{self, Protocol, SealedRequest};
 
-use super::cancel::CancelToken;
+use super::cancel::{CancelGuard, CancelToken};
 use super::ports::{ProviderPort, ProviderRequest, StreamItem};
 use super::types::{ProviderOutcome, ToolCall};
 
@@ -128,6 +145,110 @@ pub struct ProviderReport {
     pub response: TransportResponse,
 }
 
+fn map_parsed_outcome(
+    parsed: &canonical::Result<StreamOutcome>,
+    partial_text: String,
+    allow_thinking_projection: bool,
+) -> ProviderOutcome {
+    match parsed {
+        Err(error) => ProviderOutcome::Internal {
+            detail: error.to_string(),
+        },
+        Ok(StreamOutcome::Raised(raised)) => {
+            let detail = raised.to_json().to_string();
+            if raised.class == "ContentFilterError" {
+                return ProviderOutcome::HttpError {
+                    status: 450,
+                    partial_text,
+                    detail,
+                };
+            }
+            if raised.class == "ModelRefusalError" {
+                return ProviderOutcome::ContentFilter {
+                    partial_text,
+                    detail,
+                };
+            }
+            match raised
+                .status_code
+                .and_then(|status| u16::try_from(status).ok())
+            {
+                Some(status) => ProviderOutcome::HttpError {
+                    status,
+                    detail,
+                    partial_text,
+                },
+                None => ProviderOutcome::Internal { detail },
+            }
+        }
+        Ok(StreamOutcome::Finished(done)) if done.state != "provider_finished" => {
+            ProviderOutcome::Dropped {
+                partial_text,
+                detail: format!(
+                    "{} (malformed frames: {})",
+                    done.state, done.malformed_frame_count
+                ),
+            }
+        }
+        Ok(StreamOutcome::Finished(done)) if done.is_model_refusal() => {
+            ProviderOutcome::ContentFilter {
+                partial_text,
+                detail: done
+                    .model_refusal
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "content_filter".into()),
+            }
+        }
+        Ok(StreamOutcome::Finished(done)) => {
+            let calls = done.message.get("tool_calls").and_then(Value::as_array);
+            let tool_calls = calls
+                .into_iter()
+                .flatten()
+                .map(|call| ToolCall {
+                    id: call["id"].as_str().unwrap_or("").to_owned(),
+                    name: call["function"]["name"].as_str().unwrap_or("").to_owned(),
+                    arguments: call["function"]["arguments"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+                .collect();
+            // Buffered `decode` rejects provider-private reasoning metadata because
+            // engine `Message` does not replay it; incremental `stream_decode`
+            // projects thinking live through `StreamItem::Thinking` so reasoning
+            // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
+            // complete cleanly.
+            let key_allowed = |key: &str| {
+                matches!(key, "role" | "content" | "tool_calls")
+                    || (allow_thinking_projection
+                        && matches!(key, "reasoning_content" | "thinking_signature"))
+            };
+            if !matches!(done.finish_reason(), "stop" | "tool_calls" | "length")
+                || done.message.keys().any(|key| !key_allowed(key.as_str()))
+                || calls.into_iter().flatten().any(|call| {
+                    call.as_object().is_some_and(|map| {
+                        map.keys()
+                            .any(|key| !["id", "type", "function"].contains(&key.as_str()))
+                    })
+                })
+            {
+                ProviderOutcome::Internal {
+                    detail: "unsupported engine replay metadata; inspect ProviderReport.parsed"
+                        .into(),
+                }
+            } else {
+                ProviderOutcome::Completed {
+                    text: partial_text,
+                    tool_calls,
+                    finish_reason: done.finish_reason().to_owned(),
+                    usage: Value::Object(done.usage.clone()),
+                }
+            }
+        }
+    }
+}
+
 pub fn decode(
     request: &PreparedRequest,
     response: TransportResponse,
@@ -160,114 +281,21 @@ pub fn decode(
         Some(TransportFailure::Internal(detail)) => ProviderOutcome::Internal {
             detail: detail.clone(),
         },
-        None => {
-            match response.status {
-                Some(status) if status != 200 => ProviderOutcome::HttpError {
-                    status,
-                    partial_text: String::new(),
-                    detail: String::from_utf8_lossy(&response.body).into_owned(),
-                },
-                None => ProviderOutcome::Internal {
-                    detail: "transport returned neither status nor failure".into(),
-                },
-                Some(_) => match parsed.as_ref().expect("200 response parsed") {
-                    Err(error) => ProviderOutcome::Internal {
-                        detail: error.to_string(),
-                    },
-                    Ok(StreamOutcome::Raised(raised)) => {
-                        let detail = raised.to_json().to_string();
-                        if raised.class == "ContentFilterError" {
-                            return ProviderReport {
-                                outcome: ProviderOutcome::HttpError {
-                                    status: 450,
-                                    partial_text,
-                                    detail,
-                                },
-                                parsed,
-                                response,
-                            };
-                        }
-                        if raised.class == "ModelRefusalError" {
-                            return ProviderReport {
-                                outcome: ProviderOutcome::ContentFilter {
-                                    partial_text,
-                                    detail,
-                                },
-                                parsed,
-                                response,
-                            };
-                        }
-                        match raised
-                            .status_code
-                            .and_then(|status| u16::try_from(status).ok())
-                        {
-                            Some(status) => ProviderOutcome::HttpError {
-                                status,
-                                detail,
-                                partial_text,
-                            },
-                            None => ProviderOutcome::Internal { detail },
-                        }
-                    }
-                    Ok(StreamOutcome::Finished(done)) if done.state != "provider_finished" => {
-                        ProviderOutcome::Dropped {
-                            partial_text,
-                            detail: format!(
-                                "{} (malformed frames: {})",
-                                done.state, done.malformed_frame_count
-                            ),
-                        }
-                    }
-                    Ok(StreamOutcome::Finished(done)) if done.is_model_refusal() => {
-                        ProviderOutcome::ContentFilter {
-                            partial_text,
-                            detail: done
-                                .model_refusal
-                                .as_ref()
-                                .map(Value::to_string)
-                                .unwrap_or_else(|| "content_filter".into()),
-                        }
-                    }
-                    Ok(StreamOutcome::Finished(done)) => {
-                        let calls = done.message.get("tool_calls").and_then(Value::as_array);
-                        let tool_calls = calls
-                            .into_iter()
-                            .flatten()
-                            .map(|call| ToolCall {
-                                id: call["id"].as_str().unwrap_or("").to_owned(),
-                                name: call["function"]["name"].as_str().unwrap_or("").to_owned(),
-                                arguments: call["function"]["arguments"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_owned(),
-                            })
-                            .collect();
-                        // Engine Message cannot replay provider-private reasoning or tool metadata.
-                        if !matches!(done.finish_reason(), "stop" | "tool_calls" | "length")
-                            || done.message.keys().any(|key| {
-                                !["role", "content", "tool_calls"].contains(&key.as_str())
-                            })
-                            || calls.into_iter().flatten().any(|call| {
-                                call.as_object().is_some_and(|map| {
-                                    map.keys().any(|key| {
-                                        !["id", "type", "function"].contains(&key.as_str())
-                                    })
-                                })
-                            })
-                        {
-                            ProviderOutcome::Internal { detail: "unsupported engine replay metadata; inspect ProviderReport.parsed".into() }
-                        } else {
-                            ProviderOutcome::Completed {
-                                text: partial_text,
-                                tool_calls,
-                                finish_reason: done.finish_reason().to_owned(),
-                                usage: Value::Object(done.usage.clone()),
-                            }
-                        }
-                    }
-                },
-            }
-        }
+        None => match response.status {
+            Some(status) if status != 200 => ProviderOutcome::HttpError {
+                status,
+                partial_text: String::new(),
+                detail: String::from_utf8_lossy(&response.body).into_owned(),
+            },
+            None => ProviderOutcome::Internal {
+                detail: "transport returned neither status nor failure".into(),
+            },
+            Some(_) => map_parsed_outcome(
+                parsed.as_ref().expect("200 response parsed"),
+                partial_text,
+                false,
+            ),
+        },
     };
     ProviderReport {
         outcome,
@@ -362,5 +390,1458 @@ impl<T: TransportPort> ProviderPort for WireProvider<'_, T> {
             }
         }
         report.outcome
+    }
+}
+
+// ── Incremental HTTP/1.1 streaming transport and provider ────────────────────
+
+/// Parsed HTTP/1.1 response status and framing metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Http1ResponseHead {
+    pub status: u16,
+    pub chunked: bool,
+    pub content_length: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+}
+
+/// Read an HTTP/1.1 response status line and headers (skipping any `100 Continue`
+/// interim header blocks) without buffering body bytes past the header boundary.
+pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHead> {
+    loop {
+        let mut status_line = String::new();
+        let read = reader.read_line(&mut status_line)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before HTTP response status line",
+            ));
+        }
+        let trimmed = status_line.trim_end_matches(['\r', '\n']);
+        let mut parts = trimmed.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/1.") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HTTP status line: {trimmed}"),
+            ));
+        }
+        let status: u16 = parts
+            .next()
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid HTTP status code: {trimmed}"),
+                )
+            })?;
+        let mut chunked = false;
+        let mut content_length: Option<u64> = None;
+        let mut retry_after_secs: Option<u64> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before end of HTTP response headers",
+                ));
+            }
+            let header = line.trim_end_matches(['\r', '\n']);
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    if value
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                    {
+                        chunked = true;
+                    }
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    let parsed = value.parse::<u64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length header: {value}"),
+                        )
+                    })?;
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "conflicting Content-Length headers",
+                            ));
+                        }
+                    }
+                    content_length = Some(parsed);
+                } else if name.eq_ignore_ascii_case("retry-after") {
+                    if let Ok(secs) = value.parse::<u64>() {
+                        retry_after_secs = Some(secs);
+                    }
+                }
+            }
+        }
+        if status == 100 {
+            continue;
+        }
+        return Ok(Http1ResponseHead {
+            status,
+            chunked,
+            content_length: if chunked { None } else { content_length },
+            retry_after_secs,
+        });
+    }
+}
+
+enum BodyFraming {
+    Chunked {
+        remaining_in_chunk: usize,
+        need_crlf: bool,
+        eof: bool,
+    },
+    ContentLength(u64),
+    CloseDelimited,
+}
+
+/// Incremental HTTP/1.1 body reader decoding `Transfer-Encoding: chunked`,
+/// `Content-Length`, or close-delimited bodies without waiting for EOF.
+pub struct Http1BodyReader<R: BufRead> {
+    reader: R,
+    framing: BodyFraming,
+}
+
+impl<R: BufRead> Http1BodyReader<R> {
+    pub fn new(reader: R, head: &Http1ResponseHead) -> Self {
+        let framing = if head.chunked {
+            BodyFraming::Chunked {
+                remaining_in_chunk: 0,
+                need_crlf: false,
+                eof: false,
+            }
+        } else if let Some(len) = head.content_length {
+            BodyFraming::ContentLength(len)
+        } else {
+            BodyFraming::CloseDelimited
+        };
+        Self { reader, framing }
+    }
+
+    fn consume_crlf(&mut self) -> io::Result<()> {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunked HTTP body truncated before chunk terminator",
+            ));
+        }
+        if line != "\r\n" && line != "\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP chunk terminator",
+            ));
+        }
+        Ok(())
+    }
+
+    fn consume_trailers(&mut self) -> io::Result<()> {
+        loop {
+            let mut line = String::new();
+            let n = self.reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "chunked HTTP body truncated before trailer terminator",
+                ));
+            }
+            if line == "\r\n" || line == "\n" {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<R: BufRead> Read for Http1BodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match &mut self.framing {
+            BodyFraming::CloseDelimited => self.reader.read(buf),
+            BodyFraming::ContentLength(remaining) => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let limit = usize::try_from(*remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                let n = self.reader.read(&mut buf[..limit])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Content-Length body truncated",
+                    ));
+                }
+                *remaining -= n as u64;
+                Ok(n)
+            }
+            BodyFraming::Chunked {
+                remaining_in_chunk,
+                need_crlf,
+                eof,
+            } => {
+                if *eof {
+                    return Ok(0);
+                }
+                if *remaining_in_chunk == 0 {
+                    if *need_crlf {
+                        *need_crlf = false;
+                        self.consume_crlf()?;
+                    }
+                    let mut size_line = String::new();
+                    let n = self.reader.read_line(&mut size_line)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "chunked HTTP body truncated before next chunk size",
+                        ));
+                    }
+                    let hex_token = size_line
+                        .trim_end_matches(['\r', '\n'])
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let size = usize::from_str_radix(hex_token, 16).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid HTTP chunk size: {hex_token:?}"),
+                        )
+                    })?;
+                    if size == 0 {
+                        self.consume_trailers()?;
+                        if let BodyFraming::Chunked { eof, .. } = &mut self.framing {
+                            *eof = true;
+                        }
+                        return Ok(0);
+                    }
+                    if let BodyFraming::Chunked {
+                        remaining_in_chunk,
+                        need_crlf,
+                        ..
+                    } = &mut self.framing
+                    {
+                        *remaining_in_chunk = size;
+                        *need_crlf = true;
+                    }
+                }
+                let remaining = match &mut self.framing {
+                    BodyFraming::Chunked {
+                        remaining_in_chunk, ..
+                    } => remaining_in_chunk,
+                    _ => unreachable!(),
+                };
+                let limit = (*remaining).min(buf.len());
+                let n = self.reader.read(&mut buf[..limit])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "chunked HTTP body truncated mid-chunk",
+                    ));
+                }
+                *remaining -= n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// An opened streaming HTTP response body ready for incremental reads.
+pub struct StreamingHttpBody {
+    pub status: u16,
+    pub retry_after_secs: Option<u64>,
+    pub reader: Box<dyn Read + Send>,
+}
+
+/// Streaming transport port: opens one live response body without buffering to
+/// EOF. Production callers inject the shared network authority (`docs/NETWORK.md`);
+/// ambiguous delivery/read failures must never cause a blind resend.
+pub trait StreamingTransportPort: Send + Sync {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure>;
+}
+
+struct GuardedReader<R> {
+    inner: R,
+    _guard: CancelGuard,
+}
+
+impl<R: Read> Read for GuardedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+fn reject_header_injection(field: &str, value: &str) -> Result<(), TransportFailure> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(TransportFailure::Internal(format!(
+            "invalid control character in HTTP {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_http1_post_request(
+    target: &str,
+    host_header: &str,
+    request: &SealedRequest,
+    trace_id: &str,
+) -> Result<Vec<u8>, TransportFailure> {
+    reject_header_injection("request target", target)?;
+    reject_header_injection("Host header", host_header)?;
+    reject_header_injection("trace_id", trace_id)?;
+    let mut wire = Vec::with_capacity(256 + request.payload.len());
+    let _ = write!(
+        wire,
+        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        request.payload.len()
+    );
+    let mut has_trace = false;
+    for (name, value) in &request.headers {
+        reject_header_injection("header name", name)?;
+        reject_header_injection("header value", value)?;
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("x-request-id") {
+            has_trace = true;
+        }
+        let _ = write!(wire, "{name}: {value}\r\n");
+    }
+    if !has_trace && !trace_id.is_empty() {
+        let _ = write!(wire, "X-Request-Id: {trace_id}\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(&request.payload);
+    Ok(wire)
+}
+
+fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    wire: &[u8],
+    guard: CancelGuard,
+    cancel: &CancelToken,
+) -> Result<StreamingHttpBody, TransportFailure> {
+    if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
+        return Err(if cancel.is_cancelled() {
+            TransportFailure::Cancelled
+        } else {
+            TransportFailure::Dropped(format!("request write failed: {err}"))
+        });
+    }
+    let mut reader = BufReader::new(stream);
+    let head = match read_http1_head(&mut reader) {
+        Ok(head) => head,
+        Err(err) => {
+            return Err(if cancel.is_cancelled() {
+                TransportFailure::Cancelled
+            } else {
+                TransportFailure::Dropped(format!("response head failed: {err}"))
+            });
+        }
+    };
+    let body_reader = Http1BodyReader::new(reader, &head);
+    Ok(StreamingHttpBody {
+        status: head.status,
+        retry_after_secs: head.retry_after_secs,
+        reader: Box::new(GuardedReader {
+            inner: body_reader,
+            _guard: guard,
+        }),
+    })
+}
+
+/// Supported wire schemes for [`HttpStreamingTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpScheme {
+    Http,
+    Https,
+}
+
+/// Parsed HTTP or HTTPS endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub scheme: HttpScheme,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl ParsedHttpUrl {
+    pub fn parse(url: &str) -> Result<Self, TransportFailure> {
+        let (scheme, rest) = if let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("HTTPS://"))
+        {
+            (HttpScheme::Https, rest)
+        } else if let Some(rest) = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("HTTP://"))
+        {
+            (HttpScheme::Http, rest)
+        } else {
+            return Err(TransportFailure::Internal(format!(
+                "unsupported provider URL scheme: {url}"
+            )));
+        };
+        if rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(TransportFailure::Internal(
+                "provider URL contains control characters or whitespace".into(),
+            ));
+        }
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(idx) => {
+                let tail = &rest[idx..];
+                let path = if tail.starts_with('/') {
+                    tail.to_owned()
+                } else {
+                    format!("/{tail}")
+                };
+                (&rest[..idx], path)
+            }
+            None => (rest, "/".to_owned()),
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return Err(TransportFailure::Internal(format!(
+                "invalid provider URL authority: {url}"
+            )));
+        }
+        let default_port = match scheme {
+            HttpScheme::Http => 80,
+            HttpScheme::Https => 443,
+        };
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let Some((ipv6, tail)) = stripped.split_once(']') else {
+                return Err(TransportFailure::Internal(format!(
+                    "unterminated IPv6 host in URL: {url}"
+                )));
+            };
+            if ipv6.is_empty() {
+                return Err(TransportFailure::Internal(format!(
+                    "empty IPv6 host in URL: {url}"
+                )));
+            }
+            let port = if tail.is_empty() {
+                default_port
+            } else if let Some(port_str) = tail.strip_prefix(':') {
+                port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| {
+                        TransportFailure::Internal(format!("invalid port in URL: {url}"))
+                    })?
+            } else {
+                return Err(TransportFailure::Internal(format!(
+                    "invalid IPv6 authority in URL: {url}"
+                )));
+            };
+            (ipv6.to_owned(), port)
+        } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| TransportFailure::Internal(format!("invalid port in URL: {url}")))?;
+            if h.is_empty() || h.contains(':') {
+                return Err(TransportFailure::Internal(format!(
+                    "invalid host in URL: {url}"
+                )));
+            }
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path,
+        })
+    }
+
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn host_header(&self) -> String {
+        let is_default = matches!(
+            (self.scheme, self.port),
+            (HttpScheme::Http, 80) | (HttpScheme::Https, 443)
+        );
+        if is_default {
+            if self.host.contains(':') {
+                format!("[{}]", self.host)
+            } else {
+                self.host.clone()
+            }
+        } else {
+            self.authority()
+        }
+    }
+}
+
+fn establish_http_connect_tunnel(
+    stream: &mut TcpStream,
+    authority: &str,
+    cancel: &CancelToken,
+) -> Result<(), TransportFailure> {
+    reject_header_injection("CONNECT authority", authority)?;
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    if let Err(err) = stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        return Err(if cancel.is_cancelled() {
+            TransportFailure::Cancelled
+        } else {
+            TransportFailure::Dropped(format!("proxy CONNECT write failed: {err}"))
+        });
+    }
+    // Read response header byte-by-byte until `\r\n\r\n` so zero post-CONNECT
+    // TLS ServerHello bytes are ever buffered ahead of rustls.
+    let mut head_bytes = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(if cancel.is_cancelled() {
+                    TransportFailure::Cancelled
+                } else {
+                    TransportFailure::Dropped("proxy closed connection during CONNECT".into())
+                });
+            }
+            Ok(_) => {
+                head_bytes.push(byte[0]);
+                if head_bytes.len() > MAX_CONNECT_HEAD_BYTES {
+                    return Err(TransportFailure::Dropped(
+                        "proxy CONNECT response header exceeded bound".into(),
+                    ));
+                }
+                if head_bytes.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(err) => {
+                return Err(if cancel.is_cancelled() {
+                    TransportFailure::Cancelled
+                } else {
+                    TransportFailure::Dropped(format!("proxy CONNECT read failed: {err}"))
+                });
+            }
+        }
+    }
+    let mut cursor = io::Cursor::new(head_bytes);
+    let head = read_http1_head(&mut cursor).map_err(|err| {
+        TransportFailure::Dropped(format!("proxy CONNECT response malformed: {err}"))
+    })?;
+    if !(200..300).contains(&head.status) {
+        return Err(TransportFailure::Dropped(format!(
+            "proxy CONNECT refused with HTTP {}",
+            head.status
+        )));
+    }
+    Ok(())
+}
+
+/// Real outbound HTTP/1.1 and HTTPS/TLS incremental streaming transport
+/// (`rustls` + `ring` + Mozilla `webpki-roots`).
+///
+/// Enforces strict TLS certificate and hostname verification by default,
+/// observes `CancelToken` via immediate socket shutdown, accepts an explicit
+/// proxy route from the caller (no ambient env-var route selection), and never
+/// performs blind retries.
+#[derive(Clone)]
+pub struct HttpStreamingTransport {
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<ParsedHttpUrl>,
+}
+
+impl HttpStreamingTransport {
+    /// Build a shared default `rustls::ClientConfig` trusting Mozilla roots
+    /// (`webpki-roots`) over safe TLS 1.2 / 1.3 versions using `ring`.
+    pub fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, TransportFailure> {
+        static DEFAULT: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                Self::build_tls_config(roots).map_err(|e| format!("{e:?}"))
+            })
+            .clone()
+            .map_err(TransportFailure::Internal)
+    }
+
+    fn build_tls_config(
+        roots: rustls::RootCertStore,
+    ) -> Result<Arc<rustls::ClientConfig>, TransportFailure> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| TransportFailure::Internal(format!("TLS config failed: {err}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(config))
+    }
+
+    /// Create a direct outbound HTTP/HTTPS streaming transport with Mozilla roots.
+    pub fn new() -> Result<Self, TransportFailure> {
+        Ok(Self {
+            tls: Self::default_tls_config()?,
+            proxy: None,
+        })
+    }
+
+    /// Create an outbound transport verifying TLS peers against an explicit `RootCertStore`.
+    pub fn with_root_certificates(roots: rustls::RootCertStore) -> Result<Self, TransportFailure> {
+        Ok(Self {
+            tls: Self::build_tls_config(roots)?,
+            proxy: None,
+        })
+    }
+
+    /// Create an outbound transport with a caller-supplied `rustls::ClientConfig`.
+    pub fn with_tls_config(tls: Arc<rustls::ClientConfig>) -> Self {
+        Self { tls, proxy: None }
+    }
+
+    /// Route outbound connections through an explicitly injected HTTP proxy
+    /// (`http://host:port`), using HTTP `CONNECT` tunneling for `https://` targets.
+    pub fn with_http_proxy(mut self, proxy_url: &str) -> Result<Self, TransportFailure> {
+        let parsed = ParsedHttpUrl::parse(proxy_url)?;
+        if parsed.scheme != HttpScheme::Http {
+            return Err(TransportFailure::Internal(
+                "HTTP proxy URL must use the http:// scheme".into(),
+            ));
+        }
+        self.proxy = Some(parsed);
+        Ok(self)
+    }
+}
+
+impl StreamingTransportPort for HttpStreamingTransport {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let target = ParsedHttpUrl::parse(&request.url)?;
+        let (connect_host, connect_port) = match &self.proxy {
+            Some(proxy) => (proxy.host.as_str(), proxy.port),
+            None => (target.host.as_str(), target.port),
+        };
+        let mut stream = TcpStream::connect((connect_host, connect_port))
+            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+        let _ = stream.set_nodelay(true);
+        let cancel_socket = stream
+            .try_clone()
+            .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
+        let guard = cancel.on_cancel(move || {
+            let _ = cancel_socket.shutdown(Shutdown::Both);
+        });
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        match target.scheme {
+            HttpScheme::Http => {
+                let request_target = if self.proxy.is_some() {
+                    request.url.as_str()
+                } else {
+                    target.path.as_str()
+                };
+                let wire = encode_http1_post_request(
+                    request_target,
+                    &target.host_header(),
+                    request,
+                    trace_id,
+                )?;
+                write_and_open_http1_stream(stream, &wire, guard, cancel)
+            }
+            HttpScheme::Https => {
+                if self.proxy.is_some() {
+                    establish_http_connect_tunnel(&mut stream, &target.authority(), cancel)?;
+                }
+                let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
+                    TransportFailure::Internal(format!("invalid TLS server name: {err}"))
+                })?;
+                let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), server_name)
+                    .map_err(|err| {
+                        TransportFailure::Internal(format!("TLS connection init failed: {err}"))
+                    })?;
+                let tls_stream = rustls::StreamOwned::new(conn, stream);
+                let wire = encode_http1_post_request(
+                    &target.path,
+                    &target.host_header(),
+                    request,
+                    trace_id,
+                )?;
+                write_and_open_http1_stream(tls_stream, &wire, guard, cancel)
+            }
+        }
+    }
+}
+
+/// Loopback-only HTTP/1.1 streaming transport for local harnesses and tests.
+/// Refuses non-loopback targets so it can never bypass `docs/NETWORK.md`.
+pub struct Http1LoopbackTransport {
+    addr: SocketAddr,
+}
+
+impl Http1LoopbackTransport {
+    pub fn new(addr: SocketAddr) -> Result<Self, TransportFailure> {
+        if !addr.ip().is_loopback() {
+            return Err(TransportFailure::Internal(
+                "Http1LoopbackTransport accepts loopback addresses only".into(),
+            ));
+        }
+        Ok(Self { addr })
+    }
+}
+
+fn request_path_and_host(url: &str, fallback_addr: SocketAddr) -> (String, String) {
+    let without_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    match without_scheme.find('/') {
+        Some(idx) => {
+            let host = &without_scheme[..idx];
+            let path = &without_scheme[idx..];
+            (
+                path.to_owned(),
+                if host.is_empty() {
+                    fallback_addr.to_string()
+                } else {
+                    host.to_owned()
+                },
+            )
+        }
+        None => ("/".to_owned(), fallback_addr.to_string()),
+    }
+}
+
+impl StreamingTransportPort for Http1LoopbackTransport {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let stream = TcpStream::connect(self.addr)
+            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+        let _ = stream.set_nodelay(true);
+        let cancel_socket = stream
+            .try_clone()
+            .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
+        let guard = cancel.on_cancel(move || {
+            let _ = cancel_socket.shutdown(Shutdown::Both);
+        });
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let (path, host) = request_path_and_host(&request.url, self.addr);
+        let wire = encode_http1_post_request(&path, &host, request, trace_id)?;
+        write_and_open_http1_stream(stream, &wire, guard, cancel)
+    }
+}
+
+fn dispatch_delta(
+    delta: IncrementalDelta,
+    on_item: &mut dyn FnMut(StreamItem),
+    cancel: &CancelToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    match delta {
+        IncrementalDelta::Text(text) => {
+            if !text.is_empty() {
+                on_item(StreamItem::Text(text));
+            }
+        }
+        IncrementalDelta::Thinking(thinking) => {
+            if !thinking.is_empty() {
+                on_item(StreamItem::Thinking(thinking));
+            }
+        }
+        IncrementalDelta::ToolCall {
+            id,
+            name,
+            arguments,
+        } => {
+            on_item(StreamItem::ToolCall(ToolCall {
+                id,
+                name,
+                arguments,
+            }));
+        }
+    }
+}
+
+/// Incrementally read a streaming HTTP body, feeding arrived bytes directly into
+/// the P4 [`StreamParser`] and emitting `StreamItem` deltas before upstream EOF.
+pub fn stream_decode(
+    request: &PreparedRequest,
+    mut stream: StreamingHttpBody,
+    trace_id: &str,
+    on_item: &mut dyn FnMut(StreamItem),
+    cancel: &CancelToken,
+) -> ProviderReport {
+    let status = stream.status;
+    let mut body = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    if status != 200 {
+        loop {
+            if cancel.is_cancelled() {
+                return ProviderReport {
+                    outcome: ProviderOutcome::Cancelled {
+                        partial_text: String::new(),
+                    },
+                    parsed: None,
+                    response: TransportResponse {
+                        status: Some(status),
+                        body,
+                        failure: Some(TransportFailure::Cancelled),
+                    },
+                };
+            }
+            match stream.reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return ProviderReport {
+                            outcome: ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            },
+                            parsed: None,
+                            response: TransportResponse {
+                                status: Some(status),
+                                body,
+                                failure: Some(TransportFailure::Cancelled),
+                            },
+                        };
+                    }
+                    let detail = err.to_string();
+                    return ProviderReport {
+                        outcome: ProviderOutcome::Dropped {
+                            partial_text: String::new(),
+                            detail: detail.clone(),
+                        },
+                        parsed: None,
+                        response: TransportResponse {
+                            status: Some(status),
+                            body,
+                            failure: Some(TransportFailure::Dropped(detail)),
+                        },
+                    };
+                }
+            }
+        }
+        let detail = String::from_utf8_lossy(&body).into_owned();
+        return ProviderReport {
+            outcome: ProviderOutcome::HttpError {
+                status,
+                partial_text: String::new(),
+                detail,
+            },
+            parsed: None,
+            response: TransportResponse {
+                status: Some(status),
+                body,
+                failure: None,
+            },
+        };
+    }
+
+    let mut parser = StreamParser::new(
+        request.protocol,
+        &request.model,
+        Some(request.max_tokens),
+        trace_id,
+    );
+    let mut stream_done = false;
+    let mut feed_error: Option<canonical::Error> = None;
+
+    loop {
+        if cancel.is_cancelled() {
+            let partial_text = parser.partial_text().to_owned();
+            return ProviderReport {
+                outcome: ProviderOutcome::Cancelled { partial_text },
+                parsed: None,
+                response: TransportResponse {
+                    status: Some(status),
+                    body,
+                    failure: Some(TransportFailure::Cancelled),
+                },
+            };
+        }
+        match stream.reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&buf[..n]);
+                if stream_done {
+                    continue;
+                }
+                match parser.feed(&buf[..n], &mut |delta| {
+                    dispatch_delta(delta, on_item, cancel)
+                }) {
+                    Ok(FeedResult::Continue) => {}
+                    Ok(FeedResult::Done) => {
+                        stream_done = true;
+                    }
+                    Ok(FeedResult::Raised(_)) => {
+                        break;
+                    }
+                    Err(error) => {
+                        feed_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                let partial_text = parser.partial_text().to_owned();
+                if cancel.is_cancelled() {
+                    return ProviderReport {
+                        outcome: ProviderOutcome::Cancelled { partial_text },
+                        parsed: None,
+                        response: TransportResponse {
+                            status: Some(status),
+                            body,
+                            failure: Some(TransportFailure::Cancelled),
+                        },
+                    };
+                }
+                let detail = err.to_string();
+                return ProviderReport {
+                    outcome: ProviderOutcome::Dropped {
+                        partial_text,
+                        detail: detail.clone(),
+                    },
+                    parsed: None,
+                    response: TransportResponse {
+                        status: Some(status),
+                        body,
+                        failure: Some(TransportFailure::Dropped(detail)),
+                    },
+                };
+            }
+        }
+    }
+
+    if let Some(error) = feed_error {
+        let detail = error.to_string();
+        return ProviderReport {
+            outcome: ProviderOutcome::Internal { detail },
+            parsed: Some(Err(error)),
+            response: TransportResponse {
+                status: Some(status),
+                body,
+                failure: None,
+            },
+        };
+    }
+    if cancel.is_cancelled() {
+        let partial_text = parser.partial_text().to_owned();
+        return ProviderReport {
+            outcome: ProviderOutcome::Cancelled { partial_text },
+            parsed: None,
+            response: TransportResponse {
+                status: Some(status),
+                body,
+                failure: Some(TransportFailure::Cancelled),
+            },
+        };
+    }
+
+    let parsed = parser.finish(&mut |delta| dispatch_delta(delta, on_item, cancel));
+    let partial_text = match &parsed {
+        Ok(StreamOutcome::Finished(done)) => done
+            .message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    let outcome = if cancel.is_cancelled() {
+        ProviderOutcome::Cancelled { partial_text }
+    } else {
+        map_parsed_outcome(&parsed, partial_text, true)
+    };
+    ProviderReport {
+        outcome,
+        parsed: Some(parsed),
+        response: TransportResponse {
+            status: Some(status),
+            body,
+            failure: None,
+        },
+    }
+}
+
+/// True incremental streaming adapter implementing [`ProviderPort`].
+/// Emits text and tool-call deltas to `on_item` as bytes arrive over the
+/// transport, before upstream closes or pauses subsequent chunks.
+pub struct StreamingWireProvider<'a, T> {
+    /// The exact model admitted for this fixed route; no cross-provider fallback.
+    pub model: &'a str,
+    pub transport: T,
+    pub options: RequestOptions<'a>,
+    pub trace_id: String,
+}
+
+impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
+    pub fn exchange_streaming(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> canonical::Result<ProviderReport> {
+        if request.model != self.model {
+            return Err(canonical::Error::Unsupported(
+                "fixed-route provider cannot dispatch another model".into(),
+            ));
+        }
+        let prepared = prepare(request, &self.options)?;
+        if cancel.is_cancelled() {
+            return Ok(ProviderReport {
+                outcome: ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                },
+                parsed: None,
+                response: TransportResponse {
+                    status: None,
+                    body: Vec::new(),
+                    failure: Some(TransportFailure::Cancelled),
+                },
+            });
+        }
+        match self
+            .transport
+            .open_stream(&prepared.sealed, &self.trace_id, cancel)
+        {
+            Ok(stream) => Ok(stream_decode(
+                &prepared,
+                stream,
+                &self.trace_id,
+                on_item,
+                cancel,
+            )),
+            Err(failure) => {
+                let outcome = match &failure {
+                    TransportFailure::Cancelled => ProviderOutcome::Cancelled {
+                        partial_text: String::new(),
+                    },
+                    TransportFailure::Dropped(detail) => ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: detail.clone(),
+                    },
+                    TransportFailure::Internal(detail) => ProviderOutcome::Internal {
+                        detail: detail.clone(),
+                    },
+                };
+                Ok(ProviderReport {
+                    outcome,
+                    parsed: None,
+                    response: TransportResponse {
+                        status: None,
+                        body: Vec::new(),
+                        failure: Some(failure),
+                    },
+                })
+            }
+        }
+    }
+}
+
+impl<T: StreamingTransportPort> ProviderPort for StreamingWireProvider<'_, T> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        match self.exchange_streaming(request, on_item, cancel) {
+            Ok(report) => report.outcome,
+            Err(error) => ProviderOutcome::Internal {
+                detail: error.to_string(),
+            },
+        }
+    }
+}
+
+impl<T: StreamingTransportPort + ?Sized> StreamingTransportPort for Arc<T> {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        (**self).open_stream(request, trace_id, cancel)
+    }
+}
+
+// ── Bounded transient HTTP 429/5xx retry & multi-endpoint failover ──────────
+
+/// HTTP status codes considered transiently retryable when ZERO output has been
+/// emitted to the caller (`408`, `429`, `500`, `502`, `503`, `504`, `529`).
+pub fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Bounded retry and exponential backoff budget for transient upstream errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBackoffConfig {
+    /// Additional retry passes after the initial attempt across ranked endpoints.
+    pub max_retries_per_endpoint: u32,
+    /// Hard ceiling across all endpoints and retries for a single provider request.
+    pub max_total_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryBackoffConfig {
+    fn default() -> Self {
+        Self {
+            max_retries_per_endpoint: 2,
+            max_total_attempts: 6,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(8),
+        }
+    }
+}
+
+impl RetryBackoffConfig {
+    pub fn backoff_for_retry(&self, retry_index: u32, retry_after_secs: Option<u64>) -> Duration {
+        let shift = retry_index.min(16);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let exp = self
+            .initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff);
+        match retry_after_secs {
+            Some(secs) => exp.max(Duration::from_secs(secs)).min(self.max_backoff),
+            None => exp,
+        }
+    }
+}
+
+/// One resolved, authorized upstream provider endpoint for a logical model.
+#[derive(Clone)]
+pub struct WireEndpointTarget {
+    pub wire_model_id: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub protocol: Protocol,
+    pub extra_headers: Vec<(String, String)>,
+    pub inference_profile: Option<Value>,
+    pub max_tokens: u64,
+}
+
+impl std::fmt::Debug for WireEndpointTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireEndpointTarget")
+            .field("wire_model_id", &self.wire_model_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[redacted]")
+            .field("protocol", &self.protocol)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
+}
+
+/// Merge route/deployment/credential headers into a sealed request without
+/// clobbering transport framing headers (`host`, `content-length`, `connection`,
+/// `content-type`).
+pub fn merge_extra_headers(sealed: &mut SealedRequest, extra_headers: &[(String, String)]) {
+    for (name, value) in extra_headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-type")
+        {
+            continue;
+        }
+        if let Some(slot) = sealed
+            .headers
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            slot.1 = value.clone();
+        } else {
+            sealed.headers.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+/// Sleep for `duration`, waking immediately if `cancel` is triggered.
+/// Returns `true` if the full sleep elapsed, `false` if cancelled.
+pub fn interruptible_sleep(duration: Duration, cancel: &CancelToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if duration.is_zero() {
+        return true;
+    }
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_state = Arc::clone(&state);
+    let _guard = cancel.on_cancel(move || {
+        let (lock, cv) = &*wake_state;
+        let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *cancelled = true;
+        cv.notify_all();
+    });
+    let (lock, cv) = &*state;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard || cancel.is_cancelled() {
+        return false;
+    }
+    let (guard, _) = cv
+        .wait_timeout(guard, duration)
+        .unwrap_or_else(|e| e.into_inner());
+    !(*guard || cancel.is_cancelled())
+}
+
+type SleepHook = Arc<dyn Fn(Duration, &CancelToken) -> bool + Send + Sync>;
+
+/// Multi-endpoint streaming provider adapter with bounded transient HTTP
+/// 429/5xx retry and failover across ranked endpoints.
+///
+/// Safety invariants:
+/// - Never resends or fails over after ANY text, thinking, or tool-call delta
+///   has been delivered to `on_item` (zero duplicate streaming).
+/// - Fails fast on non-retryable HTTP status codes (`400`, `401`, `403`, `404`,
+///   `422`, `450`), content filter refusals, and cancellation.
+/// - Respects `Retry-After` headers (clamped to `retry.max_backoff`) and wakes
+///   immediately when `cancel` fires during backoff.
+pub struct ResilientStreamingProvider<T> {
+    pub routes: HashMap<String, Vec<WireEndpointTarget>>,
+    pub transport: T,
+    pub retry: RetryBackoffConfig,
+    pub temperature: Option<f64>,
+    pub tools: Option<Vec<Value>>,
+    pub reasoning: Option<Value>,
+    pub lineage: String,
+    pub working_dir: String,
+    pub trace_id: String,
+    pub sleep_fn: Option<SleepHook>,
+}
+
+impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
+    fn sleep(&self, duration: Duration, cancel: &CancelToken) -> bool {
+        match &self.sleep_fn {
+            Some(hook) => hook(duration, cancel),
+            None => interruptible_sleep(duration, cancel),
+        }
+    }
+
+    fn prepare_for_target(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+    ) -> Result<PreparedRequest, String> {
+        let wire_request = ProviderRequest {
+            model: target.wire_model_id.clone(),
+            messages: request.messages.clone(),
+            round: request.round,
+        };
+        let route = RouteSpec {
+            base_url: &target.base_url,
+            api_key: &target.api_key,
+            gateway_profiles: &[],
+            inference_profile: target.inference_profile.as_ref(),
+            extended_cache_ttl: false,
+            lineage: &self.lineage,
+            working_dir: &self.working_dir,
+        };
+        let options = RequestOptions {
+            protocol: target.protocol,
+            route,
+            max_tokens: target.max_tokens,
+            temperature: self.temperature,
+            tools: self.tools.as_deref(),
+            reasoning: self.reasoning.as_ref(),
+        };
+        let mut prepared = prepare(&wire_request, &options).map_err(|err| err.to_string())?;
+        merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
+        Ok(prepared)
+    }
+
+    /// Execute one request across ranked endpoints with bounded transient retry
+    /// and failover, returning the final `ProviderReport` and attempt count.
+    pub fn stream_with_stats(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> (ProviderOutcome, u32) {
+        let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
+            return (
+                ProviderOutcome::Internal {
+                    detail: format!(
+                        "undeclared model {:?} refused by resident provider route",
+                        request.model
+                    ),
+                },
+                0,
+            );
+        };
+        let max_total = self.retry.max_total_attempts.max(1);
+        let max_passes = self.retry.max_retries_per_endpoint;
+        let mut total_attempts: u32 = 0;
+        let mut last_outcome: Option<ProviderOutcome> = None;
+
+        for pass in 0..=max_passes {
+            let mut pass_retry_after: Option<u64> = None;
+            let mut had_transient = false;
+
+            for target in targets {
+                if cancel.is_cancelled() {
+                    return (
+                        ProviderOutcome::Cancelled {
+                            partial_text: String::new(),
+                        },
+                        total_attempts,
+                    );
+                }
+                if total_attempts >= max_total {
+                    break;
+                }
+                total_attempts += 1;
+
+                let prepared = match self.prepare_for_target(request, target) {
+                    Ok(p) => p,
+                    Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
+                };
+
+                let attempt_trace = if total_attempts == 1 {
+                    self.trace_id.clone()
+                } else {
+                    format!("{}-a{total_attempts}", self.trace_id)
+                };
+
+                match self
+                    .transport
+                    .open_stream(&prepared.sealed, &attempt_trace, cancel)
+                {
+                    Err(TransportFailure::Cancelled) => {
+                        return (
+                            ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            },
+                            total_attempts,
+                        );
+                    }
+                    Err(TransportFailure::Internal(detail)) => {
+                        return (ProviderOutcome::Internal { detail }, total_attempts);
+                    }
+                    Err(TransportFailure::Dropped(detail)) => {
+                        // Zero response headers arrived and zero deltas emitted:
+                        // safe to fail over / retry within bounded budget.
+                        had_transient = true;
+                        last_outcome = Some(ProviderOutcome::Dropped {
+                            partial_text: String::new(),
+                            detail,
+                        });
+                    }
+                    Ok(stream) => {
+                        let header_retry_after = stream.retry_after_secs;
+                        let mut emitted_any = false;
+                        let report = stream_decode(
+                            &prepared,
+                            stream,
+                            &attempt_trace,
+                            &mut |item| {
+                                emitted_any = true;
+                                on_item(item);
+                            },
+                            cancel,
+                        );
+                        match &report.outcome {
+                            ProviderOutcome::HttpError {
+                                status,
+                                partial_text,
+                                ..
+                            } if !emitted_any
+                                && partial_text.is_empty()
+                                && is_transient_http_status(*status) =>
+                            {
+                                had_transient = true;
+                                if let Some(secs) = header_retry_after {
+                                    pass_retry_after =
+                                        Some(pass_retry_after.map_or(secs, |prev| prev.max(secs)));
+                                }
+                                last_outcome = Some(report.outcome);
+                            }
+                            _ => return (report.outcome, total_attempts),
+                        }
+                    }
+                }
+            }
+
+            if !had_transient || pass >= max_passes || total_attempts >= max_total {
+                break;
+            }
+            let backoff = self.retry.backoff_for_retry(pass, pass_retry_after);
+            if !self.sleep(backoff, cancel) {
+                return (
+                    ProviderOutcome::Cancelled {
+                        partial_text: String::new(),
+                    },
+                    total_attempts,
+                );
+            }
+        }
+
+        (
+            last_outcome.unwrap_or_else(|| ProviderOutcome::Internal {
+                detail: "provider retry budget exhausted without outcome".into(),
+            }),
+            total_attempts,
+        )
+    }
+}
+
+impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream_with_stats(request, on_item, cancel).0
     }
 }

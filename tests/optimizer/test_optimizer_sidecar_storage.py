@@ -163,10 +163,10 @@ def test_scheduler_signal_query_is_owner_scoped(monkeypatch):
 @pytest.mark.parametrize('published_version', [None, 36])
 def test_schema_v37_backfills_legacy_optimizer_rows_without_owner_default(
         tmp_path, published_version):
-    from lib.storage_authority_sql import schema
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
+    from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
-    connection = sqlite3.connect(tmp_path / f'optimizer-v{published_version}.db')
+    db_path = tmp_path / f'optimizer-v{published_version}.db'
+    connection = sqlite3.connect(db_path)
     connection.row_factory = sqlite3.Row
     connection.execute('PRAGMA foreign_keys=ON')
     connection.executescript(
@@ -207,9 +207,13 @@ def test_schema_v37_backfills_legacy_optimizer_rows_without_owner_default(
             'INSERT INTO storage_meta VALUES (?, ?)',
             ('schema_version', str(published_version)),
         )
+    connection.commit()
+    connection.close()
 
-    schema.initialize_schema(SQLiteSession(connection))
+    init_sqlite_db(db_path)
 
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
     proposal = connection.execute(
         'SELECT user_id, id FROM optimizer_proposals').fetchone()
     action = connection.execute(
@@ -255,100 +259,4 @@ def test_schema_v37_backfills_legacy_optimizer_rows_without_owner_default(
         'idx_opt_actlog_owner_applied',
         'idx_opt_actlog_owner_expires',
     }.issubset(indexes)
-    assert int(version) == schema.SCHEMA_VERSION
-
-
-@pytest.mark.skipif(
-    os.environ.get('TOFU_STORAGE_TEST_POSTGRES') != '1',
-    reason='real PostgreSQL migration parity is opt-in',
-)
-def test_schema_v37_migrates_postgres_foreign_keys_in_dependency_order():
-    import psycopg
-    from psycopg import sql
-    from psycopg.rows import dict_row
-
-    from lib.storage_authority_sql import schema
-    from lib.storage_authority_sql.adapters.postgres import PostgresSession
-
-    dsn_file = Path(os.environ['TOFU_STORAGE_TEST_POSTGRES_DSN_FILE'])
-    dsn = dsn_file.read_text(encoding='utf-8').strip()
-    namespace = f'tofu_optimizer_v37_{uuid.uuid4().hex}'
-    connection = psycopg.connect(dsn, autocommit=False, row_factory=dict_row)
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(namespace)))
-            cursor.execute(
-                sql.SQL('SET search_path TO {}').format(sql.Identifier(namespace)))
-            cursor.execute(
-                "CREATE TABLE optimizer_proposals ("
-                "id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
-                "title TEXT NOT NULL, rationale TEXT NOT NULL, "
-                "action_type TEXT NOT NULL, action_args TEXT NOT NULL, "
-                "severity TEXT NOT NULL DEFAULT 'low', "
-                "confidence DOUBLE PRECISION NOT NULL DEFAULT 0, "
-                "evidence TEXT NOT NULL DEFAULT '', "
-                "status TEXT NOT NULL DEFAULT 'pending_review', "
-                "status_reason TEXT NOT NULL DEFAULT '')"
-            )
-            cursor.execute(
-                "CREATE TABLE optimizer_action_log ("
-                "id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL "
-                "REFERENCES optimizer_proposals(id), "
-                "applied_at TEXT NOT NULL, expires_at TEXT NOT NULL DEFAULT '', "
-                "pre_metric TEXT NOT NULL DEFAULT '', "
-                "outcome_metric TEXT NOT NULL DEFAULT '', "
-                "outcome_recorded_at TEXT NOT NULL DEFAULT '', "
-                "reverted_at TEXT NOT NULL DEFAULT '', "
-                "revert_reason TEXT NOT NULL DEFAULT '')"
-            )
-            cursor.execute(
-                "CREATE TABLE storage_meta ("
-                "meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)"
-            )
-            cursor.execute(
-                "INSERT INTO storage_meta VALUES ('schema_version', '36')"
-            )
-            cursor.execute(
-                "INSERT INTO optimizer_proposals("
-                "id, created_at, title, rationale, action_type, action_args) "
-                "VALUES ('legacy-proposal', '2026-01-01', 'Legacy', "
-                "'Personal row', 'set_limit', '{}')"
-            )
-            cursor.execute(
-                "INSERT INTO optimizer_action_log(id, proposal_id, applied_at) "
-                "VALUES ('legacy-action', 'legacy-proposal', '2026-01-02')"
-            )
-
-        session = PostgresSession(connection)
-        schema.initialize_schema(session)
-        connection.commit()
-
-        assert session.fetch_one(
-            'SELECT user_id, id FROM optimizer_proposals'
-        ) == {'user_id': 1, 'id': 'legacy-proposal'}
-        assert session.fetch_one(
-            'SELECT user_id, id, proposal_id FROM optimizer_action_log'
-        ) == {
-            'user_id': 1,
-            'id': 'legacy-action',
-            'proposal_id': 'legacy-proposal',
-        }
-        assert session.fetch_one(
-            'SELECT meta_value FROM storage_meta WHERE meta_key = ?',
-            ('schema_version',),
-        ) == {'meta_value': str(schema.SCHEMA_VERSION)}
-        assert session.fetch_one(
-            "SELECT column_default FROM information_schema.columns "
-            "WHERE table_schema = current_schema() "
-            "AND table_name = 'optimizer_proposals' "
-            "AND column_name = 'user_id'"
-        ) == {'column_default': None}
-    finally:
-        connection.rollback()
-        connection.autocommit = True
-        with connection.cursor() as cursor:
-            cursor.execute(
-                sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(
-                    sql.Identifier(namespace)))
-        connection.close()
+    assert int(version) == SCHEMA_VERSION

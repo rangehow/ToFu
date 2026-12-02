@@ -297,8 +297,14 @@ def reload_config():
     # model/provider-only update must not cold-import the optional search graph;
     # first later activation reads these newest module values.
     try:
-        from lib.search.search_runtime import sync_search_config_if_loaded
-        sync_search_config_if_loaded()
+        _search_rt = sys.modules.get('lib.search.search_runtime')
+        if _search_rt is not None:
+            _search_rt.sync_search_config_if_loaded()
+        else:
+            _search_bridge = sys.modules.get('lib.search.search_bridge')
+            _sync = getattr(_search_bridge, 'sync_search_config', None) if _search_bridge else None
+            if callable(_sync):
+                _sync()
     except Exception as _be:
         import logging as _logging
         _logging.getLogger(__name__).debug('tofu-search config re-sync skipped: %s', _be)

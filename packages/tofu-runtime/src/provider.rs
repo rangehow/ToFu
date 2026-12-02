@@ -6,8 +6,8 @@ use crate::{
     execution_contract::{
         classify_stream, ProviderStreamState, StreamFacts, DEFAULT_IDENTICAL_TOOL_CALLS,
         GATEWAY_LIMIT_MAX_CHARS, GATEWAY_LIMIT_PHRASES, INTERNAL_TOOL_PREFIXES,
-        MAX_CONSECUTIVE_PARSE_ERRORS, MAX_TOOL_CALL_ID_CHARS, MAX_TOOL_CALL_INDEX,
-        MAX_IDENTICAL_TOOL_CALLS, MIN_IDENTICAL_TOOL_CALLS, TOOL_FLOOD_ENVELOPE_JSON,
+        MAX_CONSECUTIVE_PARSE_ERRORS, MAX_IDENTICAL_TOOL_CALLS, MAX_TOOL_CALL_ID_CHARS,
+        MAX_TOOL_CALL_INDEX, MIN_IDENTICAL_TOOL_CALLS, TOOL_FLOOD_ENVELOPE_JSON,
     },
     sse::{Error as FramingError, Framer},
 };
@@ -351,7 +351,9 @@ impl ChatStream {
         identical_limit: usize,
         names: Arc<BTreeSet<String>>,
     ) -> Result<Self, Error> {
-        if budget.event_bytes == 0 || budget.output_bytes == 0 || budget.tool_calls == 0
+        if budget.event_bytes == 0
+            || budget.output_bytes == 0
+            || budget.tool_calls == 0
             || !(MIN_IDENTICAL_TOOL_CALLS..=MAX_IDENTICAL_TOOL_CALLS).contains(&identical_limit)
         {
             return Err(Error::InvalidBudget);
@@ -377,15 +379,33 @@ impl ChatStream {
     }
     /// Provider adapters submit decoded canonical projections without a JSON
     /// serialization/reparse round trip. Only in-crate translators use this seam.
-    pub(crate) fn accept_projection(&mut self, value: &Value, observe: &mut impl FnMut(TextSpan)) -> Result<bool, Error> {
-        if self.closed { return self.acc.failure.map_or(Ok(true), Err); }
+    pub(crate) fn accept_projection(
+        &mut self,
+        value: &Value,
+        observe: &mut impl FnMut(TextSpan),
+    ) -> Result<bool, Error> {
+        if self.closed {
+            return self.acc.failure.map_or(Ok(true), Err);
+        }
         match self.acc.projected(value, observe) {
-            Ok(stop) => { self.closed = stop; Ok(stop) }
-            Err(error) => { self.acc.failure = Some(error); self.closed = true; Err(error) }
+            Ok(stop) => {
+                self.closed = stop;
+                Ok(stop)
+            }
+            Err(error) => {
+                self.acc.failure = Some(error);
+                self.closed = true;
+                Err(error)
+            }
         }
     }
-    pub(crate) fn provider_done(&mut self) { self.acc.done = true; self.closed = true; }
-    pub(crate) fn framing_issues(&mut self, count: u64) { self.acc.malformed = self.acc.malformed.saturating_add(count); }
+    pub(crate) fn provider_done(&mut self) {
+        self.acc.done = true;
+        self.closed = true;
+    }
+    pub(crate) fn framing_issues(&mut self, count: u64) {
+        self.acc.malformed = self.acc.malformed.saturating_add(count);
+    }
     pub fn tool_assembly_footprint(&self) -> crate::tool_assembly::Footprint {
         self.acc.tools.footprint()
     }
@@ -467,15 +487,32 @@ impl ChatStream {
             // json! serializes borrowed expressions, copying owned strings.
             // Transfer completed fields, releasing stream growth slack so the
             // result does not retain more string capacity than the old copies.
-            let function = Value::Object([
-                ("name".to_owned(), Value::String(call.name.into_boxed_str().into_string())),
-                ("arguments".to_owned(), Value::String(arguments.into_boxed_str().into_string())),
-            ].into_iter().collect());
-            tools.push(Value::Object([
-                ("id".to_owned(), Value::String(call.id.into_boxed_str().into_string())),
-                ("type".to_owned(), Value::String("function".to_owned())),
-                ("function".to_owned(), function),
-            ].into_iter().collect()));
+            let function = Value::Object(
+                [
+                    (
+                        "name".to_owned(),
+                        Value::String(call.name.into_boxed_str().into_string()),
+                    ),
+                    (
+                        "arguments".to_owned(),
+                        Value::String(arguments.into_boxed_str().into_string()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            tools.push(Value::Object(
+                [
+                    (
+                        "id".to_owned(),
+                        Value::String(call.id.into_boxed_str().into_string()),
+                    ),
+                    ("type".to_owned(), Value::String("function".to_owned())),
+                    ("function".to_owned(), function),
+                ]
+                .into_iter()
+                .collect(),
+            ));
             if let Some(extra) = extra_content {
                 tools.last_mut().unwrap()["extra_content"] = extra;
             }
@@ -509,10 +546,17 @@ impl ChatStream {
             ..Default::default()
         });
         let omit_content = a.content.is_empty() && !tools.is_empty();
-        let mut message = Value::Object([
-            ("role".to_owned(), Value::String("assistant".to_owned())),
-            ("content".to_owned(), Value::String(a.content.into_boxed_str().into_string())),
-        ].into_iter().collect());
+        let mut message = Value::Object(
+            [
+                ("role".to_owned(), Value::String("assistant".to_owned())),
+                (
+                    "content".to_owned(),
+                    Value::String(a.content.into_boxed_str().into_string()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
         if omit_content {
             message.as_object_mut().unwrap().remove("content");
         }

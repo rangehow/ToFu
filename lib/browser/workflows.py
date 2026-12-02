@@ -11,6 +11,7 @@ import base64
 import threading
 import time
 
+from . import _rust_bridge
 from . import adapters
 from .access import is_read_allowed
 from .metrics import measure_browser
@@ -29,33 +30,29 @@ def session_status(adapter, runtime):
     client = next((row for row in clients if row['client_id'] == runtime.client_id), None)
     permitted = all(is_read_allowed(runtime.owner_user_id, domain) for domain in adapter.domains)
     health = adapters.adapter_health(adapter, client_id=runtime.client_id) if client else {}
-    status = ('blocked' if not permitted else 'unavailable' if not client else
-              'upgrade_required' if not health.get('healthy') else 'ready')
-    # This descriptor is deliberately not a bearer token. Every invocation
-    # still authenticates the owner, checks connectivity, capabilities/policy.
-    reference = {'owner': str(runtime.owner_user_id), 'device': runtime.client_id,
-                 'profile': str((client or {}).get('profile') or ''),
-                 'site': adapter.id, 'expires_at': round(time.time() + 120, 3)}
-    encoded = base64.urlsafe_b64encode(json.dumps(reference, separators=(',', ':')).encode()).decode()
-    return {'status': status, 'authentication': 'unknown',
-            'session_ref': encoded if status == 'ready' else None,
-            'next_action': ('Execute a declared read operation to verify access; cookie presence is not proof of login.'
-                            if status == 'ready' else 'Check browser connection, capabilities and site access policy.'),
-            'missing_capabilities': health.get('missing_capabilities', [])}
+    return _rust_bridge.call('workflow_build_session_status', {
+        'owner': str(runtime.owner_user_id),
+        'device': str(runtime.client_id or ''),
+        'profile': str((client or {}).get('profile') or ''),
+        'site': adapter.id,
+        'permitted': bool(permitted),
+        'has_client': client is not None,
+        'healthy': bool(health.get('healthy')),
+        'missing_capabilities': list(health.get('missing_capabilities') or ()),
+        'now': time.time(),
+    })
 
 
 def validate_session(reference, adapter, runtime):
     adapters._validate_value(SESSION_REF_SCHEMA, reference, path='session_ref')
-    try:
-        reference = json.loads(base64.b64decode(reference, altchars=b'-_', validate=True))
-    except (ValueError, UnicodeError) as exc:
-        raise adapters.AdapterValidationError('Invalid session routing reference') from exc
-    adapters._validate_value(SESSION_SCHEMA, reference, path='session_ref')
+    decoded = _rust_bridge.call('workflow_decode_session_ref', {'reference_b64': str(reference)})
+    adapters._validate_value(SESSION_SCHEMA, decoded, path='session_ref')
     current = session_status(adapter, runtime)
-    expected = json.loads(base64.urlsafe_b64decode(current['session_ref'])) if current['session_ref'] else None
-    if (expected is None or not time.time() < reference['expires_at'] <= time.time() + 121
-            or any(reference[key] != expected[key] for key in ('owner', 'device', 'profile', 'site'))):
-        raise adapters.AdapterExecutionError('session_stale', 'Session routing reference expired or changed; request status again')
+    _rust_bridge.call('workflow_verify_session_match', {
+        'reference': decoded,
+        'expected_ref_b64': current.get('session_ref'),
+        'now': time.time(),
+    })
 
 
 def _validate_workflow(adapter, workflow):

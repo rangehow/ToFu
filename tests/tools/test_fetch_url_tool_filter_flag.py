@@ -49,7 +49,8 @@ class TestFetchUrlToolSchema:
         # Tofu runs no relevance gate on fetched pages, so the model is not
         # asked for a relevance goal.
         assert 'gate' not in wire.lower()
-        assert set(schema['function']['parameters']['properties']) == {'url', 'urls', 'extract'}
+        assert set(schema['function']['parameters']['properties']) == {
+            'url', 'urls', 'extract', 'query'}
 
     def test_schema_bytes_are_stable_across_builds(self):
         first = json.dumps(search_tools.build_fetch_url_tool(), sort_keys=True,

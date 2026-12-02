@@ -1,12 +1,9 @@
 """lib/browser/fetch.py — Fetch a URL using the browser extension."""
 
-import re
-import threading
 import time
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit
 
+from lib.browser import _rust_bridge
 from lib.browser.log_safety import text_for_log, url_for_log
 from lib.browser.queue import is_extension_connected, send_browser_command
 from lib.log import get_logger
@@ -31,47 +28,11 @@ class BrowserFetchOutcome:
 
 
 def browser_fetch_document_http(result):
-    """Validate wire status; caller must authorize the initial and final URLs.
-
-    This preserves the raw HTML consumer's existing policy boundary; the
-    receipt is untrusted until its URL has passed that caller's access checks.
-    """
-    if not isinstance(result, dict) or not isinstance(result.get('url'), str):
-        return None, None
-    try:
-        final = urlsplit(result['url'])
-        if final.scheme.lower() not in ('http', 'https') or not final.hostname:
-            return None, None
-    except ValueError:
-        return None, None
-    if not isinstance(result.get('mainDocument'), dict):
-        return None, None
-    receipt = result['mainDocument']
-    status = receipt.get('status')
-    if type(status) is not int or not 200 <= status <= 599:
-        return None, None
-    value = receipt.get('retryAfter')
-    if isinstance(value, str):
-        if re.fullmatch(r'\d+', value, flags=re.ASCII):
-            digits = value.lstrip('0') or '0'
-            # The extension accepts only JavaScript-safe integer seconds.
-            limit = str(2 ** 53 - 1)
-            if len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit):
-                return status, digits
-        if re.fullmatch(
-                r'(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} '
-                r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) '
-                r'\d{4} \d{2}:\d{2}:\d{2} GMT', value, flags=re.ASCII):
-            try:
-                parsedate_to_datetime(value)
-                return status, value
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return status, None
-
-
-_last_fallbacks = {}
-_last_fallback_lock = threading.Lock()
+    """Validate wire status; caller must authorize the initial and final URLs."""
+    status, retry_after = _rust_bridge.call(
+        'fetch_document_http', {'result': result}, sanitize=True, nonjson_as_null=True,
+    )
+    return status, retry_after
 
 
 def _record_fallback(
@@ -82,31 +43,21 @@ def _record_fallback(
     owner_user_id,
     detail='',
 ):
-    try:
-        host = (urlsplit(url).hostname or '').lower()
-    except ValueError as exc:
-        logger.debug('[Browser] fallback URL parse failed: %s', exc)
-        host = ''
-    with _last_fallback_lock:
-        _last_fallbacks[str(owner_user_id or '')] = {
-            'at': time.time(), 'host': host, 'ok': bool(ok),
-            'client_id': str(client_id or ''),
-            'detail': text_for_log(detail, max_chars=160),
-        }
-        if len(_last_fallbacks) > 64:
-            oldest = min(_last_fallbacks,
-                         key=lambda key: _last_fallbacks[key].get('at', 0))
-            _last_fallbacks.pop(oldest, None)
+    _rust_bridge.call('fetch_record_fallback', {
+        'url': str(url or ''),
+        'ok': bool(ok),
+        'client_id': str(client_id or ''),
+        'owner_user_id': str(owner_user_id or ''),
+        'detail': str(detail or ''),
+        'now': time.time(),
+    })
 
 
 def last_browser_fallback(*, user_id: str | None = None) -> dict | None:
-    with _last_fallback_lock:
-        if user_id is not None:
-            row = _last_fallbacks.get(str(user_id or ''))
-        else:
-            row = max(_last_fallbacks.values(),
-                      key=lambda item: item.get('at', 0), default=None)
-        return dict(row) if row else None
+    res = _rust_bridge.call('fetch_last_fallback', {
+        'user_id': None if user_id is None else str(user_id or ''),
+    })
+    return dict(res) if isinstance(res, dict) else None
 
 
 def _abort_opportunistic_transfer(
@@ -179,25 +130,13 @@ def _send_fetch_attempt(
             transfer_store = None
             transfer = None
 
-    command_params = {
-        'url': url,
-        'maxChars': max_chars,
-        # Leave room for extension polling, bounded SPA settle and the result
-        # poll inside the outer command deadline.
-        'timeoutMs': navigation_timeout_ms,
-    }
-    if transfer:
-        command_params['fileTransfer'] = {
-            'transferId': transfer['transferId'],
-            'transferToken': transfer['transferToken'],
-            'maxBytes': transfer['maxBytes'],
-            'chunkBytes': transfer['chunkBytes'],
-            # fetch_url itself has a 35-second execution ceiling. Preserve a
-            # five-second result-settlement margin instead of reusing the
-            # shorter page-navigation timeout for the byte stream.
-            'timeoutMs': max(
-                10_000, min(30_000, (max(1, int(timeout)) - 5) * 1_000)),
-        }
+    command_params = _rust_bridge.call('fetch_build_command_params', {
+        'url': str(url or ''),
+        'max_chars': int(max_chars),
+        'timeout': int(timeout),
+        'navigation_timeout_ms': int(navigation_timeout_ms),
+        'transfer': transfer,
+    }, sanitize=True)
     try:
         result, error = send_browser_command(
             'fetch_url', command_params,
@@ -262,9 +201,9 @@ def _handoff_completed_transfer(
 
 
 def _browser_command_failure_reason(error):
-    if str(error or '').startswith('browser_policy_unenforceable:'):
-        return 'browser_policy_unenforceable'
-    return 'command_failed'
+    return str(_rust_bridge.call('fetch_failure_reason', {
+        'error': None if error is None else str(error),
+    }))
 
 
 def fetch_url_via_browser_outcome(

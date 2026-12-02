@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::control::{WorkerControl, WorkerLeaseClock};
 use crate::error::{map_failure, Failure, OpResult, StorageError};
@@ -41,6 +42,7 @@ pub struct Config {
     pub turn_search_projection_dir: PathBuf,
     pub turn_search_backfill_delay_s: f64,
     pub turn_projection_cache_mib: i64,
+    pub native_checkpoint: Option<crate::native_checkpoint::NativeCheckpointConfiguration>,
 }
 
 const RESOURCE_POLICY: &str = include_str!("../../../contracts/resource_policy_v1.json");
@@ -90,11 +92,18 @@ fn bounded_float(name: &str, default: f64, minimum: f64, maximum: f64) -> Result
 impl Config {
     /// The launch configuration `SidecarConfig.from_environment` derives.
     pub fn from_environment(data_dir: PathBuf) -> Result<Self, String> {
-        // The Rust authority runs only under the explicit test override, whose
-        // projection lives in the disposable project root.
+        let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
         let projection_override = std::env::var("TOFU_TURN_SEARCH_PROJECTION_DIR").unwrap_or_default();
         let projection_dir = match projection_override.trim() {
-            "" => crate::search::resolve_directory(&data_dir.join("projections")),
+            "" if allow_override => crate::search::resolve_directory(&data_dir.join("projections")),
+            "" => {
+                let canonical = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
+                let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+                let uid = unsafe { libc::getuid() };
+                crate::search::resolve_directory(
+                    &std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16]),
+                )
+            }
             raw if Path::new(raw).is_absolute() => crate::search::resolve_directory(Path::new(raw)),
             _ => return Err("TOFU_TURN_SEARCH_PROJECTION_DIR must be absolute".into()),
         };
@@ -108,6 +117,7 @@ impl Config {
             read_pool_size: launch_setting("TOFU_STORAGE_SQLITE_READ_POOL", 1, 64)? as usize,
             rpc_capacity: launch_setting("TOFU_STORAGE_RPC_CAPACITY", 2, 256)?,
             turn_projection_cache_mib: launch_setting("TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB", 8, 1024)?,
+            native_checkpoint: crate::native_checkpoint::NativeCheckpointConfiguration::from_environment()?,
         })
     }
 
@@ -122,6 +132,7 @@ impl Config {
             read_pool_size: 16,
             rpc_capacity: 64,
             turn_projection_cache_mib: 16,
+            native_checkpoint: None,
         }
     }
 }
@@ -683,6 +694,29 @@ impl BackendCore {
         health
     }
 
+    /// Credential-free diagnostic locator published into `.storage-sidecar-lease.json`
+    /// (`SQLiteBackend.diagnostic_locator`).
+    pub fn diagnostic_locator(&self) -> Value {
+        let authority_path =
+            std::fs::canonicalize(&self.config.sqlite_path).unwrap_or_else(|_| self.config.sqlite_path.clone());
+        let configured = self.config.data_dir.join("tofu.db");
+        let configured_path = std::fs::canonicalize(&configured).unwrap_or(configured);
+        let fastpath_active = self.fastpath.is_some();
+        let mut locator = json!({
+            "format": "tofu.storage-locator/v1",
+            "backend": "sqlite",
+            "authority_path": authority_path.display().to_string(),
+            "configured_path": configured_path.display().to_string(),
+            "fastpath_active": fastpath_active,
+        });
+        if fastpath_active {
+            let shadow = self.config.data_dir.join(crate::fastpath::SHADOW_DIRNAME);
+            let shadow_path = std::fs::canonicalize(&shadow).unwrap_or(shadow);
+            locator["shadow_dir"] = Value::String(shadow_path.display().to_string());
+        }
+        locator
+    }
+
     pub fn metrics(&self) -> Value {
         let metrics = self.metrics.lock().expect("metrics");
         json!({
@@ -696,6 +730,7 @@ impl BackendCore {
             "turn_projection_cache": self.turn_projection_cache.stats(),
             "queries": {"queries": metrics.queries, "query_failures": metrics.query_failures},
             "writer": {
+                "submitted": metrics.commands + metrics.command_failures + metrics.cancelled_before_start,
                 "commands": metrics.commands,
                 "command_failures": metrics.command_failures,
                 "transaction_retries": metrics.transaction_retries,

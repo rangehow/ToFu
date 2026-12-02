@@ -280,17 +280,11 @@ def get_dispatch_status() -> dict:
 
 
 def _group_by_capability(slots_info):
-    """Group slot info by capability for easy overview."""
-    caps = defaultdict(list)
-    for s in slots_info:
-        for c in s.get('capabilities', []):
-            caps[c].append({
-                'slot': f"{s['key']}:{s['model']}",
-                'score': s['score'],
-                'available': s['available'],
-                'rpm_headroom_pct': s['rpm_headroom_pct'],
-            })
-    return dict(caps)
+    """Group slot info by capability via Rust."""
+    from lib.llm_dispatch import _rust_bridge as _bridge
+    return dict(_bridge.call('policy_group_by_capability', {
+        'slots_info': list(slots_info or ()),
+    }))
 
 
 def smart_chat(messages, *, model=None, max_tokens=4096, temperature=0,

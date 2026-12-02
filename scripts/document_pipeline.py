@@ -19,6 +19,16 @@ Usage:
   scripts/document_pipeline.py venue-freshness [edition …]
   scripts/document_pipeline.py venue-pin <archive URL> --sample <sample.tex>
                                    [--kit-dir D] [--suffix .sty] [--workdir DIR]
+  scripts/document_pipeline.py simulate-review <paper_dir_or_pdf> [--venue V]
+                                   [--models M1,M2] [--output DIR] [--endpoint URL] [--json]
+  scripts/document_pipeline.py from-research <research.json> --out <paper_dir>
+                                   [--venue acl] [--paper-type long] [--idea-index 0]
+                                   [--writer-model M] [--judge-model J]
+  scripts/document_pipeline.py generate-figures <paper_dir> [--summary PATH]
+                                   [--csv PATH ...] [--out DIR]
+  scripts/document_pipeline.py slides <paper_dir> [--lang en|zh] [--max-pages 10]
+                                   [--style academic] [--model M] [--workdir DIR]
+                                   [--endpoint URL]
 
 <doc_dir> holds ``document_brief.json`` (and ``dossier.json``; optional when
 revising an existing draft). ``--draft main.tex`` revises the LaTeX draft
@@ -305,6 +315,134 @@ def _run(args) -> int:
     return exit_status(record)
 
 
+def _simulate_review(args) -> int:
+    from lib.longform.documents.render import pdf_text
+    from lib.longform.documents.review import committee_review, format_committee_review_md
+    from lib.longform.documents.types import document_type
+
+    target = Path(args.target).resolve()
+    title = ''
+    venue = args.venue or ''
+    pdf_path: Path | None = None
+    text = ''
+    out_dir: Path
+
+    if target.is_file() and target.suffix.lower() == '.pdf':
+        pdf_path = target
+        text = pdf_text(pdf_path)
+        title = target.stem
+        out_dir = Path(args.output).resolve() if args.output else target.parent
+    elif target.is_dir():
+        delivered = target / 'delivered' if (target / 'delivered').is_dir() else target
+        manifest_path = delivered / 'manifest.json'
+        brief_path = target / 'document_brief.json'
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            title = str(manifest.get('title') or '')
+            if not venue:
+                venue = str((manifest.get('template') or {}).get('conference')
+                            or (manifest.get('template') or {}).get('edition') or '')
+            cand_pdf = delivered / str(manifest.get('pdf') or '')
+            if cand_pdf.is_file():
+                pdf_path = cand_pdf
+        if brief_path.is_file():
+            brief = json.loads(brief_path.read_text(encoding='utf-8'))
+            title = title or str(brief.get('title') or '')
+            venue = venue or str(brief.get('venue') or '')
+        if pdf_path is None:
+            for probe in (delivered.glob('*.pdf'),
+                          (target / '.pipeline' / 'build').glob('*.pdf')):
+                pdfs = sorted(probe)
+                if pdfs:
+                    pdf_path = pdfs[0]
+                    break
+        if pdf_path is not None:
+            text = pdf_text(pdf_path)
+        else:
+            revise_art = target / '.pipeline' / 'artifacts' / '08-revise.json'
+            if revise_art.is_file():
+                secs = json.loads(revise_art.read_text(encoding='utf-8')).get('sections') or {}
+                text = '\n\n'.join(f'### {k}\n{v}' for k, v in secs.items())
+        out_dir = Path(args.output).resolve() if args.output else delivered
+    else:
+        print(f'target not found: {target}', file=sys.stderr)
+        return 1
+
+    if not text.strip():
+        print(f'no readable paper text or PDF found under {target}', file=sys.stderr)
+        return 1
+
+    models = [m.strip() for m in str(args.models).split(',') if m.strip()]
+    if not models:
+        print('at least one judge model is required (--models)', file=sys.stderr)
+        return 1
+    _install_model_route({'endpoint': args.endpoint, 'name': models[0]})
+    report = committee_review(
+        title=title or target.name,
+        venue=venue or 'ACL',
+        text=text,
+        rubric=document_type('paper').rubric,
+        models=models,
+        pdf_path=pdf_path,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / 'simulated_pc_review.json').write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    md = format_committee_review_md(report)
+    (out_dir / 'simulated_pc_review.md').write_text(md, encoding='utf-8')
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(md)
+    return 0 if report.get('decision') in ('accept', 'borderline_accept') else 2
+
+
+def _from_research(args) -> int:
+    from lib.longform.documents.experiments import direction_from_research
+    payload = json.loads(Path(args.research_json).read_text(encoding='utf-8'))
+    out = direction_from_research(
+        payload,
+        args.out,
+        venue=args.venue,
+        venue_year=args.venue_year,
+        paper_type=args.paper_type,
+        idea_index=args.idea_index,
+        writer_model=args.writer_model or '',
+        judge_model=args.judge_model,
+        project_lead=args.project_lead,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _generate_figures(args) -> int:
+    from lib.longform.documents.render import generate_vector_figures
+    report = generate_vector_figures(
+        args.paper_dir,
+        summary_path=args.summary or None,
+        csv_paths=args.csv or None,
+        out_dir=args.out or None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    warnings = [w for fig in report['figures'] for w in fig.get('warnings') or []]
+    return 2 if warnings else 0
+
+
+def _slides(args) -> int:
+    from lib.longform.documents.render import export_paper_slides
+    _install_model_route({'endpoint': args.endpoint, 'name': args.model or 'gpt-5.5'})
+    summary = export_paper_slides(
+        args.paper_dir,
+        workdir=args.workdir or None,
+        lang=args.lang,
+        max_pages=args.max_pages,
+        style=args.style,
+        model=args.model or None,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if Path(summary['pptx']).is_file() else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(description=__doc__,
                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -350,6 +488,37 @@ def build_parser() -> argparse.ArgumentParser:
     pin.add_argument('--kit-dir', default='')
     pin.add_argument('--suffix', action='append')
     pin.add_argument('--workdir')
+    sim = sub.add_parser('simulate-review')
+    sim.add_argument('target', help='paper directory, delivered directory, or compiled PDF')
+    sim.add_argument('--venue', default='', help='target CCF-A conference (e.g. ACL 2026, NeurIPS 2026)')
+    sim.add_argument('--models', default='gpt-5.5,gpt-6.1-sol',
+                     help='comma-separated frontier judge models for the 3-reviewer PC + AC')
+    sim.add_argument('--output', default='', help='output directory for simulated_pc_review.{json,md}')
+    sim.add_argument('--endpoint', default='http://127.0.0.1:15000/v1/chat/completions')
+    sim.add_argument('--json', action='store_true')
+    fr = sub.add_parser('from-research')
+    fr.add_argument('research_json', help='JSON output from produce_research (survey + accepted ideas)')
+    fr.add_argument('--out', required=True, help='target paper directory to initialize')
+    fr.add_argument('--venue', default='arr')
+    fr.add_argument('--venue-year', type=int, default=None)
+    fr.add_argument('--paper-type', default='long')
+    fr.add_argument('--idea-index', type=int, default=0)
+    fr.add_argument('--writer-model', default='')
+    fr.add_argument('--judge-model', default='gpt-5.5')
+    fr.add_argument('--project-lead', default='research-lead')
+    gf = sub.add_parser('generate-figures')
+    gf.add_argument('paper_dir', help='paper directory containing results/summary.json and/or CSVs')
+    gf.add_argument('--summary', default='', help='explicit path to summary.json')
+    gf.add_argument('--csv', action='append', default=[], help='explicit CSV path(s) to plot')
+    gf.add_argument('--out', default='', help='output figure directory (default <paper_dir>/figures)')
+    sl = sub.add_parser('slides')
+    sl.add_argument('paper_dir', help='delivered paper directory')
+    sl.add_argument('--lang', default='en', choices=('en', 'zh'))
+    sl.add_argument('--max-pages', type=int, default=10)
+    sl.add_argument('--style', default='academic')
+    sl.add_argument('--model', default='')
+    sl.add_argument('--workdir', default='')
+    sl.add_argument('--endpoint', default='http://127.0.0.1:15000/v1/chat/completions')
     return parser
 
 
@@ -380,6 +549,14 @@ def main(argv=None) -> int:
             return _venue_freshness(args.editions)
         if args.command == 'venue-pin':
             return _venue_pin(args)
+        if args.command == 'simulate-review':
+            return _simulate_review(args)
+        if args.command == 'from-research':
+            return _from_research(args)
+        if args.command == 'generate-figures':
+            return _generate_figures(args)
+        if args.command == 'slides':
+            return _slides(args)
         return _run(args)
     except BrokenPipeError:
         # A consumer such as `head` closed the pipe; not a failure of the check.

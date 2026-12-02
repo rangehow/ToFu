@@ -34,12 +34,16 @@ def test_unknown_content_hashed_asset_404s_honestly(flask_client):
     response = flask_client.get('/static/vite/' + stale)
     assert response.status_code == 404
     assert not response.headers.get('Location')
+    assert response.headers.get('Cache-Control') == 'no-store'
+    assert 'javascript' not in response.headers.get('Content-Type', '').lower()
 
 
 def test_legacy_classic_bundle_path_no_longer_self_heals(flask_client):
     response = flask_client.get('/static/js/bundle-95e8203d.js')
     assert response.status_code == 404
     assert not response.headers.get('Location')
+    assert response.headers.get('Cache-Control') == 'no-store'
+    assert 'javascript' not in response.headers.get('Content-Type', '').lower()
 
 
 def test_manifest_is_never_cached_as_an_immutable_asset(flask_client):

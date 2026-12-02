@@ -86,3 +86,27 @@ def validate_remote_binding(agent_id, root, user_id=''):
         return None, (f'agent {agent_id!r} has no share root {root!r} '
                       f'(declared: {declared})')
     return {'agent_id': str(agent_id), 'root': str(root)}, None
+
+
+def parse_workspace_path(project_path):
+    """``workspace:<workspace_id>`` pseudo-path → ``workspace_id`` or None."""
+    text = str(project_path or '').strip()
+    if not text.startswith('workspace:'):
+        return None
+    workspace_id = text[len('workspace:'):].strip()
+    return workspace_id or None
+
+
+def distributed_workspace_binding(cfg):
+    """``cfg['distributed_workspace']`` (or ``workspace:<id>`` projectPath) → ``{'workspace_id'}`` or None."""
+    if not isinstance(cfg, dict):
+        return None
+    ws = cfg.get('distributed_workspace')
+    if isinstance(ws, dict) and ws.get('workspace_id'):
+        return {'workspace_id': str(ws['workspace_id'])}
+    if isinstance(ws, str) and ws.strip():
+        return {'workspace_id': ws.strip()}
+    parsed = parse_workspace_path(cfg.get('project_path') or cfg.get('projectPath'))
+    if parsed:
+        return {'workspace_id': parsed}
+    return None

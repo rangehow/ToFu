@@ -3,20 +3,20 @@
 mod cli_agent;
 #[cfg(target_os = "linux")]
 mod cli_agent_control;
-mod cli_agent_worker;
-#[cfg(target_os = "linux")]
-mod cli_model_control;
 #[cfg(target_os = "linux")]
 mod cli_agent_rounds;
+mod cli_agent_worker;
+#[cfg(target_os = "linux")]
+mod cli_approval;
 mod cli_http;
 #[cfg(target_os = "linux")]
-mod cli_token_counter;
+mod cli_model_control;
 #[cfg(target_os = "linux")]
 mod cli_terminal;
 #[cfg(target_os = "linux")]
 mod cli_text;
 #[cfg(target_os = "linux")]
-mod cli_approval;
+mod cli_token_counter;
 use tofu_runtime::executor::Executor;
 fn check_runtime() -> Result<(), Box<dyn std::error::Error>> {
     let capacity = tofu_runtime::capacity::probe_linux(

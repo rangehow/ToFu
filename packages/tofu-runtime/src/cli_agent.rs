@@ -53,20 +53,40 @@ pub(crate) async fn publish_request(
     publish_frame(runtime, bytes, cancelled, Some(control)).await
 }
 async fn publish_tool_request(
-    runtime: &tokio::runtime::Runtime, bytes: &[u8],
+    runtime: &tokio::runtime::Runtime,
+    bytes: &[u8],
     cancelled: impl std::future::Future<Output = ()>,
-    control: &crate::cli_agent_control::Exchange, id: &str,
+    control: &crate::cli_agent_control::Exchange,
+    id: &str,
 ) -> io::Result<()> {
-    publish_frame_mode(runtime, bytes, cancelled, Some(control), false,
-        std::future::pending(), Some(id)).await
+    publish_frame_mode(
+        runtime,
+        bytes,
+        cancelled,
+        Some(control),
+        false,
+        std::future::pending(),
+        Some(id),
+    )
+    .await
 }
 pub(crate) async fn publish_preparation(
-    runtime: &tokio::runtime::Runtime, bytes: &[u8],
+    runtime: &tokio::runtime::Runtime,
+    bytes: &[u8],
     cancelled: impl std::future::Future<Output = ()>,
     control: &crate::cli_agent_control::Exchange,
     session: &tofu_runtime::session::ExecutionSession,
 ) -> io::Result<()> {
-    publish_frame_mode(runtime, bytes, cancelled, Some(control), true, crate::cli_agent_rounds::deadline(session), None).await
+    publish_frame_mode(
+        runtime,
+        bytes,
+        cancelled,
+        Some(control),
+        true,
+        crate::cli_agent_rounds::deadline(session),
+        None,
+    )
+    .await
 }
 pub(crate) async fn publish_frame(
     runtime: &tokio::runtime::Runtime,
@@ -74,12 +94,23 @@ pub(crate) async fn publish_frame(
     cancelled: impl std::future::Future<Output = ()>,
     control: Option<&crate::cli_agent_control::Exchange>,
 ) -> io::Result<()> {
-    publish_frame_mode(runtime, bytes, cancelled, control, false, std::future::pending(), None).await
+    publish_frame_mode(
+        runtime,
+        bytes,
+        cancelled,
+        control,
+        false,
+        std::future::pending(),
+        None,
+    )
+    .await
 }
 async fn publish_frame_mode(
-    runtime: &tokio::runtime::Runtime, bytes: &[u8],
+    runtime: &tokio::runtime::Runtime,
+    bytes: &[u8],
     cancelled: impl std::future::Future<Output = ()>,
-    control: Option<&crate::cli_agent_control::Exchange>, allow_large: bool,
+    control: Option<&crate::cli_agent_control::Exchange>,
+    allow_large: bool,
     deadline: impl std::future::Future<Output = ()>,
     tool_id: Option<&str>,
 ) -> io::Result<()> {
@@ -87,7 +118,9 @@ async fn publish_frame_mode(
     // Callback execution/reply waits never hold this short publication lane.
     let _publication = if let Some(control) = control {
         Some(control.publication.lock().await)
-    } else { None };
+    } else {
+        None
+    };
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(1, stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -96,9 +129,11 @@ async fn publish_frame_mode(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let atomic = unsafe { libc::fpathconf(1, libc::_PC_PIPE_BUF) };
-    let mut frame = if let Some(scope) = control.and_then(|control|control.scope.as_ref()) {
+    let mut frame = if let Some(scope) = control.and_then(|control| control.scope.as_ref()) {
         scope.wrap(bytes)?
-    } else { bytes.to_vec() };
+    } else {
+        bytes.to_vec()
+    };
     frame.push(b'\n');
     if atomic <= 0 || (!allow_large && frame.len() > atomic as usize) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -132,23 +167,35 @@ async fn publish_frame_mode(
         };
         match ready.try_io(|fd| {
             let write = || {
-                let n=unsafe {libc::write(fd.get_ref().as_raw_fd(),frame[offset..].as_ptr().cast(),frame.len()-offset)};
-                if n<0 {Err(io::Error::last_os_error())}
-                else if n==0 || (!allow_large && n as usize != frame.len()) {Err(io::ErrorKind::WriteZero.into())}
-                else {Ok(n as usize)}
+                let n = unsafe {
+                    libc::write(
+                        fd.get_ref().as_raw_fd(),
+                        frame[offset..].as_ptr().cast(),
+                        frame.len() - offset,
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else if n == 0 || (!allow_large && n as usize != frame.len()) {
+                    Err(io::ErrorKind::WriteZero.into())
+                } else {
+                    Ok(n as usize)
+                }
             };
             if let Some(control) = control {
-                control.write_request(tool_id, frame.len()-offset, write)
-            } else { write() }
+                control.write_request(tool_id, frame.len() - offset, write)
+            } else {
+                write()
+            }
         }) {
             Ok(Ok(n)) => {
                 offset += n;
-                if offset==frame.len() {
+                if offset == frame.len() {
                     return Ok(());
                 }
-            },
-            Ok(Err(error))=>return Err(error),
-            Err(_)=>{},
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {}
         }
     }
 }
@@ -172,11 +219,23 @@ impl Input {
         }
         let stdin = Stdin(flags);
         let fd = tokio::io::unix::AsyncFd::new(stdin)?;
-        Ok(Self { fd, bytes: vec![], scan_offset: 0, scope: None, scope_failed: false })
+        Ok(Self {
+            fd,
+            bytes: vec![],
+            scan_offset: 0,
+            scope: None,
+            scope_failed: false,
+        })
     }
-    pub(crate) fn is_empty(&self) -> bool { self.bytes.is_empty() }
-    pub(crate) fn set_scope(&mut self, scope: Arc<crate::cli_agent_worker::Scope>) { self.scope = Some(scope); }
-    pub(crate) fn scope(&self) -> Option<Arc<crate::cli_agent_worker::Scope>> { self.scope.clone() }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+    pub(crate) fn set_scope(&mut self, scope: Arc<crate::cli_agent_worker::Scope>) {
+        self.scope = Some(scope);
+    }
+    pub(crate) fn scope(&self) -> Option<Arc<crate::cli_agent_worker::Scope>> {
+        self.scope.clone()
+    }
     pub(crate) fn tail(self) -> Vec<u8> {
         let Self { fd, bytes, .. } = self;
         drop(fd);
@@ -188,11 +247,17 @@ impl Input {
         Ok(input)
     }
     pub(crate) async fn frame(&mut self, limit: usize) -> io::Result<Value> {
-        if self.scope_failed { return Err(io::ErrorKind::InvalidData.into()); }
+        if self.scope_failed {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let frame_limit = limit;
         let limit = if let Some(scope) = &self.scope {
-            limit.checked_add(scope.control_overhead()?).ok_or(io::ErrorKind::InvalidData)?
-        } else { limit };
+            limit
+                .checked_add(scope.control_overhead()?)
+                .ok_or(io::ErrorKind::InvalidData)?
+        } else {
+            limit
+        };
         loop {
             if let Some(offset) = memchr::memchr(b'\n', &self.bytes[self.scan_offset..]) {
                 let end = self.scan_offset + offset;
@@ -204,10 +269,14 @@ impl Input {
                 self.bytes.drain(..=end);
                 self.scan_offset = 0;
                 return if let Some(scope) = &self.scope {
-                    let result = scope.unwrap(value,frame_limit);
-                    if result.is_err() { self.scope_failed = true; }
+                    let result = scope.unwrap(value, frame_limit);
+                    if result.is_err() {
+                        self.scope_failed = true;
+                    }
                     result
-                } else { Ok(value) };
+                } else {
+                    Ok(value)
+                };
             }
             self.scan_offset = self.bytes.len();
             if self.bytes.len() > limit {
@@ -236,7 +305,10 @@ impl Input {
         }
     }
 }
-struct HostPolicy { owner: u64, writes: bool }
+struct HostPolicy {
+    owner: u64,
+    writes: bool,
+}
 impl Authorization for HostPolicy {
     fn requires_receipt(&self, _: &str, p: Permission, _: &Value, _: Option<&Value>) -> bool {
         p != Permission::Read
@@ -265,9 +337,15 @@ impl Handler for ClientTool {
             .map_err(|_| fail())?;
         let mut request = json!({"version":self.version,"type":"tool_request","request_id":format!("{}-{sequence}",self.task_id),"owner_user_id":context.owner,"task_id":self.task_id,"name":self.name,"arguments":arguments});
         request["model_round"] = context.model_round.ok_or_else(fail)?.into();
-        if let Some(id) = context.model_call_id { request["model_call_id"] = id.into(); }
-        if let Some(id) = context.approved_call_id { request["call_id"] = id.into(); }
-        if let Some(caller) = context.caller { request["caller"] = caller.clone(); }
+        if let Some(id) = context.model_call_id {
+            request["model_call_id"] = id.into();
+        }
+        if let Some(id) = context.approved_call_id {
+            request["call_id"] = id.into();
+        }
+        if let Some(caller) = context.caller {
+            request["caller"] = caller.clone();
+        }
         self.schemas
             .validate(context.owner, "tool_request", request.clone())
             .map_err(|_| fail())?;
@@ -291,9 +369,11 @@ impl Handler for ClientTool {
         let response = if self.joined_host || context.approved_call_id.is_some() {
             self.runtime.block_on(exchange.response())?
         } else {
-            self.runtime.block_on(async {tokio::select!{biased;
-                _=context.runtime.cancelled()=>Err(fail()),value=exchange.response()=>value
-            }})?
+            self.runtime.block_on(async {
+                tokio::select! {biased;
+                    _=context.runtime.cancelled()=>Err(fail()),value=exchange.response()=>value
+                }
+            })?
         };
         let response = self
             .schemas
@@ -308,15 +388,21 @@ impl Handler for ClientTool {
         Ok(response["content"].clone())
     }
 }
-struct Text { multimodal: bool }
+struct Text {
+    multimodal: bool,
+}
 impl Feedback for Text {
-    fn model_content(&self,result:Result<Value,ToolFailure>,limit:usize)->Result<Value,Value>{
+    fn model_content(
+        &self,
+        result: Result<Value, ToolFailure>,
+        limit: usize,
+    ) -> Result<Value, Value> {
         match result {
-            Ok(value @ Value::Array(_)) if self.multimodal=>{
+            Ok(value @ Value::Array(_)) if self.multimodal => {
                 tofu_runtime::model_content::validate(&value).map_err(|_|json!({"kind":"native_tool_model_content","message":"native tool content refused"}))?;
                 Ok(value)
             }
-            other=>self.content(other,limit).map(Value::String),
+            other => self.content(other, limit).map(Value::String),
         }
     }
     fn content(&self, result: Result<Value, ToolFailure>, _: usize) -> Result<String, Value> {
@@ -324,7 +410,9 @@ impl Feedback for Text {
             Ok(Value::String(text)) => Ok(text),
             Err(ToolFailure::Admission(_)) => Ok("Tool call refused by native admission".into()),
             Err(ToolFailure::Dispatch(DispatchError::Failed(reason))) => Err(reason),
-            Err(ToolFailure::ApprovalDenied(_)) => Ok("Tool call denied by owner approval policy".into()),
+            Err(ToolFailure::ApprovalDenied(_)) => {
+                Ok("Tool call denied by owner approval policy".into())
+            }
             _ => Err(
                 json!({"kind":"native_client_tool_failure","message":"native client tool failed"}),
             ),
@@ -347,8 +435,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = runtime.block_on(input.frame(limit))?;
     run_configuration(runtime, input, config, None).map(|_| ())
 }
-pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: Input,
-    config: Value, encoders: Option<&crate::cli_agent_worker::Encoders>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub(crate) fn run_configuration(
+    runtime: Arc<tokio::runtime::Runtime>,
+    input: Input,
+    config: Value,
+    encoders: Option<&crate::cli_agent_worker::Encoders>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let worker_scope = input.scope();
     let policy = crate::cli_http::policy(&config)?;
     if policy.connections == 0 {
@@ -381,7 +473,9 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
         return Err("invalid proxy".into());
     }
     let tools = config["tools"].as_object().ok_or("missing tool catalog")?;
-    if tools.values().any(|tool| tool["permission"] != "read") && config.get("approval_control").is_none() {
+    if tools.values().any(|tool| tool["permission"] != "read")
+        && config.get("approval_control").is_none()
+    {
         return Err("native non-read tools require explicit host approval control".into());
     }
     let catalog =
@@ -394,65 +488,122 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
         return Err("tools derive from compiled catalog".into());
     }
     let prepared_tools = if config["wire_tool_preparation"] == true {
-        if config["round_preparation"] != true || config["round_control"] != true || config.get("wire_tools").is_some() {
+        if config["round_preparation"] != true
+            || config["round_control"] != true
+            || config.get("wire_tools").is_some()
+        {
             return Err("prepared tools require exclusive round preparation".into());
         }
-        Some(Arc::new(tofu_runtime::prepared_tool_wire::PreparedToolWire::new(template.clone(),tools.clone())?))
-    } else { None };
-    let parallel_names = config.get("parallel_tool_names").and_then(Value::as_array)
-        .map(|names| names.iter().map(|name|name.as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>())
+        Some(Arc::new(
+            tofu_runtime::prepared_tool_wire::PreparedToolWire::new(
+                template.clone(),
+                tools.clone(),
+            )?,
+        ))
+    } else {
+        None
+    };
+    let parallel_names = config
+        .get("parallel_tool_names")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        })
         .unwrap_or_default();
-    if config.get("parallel_tool_names").and_then(Value::as_array).is_some_and(|names| names.len() != parallel_names.len())
-        || parallel_names.iter().any(|name| tools.get(name).is_none_or(|tool|tool["permission"] != "read")) {
+    if config
+        .get("parallel_tool_names")
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.len() != parallel_names.len())
+        || parallel_names.iter().any(|name| {
+            tools
+                .get(name)
+                .is_none_or(|tool| tool["permission"] != "read")
+        })
+    {
         return Err("parallel tools must belong to the admitted read catalog".into());
     }
     let concurrent_tools = config["concurrent_tool_dispatch"] == true;
-    if concurrent_tools && (config.get("parallel_tool_names").is_some()
-        || config["round_control"] != true || config["tool_sibling_control"] != true) {
+    if concurrent_tools
+        && (config.get("parallel_tool_names").is_some()
+            || config["round_control"] != true
+            || config["tool_sibling_control"] != true)
+    {
         return Err("concurrent tools require host call order on round settlement".into());
     }
-    let model_tools = if prepared_tools.is_some() {Vec::new()} else {tofu_runtime::model_tool_wire::project(tools, config.get("wire_tools"))?};
-    template.insert("tools".into(),Value::Array(model_tools));
+    let model_tools = if prepared_tools.is_some() {
+        Vec::new()
+    } else {
+        tofu_runtime::model_tool_wire::project(tools, config.get("wire_tools"))?
+    };
+    template.insert("tools".into(), Value::Array(model_tools));
     let messages = config["messages"]
         .as_array()
         .ok_or("missing messages")?
         .clone();
-    if config["checkpoint_control"] == true && config["model_control"]["pricing"] == true && config["checkpoint_fee_projection"] != true {
+    if config["checkpoint_control"] == true
+        && config["model_control"]["pricing"] == true
+        && config["checkpoint_fee_projection"] != true
+    {
         return Err("priced checkpoint requires explicit fee projection".into());
     }
-    if config["checkpoint_fee_projection"] == true && (config["checkpoint_control"] != true
-        || config["checkpoint_shared_account"] != true || config["model_control"]["pricing"] != true) {
+    if config["checkpoint_fee_projection"] == true
+        && (config["checkpoint_control"] != true
+            || config["checkpoint_shared_account"] != true
+            || config["model_control"]["pricing"] != true)
+    {
         return Err("fee checkpoint requires priced shared checkpoint composition".into());
     }
-    if config["checkpoint_fee_executor_origins"] == true && config["checkpoint_fee_projection"] != true {
+    if config["checkpoint_fee_executor_origins"] == true
+        && config["checkpoint_fee_projection"] != true
+    {
         return Err("fee executor origins require fee checkpoint composition".into());
     }
-    if config["checkpoint_tree_usage"] == true && (config["checkpoint_shared_account"] != true
-        || config["checkpoint_control"] != true) {
+    if config["checkpoint_tree_usage"] == true
+        && (config["checkpoint_shared_account"] != true || config["checkpoint_control"] != true)
+    {
         return Err("tree usage requires shared checkpoint composition".into());
     }
-    if config["checkpoint_actor_account"] == true && (config["checkpoint_shared_account"] != true
-        || config["checkpoint_control"] != true || config["checkpoint_tree_usage"] == true) {
+    if config["checkpoint_actor_account"] == true
+        && (config["checkpoint_shared_account"] != true
+            || config["checkpoint_control"] != true
+            || config["checkpoint_tree_usage"] == true)
+    {
         return Err("actor checkpoint requires exclusive shared-account scope".into());
     }
-    if config["checkpoint_fee_payer_origins"] == true && (config["checkpoint_actor_account"] != true
-        || config["checkpoint_fee_projection"] != true) {
+    if config["checkpoint_fee_payer_origins"] == true
+        && (config["checkpoint_actor_account"] != true
+            || config["checkpoint_fee_projection"] != true)
+    {
         return Err("fee payer origins require priced actor checkpoint composition".into());
     }
-    if config["checkpoint_actor_account"] == true && config["checkpoint_fee_projection"] == true
-        && config["checkpoint_fee_payer_origins"] != true {
+    if config["checkpoint_actor_account"] == true
+        && config["checkpoint_fee_projection"] == true
+        && config["checkpoint_fee_payer_origins"] != true
+    {
         return Err("priced actor checkpoints require original payer support".into());
     }
-    if config["checkpoint_child_routes"] == true && (config["checkpoint_tree_usage"] != true
-        || config["checkpoint_fee_projection"] != true) {
+    if config["checkpoint_child_routes"] == true
+        && (config["checkpoint_tree_usage"] != true || config["checkpoint_fee_projection"] != true)
+    {
         return Err("child routes require priced tree checkpoint composition".into());
     }
     let frame_bytes = size(&config, "tool_frame_bytes")?;
     let preparation_bytes = if config["round_preparation"] == true {
-        if config["round_control"] != true { return Err("round preparation requires round control".into()); }
+        if config["round_control"] != true {
+            return Err("round preparation requires round control".into());
+        }
         size(&config, "round_preparation_bytes")?
-    } else { frame_bytes };
-    let checkpoint_bytes = if config["checkpoint_control"]==true {size(&config,"checkpoint_frame_bytes")?}else{frame_bytes};
+    } else {
+        frame_bytes
+    };
+    let checkpoint_bytes = if config["checkpoint_control"] == true {
+        size(&config, "checkpoint_frame_bytes")?
+    } else {
+        frame_bytes
+    };
     if frame_bytes == 0 {
         return Err("invalid tool frame limit".into());
     }
@@ -487,42 +638,80 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
     )
     .map_err(|_| "invalid provider composition")?
     .with_chat_text_parts(config["chat_preserve_text_parts"].as_bool().unwrap_or(true));
-    let provider = if let Some(state)=&prepared_tools {
-        provider.with_prepared_tools(state.clone(),tools.keys().cloned().collect())
-    } else {provider};
+    let provider = if let Some(state) = &prepared_tools {
+        provider.with_prepared_tools(state.clone(), tools.keys().cloned().collect())
+    } else {
+        provider
+    };
     if config.get("responses_profile").is_some() && config["provider_protocol"] != "responses" {
         return Err("Responses profile requires Responses protocol".into());
     }
     let provider = if config["provider_protocol"] == "anthropic" {
-        provider.with_anthropic(tofu_runtime::anthropic::Budget {
-            blocks: tofu_runtime::execution_contract::ANTHROPIC_MAX_BLOCK_INDEX + 1,
-            retained_bytes: size(&config, "output_bytes")?,
-        }).map_err(|_|"invalid Anthropic provider composition")?
+        provider
+            .with_anthropic(tofu_runtime::anthropic::Budget {
+                blocks: tofu_runtime::execution_contract::ANTHROPIC_MAX_BLOCK_INDEX + 1,
+                retained_bytes: size(&config, "output_bytes")?,
+            })
+            .map_err(|_| "invalid Anthropic provider composition")?
     } else if config["provider_protocol"] == "responses" {
-        provider.with_responses_profile(tofu_runtime::responses::Budget {
-            items: tofu_runtime::execution_contract::RESPONSES_MAX_OUTPUT_INDEX + 1,
-            retained_bytes: size(&config, "output_bytes")?,
-        }, config["responses_reasoning_replay"].as_bool().unwrap_or(false),
-        tofu_runtime::responses_request::Profile::parse(config["responses_profile"].as_str().unwrap_or("compatible"))?)
-        .map_err(|_|"invalid Responses provider composition")?
-    } else { provider };
+        provider
+            .with_responses_profile(
+                tofu_runtime::responses::Budget {
+                    items: tofu_runtime::execution_contract::RESPONSES_MAX_OUTPUT_INDEX + 1,
+                    retained_bytes: size(&config, "output_bytes")?,
+                },
+                config["responses_reasoning_replay"]
+                    .as_bool()
+                    .unwrap_or(false),
+                tofu_runtime::responses_request::Profile::parse(
+                    config["responses_profile"].as_str().unwrap_or("compatible"),
+                )?,
+            )
+            .map_err(|_| "invalid Responses provider composition")?
+    } else {
+        provider
+    };
     let external_model = config.get("model_control").is_some();
-    if external_model != config.get("model_counter").is_some() || (external_model && (config.get("token_admission").is_some() || (config["checkpoint_control"] == true && config["checkpoint_shared_account"] != true))) {
-        return Err("model control requires one counter/authority and explicit external recovery".into());
+    if external_model != config.get("model_counter").is_some()
+        || (external_model
+            && (config.get("token_admission").is_some()
+                || (config["checkpoint_control"] == true
+                    && config["checkpoint_shared_account"] != true)))
+    {
+        return Err(
+            "model control requires one counter/authority and explicit external recovery".into(),
+        );
     }
-    if external_model { schemas.validate_protocol(owner,"model_control",config["model_control"].clone()).map_err(|_|"invalid model control")?; }
+    if external_model {
+        schemas
+            .validate_protocol(owner, "model_control", config["model_control"].clone())
+            .map_err(|_| "invalid model control")?;
+    }
     if config["model_control"]["pricing"] == true && config["round_control"] != true {
         return Err("native pricing requires round settlement delivery".into());
     }
-    if config["checkpoint_shared_account"] == true && (!external_model || config["checkpoint_control"] != true) {
+    if config["checkpoint_shared_account"] == true
+        && (!external_model || config["checkpoint_control"] != true)
+    {
         return Err("shared checkpoint requires host account and checkpoint control".into());
     }
     let mut external_counter = None;
-    let mut checkpoint_account=None;
-    let mut checkpoint_account_policy=None;
-    let provider = if let Some(profile) = config.get("token_admission").or_else(|| config.get("model_counter")) {
+    let mut checkpoint_account = None;
+    let mut checkpoint_account_policy = None;
+    let provider = if let Some(profile) = config
+        .get("token_admission")
+        .or_else(|| config.get("model_counter"))
+    {
         schemas
-            .validate(owner, if external_model {"model_counter"} else {"token_admission"}, profile.clone())
+            .validate(
+                owner,
+                if external_model {
+                    "model_counter"
+                } else {
+                    "token_admission"
+                },
+                profile.clone(),
+            )
             .map_err(|_| "invalid token admission")?;
         let encoding = match profile["encoding"].as_str() {
             Some("cl100k_base") => tofu_runtime::token_ingress::Encoding::Cl100k,
@@ -547,7 +736,10 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
                 .as_str()
                 .ok_or("missing model")?
                 .into(),
-            encoders.map_or_else(|| tofu_runtime::token_ingress::Encoder::new(encoding), |encoders|encoders.get(encoding)),
+            encoders.map_or_else(
+                || tofu_runtime::token_ingress::Encoder::new(encoding),
+                |encoders| encoders.get(encoding),
+            ),
             tofu_runtime::token_ingress::Bounds {
                 input_bytes: size(profile, "input_bytes")?,
                 text_bytes: size(profile, "text_bytes")?,
@@ -556,51 +748,68 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
             },
         )
         .map_err(|_| "invalid token bounds")?;
-        let counter: Arc<dyn tofu_runtime::agent_http::InputCounter> = Arc::new(crate::cli_token_counter::Worker {
-            counter, runtime:runtime.clone(), stack_bytes:size(profile,"worker_stack_bytes")?,
-        });
+        let counter: Arc<dyn tofu_runtime::agent_http::InputCounter> =
+            Arc::new(crate::cli_token_counter::Worker {
+                counter,
+                runtime: runtime.clone(),
+                stack_bytes: size(profile, "worker_stack_bytes")?,
+            });
         if external_model {
             external_counter = Some((counter, output));
             CliProvider::Raw(provider)
         } else {
-        let account = tofu_runtime::model_account::Account::new(
-            owner,
-            task_id.into(),
-            cap,
-            tofu_runtime::model_account::Bounds {
-                actors: size(profile, "actor_records")?,
-                attempts: size(profile, "attempt_records")?,
-                identity_bytes: size(profile, "identity_bytes")?,
-            },
-            None,
-        )
-        .map_err(|_| "invalid native account")?;
-        checkpoint_account=Some(account.clone());
-        checkpoint_account_policy=Some(json!({"encoding":profile["encoding"],"output_field":profile["output_field"],"total_tokens":cap}));
-            CliProvider::Counted(provider.with_account(account,owner,task_id.into(),counter,output)
-                .map_err(|_| "invalid counted provider")?)
+            let account = tofu_runtime::model_account::Account::new(
+                owner,
+                task_id.into(),
+                cap,
+                tofu_runtime::model_account::Bounds {
+                    actors: size(profile, "actor_records")?,
+                    attempts: size(profile, "attempt_records")?,
+                    identity_bytes: size(profile, "identity_bytes")?,
+                },
+                None,
+            )
+            .map_err(|_| "invalid native account")?;
+            checkpoint_account = Some(account.clone());
+            checkpoint_account_policy = Some(
+                json!({"encoding":profile["encoding"],"output_field":profile["output_field"],"total_tokens":cap}),
+            );
+            CliProvider::Counted(
+                provider
+                    .with_account(account, owner, task_id.into(), counter, output)
+                    .map_err(|_| "invalid counted provider")?,
+            )
         }
-    } else { CliProvider::Raw(provider) };
+    } else {
+        CliProvider::Raw(provider)
+    };
     let sessions = Sessions::new();
     let relative = if config["deadline_ms"].is_null() {
         None
     } else {
         Some(duration(&config, "deadline_ms")?)
     };
-    let deadline_unix_ms = config.get("deadline_unix_ms").map(|value|
-        value.as_u64().ok_or("invalid absolute deadline")
-    ).transpose()?;
+    let deadline_unix_ms = config
+        .get("deadline_unix_ms")
+        .map(|value| value.as_u64().ok_or("invalid absolute deadline"))
+        .transpose()?;
     let session = if let Some(deadline) = deadline_unix_ms {
         let observed = std::time::Instant::now();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "absolute deadline clock unavailable")?;
         let remaining = std::time::Duration::from_millis(deadline).saturating_sub(now);
         let remaining = relative.map_or(remaining, |limit| remaining.min(limit));
         sessions.start_observed(task_id, "native_agent", owner, "", remaining, observed)
     } else {
         sessions.start(task_id, "native_agent", owner, "", relative)
-    }.map_err(|_| "invalid session")?;
-    if config["cancel_requested"] == true { session.request_cancel("client_cancel").map_err(|_| "initial cancellation refused")?; }
+    }
+    .map_err(|_| "invalid session")?;
+    if config["cancel_requested"] == true {
+        session
+            .request_cancel("client_cancel")
+            .map_err(|_| "initial cancellation refused")?;
+    }
     let (control, reader) = crate::cli_agent_control::start(
         runtime.clone(),
         input,
@@ -654,20 +863,51 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
     )
     .map_err(|_| "invalid tool registry")?;
     let provider = if config.get("text_progress") == Some(&Value::Bool(true)) {
-        provider.with_text_observer(Arc::new(crate::cli_text::Text::new(
-            runtime.clone(), session.clone(), owner, task_id.into(), version.clone(), frame_bytes,control.clone(),
-        ).map_err(|_| "invalid text progress budget")?))
-    } else { provider };
-    let provider = if let Some((counter,output)) = external_counter {
-        let CliProvider::Raw(provider) = provider else { return Err("invalid model source".into()); };
+        provider.with_text_observer(Arc::new(
+            crate::cli_text::Text::new(
+                runtime.clone(),
+                session.clone(),
+                owner,
+                task_id.into(),
+                version.clone(),
+                frame_bytes,
+                control.clone(),
+            )
+            .map_err(|_| "invalid text progress budget")?,
+        ))
+    } else {
+        provider
+    };
+    let provider = if let Some((counter, output)) = external_counter {
+        let CliProvider::Raw(provider) = provider else {
+            return Err("invalid model source".into());
+        };
         let port = Arc::new(crate::cli_model_control::Port {
-            runtime:runtime.clone(),control:control.clone(),schemas:schemas.clone(),owner,
-            task:task_id.into(),version:version.clone(),frame_bytes,
-            ack:crate::cli_http::nullable_duration(&config["model_control"],"ack_ms")?,pricing:config["model_control"]["pricing"]==true,ordinal:std::sync::atomic::AtomicU64::new(0),
+            runtime: runtime.clone(),
+            control: control.clone(),
+            schemas: schemas.clone(),
+            owner,
+            task: task_id.into(),
+            version: version.clone(),
+            frame_bytes,
+            ack: crate::cli_http::nullable_duration(&config["model_control"], "ack_ms")?,
+            pricing: config["model_control"]["pricing"] == true,
+            ordinal: std::sync::atomic::AtomicU64::new(0),
         });
-        CliProvider::Counted(provider.with_model_admission(Arc::new(crate::cli_model_control::Authority(port)),owner,task_id.into(),counter,output)
-            .map_err(|_|"invalid host model authority")?)
-    } else {provider};
+        CliProvider::Counted(
+            provider
+                .with_model_admission(
+                    Arc::new(crate::cli_model_control::Authority(port)),
+                    owner,
+                    task_id.into(),
+                    counter,
+                    output,
+                )
+                .map_err(|_| "invalid host model authority")?,
+        )
+    } else {
+        provider
+    };
     let provider = crate::cli_agent_control::ControlledProvider {
         inner: provider,
         control: control.clone(),
@@ -676,10 +916,14 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
     let task_session = session.clone();
     let checkpoint_suspended = if config["checkpoint_terminal_fence"] == true {
         if config["checkpoint_control"] != true || config.get("terminal_persistence").is_none() {
-            return Err("checkpoint terminal fence requires checkpoint and persistence policies".into());
+            return Err(
+                "checkpoint terminal fence requires checkpoint and persistence policies".into(),
+            );
         }
         Some(Arc::new(std::sync::atomic::AtomicBool::new(false)))
-    } else { None };
+    } else {
+        None
+    };
     let persistence = if let Some(profile) = config.get("terminal_persistence") {
         schemas
             .validate_protocol(owner, "terminal_persistence", profile.clone())
@@ -725,14 +969,36 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
         return Err("round preparation requires round control".into());
     }
     let progress_limits = if config["progress_control"] == true {
-        if config["round_control"] != true { return Err("progress requires round control".into()); }
-        let read=|key:&str|->Result<usize,Box<dyn std::error::Error>> {Ok(usize::try_from(config[key].as_u64().ok_or("invalid progress limit")?)?)};
-        let limits=tofu_runtime::progress::Limits {no_progress_rounds:read("no_progress_rounds")?,nonretryable_failure_rounds:read("nonretryable_failure_rounds")?};
-        if limits.no_progress_rounds==0 && limits.nonretryable_failure_rounds==0 {return Err("progress requires an enabled breaker".into());}
+        if config["round_control"] != true {
+            return Err("progress requires round control".into());
+        }
+        let read = |key: &str| -> Result<usize, Box<dyn std::error::Error>> {
+            Ok(usize::try_from(
+                config[key].as_u64().ok_or("invalid progress limit")?,
+            )?)
+        };
+        let limits = tofu_runtime::progress::Limits {
+            no_progress_rounds: read("no_progress_rounds")?,
+            nonretryable_failure_rounds: read("nonretryable_failure_rounds")?,
+        };
+        if limits.no_progress_rounds == 0 && limits.nonretryable_failure_rounds == 0 {
+            return Err("progress requires an enabled breaker".into());
+        }
         limits
-    } else {tofu_runtime::progress::Limits::default()};
-    if config["checkpoint_control"]==true && (config["round_control"]!=true || config["checkpoint_binding"].as_str().is_none_or(|v|v.is_empty())) {return Err("checkpoint composition requires round policy and binding".into());}
-    if config["checkpoint_pending_tools"]==true && config["checkpoint_control"]!=true {return Err("pending tools require checkpoint composition".into());}
+    } else {
+        tofu_runtime::progress::Limits::default()
+    };
+    if config["checkpoint_control"] == true
+        && (config["round_control"] != true
+            || config["checkpoint_binding"]
+                .as_str()
+                .is_none_or(|v| v.is_empty()))
+    {
+        return Err("checkpoint composition requires round policy and binding".into());
+    }
+    if config["checkpoint_pending_tools"] == true && config["checkpoint_control"] != true {
+        return Err("pending tools require checkpoint composition".into());
+    }
     let rounds = crate::cli_agent_rounds::Rounds {
         session: task_session.clone(),
         runtime: runtime.clone(),
@@ -761,55 +1027,101 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
         preparation_deadline: (config["round_preparation"] == true || config["progress_control"] == true || config["checkpoint_control"]==true).then(||Arc::new(std::sync::OnceLock::new())),
     };
     let approvals = if let Some(profile) = config.get("approval_control") {
-        schemas.validate(owner,"approval_control",profile.clone()).map_err(|_|"invalid approval profile")?;
-        Some(crate::cli_approval::Approvals::new(
-            runtime.clone(),control.clone(),schemas.clone(),task_session.clone(),
-            owner,task_id.into(),epoch.into(),version.clone(),frame_bytes,
-            size(profile,"receipts")?,size(profile,"identity_bytes")?,
-        ).map_err(|_|"invalid approval composition")?)
-    } else {None};
-    let authorization = HostPolicy { owner, writes: approvals.is_some() };
+        schemas
+            .validate(owner, "approval_control", profile.clone())
+            .map_err(|_| "invalid approval profile")?;
+        Some(
+            crate::cli_approval::Approvals::new(
+                runtime.clone(),
+                control.clone(),
+                schemas.clone(),
+                task_session.clone(),
+                owner,
+                task_id.into(),
+                epoch.into(),
+                version.clone(),
+                frame_bytes,
+                size(profile, "receipts")?,
+                size(profile, "identity_bytes")?,
+            )
+            .map_err(|_| "invalid approval composition")?,
+        )
+    } else {
+        None
+    };
+    let authorization = HostPolicy {
+        owner,
+        writes: approvals.is_some(),
+    };
     let scheduler_budget = tofu_runtime::tool_scheduler::Budget {
-        workers: runtime.metrics().num_workers(), inflight_calls: 0, inflight_bytes: 0,
+        workers: runtime.metrics().num_workers(),
+        inflight_calls: 0,
+        inflight_bytes: 0,
     };
     let scheduling = if concurrent_tools {
-        Some(tofu_runtime::tool_scheduler::Scheduler::concurrent(scheduler_budget)
-            .map_err(|_|"invalid native tool scheduler")?)
-    } else if parallel_names.is_empty() { None } else {
-        Some(tofu_runtime::tool_scheduler::Scheduler::new(scheduler_budget, parallel_names)
-            .map_err(|_|"invalid native tool scheduler")?)
+        Some(
+            tofu_runtime::tool_scheduler::Scheduler::concurrent(scheduler_budget)
+                .map_err(|_| "invalid native tool scheduler")?,
+        )
+    } else if parallel_names.is_empty() {
+        None
+    } else {
+        Some(
+            tofu_runtime::tool_scheduler::Scheduler::new(scheduler_budget, parallel_names)
+                .map_err(|_| "invalid native tool scheduler")?,
+        )
     };
     let agent = Agent {
         provider: &provider,
         catalog: &catalog,
         handlers: &handlers,
         authorization: &authorization,
-        feedback: &Text {multimodal:config["tool_feedback"]=="multimodal"},
+        feedback: &Text {
+            multimodal: config["tool_feedback"] == "multimodal",
+        },
         sessions: &sessions,
         epoch,
         budget: tofu_runtime::agent::Budget {
-            rounds: if config["rounds"].is_null() {None} else {Some(size(&config, "rounds")?)},
+            rounds: if config["rounds"].is_null() {
+                None
+            } else {
+                Some(size(&config, "rounds")?)
+            },
             tool_calls: match config.get("total_tool_calls") {
                 None => Some(size(&config, "tool_calls")?),
                 Some(Value::Null) => None,
-                Some(value) => Some(usize::try_from(value.as_u64().ok_or("invalid total tool limit")?)?),
+                Some(value) => Some(usize::try_from(
+                    value.as_u64().ok_or("invalid total tool limit")?,
+                )?),
             },
             retained_bytes: size(&config, "retained_bytes")?,
             feedback_bytes: size(&config, "feedback_bytes")?,
         },
-        approvals: approvals.as_ref().map(|p|p as &dyn tofu_runtime::agent::Approvals),
+        approvals: approvals
+            .as_ref()
+            .map(|p| p as &dyn tofu_runtime::agent::Approvals),
         round_admission: if config["round_control"] == true {
             Some(&rounds)
         } else {
             None
         },
-        checkpoints: if config["checkpoint_control"]==true {Some(&rounds)}else{None},
-        progress: if config["progress_control"] == true {Some(&rounds)} else {None},
+        checkpoints: if config["checkpoint_control"] == true {
+            Some(&rounds)
+        } else {
+            None
+        },
+        progress: if config["progress_control"] == true {
+            Some(&rounds)
+        } else {
+            None
+        },
         scheduling: scheduling.as_ref(),
     };
     let mut finished = if config["retain_execution_history"] == true {
         agent.run_retained(&task, owner, task_id, messages)
-    } else {agent.run(&task, owner, task_id, messages)};
+    } else {
+        agent.run(&task, owner, task_id, messages)
+    };
     while matches!(
         finished,
         Err(tofu_runtime::task::TaskError::PersistencePending)
@@ -829,29 +1141,48 @@ pub(crate) fn run_configuration(runtime: Arc<tokio::runtime::Runtime>, input: In
     }
     {
         let reference = if config["terminal_persistence"]["completion_reference"] == true {
-            let persistence = persistence.as_ref().ok_or("terminal reference requires persistence")?;
+            let persistence = persistence
+                .as_ref()
+                .ok_or("terminal reference requires persistence")?;
             let value = json!({"version":version,"type":"terminal_committed",
                 "request_id":persistence.operation,"owner_user_id":owner,"task_id":task_id,
                 "attempt":persistence.ordinal.load(std::sync::atomic::Ordering::SeqCst),
                 "status":candidate.status.as_str()});
-            schemas.validate_protocol(owner,"terminal_committed",value.clone())
+            schemas
+                .validate_protocol(owner, "terminal_committed", value.clone())
                 .map_err(|_| "invalid terminal reference")?;
             Some(value)
-        } else {None};
+        } else {
+            None
+        };
         let terminal = output.0.lock().map_err(|_| "terminal output unavailable")?;
-        let terminal = reference.as_ref().or(terminal.as_ref()).ok_or("missing native terminal")?;
+        let terminal = reference
+            .as_ref()
+            .or(terminal.as_ref())
+            .ok_or("missing native terminal")?;
         if let Some(scope) = &worker_scope {
             let bytes = scope.wrap(&serde_json::to_vec(terminal)?)?;
             println!("{}", std::str::from_utf8(&bytes)?);
-        } else { println!("{terminal}"); }
+        } else {
+            println!("{terminal}");
+        }
     }
     if candidate.error.is_some() {
         return Err("native agent failed".into());
     }
     let tail = if worker_scope.is_some() {
-        if let Some(persistence) = &persistence { persistence.take_tail() } else { reader.take_tail() }
-    } else { Ok(Vec::new()) }.map_err(|_| "native reader cleanup failed")?;
-    if worker_scope.is_some() && !control.quiescent() { return Err("native worker control not quiescent".into()); }
+        if let Some(persistence) = &persistence {
+            persistence.take_tail()
+        } else {
+            reader.take_tail()
+        }
+    } else {
+        Ok(Vec::new())
+    }
+    .map_err(|_| "native reader cleanup failed")?;
+    if worker_scope.is_some() && !control.quiescent() {
+        return Err("native worker control not quiescent".into());
+    }
     Ok(tail)
 }
 

@@ -326,9 +326,9 @@ fn pair_outcome(response: &http::Response) -> Result<Map<String, Value>, String>
     }
 }
 
-fn redeem(route: &str, body: &Value) -> Result<Map<String, Value>, String> {
+fn redeem(route: &str, body: &Value, timeout: Duration) -> Result<Map<String, Value>, String> {
     let url = format!("{route}{}", contract::transport_path("pair_path"));
-    match http::post_json(&url, body, &[], Duration::from_secs(8)) {
+    match http::post_json(&url, body, &[], timeout) {
         Ok(response) => pair_outcome(&response),
         Err(_) => Err("unreachable".into()),
     }
@@ -337,13 +337,15 @@ fn redeem(route: &str, body: &Value) -> Result<Map<String, Value>, String> {
 /// Redeem through the signed-in page's relay; waits while the pairing lives
 /// (`x-pairing.ttl_seconds`, after which the secret is dead anyway) or until
 /// `stop` is set.
-fn redeem_via_browser(
-    link: &PairingLink,
+pub fn relay_pair_request(
+    candidates: &[String],
+    url: &str,
     body: &Value,
+    ports: std::ops::RangeInclusive<u16>,
     log: &dyn Fn(&str),
     stop: &Stop,
-) -> Result<Map<String, Value>, String> {
-    let Some(relay) = BrowserRelay::start(&link.candidates) else {
+) -> Result<http::Response, String> {
+    let Some(relay) = BrowserRelay::start_on(candidates, ports) else {
         return Err("unreachable".into());
     };
     let ttl = contract::pairing("ttl_seconds").as_u64().unwrap_or(300);
@@ -357,17 +359,54 @@ fn redeem_via_browser(
             return Err("browser_unavailable".into());
         }
     }
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_secs(1));
+    relay
+        .request(url, body, "", remaining)
+        .ok_or_else(|| "browser_unavailable".into())
+}
+
+fn redeem_via_browser(
+    link: &PairingLink,
+    body: &Value,
+    ports: std::ops::RangeInclusive<u16>,
+    log: &dyn Fn(&str),
+    stop: &Stop,
+) -> Result<Map<String, Value>, String> {
     let url = format!(
         "{}{}",
         link.server_url,
         contract::transport_path("pair_path")
     );
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(Duration::from_secs(1));
-    match relay.request(&url, body, "", remaining) {
-        Some(response) => pair_outcome(&response),
-        None => Err("browser_unavailable".into()),
+    let response = relay_pair_request(&link.candidates, &url, body, ports, log, stop)?;
+    pair_outcome(&response)
+}
+
+/// Options governing one pairing/attach exchange.
+pub struct JoinOptions<'a> {
+    pub node_id: &'a str,
+    pub name: Option<&'a str>,
+    pub kind: &'a str,
+    pub timeout: Duration,
+    pub via_browser: bool,
+    pub relay_ports: std::ops::RangeInclusive<u16>,
+    pub save: bool,
+    pub renew_route: bool,
+}
+
+impl<'a> JoinOptions<'a> {
+    pub fn new(node_id: &'a str, kind: &'a str) -> Self {
+        Self {
+            node_id,
+            name: None,
+            kind,
+            timeout: Duration::from_secs(8),
+            via_browser: true,
+            relay_ports: crate::relay::PORT_START..=crate::relay::PORT_END,
+            save: true,
+            renew_route: true,
+        }
     }
 }
 
@@ -382,6 +421,17 @@ pub fn join(
     log: &dyn Fn(&str),
     stop: &Stop,
 ) -> Result<Map<String, Value>, JoinError> {
+    join_with_options(text, &JoinOptions::new(node_id, kind), log, stop)
+}
+
+/// Join a server with explicit options (used by `tofu-node attach`).
+pub fn join_with_options(
+    text: &str,
+    options: &JoinOptions<'_>,
+    log: &dyn Fn(&str),
+    stop: &Stop,
+) -> Result<Map<String, Value>, JoinError> {
+    let node_id = options.node_id;
     let identity = config::node_identity().map_err(JoinError)?;
     let previous = if identity.node_id == node_id {
         identity.predecessor.clone()
@@ -390,11 +440,16 @@ pub fn join(
     };
     let parsed = parse_join_input(text).map_err(|e| JoinError(e.0.to_string()))?;
     let name = {
-        let host = host_identity::hostname();
-        if host.trim().is_empty() {
+        let candidate = options
+            .name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .unwrap_or_else(host_identity::hostname);
+        if candidate.trim().is_empty() {
             "desktop".to_string()
         } else {
-            host.trim().to_string()
+            candidate.trim().to_string()
         }
     };
     let (url, secret, candidates, label, paired) = match &parsed {
@@ -407,14 +462,14 @@ pub fn join(
         ),
         JoinInput::Pairing(link) => {
             let mut body = json!({"code": link.secret, "node_id": node_id, "name": truncate_chars(&name, 80),
-                                  "platform": truncate_chars(python_platform(), 40), "kind": kind});
+                                  "platform": truncate_chars(python_platform(), 40), "kind": options.kind});
             if let Some(previous) = previous.as_ref().filter(|p| p.as_str() != node_id) {
                 body["previous_node_id"] = previous.clone().into();
             }
             let mut reasons: Vec<String> = Vec::new();
             let mut found = None;
             for route in &link.candidates {
-                match redeem(route, &body) {
+                match redeem(route, &body, options.timeout) {
                     Ok(payload) => {
                         found = Some((route.clone(), payload));
                         break;
@@ -432,8 +487,8 @@ pub fn join(
             let refused = reasons
                 .last()
                 .is_some_and(|r| r == "invalid_code" || r == "rate_limited");
-            if found.is_none() && !refused {
-                match redeem_via_browser(link, &body, log, stop) {
+            if found.is_none() && options.via_browser && !refused {
+                match redeem_via_browser(link, &body, options.relay_ports.clone(), log, stop) {
                     Ok(payload) => found = Some((link.server_url.clone(), payload)),
                     Err(reason) => reasons.push(reason),
                 }
@@ -485,8 +540,10 @@ pub fn join(
         }
         record.insert("fingerprint".into(), print.into());
     }
-    config::save_attachment(record.clone()).map_err(JoinError)?;
-    if previous.is_some() && paired.is_some() {
+    if options.save {
+        record = config::save_attachment_renew(record, options.renew_route).map_err(JoinError)?;
+    }
+    if options.save && previous.is_some() && paired.is_some() {
         config::clear_predecessor().map_err(JoinError)?;
     }
     match record.get("fingerprint").and_then(Value::as_str) {

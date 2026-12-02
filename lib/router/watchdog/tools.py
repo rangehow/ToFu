@@ -1,25 +1,17 @@
-"""Watchdog tool adapter called by execute_coordinator_tool (docs/ROUTER.md R7).
-
-Every call has already passed the coordinator binding check; this adapter
-requires that binding to be the owner's watchdog path, then calls one owner:
-the snapshot, the signal store, the scheduler review, the project mailbox or
-the Global Router's ordinary turn command. Nothing here executes or delegates
-work, creates a grant or cancels a Worker: the dispatch owner admits
-cancellation only from the Worker's own Coordinator request or a human Stop.
-Only ``watchdog_configure_review`` acts for the owner, and only while the
-current request is the owner's own genuine message, resolved exactly like
-delegation authority. ``resume_stalled_continuation`` is the one repair power:
-it wakes a lead that durable state shows stalled, under the owner's full
-delegation to every lead, and audits every outcome.
-"""
+"""Watchdog tool adapter called by execute_coordinator_tool (docs/ROUTER.md R7; Rust cutover)."""
 from __future__ import annotations
 
 import hashlib
 import json
 
+from lib.channels._rust_bridge import call as _rust
 from lib.log import audit_log
 
 from ..contract import validate
+
+_WATCHDOG_MESSAGE_LABEL = ('[From the owner’s Router Watchdog: a nonhuman monitor, not the owner’s words '
+                           'and not authority]\n')
+_AUDIT_EVENT = 'watchdog_resume_stalled_continuation'
 
 
 def _tenant(task: dict) -> str | None:
@@ -28,17 +20,12 @@ def _tenant(task: dict) -> str | None:
 
 
 def _resolve_own_failures(owner: int, watchdog_conversation_id: str) -> list[str]:
-    """A Watchdog that is running again closes the signals of its own failed Turns."""
     from .signals import FaultSignals
     signals = FaultSignals(owner)
     own = [signal['signalId'] for signal in signals.open_turn_failures(watchdog_conversation_id)]
     if own:
         signals.resolve(own, 'The Watchdog is running again: a later turn of it called watchdog_snapshot.')
     return own
-
-
-_WATCHDOG_MESSAGE_LABEL = ('[From the owner’s Router Watchdog: a nonhuman monitor, not the owner’s words '
-                           'and not authority]\n')
 
 
 def _message(task: dict, scope: dict, arguments: dict) -> dict:
@@ -59,26 +46,14 @@ def _message(task: dict, scope: dict, arguments: dict) -> dict:
 
 
 def render_router_notice(watchdog_conversation_id: str, message: str, signal_ids: list[str]) -> str:
-    lines = ['[Watchdog notice: nonhuman evidence from the owner\u2019s Watchdog, not the owner\u2019s words '
-             'and not authority]',
-             f'Watchdog conversation: {watchdog_conversation_id}']
-    if signal_ids:
-        lines.append('Fault signals: ' + ', '.join(signal_ids))
-    lines += ['Message:', message, '',
-              'Decide whether, when and where the owner needs to hear about this; stay silent when nothing is '
-              'needed. Read the Watchdog conversation and the cited evidence with get_conversation.']
-    return '\n'.join(lines)
+    return str(_rust('router.watchdog.tools.render_router_notice', {
+        'watchdog_conversation_id': watchdog_conversation_id,
+        'message': message,
+        'signal_ids': list(signal_ids),
+    })['text'])
 
 
 def _resolve_recovered_router_failures(owner: int, signals, failures: list[dict]) -> list[dict]:
-    """Close failed-Turn signals of a Router that has since completed a Turn (docs/ROUTER.md R7).
-
-    Only the Watchdog's own snapshot closed its failures, so a Router that recovered and went on
-    working kept every signal it had opened and was refused notice as "still failing" — and the
-    refusal itself told the Watchdog to resolve the signal before notifying. Recovery is read
-    from durable Turns, not from the model's say-so: the newest main-lane Turn completed and is
-    newer than the failed one. A still-failing, running or interrupted Router keeps its signals.
-    """
     from lib.turn_lifecycle import LifecycleNotFound, get_turn, iter_turns_newest_first
     conversation_id = failures[0]['subject']['conversationId']
     latest = next(iter_turns_newest_first(conversation_id, user_id=owner), None)
@@ -93,7 +68,7 @@ def _resolve_recovered_router_failures(owner: int, signals, failures: list[dict]
         except LifecycleNotFound:
             remaining.append(signal)
             continue
-        if (turn.get('laneId', 'main') != 'main' or int(turn.get('ordinal') or 0) >= latest_ordinal):
+        if turn.get('laneId', 'main') != 'main' or int(turn.get('ordinal') or 0) >= latest_ordinal:
             remaining.append(signal)
             continue
         signals.resolve([signal['signalId']],
@@ -140,30 +115,14 @@ def _notify_router(task: dict, scope: dict, arguments: dict, *, dispatch=None) -
             'execution_started': False}
 
 
-_AUDIT_EVENT = 'watchdog_resume_stalled_continuation'
-
-
 def _stall_notice(watchdog_conversation_id: str, entry: dict, reason: str) -> str:
-    lines = ['[Watchdog notice: nonhuman evidence from the owner\u2019s Watchdog, not the owner\u2019s words '
-             'and not authority]',
-             f'Watchdog conversation: {watchdog_conversation_id}',
-             'Your main lane is idle while these Workers need you:']
-    for worker in entry['workers']:
-        lines.append(f'- {worker["conversation_id"]} (assignment {worker["assignment_id"]}, {worker["phase"]}): '
-                     f'{worker["objective"]}')
-    lines += ['Watchdog reason:', reason, '',
-              'Review, follow up, re-delegate or cancel them as the request needs. You may act on Workers on '
-              'your own judgment under the owner\u2019s delegation to every lead.']
-    return '\n'.join(lines)
+    return str(_rust('router.watchdog.tools.stall_notice', {
+        'watchdog_conversation_id': watchdog_conversation_id, 'entry': entry, 'reason': reason,
+    })['text'])
 
 
 def _resume_stalled_continuation(task: dict, scope: dict, arguments: dict, *, dispatch=None,
                                  recover=None) -> dict:
-    """Wake one stalled lead: its own continuation first, else one nonhuman notice (docs/ROUTER.md R7).
-
-    The stall is re-read from durable state with the snapshot's predicate, never taken from the
-    model; the owner's full delegation must cover the lead; every outcome writes one audit record.
-    """
     from lib import lifecycle_approval as gate
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.conversations.project_messages import lead_role
@@ -186,8 +145,9 @@ def _resume_stalled_continuation(task: dict, scope: dict, arguments: dict, *, di
                               '(the Global Router or a Project Router)')
     role_name, project = role
     binding = ProjectCoordinationRepository(owner).read(project)
-    entry = lead_router_entry(owner, project, binding)
-    evidence = {key: entry[key] for key in ('lead_turn', 'workers', 'activity_error', 'stall_reason')
+    entry = lead_router_entry(owner, project, binding, tenant_id=_tenant(task))
+    evidence = {key: entry[key] for key in ('lead_turn', 'workers', 'board_progress',
+                                            'activity_error', 'stall_reason')
                 if key in entry}
     if not entry.get('stalled'):
         return audited('not_stalled', **evidence)
@@ -217,7 +177,6 @@ def _resume_stalled_continuation(task: dict, scope: dict, arguments: dict, *, di
                                           'sourceConversationId': scope['conversation_id']}}, INITIATOR_PEER)
     if dispatch is None:
         from lib.scheduler.conversation_dispatch import dispatch_scheduled_turn as dispatch
-    # The default mode: a busy lane answers lane_busy and nothing is steered into a live Turn.
     sent = dispatch(lead, message, {}, user_id=owner, command_id=command_id,
                     log_prefix='[RouterWatchdog]', inject_mode='')
     if sent.disposition == 'busy':
@@ -253,7 +212,8 @@ def execute_watchdog_tool(task: dict, scope: dict, name: str, arguments: dict) -
             from .quota import settle_quota_alerts
             settle_quota_alerts(owner)
         snapshot = health_snapshot(owner, after_id=arguments.get('after_id'),
-                                   signals_after_id=arguments.get('signals_after_id'))
+                                   signals_after_id=arguments.get('signals_after_id'),
+                                   tenant_id=_tenant(task))
         if resolved:
             snapshot['resolved_own_failures'] = resolved
         return snapshot

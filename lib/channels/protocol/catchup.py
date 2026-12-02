@@ -25,6 +25,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import ChannelError, ThreadKey
 from lib.channels.policy import effective_mode
 from lib.channels.protocol.codec import thread_key, thread_ref
@@ -157,11 +158,9 @@ class CatchUp:
             record = host.store.thread(thread) or {}
             if effective_mode(thread, record, account) == 'ignore':
                 continue
-            query: dict[str, Any] = {'thread': ref}
-            if record.get('watermark'):
-                query['afterSeq'] = str(record['watermark'])
-            else:
-                query['sinceMs'] = max(int(frontier), int(record.get('sinceMs') or 0))
+            query = _rust('channels.catchup.history_query', {
+                'thread_ref': ref, 'record': record, 'frontier': int(frontier),
+            })['query']
             events = self._read('history', query)['events']
             if events:
                 try:

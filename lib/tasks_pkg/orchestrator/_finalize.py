@@ -27,6 +27,7 @@ from lib.tasks_pkg.round_costs import (
 )
 from ._completion_receipt import build_done_event
 from ._completion_observers import observe_completion
+from ._rust_bridge import call as _rust_call
 from lib.tasks_pkg.failure_attribution import append_turn_retry_receipt
 from lib.tasks_pkg.stream_handler._canned_greeting import is_canned_greeting_reply
 from lib.turn_verdict import (
@@ -122,52 +123,28 @@ def _discard_pretool_prose(task: dict[str, Any], round_num: int) -> None:
 def _check_suspicious_completion(task, last_finish_reason, _loop_exit_reason,
                                   tool_call_happened, round_num, model,
                                   assistant_msg=None):
-    """Check for suspicious completion patterns and return a list of reason strings.
-
-    Returns an empty list if the completion looks normal.  Also emits
-    appropriate warning logs for each detected suspicion.
-    """
+    """Check for suspicious completion patterns and return a list of reason strings."""
     tid = task_log_tag(task['id'])
     _content_len = len(task.get('content') or '')
     _thinking_len = len(task.get('thinking') or '')
     _elapsed = time.time() - task.get('created_at', time.time())
-
-    suspicion_reasons = []
-
-    if _content_len == 0 and _thinking_len == 0 and not task.get('error') and not task.get('aborted'):
-        suspicion_reasons.append('empty_content_and_thinking_no_error')
-
-    if last_finish_reason == 'stop' and tool_call_happened and _content_len < 50:
-        suspicion_reasons.append(f'short_content_after_tool_calls({_content_len}chars)')
-
-    # ── Content-track divergence guard (bug-class net for the FloorRetry
-    #    3411→215 silent loss, commit 6464592) ──
-    # task['content'] is the APPEND-ONLY delta accumulator (_on_content) that
-    # _sync persists; assistant_msg['content'] is the AUTHORITATIVE returned
-    # answer. They must agree. Any retry/resend/fallback path that swaps in a
-    # fresh authoritative msg WITHOUT reconciling the accumulator (as FloorRetry
-    # did by streaming the adopted resend with on_content=None) re-creates the
-    # exact silent loss — the model was billed for a long answer but the DB
-    # stores a short residue. This check is PATH-AGNOSTIC: it fires at finalize
-    # regardless of which door caused the divergence, so a FUTURE regression
-    # surfaces LOUDLY in error.log + audit instead of shipping silently. We only
-    # flag a genuine, non-marginal shortfall (msg has real prose AND the
-    # accumulator kept <60% of it AND the gap is >200 chars) so normal
-    # server-side footer/sanitize tweaks to task['content'] never trip it.
     _auth_content_len = len((assistant_msg or {}).get('content') or '')
-    if (_auth_content_len > 200
-            and _content_len < _auth_content_len * 0.6
-            and (_auth_content_len - _content_len) > 200
-            and not task.get('aborted')):
-        suspicion_reasons.append(
-            f'content_track_divergence(persisted={_content_len}<<'
-            f'authoritative={_auth_content_len}chars)')
+    res = _rust_call('orchestrator.check_suspicious_completion', {
+        'content_len': _content_len,
+        'thinking_len': _thinking_len,
+        'auth_content_len': _auth_content_len,
+        'elapsed': float(_elapsed),
+        'has_error': bool(task.get('error')),
+        'aborted': bool(task.get('aborted')),
+        'tool_call_happened': bool(tool_call_happened),
+        'last_finish_reason': last_finish_reason if isinstance(last_finish_reason, str) else None,
+    })
+    suspicion_reasons = list(res['reasons'])
+    if res['divergence']:
         logger.error(
             '[%s] conv=%s ⚠️ CONTENT-TRACK DIVERGENCE: persisted task[content]=%dchars '
             'but the authoritative assistant_msg[content]=%dchars — the DB will store '
-            'the SHORT residue and the model output is silently LOST. This is the '
-            'FloorRetry-class bug (6464592): a retry/resend produced the real answer '
-            'without reconciling the delta accumulator. finish=%s model=%s',
+            'the SHORT residue and the model output is silently LOST. finish=%s model=%s',
             tid, task.get('convId', ''), _content_len, _auth_content_len,
             last_finish_reason, model)
         try:
@@ -179,62 +156,18 @@ def _check_suspicious_completion(task, last_finish_reason, _loop_exit_reason,
                       finish_reason=last_finish_reason, model=model)
         except Exception as _ae:
             logger.debug('[%s] content_track_divergence audit failed: %s', tid, _ae)
-
-    if last_finish_reason is None:
-        suspicion_reasons.append('finish_reason_is_None')
+    if res['finish_reason_is_none']:
         logger.error('[%s] ❓ finish_reason is None — stream_llm_response likely never returned normally. '
                      'loop_exit=%s error=%s', tid, _loop_exit_reason, task.get('error') or 'none')
-
-    if _elapsed < 1.0 and _content_len == 0:
-        suspicion_reasons.append(f'completed_too_fast({_elapsed:.1f}s)_with_no_content')
-
     if suspicion_reasons:
         logger.warning(
             '[Orchestrator] Task %s conv=%s ⚠️ SUSPICIOUS COMPLETION detected! '
             'Reasons: %s. '
             'This task may have stopped prematurely but appears as "completed" to the user.',
-            tid, task.get('convId', ''), ', '.join(suspicion_reasons)
-        )
-
+            tid, task.get('convId', ''), ', '.join(suspicion_reasons))
     return suspicion_reasons
 
 
-# ── Suspicious-completion INTERCEPTION (act, not just warn) ───────────────
-#
-# WHY this exists (2026-07-28 09:51–10:45 incident): the sankuai gateway
-# intermittently returned a 29-char canned greeting ("Hi! How can I help you
-# today?") with ``finish_reason=stop`` for every Opus 5 request — 68 times,
-# each carrying a real M-TraceId. Tasks that had just spent N rounds doing real
-# tool work then had their TERMINAL round replaced by that greeting, and
-# finalize persisted ``task['content']`` (the last round's 29 chars) over the
-# accumulated deliverable. ``_check_suspicious_completion`` SAW it
-# (``short_content_after_tool_calls`` fired 54×) — but only logged. Nothing
-# stopped the overwrite.
-#
-# What is recoverable: ``_discard_pretool_prose`` zeroes ``task['content']``
-# after every tool round, but the prose the model streamed ALONGSIDE those
-# calls is kept verbatim on the tool round as ``assistantContent`` (see
-# tool_dispatch/_parse.py). That is the accumulated inter-round work — the
-# "已做的工作 + 阶段性结论" the user watched happen. When the terminal round is
-# a blank terminal body or a confirmed incongruent canned greeting, we
-# rebuild the delivered content from those snapshots instead of shipping the
-# short residue, so the user gets the real accumulated work back.
-#
-# Gates (each one is a distinct no-false-positive boundary, all pinned by
-# tests/tasks_pkg/test_suspicious_short_completion_guard.py):
-#   * finish_reason == 'stop'   — only a completed turn is an overwrite
-#     candidate (tool_use/aborted/error finishes are not "the model stopped");
-#   * tool_call_happened        — no tool rounds means nothing accumulated;
-#   * content is short (<50)    — mirrors the detector's own threshold, so the
-#     recovery considers only that diagnostic shape, never a normal long
-#     answer (complement test);
-#   * blank or confirmed incongruent canned greeting — shortness alone is
-#     diagnostic, never permission to overwrite a real final answer;
-#   * recovered narration is substantial (> accumulated chars) — a genuinely
-#     short turn with no real prior prose has nothing to recover, so it is
-#     left untouched (no mangling a real "好的。");
-#   * not aborted               — a user Stop legitimately truncates the
-#     accumulator and must never be "recovered" over.
 _SHORT_CONTENT_MAX = 50
 _MIN_RECOVERED_NARRATION = 80
 
@@ -243,42 +176,29 @@ def _maybe_preserve_accumulated_on_suspicion(task, last_finish_reason,
                                              tool_call_happened,
                                              messages=None) -> bool:
     """Recover accumulated inter-round narration when the terminal round is a
-    blank or confirmed canned-greeting ``stop`` after tool work.
-
-    Returns ``True`` when the content was replaced with recovered narration,
-    ``False`` when the turn was left untouched. See the module note above for
-    the incident this closes and the gate boundaries.
-    """
+    blank or confirmed canned-greeting ``stop`` after tool work."""
     tid = task_log_tag(task['id'])
-    if last_finish_reason != 'stop':
-        return False
-    if not tool_call_happened:
-        return False
-    if task.get('aborted'):
-        return False
     content = task.get('content') or ''
-    if len(content) >= _SHORT_CONTENT_MAX:
+    is_canned = bool(content.strip() and is_canned_greeting_reply(content, messages))
+    res = _rust_call('orchestrator.recover_accumulated_narration', {
+        'last_finish_reason': last_finish_reason if isinstance(last_finish_reason, str) else None,
+        'tool_call_happened': bool(tool_call_happened),
+        'aborted': bool(task.get('aborted')),
+        'content': content,
+        'is_canned_greeting': is_canned,
+        'tool_rounds': [
+            {'assistantContent': r.get('assistantContent')}
+            for r in (task.get('toolRounds') or []) if isinstance(r, dict)
+        ],
+    })
+    recovered = res.get('recovered')
+    if not recovered:
         return False
-    if content.strip() and not is_canned_greeting_reply(content, messages):
-        return False
-
-    parts = [
-        (r.get('assistantContent') or '').strip()
-        for r in (task.get('toolRounds') or [])
-        if isinstance(r, dict) and (r.get('assistantContent') or '').strip()
-    ]
-    recovered = '\n\n'.join(parts)
-    if len(recovered) < _MIN_RECOVERED_NARRATION:
-        return False
-
     task['content'] = recovered
     logger.warning(
         '[Orchestrator] %s conv=%s ⚠️ SUSPICIOUS SHORT COMPLETION intercepted: '
-        'terminal stop round left %d chars (blank or confirmed canned/upstream '
-        'residue), so the delivered content was rebuilt from %d prior tool '
-        'round(s)\' accumulated narration (%d chars) instead of overwriting '
-        'the turn\'s real work. finish=%s',
-        tid, task.get('convId', ''), len(content), len(parts),
+        'terminal stop round left %d chars, rebuilt from %d prior tool round(s) (%d chars). finish=%s',
+        tid, task.get('convId', ''), len(content), res['rounds'],
         len(recovered), last_finish_reason)
     try:
         from lib.log import audit_log
@@ -286,7 +206,7 @@ def _maybe_preserve_accumulated_on_suspicion(task, last_finish_reason,
                   task_id=task['id'], conv=task.get('convId', ''),
                   residue_chars=len(content),
                   recovered_chars=len(recovered),
-                  rounds=len(parts))
+                  rounds=int(res['rounds']))
     except Exception as _ae:
         logger.debug('[%s] suspicious-intercept audit failed: %s', tid, _ae)
     return True
@@ -361,78 +281,51 @@ def _emit_tool_round_phase(task, assistant_msg, round_num):
 
 
 def _finalize_dangling_tool_rounds(task: dict[str, Any]) -> int:
-    """Finalize any tool round left in a non-terminal state at task end.
-
-    The abort short-circuits in ``_execute_tool_one`` (executor.py top) and
-    the streaming executor (its abort early-return + cancelled pending
-    futures) return WITHOUT calling ``_finalize_tool_round``, so a round that
-    was announced via ``tool_start`` (``status='searching'``) but never
-    executed keeps ``status='searching'`` with empty ``results``. The frontend
-    renders that as a permanent "Running…" spinner — live AND after reload,
-    because the stale round is persisted verbatim into ``conversations.messages``.
-
-    This sweep — run once at task termination — is the single source of truth:
-    for every dangling round it stamps a terminal ``aborted`` status and emits a
-    ``tool_result``-class event (via ``_finalize_tool_round``) so the live
-    stream and the persisted/reloaded DB state agree.
-
-    A round is considered dangling when its ``status`` is not one of the known
-    terminal/interactive-resolved states AND it has no ``results``. Returns the
-    number of rounds finalized.
-    """
+    """Finalize any tool round left in a non-terminal state at task end."""
     rounds = task.get('toolRounds') or []
     if not rounds:
         return 0
-
-    # States that are already settled (terminal) or are legitimately waiting
-    # on an external actor and resolved elsewhere — never sweep these.
     _settled = TERMINAL_TOOL_ROUND_STATUSES | AWAITING_ACTOR_TOOL_ROUND_STATUSES | {
-        'skipped',
-        # Effect-ledger refusal (prior attempt may have applied) is settled
-        # at claim time with a receipt — sweeping it to 'aborted' would lie.
-        'unknown',
+        'skipped', 'unknown',
     }
+    projected = [
+        {
+            'status': r.get('status'),
+            'results': bool(r.get('results')),
+            '_speculativePresentation': bool(r.get('_speculativePresentation')),
+            'roundNum': r.get('roundNum') if type(r.get('roundNum')) is int else None,
+            'toolName': r.get('toolName') if isinstance(r.get('toolName'), str) else None,
+            'query': r.get('query') if isinstance(r.get('query'), str) else None,
+        }
+        if isinstance(r, dict) else None
+        for r in rounds
+    ]
+    actions = _rust_call('orchestrator.classify_dangling_tool_rounds', {
+        'settled_statuses': sorted(_settled),
+        'tool_rounds': projected,
+    })
     tid = (task.get('id', '?') or '?')
     finalized = 0
-    for index, entry in enumerate(rounds):
-        if not isinstance(entry, dict):
-            continue
-        status = entry.get('status')
-        if status in _settled:
-            continue
+    for act in actions:
+        index = int(act['index'])
+        entry = rounds[index]
         if is_settled(entry):
-            # Settled history is replaced copy-on-write, never edited.
             entry = copy.deepcopy(entry)
             rounds[index] = entry
-        if entry.get('results') and not entry.get('_speculativePresentation'):
+        if act['action'] == 'mark_done':
             entry['status'] = 'done'
             continue
-        rn = entry.get('roundNum') or (rounds.index(entry) + 1)
-        tool_name = entry.get('toolName') or 'tool'
-        query = entry.get('query') or tool_name
-        meta = {
-            'toolName': tool_name,
-            'title': query,
-            'snippet': 'Interrupted — stopped before completion.',
-            'source': 'Interrupted',
-            'fetched': False,
-            'fetchedChars': 0,
-            'badge': 'interrupted',
-            'interrupted': True,
-        }
+        rn = act['roundNum']
+        tool_name = act['toolName']
+        query = act['query']
         try:
-            # 'aborted' goes THROUGH the seam so the emitted tool_result
-            # frame and the persisted round agree (a post-hoc downgrade would
-            # ship a 'done' frame for an 'aborted' round).
-            _finalize_tool_round(task, rn, entry, [meta], query_override=query,
+            _finalize_tool_round(task, rn, entry, [act['meta']], query_override=query,
                                  status='aborted')
             finalized += 1
             logger.info('[%s] Finalized dangling tool round %s (tool=%s status=%s→aborted) '
                         'at task end — was left "searching" by abort short-circuit',
-                        tid, rn, tool_name, status)
+                        tid, rn, tool_name, act['oldStatus'])
         except Exception as e:
-            # Best-effort: a failed finalize must not block task termination.
-            # Still stamp the status so the round doesn't render as running.
             entry['status'] = 'aborted'
             logger.warning('[%s] _finalize_tool_round failed for dangling round %s '
                            '(tool=%s): %s — status stamped aborted anyway',
@@ -653,58 +546,42 @@ def _opened_page_url(value: Any) -> str:
     """Fragment-free http(s) URL of one opened page, or '' if it names none."""
     if not isinstance(value, str):
         return ''
-    url = value.split('#', 1)[0]
-    if (not url.startswith(('http://', 'https://')) or not url.isprintable()
-            or any(ch.isspace() for ch in url)):
-        return ''
-    try:
-        return url if urlsplit(url).netloc else ''
-    except ValueError:
-        return ''
+    return str(_rust_call('orchestrator.opened_page_url', {'value': value}))
+
+
+def _project_source_rounds(tool_rounds: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            'toolName': r.get('toolName'),
+            'status': r.get('status'),
+            'results': [
+                {'fetched': bool(row.get('fetched')), 'url': row.get('url')}
+                for row in (r.get('results') or ())
+                if isinstance(row, dict)
+            ],
+        }
+        for r in (tool_rounds or ()) if isinstance(r, dict)
+    ]
 
 
 def _opened_page_urls(tool_rounds: Any) -> list[str]:
     """Pages this turn's settled page-reading rounds opened, first-open order."""
-    opened: list[str] = []
-    for round_entry in tool_rounds or ():
-        if (not isinstance(round_entry, dict)
-                or round_entry.get('toolName') not in _PAGE_READING_TOOLS
-                or round_entry.get('status') != 'done'):
-            continue
-        for row in round_entry.get('results') or ():
-            if not isinstance(row, dict) or not row.get('fetched'):
-                continue
-            url = _opened_page_url(row.get('url'))
-            if url and url not in opened:
-                opened.append(url)
-    return opened
+    return list(_rust_call('orchestrator.opened_page_urls', {
+        'tool_rounds': _project_source_rounds(tool_rounds),
+    }))
 
 
 def _maybe_append_sources_footer(task: dict[str, Any]) -> None:
-    """Deterministic citation backstop for answers built on opened pages.
-
-    When this turn opened web pages but the final answer cites none of them,
-    append a compact "来源 / Sources" footer listing up to five opened pages
-    in first-open order. Pairs with the system-prompt citation nudge as the
-    half a non-compliant model cannot ignore.
-
-    Evidence is the turn's settled page-reading rounds (``task['toolRounds']``,
-    see ``_PAGE_READING_TOOLS``), which every execution path settles alike.
-    Search-hit listings and links inside an opened page are never sources, so
-    a turn that only searched gets no footer. No-op for an empty or aborted
-    answer, a turn that opened nothing, or an answer citing an opened page.
-    """
-    content = task.get('content') or ''
-    if not content.strip() or task.get('aborted'):
-        return
-    opened = _opened_page_urls(task.get('toolRounds'))
-    if not opened or any(url.rstrip('/') in content for url in opened):
-        return
-    footer_urls = [url.translate(_FOOTER_URL_ESCAPES) for url in opened[:5]]
-    task['content'] = (content + "\n\n---\n**来源 / Sources**（本轮检索所用，供核对）：\n"
-                       + "\n".join(f"- {url}" for url in footer_urls))
-    logger.info('[%s] appended Sources footer (%d urls) — answer cited none of the '
-                'pages it opened this turn', task_log_tag(task['id']), len(footer_urls))
+    """Deterministic citation backstop for answers built on opened pages."""
+    res = _rust_call('orchestrator.append_sources_footer', {
+        'content': task.get('content') or '',
+        'aborted': bool(task.get('aborted')),
+        'tool_rounds': _project_source_rounds(task.get('toolRounds')),
+    })
+    if res.get('appended'):
+        task['content'] = str(res['content'])
+        logger.info('[%s] appended Sources footer (%d urls) — answer cited none of the '
+                    'pages it opened this turn', task_log_tag(task['id']), int(res['count']))
 
 
 def _salvage_undelivered_steer(task: dict[str, Any]) -> int:
@@ -960,158 +837,75 @@ def _settle_post_loop_finish_reason(
 ) -> Any:
     """Converge user aborts, system reaps, and dangling tool exits."""
     from lib.tasks_pkg.tool_delivery import has_committed_delivery
-    if task['aborted']:
-        pre_abort_finish = last_finish_reason
-        _abort_reason = str(task.get('_abort_reason') or '')
-        stop_cause = abort_cause(_abort_reason)
-        if task.get('_invocationStopReason') in {'stalled', 'deadline'}:
-            # Keep physical aborted/client_aborted for resource teardown, but
-            # persist an error finish rather than a fabricated user Stop.
-            last_finish_reason = 'error'
-        elif stop_cause.initiator is AbortInitiator.STUCK_TASK_REAPER:
-            # A stuck-task reap is a system failure, not a user Stop. Both the
-            # reaper and finalizer must persist the same terminal verdict.
-            last_finish_reason = 'error'
-            logger.warning(
-                '[%s] REAPED task reached finalize (system kill, '
-                '_abort_reason=stuck_no_progress) — settling '
-                'finishReason=error, NOT aborted. Loop exit was "%s" '
-                'model=%s.', tid, loop_exit_reason, model,
-            )
-        elif stop_cause.initiator is AbortInitiator.STORAGE_FENCE:
-            # An internal storage/attempt fence is an authority-side system
-            # failure, not a user Stop: the turn's event writes were rejected,
-            # so settling as 'aborted' would record a user_abort verdict and
-            # render the turn as an unexplained stop. Settle as error with an
-            # explicit envelope instead.
-            last_finish_reason = 'error'
-            if not task.get('error'):
-                from lib.error_envelope import make_envelope as _make_env
-                task['error'] = _make_env(
-                    stop_cause.error_kind,
-                    detail=(
-                        'The server storage authority rejected this turn\'s '
-                        'event writes and stopped the in-flight request '
-                        f'(internal fence: {_abort_reason}).'),
-                    model=model,
-                    context='post-loop-settle',
-                    source='turn-finalize',
-                    raw=(f'abort_reason={_abort_reason} '
-                         f'finish={pre_abort_finish}'),
-                )
-            logger.warning(
-                '[%s] INTERNAL FENCE abort reached finalize '
-                '(_abort_reason=%s) — settling finishReason=error, NOT '
-                'user_abort. Loop exit was "%s" model=%s.',
-                tid, _abort_reason, loop_exit_reason, model,
-            )
-        elif stop_cause.initiator is AbortInitiator.DISPATCH_AUTHORITY:
-            # The project-dispatch authority that admitted this task ended it
-            # (revoked grant or lost authority); no person stopped it. The
-            # typed envelope is non-retryable: the same grant refuses again.
-            last_finish_reason = 'error'
-            if not task.get('error'):
-                from lib.error_envelope import make_envelope as _make_env
-                task['error'] = _make_env(
-                    stop_cause.error_kind,
-                    detail=dispatch_authority_stop_detail(
-                        _abort_reason, str(task.get('_abortReasonDetail') or '')),
-                    model=model,
-                    context='post-loop-settle',
-                    source='turn-finalize',
-                    raw=(f'abort_reason={_abort_reason} '
-                         f'finish={pre_abort_finish}'),
-                    retryable=False,
-                )
-            logger.warning(
-                '[%s] DISPATCH AUTHORITY stop reached finalize '
-                '(_abort_reason=%s) — settling finishReason=error, NOT '
-                'user_abort. Loop exit was "%s" model=%s.',
-                tid, _abort_reason, loop_exit_reason, model,
-            )
-        elif stop_cause.initiator is AbortInitiator.TOFU_GUARD:
-            # A Tofu guard (the unattended tool-loop breaker) ended work that
-            # could not succeed; no person stopped it. Not retryable: the same
-            # unattended Turn would loop again.
-            last_finish_reason = 'error'
-            if not task.get('error'):
-                from lib.error_envelope import make_envelope as _make_env
-                task['error'] = _make_env(
-                    stop_cause.error_kind,
-                    detail=(f'The {system_abort_label(_abort_reason)} stopped this turn; '
-                            'this was not a manual stop.'),
-                    model=model,
-                    context='post-loop-settle',
-                    source='turn-finalize',
-                    raw=(f'abort_reason={_abort_reason} '
-                         f'finish={pre_abort_finish}'),
-                    retryable=False,
-                )
-            logger.warning(
-                '[%s] TOFU GUARD stop reached finalize '
-                '(_abort_reason=%s) — settling finishReason=error, NOT '
-                'user_abort. Loop exit was "%s" model=%s.',
-                tid, _abort_reason, loop_exit_reason, model,
-            )
-        elif stop_cause.initiator in (AbortInitiator.SERVER_RESTART, AbortInitiator.LEAD_HOLD):
-            # A restart or a lead's hold pauses: the verdict reads it as resumable
-            # interrupted work. Nobody pressed Stop, so the log must not say so either.
-            last_finish_reason = 'aborted'
-            logger.info(
-                '[%s] %s paused the turn (_abort_reason=%s); loop exit '
-                'was "%s", original finish_reason "%s", model=%s.',
-                tid, stop_cause.label, _abort_reason, loop_exit_reason, pre_abort_finish, model)
-        else:
-            last_finish_reason = 'aborted'
-            if abort_detected_phase:
-                logger.debug(
-                    '[%s] Abort was detected INSIDE loop at: %s model=%s '
-                    '(original finish_reason was "%s")',
-                    tid, abort_detected_phase, model, pre_abort_finish,
-                )
-            else:
-                logger.warning(
-                    '[%s] LATE ABORT: loop exited normally (%s) model=%s '
-                    'but task["aborted"] is True. Original finish_reason '
-                    'was "%s". The user likely clicked Stop AFTER the model '
-                    'finished but BEFORE the response was fully rendered.',
-                    tid, loop_exit_reason, model, pre_abort_finish,
-                )
-    elif (not task.get('error') and task.get('_toolLoopIncompleteStop')):
-        # A repeated successful check is not proof of task completion. Use the
-        # existing incomplete outcome so the user retains Continue.
-        last_finish_reason = 'incomplete'
-    elif has_committed_delivery(task, last_finish_reason, loop_exit_reason):
-        # Keep the actual verified provider marker. Explicit final text was
-        # supplied in that same tool payload; no synthetic stop or model round.
-        pass
-    elif (last_finish_reason in ('tool_use', 'tool_calls')
-            and not task.get('error')
-            and task.get('_toolLoopCleanFinish')):
-        # Background acceptance deliberately ends on a tool round; its
-        # acknowledgement is not a dangling tool call.
-        last_finish_reason = 'stop'
-        logger.info(
-            '[%s] Tool-loop breaker clean finish (%s) at round %s — '
-            'settling finishReason=stop model=%s.',
-            tid,
-            (task.get('_toolLoopCleanFinish') or {}).get('reason'),
-            (task.get('_toolLoopCleanFinish') or {}).get('round'),
-            model,
-        )
-    elif last_finish_reason in ('tool_use', 'tool_calls') and not task.get('error'):
-        last_finish_reason = 'error'
+    aborted = bool(task['aborted'])
+    _abort_reason = str(task.get('_abort_reason') or '')
+    stop_cause = abort_cause(_abort_reason) if aborted else None
+    plan = _rust_call('orchestrator.settle_post_loop_finish_reason', {
+        'aborted': aborted,
+        'last_finish_reason': last_finish_reason if isinstance(last_finish_reason, str) else None,
+        'has_error': bool(task.get('error')),
+        'invocation_stop_reason': str(task.get('_invocationStopReason') or ''),
+        'abort_initiator': stop_cause.initiator.name if stop_cause is not None else '',
+        'abort_reason': _abort_reason,
+        'abort_error_kind': stop_cause.error_kind if stop_cause is not None else 'internal',
+        'dispatch_authority_detail': (
+            dispatch_authority_stop_detail(
+                _abort_reason, str(task.get('_abortReasonDetail') or ''))
+            if stop_cause is not None and stop_cause.initiator is AbortInitiator.DISPATCH_AUTHORITY
+            else ''
+        ),
+        'system_abort_label': (
+            system_abort_label(_abort_reason)
+            if stop_cause is not None and stop_cause.initiator is AbortInitiator.TOFU_GUARD
+            else ''
+        ),
+        'has_incomplete_stop': bool(task.get('_toolLoopIncompleteStop')),
+        'has_committed_delivery': (
+            False if aborted else bool(has_committed_delivery(task, last_finish_reason, loop_exit_reason))
+        ),
+        'has_clean_finish': bool(task.get('_toolLoopCleanFinish')),
+    })
+    branch = plan['branch']
+    env = plan.get('envelope')
+    if isinstance(env, dict):
         from lib.error_envelope import make_envelope as _make_env
-        task['error'] = _make_env(
-            'internal',
-            detail='Model requested tool calls but the loop ended unexpectedly.',
-            model=model,
-            context='post-loop',
-            source='orchestrator',
-            raw=(f'finish_reason={last_finish_reason} but loop exited '
-                 'without further tool execution'),
+        kwargs = dict(
+            detail=env['detail'], model=model, context=env['context'],
+            source=env['source'], raw=env['raw'],
         )
-    return last_finish_reason
+        if 'retryable' in env:
+            kwargs['retryable'] = bool(env['retryable'])
+        task['error'] = _make_env(env['kind'], **kwargs)
+    if branch == 'reaped':
+        logger.warning(
+            '[%s] REAPED task reached finalize (system kill, _abort_reason=stuck_no_progress) — settling '
+            'finishReason=error, NOT aborted. Loop exit was "%s" model=%s.',
+            tid, loop_exit_reason, model)
+    elif branch in ('storage_fence', 'dispatch_authority', 'tofu_guard'):
+        logger.warning(
+            '[%s] %s abort reached finalize (_abort_reason=%s) — settling finishReason=error, NOT user_abort. '
+            'Loop exit was "%s" model=%s.',
+            tid, branch.upper(), _abort_reason, loop_exit_reason, model)
+    elif branch == 'paused' and stop_cause is not None:
+        logger.info(
+            '[%s] %s paused the turn (_abort_reason=%s); loop exit was "%s", original finish_reason "%s", model=%s.',
+            tid, stop_cause.label, _abort_reason, loop_exit_reason, last_finish_reason, model)
+    elif branch == 'user_abort':
+        if abort_detected_phase:
+            logger.debug(
+                '[%s] Abort was detected INSIDE loop at: %s model=%s (original finish_reason was "%s")',
+                tid, abort_detected_phase, model, last_finish_reason)
+        else:
+            logger.warning(
+                '[%s] LATE ABORT: loop exited normally (%s) model=%s but task["aborted"] is True. '
+                'Original finish_reason was "%s".',
+                tid, loop_exit_reason, model, last_finish_reason)
+    elif branch == 'clean_finish':
+        logger.info(
+            '[%s] Tool-loop breaker clean finish (%s) at round %s — settling finishReason=stop model=%s.',
+            tid, (task.get('_toolLoopCleanFinish') or {}).get('reason'),
+            (task.get('_toolLoopCleanFinish') or {}).get('round'), model)
+    return plan['finish_reason'] if plan['finish_reason'] is not None else last_finish_reason
 
 
 def _log_terminal_runtime_stats(

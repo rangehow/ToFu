@@ -5,6 +5,7 @@ pre-commit failure/clock. Real process/restart/HTTP tests live next door.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import tracemalloc
 import threading
@@ -15,9 +16,7 @@ import pytest
 from lib.paper.builds.compiler import artifact_metadata
 from lib.paper.builds.contract import limit
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
 from tests.support.paper_storage import TransactionClient
-from lib.storage_authority_sql.operations_pkg import _paper_artifacts as artifacts
 from tests.paper.test_paper_build_cache import _build, _cache
 from tests.paper.test_paper_build_retention import _call, _lease, _pin, _repository
 
@@ -30,7 +29,7 @@ def storage(tmp_path):
     try:
         yield SimpleNamespace(client=client)
     finally:
-        client.connection.close()
+        client.close()
 
 
 def test_retired_aggregate_budget_cannot_refuse_upload_or_evict_a_pinned_manuscript(storage, tmp_path, monkeypatch):
@@ -67,9 +66,22 @@ def test_workspace_rollback_rolls_back_new_pin_and_preserves_old_reference(stora
     assert workspace['workspace']['compilation']['build']['build_id'] == proof['build_id']
 
 
-def test_expired_previous_version_survives_active_reader_then_reclaims(storage, tmp_path, monkeypatch):
-    now = [1000000]
-    monkeypatch.setattr(artifacts, '_now_ms', lambda: now[0])
+def _expire_retired_version(storage, proof):
+    key = f'7:{proof["document_id"]}:{proof["build_id"]}'
+    row = storage.client.connection.execute(
+        'SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?',
+        ('paper.build.artifact.v1', key),
+    ).fetchone()
+    assert row is not None
+    doc = json.loads(row['value_json'])
+    doc['expires_at_ms'] = 1
+    storage.client.connection.execute(
+        'UPDATE storage_records SET value_json=? WHERE namespace=? AND record_key=?',
+        (json.dumps(doc), 'paper.build.artifact.v1', key),
+    )
+
+
+def test_expired_previous_version_survives_active_reader_then_reclaims(storage, tmp_path):
     first, second = _build(tmp_path), _build(tmp_path)
     repository = _repository(storage)
     with repository.prepare(first) as proof:
@@ -78,9 +90,8 @@ def test_expired_previous_version_survives_active_reader_then_reclaims(storage, 
     _lease(storage, proof, lease_id=lease_id)
     with repository.prepare(second) as candidate:
         _pin(storage, second, candidate, revision=1)
-    now[0] += (limit('viewer_lease_seconds') - 1) * 1000
+    _expire_retired_version(storage, proof)
     _lease(storage, proof, operation='renew', lease_id=lease_id)
-    now[0] += 2000
     assert not _call(storage, 'prune', {})['progress']
     _lease(storage, proof, operation='release', lease_id=lease_id)
     assert _call(storage, 'prune', {})['progress']
@@ -105,7 +116,7 @@ def test_sqlite_backup_contains_both_reference_and_immutable_bytes(storage, tmp_
         with cache.open_artifact(7, proof['document_id'], proof['build_id'], 'document.pdf') as (stream, _):
             assert stream.read() == (build.directory / 'document.pdf').read_bytes()
     finally:
-        backup.connection.close()
+        backup.close()
 
 
 def test_restore_memory_is_chunk_bounded_and_encoding_growth_is_measured(storage, tmp_path):
@@ -119,9 +130,9 @@ def test_restore_memory_is_chunk_bounded_and_encoding_growth_is_measured(storage
     repository = _repository(storage)
     with repository.prepare(build) as proof:
         _pin(storage, build, proof)
-    encoded_bytes = storage.client.session.fetch_one(
+    encoded_bytes = storage.client.connection.execute(
         'SELECT SUM(LENGTH(value_json)) AS size FROM storage_records WHERE namespace = ?',
-        ('paper.build.chunk.v1',))['size']
+        ('paper.build.chunk.v1',)).fetchone()['size']
     assert raw_bytes * 4 // 3 <= encoded_bytes < raw_bytes * 1.34
     cache = _cache(tmp_path, size=12 * 1024 * 1024)
     tracemalloc.start()
@@ -180,4 +191,4 @@ def test_complete_artifact_above_old_file_and_bundle_limits_survives_backup(stor
             recovered=hashlib.sha256();count=0
             while chunk:=stream.read(1024*1024):recovered.update(chunk);count+=len(chunk)
         assert count==expected_bytes and recovered.digest()==digest.digest()
-    finally:backup.connection.close()
+    finally:backup.close()

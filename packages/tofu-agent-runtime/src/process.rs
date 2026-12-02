@@ -1,0 +1,597 @@
+//! Bounded JSON-RPC 2.0 line transport for a vendor agent CLI.
+//!
+//! The child is an owned process group. Requests, server requests and
+//! notifications share one reader; a malformed or oversized frame fails the
+//! transport instead of being skipped silently. No credential material is
+//! logged or placed in an error message.
+
+use crate::approval::{
+    ApprovalBroker, ApprovalDecision, ApprovalEvent, ApprovalMode, ApprovalSpec, ServerReply,
+};
+use crate::contracts::RuntimeError;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
+const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
+const TERMINATE_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancel_tx: SyncSender<Incoming>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: PendingMap,
+    approvals: Arc<ApprovalBroker>,
+    next_id: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    jsonrpc: Option<String>,
+}
+
+impl CancelHandle {
+    /// Wake the active request and signal the turn loop to send its native
+    /// interrupt/cancel. Safe to call from a control request on another thread.
+    pub fn request_cancel(&self) {
+        let _ = self.cancel_tx.try_send(Incoming::Cancelled);
+        self.approvals.cancel_all();
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (_, sender) in pending.drain() {
+            let _ = sender.send(Err(RuntimeError::Cancelled));
+        }
+    }
+
+    /// Resolve one forwarded approval. Returns false when the id is no longer
+    /// pending (already cancelled, resolved, or belonging to another runtime).
+    pub fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecision) -> bool {
+        self.approvals.resolve(approval_id, decision)
+    }
+
+    /// Send one request without taking the runtime's session lock. Used for
+    /// concurrent control operations such as `turn/steer` while `run_turn`
+    /// owns the turn loop on another thread.
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (sender, receiver) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, sender);
+        write_message(
+            &self.stdin,
+            self.jsonrpc.as_deref(),
+            serde_json::json!({"id": id, "method": method, "params": params}),
+        )?;
+        match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        let mut message = serde_json::json!({"method": method});
+        if let Some(params) = params {
+            message["params"] = params;
+        }
+        write_message(&self.stdin, self.jsonrpc.as_deref(), message)
+    }
+}
+
+#[derive(Debug)]
+pub enum Incoming {
+    Notification(Value),
+    Response {
+        id: u64,
+        result: Result<Value, RuntimeError>,
+    },
+    Approval(ApprovalEvent),
+    Cancelled,
+    Closed,
+}
+
+type ServerHandler =
+    dyn Fn(&str, &Value) -> Result<ServerReply, RuntimeError> + Send + Sync + 'static;
+type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, RuntimeError>>>>>;
+
+struct ReaderShared {
+    stdin: Arc<Mutex<ChildStdin>>,
+    messages: SyncSender<Incoming>,
+    pending: PendingMap,
+    streaming: Arc<Mutex<Option<u64>>>,
+    closed: Arc<AtomicBool>,
+    server_handler: Option<Arc<ServerHandler>>,
+    approvals: Arc<ApprovalBroker>,
+    approval_mode: ApprovalMode,
+    jsonrpc: Option<String>,
+}
+
+pub struct JsonLineProcess {
+    child: Option<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    messages: Receiver<Incoming>,
+    cancel_tx: SyncSender<Incoming>,
+    pending: PendingMap,
+    streaming: Arc<Mutex<Option<u64>>>,
+    next_id: Arc<AtomicU64>,
+    cancel_requested: AtomicBool,
+    closed: Arc<AtomicBool>,
+    approvals: Arc<ApprovalBroker>,
+    reader: Option<JoinHandle<()>>,
+    jsonrpc: Option<String>,
+}
+
+impl JsonLineProcess {
+    pub fn spawn(
+        executable: &str,
+        arguments: &[String],
+        cwd: &str,
+        environment: Option<&BTreeMap<String, String>>,
+        jsonrpc_version: Option<&str>,
+        server_handler: Option<Arc<ServerHandler>>,
+        approval_mode: ApprovalMode,
+    ) -> Result<Self, RuntimeError> {
+        if executable.trim().is_empty() {
+            return Err(RuntimeError::unavailable("agent_cli_missing"));
+        }
+        let mut command = Command::new(executable);
+        command
+            .args(arguments)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(environment) = environment {
+            command.env_clear();
+            for (name, value) in environment {
+                command.env(name, value);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| RuntimeError::unavailable("agent_cli_spawn_failed"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_stdin_missing"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_stdout_missing"))?;
+        let (message_tx, messages) = mpsc::sync_channel(DEFAULT_NOTIFICATION_BUFFER);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let streaming = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
+        let approvals = Arc::new(ApprovalBroker::default());
+        let stdin = Arc::new(Mutex::new(stdin));
+        let version = jsonrpc_version.map(str::to_string);
+        let shared = Arc::new(ReaderShared {
+            stdin: Arc::clone(&stdin),
+            messages: message_tx.clone(),
+            pending: Arc::clone(&pending),
+            streaming: Arc::clone(&streaming),
+            closed: Arc::clone(&closed),
+            server_handler,
+            approvals: Arc::clone(&approvals),
+            approval_mode,
+            jsonrpc: version.clone(),
+        });
+        let reader = std::thread::Builder::new()
+            .name("tofu-agent-runtime-reader".to_string())
+            .spawn(move || read_loop(stdout, shared))
+            .map_err(|_| RuntimeError::unavailable("agent_cli_reader_failed"))?;
+        Ok(Self {
+            child: Some(child),
+            stdin,
+            messages,
+            cancel_tx: message_tx.clone(),
+            pending,
+            streaming,
+            next_id: Arc::new(AtomicU64::new(0)),
+            cancel_requested: AtomicBool::new(false),
+            closed,
+            approvals,
+            reader: Some(reader),
+            jsonrpc: version,
+        })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    pub fn running(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_cancel(&self) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_handle().request_cancel();
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            cancel_tx: self.cancel_tx.clone(),
+            stdin: Arc::clone(&self.stdin),
+            pending: Arc::clone(&self.pending),
+            approvals: Arc::clone(&self.approvals),
+            next_id: Arc::clone(&self.next_id),
+            closed: Arc::clone(&self.closed),
+            jsonrpc: self.jsonrpc.clone(),
+        }
+    }
+
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.cancel_handle().request(method, params)
+    }
+
+    /// One request whose intermediate notifications are delivered to the
+    /// callback while waiting for its response. Only one streaming request may
+    /// be active per transport.
+    pub fn request_streaming(
+        &self,
+        method: &str,
+        params: Value,
+        on_message: &mut dyn FnMut(Incoming),
+    ) -> Result<Value, RuntimeError> {
+        if !self.running() {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut streaming = self
+                .streaming
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if streaming.is_some() {
+                return Err(RuntimeError::protocol(
+                    "another streaming request is active",
+                ));
+            }
+            *streaming = Some(id);
+        }
+        let result = (|| {
+            self.write_message(serde_json::json!({
+                "id": id, "method": method, "params": params
+            }))?;
+            loop {
+                match self.next_message()? {
+                    Incoming::Response {
+                        id: response_id,
+                        result,
+                    } if response_id == id => {
+                        return result;
+                    }
+                    Incoming::Response { .. } => continue,
+                    Incoming::Cancelled => return Err(RuntimeError::Cancelled),
+                    Incoming::Closed => return Err(RuntimeError::unavailable("agent_cli_closed")),
+                    other @ (Incoming::Notification(_) | Incoming::Approval(_)) => {
+                        on_message(other)
+                    }
+                }
+            }
+        })();
+        if let Ok(mut streaming) = self.streaming.lock() {
+            *streaming = None;
+        }
+        result
+    }
+
+    pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
+        self.cancel_handle().notify(method, params)
+    }
+
+    pub fn next_message(&self) -> Result<Incoming, RuntimeError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        match self.messages.recv() {
+            Ok(Incoming::Closed) => Err(RuntimeError::unavailable("agent_cli_closed")),
+            Ok(message) => Ok(message),
+            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        }
+    }
+
+    /// Messages already buffered; does not wait for the next frame.
+    pub fn try_next_message(&self) -> Option<Incoming> {
+        match self.messages.try_recv() {
+            Ok(Incoming::Closed) | Err(_) => None,
+            Ok(message) => Some(message),
+        }
+    }
+
+    fn write_message(&self, value: Value) -> Result<(), RuntimeError> {
+        write_message(&self.stdin, self.jsonrpc.as_deref(), value)
+    }
+
+    pub fn close(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.approvals.cancel_all();
+        if let Some(mut child) = self.child.take() {
+            terminate_group(&mut child);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for JsonLineProcess {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
+    let ReaderShared {
+        stdin,
+        messages,
+        pending,
+        streaming,
+        closed,
+        server_handler,
+        approvals,
+        approval_mode,
+        jsonrpc,
+    } = &*shared;
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let line = match read_bounded_line(&mut reader, DEFAULT_MAX_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                fail_pending(pending, messages, closed, error);
+                return;
+            }
+        };
+        let value: Value = match serde_json::from_slice(&line) {
+            Ok(value) => value,
+            Err(_) => {
+                fail_pending(
+                    pending,
+                    messages,
+                    closed,
+                    RuntimeError::protocol("invalid runtime frame"),
+                );
+                return;
+            }
+        };
+        let Some(object) = value.as_object() else {
+            fail_pending(
+                pending,
+                messages,
+                closed,
+                RuntimeError::protocol("runtime frame is not an object"),
+            );
+            return;
+        };
+        if let Some(method) = object.get("method").and_then(Value::as_str) {
+            if let Some(id) = object.get("id").cloned() {
+                let result = match &server_handler {
+                    Some(handler) => handler(method, object.get("params").unwrap_or(&Value::Null)),
+                    None => Err(RuntimeError::protocol("server request is not supported")),
+                };
+                let response = match result {
+                    Ok(ServerReply::Immediate(value)) => Some(value),
+                    Ok(ServerReply::Approval(spec)) => Some(forward_approval(
+                        messages,
+                        approvals,
+                        *approval_mode,
+                        spec.as_ref(),
+                    )),
+                    Err(_) => None,
+                };
+                let reply = match response {
+                    Some(value) => serde_json::json!({"id": id, "result": value}),
+                    None => serde_json::json!({
+                        "id": id,
+                        "error": {"code": -32601, "message": "Method not supported"}
+                    }),
+                };
+                let mut reply = reply;
+                if let Some(version) = &jsonrpc {
+                    if let Value::Object(map) = &mut reply {
+                        map.insert("jsonrpc".to_string(), Value::String(version.clone()));
+                    }
+                }
+                if let Ok(mut line) = serde_json::to_vec(&reply) {
+                    line.push(b'\n');
+                    let mut stdin = stdin.lock().unwrap_or_else(|error| error.into_inner());
+                    if stdin.write_all(&line).and_then(|_| stdin.flush()).is_err() {
+                        fail_pending(
+                            pending,
+                            messages,
+                            closed,
+                            RuntimeError::unavailable("agent_cli_input_closed"),
+                        );
+                        return;
+                    }
+                }
+            } else if let Err(TrySendError::Full(_)) =
+                messages.try_send(Incoming::Notification(value))
+            {
+                fail_pending(
+                    pending,
+                    messages,
+                    closed,
+                    RuntimeError::protocol("runtime notification buffer overflowed"),
+                );
+                return;
+            }
+            continue;
+        }
+        let Some(id) = object.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let result = if let Some(error) = object.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+            Err(RuntimeError::Rpc { code })
+        } else if let Some(result) = object.get("result") {
+            Ok(result.clone())
+        } else {
+            Err(RuntimeError::protocol("runtime sent an empty response"))
+        };
+        let streamed = streaming
+            .lock()
+            .map(|value| *value == Some(id))
+            .unwrap_or(false);
+        if streamed {
+            if let Err(TrySendError::Full(_)) = messages.try_send(Incoming::Response {
+                id,
+                result: result.clone(),
+            }) {
+                fail_pending(
+                    pending,
+                    messages,
+                    closed,
+                    RuntimeError::protocol("runtime notification buffer overflowed"),
+                );
+                return;
+            }
+        }
+        let sender = pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+        if let Some(sender) = sender {
+            let _ = sender.send(result);
+        }
+    }
+    fail_pending(
+        pending,
+        messages,
+        closed,
+        RuntimeError::unavailable("agent_cli_closed"),
+    );
+}
+
+fn write_message(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    jsonrpc: Option<&str>,
+    value: Value,
+) -> Result<(), RuntimeError> {
+    let mut value = value;
+    if let Some(version) = jsonrpc {
+        if let Value::Object(map) = &mut value {
+            map.insert("jsonrpc".to_string(), Value::String(version.to_string()));
+        }
+    }
+    let mut line = serde_json::to_vec(&value)
+        .map_err(|_| RuntimeError::protocol("could not encode a runtime frame"))?;
+    line.push(b'\n');
+    let mut stdin = stdin.lock().unwrap_or_else(|error| error.into_inner());
+    stdin
+        .write_all(&line)
+        .and_then(|_| stdin.flush())
+        .map_err(|_| RuntimeError::unavailable("agent_cli_input_closed"))
+}
+
+fn forward_approval(
+    messages: &SyncSender<Incoming>,
+    approvals: &ApprovalBroker,
+    mode: ApprovalMode,
+    spec: &ApprovalSpec,
+) -> Value {
+    if mode == ApprovalMode::Deny {
+        return spec.response(&ApprovalDecision::Deny);
+    }
+    let (approval_id, receiver) = approvals.register();
+    let event = ApprovalEvent {
+        approval_id,
+        method: spec.method.clone(),
+        summary: spec.summary.clone(),
+        options: spec.options.clone(),
+    };
+    if messages.try_send(Incoming::Approval(event)).is_err() {
+        let _ = approvals.resolve(approval_id, ApprovalDecision::Deny);
+    }
+    let decision = receiver.recv().unwrap_or(ApprovalDecision::Deny);
+    spec.response(&decision)
+}
+
+fn fail_pending(
+    pending: &PendingMap,
+    messages: &SyncSender<Incoming>,
+    closed: &Arc<AtomicBool>,
+    error: RuntimeError,
+) {
+    closed.store(true, Ordering::SeqCst);
+    let _ = messages.try_send(Incoming::Closed);
+    let mut pending = pending.lock().unwrap_or_else(|error| error.into_inner());
+    for (_, sender) in pending.drain() {
+        let _ = sender.send(Err(error.clone()));
+    }
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<std::process::ChildStdout>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let mut line = Vec::new();
+    let read = reader
+        .by_ref()
+        .take(max as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| RuntimeError::unavailable("agent_cli_read_failed"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        return Ok(Some(line));
+    }
+    if line.len() >= max {
+        return Err(RuntimeError::protocol("runtime frame exceeded its limit"));
+    }
+    Ok(Some(line))
+}
+
+#[cfg(unix)]
+fn terminate_group(child: &mut Child) {
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+    for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(TERMINATE_POLL);
+    }
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}

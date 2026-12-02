@@ -24,6 +24,7 @@ logger = get_logger(__name__)
 __all__ = [
     'Route', 'RouteManager', 'ProbeResult',
     'manager', 'probe_route', 'origin_key', 'is_safe_connect_failure',
+    'export_fabric_observations',
 ]
 
 # Reuse the former netpath cache retention contract; never limit active work.
@@ -762,3 +763,61 @@ def status_summary() -> dict:
             'proxy_fails': best_proxy.get('failures', 0),
         }
     return {'enabled': True, 'hosts': hosts}
+
+
+def export_fabric_observations(
+    *,
+    home_node_id: str = 'home',
+    ttl_seconds: float = 300.0,
+    route_manager: RouteManager | None = None,
+) -> list[dict]:
+    """Project live RouteManager per-origin health as `NetworkObservation` records.
+
+    Single source of truth: reads `RouteManager`'s health table without
+    duplicating backoff timers, circuit breakers or EWMA calculations.
+    """
+    rm = route_manager or manager
+    now_mono = rm._clock()
+    now_wall = time.time()
+    by_origin: dict[str, dict] = {}
+    with rm._lock:
+        for (origin, _route_id), state in rm._health.items():
+            if not origin:
+                continue
+            if state.has_success and state.consecutive_failures == 0 and now_mono >= state.circuit_until:
+                obs_state = 'reachable'
+            elif state.failure_kind == 'policy_blocked':
+                obs_state = 'policy_denied'
+            elif state.failure_kind == 'proxy_auth':
+                obs_state = 'auth_required'
+            elif state.has_success and state.consecutive_failures > 0:
+                obs_state = 'degraded'
+            elif state.consecutive_failures > 0:
+                obs_state = 'unavailable'
+            else:
+                obs_state = 'unknown'
+            observed_mono = max(state.last_success, state.last_failure, state.last_probe)
+            age_s = max(0.0, now_mono - observed_mono) if observed_mono > 0 else 0.0
+            observed_at = max(0.0, now_wall - age_s)
+            evidence_source = 'real_request' if state.samples > 0 else 'probe'
+            protocol = 'https' if origin.startswith('https://') else 'http'
+            candidate = {
+                'source_node_id': str(home_node_id),
+                'target': str(origin),
+                'access_kind': 'local',
+                'protocol': protocol,
+                'state': obs_state,
+                'evidence_source': evidence_source,
+                'observed_at': observed_at,
+                'ttl_seconds': float(max(1.0, ttl_seconds)),
+                'revision': int(state.request_revision),
+                **({'latency_ms': round(float(state.ewma_ms), 1)}
+                   if state.ewma_ms is not None else {}),
+            }
+            prev = by_origin.get(origin)
+            if prev is None or (
+                (obs_state == 'reachable' and prev['state'] != 'reachable')
+                or candidate['observed_at'] > prev['observed_at']
+            ):
+                by_origin[origin] = candidate
+    return list(by_origin.values())

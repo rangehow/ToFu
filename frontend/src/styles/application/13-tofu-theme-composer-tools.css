@@ -489,60 +489,23 @@
 [data-theme="tofu"] .ps-dd-section-label{color:#A98F6C;opacity:1;font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:8px var(--space-3) 3px}
 [data-theme="tofu"] .img-preview{border-radius:8px;border:1px solid rgba(90,78,64,0.3);box-shadow:0 2px 8px rgba(0,0,0,0.1)}
 
-/* ── Search toggle — same chip family; "on" is caramel, not a neon halo ──
-   The base build spins a conic blue/purple ring around this control. In a
-   paper room that halo is the only neon object on the desk, so the on-state
-   becomes a plain caramel chip with a filled ∞ seal. */
-[data-theme="tofu"] .search-mode-toggle{
-  border-radius:var(--radius-sm);
-  background:transparent;
-  border-width:1px;
-  border-color:transparent;
-  color:var(--text-secondary);
-  font-family:var(--sans-body);
-  font-weight:600;
-  animation:none;
-  transition:background-color .15s ease,color .15s ease,border-color .15s ease
-}
-[data-theme="tofu"] .search-mode-toggle::before{display:none}
-[data-theme="tofu"] .search-mode-toggle:hover{
-  background:rgba(143,81,38,0.07);
-  border-color:#E7DAC2;
-  color:var(--text-primary)
-}
-[data-theme="tofu"] .search-mode-toggle[data-mode="multi"]{
-  color:var(--accent);
-  background:rgba(143,81,38,0.10);
-  border-color:rgba(143,81,38,0.26);
-  animation:none;
-  box-shadow:none
-}
-[data-theme="tofu"] .search-mode-toggle[data-mode="multi"]:hover{background:rgba(143,81,38,0.15)}
-[data-theme="tofu"] .search-mode-toggle[data-mode="multi"] .sm-icon{color:var(--accent);animation:none}
-[data-theme="tofu"] .search-mode-toggle[data-mode="off"] .sm-mode-pill{
-  background:#F1E9D8;
-  color:var(--text-tertiary);
-  box-shadow:inset 0 0 0 1px #E7DAC2
-}
-[data-theme="tofu"] .search-mode-toggle[data-mode="multi"] .sm-mode-pill{
-  background:var(--accent);
-  color:#FFF8EC
-}
+/* Search toggle now uses the unified token-driven base layer (05-paper-report-media.css). */
 
-/* ── Send — the one solid object in the row ── */
+/* ── Send — the one solid object in the row (uses --accent #8F5126, 6.2:1 contrast) ── */
 [data-theme="tofu"] .send-btn{
-  background:linear-gradient(180deg,#B06A33,#8E5222);
-  border-radius:10px;
-  box-shadow:0 1px 0 rgba(255,255,255,0.18) inset,0 2px 6px rgba(120,70,30,0.26);
-  transition:background .15s ease,box-shadow .15s ease,opacity .15s ease
+  background:var(--accent);
+  color:var(--text-on-accent);
+  border-radius:var(--radius-sm);
+  box-shadow:var(--clay-sm);
+  transition:background var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard),opacity var(--motion-fast) var(--ease-standard)
 }
 [data-theme="tofu"] .send-btn:hover:not(:disabled){
-  background:linear-gradient(180deg,#A9612C,#7E481D);
-  box-shadow:0 1px 0 rgba(255,255,255,0.16) inset,0 3px 9px rgba(120,70,30,0.30)
+  background:var(--accent-hover);
+  box-shadow:var(--clay-md)
 }
 [data-theme="tofu"] .send-btn:disabled{
-  background:#E6DCC6;
-  color:#A99B80;
+  background:var(--bg-tertiary);
+  color:var(--text-tertiary);
   box-shadow:none
 }
 /* ── User bubble: a gently tinted note — hairline, one soft shadow ── */

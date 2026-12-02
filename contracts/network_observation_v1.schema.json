@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.network-observation/v1",
+  "title": "ToFu network reachability observation v1",
+  "description": "Directed node-to-target network reachability evidence (docs/modules/resource_fabric.md). Fine-grained states distinguish auth_required and policy_denied from unavailable; stale probes never overwrite newer real-request health evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["observations"],
+  "properties": {
+    "observations": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/networkObservation"}
+    }
+  },
+  "$defs": {
+    "reachabilityState": {
+      "enum": [
+        "unknown",
+        "reachable",
+        "auth_required",
+        "unavailable",
+        "policy_denied",
+        "degraded",
+        "stale"
+      ]
+    },
+    "evidenceSource": {
+      "enum": ["probe", "real_request"]
+    },
+    "networkObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_node_id",
+        "target",
+        "access_kind",
+        "protocol",
+        "state",
+        "evidence_source",
+        "observed_at",
+        "ttl_seconds",
+        "revision"
+      ],
+      "properties": {
+        "source_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "access_kind": {"$ref": "resource_fabric_v1.schema.json#/$defs/accessKind"},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "state": {"$ref": "#/$defs/reachabilityState"},
+        "evidence_source": {"$ref": "#/$defs/evidenceSource"},
+        "observed_at": {"type": "number", "minimum": 0},
+        "ttl_seconds": {"type": "number", "minimum": 1},
+        "revision": {"type": "integer", "minimum": 0},
+        "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
+        "latency_ms": {"type": "number", "minimum": 0},
+        "detail": {"type": "string", "maxLength": 512}
+      }
+    },
+    "reachabilityCell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "state", "evidence_source", "observed_at"],
+      "properties": {
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "state": {"$ref": "#/$defs/reachabilityState"},
+        "evidence_source": {"$ref": "#/$defs/evidenceSource"},
+        "observed_at": {"type": "number", "minimum": 0},
+        "latency_ms": {"type": "number", "minimum": 0},
+        "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
+        "detail": {"type": "string", "maxLength": 512}
+      }
+    },
+    "reachabilityMatrixRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "online", "cells"],
+      "properties": {
+        "node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "online": {"type": "boolean"},
+        "cells": {"type": "array", "items": {"$ref": "#/$defs/reachabilityCell"}}
+      }
+    },
+    "reachabilityMatrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generated_at", "targets", "rows"],
+      "properties": {
+        "generated_at": {"type": "number", "minimum": 0},
+        "targets": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 512}},
+        "rows": {"type": "array", "items": {"$ref": "#/$defs/reachabilityMatrixRow"}}
+      }
+    }
+  }
+}

@@ -1,0 +1,296 @@
+"""Persistent JSON-lines bridge to the pure-Rust `tofu-turn-lifecycle-cli` engine.
+
+Discovery order (zero new environment variables):
+  1. Explicit `set_cli_bin(path)`.
+  2. `tofu-turn-lifecycle-cli` on `PATH` (`shutil.which`).
+  3. Bundled sibling executable (`lib/conversations/_bin/tofu-turn-lifecycle-cli`).
+  4. Package build outputs (`packages/tofu-turn-lifecycle/target/{release,debug}/tofu-turn-lifecycle-cli`).
+  5. Automatic offline `cargo build --locked --offline --no-default-features --bin tofu-turn-lifecycle-cli`
+     into a cached temp target directory when `cargo` and `packages/tofu-turn-lifecycle/Cargo.toml` exist.
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import Any
+
+from lib.error_envelope import BadRequest
+from lib.log import get_logger
+
+logger = get_logger(__name__)
+
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parents[1]
+_RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-turn-lifecycle'
+_BIN_NAME = (
+    'tofu-turn-lifecycle-cli.exe' if sys.platform == 'win32' else 'tofu-turn-lifecycle-cli'
+)
+
+_lock = threading.Lock()
+_explicit_bin: str = ''
+_cached_auto_bin: str = ''
+_daemon_bin: str = ''
+_daemon_pid: int = 0
+_daemon_gen: int = 0
+_daemon_proc: subprocess.Popen | None = None
+_next_req_id = 0
+
+
+def daemon_generation() -> int:
+    """Monotonic generation counter bumped every time the Rust daemon restarts."""
+    return _daemon_gen
+
+
+def _is_exec(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
+    """Override the `tofu-turn-lifecycle-cli` executable path programmatically."""
+    global _explicit_bin
+    with _lock:
+        _explicit_bin = os.fspath(path).strip() if path else ''
+        _close_daemon_locked()
+
+
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / 'src'
+    if src_dir.is_dir():
+        for path in src_dir.rglob('*.rs'):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def _auto_build_cli() -> str:
+    global _cached_auto_bin
+    sources_mtime = _rust_sources_mtime()
+    if (
+        _cached_auto_bin
+        and _is_exec(Path(_cached_auto_bin))
+        and Path(_cached_auto_bin).stat().st_mtime >= sources_mtime
+    ):
+        return _cached_auto_bin
+    cargo = shutil.which('cargo')
+    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
+        return ''
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-turn-lifecycle-cli-cache-{repo_hash}'
+    candidate = cache_dir / 'debug' / _BIN_NAME
+    if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    env = dict(os.environ)
+    env['CARGO_TARGET_DIR'] = str(cache_dir)
+    proc = subprocess.run(
+        [
+            cargo,
+            'build',
+            '--locked',
+            '--offline',
+            '--no-default-features',
+            '--bin',
+            'tofu-turn-lifecycle-cli',
+        ],
+        cwd=str(_RUST_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and _is_exec(candidate):
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    logger.warning(
+        '[TurnLifecycleRustBridge] cargo build failed (rc=%s): %s',
+        proc.returncode,
+        (proc.stderr or '')[-400:],
+    )
+    return ''
+
+
+def resolve_cli_bin() -> str:
+    """Resolve the pure-Rust `tofu-turn-lifecycle-cli` executable path; fail closed."""
+    if _explicit_bin:
+        p = Path(_explicit_bin).expanduser()
+        if _is_exec(p):
+            return str(p)
+        raise RuntimeError(
+            f'Explicit tofu-turn-lifecycle-cli binary is not executable: {_explicit_bin!r}'
+        )
+    on_path = shutil.which('tofu-turn-lifecycle-cli')
+    if on_path and _is_exec(Path(on_path)):
+        return on_path
+    for candidate in (
+        _PKG_DIR / '_bin' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+    ):
+        if _is_exec(candidate):
+            return str(candidate)
+    built = _auto_build_cli()
+    if built:
+        return built
+    raise RuntimeError(
+        'Rust tofu-turn-lifecycle-cli binary not found on PATH or in '
+        'packages/tofu-turn-lifecycle/target'
+    )
+
+
+def _close_daemon_locked() -> None:
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc = _daemon_proc
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+    if proc is not None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+@atexit.register
+def _shutdown_daemon() -> None:
+    with _lock:
+        _close_daemon_locked()
+
+
+def _ensure_daemon_locked() -> subprocess.Popen:
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    pid = os.getpid()
+    if _daemon_proc is not None and _daemon_pid == pid and _daemon_proc.poll() is None:
+        return _daemon_proc
+    if _daemon_proc is not None and _daemon_pid != pid:
+        _daemon_proc = None
+        _daemon_bin = ''
+    binary = resolve_cli_bin()
+    _close_daemon_locked()
+    _daemon_proc = subprocess.Popen(
+        [binary, 'jsonl'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        bufsize=1,
+    )
+    _daemon_bin = binary
+    _daemon_pid = pid
+    _daemon_gen += 1
+    return _daemon_proc
+
+
+def _sanitize_utf8(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode('utf-8', 'replace').decode('utf-8')
+    if isinstance(value, list):
+        return [_sanitize_utf8(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_utf8(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_sanitize_utf8(k) if isinstance(k, str) else k): _sanitize_utf8(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
+    kind = resp.get('error_kind') or ''
+    msg = resp.get('error') or f'Rust turn-lifecycle op {op} failed'
+    if kind == 'bad_request':
+        raise BadRequest(msg, field=resp.get('field'))
+    if kind == 'value_error':
+        raise ValueError(msg)
+    if kind == 'type_error':
+        raise TypeError(msg)
+    if kind == 'permission_error':
+        raise PermissionError(msg)
+    if kind == 'task_board_changed':
+        from lib.conversations.coordinator_board_rebase import TaskBoardChanged
+        raise TaskBoardChanged()
+    if kind == 'attachment_secret':
+        from lib.conversations.attachment_secrets import AttachmentSecretRefused
+        raise AttachmentSecretRefused(msg)
+    if kind == 'project_message_error':
+        from lib.conversations.project_messages import ProjectMessageError
+        raise ProjectMessageError(msg)
+    if kind == 'folder_conflict':
+        from lib.conversations.folders import FolderRevisionConflict
+        raise FolderRevisionConflict(msg)
+    if kind == 'storage_integrity':
+        from lib.storage.errors import StorageError
+        raise StorageError('database_integrity', msg)
+    if kind == 'storage_protocol':
+        from lib.storage.errors import StorageError
+        raise StorageError('database_protocol_error', msg)
+    if kind == 'json_store_read_error':
+        from lib.json_store import JsonStoreReadError
+        raise JsonStoreReadError(msg)
+    raise RuntimeError(msg)
+
+
+def call(op: str, payload: dict[str, Any], *, retry: bool = True) -> Any:
+    """Execute one Rust `tofu-turn-lifecycle-cli jsonl` operation and return its result."""
+    global _next_req_id
+    with _lock:
+        _next_req_id += 1
+        req_id = _next_req_id
+        frame = {'id': req_id, 'op': op, 'payload': payload}
+        line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
+        try:
+            line.encode('utf-8')
+        except UnicodeEncodeError:
+            line = json.dumps(_sanitize_utf8(frame), ensure_ascii=False, allow_nan=False)
+        attempts = 2 if retry else 1
+        for attempt in range(attempts):
+            proc = _ensure_daemon_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(line + '\n')
+                proc.stdin.flush()
+                raw = proc.stdout.readline()
+            except (BrokenPipeError, OSError):
+                _close_daemon_locked()
+                if attempt + 1 < attempts:
+                    continue
+                raise
+            if not raw:
+                _close_daemon_locked()
+                if attempt + 1 < attempts:
+                    continue
+                raise RuntimeError(
+                    f'tofu-turn-lifecycle-cli exited while executing op={op}'
+                )
+            resp = json.loads(raw)
+            if not resp.get('ok'):
+                _raise_rpc_error(op, resp)
+            return resp.get('result')
+    raise RuntimeError(f'tofu-turn-lifecycle-cli failed for op={op}')
+
+
+def invoke(op: str, action: str, **params: Any) -> Any:
+    """Shorthand for `call(op, {'action': action, **params})`."""
+    params['action'] = action
+    return call(op, params)
+
+
+bridge = sys.modules[__name__]

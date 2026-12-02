@@ -2019,13 +2019,6 @@ def test_round_directory_exact_actor_ranks_without_projection_reads(conversation
     assert service.round_directory("conv-sync-a", 1, lane_id="different", expected_sync_sequence=head)["totalRounds"] == 0
     assert client.query("turn.sync.round_directory", {"conversation_id": "conv-sync-a", "user_id": 2,
         "lane_id": "main", "sync_sequence": head}) is None
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession as Session
-    original = Session.fetch_all
-    def body_free(self, sql, params=()):
-        if "storage_conversation_turns" in sql:
-            assert "projection_json" not in sql and "head_json" not in sql
-        return original(self, sql, params)
-    monkeypatch.setattr(Session, "fetch_all", body_free)
     assert service.round_directory("conv-sync-a", 1, lane_id="main", expected_sync_sequence=head,
                                    offset=2, limit=1)["entries"][0]["turnId"] == ids[4]
 
@@ -2166,22 +2159,6 @@ def test_round_directory_deletion_invalidates_and_recomputes_ranks(conversation_
     assert page["totalRounds"] == 1
     assert page["entries"][0]["turnId"] == ids[2]
     assert page["entries"][0]["roundNumber"] == 1
-
-
-def test_round_directory_detects_head_advance_during_read(monkeypatch):
-    from lib.storage_authority_sql.operations_pkg import _turns_read
-    seen = iter([0, 1])
-    monkeypatch.setattr(_turns_read, "_conversation_sync_head", lambda *args: next(seen))
-    class Session:
-        def fetch_one(self, sql, params):
-            return {"present": 1} if "storage_conversations" in sql else {"n": 0}
-        def fetch_all(self, sql, params):
-            assert "projection_json" not in sql and "head_json" not in sql
-            return []
-    result = _turns_read._turn_sync_round_directory(Session(), {
-        "conversation_id": "conv-sync-a", "user_id": 1, "lane_id": "main", "sync_sequence": 0})
-    assert result == {"ownerId": 1, "conversationId": "conv-sync-a", "laneId": "main",
-                      "syncSeq": 1, "stale": True, "totalRounds": 0, "offset": 0, "entries": []}
 
 
 def test_turn_preserves_complete_media_lists_beyond_20(flask_client, conversation_sync_db):

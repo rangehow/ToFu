@@ -64,10 +64,7 @@ impl StorageError {
 
     /// `is_transient_storage_error`: a classified availability failure.
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "database_timeout" | "database_busy" | "database_unavailable"
-        )
+        crate::policy::is_transient_storage_code(&self.code)
     }
 
     /// The JSON shape of `StorageError.to_payload()`.
@@ -109,21 +106,30 @@ pub(crate) fn from_wire(
     operation: &str,
 ) -> StorageError {
     let wire_code = wire_code.unwrap_or("");
-    let code = match wire_code {
-        // A retryable refusal is transient load shedding; a non-retryable
-        // one is a deterministic per-request bound the caller must shrink.
-        "database_resource_exhausted" if retryable => "database_unavailable",
-        "database_resource_exhausted" => "database_resource_exhausted",
-        "authority_scope_mismatch" => "database_forbidden",
-        "deadline_elapsed" => "database_timeout",
-        other => other,
-    };
     let message = match wire_message {
         Some(message) if !message.is_empty() => message,
         _ => "storage.v2 request failed",
     };
+    // Engines predating the domain_resource_bound split shed the
+    // deterministic per-request bound as a retryable availability failure
+    // whose whole message is the wire code (`is_resource_bound_refusal`
+    // recognizes the same shape). Replaying it re-hits the bound.
+    let legacy_resource_bound = retryable && message == "database_resource_exhausted";
+    let code = if legacy_resource_bound {
+        "database_resource_exhausted"
+    } else {
+        match wire_code {
+            // A retryable refusal is transient load shedding; a non-retryable
+            // one is a deterministic per-request bound the caller must shrink.
+            "database_resource_exhausted" if retryable => "database_unavailable",
+            "database_resource_exhausted" => "database_resource_exhausted",
+            "authority_scope_mismatch" => "database_forbidden",
+            "deadline_elapsed" => "database_timeout",
+            other => other,
+        }
+    };
     let mut error = StorageError::new(code, message).with_operation(operation);
-    if retryable {
+    if retryable && !legacy_resource_bound {
         error.retryable = true;
         error.retry_after_ms = Some(if wire_code == "database_resource_exhausted" {
             AVAILABILITY_BACKOFF_BASE_MS
@@ -166,5 +172,18 @@ mod tests {
             (scope.code.as_str(), scope.retry_after_ms),
             ("database_forbidden", Some(50))
         );
+    }
+
+    #[test]
+    fn legacy_retryable_resource_bound_is_not_retried() {
+        let legacy = from_wire(
+            Some("database_unavailable"),
+            Some("database_resource_exhausted"),
+            true,
+            "op",
+        );
+        assert_eq!(legacy.code, "database_resource_exhausted");
+        assert!(!legacy.retryable);
+        assert_eq!(legacy.retry_after_ms, None);
     }
 }

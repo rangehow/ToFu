@@ -12,6 +12,7 @@ from lib.llm.stream_result import (
     ensure_provider_stream_result,
 )
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.stream_handler._analyse import (
     analyse_stream_result as _analyse_stream_result,
 )
@@ -43,54 +44,23 @@ _LEGACY_STREAM_SEMANTIC_KEYS = (
 def _compatibility_usage_from_typed_stream(
     stream_result: ProviderStreamResult,
 ) -> dict:
-    """Derive legacy analyser flags from the typed semantic authority.
-
-    The large policy analyser is intentionally migrated behind this boundary.
-    Until its implementation consumes ``ProviderStreamResult`` directly, its
-    old diagnostic flags are outputs of the closed state—not a second source
-    of truth that can disagree with it.
-    """
-    source = stream_result.usage if isinstance(stream_result.usage, dict) else {}
-    values = dict(source)
+    """Derive legacy analyser flags from the typed semantic authority."""
     evidence = stream_result.evidence
-    for key in _LEGACY_STREAM_SEMANTIC_KEYS:
-        values.pop(key, None)
-
-    state = stream_result.state
-    values['_stream_state'] = state.value
-    if state is ProviderStreamState.CLIENT_ABORTED:
-        return values
-
-    # ``[DONE]`` and finish-frame diagnostics remain useful to legacy readers,
-    # but they are derived from the typed evidence. In particular, a provider
-    # finish without ``[DONE]`` is still verified completion and therefore does
-    # not acquire ``_stream_anomaly`` below.
-    if not stream_result.saw_done:
-        values['_missing_done'] = True
-    if not stream_result.saw_finish_reason:
-        values['_missing_finish_reason'] = True
-    if state is not ProviderStreamState.PROVIDER_FINISHED:
-        values['_stream_anomaly'] = True
-    if state is ProviderStreamState.MALFORMED_STREAM:
-        values['_malformed_stream'] = True
-        values['_malformed_frames'] = max(
-            1, stream_result.malformed_frame_count)
-    elif state in {
-            ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT,
-            ProviderStreamState.NO_ACTIONABLE_OUTPUT}:
-        values['_no_actionable_timeout'] = True
-        if state is ProviderStreamState.SEMANTIC_PROGRESS_TIMEOUT:
-            values['_semantic_progress_timeout'] = True
-        values['_semantic_idle_timeout_ms'] = (
-            evidence.semantic_idle_timeout_ms)
-        values['_no_actionable_timeout_s'] = round(
-            evidence.semantic_idle_timeout_ms / 1000, 3)
-    elif state is ProviderStreamState.EMPTY_RESPONSE:
-        values['_empty_stop'] = True
-    elif state is ProviderStreamState.TOOL_PAYLOAD_MISSING:
-        values['_tool_calls_void'] = (
-            evidence.tool_payload_missing_cause or 'gateway_no_payload')
-    return values
+    return dict(
+        _rust_bridge.call(
+            'stream_handler.compatibility_usage_from_typed_stream',
+            {
+                'usage': stream_result.usage if isinstance(stream_result.usage, dict) else {},
+                'state': stream_result.state.value,
+                'saw_done': bool(stream_result.saw_done),
+                'saw_finish_reason': bool(stream_result.saw_finish_reason),
+                'malformed_frame_count': int(stream_result.malformed_frame_count or 0),
+                'semantic_idle_timeout_ms': int(evidence.semantic_idle_timeout_ms or 0),
+                'tool_payload_missing_cause': str(evidence.tool_payload_missing_cause or ''),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _retry_count(task, fallback_count) -> int:

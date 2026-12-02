@@ -216,15 +216,31 @@ def refresh_subscription_catalog(boundary: OwnerBoundary, provider: str) -> dict
 
 def refresh_subscription_catalogs(boundary: OwnerBoundary) -> dict:
     """Settle every authenticated subscription from one owner-initiated read."""
+    from concurrent.futures import ThreadPoolExecutor
+    import contextvars
     from lib.oauth.outbound import OAUTH_PROVIDERS
     from lib.oauth.token_store import load_token
 
     results = {}
+    authenticated = []
     for provider in OAUTH_PROVIDERS:
         if (load_token(provider) or {}).get('access_token'):
-            results[provider] = refresh_subscription_catalog(boundary, provider)
+            authenticated.append(provider)
         else:
             results[provider] = {'ok': False, 'skipped': 'not_authenticated'}
+    if len(authenticated) > 1:
+        with ThreadPoolExecutor(max_workers=len(authenticated)) as pool:
+            futures = {
+                provider: pool.submit(
+                    contextvars.copy_context().run,
+                    refresh_subscription_catalog, boundary, provider)
+                for provider in authenticated
+            }
+            for provider in authenticated:
+                results[provider] = futures[provider].result()
+    else:
+        for provider in authenticated:
+            results[provider] = refresh_subscription_catalog(boundary, provider)
     return {'ok': all(result.get('ok') for result in results.values()
                       if result.get('skipped') != 'not_authenticated'),
             'providers': results}

@@ -1,11 +1,4 @@
-"""lib/swarm/scheduler.py — DAG-based streaming agent schedulers.
-
-Extracted from master.py for modularity.
-
-Contains:
-  • StreamingScheduler — dependency-aware streaming execution (threads)
-  • AsyncStreamingScheduler — asyncio wrapper around StreamingScheduler
-"""
+"""lib/swarm/scheduler.py — DAG-based streaming agent schedulers."""
 
 import queue
 import threading
@@ -15,6 +8,9 @@ from collections.abc import Callable, Generator
 from lib.agent_core.worker_executor import RecoverableAgentExecutor
 
 from lib.log import get_logger
+from lib.swarm._rust_bridge import daemon_epoch as _daemon_epoch
+from lib.swarm._rust_bridge import defer_drop as _defer_drop
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.agent import SubAgent
 from lib.llm.llm_errors import AbortedError
 from lib.swarm.liveness import ProgressBeacon, thread_progress_sink
@@ -22,7 +18,6 @@ from lib.swarm.protocol import (
     SubAgentResult,
     SubAgentStatus,
     SubTaskSpec,
-    compress_result,
 )
 from lib.swarm.rate_limiter import RateLimiter
 from lib.swarm.resource_policy import (
@@ -31,13 +26,10 @@ from lib.swarm.resource_policy import (
 )
 
 logger = get_logger(__name__)
+_dag_rust = _rust_op("dag")
 
 
 # Import resolve_execution_order — avoid circular import by importing at
-# module level (master.py imports from scheduler.py, but
-# resolve_execution_order lives in master.py which is fine since it's a
-# standalone function that doesn't depend on scheduler classes).
-# We use a late import inside add_specs to break any potential circularity.
 
 
 class SwarmExecutorHandoffError(RuntimeError):
@@ -45,25 +37,7 @@ class SwarmExecutorHandoffError(RuntimeError):
 
 
 class StreamingScheduler:
-    """Dependency-aware streaming agent scheduler.
-
-    Unlike wave-barrier execution, agents start **as soon as their
-    dependencies complete**.  Example::
-
-        Given: A→C, B→D  (A,B independent; C depends on A; D depends on B)
-        Old:   Wave1=[A,B] → wait for BOTH → Wave2=[C,D]
-        New:   A,B start together.  If A finishes first, C starts
-               immediately while B is still running.
-
-    Thread-safety: all mutable state is guarded by ``_lock``.
-    Results are communicated back via ``queue.Queue`` so that
-    ``run_until_idle`` can block efficiently without busy-waiting.
-
-    The critical race-condition fix: ``_results_queue.put()`` is performed
-    INSIDE ``_lock`` in ``_run_one``, and ``iter_completions`` drains the
-    queue + checks idle state atomically under the same lock.  This ensures
-    no result can slip through between the queue-drain and idle-check.
-    """
+    """Dependency-aware streaming agent scheduler."""
 
     def __init__(self, *,
                  agent_factory: Callable[[SubTaskSpec], SubAgent],
@@ -77,33 +51,7 @@ class StreamingScheduler:
                  progress_beacon: ProgressBeacon | None = None,
                  max_total_agents: int | None = None,
                  before_admission: Callable[[], None] | None = None):
-        """
-        Parameters
-        ----------
-        agent_factory : callable(SubTaskSpec) → SubAgent
-            Creates a runnable ``SubAgent`` from a spec.
-        rate_limiter : RateLimiter, optional
-            If given, ``agent.run()`` is called through the limiter.
-        max_parallel : int
-            Idle thread reuse target; ready jobs start on demand.
-        abort_check : callable → bool
-            Return True to stop scheduling new work.
-        default_retries : int
-            Default retry count when spec.max_retries is not set.
-        on_agent_complete : callable(spec, result), optional
-        on_agent_start : callable(spec), optional
-
-        before_admission : callable, optional
-            Required authority check outside locks before and after start observers;
-            unlike observers, exceptions refuse physical worker entry.
-        on_retry : callable(spec, attempt, error_msg), optional
-        progress_beacon : ProgressBeacon, optional
-            Shared liveness fact (see ``lib/swarm/liveness.py``). Supplied by
-            the master so the scheduler, every SubAgent and the session TTL
-            sweep read the SAME record of who is still producing. When omitted
-            a private beacon is created, so a standalone scheduler still has a
-            working stall check rather than none at all.
-        """
+        """Parameters"""
         self._factory = agent_factory
         self._rate_limiter = rate_limiter
         self._abort_check = abort_check or (lambda: False)
@@ -132,59 +80,35 @@ class StreamingScheduler:
             max_abandoned_workers=max(1, self.max_parallel),
             thread_name_prefix='swarm-stream', metric_pool='swarm')
 
-        # Internal state — guarded by _lock
+        # Internal state — guarded by _lock; DAG readiness owned by Rust SchedulerDagState.
         self._lock = threading.Lock()
         self._wave_lock = threading.Lock()
         self._closing = False  # guarded by _wave_lock
         self._worker_start = {}  # spec object identity -> live wave admission callback
-        # Not-yet-launched entries keyed by admission sequence (insertion
-        # order). Readiness is indexed, not rescanned: each entry counts its
-        # distinct prerequisites absent from ``_completed`` and is listed under
-        # each of them in ``_waiters``, so a completion touches only its own
-        # dependents and the whole DAG settles in O(V + E), not O(V^2).
+        self._dag_handle = _dag_rust("create")["handle"]
+        self._dag_epoch = _daemon_epoch()
         self._pending: dict[int, SubTaskSpec] = {}
-        self._next_seq = 0
-        self._unmet: dict[int, int] = {}
-        self._waiters: dict[str, list[int]] = {}
-        self._ready: set[int] = set()
-        # In-flight submissions include worker handoffs; lifecycle drain and
-        # dependency settlement need all of them, not only admitted execution.
         self._running: dict[str, SubTaskSpec] = {}
         self._recovery_submissions: set[int] = set()
         self._recovery_submission_refused = False
-        # Wake completion consumers on a result or handoff refusal, and wake
-        # shutdown to recheck whether all entered workers have drained.
         self._running_drained = threading.Condition(self._lock)
-        #: id → WALL-CLOCK execution admission (``time.time()``, epoch seconds).
-        #: Deliberately NOT ``monotonic()``: this value is surfaced to the
-        #: browser so a reloaded swarm panel can continue each agent's live
-        #: stopwatch, and a monotonic reading is meaningless off-process.
-        #: Entries are released when the agent settles (see _run_one).
         self._started_at: dict[str, float] = {}
         self._completed: dict[str, tuple[SubTaskSpec, SubAgentResult]] = {}
         self._all_results: list[tuple[SubTaskSpec, SubAgentResult]] = []
-
-        # Queue used to notify consumers of completions
         self._results_queue: queue.Queue = queue.Queue(
             maxsize=self.max_total_agents)
+
+    def __del__(self, _defer=_defer_drop):
+        handle = getattr(self, "_dag_handle", None)
+        if handle is not None and _defer is not None:
+            _defer("dag", {"action": "drop", "handle": handle}, self._dag_epoch)
 
     # ── Public API ───────────────────────────────────
 
     def add_specs(self, specs: list[SubTaskSpec],
                   inject_deps: bool = True, *, before_enqueue=None,
                   preserve_on_submit_refusal=False) -> list[SubTaskSpec]:
-        """Add specs and immediately launch any whose deps are satisfied.
-
-        Performs lightweight cycle detection among the new specs +
-        existing pending specs before adding.  Deduplicates against
-        already completed / pending / running specs by objective text
-        similarity.  Raises ``ValueError`` on cycles so the caller can
-        handle gracefully.
-
-        Returns the list of specs that were actually accepted (after
-        dedup).  Callers should compare against the original ``specs``
-        list to detect dropped duplicates and surface them to the LLM.
-        """
+        """Add specs and immediately launch any whose deps are satisfied."""
         from lib.swarm.planner import AgentDependencyCycleError, resolve_execution_order
 
         logger.info('[Scheduler] add_specs called with %d spec(s): %s',
@@ -208,35 +132,39 @@ class StreamingScheduler:
 
     def _accept_specs(self, specs, before_enqueue, preserve_on_submit_refusal):
         with self._lock:
-            # ── Snapshot existing objectives for dedup ──
-            seen_objectives: set[str] = set()
-            existing_ids: set[str] = set()
-            for sid, (done_spec, _done_result) in self._completed.items():
-                seen_objectives.add(done_spec.objective.strip().lower())
-                existing_ids.add(sid)
-            for s in self._pending.values():
-                seen_objectives.add(s.objective.strip().lower())
-                existing_ids.add(s.id)
-            for s_id, running_spec in self._running.items():
-                seen_objectives.add(running_spec.objective.strip().lower())
-                existing_ids.add(s_id)
-
-            deduped_specs = []
-            for s in specs:
-                obj_norm = s.objective.strip().lower()
-                # A retained assignment is a new turn with prior dialogue,
-                # not redundant one-off work merely because its text repeats.
-                # Its server-minted run identity remains strictly unique.
-                if (before_enqueue is not None or s.retained_agent_id) and s.id in existing_ids:
-                    continue
-                if not s.retained_agent_id and obj_norm in seen_objectives and s.id not in existing_ids:
-                    logger.debug(
-                        '[Scheduler] Skipping duplicate spec %s (%s): '
-                        'objective already covered',
-                        s.id, s.objective[:60])
-                    continue
-                deduped_specs.append(s)
-                seen_objectives.add(obj_norm)
+            existing = [
+                {"id": sid, "objective": done_spec.objective}
+                for sid, (done_spec, _done_result) in self._completed.items()
+            ]
+            existing.extend(
+                {"id": s.id, "objective": s.objective}
+                for s in self._pending.values()
+            )
+            existing.extend(
+                {"id": s_id, "objective": getattr(running_spec, "objective", "")}
+                for s_id, running_spec in self._running.items()
+            )
+            candidates = [
+                {
+                    "id": s.id,
+                    "objective": s.objective,
+                    "retained_agent_id": s.retained_agent_id or "",
+                    "depends_on": list(s.depends_on or []),
+                }
+                for s in specs
+            ]
+            dedup = _dag_rust(
+                "dedup_specs",
+                candidates=candidates,
+                existing=existing,
+                has_before_enqueue=before_enqueue is not None,
+            )
+            deduped_specs = [specs[idx] for idx in dedup["accepted_indices"]]
+            for idx in dedup["dropped_indices"]:
+                s = specs[idx]
+                logger.debug(
+                    '[Scheduler] Skipping duplicate spec %s (%s): '
+                    'objective already covered', s.id, s.objective[:60])
 
             if not deduped_specs:
                 logger.debug('[Scheduler] All %d specs were duplicates, nothing to add',
@@ -248,19 +176,10 @@ class StreamingScheduler:
                              len(specs), len(deduped_specs))
 
             specs = deduped_specs
-
-            # ── Warn about unknown deps ──
-            new_ids = {s.id for s in specs}
-            all_known = (set(self._completed.keys())
-                         | {s.id for s in self._pending.values()}
-                         | set(self._running.keys())
-                         | new_ids)
-            for s in specs:
-                for dep_id in (s.depends_on or []):
-                    if dep_id not in all_known:
-                        logger.warning(
-                            '[Scheduler] Spec %s depends on unknown %s, '
-                            'ignoring dep', s.id, dep_id)
+            for sid, dep_id in dedup["unknown_deps"]:
+                logger.warning(
+                    '[Scheduler] Spec %s depends on unknown %s, ignoring dep',
+                    sid, dep_id)
 
         # Stop and completion can still take the state lock while persistence
         # waits. The wave lock excludes idle-close until actual handoff.
@@ -268,6 +187,9 @@ class StreamingScheduler:
         with self._lock:
             if before_enqueue is not None and self._abort_check():
                 raise AbortedError('Swarm stopped before enqueue')
+            if self._completed:
+                _dag_rust("preload_completed", handle=self._dag_handle,
+                          ids=list(self._completed.keys()))
             for spec in specs:
                 if preserve_on_submit_refusal:
                     self._recovery_submissions.add(id(spec))
@@ -281,26 +203,11 @@ class StreamingScheduler:
                    else self._submit_ready(ready))
         if ((refused and worker_start is not None)
                 or (preserve_on_submit_refusal and (refused or self._recovery_submission_refused))):
-            # The roster is committed and peers may already be executing. Do
-            # not claim success and do not replay the wave on partial handoff.
             raise SwarmExecutorHandoffError('Swarm executor refused an accepted handoff')
         return list(specs)
 
     def run_until_idle(self, timeout: float | None = None) -> list[tuple[SubTaskSpec, SubAgentResult]]:
-        """Block until there are no pending or running specs.
-
-        Returns the list of ``(spec, result)`` pairs completed during
-        this call (i.e. **not** all-time results, just this batch).
-
-        ``timeout=None`` (default) = **no fixed whole-swarm budget**, the same
-        contract as ``iter_completions``. This default used to be 600.0: no
-        in-tree caller reaches it today, but leaving the exact constant that
-        abandoned running agents sitting in a sibling entry point is how the
-        defect returns the first time someone wires this method up.
-        Termination is decided by the liveness beacon (genuine silence), so a
-        slow-but-producing swarm is never cut off; an explicit finite
-        ``timeout`` is still honoured for callers that want a hard ceiling.
-        """
+        """Block until there are no pending or running specs."""
         logger.info('[Scheduler] run_until_idle START timeout=%s pending=%d running=%d completed=%d',
                      (f'{timeout:.0f}s' if timeout else 'liveness-governed'),
                      len(self._pending), len(self._running), len(self._completed))
@@ -392,49 +299,13 @@ class StreamingScheduler:
             return len(self._running)
 
     def started_at_map(self) -> dict[str, float]:
-        """Snapshot of ``agent_id → admitted start instant`` (epoch seconds).
-
-        Pool/gate waiters, including retries, have no clock. Only the current
-        admitted attempt appears; a settled agent's authoritative duration
-        lives on its result's ``elapsed_seconds``. Consumed by
-        ``master._build_agent_snapshot`` so a reloaded swarm panel can keep a
-        running agent's stopwatch ticking from its REAL start instead of
-        dropping the timer entirely.
-        """
+        """Snapshot of ``agent_id → admitted start instant`` (epoch seconds)."""
         with self._lock:
             return dict(self._started_at)
 
     def iter_completions(self, poll_interval: float = 0.5,
                          timeout: float | None = None) -> Generator:
-        """Yield ``(spec, result)`` one at a time as agents complete.
-
-        Unlike ``run_until_idle`` which blocks until everything is done,
-        this is a **generator** that yields each result the moment it
-        arrives.  The caller (e.g. the reactive master) can decide
-        after *each* result whether to keep waiting or take action.
-
-        Stops when the scheduler is idle (no pending + no running + queue
-        empty).  Drain and idle-check are done **atomically** under
-        ``_lock`` (since ``_results_queue.put()`` is also under
-        ``_lock`` in ``_run_one``) so no result can slip through
-        between the drain and the idle check.
-
-        ``timeout`` defaults to ``None`` = **no fixed whole-swarm budget**.
-        It used to default to 600.0, and because ``master._start_driver``
-        calls this with no argument, that default WAS the ceiling on an
-        entire swarm: the deadline was computed once when the generator
-        started, so agents launched by a later wave inherited a clock set
-        before they existed. At 600.0s the driver abandoned still-running
-        agents, set ``_terminated``, shut the pool down and persisted
-        ``settled:true`` — after which ``await_agents`` reported those ids
-        as "will NEVER complete" and the panel painted them "no result",
-        while one of them went on to finish normally 21 minutes later.
-
-        Termination is now decided by PRODUCTION, not by elapsed time: the
-        loop exits when the swarm goes silent past the beacon's stall window
-        (see ``lib/swarm/liveness.py``). A caller may still pass an explicit
-        finite ``timeout`` as a hard ceiling; nothing in-tree does.
-        """
+        """Yield ``(spec, result)`` one at a time as agents complete."""
         deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
         while True:
             # ── Atomic drain + idle check ────────────────────────
@@ -507,37 +378,25 @@ class StreamingScheduler:
                 return
 
     def cancel_pending_spec(self, spec_id: str) -> bool:
-        """Settle ONE queued spec as cancelled; False when it is not queued.
-
-        Removal is atomic with ready reservation, so the spec either starts or
-        settles here, never both. Settlement uses the ordinary completion
-        path: callback, result queue and dependent release.
-        """
+        """Settle ONE queued spec as cancelled; False when it is not queued (Rust DAG-backed)."""
         with self._lock:
-            seq = next((key for key, spec in self._pending.items() if spec.id == spec_id), None)
-            if seq is None:
+            seq = _dag_rust("cancel_pending_spec", handle=self._dag_handle, spec_id=spec_id)["seq"]
+            if seq is None or seq not in self._pending:
                 return False
             spec = self._pending.pop(seq)
-            self._unmet.pop(seq, None)
-            self._ready.discard(seq)
         result = SubAgentResult(status=SubAgentStatus.CANCELLED.value)
         self._submit_ready(self._record_completion(spec, result))
         return True
 
     def cancel_pending(self) -> list[SubTaskSpec]:
-        """Remove all pending (not-yet-started) specs and return them.
-
-        Running agents are not interrupted — only queued work is removed.
-        """
+        """Remove all pending (not-yet-started) specs and return them (Rust DAG-backed)."""
         with self._lock:
+            _dag_rust("cancel_all_pending", handle=self._dag_handle)
             cancelled = list(self._pending.values())
             for spec in cancelled:
                 self._worker_start.pop(id(spec), None)
                 self._recovery_submissions.discard(id(spec))
             self._pending.clear()
-            self._unmet.clear()
-            self._waiters.clear()
-            self._ready.clear()
             return cancelled
 
     def wait_for_worker_quiescence(self, timeout=None):
@@ -545,25 +404,7 @@ class StreamingScheduler:
             return self._running_drained.wait_for(lambda: not self._running, timeout=timeout)
 
     def shutdown(self, wait: bool = True, timeout: float = 30.0, *, require_quiescence: bool = False):
-        """Shut the pool down, by default WAITING for in-flight agents.
-
-        This used to be ``shutdown(wait=False)``, which returned while agents
-        were still running. Two concrete failures followed:
-
-          * a late completion submits newly dependency-ready work to unblock its
-            dependents, and submitting to a shut-down pool raises
-            ``RuntimeError: cannot schedule new futures after shutdown``
-            (verified on this interpreter) — killing the dependent inside
-            ``_run_one``;
-          * the driver's ``finally`` ran ``shutdown()`` then set
-            ``_terminated``, so ``await_agents`` told the model that agents
-            which were STILL EXECUTING "will NEVER complete".
-
-        Waiting makes termination mean what it says. ``timeout`` bounds the
-        wait so a wedged tool thread cannot hang teardown forever; the pool is
-        then released regardless, matching the old non-blocking behaviour only
-        in that genuinely-stuck corner.
-        """
+        """Shut the pool down, by default WAITING for in-flight agents."""
         with self._wave_lock:
             self._closing = True
         if not wait:
@@ -579,94 +420,62 @@ class StreamingScheduler:
     # ── Internal helpers ─────────────────────────────
 
     def _enqueue_locked(self, spec: SubTaskSpec) -> None:
-        """Index a pending entry by its prerequisites absent from ``_completed``.
-
-        An entry is ready once every ``depends_on`` id is in ``_completed``;
-        an unknown id stays unmet until a spec with that id settles.
-        Caller holds _lock.
-        """
-        seq = self._next_seq
-        self._next_seq += 1
+        """Index a pending entry in Rust SchedulerDagState. Caller holds _lock."""
+        seq = _dag_rust(
+            "enqueue",
+            handle=self._dag_handle,
+            spec_id=spec.id,
+            depends_on=list(spec.depends_on or []),
+        )["seq"]
         self._pending[seq] = spec
-        unmet = {dep_id for dep_id in (spec.depends_on or [])
-                 if dep_id not in self._completed}
-        self._unmet[seq] = len(unmet)
-        for dep_id in unmet:
-            self._waiters.setdefault(dep_id, []).append(seq)
-        if not unmet:
-            self._ready.add(seq)
 
     def _release_dependents_locked(self, completed_id: str) -> None:
-        """Count one settled prerequisite for its waiters.  Caller holds _lock.
-
-        Waiters are popped, so a duplicate completion of the same id cannot
-        count twice; entries added later already saw it in ``_completed``.
-        """
-        for seq in self._waiters.pop(completed_id, ()):
-            if seq not in self._unmet:
-                continue  # cancelled while waiting
-            self._unmet[seq] -= 1
-            if self._unmet[seq] == 0:
-                self._ready.add(seq)
+        """Count one settled prerequisite for its waiters in Rust. Caller holds _lock."""
+        _dag_rust("release_dependents", handle=self._dag_handle, spec_id=completed_id)
 
     def _inject_deps_locked(self, spec: SubTaskSpec):
-        """Render completed prerequisite evidence without rewriting user context.
-
-        Caller holds _lock.
-        """
+        """Render completed prerequisite evidence via Rust. Caller holds _lock."""
         if not spec.depends_on:
-            return
-        dep_results = []
-        for dep_id in spec.depends_on:
-            if dep_id in self._completed:
-                dep_spec, dep_result = self._completed[dep_id]
-                outcome = f'Status: {dep_result.status}\n'
-                if dep_result.error_message:
-                    outcome += f'Error: {compress_result(dep_result.error_message, max_chars=500)}\n'
-                dep_results.append(
-                    f'[{dep_spec.role}] {dep_spec.objective[:80]}:\n'
-                    f'{outcome}{compress_result(dep_result.final_answer, max_chars=2000)}'
-                )
-        if dep_results:
-            return ('\n\nResults from prerequisite tasks:\n'
-                    + '\n---\n'.join(dep_results))
-        return ''
+            return None
+        completed = {
+            dep_id: {
+                "id": dep_id,
+                "role": dep_spec.role,
+                "objective": dep_spec.objective,
+                "status": dep_result.status,
+                "error_message": dep_result.error_message or "",
+                "final_answer": dep_result.final_answer or "",
+            }
+            for dep_id in spec.depends_on
+            if dep_id in self._completed
+            for dep_spec, dep_result in (self._completed[dep_id],)
+        }
+        return _dag_rust(
+            "format_dependency_evidence",
+            depends_on=list(spec.depends_on),
+            completed=completed,
+        )
 
     def _reserve_ready_locked(self):
-        """Atomically reserve pending specs with satisfied deps.
-
-        Completed dependency evidence is appended to the worker messages
-        after construction, leaving the delegated user context unchanged.
-
-        Caller holds _lock.
-        """
+        """Atomically reserve pending specs with satisfied deps via Rust. Caller holds _lock."""
         if self._abort_check() or self._recovery_submission_refused:
             logger.debug('[Scheduler] ready reservation skipped — admission stopped')
             return []
 
+        ready_pairs = _dag_rust("reserve_ready", handle=self._dag_handle)["ready"]
         launched = []
-        # Admission order is insertion order, as when pending was a scanned list.
-        for seq in sorted(self._ready):
-            spec = self._pending.pop(seq)
-            del self._unmet[seq]
-            self._running[spec.id] = spec
-            launched.append(spec)
-        self._ready.clear()
-
+        for seq, _spec_id in ready_pairs:
+            spec = self._pending.pop(seq, None)
+            if spec is not None:
+                self._running[spec.id] = spec
+                launched.append(spec)
         if launched:
             logger.debug('[Scheduler] Reserved %d agent(s); %d still blocked on deps',
                          len(launched), len(self._pending))
-
         return launched
 
     def _submit_ready(self, ready, *, preserve_on_refusal=False):
-        """Start reserved work without holding the scheduler state lock.
-
-        Demand submission includes physical thread startup. Reservations remain
-        in _running until completion, so idle/shutdown cannot lose a handoff.
-        A refused submission never entered the callable and settles once through
-        the same callback/queue path, without retrying or inventing side effects.
-        """
+        """Start reserved work without holding the scheduler state lock."""
         pending = deque(ready)
         refused = False
         while pending:
@@ -694,6 +503,9 @@ class StreamingScheduler:
         return refused
 
     def _drop_unsubmitted_locked(self, specs):
+        if specs:
+            _dag_rust("drop_running", handle=self._dag_handle,
+                      spec_ids=[s.id for s in specs])
         for spec in specs:
             self._running.pop(spec.id, None)
             self._worker_start.pop(id(spec), None)
@@ -864,10 +676,6 @@ class StreamingScheduler:
                 err_msg = f'{type(exc).__name__}: {exc}'
                 if isinstance(exc, AbortedError):
                     # Cancellation is terminal and must NOT be retried: the
-                    # abort flag is sticky, so a retry dies at the same gate
-                    # and the AGENT_RETRY log mislabels an abort as a
-                    # transient failure (plus the outcome must be CANCELLED,
-                    # not FAILED).
                     result = SubAgentResult(
                         status=SubAgentStatus.CANCELLED.value,
                         error_message=err_msg,
@@ -901,13 +709,6 @@ class StreamingScheduler:
                 break
 
         # Publish the completion callback BEFORE removing this id from
-        # ``_running`` or making the result visible to the driver's queue.
-        # Otherwise the driver can observe scheduler-idle and terminate in the
-        # gap before MasterOrchestrator has copied the result into
-        # ``_results_by_id``.  ``await_agents(ids=ALL)`` then sees a supposedly
-        # settled swarm with a missing result.  The callback runs without the
-        # scheduler lock (it legitimately probes running_count), so this order
-        # also avoids a lock inversion.
         elapsed_total = time.monotonic() - t0
         logger.debug('[Scheduler] _run_one FINISHED agent=%s final_status=%s elapsed=%.1fs',
                       spec.id, result.status if result else 'None', elapsed_total)
@@ -956,21 +757,7 @@ class StreamingScheduler:
 # ═══════════════════════════════════════════════════════════
 
 class AsyncStreamingScheduler:
-    """Async-compatible wrapper around ``StreamingScheduler``.
-
-    Provides an ``async for`` interface over agent completions by wrapping
-    the synchronous ``StreamingScheduler`` and using ``asyncio.to_thread``
-    for blocking operations.  The underlying agent execution still uses
-    threads (since the LLM client is synchronous), but the control flow
-    is fully ``async``/``await`` compatible.
-
-    Usage::
-
-        async_sched = AsyncStreamingScheduler(agent_factory=make_agent)
-        await async_sched.add_specs(specs)
-        async for spec, result in async_sched.iter_completions():
-            print(f'{spec.role} → {result.status}')
-    """
+    """Async-compatible wrapper around ``StreamingScheduler``."""
 
     def __init__(self, *,
                  agent_factory: Callable[[SubTaskSpec], SubAgent],
@@ -1000,25 +787,13 @@ class AsyncStreamingScheduler:
         await asyncio.to_thread(self._sync_scheduler.add_specs, specs, inject_deps)
 
     async def run_until_idle(self, timeout: float | None = None) -> list[tuple[SubTaskSpec, SubAgentResult]]:
-        """Block asynchronously until the scheduler is idle.
-
-        ``None`` = liveness-governed, matching the sync scheduler.
-        """
+        """Block asynchronously until the scheduler is idle."""
         import asyncio
         return await asyncio.to_thread(self._sync_scheduler.run_until_idle, timeout)
 
     async def iter_completions(self, poll_interval: float = 0.5,
                                 timeout: float | None = None):
-        """Async generator yielding ``(spec, result)`` as agents complete.
-
-        Internally polls the synchronous scheduler's ``_results_queue``
-        with short timeouts, yielding control back to the asyncio event
-        loop between polls.
-
-        ``timeout=None`` (default) = liveness-governed, the same contract as
-        the sync ``iter_completions``. It used to default to 600.0 — the exact
-        constant that abandoned running agents on the sync path.
-        """
+        """Async generator yielding ``(spec, result)`` as agents complete."""
         import asyncio
         deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
         _beacon = self._sync_scheduler._beacon

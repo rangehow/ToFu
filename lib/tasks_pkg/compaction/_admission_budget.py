@@ -5,7 +5,12 @@ already bound. Completion policy remains in the canonical body clamp.
 """
 
 from lib.log import get_logger
-from lib.tasks_pkg.compaction._tokens import _compaction_trigger_threshold, _get_context_limit
+from lib.tasks_pkg.compaction import _rust_bridge
+from lib.tasks_pkg.compaction._tokens import (
+    _compaction_trigger_threshold,
+    _coordinator_working_set,
+    _get_context_limit,
+)
 
 logger = get_logger(__name__)
 _COORDINATOR_CONFIG_LOGGED = False
@@ -29,7 +34,16 @@ def admission_ceiling_for_resolved_output(
     *, window: int, window_safety: int, output: int,
 ) -> int:
     """Combine the canonical window threshold and resolved output reserve."""
-    return min(max(1, window_safety), max(1, window - output))
+    return int(
+        _rust_bridge.call(
+            'admission_ceiling',
+            {
+                'window': int(window),
+                'window_safety': int(window_safety),
+                'output': int(output),
+            },
+        )
+    )
 
 
 def resolve_admission_budget(task, *, round_num=0, input_tokens=None):
@@ -59,8 +73,9 @@ def resolve_admission_budget(task, *, round_num=0, input_tokens=None):
                   if routed else {'window': window, 'source': 'continuity_window_cap'})
     effective, window_threshold, working_set = _compaction_trigger_threshold(
         task, context_limit=window)
-    if working_set:
-        _audit_coordinator_working_set_once(working_set)
+    coordinator_working_set = _coordinator_working_set(task)
+    if coordinator_working_set:
+        _audit_coordinator_working_set_once(coordinator_working_set)
     ceiling = max(1, window_threshold)
     config = (task or {}).get('config') or {}
     requested_output = config.get('maxTokens')

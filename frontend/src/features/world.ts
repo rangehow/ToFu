@@ -87,6 +87,36 @@ export function openWorld(): void {
       if (!leaving) document.body.dataset.conversationDock = mode;
     },
     classic: () => { rememberLanding('chat'); goToWorkspace('chat'); },
+    async activateOffice() {
+      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const router = await project.ensureGlobalRouter();
+      if (router?.conversationId) {
+        leaveFor(() => openConversationTurn(router.conversationId, null));
+      } else {
+        goToWorkspace('chat');
+      }
+    },
+    openPaper: () => { goToWorkspace('paper'); },
+    openSubscriptions: () => {
+      leaveFor(() => {
+        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
+        if (typeof jump === 'function') jump('oauth');
+      });
+    },
+    openEdition: () => {
+      leaveFor(() => {
+        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
+        if (typeof jump === 'function') jump('edition');
+      });
+    },
+    async readEditionTier() {
+      const { createLicensingEndpoints } = await import('../api/endpoint-registry/licensing');
+      const endpoints = createLicensingEndpoints(
+        createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'),
+      );
+      const status = await endpoints.status();
+      return status?.tier ?? null;
+    },
     push: pushPort(),
   };
   const page = mountWorld(root, shell);

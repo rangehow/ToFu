@@ -17,6 +17,7 @@ from collections import deque
 from copy import deepcopy
 from threading import RLock
 
+from lib.conversations import _rust_bridge as _rb
 from lib.project_dispatch.acceptance import own_checks
 from lib.project_dispatch.admission import require_isolated_worker_root, reread_on_contention
 from lib.project_dispatch.repository import (
@@ -62,37 +63,13 @@ _REPORTS_KEY = '_coordinatorWorkerReports'
 
 
 def _phase(row) -> str:
-    """Where a Worker is: running, needs_review, reviewed, delivering, delivered, held, on_hold or ended.
-
-    A completed execution needs review until its Coordinator reviews it; any
-    other end is final. Once an accepted result's publication was requested,
-    the Worker is delivering until the delivery is canonical or held (blocked,
-    failed or preserved), which the Coordinator acts on.
-    """
-    if row['status'] == 'cancelled':
-        return 'cancelled'  # Revoked by its Coordinator or owner: their own act, never news.
-    if row['status'] == 'held':
-        return 'on_hold'  # Its lead holds it (control_conversation action=hold) until resume.
-    if row['status'] not in _TERMINAL:
-        return 'running'
-    if row['status'] != 'completed':
-        return 'ended'
-    if row['publication_requested']:
-        if row['canonical_delivery']:
-            return 'delivered'
-        if (row['delivery'] or {}).get('status') == 'closed':
-            return 'reviewed'  # A later rework or reject closed the pinned publication.
-        return 'held' if (row['delivery'] or {}).get('status') in _HELD_DELIVERY else 'delivering'
-    return 'reviewed' if row.get('review') is not None else 'needs_review'
+    """Where a Worker is: running, needs_review, reviewed, delivering, delivered, held, on_hold or ended."""
+    return _rb.call('restart_session', {'action': 'worker_phase', 'row': row})
 
 
 def _settlement(row) -> tuple:
-    """The identity of one settlement: a new phase, attempt or delivery receipt is a new one.
-
-    Not the result revision: a settled Turn's projection still changes (title,
-    translation), which is no new settlement.
-    """
-    return (_phase(row), row['task_id'], row.get('attempt_id'), (row['delivery'] or {}).get('status'))
+    """The identity of one settlement: a new phase, attempt or delivery receipt is a new one."""
+    return tuple(_rb.call('restart_session', {'action': 'worker_settlement_key', 'row': row}))
 
 
 def _reports(task) -> dict:
@@ -148,6 +125,11 @@ def get_workers(task, scope, arguments, *, repository=None):
     for item, row in zip(result['workers'], rows):
         item['source_turn_id'] = row['request']['authorizationSource']['turnId']
         item['current_request'] = row['request']['authorizationSource'] == source
+    loops = _pending_review_loops(task, scope)
+    if loops:
+        result['review_loops'] = loops
+        result['review_loops_next_step'] = ('Pending independent reviews are listed above. Poll each loop_id '
+                                            'in its own poll call; its reviewer results are not reviewed by you.')
     if source is None:
         return _readable_page(task, result, 'workers', lambda shown: continuations[rows[shown - 1]['id']])
     from lib.project_dispatch.request_budget import request_view, source_policy
@@ -185,12 +167,10 @@ def _current_request(task, repository):
 
 def _own_workers(candidates, scope, principal, origin):
     """This Coordinator's Worker rows: its binding epoch and tenant, and ``origin``'s request when given."""
-    return [row for row in candidates
-            if row['request']['coordinatorId'] == scope['conversation_id']
-            and row['grant'].get('bindingRevision') == scope['binding_revision']
-            and row['grant']['tenant'] == principal.tenant_id
-            and (origin is None or row['request'].get('delegation', {}).get('attemptId') == origin['attemptId'])
-            and row['request']['profile']['mode'] != 'coordinator']
+    return _rb.invoke('restart_session', 'own_workers_filter',
+        candidates=list(candidates), scope=scope, tenant_id=principal.tenant_id,
+        origin_attempt_id=origin['attemptId'] if origin is not None else None,
+    )
 
 
 def _readable_page(task, result, key, cursor_after):
@@ -220,12 +200,13 @@ class DelegationCancelled(PermissionError):
 
 
 def _delegation_key(origin_attempt_id, idempotency_key):
-    return hashlib.sha256(json.dumps([origin_attempt_id, idempotency_key],
-                                     separators=(',', ':')).encode()).hexdigest()
+    return _rb.invoke('restart_session', 'delegation_key',
+        origin_attempt_id=str(origin_attempt_id), idempotency_key=str(idempotency_key),
+    )
 
 
 def delegate(task, scope, arguments, *, repository=None, service=None, create=None, early=False,
-             coverage_from=None):
+             coverage_from=None, _worker_role='worker', review_loop_id=None):
     """Admit a delegation and return its Worker's identity without waiting for birth.
 
     Owner decision 2026-11-11: delegating is as immediate as a human sending a
@@ -251,7 +232,8 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
     command = 'coordinator-delegate:' + key
     if arguments.get('attachments'):
         arguments = _admit_delegation_attachments(task, scope, arguments, repository, command,
-                                                 coverage_from=coverage_from)
+                                                 coverage_from=coverage_from, worker_role=_worker_role,
+                                                 review_loop_id=review_loop_id)
     from .coordinator_tools import refusal_payload, worker_identity
     birth = births.start(
         task, assignment_id=repository.command_identity(command),
@@ -260,7 +242,8 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
         # Unchanged arguments replay the same Worker, so contention reruns the
         # birth instead of leaving an uncertain outcome.
         run=lambda: _settled_birth(task, scope, arguments, repository, service, create, command,
-                                   coverage_from=coverage_from),
+                                   coverage_from=coverage_from, worker_role=_worker_role,
+                                   review_loop_id=review_loop_id),
         refusal=lambda error: refusal_payload('delegate_project_work', error),
         conflict=lambda: CommandReused('Command identity reused with changed request/granter',
                                        repository.command_identity(command)),
@@ -268,8 +251,8 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
     if birth.done.is_set():
         if birth.failure is not None:
             raise births.BirthFailed(birth.failure)
-        return _with_review_loop(scope, key, arguments, birth.assignment_id, birth.result)
-    return _with_review_loop(scope, key, arguments, birth.assignment_id, {
+        return _with_review_loop(task, scope, key, arguments, birth.assignment_id, birth.result)
+    return _with_review_loop(task, scope, key, arguments, birth.assignment_id, {
         'assignment_id': birth.assignment_id, 'conversation_id': birth.conversation_id,
         'task_id': None, 'status': 'starting', 'dispatch': 'starting',
         'next_step': 'The Worker is starting. Delegate other independent work now, then poll the '
@@ -277,13 +260,14 @@ def delegate(task, scope, arguments, *, repository=None, service=None, create=No
                      'start. Review the actual evidence before reporting delivery.'})
 
 
-def _with_review_loop(scope, key, arguments, assignment_id, result):
+def _with_review_loop(task, scope, key, arguments, assignment_id, result):
     """Record the delegation's review loop (``review``) and name its handle in the result."""
     if not arguments.get('review'):
         return result
     from . import review_loops
     loop_id = review_loops.loop_id_for(key)
-    review_loops.create(scope, loop_id=loop_id, author_assignment_id=assignment_id, title=arguments['title'],
+    review_loops.create(review_loops.scope_for_task(task, scope), loop_id=loop_id,
+                        author_assignment_id=assignment_id, title=arguments['title'],
                         brief=arguments['brief'], review=arguments['review'])
     return {**result, 'review_loop_id': loop_id,
             'next_step': ('Independent review is automatic: poll review_loop_id (not the assignment) with wait_s. '
@@ -292,12 +276,15 @@ def _with_review_loop(scope, key, arguments, assignment_id, result):
                           'an impasse is reported. Delegate other independent work meanwhile.')}
 
 
-def _settled_birth(task, scope, arguments, repository, service, create, command, *, coverage_from=None):
+def _settled_birth(task, scope, arguments, repository, service, create, command, *,
+                   coverage_from=None, worker_role='worker', review_loop_id=None):
     # A birth under the owner's delegation to every lead settles its lead_authority record.
     from lib.project_dispatch.delegation import lead_act
     with lead_act('delegate_project_work'):
         return reread_on_contention(task, lambda: _born(task, scope, arguments, repository, service,
-                                                        create, command, coverage_from=coverage_from),
+                                                        create, command, coverage_from=coverage_from,
+                                                        worker_role=worker_role,
+                                                        review_loop_id=review_loop_id),
                                     label='coordinator delegation')
 
 
@@ -335,7 +322,8 @@ def _coordinator_folder(task, scope):
     return kept[1]
 
 
-def _admit_delegation_attachments(task, scope, arguments, repository, command, *, coverage_from=None):
+def _admit_delegation_attachments(task, scope, arguments, repository, command, *,
+                                  coverage_from=None, worker_role='worker', review_loop_id=None):
     """Run the birth's read-only checks before retaining any attachment bytes."""
     from lib.project_dispatch.delegation import lead_act
     from .lead_attachments import admit
@@ -344,7 +332,9 @@ def _admit_delegation_attachments(task, scope, arguments, repository, command, *
 
     def preflight():
         with one_decision():
-            _checked_delegation_request(task, scope, bare, repository, command, coverage_from=coverage_from)
+            _checked_delegation_request(task, scope, bare, repository, command,
+                                        coverage_from=coverage_from, worker_role=worker_role,
+                                        review_loop_id=review_loop_id)
 
     # This is a separate decision from birth: do not carry stale authority
     # through file admission or weaken the grant CAS. Keep payload-based replay.
@@ -355,10 +345,13 @@ def _admit_delegation_attachments(task, scope, arguments, repository, command, *
 
 
 def _checked_delegation_request(task, scope, arguments, repository, command, *,
-                                coverage_from=None, reserve_board=False):
+                                coverage_from=None, reserve_board=False, worker_role='worker',
+                                review_loop_id=None):
     request, key, actual, original = _delegation_request(task, scope, arguments, repository,
                                                        coverage_from=coverage_from,
-                                                       reserve_board=reserve_board)
+                                                       reserve_board=reserve_board,
+                                                       worker_role=worker_role,
+                                                       review_loop_id=review_loop_id)
     if actual != command:
         raise RuntimeError('This delegation changed identity before its Worker was born; delegate again')
     if original is not None and original['grant']['revoked']:
@@ -366,7 +359,8 @@ def _checked_delegation_request(task, scope, arguments, repository, command, *,
     return request, key, original
 
 
-def _born(task, scope, arguments, repository, service, create, command, *, coverage_from=None):
+def _born(task, scope, arguments, repository, service, create, command, *,
+          coverage_from=None, worker_role='worker', review_loop_id=None):
     """One delegation's Worker birth: validate, prepare the root, create, grant, dispatch.
 
     It reads each authority fact once (one decision); the Worker's own
@@ -374,7 +368,9 @@ def _born(task, scope, arguments, repository, service, create, command, *, cover
     """
     with one_decision():
         request, key, original = _checked_delegation_request(task, scope, arguments, repository, command,
-                                                            coverage_from=coverage_from, reserve_board=True)
+                                                            coverage_from=coverage_from, reserve_board=True,
+                                                            worker_role=worker_role,
+                                                            review_loop_id=review_loop_id)
         if original is None:
             # Refuse before any conversation or grant exists: every worker would fail binding.
             # Preparing a plain folder walks and commits its whole tree (6,931 s for
@@ -408,7 +404,8 @@ def _born(task, scope, arguments, repository, service, create, command, *, cover
                                              'status': assignment_execution_status(repository, row)}}
 
             assign_delegation_task(task, _progress_scope(repository, scope), arguments['title'],
-                                   assignment['id'], client=repository.client,
+                                   assignment['id'], task_keys=request['boardTaskKeys'],
+                                   client=repository.client,
                                    bindings=repository.binding_repository, dispatch=live_assignment)
     execution = outcome.get('execution') or {}
     result = {'assignment_id': assignment['id'], 'conversation_id': request['recipientId'],
@@ -441,14 +438,20 @@ def _board_task_keys(repository, scope, keys):
     return list(keys)
 
 
-def _delegation_request(task, scope, arguments, repository, *, coverage_from=None, reserve_board=False):
+def _delegation_request(task, scope, arguments, repository, *, coverage_from=None,
+                        reserve_board=False, worker_role='worker', review_loop_id=None):
     """The Worker request this Coordinator attempt may delegate, refused before any effect."""
     _, source, attempt = source_for_task(repository, task, issued=True, delegated=True)
     key = _delegation_key(origin_attempt(repository, task), arguments['idempotency_key'])
     command = 'coordinator-delegate:' + key
     original = repository.find_command(command)
     recorded = original['request'] if original is not None else None
-    issued = issued_worker_policy(repository, task, recorded=recorded)
+    # Rework automatically escalates to the standard Worker model tier so a
+    # failed fast-tier delegation never retries on a weaker model.
+    effective_tier = ('standard' if arguments.get('rework_of')
+                      else (arguments.get('tier') or 'standard'))
+    issued = issued_worker_policy(
+        repository, task, recorded=recorded, tier=effective_tier, role=worker_role)
     policy = policy_for_task(repository, task, attempt)
     from lib.project_dispatch.continuation import original_delegation, ensure_open
     origin = original_delegation(task, policy, repository=repository)
@@ -469,6 +472,18 @@ def _delegation_request(task, scope, arguments, repository, *, coverage_from=Non
         'budget': {},
         'profile': worker_profile(issued),
         'delegation': origin}
+    if review_loop_id is not None or arguments.get('review'):
+        from .review_loops import loop_id_for
+        # The immutable request owns this passive link. A replay of a request
+        # recorded before the link existed never gains one; its loop stays
+        # discoverable from the loop record's own namespace scan.
+        if original is not None:
+            if recorded.get('reviewLoopId'):
+                request['reviewLoopId'] = recorded['reviewLoopId']
+        elif review_loop_id is not None:
+            request['reviewLoopId'] = review_loop_id
+        elif arguments.get('review'):
+            request['reviewLoopId'] = loop_id_for(key)
     if original is not None:
         keys = recorded.get('boardTaskKeys')
         if 'board_task_keys' in arguments and arguments['board_task_keys'] != keys:
@@ -518,23 +533,8 @@ _USER_ACTION_FIELDS = ('scope', 'tool', 'errorCode', 'requiredAction', 'modelAct
 
 def _settled_failure(service, conversation_id, owner, turn_id):
     """Bounded cause from the settled worker Turn; the dispatch view carries none."""
-    from lib.conversations.restart_resume import unknown_effects_to_review
     turn = service.turn_get(conversation_id, turn_id, user_id=owner) or {}
-    error = (turn.get('settlement') or {}).get('error') or (turn.get('projection') or {}).get('error')
-    if not isinstance(error, dict):
-        return None
-    failure = {key: str(error[key])[:1000] for key in ('kind', 'detail', 'hint') if error.get(key)}
-    # A restart hold's hint asks for a check of the cut-off calls; only these name them.
-    effects = unknown_effects_to_review(turn)
-    if effects:
-        failure['unknownEffects'] = effects
-    # The user-action guard's stop names what only the owner can do.
-    user_action = error.get('userAction')
-    if isinstance(user_action, dict):
-        failure['userAction'] = {
-            key: user_action[key][:1000] for key in _USER_ACTION_FIELDS
-            if isinstance(user_action.get(key), str)}
-    return failure or None
+    return _rb.invoke('conversations_ext', 'settled_failure_from_turn', turn=turn)
 
 
 def poll_workers(task, scope, arguments, *, runtime_context=None):
@@ -551,7 +551,8 @@ def poll_workers(task, scope, arguments, *, runtime_context=None):
         if len(loops) != len(ids):
             raise ValueError('Poll review loops (review-loop-...) in their own poll call, apart from '
                              'assignment IDs')
-        return review_loops.wait(task, scope, loops, wait_s=float(arguments.get('wait_s') or 0), mode=mode,
+        return review_loops.wait(task, review_loops.scope_for_task(task, scope), loops,
+                                 wait_s=float(arguments.get('wait_s') or 0), mode=mode,
                                  runtime_context=runtime_context)
     # The Worker wait request bounds and shapes the IDs one wait observes.
     _validate_schema({'assignment_ids': ids}, 'awaitWorkersRequest')
@@ -570,6 +571,17 @@ def await_workers(task, scope, arguments, *, repository=None, service=None, runt
     return wait_for_workers(task, scope, arguments['assignment_ids'],
                             wait_s=arguments.get('timeout_seconds', 1800), repository=repository,
                             service=service, runtime_context=runtime_context)
+
+
+def _pending_review_loops(task, scope):
+    """This Coordinator's unfinished review loops, read-only and restart-safe (best effort)."""
+    from . import review_loops
+    try:
+        return review_loops.pending_for_scope(review_loops.scope_for_task(task, scope))
+    except Exception as error:
+        logger.warning('[Coordinator] pending review loops unreadable for task=%s: %s',
+                       task.get('id'), type(error).__name__, exc_info=True)
+        return []
 
 
 def _running_workers(task, scope):
@@ -605,12 +617,20 @@ def _running_workers(task, scope):
                    'get_project_workers lists every Worker, settled ones included.')
     if older:
         instruction += ' This page does not hold every Worker: page get_project_workers from next_cursor.'
+    loops = _pending_review_loops(task, scope)
+    if loops:
+        instruction += (' Pending independent reviews are listed in review_loops; poll each loop_id in its own '
+                        'poll call. A reviewer result is not displayed until that loop is polled.')
     result = {'workers': running, 'instruction': instruction}
+    if loops:
+        result['review_loops'] = loops
     shown = _readable_page(task, result, 'workers', lambda shown: None)['workers']
     if len(shown) < len(running):
         result = {'workers': shown, 'instruction': instruction + (
             f' {len(running) - len(shown)} more running or starting Workers did not fit this result; '
             'get_project_workers pages all of them.')}
+        if loops:
+            result['review_loops'] = loops
     return result
 
 
@@ -733,25 +753,10 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
         # One observation of the coordination binding serves every Worker view.
         with one_decision():
             for identity in identities:
-                # The view checks the Coordinator, its binding epoch and the grant's.
                 view = service.view_for_coordinator(identity, scope=scope)
-                execution = view.get('execution') or {}
-                result = execution.get('result') or {}
-                content = result.get('content') or ''
-                recipient = view['request']['recipientId']
-                row = {'assignment_id': identity, 'conversation_id': recipient,
-                       'task_id': execution.get('taskId'), 'turn_id': execution.get('turnId'),
-                       'attempt_id': execution.get('attemptId'),
-                       'result_revision': execution.get('resultRevision'), 'delivery': view.get('delivery'),
-                       'canonical_delivery': view.get('canonicalDelivery', False),
-                       'publication_requested': bool(view.get('publication')), 'review': view.get('review'),
-                       'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
-                       # News is reported once, so its answer comes whole: an excerpt
-                       # sent the lead back to get_conversation for the rest.
-                       'result': content if isinstance(content, str) else ''}
-                row['phase'] = _phase(row)
+                row = _rb.invoke('conversations_ext', 'format_worker_snapshot_row', identity=identity, view=view)
                 if row['status'] in ('failed', 'interrupted', 'truncated') and row['turn_id']:
-                    failure = _settled_failure(service, recipient, repository.owner, row['turn_id'])
+                    failure = _settled_failure(service, row['conversation_id'], repository.owner, row['turn_id'])
                     if failure:
                         row['error'] = failure
                 if row['status'] == 'interrupted' and row['turn_id']:
@@ -764,21 +769,13 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
     def read_settlements(identities):
         """Execution status and delivery receipt; no projection, excerpt or dependency reads."""
         rows = {}
-        # One observation of the coordination binding serves every Worker of a pass.
         with one_decision():
             for identity in identities:
                 if rows and not waiting_at_start and interruption():
                     break
                 view = service.view_for_coordinator(identity, scope=scope, settlement_only=True)
-                execution = view.get('execution') or {}
-                rows[identity] = {
-                    'assignment_id': identity, 'task_id': execution.get('taskId'),
-                    'attempt_id': execution.get('attemptId'),
-                    'result_revision': execution.get('resultRevision'),
-                    'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
-                    'review': view.get('review'), 'delivery': view.get('delivery'),
-                    'canonical_delivery': view.get('canonicalDelivery', False),
-                    'publication_requested': bool(view.get('publication'))}
+                rows[identity] = _rb.invoke('conversations_ext', 'format_worker_settlement_row',
+                                            identity=identity, view=view)
         # A completed observation proves this waiter is responsive even when
         # Workers have no new output. A blocked read or transport-only ticker
         # must not refresh liveness or exempt a genuinely wedged handler.
@@ -942,10 +939,11 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 durable[row['assignment_id']] = {
                     'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
-    running = [row['assignment_id'] for row in rows if _phase(row) == 'running']
-    delivering = [row['assignment_id'] for row in rows if _phase(row) == 'delivering']
-    # An empty poll still observed these delivering Workers; record that durable
-    # identity so another process's recovery pass can withhold a no-news wake.
+    summary = _rb.invoke('conversations_ext', 'finalize_worker_wait_summary',
+                         rows=rows, fresh_ids=[row['assignment_id'] for row in fresh],
+                         named_ids=list(named), outcome=outcome, is_loop=loop_attempts is not None)
+    running, delivering, held, unchanged, status = (
+        summary['running'], summary['delivering'], summary['held'], summary['unchanged'], summary['status'])
     with reports['lock']:
         for row in rows:
             if (row['assignment_id'] in delivering and row.get('attempt_id')
@@ -953,21 +951,11 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 durable[row['assignment_id']] = {
                     'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
-    reported = {row['assignment_id'] for row in fresh}
-    held = [row['assignment_id'] for row in rows if _phase(row) == 'on_hold']
-    unchanged = [row['assignment_id'] for row in rows
-                 if row['assignment_id'] in named and _phase(row) not in _PENDING
-                 and row['assignment_id'] not in reported and row['assignment_id'] not in held]
     result = {'workers': settled, 'pending': {'running': running, 'delivering': delivering}}
     if held:
         result['held'] = held
     if unchanged:
         result['unchanged'] = unchanged
-    status = ('timeout' if outcome == 'timeout' and not fresh
-              else 'pending_input' if outcome == 'pending_input' and (running or delivering)
-              else 'progress' if running or delivering else 'settled')
-    if loop_attempts is not None and outcome in ('timeout', 'pending_input'):
-        status = outcome
     if status == 'pending_input':
         result['waiting'] = interruption.waiting()
     yields = status == 'timeout' and _settlement_resumes(task, repository, running + delivering)
@@ -1017,55 +1005,11 @@ def _settlement_resumes(task, repository, pending_ids) -> bool:
 
 
 def _wait_instruction(status, settled, running, delivering, unchanged, named, *, yields=False):
-    """What the Coordinator does next with a wait's news and what is still pending.
-
-    It refers to the result's fields by name and never repeats their IDs: those
-    lists already name every Worker once (``workers``, ``pending``, ``unchanged``).
-    """
-    parts = []
-    if settled:
-        parts.append('workers holds the settlements new since your last poll, each reported once with its '
-                     'whole result. Review that evidence and arrange follow-up work now. Failed/cancelled '
-                     'work is not delivery.'
-                     + (' Some of them were not in this poll: they are your Workers too.'
-                        if any(row['assignment_id'] not in named for row in settled) else ''))
-        if any(row['status'] == 'completed' and not row['canonical_delivery']
-               and (row['delivery'] or {}).get('status') in _HELD_DELIVERY for row in settled):
-            parts.append('A worker with phase held has a blocked, failed or preserved delivery, not canonical: '
-                         'act on its delivery.reason (review_project_work with the exact checkpoint_sha if '
-                         'publication was never requested; for a conflict, delegate_project_work with '
-                         'delivery.conflict.rework as the brief, which names the exact files and settles '
-                         'the held delivery once it lands; rework for a failed gate) or report a cause you '
-                         'cannot resolve.')
-    if status == 'pending_input':
-        parts.insert(0, 'New input is waiting for you and arrives right after this result: a human message or '
-                        'steer, a project message, or a background completion. The waiting list names its kind, '
-                        'source and preview. Answer or act on that input first; Workers keep running. Ending a '
-                        'wait for input is not failure.')
-    elif status == 'timeout' and yields:
-        parts.append('Nothing new settled; a timeout is not failure. When every call of this round is a wait '
-                     'like this one, your Turn ends here without another model request: the next settlement '
-                     'or delivery change of these Workers, or a message to you, resumes you with their states.')
-    elif status == 'timeout':
-        parts.append('Nothing new settled; a timeout is not failure.')
-    elif not settled:
-        parts.append('Nothing new: every Worker you named was already reported.')
-    if any(row.get('phase') == 'needs_decision' for row in settled):
-        parts.append('A worker with phase needs_decision had a call of unknown effect cut off by a restart '
-                     '(error.unknownEffects): check what each named call changed, then control_conversation '
-                     'checkpoint_resume, stop or follow_up that Worker. Nothing resumes it until you decide.')
-    if any(row.get('phase') == 'resuming' for row in settled):
-        parts.append('A worker with phase resuming was interrupted by a restart and resumes from its checkpoint '
-                     'by itself. Do not resume it; its next settlement is reported here.')
-    if delivering:
-        parts.append('pending.delivering are accepted and publishing without you, not yet canonical; each one\'s '
-                     'canonical or held delivery is reported here once.')
-    if unchanged:
-        parts.append('unchanged were already reported: leave them out of later polls.')
-    if (running or delivering) and not yields:
-        parts.append('Poll pending.running and pending.delivering again with wait_s to wait for the next '
-                     'settlement; a settlement of any Worker of yours ends that wait.')
-    return ' '.join(parts)
+    """What the Coordinator does next with a wait's news and what is still pending."""
+    return _rb.invoke('conversations_ext', 'wait_instruction',
+        status=status, settled=list(settled), running=list(running), delivering=list(delivering),
+        unchanged=list(unchanged), named=list(named), yields=bool(yields),
+    )
 
 
 def _unnamed_pending(task, scope, reports):

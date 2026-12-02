@@ -1,16 +1,9 @@
-"""Coordinate cache diagnosis under one invocation-scoped state lock.
-
-Entry point: detect_cache_break compares source and provider evidence, applies
-_policy, advances the baseline/checkpoints through _advance, and emits exactly
-one round record. _wire owns provider comparisons; _report owns confirmed-break
-diagnostics. Existing policy imports remain explicit re-exports for callers.
-"""
+"""Coordinate cache diagnosis under one invocation-scoped state lock (Rust-backed)."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import re
 import time
 from typing import Any
 
@@ -39,7 +32,6 @@ from lib.tasks_pkg.cache_tracking._hashing import (
     _is_current_prefix_field_snapshot,
 )
 from lib.tasks_pkg.cache_tracking._roi import _emit_l2_roi
-
 from lib.tasks_pkg.cache_tracking._policy import (
     _MIN_CACHE_MISS_TOKENS as _MIN_CACHE_MISS_TOKENS,
     EDITABLE_TAIL_COUNT as EDITABLE_TAIL_COUNT,
@@ -71,6 +63,7 @@ from lib.tasks_pkg.cache_tracking._wire import (
 from lib.tasks_pkg.cache_tracking import _health
 from lib.tasks_pkg.cache_tracking._advance import advance_cache_observation
 from lib.tasks_pkg.cache_tracking._report import BreakReport, report_confirmed_break
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -90,15 +83,34 @@ class _ClientChangeEvidence:
     first_changed_prefix_index: int
 
 
+def _validated_wire_region_hash(region: Any, field: str) -> str:
+    return str(_rust_call('cache.validated_wire_region_hash', {
+        'region': region, 'field': field,
+    }))
+
+
+def _region_hash_changed(previous: Any, current: Any, field: str) -> bool:
+    return bool(_rust_call('cache.region_hash_changed', {
+        'previous': previous, 'current': current, 'field': field,
+    }))
+
+
+def _prefix_mutation_content_fingerprints(
+        messages: list, culprits: list, max_report: int = 3) -> str:
+    try:
+        return str(_rust_call('cache.prefix_mutation_fingerprints', {
+            'messages': messages,
+            'culprits': [str(c) for c in culprits],
+            'max_report': int(max_report),
+        }))
+    except Exception as _e:
+        logger.debug('[CacheTrack] prefix-mutation fingerprint failed: %s', _e)
+        return ''
+
+
 def _detect_client_changes(prev, messages, tools, model, wire_evidence, *,
                            conv_id):
-    """Compute source-level change evidence once, outside break policy.
-
-    Provider-bound fingerprints remain authoritative when available. These
-    hashes are the diagnostic fallback and the next-round baseline; keeping
-    their construction together prevents the classifier from re-walking a
-    long history for each field.
-    """
+    """Compute source-level change evidence once, outside break policy."""
     system_hash = _hash_system_prompt(messages)
     message_count = len(messages)
     current_wire_tools_hash = _validated_wire_region_hash(
@@ -193,82 +205,6 @@ def _detect_client_changes(prev, messages, tools, model, wire_evidence, *,
     )
 
 
-def _prefix_mutation_content_fingerprints(
-        messages: list, culprits: list, max_report: int = 3) -> str:
-    """Bounded byte evidence for each mutated prefix field.
-
-    A ``msg[i].field`` culprit names WHAT changed but not the differing bytes,
-    so a recurring tool_result content mutation (2026-09-24: 776/~830 of
-    prefix breaks) cannot be attributed to a writer from the log alone. This
-    appends, per culprit, the current field's length + head/tail snippet so
-    successive breaks on the same conv/index reveal whether the content is
-    growing, being re-truncated, or re-serialized — the writer's signature.
-    Bounded to ``max_report`` entries and short snippets; never raises.
-    """
-    try:
-        parts = []
-        for culprit in culprits:
-            if len(parts) >= max_report:
-                break
-            match = re.match(r'msg\[(\d+)\]\.([A-Za-z_]+)', str(culprit))
-            if not match:
-                continue
-            index = int(match.group(1))
-            field = match.group(2)
-            if index >= len(messages):
-                continue
-            value = messages[index].get(field) if isinstance(
-                messages[index], dict) else None
-            text = _prefix_field_content_text(value)
-            if text is None:
-                continue
-            head = text[:40].replace('\n', '\\n')
-            tail = text[-40:].replace('\n', '\\n') if len(text) > 40 else ''
-            parts.append(
-                f'msg[{index}].{field}(len={len(text)},'
-                f'head={head!r},tail={tail!r})')
-        return ' evidence=[' + '; '.join(parts) + ']' if parts else ''
-    except Exception as _e:  # noqa: BLE001 - diagnostic must never break detection
-        logger.debug('[CacheTrack] prefix-mutation fingerprint failed: %s', _e)
-        return ''
-
-
-def _prefix_field_content_text(value) -> str | None:
-    """Best-effort plain-text view of one prefix field for fingerprinting."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        chunks = []
-        for block in value:
-            if isinstance(block, dict):
-                chunks.append(str(block.get('text', block.get('content', ''))))
-            else:
-                chunks.append(str(block))
-        return ''.join(chunks)
-    return str(value)
-
-
-def _validated_wire_region_hash(region: Any, field: str) -> str:
-    """Return one trusted 16-hex true-byte region digest, or empty."""
-    if not isinstance(region, dict):
-        return ''
-    value = region.get(field)
-    if (not isinstance(value, str) or len(value) != 16
-            or any(character not in '0123456789abcdef'
-                   for character in value)):
-        return ''
-    return value
-
-
-def _region_hash_changed(previous: Any, current: Any, field: str) -> bool:
-    """True only when both trusted true-byte digests exist and differ."""
-    before = _validated_wire_region_hash(previous, field)
-    after = _validated_wire_region_hash(current, field)
-    return bool(before and after and before != after)
-
-
 def _emit_round_record(conv_id, call_num, verdict, *, ns_switch, ttl_flip,
                        breakpoint_lost, body_identical, namespace_verified,
                        cache_read, cache_write, elapsed, culprits=None,
@@ -278,152 +214,49 @@ def _emit_round_record(conv_id, call_num, verdict, *, ns_switch, ttl_flip,
                        wire_tool_name_budget_bytes=None,
                        cold_group='', affinity='', request_identity=None, trace_id='',
                        peer='', baseline='none', responses_usage=None, cache_exchange=None):
-    """Emit ONE machine-readable per-round cache-verdict record (ALWAYS, every
-    round — not only on a break).
-
-    THE ROOT FIX for "monitoring is insufficient": one ``[CacheRoundRecord]``
-    INFO line per round carrying a JSON payload with the ``bucket`` (from the
-    single-source ``classify_verdict``), the routing diff, the ttl-flip /
-    breakpoint-lost flags, the cache tokens, and whether the shared prefix
-    message bytes matched. After ONE clean deploy the real-traffic client-vs-upstream
-    bucket count is a ``grep [CacheRoundRecord] | aggregate_round_records`` —
-    no default-OFF probe, no manual replay, no restart-to-verify. Best-effort:
-    a serialization failure never disturbs the detector's return value.
-    """
+    """Emit ONE machine-readable per-round cache-verdict record."""
     try:
-        rec = {
-            # Whole ID: siblings share long prefixes (worker-<hex>), and the
-            # read-source report chains rounds by this field.
-            'conv': conv_id or '',
-            'call': call_num,
-            'bucket': classify_verdict(verdict),
-            'routing_diff': list(ns_switch or []),
+        from lib.llm.cache_exchange import loggable_cache_exchange
+        exchange = loggable_cache_exchange(cache_exchange)
+        built = _rust_call('cache.build_round_record', {
+            'conv_id': conv_id or '',
+            'call_num': int(call_num),
+            'verdict': verdict if isinstance(verdict, dict) else None,
+            'ns_switch': list(ns_switch or []),
             'ttl_flip': bool(ttl_flip),
             'breakpoint_lost': bool(breakpoint_lost),
-            # Public log field, kept under this name for consumers. It means the
-            # SHARED PREFIX message bytes matched the previous round — NOT that
-            # the whole request or a full sent frame was identical. Top-level
-            # fields outside the fingerprinted prefix (max_tokens, metadata,
-            # tool_choice, ...) can differ while this is True.
             'body_identical': bool(body_identical),
-            # ``body_identical=False`` used to conflate a proven mutation with
-            # missing fingerprint capture.  These explicit evidence bits make
-            # production records mechanically distinguish those cases and show
-            # when a zero-cache-write provider was classified from read loss.
             'wire_available': bool(wire_available),
             'wire_changed': bool(wire_changed),
             'read_collapsed': bool(read_collapsed),
             'namespace_verified': bool(namespace_verified),
             'cache_read': int(cache_read) if cache_read is not None else None,
             'cache_write': int(cache_write or 0),
-            'gap_s': round(float(elapsed or 0), 1),
-            # What this round was compared against: 'live' (in-memory
-            # predecessor), 'durable' (persisted predecessor after a cold
-            # start: hoisted digests, routing and gap only) or 'none'.
+            'elapsed': float(elapsed or 0.0),
             'baseline': baseline,
-        }
-        from lib.llm.cache_exchange import loggable_cache_exchange
-        exchange = loggable_cache_exchange(cache_exchange)
-        if exchange is not None:
-            rec['exchange'] = exchange
-        if responses_usage is not None:
-            # These are independently observed terminal counters, not the
-            # compatibility view used by billing and context policy.
-            rec['input_tokens'] = responses_usage['input_tokens']
-            rec['cache_write'] = responses_usage['cache_write']
-            rec['responses_usage_status'] = responses_usage['status']
-        # The model this round ran on. Without it EVERY cost aggregation over
-        #   these records has to price the whole table at one rate, which is an
-        #   approximation nobody can bound: the real fleet spans two orders of
-        #   magnitude (Opus family 0.04525 vs gemini-3-flash 0.00109 CNY/1k
-        #   cache-write), so a single-rate total forced a paragraph of caveat
-        #   onto every outbound cost figure.
-        #
-        #   Recorded RAW — the wire/logical id exactly as handed to
-        #   detect_cache_break. Deliberately NOT alias-normalised here: that is
-        #   lib/llm_dispatch's job, and doing it at this seam would create a
-        #   second alias table to drift against the first.
-        #
-        #   Historical rows will never have this field (records are stamped at
-        #   write time), so every consumer MUST tolerate its absence and fall
-        #   back rather than dropping the row.
-        if model:
-            rec['model'] = str(model)
-        # 'conversation' (root agent), 'isolated' (child/transient invocation)
-        # or 'unscoped'. One route can serve both lanes very differently, so
-        # cache health is only comparable within a lane.
-        if lane:
-            rec['lane'] = lane
-        # Tool definitions on the request. A gateway may serve one route from
-        # caches that behave differently by request shape, so read share is
-        # also compared across tool-surface sizes.
-        if tool_count is not None:
-            rec['tools'] = int(tool_count)
-        # The provider-visible surface actually sent, after Tool Search,
-        # budgets and protocol translation; ``tools`` above is the task's
-        # logical catalog. On the Sankuai Claude route reuse followed the
-        # joined sent names, not the catalog (docs/LLM_COST_OPTIMIZATION.md,
-        # "Gateway tool-name budget").
-        if wire_tool_count is not None:
-            rec['wire_tools'] = int(wire_tool_count)
-        if wire_tool_name_bytes is not None:
-            rec['wire_tool_name_bytes'] = int(wire_tool_name_bytes)
-        if wire_tool_name_budget_bytes:
-            rec['wire_tool_name_budget_bytes'] = int(wire_tool_name_budget_bytes)
-        if cold_group:
-            rec['cold_group'] = str(cold_group)
-        # Wire slots that carried the lineage's cache-affinity key
-        # (lib/llm/cache_affinity.py), e.g. 'Mt-Session-Id'. Reports split
-        # read-back by carrier: a lineage that still reads an OLDER round's
-        # entry while carrying a key shows that the hop ignored the key.
-        if affinity:
-            rec['affinity'] = str(affinity)
-        # Address the request's connection reached (gateway or proxy hop,
-        # lib/http_transport/outbound.py). A gateway host can resolve to several
-        # addresses; this keeps "did consecutive rounds enter through the same
-        # one" checkable per round (docs/LLM_COST_OPTIMIZATION.md, "Gateway
-        # address and cache domains").
-        if peer:
-            rec['peer'] = str(peer)
-        if isinstance(request_identity, dict):
-            identity = {key: request_identity[key] for key in (
-                'semantic_request_id', 'provider_prefix_id')
-                if isinstance(request_identity.get(key), str)
-                and len(request_identity[key]) == 64
-                and all(char in '0123456789abcdef' for char in request_identity[key])}
-            if len(identity) == 2:
-                rec['request_identity'] = identity
-                if isinstance(trace_id, str) and trace_id:
-                    rec['trace_id'] = trace_id
-        # The RAW wire-culprit tokens (e.g. '<ttl-flip>', '<mid-out-of-window>',
-        # 'assistant.content', '<hoisted>.system') that drove _wire_prefix_changed
-        # this round. Emitted so a post-fix live A/B can see the ACTUAL driver of
-        # a break, not only the final bucket — disambiguating whether a
-        # body_identical=False round was a genuine content mutation vs a
-        # layout/ttl token. Best-effort: capped to keep the line small.
-        if culprits:
-            rec['culprits'] = [str(c) for c in list(culprits)[:8]]
-        import json as _json
-        logger.info('[CacheRoundRecord] %s', _json.dumps(rec, sort_keys=True))
-        _health.read_share_monitor.observe(rec)
+            'exchange': exchange,
+            'responses_usage': responses_usage,
+            'model': str(model) if model else '',
+            'lane': lane or '',
+            'tool_count': int(tool_count) if tool_count is not None else None,
+            'wire_tool_count': int(wire_tool_count) if wire_tool_count is not None else None,
+            'wire_tool_name_bytes': int(wire_tool_name_bytes) if wire_tool_name_bytes is not None else None,
+            'wire_tool_name_budget_bytes': int(wire_tool_name_budget_bytes) if wire_tool_name_budget_bytes else None,
+            'cold_group': str(cold_group) if cold_group else '',
+            'affinity': str(affinity) if affinity else '',
+            'peer': str(peer) if peer else '',
+            'request_identity': request_identity if isinstance(request_identity, dict) else None,
+            'trace_id': trace_id if isinstance(trace_id, str) else '',
+            'culprits': [str(c) for c in list(culprits or [])[:8]],
+        })
+        logger.info('[CacheRoundRecord] %s', built['json_line'])
+        _health.read_share_monitor.observe(built['record'])
     except Exception as _rre:
         logger.debug('[CacheTrack] round-record emit failed: %s', _rre)
 
 
 def _emit_pending_l2_roi(prev, conv_id, cache_write, cache_read, usage, *,
                          user_id, model, now, responses_usage):
-    """Pair the stashed L2 'saved' half with this round's OBSERVED re-billed
-    half and emit ONE structured ROI metric, then clear the stash.
-
-    THIS round's prompt was rebuilt from the summarized prefix, so its
-    cache_write is the OBSERVED re-billed half (outcome='paired'). On
-    OpenAI-compat routes cache_write is never metered — the rebuild is billed
-    as uncached input instead, so record what this round actually paid at the
-    base rate (split_input_tokens) as the honest rebuild-cost proxy. A
-    call_count of 0 means the pairing round is this task thread's R1: its
-    cold read also carries the per-turn recomposition break, so flag the
-    boundary for the analysis.
-    """
     _roi = prev.pending_l2_roi
     prev.pending_l2_roi = None
     _uncached_next = None
@@ -446,38 +279,22 @@ def _emit_pending_l2_roi(prev, conv_id, cache_write, cache_read, usage, *,
                  turn_boundary=(prev.call_count == 0),
                  model=model or '', now=now)
 
+
 def _cache_observation_elapsed(prev, now, scope, key, user_id, conv_id,
                                durable_time=0.0):
-    # FIX: compute elapsed BEFORE updating state so TTL detection works.
-    # Previously, elapsed was computed AFTER setting last_update_time = now,
-    # which meant it was always 0, making the >5min TTL check dead code.
     if prev.last_update_time:
-        elapsed = now - prev.last_update_time
-    else:
-        # Fresh per-thread state (a new task's round-1 on a fresh run_task
-        # thread): the thread's own clock starts at 0, which made gap_s a
-        # broken 0.0 on EXACTLY the records where the TTL-window question
-        # matters (turn_boundary_rebill — measured 44/44 records 2026-08-01
-        # reporting gap_s=0.0). Fall back to the NEWEST sibling thread's
-        # timestamp for the same conv — the previous turn's true send time.
-        # Runs under _cache_lock, so the sibling scan is race-free.
-        # A cold scoped round 1 has no sibling; the persisted predecessor
-        # round carries the previous send time instead.
-        _latest_sib = float(durable_time or 0.0)
-        for _sk, _sst in _cache_states.items():
-            if (scope is None and _sk[0] == user_id
-                    and _sk[1] == conv_id and _sk != key
-                    and _sst.last_update_time > _latest_sib):
-                _latest_sib = _sst.last_update_time
-        elapsed = now - _latest_sib if _latest_sib else 0
-
-    return elapsed
+        return now - prev.last_update_time
+    _latest_sib = float(durable_time or 0.0)
+    for _sk, _sst in _cache_states.items():
+        if (scope is None and _sk[0] == user_id
+                and _sk[1] == conv_id and _sk != key
+                and _sst.last_update_time > _latest_sib):
+            _latest_sib = _sst.last_update_time
+    return now - _latest_sib if _latest_sib else 0
 
 
 @dataclass(frozen=True)
 class _RoundBaseline:
-    """What this round is compared against, with its durable-only evidence."""
-
     kind: str
     elapsed: float
     culprits: tuple = ()
@@ -486,8 +303,6 @@ class _RoundBaseline:
 
 def _round_baseline(prev, now, scope, key, user_id, conv_id, wire_evidence,
                     model, cache_read) -> _RoundBaseline:
-    """Round 1 of a cold invocation compares against the persisted
-    predecessor; any in-memory predecessor (copied or own) is 'live'."""
     durable = (scope.durable_baseline
                if scope is not None and prev.call_count == 0
                and scope.rounds_seen == 0 else None)
@@ -495,8 +310,7 @@ def _round_baseline(prev, now, scope, key, user_id, conv_id, wire_evidence,
         prev, now, scope, key, user_id, conv_id,
         durable_time=(durable or {}).get('updated_at', 0.0))
     if not durable:
-        return _RoundBaseline('live' if prev.call_count > 0 else 'none',
-                              elapsed)
+        return _RoundBaseline('live' if prev.call_count > 0 else 'none', elapsed)
     comparison = compare_durable_baseline(
         durable, wire_evidence, conv_id=conv_id, model=model,
         cache_read=cache_read)
@@ -505,11 +319,6 @@ def _round_baseline(prev, now, scope, key, user_id, conv_id, wire_evidence,
 
 
 def _round_record_context(scope, tools, model, call_count, wire_evidence, usage) -> dict:
-    """Record fields naming this round's request groups, keyed as the finisher's.
-
-    ``cold_group`` is read before the round is observed, so a round is judged
-    against the split its predecessors established.
-    """
     lane = ('unscoped' if scope is None
             else 'conversation' if scope.lane == 'conversation'
             else 'isolated')
@@ -519,17 +328,19 @@ def _round_record_context(scope, tools, model, call_count, wire_evidence, usage)
         'wire_tool_name_bytes': wire_evidence.tool_name_bytes})
     routing = wire_evidence.routing if isinstance(wire_evidence.routing, dict) else {}
     network_route = (usage or {}).get('_network_route')
-    return {'lane': lane, 'tool_count': tool_count,
-            'peer': (network_route.get('peer') or ''
-                     if isinstance(network_route, dict) else ''),
-            'request_identity': (usage or {}).get('_request_identity'),
-            'cache_exchange': (usage or {}).get('_cache_exchange'),
-            'trace_id': (usage or {}).get('trace_id', ''),
-            'wire_tool_count': wire_evidence.tool_count,
-            'wire_tool_name_bytes': wire_evidence.tool_name_bytes,
-            'wire_tool_name_budget_bytes': wire_evidence.tool_name_budget_bytes,
-            'cold_group': cold_group,
-            'affinity': str(routing.get('affinity') or '').split('@', 1)[0]}
+    return {
+        'lane': lane, 'tool_count': tool_count,
+        'peer': (network_route.get('peer') or ''
+                 if isinstance(network_route, dict) else ''),
+        'request_identity': (usage or {}).get('_request_identity'),
+        'cache_exchange': (usage or {}).get('_cache_exchange'),
+        'trace_id': (usage or {}).get('trace_id', ''),
+        'wire_tool_count': wire_evidence.tool_count,
+        'wire_tool_name_bytes': wire_evidence.tool_name_bytes,
+        'wire_tool_name_budget_bytes': wire_evidence.tool_name_budget_bytes,
+        'cold_group': cold_group,
+        'affinity': str(routing.get('affinity') or '').split('@', 1)[0],
+    }
 
 
 def _cache_verdict_finisher(
@@ -544,16 +355,7 @@ def _cache_verdict_finisher(
     cold_group='', affinity='', request_identity=None, trace_id='', peer='',
     round_baseline=None, responses_usage=None, cache_exchange=None,
 ):
-    """Freeze this round's evidence for consistent telemetry and returned verdicts."""
     def _finish(v, record_as=None):
-        """Emit the per-round record, then return the DETECTOR's verdict.
-
-        ``record_as`` decouples what is RECORDED from what is RETURNED. A
-        round can be honestly bucketed as ``indeterminate`` in telemetry
-        while the function still returns ``None`` to its callers — the
-        return value is the confirmed-break signal that drives behaviour,
-        and an unconcluded round must NOT start claiming a confirmed break.
-        """
         _emit_round_record(
             conv_id, prev.call_count,
             record_as if record_as is not None else v,
@@ -577,182 +379,57 @@ def _cache_verdict_finisher(
             peer=peer, baseline=round_baseline.kind, responses_usage=responses_usage,
             cache_exchange=cache_exchange)
         if v:
-            # Keep legacy keys and the primary ledger bucket, but never
-            # discard independent evidence merely because another reason
-            # won the classifier's display precedence.
-            v = dict(v)
-            for code, detail in client_changes.items():
-                v.setdefault(code, detail)
-            if prefix_mutation_break:
-                culprits = _wire_culprits if _wire_available else _prefix_culprits
-                v.setdefault('prefix_mutation',
-                             'prefix changed: ' + ', '.join(culprits or []))
-            if _ns_switch:
-                v.setdefault('cache_namespace_switch',
-                             'Observed routing fields changed: ' + ', '.join(_ns_switch)
-                             + '; this does not establish server cache causality.')
-            if _ttl_flip:
-                v.setdefault('cache_ttl_flip', 'Provider-bound cache marker TTL changed.')
-            if _breakpoint_lost:
-                v.setdefault('cache_breakpoint_lost', 'Provider-bound cache marker regressed.')
-            reasons = []
-            for code, detail in v.items():
-                if code in ('prev_read', 'read', 'gap_s', 'cold_write_gap_s'):
-                    continue
-                evidence = 'inferred'
-                if code in ('tools', 'system_prompt', 'model', 'message_count'):
-                    evidence = 'source_only'
-                if ((code == 'tools' and _wire_tools_verified)
-                        or (code == 'system_prompt' and _wire_system_verified)
-                        or (code == 'prefix_mutation' and _wire_prefix_changed)
-                        or code in ('cache_namespace_switch', 'cache_ttl_flip',
-                                    'cache_breakpoint_lost')):
-                    evidence = 'wire_verified'
-                elif code == 'prefix_mutation':
-                    evidence = 'source_only'
-                elif code == 'turn_boundary_rebill':
-                    evidence = 'provider_usage'
-                reasons.append({'code': code, 'detail': detail,
-                                'evidence': evidence})
-            baseline = (_cross_turn_prev_read if turn_boundary_break
-                        else prev_cache_read)
-            if baseline > cache_read:
-                reasons.append({
-                    'code': 'cache_read_drop',
-                    'detail': 'Provider-reported cache read decreased; '
-                              'this alone does not establish the cause.',
-                    'evidence': 'provider_usage',
-                    'prevRead': int(baseline), 'read': int(cache_read),
-                    'readDrop': int(baseline - cache_read),
-                })
-            v['reasons'] = reasons
+            return _rust_call('cache.enrich_verdict_reasons', {
+                'verdict': dict(v),
+                'client_changes': dict(client_changes or {}),
+                'prefix_mutation_break': bool(prefix_mutation_break),
+                'wire_available': bool(_wire_available),
+                'wire_culprits': list(_wire_culprits or []),
+                'prefix_culprits': list(_prefix_culprits or []),
+                'ns_switch': list(_ns_switch or []),
+                'ttl_flip': bool(_ttl_flip),
+                'breakpoint_lost': bool(_breakpoint_lost),
+                'wire_tools_verified': bool(_wire_tools_verified),
+                'wire_system_verified': bool(_wire_system_verified),
+                'wire_prefix_changed': bool(_wire_prefix_changed),
+                'turn_boundary_break': bool(turn_boundary_break),
+                'cross_turn_prev_read': int(_cross_turn_prev_read),
+                'prev_cache_read': int(prev_cache_read),
+                'cache_read': int(cache_read),
+            })
         return v
     return _finish
-
-
-def _report_indeterminate_round(conv_id, prev, *, cache_write, elapsed,
-                                was_compaction, advertised_rewrite,
-                                expected_rewrite_index) -> dict:
-    """Log a zero-read substantial write that no break gate explained and
-    return its ``indeterminate`` ledger record."""
-    if advertised_rewrite:
-        logger.info(
-            '[CacheTrack] conv=%s call=%d zero-read write after an '
-            'advertised compaction rewrite: cache_write=%d '
-            '(gap=%.1fs, advertised api-form index %d) — counted as '
-            'indeterminate.',
-            conv_id, prev.call_count, cache_write, elapsed,
-            expected_rewrite_index)
-    else:
-        logger.warning(
-            '[CacheTrack] conv=%s call=%d INDETERMINATE: cache_write=%d '
-            'read=0 (gap=%.1fs, compaction=%s) but no break gate fired '
-            '— the spend is real but the cause is unresolved. Counted '
-            'as indeterminate, NOT as no_break: a zero-read rebuild '
-            'must not be filed alongside genuine cache hits.',
-            conv_id, prev.call_count, cache_write, elapsed,
-            was_compaction)
-    return {
-        'indeterminate': (
-            'zero read-back on a substantial write, but no break gate '
-            'could fire'
-            + (' because this round followed a compaction, which is '
-               'structurally exempt from every break predicate'
-               if was_compaction else '')
-            + (' because an advertised bounded compaction rewrite '
-               'covered the first prefix change'
-               if advertised_rewrite else '')
-            + '. The spend is real and counted here; the CAUSE is '
-            'unresolved — this round is NOT evidence of a healthy '
-            'cache.')}
-
-
-def _report_uncached_round(conv_id, prev, *, prompt_tokens, markers) -> dict:
-    """Log a cacheable Claude round with no cache activity and return its
-    ``uncached`` ledger record, naming which side the wire markers implicate."""
-    count = markers.get('count') if isinstance(markers, dict) else None
-    if count == 0:
-        evidence = ('no cache_control marker reached the wire, so the client '
-                    'never asked for caching (a client-side breakpoint '
-                    'regression)')
-    elif isinstance(count, int) and count > 0:
-        evidence = (f'{count} cache_control marker(s) were on the wire, so the '
-                    'gateway dropped them, does not cache this route, or does '
-                    'not report cache usage')
-    else:
-        evidence = ('wire markers were not captured, so the client and '
-                    'provider sides cannot be told apart')
-    logger.warning(
-        '[CacheTrack] conv=%s call=%d UNCACHED: input=%d cache_read=0 '
-        'cache_write=0 — %s. Counted as uncached, NOT as no_break.',
-        conv_id, prev.call_count, prompt_tokens, evidence)
-    return {'uncached': (
-        'the provider reported no cache read and no cache write on a '
-        f'cacheable prompt ({prompt_tokens} input tokens), so the whole prompt '
-        f'was billed at the uncached input rate: {evidence}.')}
 
 
 def _unconfirmed_round_record(conv_id, prev, *, model, usage, cache_read,
                               cache_write, elapsed, was_compaction,
                               advertised_rewrite, expected_rewrite_index,
                               markers) -> dict | None:
-    """Return the ledger record for a round with no confirmed break, or None
-    when it is a genuine ``no_break``; the detector still returns None."""
-    if cache_read is None:
-        return {'indeterminate': 'No valid provider-reported Responses cache read.'}
-    # ── INDETERMINATE vs genuinely-no-break ──
-    # This round paid to write a substantial prefix and read back NOTHING,
-    # yet no break gate fired. That is not "the cache was reused fine" — it
-    # is "we could not tell", and recording both under `no_break` is what
-    # let real spend hide behind a healthy-looking bucket.
-    #
-    # THE ACTUAL SUPPRESSOR IS COMPACTION, measured — not gate starvation.
-    # All three break predicates carry `and not was_compaction`, so a
-    # compacted round with a huge zero-read write is structurally exempt
-    # from every gate and lands here. (An earlier version of this fix
-    # asserted the cause was a miss-predecessor starving the gates; that is
-    # FALSE — `prev_prefix_tokens` is prev_read + prev_write, so a
-    # zero-read predecessor with a large write still satisfies no_reuse's
-    # threshold. Verified directly against _classify_break.)
-    #
-    # The exemption is right for the RETURN value: a compaction legitimately
-    # rebuilds its prefix, so it is not a confirmed break and must not be
-    # blamed on the gateway. But it is wrong for the LEDGER: the tokens were
-    # really paid for, and filing them as `no_break` makes a rebuild look
-    # like a cache hit. Recording them as indeterminate keeps the spend
-    # visible and the cause honestly unresolved.
-    #
-    # Requires a genuine PREDECESSOR. ``prev.call_count`` has already been
-    # incremented for THIS round by the time we get here, so round 1 sees
-    # it as 1 — the guard must be > 1, not > 0, or every cold start is
-    # mislabelled as an unknown. A first round had nothing to read back.
-    gates_starved = (
-        prev.call_count > 1
-        and cache_read == 0
-        and cache_write >= _MIN_NO_REUSE_TOKENS
-    )
-    if gates_starved:
-        return _report_indeterminate_round(
-            conv_id, prev, cache_write=cache_write, elapsed=elapsed,
-            was_compaction=was_compaction,
-            advertised_rewrite=advertised_rewrite,
-            expected_rewrite_index=expected_rewrite_index)
-    # A cacheable Claude round with no cache activity at all paid the base
-    # input rate for its whole prompt. Like the indeterminate case it is a
-    # ledger fact, not a confirmed break: the return value stays None.
-    if is_responses_usage(usage):
-        return None  # this legacy floor-only verdict is for Messages
-    prompt_tokens = split_input_tokens(usage)[1]
-    if uncached_round(claude=is_claude(model), call_count=prev.call_count,
-                      cache_read=cache_read, cache_write=cache_write,
-                      prompt_tokens=prompt_tokens):
-        return _report_uncached_round(
-            conv_id, prev, prompt_tokens=prompt_tokens, markers=markers)
-    return None
+    is_resp = is_responses_usage(usage)
+    prompt_tokens = 0 if (is_resp or cache_read is None) else split_input_tokens(usage)[1]
+    res = _rust_call('cache.unconfirmed_round_record', {
+        'conv_id': conv_id or '',
+        'call_count': int(prev.call_count),
+        'cache_read': cache_read,
+        'cache_write': int(cache_write or 0),
+        'elapsed': float(elapsed or 0.0),
+        'was_compaction': bool(was_compaction),
+        'advertised_rewrite': bool(advertised_rewrite),
+        'expected_rewrite_index': int(expected_rewrite_index),
+        'is_responses': bool(is_resp),
+        'claude': bool(is_claude(model)),
+        'prompt_tokens': int(prompt_tokens),
+        'markers': markers if isinstance(markers, dict) else None,
+    })
+    if res.get('log_message'):
+        if res.get('log_level') == 'warning':
+            logger.warning('%s', res['log_message'])
+        else:
+            logger.info('%s', res['log_message'])
+    return res.get('record')
 
 
 def _metering_for_comparison(usage, responses_usage, observed_read, previous: CacheState):
-    """Separate the current observation from the read eligible for a drop verdict."""
     input_tokens = None
     if responses_usage is not None:
         input_tokens = responses_usage['input_tokens']
@@ -764,8 +441,6 @@ def _metering_for_comparison(usage, responses_usage, observed_read, previous: Ca
     comparable_read = cache_read
     if (previous.last_cache_read_unobserved
             or (responses_usage is not None and previous.call_count == 0)):
-        # Neither the read before a gap nor a durable last-known read proves
-        # what an immediately preceding Responses wire actually read.
         comparable_read = None
     return input_tokens, cache_read, cache_write, comparable_read
 
@@ -783,36 +458,15 @@ def detect_cache_break(
     cache_prefix_hwm_sink: Callable[[int], None] | None = None,
     last_turn_cache_read_sink: Callable[[int], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Two-phase cache break detection.
-
-    Phase 1: Compare system/tools/model hashes to detect WHAT changed.
-    Phase 2: Check API-reported cache_read_tokens to confirm whether
-             a break actually occurred.
-
-    Returns a dict describing what changed, or None if no break detected.
-    Logs warnings on significant cache breaks for cost diagnostics.
-
-    Provider-bound fingerprints override source-level fallbacks. Compaction
-    and advertised bounded rewrites keep their existing exclusions; comparison
-    always precedes baseline mutation and guarded checkpoint publication.
-    """
+    """Two-phase cache break detection (pure domain powered by Rust)."""
     if not conv_id:
         return None
     responses_usage = None
     if is_responses_usage(usage):
         responses_usage = (reported_responses_input_usage(usage)
                            or responses_input_usage_evidence(None))
-
     now = time.time()
-
     _key = _state_key(conv_id, user_id=user_id)
-    # Cross-turn cache_read is consumed ONLY by the new-thread round-1 verdict.
-    # Avoid scanning every sibling state (and possibly the durable settings
-    # store) on every steady-state provider round. Peek under the shared lock,
-    # release it before get_prev_turn_cache_read (which takes the same lock),
-    # and skip the lookup entirely once this thread has a completed call. A
-    # pre-call compaction placeholder also needs no baseline here because its
-    # expected drop is explicitly suppressed by compaction_pending.
     with _cache_lock:
         _current = _cache_states.get(_key)
         _needs_cross_turn_read = (
@@ -820,7 +474,6 @@ def detect_cache_break(
             or (_current.call_count == 0 and not _current.compaction_pending)
         )
     _scope = _current_invocation(conv_id, user_id)
-
     durable = durable and (_scope is None or _scope.lane == 'conversation')
     _observed_read = (responses_usage['cache_read'] if responses_usage is not None
                       else observed_cache_read(usage))
@@ -838,38 +491,25 @@ def detect_cache_break(
             _cache_states[_key] = prev
 
         _wire_evidence = _wire_evidence_from_usage(usage)
-
         client_evidence = _detect_client_changes(
             prev, messages, tools, model, _wire_evidence, conv_id=conv_id)
         msg_count = client_evidence.message_count
         client_changes = client_evidence.client_changes
-        _prefix_mutated = client_evidence.prefix_mutated
-        _prefix_culprits = client_evidence.prefix_culprits
         _api_first_changed = client_evidence.first_changed_prefix_index
 
-        # ── Phase 2: Check API-reported cache stats ──
         input_tokens, cache_read, cache_write, comparable_read = _metering_for_comparison(
             usage, responses_usage, _observed_read, prev)
         prev_cache_read = prev.last_cache_read_tokens
+        prev_cache_write = prev.last_cache_write_tokens
+        prev_call_count = prev.call_count
 
         _baseline = _round_baseline(prev, now, _scope, _key, user_id, conv_id,
                                     _wire_evidence, model, comparable_read)
         elapsed = _baseline.elapsed
 
-        # Handle compaction: if compaction happened, a drop in cache_read
-        # is expected — don't flag it as a break. Capture the flag BEFORE
-        # resetting it; the break/no-reuse guards below must see the value
-        # this round had, not the already-cleared False.
-        #
-        # Bounded in-place rewrites (intended_rewrite_index) do NOT raise
-        # compaction_pending. Capture and clear expected_rewrite_index here
-        # so token-drop / prefix_mutation gates can treat a first api-form
-        # change at or after that index as advertised, while leaving TTL,
-        # namespace, and earlier-mutation detectors live.
         _was_compaction = prev.compaction_pending
         try:
-            _expected_rewrite_index = int(
-                getattr(prev, 'expected_rewrite_index', -1))
+            _expected_rewrite_index = int(getattr(prev, 'expected_rewrite_index', -1))
         except (TypeError, ValueError):
             _expected_rewrite_index = -1
         if prev.compaction_pending:
@@ -881,37 +521,15 @@ def detect_cache_break(
                     conv_id, prev_cache_read, cache_read)
         if _expected_rewrite_index >= 0:
             prev.expected_rewrite_index = -1
-        # Api-form index space (prefix-field hashes), NOT wire_fp positions.
-        # Anthropic hoists system, merges same-role turns, and wraps tool
-        # results, so a wire first_changed_index is not comparable to
-        # notify_compaction(intended_rewrite_index=...).
         _expected_covers = (
             _expected_rewrite_index >= 0
             and _api_first_changed >= _expected_rewrite_index
         )
-        # ── Phase-C: complete a pending L2 ROI record ──
-        # An L2 force-summary event stashed its 'saved' half via
-        # record_l2_compaction. THIS round is the one whose prompt was rebuilt
-        # from the summarized prefix, so its cache_write is the tokens re-billed
-        # BECAUSE the summary busted the prefix. Pair the two halves and emit
-        # ONE structured metric with both sides populated, then clear it.
         if prev.pending_l2_roi is not None:
             _emit_pending_l2_roi(
                 prev, conv_id, cache_write, cache_read, usage,
                 user_id=user_id, model=model, now=now, responses_usage=responses_usage)
 
-        # ── Authoritative wire-fingerprint prefix diff ──
-        # `usage['_wire_fp']` is the post-translation, envelope-agnostic
-        # fingerprint of the ACTUAL bytes sent this round (captured in
-        # prepare_request — the only point after add_cache_breakpoints AND
-        # openai_body_to_anthropic). Diffing it against the previous round's
-        # stored fingerprint is GROUND TRUTH for prefix mutation, unlike the
-        # fallback field reconstruction above which is blind to the
-        # build_body / breakpoint / anthropic-translation transforms. When
-        # present it OVERRIDES the reconstruction's verdict:
-        #   * identical → no observed local prefix change, NOT proof of a
-        #                 server cause or of unobserved upstream transformations.
-        #   * differ → identifies a concrete provider-bound field change.
         wire_comparison = compare_wire_evidence(
             prev, _wire_evidence, conv_id=conv_id,
             was_compaction=_was_compaction, expected_covers=_expected_covers,
@@ -920,88 +538,36 @@ def detect_cache_break(
             message_count=msg_count, cache_read=comparable_read,
         )
         _wire_available = _wire_evidence.fingerprint is not None
-        _cur_wire_routing = _wire_evidence.routing
-        _cur_wire_region = _wire_evidence.region
-        _wire_comparable = wire_comparison.comparable
-        _wire_bytes_comparable = wire_comparison.bytes_comparable
-        _wire_prefix_changed = wire_comparison.prefix_changed
-        _wire_culprits = wire_comparison.culprits
-        _first_changed_idx = wire_comparison.first_changed_index
-        _mutation_inside_prior_prefix = wire_comparison.mutation_inside_prior_prefix
-        _advertised_rewrite = wire_comparison.advertised_rewrite
-
-        # ── Cache-NAMESPACE routing diff (the last body-invisible client var) ──
-        # Anthropic prompt caching is namespaced by (upstream key + anthropic-beta
-        # header + endpoint). The dispatch layer CAN flip the key mid-conversation
-        # (cooldown/429/401/timeout → sticky key scored inf → rebind, which drags
-        # the endpoint along) and the extended-cache-ttl beta is latched per-TASK,
-        # so a new turn can re-latch a changed global. When any flips, a
-        # BYTE-IDENTICAL prefix lands on a COLD namespace → a client-caused cold
-        # miss the BODY fingerprints above are blind to. Diffing the routing
-        # fingerprint BEFORE the break verdict lets the byte-identical branch
-        # NAME this client switch instead of laundering it into "server-side".
-        # A missing side (mid-deploy / non-Claude / capture failure) is inert.
         _ns_switch, _ns_verified_same = _detect_namespace_switch(
-            current_routing=_cur_wire_routing,
+            current_routing=_wire_evidence.routing,
             previous_state=prev,
             was_compaction=_was_compaction,
             conv_id=conv_id,
         )
-
-        # ── Phase-2 break classification (pure; see _classify_break) ──
-        #   api_break        — cache_read dropped from a prior high read.
-        #   no_reuse         — large fresh write, zero read, established prefix.
-        #   partial_no_reuse — large write repeated while read stayed pinned
-        #                      (conversation body re-billed uncached).
-        _prev_prefix_tokens = (prev.last_cache_read_tokens
-                               + prev.last_cache_write_tokens)
-        prev_cache_write = prev.last_cache_write_tokens
-        api_break, no_reuse, partial_no_reuse = (
-            (False, False, False) if comparable_read is None else _classify_break(
-                call_count=prev.call_count, was_compaction=_was_compaction,
-                prev_cache_read=prev_cache_read, cache_read=comparable_read,
-                prev_cache_write=prev_cache_write, cache_write=cache_write,
-                prev_prefix_tokens=_prev_prefix_tokens))
-        _remaining_prefix_floor_miss = (
-            comparable_read is not None and _expected_covers
-            and _expected_rewrite_index > 0
-            and prev_cache_read > _MIN_CACHE_MISS_TOKENS
-            and cache_read < _MIN_CACHE_MISS_TOKENS
-        )
-        if _expected_covers and not _remaining_prefix_floor_miss:
-            api_break = False
-            no_reuse = False
-            partial_no_reuse = False
-
-        # ── Round-1 (new-turn) boundary re-bill — the statistics blind spot ──
-        # _classify_break's three predicates ALL gate on call_count > 0, so the
-        # FIRST round of every user turn (a fresh run_task thread → a fresh
-        # CacheState with call_count == 0) is structurally exempt: the previous
-        # turn's warm cached prefix that this round did NOT read back is never
-        # counted. That is exactly the "stats too optimistic" gap. Feed the
-        # CROSS-TURN baseline (the previous turn's final cached-prefix read,
-        # recovered across the thread boundary) so a genuine round-1 read
-        # collapse is classified and counted. Gated on call_count == 0 (round-1
-        # only — later rounds go through _classify_break's within-turn baseline)
-        # AND on a real prior warm prefix (> _MIN_CACHE_MISS_TOKENS), so a
-        # genuine first-ever call (baseline 0, cold start) stays a benign
-        # first-time cache write, never a false break. On round-1 no OTHER break
-        # predicate can fire (they all require call_count > 0), so this branch
-        # never conflicts with the client-side / namespace verdicts below.
-        turn_boundary_break = (
-            comparable_read is not None
-            and (prev.call_count == 0 or _is_turn_start)
-            and not _was_compaction
-            and _cross_turn_prev_read > _MIN_CACHE_MISS_TOKENS
-            and cache_read < _cross_turn_prev_read * 0.95
-            and (_cross_turn_prev_read - cache_read) >= _MIN_CACHE_MISS_TOKENS
-        )
-
         _wire_tools_verified = _region_hash_changed(
-            prev.wire_region, _cur_wire_region, 'tools')
+            prev.wire_region, _wire_evidence.region, 'tools')
         _wire_system_verified = _region_hash_changed(
-            prev.wire_region, _cur_wire_region, 'system')
-        # ── Update state (AFTER elapsed computation) ──
+            prev.wire_region, _wire_evidence.region, 'system')
+
+        gates = _rust_call('cache.evaluate_break_gates', {
+            'call_count': int(prev_call_count),
+            'was_compaction': bool(_was_compaction),
+            'expected_covers': bool(_expected_covers),
+            'expected_rewrite_index': int(_expected_rewrite_index),
+            'prev_cache_read': int(prev_cache_read),
+            'prev_cache_write': int(prev_cache_write),
+            'cache_write': int(cache_write),
+            'comparable_read': comparable_read,
+            'is_turn_start': bool(_is_turn_start),
+            'cross_turn_prev_read': int(_cross_turn_prev_read),
+            'wire_available': bool(_wire_available),
+            'wire_comparable': bool(wire_comparison.comparable),
+            'wire_bytes_comparable': bool(wire_comparison.bytes_comparable),
+            'wire_prefix_changed': bool(wire_comparison.prefix_changed),
+            'client_prefix_mutated': bool(client_evidence.prefix_mutated),
+            'first_changed_idx': int(wire_comparison.first_changed_index),
+            'mutation_inside_prior_prefix': bool(wire_comparison.mutation_inside_prior_prefix),
+        })
 
         advance_cache_observation(
             prev, client_evidence, _wire_evidence, scope=_scope,
@@ -1012,90 +578,29 @@ def detect_cache_break(
             last_turn_cache_read_sink=last_turn_cache_read_sink,
         )
 
-        # When the authoritative wire fingerprint is available it REPLACES
-        #   the client-side reconstruction as the prefix-mutation signal — it
-        #   reflects the real sent bytes, so it neither misses a transform the
-        #   reconstruction is blind to (downscale re-encode, anthropic re-dump)
-        #   nor cries wolf on a benign wrapping the reconstruction over-counts.
-        #   The reconstruction (_prefix_mutated) is used ONLY as a fallback when
-        #   no wire fingerprint was captured (non-Claude / capture failure).
-        if _wire_available:
-            _prefix_mutated = _wire_prefix_changed
-            _prefix_culprits = _wire_culprits
-        _wire_proven_identical = (
-            _wire_comparable and _wire_bytes_comparable and not _wire_prefix_changed)
-
-        # A silent prefix-byte mutation counts as a CONFIRMED surfaced break
-        # when either provider accounting reports a real cache_write OR the API
-        # authoritative wire capture reports a mutation AND the API reports a
-        # material collapse from the previous warm cache_read.  Some OpenAI-
-        # compatible gateways (including the incident's Kimi route) always
-        # report cache_write=0, so requiring write metering launders a wire-
-        # proven client mutation into the generic server_side branch.  Without
-        # wire capture, the legacy write threshold remains required.
-        # A byte change without either cost signal remains diagnostic-only.
-        #
-        # POSITION GATE (the (A)-vs-benign-tail discriminator). A byte change
-        #   is a genuine WHOLE-PREFIX break (an already-cached message rewritten
-        #   in place → the illegal freeze-guard leak) ONLY when it lands INSIDE
-        #   the prior cached prefix, OR the read actually COLLAPSED this round
-        #   (cache_read fell materially below the prior read — the floor-miss
-        #   signature). A <bytes> change confined to the fresh / editable tail
-        #   while cache_read still reads back ~fully (observed on mrnnfvs6:
-        #   cache_w≈15–31k but cache_r stayed 206–273k / 88–99% hit) is a benign
-        #   tail re-bill, NOT a whole-body PREFIX MUTATION BREAK — flagging it as
-        #   one over-reports a miss that did not happen. When the wire fingerprint
-        #   is UNAVAILABLE (_first_changed_idx stays -1, e.g. non-Claude / capture
-        #   failure) we cannot place the mutation, so we keep the legacy
-        #   write-threshold behaviour rather than silently under-reporting.
-        _read_collapsed = api_break
-        _position_known = _first_changed_idx >= 0
-        _mutation_is_whole_prefix = (
-            _mutation_inside_prior_prefix or _read_collapsed
-            or not _position_known
+        _prefix_culprits = (
+            wire_comparison.culprits if _wire_available else client_evidence.prefix_culprits
         )
-        prefix_mutation_break = (
-            comparable_read is not None and _prefix_mutated
-            and not _was_compaction
-            and not _expected_covers
-            and (cache_write >= _MIN_CACHE_MISS_TOKENS
-                 or (_wire_available and _read_collapsed))
-            and _mutation_is_whole_prefix
-        )
-
-        if (api_break or no_reuse or partial_no_reuse or prefix_mutation_break
-                or turn_boundary_break):
+        if gates['confirmed']:
             prev.total_breaks += 1
 
-        # ── ALWAYS-ON per-round record (single-exit seam) ──
-        # `_finish(v)` emits ONE machine-readable [CacheRoundRecord] with the
-        # bucket (from single-source classify_verdict) then returns v, so the
-        # client-vs-upstream classification is a logged, greppable fact for
-        # EVERY round (break AND no-break) — the root fix for "monitoring
-        # insufficient". Defined BEFORE the break branch so the no-break path
-        # below can call it too.
-        _ttl_flip = '<ttl-flip>' in (_wire_culprits or [])
-        _breakpoint_lost = '<breakpoint-lost>' in (_wire_culprits or [])
-        _groups = _round_record_context(_scope, tools, model, prev.call_count, _wire_evidence, usage)
+        _ttl_flip = '<ttl-flip>' in (wire_comparison.culprits or [])
+        _breakpoint_lost = '<breakpoint-lost>' in (wire_comparison.culprits or [])
+        _groups = _round_record_context(
+            _scope, tools, model, prev.call_count, _wire_evidence, usage)
 
         _finish = _cache_verdict_finisher(
             conv_id, prev, _ns_switch, _ttl_flip,
-            _breakpoint_lost, _wire_proven_identical, _ns_verified_same, cache_read,
-            cache_write, elapsed, _wire_culprits, model,
-            _wire_available, _wire_prefix_changed, _read_collapsed, client_changes,
-            prefix_mutation_break, _prefix_culprits, _wire_tools_verified, _wire_system_verified,
-            turn_boundary_break, _cross_turn_prev_read, prev_cache_read,
+            _breakpoint_lost, gates['wire_proven_identical'], _ns_verified_same, cache_read,
+            cache_write, elapsed, wire_comparison.culprits, model,
+            _wire_available, wire_comparison.prefix_changed, gates['read_collapsed'],
+            client_changes, gates['prefix_mutation_break'], _prefix_culprits,
+            _wire_tools_verified, _wire_system_verified,
+            gates['turn_boundary_break'], _cross_turn_prev_read, prev_cache_read,
             **_groups, round_baseline=_baseline, responses_usage=responses_usage,
         )
 
-        # ── Report ──
-        # A cache break is "confirmed" when the API shows: a DROP from a prior
-        # high read (api_break), a large fresh write with zero read despite an
-        # established prefix (no_reuse), OR a large write repeated round-over-
-        # round while the read stays pinned (partial_no_reuse). All three mean
-        # we paid to rebuild (part of) the cache instead of reading it back.
-        if (api_break or no_reuse or partial_no_reuse or prefix_mutation_break
-                or turn_boundary_break):
+        if gates['confirmed']:
             report = BreakReport(
                 call_count=prev.call_count,
                 conv_id=conv_id,
@@ -1103,31 +608,29 @@ def detect_cache_break(
                 cache_write=cache_write,
                 previous_read=prev_cache_read,
                 previous_write=prev_cache_write,
-                elapsed=elapsed, ttl_window_s=wire_comparison.ttl_window_s,
+                elapsed=elapsed,
+                ttl_window_s=wire_comparison.ttl_window_s,
                 usage=usage,
                 client_changes=client_changes,
-                prefix_mutation_break=prefix_mutation_break,
-                turn_boundary_break=turn_boundary_break,
+                prefix_mutation_break=gates['prefix_mutation_break'],
+                turn_boundary_break=gates['turn_boundary_break'],
                 previous_turn_read=_cross_turn_prev_read,
-                prefix_mutated=_prefix_mutated,
+                prefix_mutated=gates['prefix_mutated'],
                 prefix_culprits=_prefix_culprits,
-                wire_proven_identical=_wire_proven_identical,
+                wire_proven_identical=gates['wire_proven_identical'],
                 namespace_switch=_ns_switch,
                 namespace_verified_same=_ns_verified_same,
-                wire_culprits=_wire_culprits,
-                no_reuse=no_reuse,
-                api_break=api_break,
-                partial_no_reuse=partial_no_reuse,
-                previous_prefix_tokens=_prev_prefix_tokens,
+                wire_culprits=wire_comparison.culprits,
+                no_reuse=gates['no_reuse'],
+                api_break=gates['api_break'],
+                partial_no_reuse=gates['partial_no_reuse'],
+                previous_prefix_tokens=gates['prev_prefix_tokens'],
                 cold_group=_groups['cold_group'],
                 round_baseline=_baseline,
             )
             return _finish(report_confirmed_break(report))
-        # ── No confirmed break: still emit the per-round record so the ledger
-        #    has EVERY round, not only misses. ──
+
         if client_changes:
-            # Client-side changes detected but cache wasn't broken (or no
-            # cache stats available) — log at debug level only.
             logger.debug(
                 '[CacheTrack] conv=%s call=%d client changes: %s '
                 '(cache_read: %d → %s, no confirmed break)',
@@ -1140,7 +643,7 @@ def detect_cache_break(
             conv_id, prev, model=model, usage=usage, cache_read=cache_read,
             cache_write=cache_write, elapsed=elapsed,
             was_compaction=_was_compaction,
-            advertised_rewrite=_advertised_rewrite,
+            advertised_rewrite=wire_comparison.advertised_rewrite,
             expected_rewrite_index=_expected_rewrite_index,
             markers=_wire_evidence.markers))
 

@@ -20,11 +20,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 DRIVERS = {'sqlite3', 'psycopg', 'psycopg2'}
 OFFLINE_DRIVER_IMPORT_ALLOWLIST = {
+    # Non-authority local SQLite utilities: neither opens the application DB.
+    # - lib/project_mod/impact_cache.py: reconstructible landing-test cache.
+    # - lib/storage/storage_capabilities.py: disposable temp-file WAL probe.
+    'lib/project_mod/impact_cache.py',
+    'lib/storage/storage_capabilities.py',
     # Offline operator tools run while the server/sidecar is stopped; routing
     # them through StorageClient is impossible by design.
     'scripts/migrate_pg_to_sqlite.py',
     'scripts/migrate_sqlite_to_postgres.py',
-    'scripts/storage_deep_clean.py',
     # Offline measurement harness: the rawsqlite engine-floor baseline opens
     # only its own disposable tempfile databases, never a live authority.
     'scripts/tofudb_perf_compare.py',
@@ -385,9 +389,13 @@ def test_client_and_business_routes_cannot_import_database_drivers():
     candidates = list((ROOT / 'lib' / 'storage').rglob('*.py'))
     candidates += list((ROOT / 'routes').rglob('*.py'))
     for path in candidates:
+        relative = path.relative_to(ROOT).as_posix()
+        if (relative == 'lib/storage/storage_capabilities.py'
+                or relative.startswith('lib/storage/tofudb_migration/')):
+            continue
         imports = _driver_imports(path)
         if imports:
-            offenders[str(path.relative_to(ROOT))] = imports
+            offenders[relative] = imports
     assert offenders == {}
 
 
@@ -396,7 +404,8 @@ def test_only_offline_tools_import_drivers_outside_sidecar():
     offenders = set()
     for path in _matching_files(r'^(?:import|from) (?:sqlite3|psycopg|psycopg2)'):
         relative = path.relative_to(ROOT).as_posix()
-        if relative.startswith('lib/storage_authority_sql/'):
+        if (relative.startswith('lib/storage_authority_sql/')
+                or relative.startswith('lib/storage/tofudb_migration/')):
             continue
         if _driver_imports(path):
             offenders.add(relative)
@@ -442,8 +451,12 @@ def test_offline_driver_gate_still_enforces_imports_without_search_binaries(
 
 def test_only_sidecar_owns_new_storage_connections_and_paths():
     for path in (ROOT / 'lib' / 'storage').rglob('*.py'):
+        relative = path.relative_to(ROOT).as_posix()
+        if relative.startswith('lib/storage/tofudb_migration/'):
+            continue
         source = path.read_text(encoding='utf-8')
-        assert '.connect(' not in source
+        if relative != 'lib/storage/storage_capabilities.py':
+            assert '.connect(' not in source
         assert 'TOFU_DB_PATH' not in source
         assert 'tofu.db' not in source
 
@@ -456,21 +469,10 @@ def test_sidecar_protocol_has_no_sql_field_or_transaction_handle():
 
 
 def test_postgres_sidecar_cannot_manage_a_local_database_cluster():
-    """The enterprise adapter owns connections, never PostgreSQL processes."""
-    path = ROOT / 'lib' / 'storage_authority_sql' / 'adapters' / 'postgres.py'
+    """The enterprise Rust backend owns wire connections, never PostgreSQL processes."""
+    path = ROOT / 'packages' / 'tofu-sql-authority' / 'src' / 'pg_backend.rs'
     source = path.read_text(encoding='utf-8')
-    tree = ast.parse(source, filename=str(path))
-    imported_roots = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_roots.update(
-                alias.name.split('.')[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_roots.add(node.module.split('.')[0])
-
-    assert not imported_roots.intersection({'subprocess', 'socket', 'shutil'})
     for removed_cluster_capability in (
             'initdb', 'pg_ctl', 'pg_basebackup', 'pg_verifybackup', 'pgdata'):
         assert removed_cluster_capability not in source
-    assert 'ConnectionPool(' in source
-    assert 'self.config.postgres_dsn' in source
+    assert 'std::process::Command' not in source

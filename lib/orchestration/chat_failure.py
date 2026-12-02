@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from lib.error_envelope import from_exception, make_envelope
 from lib.log import audit_log, get_logger
+from lib.orchestration._rust_bridge import call as _rust_call
 
 
 logger = get_logger(__name__)
@@ -61,11 +62,11 @@ def _settle_started_goal_failure(
 
 def unavailable_selected_flow_reference(config: dict) -> str:
     """Return the stable diagnostic reference for an unavailable selection."""
-    if config.get('flowId'):
-        return f"stored:{config['flowId']}"
-    if config.get('flowBuiltin'):
-        return f"builtin:{config['flowBuiltin']}"
-    return 'inline'
+    slim = {
+        k: config[k] for k in ('flowId', 'flowBuiltin')
+        if isinstance(config, dict) and k in config
+    }
+    return _rust_call('chat.unavailable_ref', {'config': slim})
 
 
 def finalize_unavailable_orchestration_chat_flow(

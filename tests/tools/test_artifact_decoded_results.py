@@ -1,47 +1,49 @@
 """Producer declarations match real bounded queries, including failure and batching."""
 import json
-import sqlite3
 import threading
 from uuid import uuid4
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from lib.storage_authority_sql.operations_pkg._artifacts import (
-    _tool_result_artifact_put, _tool_result_artifact_read, _tool_result_artifact_search)
 from lib.tools.tool_result_artifacts import READ_TOOL_ARTIFACT, SEARCH_TOOL_ARTIFACT
 from lib.tool_results.tool_result_query_contract import MEDIA_TYPE
+from tests.support.rust_sql_authority import rust_sql_authority
 
 pytestmark = pytest.mark.unit
 
 
-class Session:
-    """Isolated session adapter for the production repository operations."""
-    def __init__(self, path):
-        self.db = sqlite3.connect(path, check_same_thread=False)
+class RustArtifactStore:
+    """Isolated Rust SQL authority wrapper for tool-result artifact tests."""
+    def __init__(self, root):
+        self._ctx = rust_sql_authority(root)
+        self._supervisor = self._ctx.__enter__()
+        self.client = self._supervisor.client
         self.lock = threading.RLock()
-        self.db.row_factory = sqlite3.Row
 
-    def lock_key(self, *args):
-        pass
+    def put(self, payload):
+        with self.lock:
+            return self.client.command('tool_result_artifact.put', payload, f'put-{uuid4().hex}')
 
-    def execute(self, sql, args=()):
-        return self.db.execute(sql, args).rowcount
+    def read(self, payload):
+        with self.lock:
+            return self.client.query('tool_result_artifact.read', payload)
 
-    def fetch_one(self, sql, args=()):
-        return self.db.execute(sql, args).fetchone()
+    def search(self, payload):
+        with self.lock:
+            return self.client.query('tool_result_artifact.search', payload)
 
-    def fetch_all(self, sql, args=()):
-        return self.db.execute(sql, args).fetchall()
+    def close(self):
+        self._ctx.__exit__(None, None, None)
 
 
 @pytest.fixture
 def artifact_store(tmp_path):
-    session = Session(tmp_path / 'artifacts.db')
-    session.execute('CREATE TABLE storage_records(namespace TEXT,record_key TEXT,value_json TEXT,version INT,updated_at_ms INT,PRIMARY KEY(namespace,record_key))')
-    session.execute('CREATE TABLE tool_result_artifacts(user_id INT,content_sha256 TEXT,content TEXT,media_type TEXT,size_bytes INT,created_at_ms INT,expires_at_ms INT,last_accessed_at_ms INT,PRIMARY KEY(user_id,content_sha256))')
-    yield session
-    session.db.close()
+    store = RustArtifactStore(tmp_path / 'artifacts-authority')
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 def save(store, text, *, owner=17, canonical=False, source_coverage="complete"):
@@ -49,7 +51,7 @@ def save(store, text, *, owner=17, canonical=False, source_coverage="complete"):
         text = json.dumps({'resultId': str(uuid4()), 'executionStatus': 'success',
             'sourceCoverage': source_coverage, 'retentionCoverage': 'complete',
             'parts': [{'kind': 'text', 'text': text}], 'children': []})
-    return _tool_result_artifact_put(store, {'user_id': owner, 'content': text,
+    return store.put({'user_id': owner, 'content': text,
         'media_type': MEDIA_TYPE if canonical else 'text/plain',
         'created_at_ms': 1, 'expires_at_ms': 1000})['artifactRef']
 
@@ -59,12 +61,10 @@ def invoke(monkeypatch, store, name, arguments, *, owner=17):
 
     class Repository:
         def read_range(self, **values):
-            with store.lock:
-                return _tool_result_artifact_read(store, {**values, 'now_ms': 2})
+            return store.read({**values, 'now_ms': 2})
 
         def search(self, **values):
-            with store.lock:
-                return _tool_result_artifact_search(store, {**values, 'now_ms': 2})
+            return store.search({**values, 'now_ms': 2})
 
     monkeypatch.setattr(handler, 'ToolResultArtifactRepository', Repository)
     monkeypatch.setattr(handler, 'task_user_id', lambda task: owner)
@@ -132,7 +132,7 @@ def test_search_budget_preserves_complete_hits_across_signed_pages(
     ref = save(artifact_store, body, canonical=canonical)
     expected, cursor = [], 0
     while True:
-        page = _tool_result_artifact_search(artifact_store, {
+        page = artifact_store.search({
             'user_id': 17, 'artifact_ref': ref, 'query': 'needle',
             'cursor': cursor, 'limit': 20, 'now_ms': 2})
         expected.extend(page['items'])

@@ -322,7 +322,12 @@ async fn stop_published_by_final_text_consumer_cannot_become_provider_success() 
         session::{ExecutionSession, Registry},
     };
     #[derive(Clone, Copy)]
-    enum Action { Session, Client, Deadline, Failure }
+    enum Action {
+        Session,
+        Client,
+        Deadline,
+        Failure,
+    }
     struct StopOnText {
         session: Arc<ExecutionSession>,
         client: Cancellation,
@@ -330,16 +335,23 @@ async fn stop_published_by_final_text_consumer_cannot_become_provider_success() 
         action: Action,
     }
     impl TextObserver for StopOnText {
-        fn observe<'a>(&'a self, _channel: TextChannel, text: &'a str)
-            -> Pin<Box<dyn Future<Output = Result<(), TextDeliveryError>> + Send + 'a>> {
+        fn observe<'a>(
+            &'a self,
+            _channel: TextChannel,
+            text: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), TextDeliveryError>> + Send + 'a>> {
             Box::pin(async move {
                 assert_eq!(text, "first");
                 match self.action {
-                    Action::Session => { self.session.request_cancel("consumer stop").unwrap(); }
+                    Action::Session => {
+                        self.session.request_cancel("consumer stop").unwrap();
+                    }
                     Action::Client => self.client.cancel(),
                     Action::Deadline => self.clock.store(2_000_000_000, Ordering::SeqCst),
                     Action::Failure => {
-                        self.session.request_cancel("consumer stop with failure").unwrap();
+                        self.session
+                            .request_cancel("consumer stop with failure")
+                            .unwrap();
                         return Err(TextDeliveryError);
                     }
                 }
@@ -347,33 +359,74 @@ async fn stop_published_by_final_text_consumer_cannot_become_provider_success() 
             })
         }
     }
-    for action in [Action::Session, Action::Client, Action::Deadline, Action::Failure] {
+    for action in [
+        Action::Session,
+        Action::Client,
+        Action::Deadline,
+        Action::Failure,
+    ] {
         let (url, server) = server().await;
         let clock = Arc::new(AtomicU64::new(0));
         let clock_reader = clock.clone();
-        let registry = Registry::with_clock(Arc::new(move ||
-            Duration::from_nanos(clock_reader.load(Ordering::SeqCst))));
-        let session = registry.start("consumer-stop", "task", 7, "",
-            if matches!(action, Action::Deadline) { Some(Duration::from_secs(1)) } else { None }).unwrap();
+        let registry = Registry::with_clock(Arc::new(move || {
+            Duration::from_nanos(clock_reader.load(Ordering::SeqCst))
+        }));
+        let session = registry
+            .start(
+                "consumer-stop",
+                "task",
+                7,
+                "",
+                if matches!(action, Action::Deadline) {
+                    Some(Duration::from_secs(1))
+                } else {
+                    None
+                },
+            )
+            .unwrap();
         let result = tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             let transport = {
                 let _enter = runtime.enter();
                 Transport::new(&url, None, policy()).unwrap()
             };
             let cancel = Cancellation::new();
-            let observer = StopOnText { session: session.clone(), client: cancel.clone(), clock, action };
-            let provider = HttpProvider::new(&runtime, &transport, Configuration {
-                headers: Default::default(), template: Default::default(), budget: budget(),
-                request_bytes: 65536, identical_tool_limit: None,
-            }, &cancel).unwrap().with_text_observer(Arc::new(observer));
-            let result = provider.round(&[serde_json::json!({"role":"user","content":"hello"})], &session);
+            let observer = StopOnText {
+                session: session.clone(),
+                client: cancel.clone(),
+                clock,
+                action,
+            };
+            let provider = HttpProvider::new(
+                &runtime,
+                &transport,
+                Configuration {
+                    headers: Default::default(),
+                    template: Default::default(),
+                    budget: budget(),
+                    request_bytes: 65536,
+                    identical_tool_limit: None,
+                },
+                &cancel,
+            )
+            .unwrap()
+            .with_text_observer(Arc::new(observer));
+            let result = provider.round(
+                &[serde_json::json!({"role":"user","content":"hello"})],
+                &session,
+            );
             assert_eq!(transport.active_requests(), 0);
             result
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         match (action, result) {
-            (Action::Failure, Err(ProviderError::Failed(error))) =>
-                assert_eq!(error["kind"], "provider_transport"),
+            (Action::Failure, Err(ProviderError::Failed(error))) => {
+                assert_eq!(error["kind"], "provider_transport")
+            }
             (Action::Failure, _) => panic!("consumer failure was hidden by stop"),
             (_, Err(ProviderError::Stopped)) => (),
             (_, Err(ProviderError::Failed(error))) => panic!("provider failed: {error}"),

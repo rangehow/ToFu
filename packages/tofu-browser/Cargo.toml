@@ -1,0 +1,33 @@
+[package]
+name = "tofu-browser"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust browser access policy, protocol & capabilities, URL/credential redaction, content/network-evidence/data-island/media projection, file-transfer state machine, form-fill & site-observation engine, and CLI/JSONL RPC daemon for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_browser"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-browser-cli"
+path = "src/bin/tofu_browser_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+hmac = "0.12"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2.6"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"

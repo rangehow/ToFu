@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from lib.log import audit_log, get_logger, task_log_tag
+from lib.tools import _rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -123,11 +124,13 @@ _UNCONFIRMED_RESULT_GUIDANCE = (
 
 
 def _require_handoff_id(value: object, *, field: str, max_chars: int) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f'{field} must be a non-empty string')
-    if len(value) > max_chars:
-        raise ValueError(f'{field} too long (max {max_chars} chars)')
-    return value
+    return str(
+        _bridge.call(
+            'require_handoff_id',
+            {'value': value, 'field': field, 'max_chars': int(max_chars)},
+            sanitize=True,
+        )
+    )
 
 
 def _bound_result_text(content: Any, max_chars: int) -> str:
@@ -518,64 +521,33 @@ def _builtin_tool_names() -> set[str]:
 
 def _validate_one(raw: dict, idx: int, builtins: set[str],
                   allow_sandbox: bool) -> _CustomTool:
-    if not isinstance(raw, dict):
-        raise CustomToolError(f'tools[{idx}] must be an object')
-    fn = raw.get('function')
-    if not isinstance(fn, dict):
-        raise CustomToolError(f'tools[{idx}] missing function object')
-    name = fn.get('name')
-    if not isinstance(name, str) or not _NAME_RE.match(name):
-        raise CustomToolError(
-            f'tools[{idx}] name {name!r} invalid — custom tool names must '
-            f"match '{CUSTOM_TOOL_PREFIX}<ident>' (e.g. custom__get_weather)")
-    if name in builtins:
-        raise CustomToolError(
-            f'tools[{idx}] name {name!r} collides with a built-in tool')
-
-    execution = raw.get('execution') or {}
-    if not isinstance(execution, dict):
-        raise CustomToolError(f'tools[{idx}] execution must be an object')
-    mode = (execution.get('mode') or 'client').lower()
-    if mode not in _VALID_MODES:
-        raise CustomToolError(
-            f'tools[{idx}] execution.mode must be one of {_VALID_MODES}')
-    if mode == 'client' and 'timeout_s' in execution:
-        timeout = execution['timeout_s']
-        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
-                or not 1 <= timeout <= MAX_CLIENT_TOOL_TIMEOUT_S):
-            raise CustomToolError(
-                f'tools[{idx}] client execution.timeout_s must be finite '
-                f'and between 1 and {MAX_CLIENT_TOOL_TIMEOUT_S:g}')
+    if isinstance(raw, dict):
+        ex = raw.get('execution')
+        if isinstance(ex, dict) and 'timeout_s' in ex:
+            t = ex['timeout_s']
+            if type(t) is float and not math.isfinite(t):
+                raise CustomToolError(
+                    f'tools[{idx}] client execution.timeout_s must be finite '
+                    f'and between 1 and {MAX_CLIENT_TOOL_TIMEOUT_S:g}')
+    spec = _bridge.call(
+        'validate_custom_tool_spec',
+        {
+            'raw': raw,
+            'idx': int(idx),
+            'builtins': sorted(builtins),
+            'allow_sandbox': bool(allow_sandbox),
+        },
+        sanitize=True,
+    )
+    mode = str(spec['mode'])
+    execution = dict(spec['execution'])
     if mode == 'webhook':
-        url = execution.get('url', '')
-        if not isinstance(url, str) or not url.strip():
-            raise CustomToolError(f'tools[{idx}] webhook mode requires execution.url')
         from lib.byo.byo_egress import EgressDenied, validate_egress_url
         try:
-            validate_egress_url(url)
+            validate_egress_url(str(execution.get('url', '')))
         except EgressDenied as e:
             raise CustomToolError(f'tools[{idx}] webhook url rejected: {e}') from e
-    if mode == 'sandbox':
-        if not allow_sandbox:
-            raise CustomToolError(
-                f'tools[{idx}] sandbox mode is disabled on this server '
-                '(operator must set TOFU_CUSTOM_TOOLS_ALLOW_SANDBOX=1)')
-        if not (execution.get('command') or '').strip():
-            raise CustomToolError(f'tools[{idx}] sandbox mode requires execution.command')
-
-    if 'shell_command_argument' in execution:
-        from lib.tools.contracts import adapt_legacy_tool_contract
-        try:
-            argument = execution['shell_command_argument']
-            if argument is None:
-                raise ValueError('shell_command_argument must be a string')
-            adapt_legacy_tool_contract(raw, shell_command_argument=argument)
-        except ValueError as exc:
-            raise CustomToolError(f'tools[{idx}] {exc}') from exc
-
-    # Keep decoded-result metadata for discovery/code compilation. The common
-    # wire boundary removes it after projecting it into model documentation.
-    clean = {'type': 'function', 'function': fn}
+    clean = dict(spec['schema'])
     if raw.get('decoded_result_schema') is not None:
         from lib.tools.contracts import clone_decoded_result_schema
         try:
@@ -584,9 +556,11 @@ def _validate_one(raw: dict, idx: int, builtins: set[str],
         except ValueError as error:
             raise CustomToolError(f'tools[{idx}] {error}') from error
     return _CustomTool(
-        name=name, schema=clean, mode=mode,
-        write=bool(raw.get('write', False)),
-        idempotent=bool(raw.get('idempotent', False)),
+        name=str(spec['name']),
+        schema=clean,
+        mode=mode,
+        write=bool(spec['write']),
+        idempotent=bool(spec['idempotent']),
         execution=execution,
     )
 

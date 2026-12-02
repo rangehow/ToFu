@@ -31,6 +31,7 @@ from lib.tasks_pkg.manager._persist import (
     _upsert_task_row,
     build_result_meta,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -43,9 +44,6 @@ def task_user_id(task):
     owner_user_id = require_user_id(task.get('_userId'), context='task owner')
     raw_principal = task.get('_principalContext')
     if raw_principal is None:
-        # Compatibility conversion, not an identity fallback: the task
-        # already carries a required positive owner and is stamped once with
-        # its structured principal before leaving this boundary.
         principal = PrincipalContext.user(
             subject_id=f'user:{owner_user_id}', owner_user_id=owner_user_id)
         task['_principalContext'] = principal.to_payload()
@@ -166,9 +164,6 @@ def _create_chat_task(
         prepared_task_id = config['_projectDispatchWorkspaceTaskId']
     task_id = prepared_task_id or str(uuid.uuid4())
     if prepared_task_id is not None and not transient:
-        # Registration would replace the live carrier, and the birth row would
-        # rewrite the task result it still owns. Same text as the executor's
-        # refusal, which this precedes.
         from lib.tasks_pkg.spawn import task_identity_scheduled
         if task_identity_scheduled(task_id):
             raise RuntimeError(f'agent task already scheduled: {task_id}')
@@ -179,22 +174,13 @@ def _create_chat_task(
         if prepared_task_id is not None and prepared_task_id != identity:
             raise ValueError('prepared task identity differs from conversation worker')
         task_id = identity
-    # ── Extract the user's original question from the last user message ──
-    # This is passed to the content filter alongside the search query so
-    # the filter can assess relevance against the ORIGINAL intent, not just
-    # the model-generated search keywords.
-    last_user_query = ''
-    last_user_idx = -1
-    for i in range(len(messages or []) - 1, -1, -1):
-        m = messages[i]
-        if m.get('role') == 'user':
-            c = m.get('content', '')
-            if isinstance(c, list):
-                # multimodal: extract text blocks
-                c = ' '.join(b.get('text', '') for b in c if isinstance(b, dict) and b.get('type') == 'text')
-            last_user_query = (c or '')[:500]
-            last_user_idx = i
-            break
+    _luq = _rust_bridge.call(
+        'manager.extract_last_user_query',
+        {'messages': list(messages or [])},
+        sanitize=True,
+    )
+    last_user_query = str(_luq.get('query') or '')
+    last_user_idx = int(_luq.get('index', -1))
 
     automation_context = None
     if not transient:
@@ -205,11 +191,6 @@ def _create_chat_task(
             messages[last_user_idx] if last_user_idx >= 0 else {},
             automation_chain=automation_chain, project_id=automation_project_id)
 
-    # ── UserPromptSubmit hooks ──
-    # Fire ONCE per turn, BEFORE the prompt enters the agent loop. Hooks
-    # can rewrite the latest user message (PII redaction, safety filters,
-    # prompt augmentation).  Only the rewritten text is propagated; the
-    # message structure (role, attachments, tool_call_id) is preserved.
     if (prepared_task_id is None and '_projectDispatchAdmission' not in config
             and last_user_idx >= 0 and isinstance(messages[last_user_idx].get('content'), str)):
         try:
@@ -221,10 +202,6 @@ def _create_chat_task(
             if _rewritten != _orig:
                 messages[last_user_idx]['content'] = _rewritten
 
-                # Hooks are opaque and run once. A rewritten projection can
-                # mix authored text with quotes/references; neither the old
-                # unredacted copy nor the whole projection is safe relevance.
-                # Abstain unless the original message was wholly authored.
                 messages[last_user_idx]['_authoredUserText'] = (
                     '' if '_authoredUserText' in messages[last_user_idx]
                     else _rewritten)
@@ -233,9 +210,6 @@ def _create_chat_task(
             logger.warning('[Task %s] UserPromptSubmit hooks failed: %s',
                            task_log_tag(task_id), e, exc_info=True)
 
-    # Create through TaskRuntime so the task is registered in the unified
-    # store. Then augment with every chat-specific field that downstream
-    # code (orchestrator, route handlers, tool_display, …) depends on.
     task = chat_task_runtime.create(
         principal=principal,
         task_id=task_id,
@@ -253,14 +227,6 @@ def _create_chat_task(
         '_tenant_id': principal.tenant_id or '',
         '_profileScope': str(owner_user_id),
         '_automationStartContext': automation_context,
-        # Stable assistant message id, minted CLIENT-SIDE before the send
-        #   POST and shipped in config.assistantMsgId. The frontend stamps the
-        #   same id on the streaming bubble (data-msg-id), so live progressive
-        #   translation frames (incremental._Acc._push_progressive) can route
-        #   to the still-streaming message — which has no DB index yet. Also
-        #   reused as the final commit's msg_id so the in-stream preview and the
-        #   committed translation address the SAME message. Empty for non-UI /
-        #   external callers → live preview is simply skipped (no regression).
         '_assistantMsgId': (config or {}).get('assistantMsgId') or '',
         # Conversation lifecycle identity. Executor task ids remain plumbing;
         # public state is addressed only by this stable turn / attempt pair.
@@ -297,9 +263,6 @@ def _create_chat_task(
         # and consumed (cleared) by stream_llm_response on the next call.
     })
     if _shutdown_admission_closed.is_set():
-        # Registered after the shutdown quiesce snapshot (or reset by the
-        # initialization above): settle as the same restart interruption,
-        # which the next server generation resumes like the snapshot's.
         _mark_shutdown_quiesced(task, time.time(), 'server_shutdown')
         from lib.conversations.restart_resume import record_quiesced_conversations
         record_quiesced_conversations([task])
@@ -318,11 +281,27 @@ def _create_chat_task(
             chat_task_runtime.discard(task_id)
             raise
     mark_task(task, execution_profile)
-    # Turn-native browser commands carry the same structured model reference
-    # as the native API. Bind one owner-scoped v2 candidate group before any
-    # durable-at-birth write or worker launch; ordinary chat cannot pin a
-    # Connection/Deployment directly.
-    _model_ref = config.get('modelRef')
+    _ext_runtime = config.get('externalRuntime')
+    if isinstance(_ext_runtime, dict):
+        try:
+            from lib.tasks_pkg.external_runtime_bridge import (
+                validate_external_runtime_task,
+            )
+            _validated_ext = validate_external_runtime_task(
+                config,
+                principal=principal,
+                conv_id=conv_id,
+                model_routing_repository=model_routing_repository,
+                is_child=bool(config.get('_parentTaskId') or task.get('_parentTaskId')),
+                transient=bool(transient),
+            )
+            task['_externalRuntime'] = _validated_ext
+            task['model'] = _validated_ext['model']
+            task['config']['model'] = _validated_ext['model']
+        except Exception:
+            chat_task_runtime.discard(task_id)
+            raise
+    _model_ref = None if task.get('_externalRuntime') else config.get('modelRef')
     if isinstance(_model_ref, dict):
         _route_group = None
         _route_bound = False
@@ -334,59 +313,25 @@ def _create_chat_task(
                 mint_routed_slot_group,
                 parse_native_model_selection,
             )
-            _routing = config.get('routing')
-            _routing = dict(_routing) if isinstance(_routing, dict) else {}
-            _preferred = config.get('preferredProviderId')
-            if _preferred and not _routing.get('preferred_provider_id'):
-                _routing['preferred_provider_id'] = str(_preferred)
+            _rp = _rust_bridge.call(
+                'manager.validate_route_policy_spec',
+                {'config': config, 'messages': list(messages or [])},
+                sanitize=True)
             _selection = parse_native_model_selection({
                 'model': _model_ref,
-                'routing': _routing,
+                'routing': _rp['routing'],
             })
-            _required_caps = {'text'}
-            if config.get('thinkingDepth') not in (None, '', 'off'):
-                _required_caps.add('thinking')
-            for _message in messages or []:
-                _blocks = (_message.get('content')
-                           if isinstance(_message, dict) else None)
-                if isinstance(_blocks, list) and any(
-                        isinstance(_block, dict)
-                        and _block.get('type') in {'image', 'image_url'}
-                        for _block in _blocks):
-                    _required_caps.add('vision')
-                    break
-            _required_context = _routing.get('required_context') or 1
-            if (isinstance(_required_context, bool)
-                    or not isinstance(_required_context, int)
-                    or _required_context < 1):
-                raise ValueError('routing.required_context must be a positive integer')
-            _price_budget = _routing.get('price_budget') or {}
-            if not isinstance(_price_budget, dict):
-                raise ValueError('routing.price_budget must be an object')
-
-            def _route_price_budget(name):
-                _value = _price_budget.get(name)
-                if _value is None:
-                    return None
-                if (isinstance(_value, bool)
-                        or not isinstance(_value, (int, float))
-                        or _value < 0):
-                    raise ValueError(
-                        'routing.price_budget.%s must be non-negative' % name)
-                return float(_value)
-
             _route_group = mint_routed_slot_group(
                 model_routing_repository if model_routing_repository is not None else ModelRoutingRepository(),
                 OwnerBoundary.create(owner_user_id, principal.tenant_id),
                 _selection,
                 policy=RoutePolicy(
-                    required_capabilities=frozenset(_required_caps),
-                    required_context=_required_context,
-                    max_input_price=_route_price_budget('max_input'),
-                    max_output_price=_route_price_budget('max_output'),
-                    price_currency=str(_price_budget.get('currency') or 'USD'),
-                    cache_affinity_connection_id=str(
-                        _routing.get('cache_affinity_connection_id') or ''),
+                    required_capabilities=frozenset(_rp['required_capabilities']),
+                    required_context=_rp['required_context'],
+                    max_input_price=_rp['max_input_price'],
+                    max_output_price=_rp['max_output_price'],
+                    price_currency=_rp['price_currency'],
+                    cache_affinity_connection_id=_rp['cache_affinity_connection_id'],
                 ),
                 owner_tag=f'task:{task_id}',
                 observe_stage=_registration_stage,
@@ -414,9 +359,6 @@ def _create_chat_task(
                 if task.get('_model_routing_selection') is _selection:
                     task.pop('_model_routing_selection',None)
 
-            # bind_model_route owns both registration and rollback. Mark the
-            # handoff before calling so its failure path cannot be disposed a
-            # second time by this outer construction guard.
             _route_bound = True
             bind_model_route(
                 execution_session_for_task(task),
@@ -429,10 +371,6 @@ def _create_chat_task(
             chat_task_runtime.discard(task_id)
             raise
     if transient:
-        # Headless/embed runtimes intentionally have no durable storage
-        # authority. Stamp this before the first phase event is emitted so
-        # every persistence choke point can fail closed without importing or
-        # contacting the application storage stack.
         task['_inline_messages'] = True
         task['_transientRuntime'] = True
     if not saved_conversation:
@@ -444,18 +382,6 @@ def _create_chat_task(
     except Exception as e:
         logger.debug('[Task %s] request correlation capture failed: %s',
                      task_log_tag(task_id), e)
-    # ── Ingress affinity capture ──────────────────────────────────────
-    # The browser derives this key before task creation (stable per
-    # conversation, random only without one) and the load balancer hashes it.
-    # Persisting it with the durable-at-birth row lets /active on
-    # ANY replica hand a reloading/second-device client the exact same routing
-    # key. It is routing metadata only (never an auth credential).
-    #
-    # Background children inherit their conversation's last direct key from
-    # the shared runtime store. Only a task created in an actual request is
-    # marked reconnectable here: that excludes invisible VU/inline carriers
-    # from the cross-replica DB projection while the local registry continues
-    # to apply its richer is_carrier_task predicate.
     _direct_affinity = False
     _affinity_key = ''
     # A Quart request cannot exist before its framework is loaded. Embedded
@@ -489,44 +415,26 @@ def _create_chat_task(
         task['_affinityKey'] = _affinity_key
     task['_reconnectable'] = _direct_affinity
 
-    # Durable-at-birth: write the task_results row AT CREATION
-    #   (status='pending', empty content/thinking). The running-checkpoint
-    #   writers only fire on content/thinking deltas and per-round boundaries,
-    #   so a task killed by a server restart BEFORE its first delta left NO row
-    #   at all — and the cold-replay / poll-DB / startup-recovery stale-scan
-    #   all found NOTHING (the ms43foj3 incident: resume task killed 87s in,
-    #   R1 pure tool_calls → zero content/thinking deltas →
-    #   checkpoint_task_partial's empty-guard no-op'd every time → poll and
-    #   stream returned 404 'Task not found' → the frontend minted a terminal
-    #   error bubble for what was really a transport-level task loss). With
-    #   the row existing from second 0, every one of those readers resolves
-    #   the task to its real state (running → interrupted after recovery)
-    #   instead of a 404. Best-effort: a write failure must never break task
-    #   creation; the checkpoint/persist writers upsert over it last-wins.
     if not transient:
         birth_checkpoint_started = time.monotonic()
         try:
-            _birth_meta = {}
-            _bcfg = config or {}
-            if _bcfg.get('model'):
-                _birth_meta['model'] = _bcfg['model']
-            if _bcfg.get('preset'):
-                _birth_meta['preset'] = _bcfg['preset']
-            if _bcfg.get('thinkingDepth'):
-                _birth_meta['thinkingDepth'] = _bcfg['thinkingDepth']
-            if task.get('_affinityKey'):
-                _birth_meta['affinityKey'] = task['_affinityKey']
-            if task.get('_reconnectable'):
-                _birth_meta['reconnectable'] = True
-            if task.get('_userId') not in (None, ''):
-                _birth_meta['userId'] = str(task['_userId'])
-            if task.get('_requestId'):
-                _birth_meta['requestId'] = task['_requestId']
-            if is_conversation_attempt(task):
-                # The row names its writer from birth, so a recovered birth
-                # still fences its own Attempt against a reused-id takeover.
-                _birth_meta['turnId'] = task['_turnId']
-                _birth_meta['attemptId'] = task['_attemptId']
+            _is_conv = is_conversation_attempt(task)
+            _birth_meta = dict(
+                _rust_bridge.call(
+                    'manager.build_birth_meta',
+                    {
+                        'config': config or {},
+                        'affinity_key': str(task.get('_affinityKey') or ''),
+                        'reconnectable': bool(task.get('_reconnectable')),
+                        'user_id': task.get('_userId'),
+                        'request_id': str(task.get('_requestId') or ''),
+                        'is_conv_attempt': _is_conv,
+                        'turn_id': str(task['_turnId']) if _is_conv else '',
+                        'attempt_id': str(task['_attemptId']) if _is_conv else '',
+                    },
+                    sanitize=True,
+                )
+            )
             with _registration_stage('checkpoint'):
                 _upsert_task_row(
                     task, conv_id or '', content='', thinking='', status='pending',
@@ -548,12 +456,6 @@ def _create_chat_task(
     # Register as the LATEST task for this conversation — freshness guard
     if conv_id and not transient:
         _record_latest_task(conv_id, task_id)
-        # Supersede invariant (see docstring): abort any other running task
-        #   for this conv so "a new task replaced the old one without aborting
-        #   it" is structurally impossible. Registered as latest FIRST so the
-        #   superseded tasks' freshness guard classifies their late writes as
-        #   expected (superseded_by_new_task), not as the unexpected-WARNING
-        #   never-aborted branch. Best-effort: never let it break creation.
         if supersede:
             try:
                 abort_running_tasks_for_conv(
@@ -583,11 +485,6 @@ def discard_task(task_id: str, conv_id: str | None = None) -> None:
     entry it claimed, so the carrier is invisible to every reconnect path. Safe
     to call unconditionally (idempotent, best-effort).
     """
-    # Observability ( ③-1): this is the ONLY registry pop for
-    # non-terminal chat tasks. A live task that vanished from the registry
-    # while its worker thread kept running (fb6d1f8d / 7ddbc751, 2026-08-01)
-    # left zero fingerprints — log every pop with the caller so the next
-    # evaporation leaves a trail. Rare path; the frame read is cheap enough.
     try:
         import sys as _sys
         _caller = _sys._getframe(1).f_code.co_name
@@ -596,10 +493,6 @@ def discard_task(task_id: str, conv_id: str | None = None) -> None:
         _caller = '?'
     _popped = chat_task_runtime.discard(task_id)
     if _popped is not None:
-        # Tombstone the popped dict so manager.append_event's re-adopt seam
-        # (path B, ) refuses it: a DELIBERATE discard —
-        # e.g. the autopilot VU carrier's designed retirement — must never
-        # be resurrected as a phantom 'running' row by a trailing event.
         _popped['_discarded_at'] = time.time()
         _route_group = _popped.pop('_model_routing_group', None)
         _popped.pop('_model_routing_selection', None)
@@ -624,15 +517,8 @@ def discard_task(task_id: str, conv_id: str | None = None) -> None:
         except Exception as exc:
             logger.debug('[Manager] discard_task metric skipped: %s', exc)
     if conv_id:
-        # Clears the store mirror too — a local-only delete leaves the
-        # store-backed _latest_task_for_conv returning this corpse for up to
-        # 1h (TTL), which is the msb6ohqi 2026-08-02 stall class.
         _clear_latest_task(conv_id, expect_task_id=task_id)
 
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  Abort tombstone channel ( ③-3)
-# ═══════════════════════════════════════════════════════════════════════════
 
 _DB_TOMBSTONE_POLL_S = 5.0  # abort_check 回读 DB tombstone 的最小间隔
 
@@ -832,162 +718,59 @@ def list_running_tasks(
     *,
     user_id: int | None = None,
 ) -> list[dict]:
-    """Return one entry per CONVERSATION with genuinely-live running work.
-
-    The restart guard and sidebar share this owner. Durable roots are read from
-    the queue/lease indexes even when this API owns no carrier. Queued, running
-    and suspended roots stay active until their authority settles; API-local
-    heartbeat age cannot declare a remote worker dead. Local legacy work keeps
-    the following filters. Store errors propagate instead of proving idle.
-
-    Three filters make the count reflect reality rather than registry cruft, so
-    the guard never blocks a restart for work that is not actually running:
-
-      * **Carrier filter (same judge as ``/api/chat/active``).** A non-streaming
-        CARRIER/HOLDER (``is_carrier_task``: the autopilot VU sub-task or an
-        inline reporter holder) is ``status='running'`` while it executes but is
-        invisible to the frontend by design (the reconnect endpoint hides it,
-        the sidebar never lights a dot for it). Counting it made the restart
-        dialog report "N conversations running" that the user could see nowhere.
-      * **Running activity filter (same judge as the reaper).** A running task
-        that ``lib.tasks_pkg.liveness.is_wedged`` reports — the exact verdict
-        ``reap_stuck_running_tasks`` acts on, including its explained waits
-        (storage, writer admission, a live child, a stale filesystem) — is
-        excluded here too, so a just-died zombie does not block a restart for
-        the whole 30-minute reaper window (it would otherwise be counted until
-        the next reaper tick flips it terminal), while a task that is merely
-        waiting still counts as work a restart would kill. ``status=='running'``
-        alone is NOT liveness — it is exactly the false signal that produced
-        the "63 other conversations have running tasks" phantom. If the reaper
-        is disabled (threshold ``<=0``) no task is treated as wedged (mirrors
-        the reaper), so behaviour is unchanged there.
-      * **Per-conversation dedup.** A single conversation (autopilot especially)
-        can spawn dozens of tasks; counting per-task turned "3 busy convs" into
-        "63". Entries are keyed by ``convId`` so the count is the number of
-        distinct conversations a restart would interrupt. Tasks with no convId
-        (headless / external callers) are NOT collapsed — each stays its own
-        entry keyed on its task id.
-
-    Args:
-        exclude_conv_id: When set, live tasks belonging to this conversation
-            are omitted (the caller triggering the restart doesn't count its
-            own conversation against itself).
-        user_id: When set, only tasks owned by this user are counted. Without
-            it (the restart guards), live protected steps
-            (``lib.runtime.protected_steps``: git_land, export) are listed
-            too, as ``protected-step:<id>`` entries with an empty ``convId``
-            and their ``protectedStep`` kind. The
-            sidebar busy projection is owner-scoped, so it must never light a
-            dot for another user's conversation.
-
-    Returns:
-        A list of ``{'taskId', 'convId', 'elapsed'}`` dicts, one per distinct
-        live conversation and owner (representative = the earliest-created task
-        of that conversation), combining authority and local ``TaskRuntime``.
-    """
-    from lib.tasks_pkg.liveness import is_wedged, stall_threshold_seconds
-    max_silent = stall_threshold_seconds()
-
-    now = time.time()
-    # Keyed by dedup identity so one conversation counts once. Keep the
-    # earliest-created live task as the representative (stable, oldest work).
+    """Return one entry per conversation with genuinely-live running work."""
     from lib.durable_worker.activity import list_active_conversation_tasks
+    from lib.tasks_pkg.liveness import is_wedged, stall_threshold_seconds
     from lib.tasks_pkg.provider_wait import provider_wait_snapshot
-    by_key: dict[tuple, tuple[float, dict]] = {}
-    for row in list_active_conversation_tasks(user_id=user_id):
-        conv = row['conversationId']
-        if exclude_conv_id and conv == exclude_conv_id:
-            continue
-        created = row['createdAtMs'] / 1000
-        key = (row['userId'], conv if conv else ('\x00task:' + row['taskId']))
-        prior = by_key.get(key)
-        if prior is None or created < prior[0]:
-            by_key[key] = (created, {
-                'taskId': row['taskId'], 'convId': conv, 'elapsed': round(now - created, 1),
-            })
+
+    max_silent, now = stall_threshold_seconds(), time.time()
+    durable_rows = list(list_active_conversation_tasks(user_id=user_id))
+    local_rows = []
     for t in chat_task_runtime.snapshot():
-        tid = str(t.get('id') or '')
-        if t.get('status') not in ('pending', 'running') or t.get('aborted'):
+        if (t.get('status') not in ('pending', 'running') or t.get('aborted')
+                or is_carrier_task(t)):
             continue
-            # Skip non-streaming CARRIER/HOLDER tasks (VU sub-task / inline
-            #   reporter) — same predicate GET /api/chat/active uses to hide
-            #   them from reconnect. Without this a background autopilot VU
-            #   carrier (convId='', never surfaced in the sidebar) counted as
-            #   a "live conversation" and made the restart dialog claim work
-            #   was in flight that the user could not see anywhere.
-        if is_carrier_task(t):
+        uid = task_user_id(t)
+        if user_id is not None and uid != user_id:
             continue
-        if user_id is not None and task_user_id(t) != user_id:
-            continue
-        conv = t.get('convId') or ''
-        if exclude_conv_id and conv == exclude_conv_id:
-            continue
-        created = t.get('created_at', now)
-        # Pending work owns a real queue position and has not entered the
-        # reaper's running-only liveness domain yet. Its queue wait can exceed
-        # the worker-silence threshold without becoming a zombie.
         if t.get('status') == 'running' and is_wedged(t, now=now, threshold=max_silent):
             continue
-            # Dedup key: real conversations collapse by convId; convId-less
-            # tasks each stay distinct (keyed on their unique task id).
-        key = (task_user_id(t), conv if conv else ('\x00task:' + tid))
-        entry = {
-            'taskId': tid,
-            'convId': conv,
-            'elapsed': round(now - created, 1),
-        }
-        # A provider quota/limit hold is a first-class wait, not a failed or
-        # wedged turn: the sidebar/restart surfaces name what is waited on and
-        # until when, while the task keeps its place.
-        waiting = provider_wait_snapshot(t, now)
-        if waiting:
-            entry['waitingFor'] = waiting
-        prior = by_key.get(key)
-        if prior is None or created < prior[0]:
-            by_key[key] = (created, entry)
-        elif waiting:
-            prior[1]['waitingFor'] = waiting
+        local_rows.append({
+            'taskId': str(t.get('id') or ''), 'convId': t.get('convId') or '',
+            'userId': uid, 'created_at': t.get('created_at', now),
+            'waitingFor': provider_wait_snapshot(t, now),
+        })
+    protected_steps = []
     if user_id is None:
-        # Landings and exports of the served checkout run outside any
-        # conversation (terminal, background command, another agent); a
-        # restart during one boots a half-landed tree (protected_steps.py).
         from lib.runtime.protected_steps import active_protected_steps
-        for step in active_protected_steps():
-            by_key[('protected-step', step['id'])] = (step['startedAt'], {
-                'taskId': 'protected-step:' + step['id'], 'convId': '',
-                'elapsed': round(now - step['startedAt'], 1), 'protectedStep': step['kind'],
-                'marker': step['path'],
-            })
-    return [entry for _created, entry in by_key.values()]
+        protected_steps = list(active_protected_steps())
+    return list(_rust_bridge.call(
+        'manager.project_running_tasks',
+        {'durable_rows': durable_rows, 'local_rows': local_rows,
+         'protected_steps': protected_steps,
+         'exclude_conv_id': str(exclude_conv_id or ''), 'now': now},
+        sanitize=True))
 
 
 def running_conversation_tasks(*, user_id: int) -> dict[str, str]:
-    """``{conversationId: taskId}`` of the owner's conversations whose attempt runs now.
-
-    The office's busy fact (docs/PROJECT_COORDINATION.md "Office team facts"):
-    the same authorities as ``list_running_tasks`` without queued, suspended
-    or pending work, so a lit screen means an attempt has a worker. The
-    representative is the earliest-created running task of the conversation.
-    """
+    """``{conversationId: taskId}`` of the owner's conversations whose attempt runs now."""
     from lib.durable_worker.activity import list_active_conversation_tasks
     from lib.tasks_pkg.liveness import is_wedged, stall_threshold_seconds
+
     max_silent, now = stall_threshold_seconds(), time.time()
-    chosen: dict[str, tuple[float, str]] = {}
-    for row in list_active_conversation_tasks(user_id=user_id):
-        conv = row['conversationId']
-        if row['status'] == 'running' and conv:
-            created = row['createdAtMs'] / 1000
-            if conv not in chosen or created < chosen[conv][0]:
-                chosen[conv] = (created, row['taskId'])
-    for t in chat_task_runtime.snapshot():
-        conv = t.get('convId') or ''
-        if (t.get('status') != 'running' or t.get('aborted') or not conv or is_carrier_task(t)
-                or task_user_id(t) != user_id or is_wedged(t, now=now, threshold=max_silent)):
-            continue
-        created = t.get('created_at', now)
-        if conv not in chosen or created < chosen[conv][0]:
-            chosen[conv] = (created, str(t.get('id') or ''))
-    return {conv: task_id for conv, (_created, task_id) in chosen.items()}
+    durable_rows = list(list_active_conversation_tasks(user_id=user_id))
+    local_rows = [
+        {'taskId': str(t.get('id') or ''), 'convId': t.get('convId') or '',
+         'created_at': t.get('created_at', now)}
+        for t in chat_task_runtime.snapshot()
+        if (t.get('status') == 'running' and not t.get('aborted') and (t.get('convId') or '')
+            and not is_carrier_task(t) and task_user_id(t) == user_id
+            and not is_wedged(t, now=now, threshold=max_silent))
+    ]
+    return dict(_rust_bridge.call(
+        'manager.project_running_conversation_tasks',
+        {'durable_rows': durable_rows, 'local_rows': local_rows, 'now': now},
+        sanitize=True))
 
 
 def notify_terminal_conversation_change(task) -> None:
@@ -1150,33 +933,12 @@ def abort_running_tasks_for_conv(
                     '[Task %s] queued supersede cancellation failed: %s',
                     task_log_tag(tid), error, exc_info=True,
                 )
-    # Zombie-task terminal floor (outside tasks_lock — this does DB I/O).
-    #   An aborted task normally reaches a terminal task_results row only when
-    #   ITS OWN thread runs finalize/persist. A thread that is wedged (e.g. a
-    #   stream that never received a token, 0 events for hours) never gets
-    #   there, so on a server restart (in-memory tasks cleared) a poll finds
-    #   neither memory nor DB → 404 and the user loses the turn. Writing an
-    #   aborted floor NOW guarantees a durable terminal state regardless of
-    #   whether the thread ever unwedges. Idempotent: if the thread later does
-    #   finalize, persist_task_result overwrites this floor with the real
-    #   final content/status (last-writer-wins, keyed on task_id).
     for _t in _aborted_tasks:
         if str(_t.get('id') or '') not in queued_finalized_ids:
             _write_aborted_terminal_floor(_t)
     if aborted:
         logger.info('[Manager] conv=%s Auto-aborted %d stale task(s) before starting new task %s',
                     conv_id, aborted, (exclude_task_id or '?'))
-        # ── pt_conv_state_ssot P3: task lifecycle stop broadcast ──
-        # Aborting a stale task flips ``t['aborted']=True`` but nobody
-        # calls notify_conv_changed for this conv — the frame carrying
-        # the fresh runningTaskIds projection (which no longer includes
-        # the aborted tid, since snapshot_running_by_conv filters both
-        # status!=running AND aborted) never leaves the server, so a
-        # sibling device holding the busy dot for the superseded task
-        # sees it stay lit until its next poll (25/90s later). Emit ONE
-        # notify frame for the whole sweep (consolidates a multi-abort
-        # into a single frame, not one per aborted tid). Fail-open: a
-        # push transport error must never break the abort path.
         try:
             from lib.conversations.change_notifications import notify_conv_changed
             notify_conv_changed(conv_id, rev=None, user_id=int(user_id))
@@ -1185,9 +947,6 @@ def abort_running_tasks_for_conv(
                 '[Manager] conv=%s supersede-abort notify skipped: %s',
                 conv_id, _ne)
     return aborted
-# Closed by the shutdown quiesce. Background producers keep running until their
-# owners stop them, and a turn they start would only be killed by the teardown
-# that follows. Only a starting application lifecycle reopens it.
 _shutdown_admission_closed = threading.Event()
 
 
@@ -1229,9 +988,6 @@ def quiesce_running_tasks(reason: str = 'server_shutdown') -> int:
         # Close before the snapshot: a task registered concurrently is either
         # in it or marks itself at registration.
         _shutdown_admission_closed.set()
-        # Suspend swarms before their workers see the abort below; otherwise a
-        # session whose last worker stops first settles as finished, and the
-        # restart cannot resume it.
         try:
             from lib.swarm.integration._state import suspend_swarms_for_restart
             suspend_swarms_for_restart()
@@ -1251,9 +1007,6 @@ def quiesce_running_tasks(reason: str = 'server_shutdown') -> int:
         logger.warning('[Manager] quiesce_running_tasks failed: %s', e)
         return aborted
     if reason == 'server_shutdown' and quiesced:
-        # The next server generation resumes these Turns from their checkpoint
-        # (docs/RUN_CONTINUITY.md, restart-paused conversations); recorded
-        # before they settle, while storage still serves.
         from lib.conversations.restart_resume import record_quiesced_conversations
         record_quiesced_conversations(quiesced)
     if aborted:

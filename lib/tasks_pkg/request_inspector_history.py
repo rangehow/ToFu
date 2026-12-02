@@ -17,27 +17,17 @@ SNAPSHOT_HISTORY_TYPES = ("messages_snapshot", "tool_wire_projection")
 
 
 def is_event_page_size_error(exc):
-    """Size rejection from event.list, never generic pressure or corruption.
-
-    Native dispatch intentionally omits internal error text. Its deterministic
-    stream-read bound (stored bytes of the selected events) therefore uses the
-    public payload-size code. Engines built before that classification report
-    the same bound as an unclassified ``database_protocol_error`` whose
-    sanitized message is only its code; a protocol failure carrying client or
-    fence text is not this refusal. Callers retry only multi-row pages, so a
-    genuine refusal still fails at one row. Retain the specific-text legacy
-    path for older SQL/native peers.
-    """
-    code = getattr(exc, "code", "")
-    return (
-        code == "storage_payload_too_large"
-        or (code == "database_protocol_error" and str(exc) == code)
-        or (code == "database_unavailable" and "event page exceeds 8 MiB" in str(exc))
-    )
+    """Size rejection from event.list, never generic pressure or corruption."""
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    return bool(_bridge.call(
+        'delivery_and_events.is_event_page_size_error',
+        {'code': str(getattr(exc, 'code', '') or ''), 'message': str(exc)},
+    ))
 
 
 def read_source_guard(client, task_id):
     """Require the exact replay dependency scope before admitting pages."""
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
     value = client.query(
         "event.bounds",
         {
@@ -47,27 +37,15 @@ def read_source_guard(client, task_id):
         },
         deadline=5,
     )
-    if not isinstance(value, dict):
-        raise ValueError("Event source bounds are unavailable")
-    guard = value.get("read_guard")
-    if (
-        not isinstance(guard, dict)
-        or guard.get("contract") != EVENT_READ_GUARD_SCOPED_CONTRACT
-        or guard.get("types") != list(SNAPSHOT_HISTORY_TYPES)
-        or not isinstance(guard.get("stamp"), str)
-        or len(guard["stamp"]) != 64
-        or any(char not in "0123456789abcdef" for char in guard["stamp"])
-    ):
-        raise ValueError("Event source guard is unavailable")
-    for name in ("retained_count", "base_cursor", "next_cursor"):
-        if type(value.get(name)) is not int or value[name] < 0:
-            raise ValueError("Event source bounds are invalid")
-    if (
-        value["retained_count"] == 0
-        and (value["base_cursor"] != 0 or value["next_cursor"] != 0)
-    ) or (value["retained_count"] > 0 and value["next_cursor"] <= value["base_cursor"]):
-        raise ValueError("Event source bounds are invalid")
-    return value
+    return _bridge.call(
+        'delivery_and_events.validate_source_guard',
+        {
+            'value': value,
+            'expected_contract': EVENT_READ_GUARD_SCOPED_CONTRACT,
+            'expected_types': list(SNAPSHOT_HISTORY_TYPES),
+        },
+        sanitize=True,
+    )
 
 
 class SnapshotHistoryRead:

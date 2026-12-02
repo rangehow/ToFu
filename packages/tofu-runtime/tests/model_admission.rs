@@ -85,14 +85,21 @@ impl Lease for Held {
             _ => Ok(()),
         }
     }
-    fn mark_dispatched_with_headers(&mut self, observation: &tofu_runtime::model_admission::Observation) -> Result<Option<reqwest::header::HeaderMap>, Value> {
+    fn mark_dispatched_with_headers(
+        &mut self,
+        observation: &tofu_runtime::model_admission::Observation,
+    ) -> Result<Option<reqwest::header::HeaderMap>, Value> {
         self.mark_dispatched(observation)?;
         if let Mode::Headers(name, duplicate) = self.mode {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(name, reqwest::header::HeaderValue::from_static("first"));
-            if duplicate { headers.append(name, reqwest::header::HeaderValue::from_static("second")); }
+            if duplicate {
+                headers.append(name, reqwest::header::HeaderValue::from_static("second"));
+            }
             Ok(Some(headers))
-        } else { Ok(None) }
+        } else {
+            Ok(None)
+        }
     }
     fn settle(&mut self, usage: Option<&Value>, unsent: bool) -> Result<(), Value> {
         self.lease
@@ -206,7 +213,12 @@ fn refusal_and_invalid_output_never_send_or_charge_shared_authority() {
 }
 #[test]
 fn unknown_dispatch_intent_joins_settlement_and_never_refunds_as_unsent() {
-    for mode in [Mode::DispatchFault, Mode::DispatchPanic, Mode::Headers("host", false), Mode::Headers("authorization", true)] {
+    for mode in [
+        Mode::DispatchFault,
+        Mode::DispatchPanic,
+        Mode::Headers("host", false),
+        Mode::Headers("authorization", true),
+    ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

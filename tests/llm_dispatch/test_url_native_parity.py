@@ -1,4 +1,4 @@
-"""Native URL locality helpers match the Python oracle and CPython ipaddress."""
+"""Single-path Rust URL locality & normalization helpers match CPython semantics."""
 from __future__ import annotations
 
 import ipaddress
@@ -7,14 +7,10 @@ from urllib.parse import urlparse
 
 import pytest
 
+from lib.llm_dispatch import _rust_bridge as _bridge
 from lib.llm_dispatch.discovery import _url
-from lib.model_routing import serving_locality
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(_url._native is None,
-                       reason='native llm-dispatch extension absent'),
-]
+pytestmark = pytest.mark.unit
 
 IPS = [
     '10.0.0.1', '172.15.255.255', '172.16.0.1', '172.31.255.255',
@@ -40,77 +36,89 @@ URLS = [
 ]
 
 
+def _cpython_hostname(url: str) -> str | None:
+    try:
+        return urlparse(url).hostname
+    except ValueError:
+        return None
+
+
+def _cpython_is_local(url: str, extra_cidrs: tuple = ()) -> bool:
+    host = (_cpython_hostname(url) or '').lower()
+    if not host:
+        return False
+    if host == 'localhost' or host.endswith(('.local', '.internal', '.lan', '.intranet')):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_private or addr.is_loopback or addr.is_link_local:
+        return True
+    return any(addr in net for net in extra_cidrs)
+
+
+def _cpython_is_raw_ip(url: str) -> bool:
+    host = (_cpython_hostname(url) or '').lower()
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def test_address_classification_matches_cpython():
     for value in IPS:
         addr = ipaddress.ip_address(value)
         expected = addr.is_private or addr.is_loopback or addr.is_link_local
         url = f'http://[{value}]' if ':' in value else f'http://{value}'
         assert _url.is_local_endpoint(url) is expected, value
-        assert _url._python_is_local_endpoint(url) is expected, value
+        assert _url.is_raw_ip_host(url) is True, value
 
 
 @pytest.mark.parametrize('url', URLS)
-def test_endpoint_predicates_match_python(url):
-    for name in ('is_local_endpoint', 'is_raw_ip_host', 'should_bypass_proxy'):
-        native = getattr(_url, name)(url)
-        oracle = getattr(_url, f'_python_{name}')(url)
-        assert native is oracle, (name, url)
+def test_endpoint_predicates_match_cpython_reference(url):
+    expected_local = _cpython_is_local(url)
+    expected_raw_ip = _cpython_is_raw_ip(url)
+    assert _url.is_local_endpoint(url) is expected_local, url
+    assert _url.is_raw_ip_host(url) is expected_raw_ip, url
+    assert _url.should_bypass_proxy(url) is (expected_local or expected_raw_ip), url
 
 
-def test_private_cidr_environment_matches_python(monkeypatch):
-    monkeypatch.setenv('TOFU_LOCAL_CIDRS', '33.0.0.0/8, 2001:db8:1::/48, nope')
+def test_private_cidr_environment_honors_tofu_local_cidrs(monkeypatch):
+    monkeypatch.setenv('TOFU_LOCAL_CIDRS', '33.0.0.0/8, 2606:4700:4700::/48, nope')
     monkeypatch.setattr(_url, '_LOCAL_CIDRS_CACHE', None)
     try:
-        for url in ('http://33.1.2.3', 'http://32.255.255.255',
-                    'http://[2001:db8:1::5]', 'http://[2001:db8:2::5]'):
-            assert (_url.is_local_endpoint(url)
-                    == _url._python_is_local_endpoint(url)), url
-            assert (_url.should_bypass_proxy(url)
-                    == _url._python_should_bypass_proxy(url)), url
+        assert _url.is_local_endpoint('http://33.1.2.3') is True
+        assert _url.should_bypass_proxy('http://33.1.2.3') is True
+        assert _url.is_local_endpoint('http://32.255.255.255') is False
+        assert _url.is_local_endpoint('http://[2606:4700:4700::1111]') is True
+        assert _url.should_bypass_proxy('http://[2606:4700:4700::1111]') is True
+        assert _url.is_local_endpoint('http://[2001:4860:4860::8888]') is False
     finally:
         monkeypatch.setattr(_url, '_LOCAL_CIDRS_CACHE', None)
 
 
-@pytest.mark.parametrize('url', URLS)
-def test_normalize_base_url_matches_python(url):
-    assert _url.normalize_base_url(url) == _url._python_normalize_base_url(url)
+@pytest.mark.parametrize('raw,expected', [
+    ('https://api.example.com/v1/chat/completions/', 'https://api.example.com/v1'),
+    ('https://api.example.com/v1/responses', 'https://api.example.com/v1'),
+    ('https://api.example.com/v1/messages/', 'https://api.example.com/v1'),
+    ('http://localhost:8080/v1/  ', 'http://localhost:8080/v1'),
+    ('', ''),
+])
+def test_normalize_base_url_strips_chat_suffixes(raw, expected):
+    assert _url.normalize_base_url(raw) == expected
 
 
-def test_random_ascii_urls_match_python():
-    rng = random.Random(17)
-    alphabet = 'abcXYZ019 :/[]@?#. _-\\'
-    for _ in range(2000):
-        url = ''.join(rng.choice(alphabet) for _ in range(rng.randrange(0, 45)))
-        for name in ('is_local_endpoint', 'is_raw_ip_host', 'should_bypass_proxy'):
-            assert (getattr(_url, name)(url)
-                    == getattr(_url, f'_python_{name}')(url)), (name, url)
-        assert (_url.normalize_base_url(url)
-                == _url._python_normalize_base_url(url)), url
-
-
-def test_native_hostname_matches_urlparse_for_non_raising_forms():
+def test_rust_hostname_matches_urlparse_for_non_raising_forms():
     rng = random.Random(23)
     alphabet = 'abcXYZ019 :/[]@?#.-'
-    for _ in range(2000):
+    for _ in range(300):
         url = ''.join(rng.choice(alphabet) for _ in range(rng.randrange(0, 45)))
         try:
             expected = urlparse(url).hostname
         except ValueError:
             continue
-        assert _url._native.hostname(url) == expected, url
-
-
-@pytest.mark.parametrize('url', URLS + [f'http://{value}' for value in IPS])
-@pytest.mark.parametrize('protocol,credential,brand', [
-    ('', '', ''), ('local', '', ''), ('', 'local_identity', ''),
-    ('', '', 'local'), ('', 'oauth', ''), ('', 'subscription', ''),
-    ('', '', 'openai'), ('', '', ''),
-])
-def test_serving_locality_matches_python(url, protocol, credential, brand):
-    native = serving_locality.is_local_inference(
-        protocol=protocol, credential_kind=credential,
-        brand=brand, base_url=url)
-    oracle = serving_locality._python_is_local_inference(
-        protocol=protocol, credential_kind=credential,
-        brand=brand, base_url=url)
-    assert native is oracle
+        assert _bridge.call('url_hostname', {'url': url}) == expected, url

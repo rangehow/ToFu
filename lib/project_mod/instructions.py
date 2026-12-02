@@ -22,6 +22,7 @@ import os
 import stat
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -35,9 +36,10 @@ SKIP_KINDS = ('outside_root', 'dangling_symlink', 'symlink_loop', 'unreadable',
 
 def _skipped(path: Path, root: Path, kind: str, reason: str) -> dict:
     """A rule file that exists but was not read; it renders as a notice, never as rules."""
-    identity = '\0'.join(('skipped', str(path), kind, reason)).encode('utf-8', 'surrogateescape')
-    return {'path': str(path), 'root': str(root), 'scope': str(path.parent), 'content': '',
-            'skipped': kind, 'reason': reason, 'hash': sha256(identity).hexdigest()}
+    return _rust_bridge.call('instr_skipped_row', {
+        'path': str(path), 'root': str(root), 'scope': str(path.parent),
+        'kind': kind, 'reason': reason,
+    })
 
 
 def _read_rule(path: Path, root: Path, *, remaining_bytes=MAX_GUIDANCE_BYTES,
@@ -180,33 +182,19 @@ def resolved_scoped_guidance(root_path: Path, selected: Path, *,
 
 
 def check_guidance_bounds(rows: list[dict]) -> None:
-    if (len(rows) > MAX_GUIDANCE_FILES or
-            sum(len(row['content'].encode('utf-8')) for row in rows) > MAX_GUIDANCE_BYTES):
-        raise ValueError('Applicable project guidance exceeds the acquisition bound; nothing was omitted')
+    _rust_bridge.call('instr_check_bounds', {'rows': rows})
 
 
 def skip_notice(row: dict) -> str:
-    """The visible notice of a skip row: the file exists and none of its rules were read."""
-    return (f"project rule file {row['path']} skipped: {row['skipped']} ({row['reason']}); "
-            f"none of its rules for {row['scope']} were read.")
+    return _rust_bridge.call('instr_skip_notice', {'row': row})
 
 
 def render_rule(row: dict) -> str:
-    """One rule file's model-visible section; an empty file renders nothing."""
-    if row.get('skipped'):
-        return f"Source: {row['path']}\n{skip_notice(row)}"
-    if not row['content'].strip():
-        return ''
-    return (f"Project Intelligence — {Path(row['path']).name}\n"
-            f"Source: {row['path']}\nApplies only within: {row['scope']}\n"
-            "Nested AGENTS.md specializes its subtree; guidance does not grant access.\n\n"
-            + row['content'].strip())
+    return _rust_bridge.call('instr_render_rule', {'row': row})
 
 
 def render_guidance(rows: list[dict]) -> str:
-    """Standalone context's guidance text; each skip notice it carries is logged."""
-    check_guidance_bounds(rows)
-    for row in rows:
-        if row.get('skipped'):
-            logger.warning('[ProjectGuidance] %s', skip_notice(row))
-    return '\n'.join('\n' + text for text in map(render_rule, rows) if text)
+    res = _rust_bridge.call('instr_render_guidance', {'rows': rows})
+    for msg in res['warnings']:
+        logger.warning('[ProjectGuidance] %s', msg)
+    return res['text']

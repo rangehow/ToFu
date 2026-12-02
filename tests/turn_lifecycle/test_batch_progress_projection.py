@@ -21,8 +21,12 @@ def _service(storage):
         client_factory=lambda write=False: storage.client))
 
 
-def _assert_batch_rendered(round_, expected_counter, expected_failed):
-    """Feed the real snapshot row into the standard turn-native rich slot."""
+def _assert_batch_rendered(round_, expected_counter=None, expected_failed=None):
+    """Feed the real snapshot row into the standard turn-native rich slot.
+
+    ``None`` asserts the terminal state: the live pill and failure chip are
+    gone once the tool result settles the round.
+    """
     from tests._jsdom import JS_DIR, run_harness
     script = r'''
 const { setup } = require(process.env.JSDOM_HARNESS);
@@ -35,8 +39,10 @@ const { document, check, report } = setup({
 const round = __ROUND__;
 const node = document.createElement('div');
 node.innerHTML = _renderToolSlot(round, [round]);
-check('counter', node.querySelector('.ptool-batch-progress')?.textContent.includes(__COUNTER__));
-check('failure', node.querySelector('.ptool-batch-failed')?.textContent.includes(__FAILED__));
+const pill = node.querySelector('.ptool-batch-progress');
+const failure = node.querySelector('.ptool-batch-failed');
+check('counter', __COUNTER__ === null ? !pill : pill?.textContent.includes(__COUNTER__));
+check('failure', __FAILED__ === null ? !failure : failure?.textContent.includes(__FAILED__));
 report();
 '''.replace('__ROUND__', json.dumps(round_)).replace(
         '__COUNTER__', json.dumps(expected_counter)).replace('__FAILED__', json.dumps(expected_failed))
@@ -74,6 +80,50 @@ def test_item_event_reaches_live_chat_snapshot_and_renderer(turn_service, storag
         observed = (row.get('_batchDone'), row.get('_batchTotal'), row.get('_batchFailed'))
         assert observed == (1, 3, 1), f'raw frame 1/3 failed; projection counts {observed}'
         _assert_batch_rendered(browser_row, '1/3', '1 failed')
+
+        # The counter keeps advancing while the batch is live; the one failed
+        # ordinal stays counted as later items settle.
+        manager.append_event(task, build_event(
+            EventType.TOOL_PROGRESS, roundNum=1, toolCallId='call-a',
+            toolName='web_search', batchItem='synthetic-b', batchDone=3,
+            batchTotal=3, batchOk=True))
+        event_delivery.flush_task_events(task)
+        live = _service(storage).snapshot(task['convId'], 1)
+        live_row = next(t for t in live['turns']
+                        if t['turnId'] == task['_turnId'])['projection']['toolRounds'][0]
+        assert (live_row['_batchDone'], live_row['_batchTotal'],
+                live_row['_batchFailed']) == (3, 3, 1)
+        _assert_batch_rendered(live_row, '3/3', '1 failed')
+
+        # The terminal tool result owns the final row state and closes the
+        # live counter instead of leaving a stale 3/3 pill behind.
+        task['toolRounds'][0].update(status='done', results=[{'title': 'synthetic final'}])
+        manager.append_event(task, build_event(
+            EventType.TOOL_RESULT, roundNum=1, toolCallId='call-a',
+            toolName='web_search', query='three searches',
+            results=[{'title': 'synthetic final'}], status='done'))
+        event_delivery.flush_task_events(task)
+        settled = _service(storage).snapshot(task['convId'], 1)
+        settled_row = next(t for t in settled['turns']
+                           if t['turnId'] == task['_turnId'])['projection']['toolRounds'][0]
+        assert settled_row['status'] == 'done'
+        assert (settled_row['_batchDone'], settled_row['_batchTotal'],
+                settled_row['_batchFailed']) == (3, 3, 1)
+        _assert_batch_rendered(settled_row, None, None)
+
+        # A late item receipt after settlement must not reopen the counter.
+        manager.append_event(task, build_event(
+            EventType.TOOL_PROGRESS, roundNum=1, toolCallId='call-a',
+            toolName='web_search', batchItem='synthetic-late', batchDone=3,
+            batchTotal=3, batchOk=False))
+        event_delivery.flush_task_events(task)
+        late = _service(storage).snapshot(task['convId'], 1)
+        late_row = next(t for t in late['turns']
+                        if t['turnId'] == task['_turnId'])['projection']['toolRounds'][0]
+        assert late_row['status'] == 'done'
+        assert (late_row['_batchDone'], late_row['_batchFailed']) == (3, 1)
+        _assert_batch_rendered(late_row, None, None)
+
         replay = _service(storage).changes(
             task['convId'], 1,
             after=_service(storage).position_from_cursor(task['convId'], 1, before['cursor']),

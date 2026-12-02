@@ -64,36 +64,37 @@ def capture_mcp_result_images(task: dict[str, Any], result: object, *,
         images = task.setdefault(reference_field, [])
         total = int(task.get('_mcpImageBytes') or 0)
         for index, payload in enumerate(payloads):
-            if index >= MAX_MCP_IMAGES_PER_TURN:
-                receipts.append({'type': 'image', 'status': 'unavailable',
-                    'sourceOrdinal': index, 'view': 'source', 'mimeType': '',
-                    'reason': 'image_count_limit', 'omittedCount': len(payloads) - index})
-                break
-            payload = payload if isinstance(payload, dict) else {}
-            ordinal = payload.get('sourceOrdinal', index)
-            if not isinstance(ordinal, int) or isinstance(ordinal, bool) or ordinal < 0:
-                ordinal = index
-            receipt = {'type': 'image', 'status': 'unavailable',
-                       'sourceTool': source_tool, 'toolCallId': tool_call_id,
-                       'sourceOrdinal': ordinal, 'view': 'source',
-                       'mimeType': payload.get('mimeType', '') if isinstance(payload.get('mimeType', ''), str) else ''}
-            if isinstance(payload.get('caption'), str):
-                receipt['caption'] = payload['caption'][:2048]
+            from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+            payload_obj = {
+                k: payload.get(k)
+                for k in ('sourceOrdinal', 'mimeType', 'caption', 'status', 'reason', 'data')
+            } if isinstance(payload, dict) else None
+            precheck = _core_bridge.call(
+                'runtime_and_workspace.evaluate_mcp_image_precheck',
+                {
+                    'index': index,
+                    'total_payloads': len(payloads),
+                    'payload': payload_obj,
+                    'source_tool': source_tool,
+                    'tool_call_id': tool_call_id,
+                    'has_owner': bool(owner),
+                    'existing_images_count': (
+                        len(task.get('_mcpImages') or [])
+                        + len(task.get('_toolModelImages') or [])
+                    ),
+                    'max_images_per_turn': MAX_MCP_IMAGES_PER_TURN,
+                    'max_image_bytes': MAX_MCP_IMAGE_BYTES,
+                },
+                sanitize=True,
+            )
+            receipt = precheck['receipt']
             receipts.append(receipt)
-            reason = payload.get('reason') if payload.get('status') == 'unavailable' else None
-            if not owner:
-                reason = reason or 'owner_unavailable'
-            if (len(task.get('_mcpImages') or []) + len(task.get('_toolModelImages') or [])
-                    >= MAX_MCP_IMAGES_PER_TURN):
-                reason = reason or 'image_count_limit'
-            encoded = payload.get('data')
-            if not isinstance(encoded, str) or not encoded:
-                reason = reason or 'invalid_base64'
-            elif len(encoded) > 4 * ((MAX_MCP_IMAGE_BYTES + 2) // 3):
-                reason = reason or 'image_byte_limit'
-            if reason:
-                receipt['reason'] = reason
+            if precheck['stop']:
+                break
+            ordinal = precheck['ordinal']
+            if precheck['reject']:
                 continue
+            encoded = payload_obj['data']
             try:
                 raw = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError):
@@ -112,10 +113,7 @@ def capture_mcp_result_images(task: dict[str, Any], result: object, *,
                 logger.debug('[MCP:Media] image %s rejected (%s)', ordinal, type(exc).__name__)
                 receipt['reason'] = 'invalid_image'
                 continue
-            declared = receipt['mimeType'].lower().strip()
-            if declared == 'image/jpg':
-                declared = 'image/jpeg'
-            if actual_mime != declared:
+            if actual_mime != precheck['declared_mime']:
                 receipt['reason'] = 'mime_mismatch'
                 continue
             try:

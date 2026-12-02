@@ -120,7 +120,7 @@ def loopback_mcp(tmp_path_factory):
     tools = bridge.connect_server(SERVER, {
         'transport': 'stdio', 'command': sys.executable, 'args': [str(script)],
         'enabled': True})
-    assert [tool.name for tool in tools] == ['weather_forecast']
+    assert tools == ['weather_forecast']
     try:
         yield bridge
     finally:

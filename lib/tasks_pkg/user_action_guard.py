@@ -1,26 +1,6 @@
 """Honor, for one Turn, a tool error whose contract requires the user.
 
-Responsibility: once a settled tool result declares that the user must act
-(``lib.tools.user_action``), later calls of the same Turn that need the same
-authority are not sent. Each gets the typed ``awaiting_user_action`` result,
-and the round that held one ends the Turn as the user-action guard: a Tofu
-protective stop (``lib.turn_verdict.ABORT_CAUSES``), never a person's Stop.
-The Turn surfaces the requirement once, in its typed error: to the person in an
-interactive Turn, and to the Coordinator of a Worker through the settled error
-its ``poll`` reads (``userAction``). No count, interval or threshold is
-involved: the error's own declaration is the rule.
-
-New user input lifts a requirement. A new Turn starts without one, and a
-person's steer clears it at the steer-drain boundary. The two task keys are
-runtime state of the live Turn, never persisted: a resumed attempt learns a
-requirement again from its first such result.
-
-Entry points: ``record_tool_result`` (tool settlement), ``blocking_requirement``
-and ``block_call`` (worker-side admission, before approval),
-``stop_awaiting_user_action`` (root loop, after tools),
-``clear_user_action_requirements`` (steer drain) and
-``awaiting_user_action_envelope`` (the Turn's error envelope).
-Policy: docs/contracts/TOOL_EXECUTION_POLICY.md, "Errors that need the user".
+Envelope shaping runs single-path in Rust (`tofu-tasks-core::policy_and_modes`).
 """
 
 from __future__ import annotations
@@ -29,6 +9,7 @@ from typing import Any
 
 from lib.error_envelope import make_envelope
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.failure_attribution import attach_failure_attribution
 from lib.tool_results.tool_rejection import stamp_tool_rejection
 from lib.tools.result_envelope import ToolResultEnvelopeV2
@@ -92,32 +73,35 @@ def block_call(task: dict[str, Any], name: str, arguments: Any, call_id: str,
 def awaiting_user_action_envelope(
         requirement: UserActionRequirement, *, model: str = '') -> dict[str, Any]:
     """The Turn's one typed error: what the user must do before its calls can succeed."""
-    tool, scope = requirement.tool, requirement.scope
-    code = requirement.error_code or 'a typed error'
-    action = requirement.required_action or 'an action only the user can take'
-    detail = (f'{tool} returned {code}, which requires the user ({action}); later calls to '
-              f'{scope} were not sent. This was not a manual stop. {requirement.message}')
-    hint = (
-        f'• {tool} 返回 {code}，该错误要求由你处理（{action}）。本轮已停止调用 {scope} 的工具，'
-        '不再重复发送无法成功的请求。\n'
-        '• 完成该操作（例如在大象中批准登录，或同意重新发起一次登录）后，在此对话中回复即可继续。\n\n'
-        f'• {tool} returned {code}, which requires your action ({action}). This Turn stopped '
-        f'calling {scope} tools instead of repeating a request that cannot succeed.\n'
-        '• Complete that action (for example approve the 大象 login, or agree to a new login '
-        'request), then reply in this conversation to continue.')
+    parts = _bridge.call(
+        'policy_and_modes.build_awaiting_user_action_parts',
+        {
+            'tool': str(requirement.tool or ''),
+            'scope': str(requirement.scope or ''),
+            'error_code': str(requirement.error_code or ''),
+            'required_action': str(requirement.required_action or ''),
+            'req_message': str(requirement.message or ''),
+            'abort_reason': str(AWAITING_USER_ACTION),
+        },
+    )
     return make_envelope(
         'tool_call_rejected',
-        message='⏸️ 需要你的操作后才能继续\nWaiting for your action before this can continue',
-        detail=detail, hint=hint, model=model, context='awaiting-user-action',
-        source='orchestrator', raw=f'abort_reason={AWAITING_USER_ACTION} scope={scope} code={code}',
-        retryable=False, extensions={'userAction': requirement.to_dict()})
+        message=parts['message'],
+        detail=parts['detail'],
+        hint=parts['hint'],
+        model=model,
+        context='awaiting-user-action',
+        source='orchestrator',
+        raw=parts['raw'],
+        retryable=False,
+        extensions={'userAction': requirement.to_dict()},
+    )
 
 
 def stop_awaiting_user_action(task: dict[str, Any], state: Any, *, round_num: int, tid: str) -> bool:
     """End the Turn after a round that kept a call from its tool; True when it stopped."""
     blocked = task.get(_BLOCKED_KEY)
     if not blocked or task.get('aborted'):
-        # Without a blocked call nothing waits; an earlier stop keeps its own cause.
         return False
     requirement = blocked['requirement']
     task['error'] = attach_failure_attribution(

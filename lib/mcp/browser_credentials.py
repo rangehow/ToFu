@@ -32,7 +32,7 @@ value that is a ``vault:<entry>`` reference (``lib.mcp.stdio_environment``)
 is compared, fingerprinted and learned by the entry's value, and renewed by
 writing that entry inside the same transaction: the reference stays and no
 plaintext is written back to the config. The MCP
-bridge decides when to call it (``lib/mcp/client/_bridge.py``). Values never
+bridge decides when to call it (``packages/tofu-mcp/src/bridge/credentials.rs``). Values never
 reach a model, a tool result or a log line.
 
 Entry points: ``credential_bindings``, ``learn_bindings``,

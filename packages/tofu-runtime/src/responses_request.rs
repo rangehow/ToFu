@@ -263,7 +263,8 @@ impl Serialize for Input<'_> {
                             if item.get("encrypted_content").is_none_or(|v| {
                                 v.is_null() || v == &Value::String(String::new())
                             }) => {}
-                        Some("message") | Some("tofu_replay_order") | Some("tofu_state_origin") => {}
+                        Some("message") | Some("tofu_replay_order") | Some("tofu_state_origin") => {
+                        }
                         _ => {
                             return Err(S::Error::custom(
                                 "native Responses replay profile unsupported",
@@ -407,10 +408,18 @@ impl Serialize for Body<'_> {
                 .ok_or_else(|| S::Error::custom("native Responses model required"))?,
         )?;
         if self.profile == Profile::Codex {
-            map.serialize_entry("instructions", crate::execution_contract::RESPONSES_CODEX_INSTRUCTIONS)?;
+            map.serialize_entry(
+                "instructions",
+                crate::execution_contract::RESPONSES_CODEX_INSTRUCTIONS,
+            )?;
         }
         if let Some(value) = self.template.get("prompt_cache_key") {
-            let key = value.as_str().filter(|key| !key.is_empty() && key.len() <= crate::execution_contract::MODEL_CACHE_AFFINITY_KEY_BYTES)
+            let key = value
+                .as_str()
+                .filter(|key| {
+                    !key.is_empty()
+                        && key.len() <= crate::execution_contract::MODEL_CACHE_AFFINITY_KEY_BYTES
+                })
                 .filter(|_| self.profile == Profile::Codex)
                 .ok_or_else(|| S::Error::custom("native Responses cache binding invalid"))?;
             map.serialize_entry("prompt_cache_key", key)?;
@@ -428,7 +437,9 @@ impl Serialize for Body<'_> {
             .unwrap_or(true);
         map.serialize_entry("parallel_tool_calls", &parallel)?;
         for key in ["temperature", "top_p"] {
-            if self.profile == Profile::Codex && crate::execution_contract::RESPONSES_CODEX_DROP_PARAMS.contains(&key) {
+            if self.profile == Profile::Codex
+                && crate::execution_contract::RESPONSES_CODEX_DROP_PARAMS.contains(&key)
+            {
                 continue;
             }
             if let Some(value) = self.template.get(key) {
@@ -560,13 +571,18 @@ impl Serialize for Body<'_> {
             return Err(S::Error::custom("native Responses context unsupported"));
         }
         if self.profile == Profile::Codex {
-            reasoning.entry("summary").or_insert_with(|| crate::execution_contract::RESPONSES_CODEX_SUMMARY.into());
+            reasoning
+                .entry("summary")
+                .or_insert_with(|| crate::execution_contract::RESPONSES_CODEX_SUMMARY.into());
         }
         if self.replay {
             reasoning.insert("context".into(), "all_turns".into());
         }
         if self.profile == Profile::Codex {
-            map.serialize_entry("include", crate::execution_contract::RESPONSES_CODEX_INCLUDE)?;
+            map.serialize_entry(
+                "include",
+                crate::execution_contract::RESPONSES_CODEX_INCLUDE,
+            )?;
         } else if self.replay {
             map.serialize_entry("include", &["reasoning.encrypted_content"])?;
         }

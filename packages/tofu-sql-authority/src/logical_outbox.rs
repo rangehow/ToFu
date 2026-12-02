@@ -22,6 +22,15 @@ const PUBLISHED: &str = "logical_outbox_published_sequence";
 const BYTES: &str = "logical_outbox_pending_bytes";
 const KEY: &str = "logical_outbox_encryption_key_id";
 const CODEC: &str = "tofu.bound-fernet-json.v1";
+const NATIVE_CHECKPOINT_CODEC: &str = "tofu.bound-fernet-native-checkpoint-json.v1";
+
+fn payload_codec(operation: &str) -> &'static str {
+    if operation.starts_with("native_checkpoint.") {
+        NATIVE_CHECKPOINT_CODEC
+    } else {
+        CODEC
+    }
+}
 fn registry_version() -> i64 {
     static VERSION: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *VERSION.get_or_init(|| {
@@ -322,7 +331,7 @@ impl LogicalOutboxPipeline {
         };
         let event = hex::encode(Sha256::digest(identity.as_bytes()));
         let schema = meta(session, "schema_version", 0)?;
-        let contract = json!({"encryption_key_id":cipher.key_id,"operation_registry_version":registry_version(),"payload_codec":CODEC,"schema_version":schema});
+        let contract = json!({"encryption_key_id":cipher.key_id,"operation_registry_version":registry_version(),"payload_codec":payload_codec(operation),"schema_version":schema});
         let clear = canonical(
             &json!({"binding":{"operation":operation,"request_digest":request_digest,"sequence":sequence,"stream_id":state.stream_id},"contract":contract,"mutations":mutations,"request":payload,"response":response}),
         );
@@ -548,8 +557,10 @@ fn bootstrap(session: &Session<'_>, key: &str) -> OpResult<Value> {
 }
 fn record(row: &Row, stream: &str) -> OpResult<Value> {
     let command = row.text("command_id");
+    let operation = row.text("operation");
+    let codec = payload_codec(&operation);
     Ok(
-        json!({"command_id":if command.is_empty(){Value::Null}else{json!(command)},"committed_at_ms":row.int("committed_at_ms")?,"event_id":row.text("event_id"),"format":"tofu.logical-commit.v1","operation":row.text("operation"),"owner_user_id":row.int("owner_user_id")?,"payload":{"contract":{"encryption_key_id":row.text("encryption_key_id"),"operation_registry_version":row.int("registry_version")?,"payload_codec":CODEC,"schema_version":row.int("schema_version")?},"ciphertext":row.text("payload_ciphertext")},"request_digest":row.text("request_digest"),"sequence":row.int("sequence")?,"stream_id":stream,"tenant_id":row.text("tenant_id")}),
+        json!({"command_id":if command.is_empty(){Value::Null}else{json!(command)},"committed_at_ms":row.int("committed_at_ms")?,"event_id":row.text("event_id"),"format":"tofu.logical-commit.v1","operation":operation,"owner_user_id":row.int("owner_user_id")?,"payload":{"contract":{"encryption_key_id":row.text("encryption_key_id"),"operation_registry_version":row.int("registry_version")?,"payload_codec":codec,"schema_version":row.int("schema_version")?},"ciphertext":row.text("payload_ciphertext")},"request_digest":row.text("request_digest"),"sequence":row.int("sequence")?,"stream_id":stream,"tenant_id":row.text("tenant_id")}),
     )
 }
 fn acknowledge(session: &Session<'_>, record: &Row) -> OpResult<Value> {

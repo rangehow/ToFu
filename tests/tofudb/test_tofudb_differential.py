@@ -696,8 +696,8 @@ def tofudb_daemon(tofudb_binary: Path, request):
             check=True, capture_output=True, text=True, timeout=120,
         )
         if payment_tie_documents:
-            from lib.storage_authority_sql.migration import tofudb_migration_import as importer
-            from lib.storage_authority_sql.migration.tofudb_migration_target import OfflineMigrationSession
+            from lib.storage.tofudb_migration import tofudb_migration_import as importer
+            from lib.storage.tofudb_migration.tofudb_migration_target import OfflineMigrationSession
 
             authority_uuid = next(
                 word.split('=', 1)[1] for word in initialized.stdout.split()
@@ -790,15 +790,14 @@ def legacy_driver(tmp_path, request):
     payment_tie_documents = _payment_tie_documents(request)
     project_root = tmp_path / 'legacy-authority'
     if payment_tie_documents:
-        from lib.storage_authority_sql import schema
-        from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
+        from tests.support.rust_sql_authority import apply_schema_contract_sqlite
 
         data_dir = project_root / 'data'
         data_dir.mkdir(parents=True)
         with closing(sqlite3.connect(data_dir / 'tofu.db')) as connection:
             connection.row_factory = sqlite3.Row
             with connection:
-                schema.initialize_schema(SQLiteSession(connection))
+                apply_schema_contract_sqlite(connection)
                 connection.executemany(
                     'INSERT INTO billing_payments(id, user_id, provider, provider_id, '
                     'amount_minor, currency, credit_micro, status, created_at, settled_at, raw) '
@@ -4133,6 +4132,103 @@ def _model_routing_scripts() -> dict[str, list[Step]]:
                      {'owner_user_id': user, 'tenant_id': ns}),
             ],
         ),
+        'model routing subscription account methods': build(lambda ns: [
+            Step('model_routing.commit', {
+                'owner_user_id': user, 'tenant_id': ns,
+                'expected_revision': 0,
+                'document': {
+                    'contract_version': 'tofu.model-routing/v2',
+                    'revision': 1,
+                    'credentials': [],
+                    'subscription_accounts': [{
+                        'provider': 'antigravity',
+                        'account_id': 'oa_' + 'a' * 32,
+                        'subject_fingerprint': 'f' * 64,
+                        'secret_reference': '',
+                        'alias': '',
+                        'is_default': True,
+                        'expires_at': 1800000000,
+                        'method': 'local_cli',
+                        'credential_id': '',
+                    }],
+                },
+                'updated_at': 1000,
+            }, command=True),
+            Step('model_routing.commit', {
+                'owner_user_id': user, 'tenant_id': ns,
+                'expected_revision': 1,
+                'document': {
+                    'contract_version': 'tofu.model-routing/v2',
+                    'revision': 2,
+                    'credentials': [],
+                    'subscription_accounts': [{
+                        'provider': 'antigravity',
+                        'account_id': 'oa_' + 'a' * 32,
+                        'subject_fingerprint': 'f' * 64,
+                        'secret_reference': 'oauth_' + '1' * 32,
+                        'alias': '',
+                        'is_default': True,
+                        'expires_at': 1800000000,
+                        'method': 'local_cli',
+                        'credential_id': '',
+                    }],
+                },
+                'updated_at': 1100,
+            }, command=True),
+            Step('model_routing.commit', {
+                'owner_user_id': user, 'tenant_id': ns,
+                'expected_revision': 1,
+                'document': {
+                    'contract_version': 'tofu.model-routing/v2',
+                    'revision': 2,
+                    'credentials': [{'credential_id': 'cred-credit-1'}],
+                    'subscription_accounts': [{
+                        'provider': 'antigravity',
+                        'account_id': 'oa_' + 'a' * 32,
+                        'subject_fingerprint': 'f' * 64,
+                        'secret_reference': '',
+                        'alias': '',
+                        'is_default': True,
+                        'expires_at': 1800000000,
+                        'method': 'local_cli',
+                        'credential_id': '',
+                    }, {
+                        'provider': 'antigravity',
+                        'account_id': 'oa_' + 'b' * 32,
+                        'subject_fingerprint': 'e' * 64,
+                        'secret_reference': '',
+                        'alias': 'Gemini API',
+                        'is_default': True,
+                        'expires_at': 0,
+                        'method': 'api_credit',
+                        'credential_id': 'cred-credit-1',
+                    }],
+                },
+                'updated_at': 1200,
+            }, command=True),
+            Step('model_routing.commit', {
+                'owner_user_id': user, 'tenant_id': ns,
+                'expected_revision': 2,
+                'document': {
+                    'contract_version': 'tofu.model-routing/v2',
+                    'revision': 3,
+                    'credentials': [],
+                    'subscription_accounts': [{
+                        'provider': 'antigravity',
+                        'account_id': 'oa_' + 'b' * 32,
+                        'subject_fingerprint': 'e' * 64,
+                        'secret_reference': '',
+                        'alias': 'Gemini API',
+                        'is_default': True,
+                        'expires_at': 0,
+                        'method': 'api_credit',
+                        'credential_id': 'cred-credit-1',
+                    }],
+                },
+                'updated_at': 1300,
+            }, command=True),
+            Step('model_routing.get', {'owner_user_id': user, 'tenant_id': ns}),
+        ]),
         'model routing secret lifecycle': build(lambda ns: [
             Step('model_routing.secret.list',
                  {'owner_user_id': user, 'tenant_id': ns}),
@@ -10405,14 +10501,10 @@ def test_integration_delivery_register_atomic_checkout_claim(legacy_driver, tofu
 
 # ── Port ratchet ─────────────────────────────────────────────────────────
 def _catalog_operations() -> set[str]:
-    """Legacy authority operation names (the Python OperationSpec registry)."""
-    pattern = re.compile(
-        r"""["']([a-z_]+(?:\.[a-z_0-9]+)+)["']:\s*(?:ops\.)?OperationSpec""")
-    names: set[str] = set()
-    domains = _PROJECT_ROOT / 'lib/storage_authority_sql/operation_domains'
-    for path in domains.glob('*.py'):
-        names.update(pattern.findall(path.read_text()))
-    return names
+    """Authoritative storage.v1 operation names from contracts/storage_operations_v1.json."""
+    from tests.support.rust_sql_authority import operation_catalog
+
+    return set(operation_catalog())
 
 
 def _compiled_operations() -> set[str]:
@@ -11102,7 +11194,7 @@ def test_conversation_diagnostic_reconstructs_across_backends(legacy_driver, tof
     decoding the declared format must yield the identical expected projection.
     """
     import base64
-    from lib.storage_authority_sql.projection_codec import decode_projection_from_storage
+    from lib.storage.tofudb_migration.codecs import decode_projection_from_storage
     from lib.turn_projection_patch import apply_projection_patch
 
     conv = 'diagnostic_projection_' + uuid.uuid4().hex

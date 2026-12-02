@@ -19,6 +19,7 @@ from typing import Any
 
 from lib import integration_state_repository as state
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.storage.errors import StorageError, TRANSIENT_STORAGE_CODES
 
 logger = get_logger(__name__)
@@ -156,7 +157,7 @@ def persisted_disposable_checkpoints(
     SQLite file (``offline_integration``) and applies the same receipt filter;
     it grants no new proof and fails closed when the authority cannot be proven.
     """
-    from lib.storage_authority_sql.offline_integration import readonly_status
+    from lib.project_mod.offline_integration import readonly_status
 
     # A migrated installation can retain a readable stale SQLite file; its
     # existence is not authority when the deployment selects another backend.
@@ -204,74 +205,34 @@ def disposable_checkpoints_or_persisted(
 
 
 def _disposable_evidence(rows) -> list[dict]:
-    """Receipts that can never publish, from one project's status rows."""
-    found, seen = [], set()
-    for row in rows:
-        receipt = _receipt(row)
-        outcome = str(receipt.get('taskOutcome') or '')
-        if not (row.get('state') == 'discarded' or receipt.get('state') == 'closed'
-                or outcome in _CLOSED_OUTCOMES):
-            continue
-        origin = row.get('origin') or {}
-        checkpoint = str(row.get('checkpoint_sha') or receipt.get('checkpointSha') or '')
-        if not checkpoint or checkpoint in seen:
-            continue
-        seen.add(checkpoint)
-        found.append({'label': f"work {row.get('task_id')} ({outcome or row.get('state')})",
-                      'checkpoint': checkpoint,
-                      'source_head': str(origin.get('sourceHead') or ''),
-                      'source_snapshot': str(origin.get('sourceSnapshot') or '')})
-    return found
+    """Receipts that can never publish, from one project's status rows (Rust)."""
+    return _rust_bridge.call('del_disposable_evidence', {'rows': list(rows)}, sanitize=True)
 
 
 def _generation(receipt: dict) -> str:
-    """The physical attempt whose outcome ``receipt`` records (its generation).
-
-    Every attempt of a project Worker's assignment works under one work id, so
-    one receipt outlives its attempts. Both storage authorities drop a write
-    naming another generation unless it is the fresh ``working`` receipt that
-    opens the next one. Receipts recorded before generations name none.
-    """
-    value = receipt.get('executorTaskId')
-    return value if isinstance(value, str) else ''
+    """The physical attempt whose outcome ``receipt`` records (Rust)."""
+    return _rust_bridge.call('del_generation_ops', {
+        'receipt': receipt, 'executor_task_id': '',
+    }, sanitize=True)['generation']
 
 
 def _opens_generation(receipt: dict, executor_task_id: str) -> bool:
-    """No receipt yet, or another attempt's receipt that never delivered."""
-    if not receipt:
-        return True
-    return (bool(executor_task_id) and _generation(receipt) != executor_task_id
-            and receipt.get('state') != 'delivered')
+    """No receipt yet, or another attempt's receipt that never delivered (Rust)."""
+    return bool(_rust_bridge.call('del_generation_ops', {
+        'receipt': receipt, 'executor_task_id': str(executor_task_id or ''),
+    }, sanitize=True)['opens'])
 
 
 def _superseded(receipt: dict, executor_task_id: str) -> bool:
-    """A settlement of an attempt whose receipt a later attempt has opened."""
-    generation = _generation(receipt)
-    return bool(executor_task_id and generation and generation != executor_task_id)
+    """A settlement of an attempt whose receipt a later attempt has opened (Rust)."""
+    return bool(_rust_bridge.call('del_generation_ops', {
+        'receipt': receipt, 'executor_task_id': str(executor_task_id or ''),
+    }, sanitize=True)['superseded'])
 
 
 def canonical_delivery(origin: dict) -> bool:
-    """The receipt proves its delta is committed on the branch.
-
-    A commit-mode delivery says ``delivered`` only once its commit is verified
-    reachable from the branch, and a no-change delivery names HEAD. A
-    working-tree publication becomes canonical only through its commit
-    acknowledgement (``deliveryCheckpoint``): the delta committed or already
-    present, or a repository that takes no automatic commits, whose working
-    tree is then the publication. A whole-workspace (linear) checkpoint never
-    proves one delta, and an entangled or skipped commit leaves it uncommitted.
-    """
-    receipt = origin.get(_DELIVERY_KEY) or {}
-    if receipt.get('state') != 'delivered':
-        return False
-    if receipt.get('publicationMode') != 'working_tree' or receipt.get('phase') == 'no_changes':
-        return True
-    acknowledgement = origin.get('deliveryCheckpoint') or {}
-    if 'schema' in acknowledgement:
-        return False
-    status = acknowledgement.get('status')
-    return status in ('no_changes', 'disabled') or (
-        status == 'committed' and bool(acknowledgement.get('commitSha')))
+    """The receipt proves its delta is committed on the branch (Rust)."""
+    return bool(_rust_bridge.call('del_canonical_delivery', {'origin': origin}, sanitize=True))
 
 
 def _save(row: dict, delivery: dict, **updates: Any) -> dict:
@@ -330,18 +291,11 @@ _LEGACY_GIT_DEADLINE_REASONS = ('timed out after', 'made no progress for')
 
 
 def _legacy_git_deadline_receipt(receipt: dict) -> bool:
-    reason = str(receipt.get('reason') or '')
-    return (receipt.get('state') == 'blocked' and not receipt.get('retry')
-            and reason.startswith('git ')
-            and any(label in reason for label in _LEGACY_GIT_DEADLINE_REASONS))
+    return bool(_rust_bridge.call('del_legacy_receipt_flags', {'receipt': receipt}, sanitize=True)['legacy_deadline'])
 
 
 def _legacy_transient_capture_receipt(receipt: dict) -> bool:
-    reason = str(receipt.get('reason') or '')
-    return (receipt.get('state') == 'blocked' and not receipt.get('retry')
-            and reason.startswith('git ')
-            and any(label in reason for label in (
-                '[Errno 11]', '[Errno 4]', '[Errno 12]')))
+    return bool(_rust_bridge.call('del_legacy_receipt_flags', {'receipt': receipt}, sanitize=True)['legacy_transient'])
 
 
 def _publication_hold(row: dict, receipt: dict) -> dict | None:
@@ -621,32 +575,31 @@ def _settle_task_workspace(project_path: str, task_id: str, *, user_id: int,
 
 def _record_terminal_intent(row: dict, outcome: str,
                             executor_task_id: str) -> tuple[dict, bool, bool]:
-    """Record OUTCOME on ROW's receipt: ``(receipt, paused, decided)``.
-
-    ``decided`` means the receipt already settled this work (another attempt's
-    generation, a terminal state or a publication hold) and is the result.
-    """
+    """Record OUTCOME on ROW's receipt: ``(receipt, paused, decided)`` (Rust decision)."""
     from lib.tasks_pkg.workspace_delivery import RESTART_INTERRUPTED
     receipt = _receipt(row)
-    if _superseded(receipt, executor_task_id):
+    dec = _rust_bridge.call('del_record_terminal_decision', {
+        'receipt': receipt, 'outcome': outcome,
+        'executor_task_id': str(executor_task_id or ''),
+        'restart_interrupted': RESTART_INTERRUPTED,
+    }, sanitize=True)
+    action = dec['action']
+    if action == 'superseded':
         return receipt, False, True
-    if receipt.get('state') in _FINAL_STATES:
-        if receipt.get('state') == 'delivered':
-            held = _publication_hold(row, receipt)
-            if held is not None:
-                return held, False, True
+    if action == 'final_delivered':
+        held = _publication_hold(row, receipt)
+        return (held if held is not None else receipt), False, True
+    if action == 'final':
         return receipt, False, True
-    previous = receipt.get('taskOutcome')
-    original_outcome = previous if previous in {'failed', 'cancelled', 'stopped'} else outcome
-    if original_outcome == RESTART_INTERRUPTED:
-        if receipt.get('state') != 'working' or previous != RESTART_INTERRUPTED:
-            # A capture taken before the pause predates the resumed work.
-            receipt = _save(row, receipt, state='working', taskOutcome=RESTART_INTERRUPTED,
-                            checkpointSha='', reason='')
+    if action == 'pause_save':
+        receipt = _save(row, receipt, state='working', taskOutcome=RESTART_INTERRUPTED,
+                        checkpointSha='', reason='')
         return receipt, True, False
-    if receipt.get('taskOutcome') != original_outcome or receipt.get('state') == 'working':
+    if action == 'pause_noop':
+        return receipt, True, False
+    if action == 'pending_save':
         receipt = _save(row, receipt, state='pending', phase='checkpoint',
-                        taskOutcome=original_outcome, reason='')
+                        taskOutcome=dec['original_outcome'], reason='')
     return receipt, False, False
 
 
@@ -672,10 +625,7 @@ def retry_task_delivery(project_path: str, task_id: str, *, user_id: int) -> dic
     owner = ic._require_user_id(user_id)
     root = str(ic._repo_root(project_path))
     def admitted(row, receipt):
-        return ((row.get('origin') or {}).get('executionMode') == 'isolated-task'
-                and receipt.get('taskOutcome') == 'completed'
-                and receipt.get('state') not in _FINAL_STATES
-                and row['state'] != 'discarded' and bool(row.get('checkpoint_sha')))
+        return bool(_rust_bridge.call('dlv_retry_admitted', {'row': row, 'receipt': receipt}, sanitize=True))
 
     with ic._repo_lock(root):
         row = state.get_workspace(root, task_id, user_id=owner)
@@ -724,20 +674,11 @@ def _retire_discarded_checkout(row: dict) -> None:
 
 
 def _retained_under_earlier_rule(row: dict) -> bool:
-    """A delivered source kept by a reclamation rule that has since changed.
-
-    Only cleanup remains for it: a delivery that still owes its commit
-    acknowledgement (``_checkpoint_delivered_workspace``) is ordinary work.
-    """
+    """A delivered source kept by a reclamation rule that has since changed (Rust)."""
     from lib.project_mod.task_delta_delivery import RECLAMATION_RULE
-    origin = row.get('origin') or {}
-    receipt = origin.get('delivery') or {}
-    owes_commit = ('deliveryCheckpoint' not in origin
-                   and receipt.get('taskOutcome') == 'completed'
-                   and receipt.get('publicationMode') == 'working_tree')
-    return (receipt.get('state') == 'delivered' and not owes_commit
-            and origin.get('sourceRetirement') == 'retained'
-            and origin.get('sourceRetirementRule') != RECLAMATION_RULE)
+    return bool(_rust_bridge.call('del_retained_under_earlier_rule', {
+        'row': row, 'reclamation_rule': RECLAMATION_RULE,
+    }, sanitize=True))
 
 
 def _reclaim_completed_source(row: dict, *, reconsider: bool = False) -> None:
@@ -791,27 +732,12 @@ def _reclaim_completed_source(row: dict, *, reconsider: bool = False) -> None:
 
 
 def _delivered_commit(row: dict) -> tuple[str, str] | None:
-    """``(branch ref, commit)``: a commit whose history holds ROW's delivered delta, or None.
-
-    Only a completed delivery that ``canonical_delivery`` accepts and that names
-    commit evidence qualifies: a commit-mode delivery's verified commit (HEAD
-    itself when HEAD already held the delta), or a working-tree delivery's
-    commit acknowledgement. A repository that takes no automatic commits
-    (``disabled``) holds the delta outside Git's history.
-    """
-    origin = row.get('origin') or {}
-    receipt = _receipt(row)
-    if receipt.get('taskOutcome') != 'completed' or not canonical_delivery(origin):
+    """``(branch ref, commit)``: a commit whose history holds ROW's delivered delta, or None (Rust)."""
+    fields = _rust_bridge.call('del_delivered_commit_fields', {'row': row}, sanitize=True)
+    if not fields.get('eligible'):
         return None
-    if receipt.get('publicationMode') != 'working_tree' or receipt.get('phase') == 'no_changes':
-        branch, commit = receipt.get('targetRef'), receipt.get('targetSha')
-    else:
-        acknowledgement = origin.get('deliveryCheckpoint') or {}
-        branch = acknowledgement.get('branchRef')
-        commit = acknowledgement.get('commitSha') or (
-            acknowledgement.get('headSha') if acknowledgement.get('status') == 'no_changes' else '')
-    if not branch:
-        # A no-change delivery names HEAD, not its branch: the checkout's current one.
+    branch, commit = fields['branch'], fields['commit']
+    if fields.get('needs_head_branch'):
         ic = _control()
         current = ic._git(Path(row['project_root']), ['symbolic-ref', '-q', 'HEAD'],
                           stall_seconds=ic.GIT_STALL_SECONDS)
@@ -938,32 +864,13 @@ def _settle_registered_delivery(row: dict, receipt: dict) -> dict:
                      reason=_PROJECT_ROOT_MISSING)
     from lib.project_mod.workspace_lease import WorkspaceBusyError, workspace_write_lease
     try:
-        failed_capture = (receipt.get('state') == 'blocked'
-                          and receipt.get('phase') == 'checkpoint'
-                          and receipt.get('taskOutcome') == 'completed'
-                          and not receipt.get('retry')
-                          # Older publication holds used the capture phase even
-                          # though the immutable checkpoint was already ready.
-                          and not str(receipt.get('reason') or '').startswith('project_publication_')
-                          # An expired Git deadline is not a capture verdict.
-                          and not _legacy_git_deadline_receipt(receipt)
-                          # Admission holds refused the capture before it ran;
-                          # each clears by itself and is retried on the next pass.
-                          and receipt.get('reason') not in {
-                              'task_background_commands_running',
-                              'task_child_agents_running',
-                              'workspace_busy',
-                              _PROJECT_ROOT_MISSING})
-        retry_legacy_capture = _legacy_transient_capture_receipt(receipt)
-        recapture_transient = (receipt.get('state') == 'pending'
-                               and receipt.get('phase') == _RETRYABLE_CAPTURE_PHASE
-                               or retry_legacy_capture)
-        frozen = (not recapture_transient and not failed_capture
-                  and (row.get('origin') or {}).get('executionMode') == 'isolated-task'
-                  and row['state'] == 'checkpointed'
-                  and receipt.get('taskOutcome') == 'completed'
-                  and receipt.get('checkpointSha') == row.get('checkpoint_sha')
-                  and bool(row.get('checkpoint_sha')))
+        pre = _rust_bridge.call('del_settle_precheck', {
+            'row': row, 'receipt': receipt,
+        }, sanitize=True)
+        failed_capture = pre['failed_capture']
+        retry_legacy_capture = pre['retry_legacy_capture']
+        recapture_transient = pre['recapture_transient']
+        frozen = pre['frozen']
         captured_identity = _checkpoint_identity(row)
         # Once captured, recovery consumes immutable objects. The source may
         # have unrelated ongoing edits; only fresh capture needs its writer
@@ -974,23 +881,25 @@ def _settle_registered_delivery(row: dict, receipt: dict) -> dict:
         with admission:
             row = state.get_workspace(root, task_id, user_id=user_id)
             receipt = _receipt(row)
-            if frozen and _checkpoint_identity(row) != captured_identity:
+            p1 = _rust_bridge.call('dlv_settle_phase1', {
+                'row': row, 'receipt': receipt, 'frozen': frozen,
+                'identity_matches': (not frozen or _checkpoint_identity(row) == captured_identity),
+            }, sanitize=True)
+            action, automatic = p1['action'], bool(p1['automatic'])
+            if action == 'raise_changed':
                 raise ic.IntegrationError('checkpoint_changed_during_recovery')
-            if receipt.get('state') == 'working':
-                # A later attempt reopened the receipt and is executing in the
-                # checkout; its own settlement captures and delivers it.
+            if action == 'return_receipt':
                 return receipt
-            if receipt.get('state') in _FINAL_STATES:
-                held = _publication_hold(row, receipt) if receipt.get('state') == 'delivered' else None
+            if action == 'check_pub_hold':
+                held = _publication_hold(row, receipt)
                 return held if held is not None else receipt
-            if row['state'] == 'discarded':
+            if action == 'check_discarded_bg':
                 from lib.tasks_pkg.background_commands import task_has_running_commands
                 if task_has_running_commands(task_id=task_id, user_id=user_id):
                     return _save(row, receipt, state='blocked', phase='checkpoint',
                                  reason='task_background_commands_running')
                 return _save(row, receipt, state='preserved', reason='Workspace was explicitly discarded')
-            automatic = (row.get('origin') or {}).get('executionMode') == 'isolated-task'
-            if automatic:
+            if action == 'check_automatic_bg':
                 from lib.tasks_pkg.background_commands import task_has_running_commands
                 if task_has_running_commands(task_id=task_id, user_id=user_id):
                     return _save(row, receipt, state='blocked', phase='checkpoint',
@@ -999,13 +908,14 @@ def _settle_registered_delivery(row: dict, receipt: dict) -> dict:
                 if task_has_running_agents(task_id=task_id, user_id=user_id):
                     return _save(row, receipt, state='blocked', phase='checkpoint',
                                  reason='task_child_agents_running')
-            captured_task = (automatic and not recapture_transient and not failed_capture
-                             and row['state'] == 'checkpointed'
-                             and receipt.get('checkpointSha') == row.get('checkpoint_sha')
-                             and bool(row.get('checkpoint_sha')))
-            if not captured_task and row['state'] not in {'ready', 'integrating', 'merged', 'quarantined', 'failed'}:
-                if failed_capture and not retry_legacy_capture:
-                    return receipt
+            cap_action = _rust_bridge.call('dlv_settle_capture_needed', {
+                'row': row, 'receipt': receipt, 'automatic': automatic,
+                'recapture_transient': recapture_transient, 'failed_capture': failed_capture,
+                'retry_legacy_capture': retry_legacy_capture,
+            }, sanitize=True)
+            if cap_action == 'return_receipt':
+                return receipt
+            if cap_action == 'run_capture':
                 try:
                     ic.checkpoint_workspace(root, task_id, user_id=user_id)
                 except Exception as exc:
@@ -1073,9 +983,11 @@ def _settle_registered_delivery(row: dict, receipt: dict) -> dict:
             # from its immutable commits, never recaptured.
             return _save(row, receipt, state='pending', phase=receipt.get('phase') or 'checkpoint',
                          reason=f'retryable git deadline: {exc}'[:900])
-        permanent = any(term in str(exc).lower() for term in ('forbidden', 'prohibited', 'not allowed'))
-        return _save(row, receipt, state='failed' if permanent else 'blocked',
-                     phase=receipt.get('phase') or 'checkpoint', reason=str(exc)[:900])
+        classified = _rust_bridge.call('del_classify_exception', {
+            'exc_str': str(exc), 'receipt_phase': receipt.get('phase'),
+        })
+        return _save(row, receipt, state=classified['state'],
+                     phase=classified['phase'], reason=classified['reason'])
 
 
 def _settle_explicit_checkpoint(row: dict, receipt: dict) -> dict:
@@ -1171,20 +1083,25 @@ def _deliver_registered_workspace(project_path: str, task_id: str, *, user_id: i
                     return held
             if receipt.get('taskOutcome') != 'completed' or receipt.get('state') in _FINAL_STATES | {'failed'}:
                 return receipt
-            if _checkpoint_identity(row) != captured:
-                return _save(row, receipt, state='blocked', phase='adoption', reason='checkpoint_changed_during_validation')
             branch = ic._git(root, ['symbolic-ref', '-q', 'HEAD']).stdout.strip()
-            if not receipt.get('targetRef') or branch != receipt['targetRef']:
-                return _save(row, receipt, state='blocked', phase='adoption', reason='target_branch_changed')
             head = ic._rev(root, 'HEAD')
             dirty = ic._porcelain(root)
-            if dirty['total'] or dirty.get('timedOut'):
-                return _save(row, receipt, state='blocked', phase='adoption', reason='canonical_dirty', headSha=head)
-            if ic._git(root, ['merge-base', '--is-ancestor', checkpoint, head]).returncode == 0:
-                return _save(row, receipt, state='delivered', phase='adoption', reason='', headSha=head, targetSha=head)
-            if _canonical_in_use(root, receipt.get('conversationId', ''), user_id):
-                return _save(row, receipt, state='blocked', phase='adoption', reason='workspace_busy', headSha=head)
-            if receipt.get('reason', '').startswith('merge_conflict:') and receipt.get('headSha') == head:
+            pre = _rust_bridge.call('del_adoption_precheck', {
+                'receipt': receipt, 'captured_same': _checkpoint_identity(row) == captured,
+                'branch': branch, 'head': head,
+                'dirty_total': int(dirty['total']), 'dirty_timed_out': bool(dirty.get('timedOut')),
+                'is_ancestor': (not dirty['total'] and not dirty.get('timedOut')
+                                and bool(receipt.get('targetRef')) and branch == receipt.get('targetRef')
+                                and _checkpoint_identity(row) == captured
+                                and ic._git(root, ['merge-base', '--is-ancestor', checkpoint, head]).returncode == 0),
+                'in_use': (not dirty['total'] and not dirty.get('timedOut')
+                           and bool(receipt.get('targetRef')) and branch == receipt.get('targetRef')
+                           and _checkpoint_identity(row) == captured
+                           and _canonical_in_use(root, receipt.get('conversationId', ''), user_id)),
+            }, sanitize=True)
+            if pre['action'] == 'save':
+                return _save(row, receipt, **{k: v for k, v in pre.items() if k != 'action'})
+            if pre['action'] == 'return_receipt':
                 return receipt
             conversation_id = receipt.get('conversationId', '')
         # Validation consumes only immutable commits. Neither cooperative
@@ -1206,12 +1123,14 @@ def _deliver_registered_workspace(project_path: str, task_id: str, *, user_id: i
                 held = _publication_hold(row, receipt)
                 if held is not None:
                     return held
-            if receipt.get('taskOutcome') != 'completed' or receipt.get('state') in _FINAL_STATES | {'failed'}:
+            pre = _rust_bridge.call('dlv_deliver_pre_canonical', {
+                'receipt': receipt, 'identity_matches': (_checkpoint_identity(row) == captured),
+                'branch': branch, 'conversation_id': conversation_id,
+            }, sanitize=True)
+            if pre['action'] == 'return_receipt':
                 return receipt
-            if _checkpoint_identity(row) != captured:
-                return _save(row, receipt, state='blocked', phase='adoption', reason='checkpoint_changed_during_validation')
-            if receipt.get('targetRef') != branch or receipt.get('conversationId', '') != conversation_id:
-                return _save(row, receipt, state='blocked', phase='adoption', reason='target_branch_changed')
+            if pre['action'] == 'save':
+                return _save(row, receipt, state=pre['state'], phase=pre['phase'], reason=pre['reason'])
             latest_dirty = ic._porcelain(root)
             if (ic._rev(root, 'HEAD') != head or latest_dirty['total']
                     or latest_dirty.get('timedOut')
@@ -1219,12 +1138,13 @@ def _deliver_registered_workspace(project_path: str, task_id: str, *, user_id: i
                 return _save(row, receipt, state='blocked', reason='canonical_changed_during_validation')
             from lib.project_mod.delivery_acceptance import persist_gate_record
             persist_gate_record(row, acceptance, checkpoint=row['checkpoint_sha'])
-            if _canonical_in_use(root, conversation_id, user_id):
-                return _save(row, receipt, state='blocked', phase='adoption', reason='workspace_busy', headSha=head)
-            if conflict:
-                return _save(row, receipt, state='blocked', phase='adoption', reason='merge_conflict: ' + conflict[:700], headSha=head)
-            if not passed:
-                return _save(row, receipt, state='failed', phase='adoption', reason='Gate failed: ' + detail[:700], headSha=head)
+            post = _rust_bridge.call('dlv_deliver_post_persist', {
+                'canonical_in_use': _canonical_in_use(root, conversation_id, user_id),
+                'conflict': conflict or '', 'passed': bool(passed), 'detail': detail or '', 'head': head,
+            })
+            if post['action'] == 'save':
+                return _save(row, receipt, state=post['state'], phase=post['phase'],
+                             reason=post['reason'], headSha=post['headSha'])
             # Only fresh validation may persist publication intent.
             receipt = _save(row, receipt, state='pending', phase='adoption', targetSha=target, headSha=head, reason='')
             # A durable intent ACK is not fresh publication authority.
@@ -1308,12 +1228,7 @@ def _recover_working_registration(row: dict) -> dict:
         'key': executor_id, 'user_id': int(row['user_id']),
         'include_terminal_payload': False, 'include_metadata': True,
     })
-    task = dict(task or {})
-    metadata = task.get('metadata')
-    if isinstance(metadata, dict):
-        for key in ('finishReason', 'streamState', 'aborted', '_abort_reason'):
-            if key not in task and key in metadata:
-                task[key] = metadata[key]
+    task = _rust_bridge.call('del_merge_task_metadata', {'task': dict(task or {})}, sanitize=True)
     if attempt.get('status') and task.get('status') not in TASK_REPLAY_TERMINAL_STATUSES:
         outcome = _turn_outcome(attempt, user_id=int(row['user_id']))
         if outcome:
@@ -1322,12 +1237,7 @@ def _recover_working_registration(row: dict) -> dict:
 
 
 def _turn_outcome(attempt: dict, *, user_id: int) -> str:
-    """The workspace outcome a terminal attempt's committed Turn settlement records.
-
-    Mirrors ``workspace_outcome`` of the task result the attempt saves next: a
-    restart pauses, a person's Stop and a dispatch-authority stop cancel, and
-    every other end fails. Empty when the Turn already belongs to a later attempt.
-    """
+    """The workspace outcome a terminal attempt's committed Turn settlement records (Rust)."""
     from lib.turn_lifecycle import LifecycleNotFound, get_turn
     from lib.turn_verdict import DISPATCH_AUTHORITY_ABORT_REASONS
     from lib.tasks_pkg.workspace_delivery import RESTART_INTERRUPTED
@@ -1337,14 +1247,11 @@ def _turn_outcome(attempt: dict, *, user_id: int) -> str:
                         include_projection=False)
     except LifecycleNotFound:
         return ''
-    if turn.get('currentAttemptId') != attempt['attemptId']:
-        return ''
-    cause = (turn.get('settlement') or {}).get('cause')
-    if attempt['status'] == 'interrupted':
-        return RESTART_INTERRUPTED if cause == 'server_restart' else 'cancelled'
-    if attempt['status'] == 'failed' and cause in DISPATCH_AUTHORITY_ABORT_REASONS:
-        return 'cancelled'
-    return 'failed'
+    return _rust_bridge.call('del_turn_outcome', {
+        'attempt': attempt, 'turn': turn,
+        'restart_interrupted': RESTART_INTERRUPTED,
+        'abort_reasons': sorted(DISPATCH_AUTHORITY_ABORT_REASONS),
+    }, sanitize=True)
 
 
 def _settle_recovered(row: dict, executor_id: str, outcome: str) -> dict:
@@ -1477,18 +1384,18 @@ def _resume_row(row: dict) -> bool:
         before = _receipt(row)
         if _held_by_its_assignment(row, before):
             return False
-        if before.get('state') == 'delivered':
+        plan = _rust_bridge.call('del_resume_row_plan', {
+            'row': row, 'before': before,
+        }, sanitize=True)
+        if plan == 'delivered':
             _checkpoint_delivered_workspace(row)
             _reclaim_completed_source(row)
             return False
-        if before.get('state') == 'working':
+        if plan == 'working':
             return before != _recover_working_registration(row)
-        if before.get('state') not in {'pending', 'blocked'}:
-            retry = before.get('retry') or {}
-            if (before.get('state') != 'failed'
-                    or retry.get('condition') != 'validation_inputs_changed'):
-                return False
-        if before.get('phase') == 'checkpoint' or row['state'] in {'running', 'checkpointed'}:
+        if plan == 'skip':
+            return False
+        if plan == 'settle':
             after = _settle_registered(row, before)
         else:
             after = deliver_registered_workspace(row['project_root'], row['task_id'], user_id=int(row['user_id']))

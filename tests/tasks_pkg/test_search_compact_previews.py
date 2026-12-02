@@ -171,3 +171,68 @@ def test_batch_failed_query_keeps_boundary_and_canonical_failure(monkeypatch):
     assert 'Search failed' in value
     assert '=== Search: good ===' in value
     assert json.loads(capture_result(value).text())['observations'][0]['failure']
+
+
+def test_web_search_depth_modes_forward_scan_and_deep(monkeypatch):
+    from lib.tasks_pkg.handlers.search import _core
+
+    seen = []
+
+    def fake_perform(query, **kwargs):
+        seen.append((query, kwargs))
+        return []
+
+    monkeypatch.setattr(_core, 'perform_web_search', fake_perform)
+    _core._web_search_one('q1', '', vertical='off', depth='scan')
+    _core._web_search_one('q2', '', vertical='off', depth='deep')
+    _core._web_search_one('q3', '', vertical='off', depth='standard')
+
+    assert seen[0][1].get('fetch_pages') is False
+    assert seen[1][1].get('deepen') is True
+    assert 'fetch_pages' not in seen[2][1] and 'deepen' not in seen[2][1]
+
+
+def test_fetch_url_query_focus_selects_passages_zero_llm_and_retains_full_source(monkeypatch):
+    from lib.tasks_pkg.handlers.search import _core
+
+    url = 'https://example.test/long-pricing'
+    raw_body = ('unrelated intro prose.\n\n' * 1500
+                + 'Gemini API pricing is $1.25 per 1M input tokens.\n\n'
+                + 'unrelated appendix prose.\n\n' * 1500)
+    fetched = {'url': url, 'page_content': raw_body, 'fetched_source': raw_body,
+               'raw_chars': len(raw_body), 'filtered_chars': len(raw_body),
+               'error_msg': None, 'is_pdf': False, 'saved_path': None, 'is_asset': False}
+    monkeypatch.setattr(_handlers, '_finalize_tool_round', lambda *a, **k: None)
+    monkeypatch.setattr(_core, '_fetch_url_one', lambda *a, **k: fetched)
+    task = {'id': 'focus-test', '_userId': 17, 'lastUserQuery': ''}
+    args = {'url': url, 'query': 'Gemini API pricing'}
+    row = {}
+    _, serial, ok = _handlers._handle_fetch_url(
+        task, {}, 'fetch_url', 'tc-focus', args, 1, row, {}, '', False)
+    streamed = StreamingToolAccumulator(task, project_path='')._execute_one('fetch_url', args)
+
+    assert ok
+    assert '$1.25 per 1M input tokens' in str(serial)
+    assert len(str(serial)) < 25_000
+    assert str(serial) == str(streamed)
+    assert len(capture_result(serial).text()) >= len(raw_body)
+
+
+def test_batch_deduplicates_short_verbatim_bodies_without_losing_canonical():
+    from lib.tasks_pkg.handlers.search._presentation import (
+        format_search_observations, search_observation)
+
+    formatter = importlib.import_module('tofu_search.search').format_search_for_tool_response
+    body = 'Concise authoritative body about Python asyncio TaskGroup.'
+    r1 = [{'title': 'Docs', 'url': 'https://docs.python.org/3/asyncio', 'source': 'Bing',
+           'snippet': 'Asyncio docs', 'full_content': body}]
+    r2 = [{'title': 'Docs', 'url': 'https://docs.python.org/3/asyncio/', 'source': 'Bing',
+           'snippet': 'Asyncio docs', 'full_content': body}]
+    out = format_search_observations([
+        search_observation('asyncio', r1),
+        search_observation('taskgroup', r2),
+    ], formatter)
+    assert str(out).count(body) == 1
+    assert 'Same page body already shown in Search 1 above' in str(out)
+    archived = json.loads(capture_result(out).text())
+    assert archived['observations'][1]['results'][0]['full_content'] == body

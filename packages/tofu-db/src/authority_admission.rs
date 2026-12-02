@@ -1,23 +1,42 @@
-//! FIFO foreground mutex admission. One waiter polls the authority; other
-//! connections park without a 1 ms thundering herd. No I/O or extra worker.
-//! Background maintenance still owns its existing authority mutex protocol.
+//! FIFO foreground mutex admission and Condvar release signaling.
+//!
+//! Foreground waiters serialize in FIFO order through `AuthorityAdmission`, and
+//! the head claimant parks on a per-authority `Condvar` signaled immediately
+//! whenever any foreground or background holder releases
+//! `Mutex<AuthorityDatabase>` — eliminating 1 ms spin-sleep polling while
+//! preserving exact request deadlines and connection cancellation.
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 #[cfg(test)]
 use std::task::Wake;
 use std::task::Waker;
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::authority::AuthorityDatabase;
+
 #[derive(Debug, Default)]
 pub(crate) struct AuthorityAdmission {
     waiting: Mutex<VecDeque<Arc<Waiter>>>,
+    /// Monotonic counter incremented every time a foreground or background
+    /// holder drops `MutexGuard<AuthorityDatabase>`. Checked under lock before
+    /// parking on `released` so no unlock notification can be lost between
+    /// `database.try_lock()` returning `WouldBlock` and `Condvar::wait_timeout`.
+    release_generation: Mutex<u64>,
+    released: Condvar,
 }
 
 pub(crate) struct Permit<'a> {
     admission: &'a AuthorityAdmission,
     waiter: Arc<Waiter>,
+}
+
+impl Permit<'_> {
+    pub(crate) fn admission(&self) -> &AuthorityAdmission {
+        self.admission
+    }
 }
 
 pub(crate) enum Admission<'a> {
@@ -97,12 +116,14 @@ impl Drop for Permit<'_> {
 enum Waiter {
     Thread(Thread),
     Continuation(Waker),
+    Immediate,
 }
 impl Waiter {
     fn notify(&self) {
         match self {
             Self::Thread(thread) => thread.unpark(),
             Self::Continuation(wake) => wake.wake_by_ref(),
+            Self::Immediate => {}
         }
     }
 }
@@ -127,6 +148,10 @@ pub(crate) struct OwnedPermit {
 impl OwnedPermit {
     pub(crate) fn belongs_to(&self, admission: &AuthorityAdmission) -> bool {
         std::ptr::eq(self._registration.admission.as_ref(), admission)
+    }
+
+    pub(crate) fn admission(&self) -> &AuthorityAdmission {
+        self._registration.admission.as_ref()
     }
 }
 pub(crate) enum AdmissionPoll {
@@ -158,8 +183,42 @@ impl QueuedAdmission {
     }
 }
 impl AuthorityAdmission {
+    /// Register on the same FIFO used by synchronous connections, returning an
+    /// immediate permit when the queue is empty without allocating or firing a
+    /// continuation wake.
+    pub(crate) fn try_enter_or_enqueue(
+        self: &Arc<Self>,
+        make_wake: impl FnOnce() -> Waker,
+    ) -> io::Result<AdmissionPoll> {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|_| io::Error::other("authority admission poisoned"))?;
+        if waiting.is_empty() {
+            let waiter = Arc::new(Waiter::Immediate);
+            waiting.push_back(Arc::clone(&waiter));
+            drop(waiting);
+            return Ok(AdmissionPoll::Entered(OwnedPermit {
+                _registration: OwnedRegistration {
+                    admission: Arc::clone(self),
+                    waiter,
+                },
+            }));
+        }
+        let waiter = Arc::new(Waiter::Continuation(make_wake()));
+        waiting.push_back(Arc::clone(&waiter));
+        drop(waiting);
+        Ok(AdmissionPoll::Waiting(QueuedAdmission {
+            registration: OwnedRegistration {
+                admission: Arc::clone(self),
+                waiter,
+            },
+        }))
+    }
+
     /// Register on the same FIFO used by synchronous connections. Wake targets
     /// are scheduler signals, never storage/user callbacks; run outside the lock.
+    #[cfg(test)]
     pub(crate) fn enqueue(self: &Arc<Self>, wake: Waker) -> io::Result<QueuedAdmission> {
         let waiter = Arc::new(Waiter::Continuation(wake));
         let first = {
@@ -194,7 +253,114 @@ impl AuthorityAdmission {
         if let Some(next) = next {
             next.notify();
         }
+        self.notify_authority_released();
     }
+
+    /// Snapshots the current release generation before attempting
+    /// `database.try_lock()`, pairing with [`Self::wait_for_release_timeout`]
+    /// to prevent lost wakeups.
+    pub(crate) fn release_generation(&self) -> u64 {
+        *self
+            .release_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Signals any waiter parked on the authority mutex that a holder just
+    /// unlocked `Mutex<AuthorityDatabase>`.
+    pub(crate) fn notify_authority_released(&self) {
+        let mut generation = self
+            .release_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.released.notify_all();
+    }
+
+    /// Parks until either [`Self::notify_authority_released`] advances the
+    /// generation past `observed` or `timeout` elapses.
+    pub(crate) fn wait_for_release_timeout(
+        &self,
+        observed: u64,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if timeout.is_zero() {
+            return Ok(());
+        }
+        let generation = self
+            .release_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *generation != observed {
+            return Ok(());
+        }
+        let _ = self.released.wait_timeout(generation, timeout);
+        Ok(())
+    }
+}
+
+/// Owned RAII drop guard that notifies an [`Arc<AuthorityAdmission>`] on drop.
+/// Declare AFTER `MutexGuard<AuthorityDatabase>` inside a struct so Rust's
+/// declaration-order field drop unlocks the mutex first and then signals.
+pub(crate) struct OwnedAuthorityReleaseSignal(Arc<AuthorityAdmission>);
+
+impl OwnedAuthorityReleaseSignal {
+    pub(crate) fn new(admission: Arc<AuthorityAdmission>) -> Self {
+        Self(admission)
+    }
+}
+
+impl Drop for OwnedAuthorityReleaseSignal {
+    fn drop(&mut self) {
+        self.0.notify_authority_released();
+    }
+}
+
+/// Wrapper around `MutexGuard<AuthorityDatabase>` for background drivers.
+/// Field drop order unlocks `guard` FIRST and then signals the authority's
+/// `Condvar` so any waiting foreground request wakes immediately.
+pub(crate) struct NotifyingAuthorityGuard<'a> {
+    guard: MutexGuard<'a, AuthorityDatabase>,
+    _notify_after_unlock: OwnedAuthorityReleaseSignal,
+}
+
+impl Deref for NotifyingAuthorityGuard<'_> {
+    type Target = AuthorityDatabase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for NotifyingAuthorityGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+pub(crate) fn lock_authority_notifying(
+    database: &Mutex<AuthorityDatabase>,
+) -> io::Result<NotifyingAuthorityGuard<'_>> {
+    let guard = database
+        .lock()
+        .map_err(|_| io::Error::other("authority mutex poisoned"))?;
+    let admission = guard.authority_admission();
+    Ok(NotifyingAuthorityGuard {
+        guard,
+        _notify_after_unlock: OwnedAuthorityReleaseSignal::new(admission),
+    })
+}
+
+pub(crate) fn try_lock_authority_notifying(
+    database: &Mutex<AuthorityDatabase>,
+) -> Result<NotifyingAuthorityGuard<'_>, TryLockError<MutexGuard<'_, AuthorityDatabase>>> {
+    let guard = database.try_lock()?;
+    let admission = guard.authority_admission();
+    Ok(NotifyingAuthorityGuard {
+        guard,
+        _notify_after_unlock: OwnedAuthorityReleaseSignal::new(admission),
+    })
 }
 
 #[cfg(test)]
@@ -339,5 +505,84 @@ mod tests {
         assert_eq!(gate.waiting_count(), 1);
         drop(tail);
         assert_eq!(gate.waiting_count(), 0);
+    }
+
+    #[test]
+    fn try_enter_or_enqueue_avoids_waker_when_uncontended_and_preserves_fifo_when_contended() {
+        let gate = Arc::new(AuthorityAdmission::default());
+        let waker_builds = std::sync::atomic::AtomicUsize::new(0);
+        let wake = Arc::new(ReentrantWake {
+            gate: Arc::clone(&gate),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let AdmissionPoll::Entered(first) = gate
+            .try_enter_or_enqueue(|| {
+                waker_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Waker::from(Arc::clone(&wake))
+            })
+            .unwrap()
+        else {
+            panic!("empty gate must enter inline without queuing")
+        };
+        assert_eq!(waker_builds.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(gate.waiting_count(), 1);
+
+        let AdmissionPoll::Waiting(second) = gate
+            .try_enter_or_enqueue(|| {
+                waker_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Waker::from(Arc::clone(&wake))
+            })
+            .unwrap()
+        else {
+            panic!("contended gate must enqueue waiter")
+        };
+        assert_eq!(waker_builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(gate.waiting_count(), 2);
+
+        drop(first);
+        let AdmissionPoll::Entered(second) = second.try_enter().unwrap() else {
+            panic!("releasing first permit must hand turn to queued waiter")
+        };
+        drop(second);
+        assert_eq!(gate.waiting_count(), 0);
+    }
+
+    #[test]
+    fn release_condvar_wakes_waiter_immediately_without_lost_wakeups() {
+        let gate = Arc::new(AuthorityAdmission::default());
+
+        // Case 1: release happens BEFORE wait_for_release_timeout -> returns
+        // immediately instead of sleeping for the timeout duration.
+        let observed = gate.release_generation();
+        gate.notify_authority_released();
+        let before = Instant::now();
+        gate.wait_for_release_timeout(observed, Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            before.elapsed() < Duration::from_millis(250),
+            "generation mismatch must prevent lost wakeups"
+        );
+
+        // Case 2: release happens on another thread while parked on the Condvar
+        // -> wakes promptly rather than waiting for the 5-second timeout.
+        let observed = gate.release_generation();
+        let (started_tx, started_rx) = mpsc::channel();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let start = Instant::now();
+            waiter_gate
+                .wait_for_release_timeout(observed, Duration::from_secs(5))
+                .unwrap();
+            start.elapsed()
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        gate.notify_authority_released();
+        let elapsed = waiter.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "condvar signal must wake parked waiter promptly, elapsed={elapsed:?}"
+        );
     }
 }

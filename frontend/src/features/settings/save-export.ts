@@ -93,6 +93,12 @@ function closeSettings(): void {
     if (typeof cleanup === 'function') (cleanup as () => void)();
   }
   document.getElementById('settingsModal')?.classList.remove('open');
+  // Release heavy provider/model DOM trees on close so background chat views
+  // do not carry thousands of dormant Settings nodes.
+  const provList = document.getElementById('stgProviderList');
+  if (provList) provList.textContent = '';
+  const modelCatalog = document.getElementById('stgModelCatalog');
+  if (modelCatalog) modelCatalog.textContent = '';
   // Refresh model dropdown to reflect any visibility changes
   if (typeof bridge._populateModelDropdown === 'function' && (bridge._registeredModels as unknown[]).length > 0) {
     (bridge._populateModelDropdown as (models: unknown[]) => void)(bridge._registeredModels as unknown[]);

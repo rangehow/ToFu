@@ -263,11 +263,12 @@ def test_gate_no_tool_schema_key_is_safe():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('model', ['kimi-k3', 'gpt-5.6-sol'])
+@pytest.mark.parametrize('model', ['kimi-k3', 'deepseek-v4.1-flash-1017'])
 @pytest.mark.parametrize('legacy_target', [None, 0, 128_000, 300_000, 2_000_000])
 def test_window_policy_does_not_accept_a_second_economic_target(
         monkeypatch, model, legacy_target):
-    # Old presets/environment must not silently reactivate early summaries.
+    # Old presets/environment must not silently reactivate early summaries on
+    # flat-priced routes.
     monkeypatch.setenv('TOFU_WORKING_CONTEXT_TOKENS', '96000')
     effective, safety, economic = _compaction_trigger_threshold(
         {'config': {'model': model,
@@ -279,19 +280,106 @@ def test_window_policy_does_not_accept_a_second_economic_target(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(('role_marker', 'effective'), [
+@pytest.mark.parametrize(('role_marker', 'expected_effective'), [
     ({'_coordinatorDispatchScope': {'project_path': '/project'}}, 180_000),
+    ({'_projectDispatchRole': {'mode': 'coordinator',
+                               'coordinatorScope': {'project_path': '/project'}}}, 180_000),
     ({'config': {'_coordinatorProvision': 'provision'}}, 180_000),
-    ({'config': {'model': 'gpt-6.1-terra'}}, 327_600),
+    ({'_projectDispatchRole': {'mode': 'project', 'coordinatorScope': None},
+      'config': {'model': 'deepseek-v4.1-flash-1017'}}, 327_600),
+    ({'config': {'model': 'deepseek-v4.1-flash-1017'}}, 327_600),
 ])
 def test_only_a_dispatch_only_coordinator_gets_a_smaller_working_set(
-        role_marker, effective):
-    task = {'config': {'model': 'gpt-6.1-terra'}, **role_marker}
+        role_marker, expected_effective):
+    task = {'config': {'model': 'deepseek-v4.1-flash-1017'}, **role_marker}
     actual, safety, economic = _compaction_trigger_threshold(
         task, context_limit=500_000)
     assert safety == 327_600
-    assert actual == effective
-    assert economic == (180_000 if effective == 180_000 else 0)
+    assert actual == expected_effective
+    assert economic == (180_000 if expected_effective == 180_000 else 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(('model', 'context_limit', 'expected_effective'), [
+    ('gpt-6.1-terra', 500_000, 272_000),
+    ('gpt-6.2-sol', 1_050_000, 272_000),
+    ('gpt-5.6-sol', 1_050_000, 272_000),
+    ('muse-ember-1.0', 1_048_576, 200_000),
+    # Legacy 32K tier is at or below MICRO_HOT_TAIL_TOKENS (48K), so it must
+    # not force compaction below the live tool hot tail.
+    ('qwen3-coder-plus', 1_000_000, 777_600),
+])
+def test_provider_pricing_tier_cliff_bounds_automatic_compaction(
+        model, context_limit, expected_effective):
+    effective, safety, working_set = _compaction_trigger_threshold(
+        {'config': {'model': model}}, context_limit=context_limit)
+    assert effective == expected_effective
+    if expected_effective < safety:
+        assert working_set == expected_effective
+    else:
+        assert working_set == 0
+
+
+@pytest.mark.unit
+def test_flat_provider_override_removes_pricing_tier_compaction_cliff():
+    from lib.pricing import clear_provider_pricing, set_provider_pricing
+
+    set_provider_pricing('flat-gateway', 'gpt-6.1-terra', {
+        'input': 1.0, 'output': 5.0, 'cacheReadMul': 0.05, 'cacheWriteMul': 1.25})
+    try:
+        effective, safety, working_set = _compaction_trigger_threshold(
+            {'provider_id': 'flat-gateway', 'config': {'model': 'gpt-6.1-terra'}},
+            context_limit=500_000)
+    finally:
+        clear_provider_pricing('flat-gateway')
+    assert (effective, safety, working_set) == (327_600, 327_600, 0)
+
+
+@pytest.mark.unit
+def test_coordinator_working_set_wins_over_higher_pricing_tier_cliff():
+    # Coordinator 180K still beats GPT-6.1-Terra's 272K pricing tier, including
+    # on a bound Coordinator continuation Turn.
+    task = {
+        '_projectDispatchRole': {'mode': 'coordinator',
+                                 'coordinatorScope': {'project_path': '/project'}},
+        'config': {'model': 'gpt-6.1-terra'},
+    }
+    effective, safety, working_set = _compaction_trigger_threshold(
+        task, context_limit=500_000)
+    assert (effective, safety, working_set) == (180_000, 327_600, 180_000)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(('task_fixture', 'expected_threshold'), [
+    ({'id': 'tier-run', 'convId': 'worker-tier', '_userId': 1,
+      'config': {'model': 'gpt-6.1-terra'}}, 272_000),
+    ({'id': 'coord-cont', 'convId': 'coord-conv', '_userId': 1,
+      '_projectDispatchRole': {'mode': 'coordinator',
+                               'coordinatorScope': {'project_path': '/project'}},
+      'config': {'model': 'deepseek-v4.1-flash-1017'}}, 180_000),
+])
+def test_coordinator_and_tier_triggers_are_not_vetoed_by_one_round_roi(
+        monkeypatch, task_fixture, expected_threshold):
+    from lib.tasks_pkg.compaction._layer2 import _compact as l2
+
+    captured = {}
+
+    def _fake_execute(messages, task=None, **kwargs):
+        captured['proactive_economic'] = kwargs['_proactive_economic']
+        captured['trigger'] = kwargs['_compaction_trigger']
+        captured['preserve'] = kwargs['preserve_budget_tokens']
+        kwargs['_result_meta'].update({'compacted': True,
+                                       'tokens_before': expected_threshold + 3_000,
+                                       'msgs_before': len(messages), 'archive_id': None})
+        return 'ok'
+
+    monkeypatch.setattr(l2, '_should_force_compact', lambda *_a, **_k: True)
+    monkeypatch.setattr(l2, 'execute_compact_tool', _fake_execute)
+    assert l2.force_compact_if_needed(
+        [{'role': 'user', 'content': 'go'}], task=dict(task_fixture)) is True
+    assert captured['proactive_economic'] is False
+    assert captured['trigger'] == 'working_set'
+    assert captured['preserve'] == int(expected_threshold * 0.30)
 
 
 def test_coordinator_working_set_bounds_a_larger_fallback_window():

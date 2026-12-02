@@ -11,7 +11,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+import time
 from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import anyio
@@ -19,6 +20,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from lib.auth_mode import MODE_OPEN, MODE_PRIVATE, get_state
 from lib.identity import PERSONAL_USER_ID, PrincipalContext
+from lib.oauth._rust_bridge import call as call_rust
 from lib.project_mod.process_group import escaped_descendant_groups, retire_process_group
 from lib.tools.process_environment import inherited_child_environment
 from lib.version import __version__
@@ -68,19 +70,10 @@ def _child_environment(*, login: bool) -> dict[str, str]:
 
 
 def _text_delta(frame: dict, session_id: str | None) -> str:
-    params = frame.get('params')
-    if (session_id is None or frame.get('method') != 'session/update'
-            or not isinstance(params, dict) or params.get('sessionId') != session_id):
-        return ''
-    update = params.get('update')
-    if not isinstance(update, dict) or update.get('sessionUpdate') != 'agent_message_chunk':
-        return ''
-    content = update.get('content')
-    if isinstance(content, dict) and content.get('type') == 'text':
-        text = content.get('text')
-        if isinstance(text, str):
-            return text
-    return ''
+    return call_rust('antigravity_text_delta', {
+        'frame': frame,
+        'session_id': session_id,
+    }, sanitize=True)
 
 
 class _ACP:
@@ -111,14 +104,7 @@ class _ACP:
         if frame.get('method') != 'session/request_permission':
             await self._send(id=request_id, error={'code': _MISSING_METHOD, 'message': 'Method not supported'})
             return
-        params = frame.get('params')
-        options = params.get('options') if isinstance(params, dict) else None
-        outcome = {'outcome': 'cancelled'}
-        for option in options if isinstance(options, list) else ():
-            if (isinstance(option, dict) and option.get('kind') == 'reject_once'
-                    and isinstance(option.get('optionId'), str)):
-                outcome = {'outcome': 'selected', 'optionId': option['optionId']}
-                break
+        outcome = call_rust('antigravity_permission_outcome', {'frame': frame}, sanitize=True)
         await self._send(id=request_id, result={'outcome': outcome})
 
     async def request(self, method: str, params: dict,
@@ -169,11 +155,9 @@ async def _retire(process: anyio.abc.Process) -> None:
 
 
 def _offers_personal_login(initialized: dict) -> bool:
-    methods = initialized.get('authMethods')
-    return isinstance(methods, list) and any(
-        isinstance(method, dict) and method.get('id') == _PERSONAL_LOGIN_METHOD
-        and method.get('type', 'agent') == 'agent' for method in methods
-    )
+    return bool(call_rust('antigravity_offers_personal_login', {
+        'initialized': initialized,
+    }, sanitize=True))
 
 
 async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> tuple[str, list[dict[str, str]]]:
@@ -203,17 +187,7 @@ async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> tuple[s
 
 def _session_models(session: dict) -> list[dict[str, str]]:
     """The signed-in account's ACP model catalog, never a local inference."""
-    models = session.get('models')
-    available = models.get('availableModels') if isinstance(models, dict) else None
-    rows = []
-    for model in available if isinstance(available, list) else ():
-        if not isinstance(model, dict):
-            continue
-        model_id, name = model.get('modelId'), model.get('name')
-        if isinstance(model_id, str) and model_id:
-            rows.append({'id': model_id,
-                         'name': name if isinstance(name, str) and name else model_id})
-    return rows
+    return call_rust('antigravity_session_models', {'session': session}, sanitize=True)
 
 
 async def _new_session(acp: _ACP, cwd: str) -> tuple[str, list[dict[str, str]]]:
@@ -302,10 +276,21 @@ async def prompt_antigravity(agy: Path, prompt: str) -> str:
     return outcome.text
 
 
-def antigravity_owner_supported(principal: PrincipalContext) -> bool:
+def antigravity_host_owner_supported(principal: PrincipalContext) -> bool:
+    """True iff principal is the personal host owner in open/private POSIX mode.
+
+    HTTP boundaries MUST call :func:`antigravity_owner_supported` (which also
+    requires ``admin`` scope). Durable task workers whose request API scopes
+    were stripped at command acceptance MUST pair this check with a bound
+    execution capability minted when the admin request was accepted.
+    """
     return (principal.kind == 'user' and principal.owner_user_id == PERSONAL_USER_ID
-            and principal.tenant_id is None and principal.has_scope('admin')
+            and principal.tenant_id is None
             and os.name == 'posix' and get_state(refresh=True).mode in (MODE_OPEN, MODE_PRIVATE))
+
+
+def antigravity_owner_supported(principal: PrincipalContext) -> bool:
+    return antigravity_host_owner_supported(principal) and principal.has_scope('admin')
 
 
 def _find_cli() -> Path | None:
@@ -346,3 +331,121 @@ async def antigravity_for_owner(principal: PrincipalContext,
     if outcome.text is not None:
         content['text'] = outcome.text
     return content
+
+
+def _catalog_cache_path(owner_user_id: int) -> Path:
+    from lib.runtime.runtime_paths import data_root
+
+    return Path(data_root()) / 'runtime-catalog-cache' / f'antigravity_u{int(owner_user_id)}.json'
+
+
+def _normalize_models(models) -> list[dict[str, str]]:
+    return call_rust('antigravity_normalize_models', {'models': models}, sanitize=True)
+
+
+def save_cached_antigravity_models(owner_user_id: int, models) -> list[dict[str, str]]:
+    """Persist a reconstructible owner-scoped cache of verified ACP model IDs."""
+    clean = _normalize_models(models)
+    if not clean:
+        return []
+    path = _catalog_cache_path(owner_user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({
+        'runtime': 'acp',
+        'subscription': 'antigravity',
+        'updated_at': int(time.time()),
+        'models': clean,
+    }, ensure_ascii=False)
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(
+            'w', encoding='utf-8', dir=str(path.parent),
+            prefix='.antigravity-catalog-', suffix='.tmp', delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            os.chmod(tmp_path, 0o600)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return clean
+
+
+def clear_cached_antigravity_models(owner_user_id: int) -> None:
+    """Remove the reconstructible verified-model cache for an owner."""
+    try:
+        _catalog_cache_path(owner_user_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def load_cached_antigravity_models(owner_user_id: int) -> list[dict[str, str]]:
+    """Read the reconstructible verified-model cache without spawning any CLI."""
+    path = _catalog_cache_path(owner_user_id)
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or raw.get('subscription') != 'antigravity':
+        return []
+    return _normalize_models(raw.get('models'))
+
+
+def has_verified_antigravity_binding(
+    principal: PrincipalContext, *, repository=None, require_admin_scope: bool = True,
+) -> bool:
+    """Return True iff the personal owner has a verified local_cli Antigravity binding."""
+    supported = (
+        antigravity_owner_supported(principal)
+        if require_admin_scope
+        else antigravity_host_owner_supported(principal)
+    )
+    if not supported:
+        return False
+    from lib.model_routing import ModelRoutingRepository, OwnerBoundary
+    from lib.model_routing.subscription_accounts import ACCOUNT_FIELD
+
+    repo = repository if repository is not None else ModelRoutingRepository()
+    boundary = OwnerBoundary.create(
+        principal.require_owner(context='antigravity binding check'),
+        principal.tenant_id,
+    )
+    authority = repo.get(boundary)
+    for row in authority.document.get(ACCOUNT_FIELD, ()):
+        if (isinstance(row, dict)
+                and row.get('provider') == 'antigravity'
+                and row.get('method') == 'local_cli'
+                and int(row.get('expires_at') or 0) > 0):
+            return True
+    return False
+
+
+def verified_antigravity_runtime_catalog(
+    principal: PrincipalContext, *, repository=None,
+) -> dict | None:
+    """Fast projection of verified Antigravity CLI models for the composer picker.
+
+    Reads only durable binding authority + reconstructible disk cache; never
+    spawns ``agy`` synchronously on a config request. When connected with an
+    empty cache (e.g. first load after upgrade), ``refreshing: True`` tells the
+    browser to warm the catalog asynchronously via ``GET /api/v4/oauth/antigravity``.
+    """
+    if not has_verified_antigravity_binding(principal, repository=repository):
+        return None
+    owner_user_id = principal.require_owner(context='antigravity runtime catalog')
+    models = load_cached_antigravity_models(owner_user_id)
+    return {
+        'runtime': 'acp',
+        'subscription': 'antigravity',
+        'label': 'Antigravity (CLI)',
+        'brand': 'antigravity',
+        'connected': True,
+        'refreshing': not bool(models),
+        'models': models,
+    }

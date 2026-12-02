@@ -47,6 +47,28 @@ solely by language or using a faster microbenchmark to waive application,
 installation or robustness checks can ship a regression. Accelerate migration
 by landing independently verified slices and retiring redundant old paths.
 
+### New backend code is Rust
+
+**Problem:** “Rust is the preferred implementation direction” still left each
+change free to choose Python, so new backend surface kept enlarging the code
+that Phases 1–7 must later port and verify.
+
+**Decision (owner decision 2026-11-30):** “I want all backend code added from
+now on to be Rust rather than Python.” A new backend owner, module, service,
+route surface, or durable-state authority is authored in Rust in the existing
+Cargo workspace and advanced through the phase that owns it. An existing Python
+owner remains maintainable — fixes, tests, parity work and migration glue — but
+does not grow new backend surface; a necessary exception is named in the change
+and removed with its owner's phase. Python remains the language of behavioral
+oracles and fixtures that verify a Rust path, generators and build tooling, and
+thin glue at an already-declared boundary. No owner is implemented twice and no
+second state authority is introduced. The phased plan and parity gates in
+[`RUST_REWRITE_EVIDENCE.md`](RUST_REWRITE_EVIDENCE.md) are unchanged.
+
+**Alternatives rejected:** leaving language choice to each change keeps the
+migration backlog growing; freezing all Python edits blocks fixes and parity
+evidence without moving an owner.
+
 ### SSE framing comparison
 
 **Problem:** fewer allocations and faster ordinary text can hide slower fragmented
@@ -196,15 +218,23 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 |---|---|---|---|
 | repository root, `tofu_agent/`, selected `lib/` | `tofu-agent` | application source composition plus embeddable/headless agent | root `pyproject.toml` and `VERSION` |
 | `packages/tofu-db/` | `tofu-db` | certified, selectable personal storage engine (not the default backend) | member `Cargo.toml` |
+| `packages/tofu-storage-client/` | standalone client crate, not shipped | storage.v2 client plus pure retry/deadline decision tables; not wired into the serving app | member `Cargo.toml` |
 | `packages/tofu-search/` | `tofu-search` | standalone, lazily loaded search/fetch capability | member `pyproject.toml` |
+| `packages/tofu-memory/` | standalone abi3 wheel | lazy native memory relevance tokenizer, BM25 scoring, shortlist selection and retained-corpus index; Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-repo-kernel/` | `tofu-repo-kernel` | optional standalone Rust CSR ranking; lazy in-process C ABI | member `pyproject.toml` |
-| `packages/tofu-conversation-sync/` | standalone abi3 wheel | lazy native conversation-sync leaves (cursor codec, cancellation envelope, identity/settings filters, stored Turn-image decoding); Python oracle fallback | member `Cargo.toml` |
-| `packages/tofu-model-routing/` | standalone abi3 wheel | lazy native model-routing leaves (wire grants, Offering metadata, access-matrix cells, ASCII display names); Python oracle fallback | member `Cargo.toml` |
+| `packages/tofu-conversation-sync/` | standalone abi3 wheel | lazy native conversation-sync leaves (cursor codec, cancellation envelope, identity/settings filters, stored Turn-image decoding, incremental row memo); Python oracle fallback | member `Cargo.toml` |
+| `packages/tofu-model-routing/` | standalone abi3 wheel | lazy native model-routing leaves (wire grants, Offering metadata, access-matrix cells, ASCII display names, candidate quota/pricing/account checks, credential authorization, traversal and score construction); Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-llm-dispatch/` | standalone abi3 wheel | lazy native URL locality and serving-location classification; Python CIDR/non-ASCII fallback | member `Cargo.toml` |
+| `packages/tofu-scheduler/` | standalone abi3 wheel | lazy native cron matching/description, timezone-aware calendar slots and manager validation, claim-request, startup-queue, pending-rerun, execution request/log, thread-registry, single-flight loop, run-and-record, predicate-reconciliation, proactive request builders, command/python execution formatting, prompt dispatch, proactive poll state, proactive turn dispatch, system-result formatting, the system-service dispatch boundary, project-wake, watchdog-review and digest complete callback-driven flows, project-wake notice/command/premise/outcome, watchdog notice/command/outcome, digest selectors/formatting and authority row scopes/grant encode-decode/attribution/owner pause; Python section assembly, authority actor/repository lookups, channel enqueue/report publish and durable side effects, thread creation, bounded-process/LLM execution, turn-dispatch effects, durable client calls and ZoneInfo handle | member `Cargo.toml` |
+| `packages/tofu-turn-lifecycle/` | standalone abi3 wheel | lazy native Turn projection helpers (delta text, preview, injection lanes, provenance, progress classification, steer folding/authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, history derivation, task-projection base, injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, batch chunk state machine, durable-row reconciliation and retry/bisection loop); Python storage calls/durable reads and event-store oracle | member `Cargo.toml` |
+| `packages/tofu-event-log/` | standalone abi3 wheel | lazy native durable task-event I/O: `event.list` pagination/cursor/envelope filtering, `event.bounds` normalization, `event.latest` terminal probe, append request/fence/stale preparation and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing, response classification and one-attempt timeout/OSError orchestration and native send/receive framing over a real loopback socket and retry/deadline replay loop; Python session pool and transport callbacks, batcher thread/queue/spill, logger and `EventFormatError` policy | member `Cargo.toml` |
 | `packages/tofu-contracts/` | standalone crate, no runtime consumer yet | serde types generated from `contracts/api_v1.yaml` and `contracts/events_v1.json` (Rust rewrite Phase 0) | member `Cargo.toml`; [`packages/tofu-contracts/AGENTS.md`](../packages/tofu-contracts/AGENTS.md) |
-| `packages/tofu-xtask/` | standalone build tool, not shipped | contract generators: Rust, TypeScript and Python outputs of `api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json` (Rust rewrite Phase 7) | member `Cargo.toml`; [`packages/tofu-xtask/AGENTS.md`](../packages/tofu-xtask/AGENTS.md) |
+| `packages/tofu-xtask/` | standalone build tool, not shipped | contract generators: Rust, TypeScript and Python outputs of `api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json` and `storage_v2.json` (Rust rewrite Phase 7) | member `Cargo.toml`; [`packages/tofu-xtask/AGENTS.md`](../packages/tofu-xtask/AGENTS.md) |
 | `packages/tofu-workspace/` | standalone prototype | native immutable workspace revisions, WIP and checkout; no application/Git dependency | [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) |
 | `packages/tofu-runtime/` | `tofu-native` archive | transient native GNU/Linux agent/stdin composition | root `VERSION`; member crate `Cargo.toml` |
+| `packages/tofu-agent-runtime/` | `tofu-agent-runtime` | external vendor agent runtime contracts, context handoff and Codex app-server / ACP adapters; no conversation or storage authority | member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-agent-runtime/AGENTS.md) |
+| `packages/tofu-resource-fabric/` | `tofu-fabric` binary | Resource Fabric 2.0 Rust authority: 7-dimension manifest & delta sync, Network Fabric reachability/exports, Resource Graph projection, 5D joint placement, `tofu://` workspace resolution, SSH execution/discovery, service topology, file-version checks and execution receipts; no second registry or task authority | member `Cargo.toml`; [resource fabric](modules/resource_fabric.md) |
+| `packages/tofu-cli/` | `tofu` binary | unified single Rust CLI binary: in-process `tofu manager` lifecycle supervisor, native `tofu ctl` (`serverctl.py` replacement) & `tofu doctor` (`healthcheck.py` replacement), `tofu version`, and fail-closed `exec` dispatcher for standalone Rust subsystem binaries | root `VERSION`; member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-cli/AGENTS.md) |
 | `packages/tofu-overleaf-mcp/` | `tofu-overleaf-mcp` | optional isolated Overleaf artifact producer | package `pyproject.toml` |
 | `packages/tofu-environments/` | `tofu-environments` | optional generic image/workspace SDK and native plugin | package `pyproject.toml` |
 | `plugins/tofu-trading/` | `tofu-trading` | optional application plugin discovered through entry points | member `pyproject.toml` |
@@ -235,8 +265,10 @@ MCP runner. External vendoring preserves it in place and never creates a second
 copy under `tools/`.
 
 The root Cargo workspace owns `packages/tofu-runtime/` and the native
-`tofu-native` entry point. `cargo test --workspace` verifies this new runtime
-boundary. Existing Tofu-DB and experimental native crates remain explicitly
+`tofu-native` entry point, plus `packages/tofu-manager/`,
+`packages/tofu-agent-runtime/`, `packages/tofu-resource-fabric/` and
+`packages/tofu-cli/` (the unified `tofu` binary).
+`cargo test --workspace` verifies this runtime boundary. Existing Tofu-DB and experimental native crates remain explicitly
 excluded so their manifests, lockfiles and certification sources stay separate.
 Problem: Cargo can skip an excluding workspace and discover an older cached
 ancestor during restart preparation. Decision: Tofu-DB declares its own empty
@@ -266,7 +298,7 @@ names the implemented physical executor and remaining domain integrations.
 
 `tofu-repo-kernel` builds independently of the shared uv workspace. Source builds
 require Rust; platform-wheel consumers do not. The PyO3 conversation-sync and
-model-routing and llm-dispatch crates also build independently with their member `Cargo.toml`;
+model-routing, llm-dispatch, scheduler and turn-lifecycle crates also build independently with their member `Cargo.toml`;
 `uv build --wheel packages/<name>` produces their abi3 wheels, and
 `.github/workflows/native-python-extensions.yml` installs them and runs the
 native parity suites. Their Python owners import the extension when present and

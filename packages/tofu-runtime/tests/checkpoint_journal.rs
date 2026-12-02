@@ -10,25 +10,62 @@ use tofu_runtime::checkpoint_journal::inspect_abandoned_frontier;
 
 #[test]
 fn retained_frontier_validation_checks_bytes_without_storage_or_writer_authority() {
-    use tofu_runtime::checkpoint_journal::{Header,SnapshotWrite};
+    use tofu_runtime::checkpoint_journal::{Header, SnapshotWrite};
     struct NoIo;
     impl Store for NoIo {
-        fn header(&self,_:u64,_:&str)->Result<Option<Header>,Error>{panic!("pure validation read storage")}
-        fn snapshot(&self,_:u64,_:&str,_:u64)->Result<Option<Value>,Error>{panic!("pure validation read snapshot")}
-        fn compare_exchange(&self,_:u64,_:&str,_:u64,_:&Value,_:SnapshotWrite<'_>)->Result<u64,Error>{panic!("pure validation wrote storage")}
+        fn header(&self, _: u64, _: &str) -> Result<Option<Header>, Error> {
+            panic!("pure validation read storage")
+        }
+        fn snapshot(&self, _: u64, _: &str, _: u64) -> Result<Option<Value>, Error> {
+            panic!("pure validation read snapshot")
+        }
+        fn compare_exchange(
+            &self,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &Value,
+            _: SnapshotWrite<'_>,
+        ) -> Result<u64, Error> {
+            panic!("pure validation wrote storage")
+        }
     }
-    for pending in [false,true] {
-        let store=MemoryStore::default();let original=journal(&store);let lease=original.acquire("live").unwrap();
-        lease.load().unwrap();lease.begin(0).unwrap();let state=if pending{pending_snapshot()}else{snapshot()};
-        if pending{lease.pending(&state).unwrap();}else{lease.complete(&state).unwrap();}
-        let header=store.header(7,"task").unwrap().unwrap();let before=store.record.lock().unwrap().clone();
-        assert_eq!(journal(&NoIo).validate_retained_frontier(&header,&state),Ok(()));
-        let mut changed=state.clone();changed["task_id"]=json!("foreign");
-        assert_eq!(journal(&NoIo).validate_retained_frontier(&header,&changed),Err(Error::Invalid));
-        let mut header=header;header.value["owner_user_id"]=json!(8);
-        assert_eq!(journal(&NoIo).validate_retained_frontier(&header,&state),Err(Error::Invalid));
-        assert_eq!(*store.record.lock().unwrap(),before);
-        assert_eq!(original.recover("stolen").err(),Some(Error::Ineligible));
+    for pending in [false, true] {
+        let store = MemoryStore::default();
+        let original = journal(&store);
+        let lease = original.acquire("live").unwrap();
+        lease.load().unwrap();
+        lease.begin(0).unwrap();
+        let state = if pending {
+            pending_snapshot()
+        } else {
+            snapshot()
+        };
+        if pending {
+            lease.pending(&state).unwrap();
+        } else {
+            lease.complete(&state).unwrap();
+        }
+        let header = store.header(7, "task").unwrap().unwrap();
+        let before = store.record.lock().unwrap().clone();
+        assert_eq!(
+            journal(&NoIo).validate_retained_frontier(&header, &state),
+            Ok(())
+        );
+        let mut changed = state.clone();
+        changed["task_id"] = json!("foreign");
+        assert_eq!(
+            journal(&NoIo).validate_retained_frontier(&header, &changed),
+            Err(Error::Invalid)
+        );
+        let mut header = header;
+        header.value["owner_user_id"] = json!(8);
+        assert_eq!(
+            journal(&NoIo).validate_retained_frontier(&header, &state),
+            Err(Error::Invalid)
+        );
+        assert_eq!(*store.record.lock().unwrap(), before);
+        assert_eq!(original.recover("stolen").err(), Some(Error::Ineligible));
     }
 }
 
@@ -36,42 +73,106 @@ fn retained_frontier_validation_checks_bytes_without_storage_or_writer_authority
 fn abandoned_frontier_observation_never_changes_header_lease_or_snapshot() {
     for pending in [false, true] {
         let store = MemoryStore::default();
-        *store.writer.lock().unwrap() = Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
-        let journal = journal(&store); let lease = journal.acquire("original-token").unwrap();
-        lease.load().unwrap(); lease.begin(0).unwrap();
-        let state = if pending { pending_snapshot() } else { snapshot() };
-        if pending { lease.pending(&state).unwrap(); } else { lease.complete(&state).unwrap(); }
+        *store.writer.lock().unwrap() =
+            Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+        let journal = journal(&store);
+        let lease = journal.acquire("original-token").unwrap();
+        lease.load().unwrap();
+        lease.begin(0).unwrap();
+        let state = if pending {
+            pending_snapshot()
+        } else {
+            snapshot()
+        };
+        if pending {
+            lease.pending(&state).unwrap();
+        } else {
+            lease.complete(&state).unwrap();
+        }
         let before = store.record.lock().unwrap().clone();
-        assert_eq!(inspect_abandoned_frontier(&store,7,"task",1048576,1024),Err(Error::Ineligible));
-        assert_eq!(*store.snapshot_reads.lock().unwrap(),0);
-        store.writer_dead.store(true,Ordering::Release);
-        let observed = inspect_abandoned_frontier(&store,7,"task",1048576,1024).unwrap().unwrap();
-        assert_eq!(observed["snapshot"],state); assert_eq!(observed["version"],before.as_ref().unwrap().0);
-        assert_eq!(observed["phase"],if pending { "tools_pending" } else { "completed" });
-        assert!(observed.get("lease").is_none()); assert!(observed.get("capability_id").is_none());
-        assert_eq!(*store.record.lock().unwrap(),before);
-        assert_eq!(inspect_abandoned_frontier(&store,7,"task",1048576,1024).unwrap(),Some(observed));
-        assert_eq!(*store.record.lock().unwrap(),before);
+        assert_eq!(
+            inspect_abandoned_frontier(&store, 7, "task", 1048576, 1024),
+            Err(Error::Ineligible)
+        );
+        assert_eq!(*store.snapshot_reads.lock().unwrap(), 0);
+        store.writer_dead.store(true, Ordering::Release);
+        let observed = inspect_abandoned_frontier(&store, 7, "task", 1048576, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed["snapshot"], state);
+        assert_eq!(observed["version"], before.as_ref().unwrap().0);
+        assert_eq!(
+            observed["phase"],
+            if pending {
+                "tools_pending"
+            } else {
+                "completed"
+            }
+        );
+        assert!(observed.get("lease").is_none());
+        assert!(observed.get("capability_id").is_none());
+        assert_eq!(*store.record.lock().unwrap(), before);
+        assert_eq!(
+            inspect_abandoned_frontier(&store, 7, "task", 1048576, 1024).unwrap(),
+            Some(observed)
+        );
+        assert_eq!(*store.record.lock().unwrap(), before);
     }
 }
 
 #[test]
 fn frontier_refuses_unknown_phase_identity_bytes_and_missing_paid_state() {
-    assert_eq!(inspect_abandoned_frontier(&MemoryStore::default(),7,"missing",1024,1024).unwrap(),None);
-    for fault in ["new","inflight","terminal","writer","owner","task","snapshot","bound","identity"] {
+    assert_eq!(
+        inspect_abandoned_frontier(&MemoryStore::default(), 7, "missing", 1024, 1024).unwrap(),
+        None
+    );
+    for fault in [
+        "new", "inflight", "terminal", "writer", "owner", "task", "snapshot", "bound", "identity",
+    ] {
         let store = MemoryStore::default();
-        *store.writer.lock().unwrap() = Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
-        let journal = journal(&store);let lease=journal.acquire("old").unwrap();lease.load().unwrap();
-        if fault != "new" { lease.begin(0).unwrap(); }
-        if !matches!(fault,"new"|"inflight") { lease.complete(&snapshot()).unwrap(); }
-        if fault == "terminal" { lease.seal().unwrap(); }
-        store.writer_dead.store(true,Ordering::Release);
-        if fault == "writer" {store.record.lock().unwrap().as_mut().unwrap().1.as_object_mut().unwrap().remove("writer_process");}
-        if fault == "snapshot" {store.record.lock().unwrap().as_mut().unwrap().2=None;}
-        let before=store.record.lock().unwrap().clone();
-        assert!(inspect_abandoned_frontier(&store,if fault=="owner"{8}else{7},if fault=="task"{"other"}else{"task"},
-            if fault=="bound"{1}else{1048576},if fault=="identity"{1}else{1024}).is_err(),"{fault}");
-        assert_eq!(*store.record.lock().unwrap(),before);
+        *store.writer.lock().unwrap() =
+            Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+        let journal = journal(&store);
+        let lease = journal.acquire("old").unwrap();
+        lease.load().unwrap();
+        if fault != "new" {
+            lease.begin(0).unwrap();
+        }
+        if !matches!(fault, "new" | "inflight") {
+            lease.complete(&snapshot()).unwrap();
+        }
+        if fault == "terminal" {
+            lease.seal().unwrap();
+        }
+        store.writer_dead.store(true, Ordering::Release);
+        if fault == "writer" {
+            store
+                .record
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .1
+                .as_object_mut()
+                .unwrap()
+                .remove("writer_process");
+        }
+        if fault == "snapshot" {
+            store.record.lock().unwrap().as_mut().unwrap().2 = None;
+        }
+        let before = store.record.lock().unwrap().clone();
+        assert!(
+            inspect_abandoned_frontier(
+                &store,
+                if fault == "owner" { 8 } else { 7 },
+                if fault == "task" { "other" } else { "task" },
+                if fault == "bound" { 1 } else { 1048576 },
+                if fault == "identity" { 1 } else { 1024 }
+            )
+            .is_err(),
+            "{fault}"
+        );
+        assert_eq!(*store.record.lock().unwrap(), before);
     }
 }
 
@@ -85,7 +186,9 @@ fn frontier_refuses_changes_between_header_proof_snapshot_and_final_read() {
         boundary: &'static str,
     }
     impl RacingStore {
-        fn advance(&self) { self.inner.record.lock().unwrap().as_mut().unwrap().0 += 1; }
+        fn advance(&self) {
+            self.inner.record.lock().unwrap().as_mut().unwrap().0 += 1;
+        }
     }
     impl Store for RacingStore {
         fn header(&self, owner: u64, task: &str) -> Result<Option<Header>, Error> {
@@ -94,32 +197,62 @@ fn frontier_refuses_changes_between_header_proof_snapshot_and_final_read() {
             }
             self.inner.header(owner, task)
         }
-        fn writer_quiescent(&self, owner: u64, task: &str, identity: &Value) -> Result<bool, Error> {
+        fn writer_quiescent(
+            &self,
+            owner: u64,
+            task: &str,
+            identity: &Value,
+        ) -> Result<bool, Error> {
             self.inner.writer_quiescent(owner, task, identity)
         }
         fn snapshot(&self, owner: u64, task: &str, version: u64) -> Result<Option<Value>, Error> {
-            if self.boundary == "before_snapshot" { self.advance(); }
+            if self.boundary == "before_snapshot" {
+                self.advance();
+            }
             let result = self.inner.snapshot(owner, task, version);
-            if self.boundary == "after_snapshot" { self.advance(); }
+            if self.boundary == "after_snapshot" {
+                self.advance();
+            }
             result
         }
-        fn compare_exchange(&self, _: u64, _: &str, _: u64, _: &Value, _: SnapshotWrite<'_>) -> Result<u64, Error> {
+        fn compare_exchange(
+            &self,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &Value,
+            _: SnapshotWrite<'_>,
+        ) -> Result<u64, Error> {
             panic!("read-only frontier attempted a write")
         }
     }
     for boundary in ["header", "before_snapshot", "after_snapshot"] {
         let inner = MemoryStore::default();
-        *inner.writer.lock().unwrap() = Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+        *inner.writer.lock().unwrap() =
+            Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
         {
-            let journal = journal(&inner); let lease = journal.acquire("writer").unwrap();
-            lease.load().unwrap(); lease.begin(0).unwrap(); lease.pending(&pending_snapshot()).unwrap();
+            let journal = journal(&inner);
+            let lease = journal.acquire("writer").unwrap();
+            lease.load().unwrap();
+            lease.begin(0).unwrap();
+            lease.pending(&pending_snapshot()).unwrap();
         }
         inner.writer_dead.store(true, Ordering::Release);
         let before = inner.record.lock().unwrap().clone().unwrap();
-        let store = RacingStore { inner, headers: AtomicUsize::new(0), boundary };
-        assert_eq!(inspect_abandoned_frontier(&store,7,"task",1048576,1024),Err(Error::Conflict),"{boundary}");
+        let store = RacingStore {
+            inner,
+            headers: AtomicUsize::new(0),
+            boundary,
+        };
+        assert_eq!(
+            inspect_abandoned_frontier(&store, 7, "task", 1048576, 1024),
+            Err(Error::Conflict),
+            "{boundary}"
+        );
         let after = store.inner.record.lock().unwrap().clone().unwrap();
-        assert_eq!(after.0, before.0 + 1); assert_eq!(after.1, before.1); assert_eq!(after.2, before.2);
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1);
+        assert_eq!(after.2, before.2);
     }
 }
 fn scope() -> Scope {
@@ -906,17 +1039,22 @@ fn pending_snapshot() -> Value {
 fn reconciled_snapshot(pending: &Value) -> Value {
     let mut value = pending.clone();
     value.as_object_mut().unwrap().remove("tools_pending");
-    value["messages"].as_array_mut().unwrap().push(json!({"role":"tool","tool_call_id":"write-1","content":"publication proved"}));
+    value["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"tool","tool_call_id":"write-1","content":"publication proved"}));
     value
 }
 
 #[test]
 fn paid_tool_frontier_requires_dead_writer_and_exact_reconciled_prefix() {
     let store = MemoryStore::default();
-    *store.writer.lock().unwrap() = Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+    *store.writer.lock().unwrap() =
+        Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
     let journal = journal(&store);
     let first = journal.acquire("first").unwrap();
-    first.load().unwrap(); first.begin(0).unwrap();
+    first.load().unwrap();
+    first.begin(0).unwrap();
     let pending = pending_snapshot();
     first.pending(&pending).unwrap();
     assert_eq!(first.begin(1), Err(Error::Ineligible));
@@ -925,11 +1063,26 @@ fn paid_tool_frontier_requires_dead_writer_and_exact_reconciled_prefix() {
     store.writer_dead.store(true, Ordering::Release);
     let recovered = journal.recover("second").unwrap();
     assert_eq!(recovered.load().unwrap(), Some(pending.clone()));
-    for key in ["usage", "round_limit", "tool_limit", "tool_calls", "deadline_unix_ms", "model_account", "tool_recovery"] {
+    for key in [
+        "usage",
+        "round_limit",
+        "tool_limit",
+        "tool_calls",
+        "deadline_unix_ms",
+        "model_account",
+        "tool_recovery",
+    ] {
         let mut changed = reconciled_snapshot(&pending);
-        if key == "model_account" { changed[key]["tokens"] = json!(0); }
-        else if key == "tool_recovery" { changed[key]["operation_id"] = json!("another-operation"); }
-        else { changed[key] = match key { "usage" => json!([{"cost":0}]), _ => json!(2) }; }
+        if key == "model_account" {
+            changed[key]["tokens"] = json!(0);
+        } else if key == "tool_recovery" {
+            changed[key]["operation_id"] = json!("another-operation");
+        } else {
+            changed[key] = match key {
+                "usage" => json!([{"cost":0}]),
+                _ => json!(2),
+            };
+        }
         assert_eq!(recovered.complete(&changed), Err(Error::Invalid), "{key}");
     }
     let mut changed = reconciled_snapshot(&pending);
@@ -942,36 +1095,63 @@ fn paid_tool_frontier_requires_dead_writer_and_exact_reconciled_prefix() {
 
 #[test]
 fn pending_requires_a_complete_unique_valid_tool_batch_and_paid_frontier() {
-    for mode in ["empty", "duplicate", "arguments", "paid_usage", "missing_marker"] {
-        let store=MemoryStore::default();let journal=journal(&store);
-        let lease=journal.acquire("first").unwrap();lease.load().unwrap();lease.begin(0).unwrap();
-        let mut state=pending_snapshot();
+    for mode in [
+        "empty",
+        "duplicate",
+        "arguments",
+        "paid_usage",
+        "missing_marker",
+    ] {
+        let store = MemoryStore::default();
+        let journal = journal(&store);
+        let lease = journal.acquire("first").unwrap();
+        lease.load().unwrap();
+        lease.begin(0).unwrap();
+        let mut state = pending_snapshot();
         match mode {
-            "empty" => state["messages"][1]["tool_calls"]=json!([]),
-            "duplicate" => { let call=state["messages"][1]["tool_calls"][0].clone();
-                state["messages"][1]["tool_calls"].as_array_mut().unwrap().push(call);state["tool_calls"]=json!(2); },
-            "arguments" => state["messages"][1]["tool_calls"][0]["function"]["arguments"]=json!("{bad"),
-            "paid_usage" => state["usage"]=json!([]),
-            _ => { state.as_object_mut().unwrap().remove("tools_pending"); },
+            "empty" => state["messages"][1]["tool_calls"] = json!([]),
+            "duplicate" => {
+                let call = state["messages"][1]["tool_calls"][0].clone();
+                state["messages"][1]["tool_calls"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(call);
+                state["tool_calls"] = json!(2);
+            }
+            "arguments" => {
+                state["messages"][1]["tool_calls"][0]["function"]["arguments"] = json!("{bad")
+            }
+            "paid_usage" => state["usage"] = json!([]),
+            _ => {
+                state.as_object_mut().unwrap().remove("tools_pending");
+            }
         }
-        assert_eq!(lease.pending(&state),Err(Error::Invalid),"{mode}");
-        assert_eq!(*store.snapshot_writes.lock().unwrap(),0);
+        assert_eq!(lease.pending(&state), Err(Error::Invalid), "{mode}");
+        assert_eq!(*store.snapshot_writes.lock().unwrap(), 0);
     }
 }
 
 #[test]
 fn pending_snapshot_lost_ack_never_releases_or_retries_effects() {
-    for after in [false,true] {
+    for after in [false, true] {
         let store = MemoryStore::default();
-        let journal = journal(&store); let lease = journal.acquire("writer").unwrap();
-        lease.load().unwrap(); lease.begin(0).unwrap();
-        if after { store.fail_after.store(true,Ordering::Release); }
-        else { store.fail_before.store(true,Ordering::Release); }
-        assert_eq!(lease.pending(&pending_snapshot()),Err(Error::Storage));
-        assert_eq!(lease.pending(&pending_snapshot()),Err(Error::Poisoned));
-        assert_eq!(lease.release(),Err(Error::Poisoned));
-        assert_eq!(journal.acquire("replacement").err(),Some(Error::Ineligible));
-        assert_eq!(*store.snapshot_writes.lock().unwrap(),usize::from(after));
+        let journal = journal(&store);
+        let lease = journal.acquire("writer").unwrap();
+        lease.load().unwrap();
+        lease.begin(0).unwrap();
+        if after {
+            store.fail_after.store(true, Ordering::Release);
+        } else {
+            store.fail_before.store(true, Ordering::Release);
+        }
+        assert_eq!(lease.pending(&pending_snapshot()), Err(Error::Storage));
+        assert_eq!(lease.pending(&pending_snapshot()), Err(Error::Poisoned));
+        assert_eq!(lease.release(), Err(Error::Poisoned));
+        assert_eq!(
+            journal.acquire("replacement").err(),
+            Some(Error::Ineligible)
+        );
+        assert_eq!(*store.snapshot_writes.lock().unwrap(), usize::from(after));
     }
 }
 
@@ -980,7 +1160,8 @@ fn pending_completion_can_only_add_bounded_root_tool_consumption() {
     let store = MemoryStore::default();
     let journal = journal(&store);
     let lease = journal.acquire("writer").unwrap();
-    lease.load().unwrap(); lease.begin(0).unwrap();
+    lease.load().unwrap();
+    lease.begin(0).unwrap();
     let mut pending = pending_snapshot();
     pending["shared_model_account"] = json!({"format":"tofu.native-shared-account/v1",
         "owner_user_id":7,"root_task_id":"task","tokens":23,"tool_calls":1,"control_tool_calls":1,
@@ -988,26 +1169,48 @@ fn pending_completion_can_only_add_bounded_root_tool_consumption() {
         "limits":{"max_tokens":100,"max_tool_calls":3,"deadline":null},
         "counter_policy":{"encoding":"cl100k_base","output_field":"max_tokens","wire_model":"fixture"}});
     lease.pending(&pending).unwrap();
-    for mode in ["refund","overflow","unequal","tokens","ordinal","model","limit","new_field","missing"] {
+    for mode in [
+        "refund",
+        "overflow",
+        "unequal",
+        "tokens",
+        "ordinal",
+        "model",
+        "limit",
+        "new_field",
+        "missing",
+    ] {
         let mut value = reconciled_snapshot(&pending);
         let account = &mut value["shared_model_account"];
-        account["tool_calls"] = json!(2); account["control_tool_calls"] = json!(2);
+        account["tool_calls"] = json!(2);
+        account["control_tool_calls"] = json!(2);
         match mode {
-            "refund" => { account["tool_calls"]=json!(0); account["control_tool_calls"]=json!(0); },
-            "overflow" => { account["tool_calls"]=json!(3); account["control_tool_calls"]=json!(3); },
-            "unequal" => account["control_tool_calls"]=json!(1),
-            "tokens" => account["tokens"]=json!(0),
-            "ordinal" => account["tool_ordinal"]=json!(1),
-            "model" => account["model_ordinal"]=json!(0),
-            "limit" => account["limits"]["max_tool_calls"]=json!(10),
-            "new_field" => account["root_tokens"]=json!(22),
-            _ => { value.as_object_mut().unwrap().remove("shared_model_account"); },
+            "refund" => {
+                account["tool_calls"] = json!(0);
+                account["control_tool_calls"] = json!(0);
+            }
+            "overflow" => {
+                account["tool_calls"] = json!(3);
+                account["control_tool_calls"] = json!(3);
+            }
+            "unequal" => account["control_tool_calls"] = json!(1),
+            "tokens" => account["tokens"] = json!(0),
+            "ordinal" => account["tool_ordinal"] = json!(1),
+            "model" => account["model_ordinal"] = json!(0),
+            "limit" => account["limits"]["max_tool_calls"] = json!(10),
+            "new_field" => account["root_tokens"] = json!(22),
+            _ => {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("shared_model_account");
+            }
         }
-        assert_eq!(lease.complete(&value),Err(Error::Invalid),"{mode}");
+        assert_eq!(lease.complete(&value), Err(Error::Invalid), "{mode}");
     }
     let mut value = reconciled_snapshot(&pending);
-    value["shared_model_account"]["tool_calls"]=json!(2);
-    value["shared_model_account"]["control_tool_calls"]=json!(2);
+    value["shared_model_account"]["tool_calls"] = json!(2);
+    value["shared_model_account"]["control_tool_calls"] = json!(2);
     lease.complete(&value).unwrap();
     lease.begin(1).unwrap();
 }
@@ -1017,7 +1220,8 @@ fn actor_frontier_preserves_shared_root_and_only_advances_local_tool_consumption
     let store = MemoryStore::default();
     let journal = journal(&store);
     let lease = journal.acquire("actor-writer").unwrap();
-    lease.load().unwrap(); lease.begin(0).unwrap();
+    lease.load().unwrap();
+    lease.begin(0).unwrap();
     let mut pending = pending_snapshot();
     pending["shared_model_account"] = json!({"format":"tofu.native-shared-account/v1",
         "owner_user_id":7,"root_task_id":"shared-root","actor_task_id":"task",
@@ -1030,7 +1234,11 @@ fn actor_frontier_preserves_shared_root_and_only_advances_local_tool_consumption
     completed["shared_model_account"]["control_tool_calls"] = json!(1);
     for field in ["root_task_id", "actor_task_id", "model_ordinal"] {
         let mut changed = completed.clone();
-        changed["shared_model_account"][field] = if field == "model_ordinal" { json!(20) } else { json!("other") };
+        changed["shared_model_account"][field] = if field == "model_ordinal" {
+            json!(20)
+        } else {
+            json!("other")
+        };
         assert_eq!(lease.complete(&changed), Err(Error::Invalid), "{field}");
     }
     lease.complete(&completed).unwrap();

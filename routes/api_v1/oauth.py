@@ -142,23 +142,25 @@ def oauth_status():
         context='OAuth status')
     owner_scope = str(owner_user_id)
     provider = request.args.get('provider', '')
-    if provider == 'codex':
-        # Settings makes one explicit owner-initiated status read on open.
-        # Settle every connected subscription's catalog before status.
-        from lib.model_routing import OwnerBoundary
-        from lib.provider.subscription_catalog import refresh_subscription_catalogs
-        from lib.oauth.plan_accounts import refresh_plan_supplies
-        refresh_subscription_catalogs(OwnerBoundary.create(owner_user_id))
-        # Plan-key subscriptions settle their members from their own listing
-        # here too, so opening Settings never shows a roster the plan no
-        # longer serves.
-        refresh_plan_supplies(OwnerBoundary.create(owner_user_id))
-    try:
-        from lib.oauth.manager import get_all_oauth_status, get_oauth_status
-        from lib.oauth.token_store import token_snapshot
-        # One credential read per provider serves reconciliation, the cards
-        # and the reset offer of this response.
-        with token_snapshot():
+    from lib.oauth.token_store import token_snapshot
+
+    with token_snapshot():
+        if provider == 'codex':
+            # Settings makes one explicit owner-initiated status read on open.
+            # Settle every connected subscription's catalog before status.
+            from lib.model_routing import OwnerBoundary
+            from lib.provider.subscription_catalog import refresh_subscription_catalogs
+            from lib.oauth.plan_accounts import refresh_plan_supplies
+            boundary = OwnerBoundary.create(owner_user_id)
+            refresh_subscription_catalogs(boundary)
+            # Plan-key subscriptions settle their members from their own listing
+            # here too, so opening Settings never shows a roster the plan no
+            # longer serves.
+            refresh_plan_supplies(boundary)
+        try:
+            from lib.oauth.manager import get_all_oauth_status, get_oauth_status
+            # One credential read per provider serves catalog settlement,
+            # reconciliation, the cards and the reset offer of this response.
             reconciled = _reconcile_oauth_throttled(owner_user_id)
             if provider:
                 from lib.oauth.outbound import OAUTH_PROVIDERS
@@ -176,9 +178,9 @@ def oauth_status():
                                _with_egress_state(s, p, owner_scope),
                                p, owner_scope)
                            for p, s in all_status.items()})
-    except Exception as e:
-        logger.error('[OAuth.v1] status check failed: %s', e, exc_info=True)
-        return api_internal_error(e, source='api_v1.oauth.status')
+        except Exception as e:
+            logger.error('[OAuth.v1] status check failed: %s', e, exc_info=True)
+            return api_internal_error(e, source='api_v1.oauth.status')
 
 
 @api_v1_oauth_bp.route('/api/v1/oauth/test', methods=['GET'])
@@ -439,9 +441,16 @@ def _antigravity_account_service():
 @api_meta(summary='Check the local Antigravity CLI session', tags=['capabilities'], scope='admin',
           description='Checks ACP session readiness without sending a prompt or returning credentials.')
 async def oauth_antigravity_status():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, save_cached_antigravity_models,
+    )
 
-    return api_ok(await antigravity_for_owner(request_principal()))
+    principal = request_principal()
+    result = await antigravity_for_owner(principal)
+    if (result.get('state') == 'ready' and result.get('models')
+            and principal.owner_user_id is not None):
+        save_cached_antigravity_models(principal.owner_user_id, result['models'])
+    return api_ok(result)
 
 
 @api_v1_oauth_bp.route('/api/v1/oauth/antigravity', methods=['POST'])
@@ -479,7 +488,10 @@ async def oauth_antigravity_prompt():
                  'reports the CLI model catalog. The Google credential never enters Tofu.'),
 )
 async def oauth_antigravity_verify():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, clear_cached_antigravity_models,
+        save_cached_antigravity_models,
+    )
 
     try:
         human_ui_provenance()
@@ -487,7 +499,8 @@ async def oauth_antigravity_verify():
         return api_forbidden('Verify Antigravity from the signed-in Tofu browser.')
     if await request.get_data():
         return api_bad_request('This operation takes no request body.')
-    result = await antigravity_for_owner(request_principal())
+    principal = request_principal()
+    result = await antigravity_for_owner(principal)
     service, boundary, subject = _antigravity_account_service()
     if result['state'] == 'ready':
         import time
@@ -496,6 +509,8 @@ async def oauth_antigravity_verify():
         account_id = service.bind_local_cli(
             boundary, 'antigravity', verified_subject=subject,
             verified_at=verified_at)
+        if result.get('models') and principal.owner_user_id is not None:
+            save_cached_antigravity_models(principal.owner_user_id, result['models'])
         result['account'] = {'account_id': account_id, 'verified_at': verified_at}
         # The official product exposes quota only in the interactive
         # `agy /usage` panel; there is no supported read API to call.
@@ -503,6 +518,8 @@ async def oauth_antigravity_verify():
                            'reason': 'cli_usage_only'}
     elif result['state'] in {'login_required', 'missing_cli'}:
         service.clear_local_cli(boundary, 'antigravity')
+        if principal.owner_user_id is not None:
+            clear_cached_antigravity_models(principal.owner_user_id)
     return api_ok(result)
 
 
@@ -515,7 +532,9 @@ async def oauth_antigravity_verify():
                  'to purge the official CLI credential, then forgets the Tofu binding.'),
 )
 async def oauth_antigravity_logout():
-    from lib.oauth.antigravity import antigravity_for_owner
+    from lib.oauth.antigravity import (
+        antigravity_for_owner, clear_cached_antigravity_models,
+    )
 
     try:
         human_ui_provenance()
@@ -523,10 +542,13 @@ async def oauth_antigravity_logout():
         return api_forbidden('Sign out of Antigravity from the signed-in Tofu browser.')
     if await request.get_data():
         return api_bad_request('This operation takes no request body.')
-    result = await antigravity_for_owner(request_principal(), logout=True)
+    principal = request_principal()
+    result = await antigravity_for_owner(principal, logout=True)
     if result['state'] == 'login_required':
         service, boundary, _ = _antigravity_account_service()
         service.clear_local_cli(boundary, 'antigravity')
+        if principal.owner_user_id is not None:
+            clear_cached_antigravity_models(principal.owner_user_id)
     return api_ok(result)
 
 

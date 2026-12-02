@@ -172,6 +172,10 @@ pub fn agent_frame(
     frame.insert("version".into(), product_version().into());
     frame.insert("capabilities".into(), permissions.capabilities());
     frame.insert("share_roots".into(), Value::Array(share_roots.to_vec()));
+    frame.insert(
+        "protocol_features".into(),
+        crate::inventory::protocol_features(),
+    );
     if let Some(system) = system_facts() {
         frame.insert("system".into(), system);
     }
@@ -465,6 +469,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         &current(&permissions),
         &crate::config::share_roots(),
     );
+    let mut inventory_tracker = crate::inventory::InventoryTracker::new();
     let mut last_status: Option<Status> = None;
     let emit = |status: Status, last: &mut Option<Status>| {
         if last.as_ref() != Some(&status) {
@@ -511,19 +516,32 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             let inner = runtime.lock();
             (inner.results.prefix(), inner.streams.prefix())
         };
+        let active_ids = runtime.active_command_ids();
+        let cur_perms = current(&permissions);
+        let cur_roots = crate::config::share_roots();
         frame.insert("execution_slots".into(), runtime.available_slots().into());
-        frame.insert("capabilities".into(), current(&permissions).capabilities());
-        frame.insert(
-            "active_command_ids".into(),
-            json!(runtime.active_command_ids()),
-        );
+        frame.insert("capabilities".into(), cur_perms.capabilities());
+        frame.insert("share_roots".into(), Value::Array(cur_roots.clone()));
+        frame.insert("active_command_ids".into(), json!(active_ids));
         if let Some(rtt) = rtt_ms {
             frame.insert("rtt_ms".into(), rtt.into());
         }
         let started = Instant::now();
         let endpoint = format!("{url}{}", contract::transport_path("poll_path"));
+        let active_count = active_ids.len();
         let mut payload_for = |route: &str| {
             frame.insert("route".into(), route.into());
+            inventory_tracker.attach_to_frame(
+                &mut frame,
+                &crate::inventory::PollFrameInput {
+                    agent_id,
+                    boot_id: boot_id(),
+                    permissions: &cur_perms,
+                    share_roots: &cur_roots,
+                    route,
+                    active_tasks: active_count,
+                },
+            );
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
         };
         // A present page is preferred over a direct route an SSO edge refuses.
@@ -661,6 +679,13 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         if !out_results.is_empty() || !out_streams.is_empty() {
             rtt_ms = Some(started.elapsed().as_millis() as u64);
         }
+        if data
+            .get("manifest_resync_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            inventory_tracker.request_resync();
+        }
         match data.get("node").filter(|n| n.is_object()) {
             Some(pending) => emit(
                 Status::Pending(
@@ -767,31 +792,21 @@ mod tests {
             &[json!({"name": "r", "path": "/tmp"})],
         );
         let schema: Value = contract::bridge().clone();
-        let mut registration = schema["$defs"]["AgentRegistration"].clone();
-        registration["$defs"] = schema["$defs"].clone();
         let mut frame = Value::Object(frame);
         frame["execution_slots"] = json!(256);
         frame["active_command_ids"] = json!([]);
         frame["route"] = json!("direct");
         frame["rtt_ms"] = json!(12);
-        let validator = jsonschema::validator_for(&registration).unwrap();
-        let errors: Vec<String> = validator
-            .iter_errors(&frame)
-            .map(|e| e.to_string())
-            .collect();
+        let errors = contract::validate_definition(&schema, "AgentRegistration", &frame);
         assert!(errors.is_empty(), "{errors:?}");
-        let system_schema = {
-            let mut s = schema["$defs"]["SystemFacts"].clone();
-            s["$defs"] = schema["$defs"].clone();
-            s
-        };
         if let Some(system) = frame.get("system") {
-            assert!(jsonschema::validator_for(&system_schema)
-                .unwrap()
-                .is_valid(system));
+            let sys_errors = contract::validate_definition(&schema, "SystemFacts", system);
+            assert!(sys_errors.is_empty(), "{sys_errors:?}");
         }
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));
+        assert_eq!(frame["version"], json!(env!("TOFU_PRODUCT_VERSION")));
+        assert!(!env!("TOFU_PRODUCT_VERSION").is_empty());
         assert_eq!(boot_id().len(), 32);
     }
 
@@ -804,5 +819,139 @@ mod tests {
             &json!({"ok": false, "error": {"code": "x"}})
         ));
         assert!(!is_tofu_error_envelope(&json!({"error": "Unauthorized"})));
+        assert!(!is_tofu_error_envelope(
+            &json!({"error": "bridge_auth_required_extra"})
+        ));
+        assert!(!is_tofu_error_envelope(&json!({"ok": true})));
+        assert!(!is_tofu_error_envelope(&json!("not a dict")));
+        assert!(!is_tofu_error_envelope(&Value::Null));
+    }
+
+    #[test]
+    fn gateway_401_preserves_queued_results_and_status_fires_only_on_transitions() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Stop::new();
+        let stop_server = stop.clone();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recv_server = received.clone();
+        let first_results = Arc::new(Mutex::new(None::<Value>));
+        let first_res_server = first_results.clone();
+        let retried_results = Arc::new(Mutex::new(None::<Value>));
+        let retried_res_server = retried_results.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut stage = 0u8;
+            while stage < 4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let payload: Value = serde_json::from_slice(&buf).unwrap();
+                recv_server.lock().unwrap().push(payload.clone());
+                let results = payload["results"].clone();
+                let has_results = results.as_array().is_some_and(|a| !a.is_empty());
+                let (status, body) = match stage {
+                    0 => {
+                        stage = 1;
+                        (
+                            200,
+                            json!({"commands": [{"id": "cmd-1", "type": "definitely_unknown", "params": {}}]})
+                                .to_string(),
+                        )
+                    }
+                    1 if has_results => {
+                        *first_res_server.lock().unwrap() = Some(results);
+                        stage = 2;
+                        (401, r#"{"error":"Unauthorized"}"#.to_string())
+                    }
+                    1 => (200, r#"{"commands":[]}"#.to_string()),
+                    2 => {
+                        *retried_res_server.lock().unwrap() = Some(results);
+                        stage = 3;
+                        (200, r#"{"commands":[]}"#.to_string())
+                    }
+                    _ => {
+                        stage = 4;
+                        stop_server.set();
+                        (200, r#"{"commands":[]}"#.to_string())
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let transitions = Arc::new(Mutex::new(Vec::<Status>::new()));
+        let tr_cb = transitions.clone();
+        let options = LinkOptions {
+            url: format!("http://127.0.0.1:{}", addr.port()),
+            secret: "secret".into(),
+            candidates: Vec::new(),
+            poll_interval: 0.01,
+            stop_on_refusal: false,
+            on_status: Box::new(move |status| {
+                let mut list = tr_cb.lock().unwrap();
+                list.push(status.clone());
+            }),
+            persist_route: None,
+            relay: None,
+        };
+        run_link(
+            "node-gateway-test",
+            Arc::new(std::sync::RwLock::new(Permissions::default())),
+            options,
+            stop,
+        );
+        server.join().unwrap();
+
+        // The result offered on the gateway-401 poll MUST NOT be dropped before
+        // the next 200 poll acknowledges it.
+        let first = first_results
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("result sent on 401");
+        let retried = retried_results
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("result retried after 401");
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        assert_eq!(retried, first);
+        assert!(received.lock().unwrap().last().unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // Consecutive 200 polls emit Ok only once (transition-only).
+        let states = transitions.lock().unwrap().clone();
+        assert_eq!(
+            states,
+            vec![
+                Status::Ok { via_browser: false },
+                Status::Proxy,
+                Status::Ok { via_browser: false },
+            ]
+        );
     }
 }

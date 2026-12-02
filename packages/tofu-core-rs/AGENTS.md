@@ -35,7 +35,11 @@ Rules:
   storage through the storage.v2 client (`packages/tofu-storage-client`),
   events only through the generated `tofu_contracts` events_v1 types. Policy
   modules are pure; each easy-to-lose row they keep has a test naming the
-  row and the Python test it mirrors. The binary exposes replay only; no resident scheduler is included.
+  row and the Python test it mirrors. `tofu-engine` exposes `parity` (scripted
+  replay), `process-recovery` (storage-backed SIGKILL/reopen crash recovery),
+  and `serve` (the resident `conversation-attempt` execution host + loopback
+  `command_control_v1` control server + `rustls` outbound streaming provider
+  transport; not yet spawned by `tofu-manager` until Wave 4 opens the route).
 - Engine parity uses the adopted shared harness (`tests/rust_parity/`,
   provenance in its README). Its former source-bound `--after-build` entry is
   temporarily unavailable; see that README for the original command and the

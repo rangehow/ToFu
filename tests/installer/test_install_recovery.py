@@ -73,7 +73,7 @@ def test_output_callback_failure_reaps_tree_even_if_direct_child_exits(monkeypat
     from bootstrap_pkg import process
     signals = []
     child = SimpleNamespace(pid=98765, stdout=io.BytesIO(b'ready\n'), returncode=0,
-                            wait=lambda **kwargs: 0)
+                            wait=lambda **kwargs: 0, stdin=None)
     monkeypatch.setattr(process.subprocess, 'Popen', lambda *args, **kwargs: child)
     monkeypatch.setattr(process.os, 'killpg', lambda pid, sig: signals.append((pid, sig)))
     def failed_sink(line):
@@ -151,6 +151,8 @@ def test_required_install_helpers_are_not_gitignored():
 
 def test_frontend_install_helper_survives_public_export_policy():
     export = pytest.importorskip('export', reason='private exporter is not shipped in public source')
+    if not hasattr(export, '_OPENSOURCE_KEEP_FILES'):
+        pytest.skip('private exporter is not shipped in public source')
     assert 'scripts/install_frontend_dist.py' in export._OPENSOURCE_KEEP_FILES
     for mode in ('personal', 'internal', 'opensource'):
         assert export._should_exclude('bootstrap_pkg/process.py', 'process.py', mode) is None

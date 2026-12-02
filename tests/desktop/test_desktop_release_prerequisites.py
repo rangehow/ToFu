@@ -56,8 +56,14 @@ def test_frontend_release_provisions_contract_parser_and_browser_canary():
     workflow = yaml.safe_load(
         (ROOT / '.github/workflows/build-desktop.yml').read_text(encoding='utf-8'))
     steps = workflow['jobs']['frontend-dist']['steps']
-    build_index = next(index for index, step in enumerate(steps)
-                       if 'npm run check:frontend' in step.get('run', ''))
+    build_index = next(
+        index for index, step in enumerate(steps)
+        if any(
+            'npm run check:frontend' in line
+            for line in str(step.get('run', '')).splitlines()
+            if not line.lstrip().startswith('#')
+        )
+    )
     prerequisites = steps[:build_index]
     assert any(str(step.get('uses', '')).startswith('actions/setup-python@')
                for step in prerequisites)
@@ -76,6 +82,35 @@ def test_every_platform_enforces_its_declared_size_floor():
         filename = pattern.replace('*', '0.17.4')
         assert policy['undersized_assets']({filename: floor - 1}), filename
         assert not policy['undersized_assets']({filename: floor}), filename
+
+
+def test_every_desktop_build_job_builds_rust_tofu_node_before_pyinstaller():
+    workflow = yaml.safe_load(
+        (ROOT / '.github/workflows/build-desktop.yml').read_text(encoding='utf-8'))
+    for job_name, expected_bin in (
+        ('build-windows', 'packages/tofu-node/target/release/tofu-node.exe'),
+        ('build-macos', 'packages/tofu-node/target/release/tofu-node'),
+        ('build-linux', 'packages/tofu-node/target/release/tofu-node'),
+    ):
+        steps = workflow['jobs'][job_name]['steps']
+        pyinstaller_idx = next(
+            i for i, step in enumerate(steps)
+            if 'pyinstaller tofu.spec' in str(step.get('run', ''))
+        )
+        node_steps = [
+            (i, step) for i, step in enumerate(steps)
+            if 'packages/tofu-node/Cargo.toml' in str(step.get('run', ''))
+        ]
+        assert len(node_steps) == 1, f'{job_name} missing tofu-node build step'
+        node_idx, node_step = node_steps[0]
+        assert node_idx < pyinstaller_idx, (
+            f'{job_name} must build tofu-node before PyInstaller'
+        )
+        run_cmd = str(node_step.get('run', ''))
+        assert 'cargo build --release --locked --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node' in run_cmd
+        assert expected_bin in run_cmd
+        assert not node_step.get('continue-on-error')
+        assert not node_step.get('if')
 
 
 def test_macos_full_smoke_precedes_packaging_and_cannot_be_skipped():

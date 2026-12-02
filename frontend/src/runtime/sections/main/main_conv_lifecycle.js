@@ -73,7 +73,7 @@ function newChat() {
 
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.removeItem('tofu_activeConvId');
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
@@ -114,7 +114,8 @@ function newChat() {
     `</div>`;
   /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
   document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div>${_welcomeBrowserInstallHtml()}</div>`;
+    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div><div id="welcomeStudioLaunchpadHost"></div>${_welcomeBrowserInstallHtml()}</div>`;
+  runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -168,6 +169,7 @@ function loadConversation(id) {
       imageGenEnabled: !!imageGenEnabled,
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
+      disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
@@ -183,10 +185,14 @@ function loadConversation(id) {
     /* Project bindings change only through explicit selection or send.
      * Compare only the captured fields, before mutating the shell: viewing an
      * unchanged conversation needs neither metadata reconciliation nor a PATCH. */
-    _needsDeferredSave = Object.entries(outgoingSettings).some(
-      ([key, value]) => prevConv[key] !== value,
-    );
-    Object.assign(prevConv, outgoingSettings);
+    _needsDeferredSave = Object.entries(outgoingSettings).some(([key, value]) => {
+      if (Array.isArray(value)) {
+        const prev = Array.isArray(prevConv[key]) ? prevConv[key] : [];
+        return prev.length !== value.length || prev.some((item, idx) => item !== value[idx]);
+      }
+      return prevConv[key] !== value;
+    });
+    if (_needsDeferredSave) Object.assign(prevConv, outgoingSettings);
   }
   activeConvId = id;
   runtimeScope.ConversationSurfacePresentation?.activateConversation?.(id);
@@ -199,7 +205,7 @@ function loadConversation(id) {
     delete draftOwner._unsentComposerDraft;
     _restoreCapturedComposerDraft(draft);
   }
-  runtimeScope.updateBackgroundActivity?.();
+  runtimeScope.updateBackgroundActivity?.({ refresh: false });
   sessionStorage.setItem('tofu_activeConvId', id);
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
@@ -744,6 +750,9 @@ function _buildToolbarOverrides() {
     modelRef: config._modelIsProvisional
       ? null
       : (config.modelRef ? Object.assign({}, config.modelRef) : null),
+    externalRuntime: config._modelIsProvisional
+      ? null
+      : (config.externalRuntime ? Object.assign({}, config.externalRuntime) : null),
     routing: config._modelIsProvisional
       ? {}
       : (config.preferredProviderId

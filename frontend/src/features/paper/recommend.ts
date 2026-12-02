@@ -13,6 +13,10 @@ import {
   type PaperPushEvent,
   type PaperPushState,
 } from './push-transport';
+import {
+  applyPaperBatchProgress, findPaperToolOccurrence, finishPaperBatchProgress,
+  isPaperBatchProgress, settlePaperToolRound, type PaperToolOccurrence,
+} from './tool-batch-progress';
 
 type JsonObject = Record<string, unknown>;
 type RecommendStatus = 'pending' | 'running' | 'done' | 'error';
@@ -33,7 +37,7 @@ interface RecommendCorrection extends JsonObject {
   paper?: RecommendCard;
 }
 
-interface RecommendToolRound extends JsonObject {
+interface RecommendToolRound extends JsonObject, PaperToolOccurrence {
   roundNum?: unknown;
   toolName?: unknown;
   query?: unknown;
@@ -250,6 +254,7 @@ export async function pollRecommendTask(stream: RecommendStream): Promise<void> 
 
       if (page.status === 'done') {
         stream.status = 'done';
+        stream.toolRounds.forEach(finishPaperBatchProgress);
         if (Array.isArray(page.results) && page.results.length >= stream.results.length) {
           stream.results = page.results.filter((row): row is RecommendCard => Boolean(
             row && typeof row === 'object'));
@@ -271,6 +276,7 @@ export async function pollRecommendTask(stream: RecommendStream): Promise<void> 
       }
       if (page.status === 'error') {
         stream.status = 'error';
+        stream.toolRounds.forEach(finishPaperBatchProgress);
         stream.llmError = Boolean(page.llmError);
         renderRecommendError();
         break;
@@ -289,6 +295,7 @@ export function applyRecommendEvent(
 ): boolean {
   switch (event.type) {
     case 'tool_start':
+      if (stream.aborted || stream.status === 'done' || stream.status === 'error') return false;
       stream.researchCount += 1;
       stream.researchLabel = typeof event.query === 'string'
         ? event.query.slice(0, 80) : '';
@@ -305,9 +312,10 @@ export function applyRecommendEvent(
       });
       return true;
     case 'tool_done': {
-      const round = stream.toolRounds.find((row) => row.roundNum === event.roundNum);
-      if (round) {
-        round.status = 'done';
+      if (stream.aborted || stream.status === 'done' || stream.status === 'error') return false;
+      const round = findPaperToolOccurrence(stream.toolRounds, event);
+      if (round && round.status === 'searching') {
+        settlePaperToolRound(round, event);
         if (typeof event.elapsed === 'number') {
           round._elapsed = `${event.elapsed.toFixed(1)}s`;
           stream.researchSeconds += event.elapsed;
@@ -319,6 +327,12 @@ export function applyRecommendEvent(
         }
       }
       return true;
+    }
+    case 'tool_progress': {
+      if (stream.aborted || stream.status === 'done' || stream.status === 'error'
+          || !isPaperBatchProgress(event)) return false;
+      const round = findPaperToolOccurrence(stream.toolRounds, event);
+      return round ? applyPaperBatchProgress(round, event) : false;
     }
     case 'interpret_done':
       stream.interpreted = true;
@@ -625,6 +639,7 @@ export function stopRecommend(): void {
   if (!stream || stream.aborted) return;
   if (stream.status !== 'pending' && stream.status !== 'running') return;
   stream.aborted = true;
+  stream.toolRounds.forEach(finishPaperBatchProgress);
   paperDetachPush(stream);
   if (stream.taskId) void api().recommendAbort(stream.taskId).catch(() => undefined);
   paintRecommendNow();
@@ -634,6 +649,7 @@ export function destroyPaperRecommend(): void {
   const stream = state()._recStream;
   if (!stream) return;
   stream.aborted = true;
+  stream.toolRounds.forEach(finishPaperBatchProgress);
   paperDetachPush(stream);
   if (stream.taskId && stream.status === 'running') {
     const recommendApi = globals().Api?.paper;

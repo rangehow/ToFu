@@ -210,7 +210,12 @@ export function computeSubscriptionValues(
 }
 
 function metaForProvider(provider: string): SubscriptionValueMeta {
-  const ids: Record<string, string> = {claude: 'oauthClaudeCard', codex: 'oauthCodexCard', kimi: 'oauthKimiCard'};
+  const ids: Record<string, string> = {
+    claude: 'oauthClaudeCard',
+    codex: 'oauthCodexCard',
+    kimi: 'oauthKimiCard',
+    antigravity: 'oauthDetailAntigravity',
+  };
   const card = document.getElementById(ids[provider] ?? `oauthPlanDetail-${provider}`);
   const holder = card?.closest<HTMLElement>('[data-subscription-brand]') ?? card;
   return {
@@ -841,7 +846,7 @@ function ensureQuotas(force = false): Promise<void> {
   const retained = quotaState.planQuotas;
   quotaState = {...quotaState, phase: 'loading', reason: ''};
   const flight = loadQuotas(session).then(result => {
-    if (!session.isCurrent() || mountedSession !== session || quotaInFlight !== flight) return;
+    if (!session.isCurrent() || (mountedSession && mountedSession !== session) || quotaInFlight !== flight) return;
     if (result.ok) {
       quotaState = {phase: 'ready', planQuotas: result.planQuotas,
                     readAt: result.readAt ?? Math.floor(Date.now() / 1000), reason: ''};

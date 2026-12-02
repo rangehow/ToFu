@@ -23,6 +23,74 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_default().trim().to_owned()
 }
 
+fn candidate_dirs(data_dir: &Path) -> OpResult<Vec<(PathBuf, bool)>> {
+    let explicit = env("TOFU_STORAGE_FASTPATH_DIR");
+    let mut candidates = Vec::new();
+    if !explicit.is_empty() {
+        candidates.push((PathBuf::from(&explicit), false));
+    } else {
+        let canonical = fs::canonicalize(data_dir).map_err(io)?;
+        let key = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))[..12].to_owned();
+        let state = env("XDG_STATE_HOME");
+        let home = env("HOME");
+        if !state.is_empty() {
+            candidates.push((PathBuf::from(state).join("tofu-fastpath").join(&key), false));
+        } else if !home.is_empty() && home != "/" {
+            candidates.push((PathBuf::from(home).join(".local/state/tofu-fastpath").join(&key), false));
+        }
+        candidates
+            .push((std::env::temp_dir().join(format!("tofu-fastpath-{}-{key}", unsafe { libc::getuid() })), true));
+    }
+    Ok(candidates)
+}
+
+pub fn local_front_matches_shadow(local_db: &Path, data_dir: &Path) -> OpResult<bool> {
+    if local_db.file_name().and_then(|n| n.to_str()) != Some("tofu.db") || !local_db.is_file() {
+        return Ok(false);
+    }
+    let Some(local_dir) = local_db.parent() else {
+        return Ok(false);
+    };
+    let shadow_dir = data_dir.join(SHADOW_DIRNAME);
+    let Some(local_manifest) = load(&local_dir.join("tofu-fastpath.json"))? else {
+        return Ok(false);
+    };
+    let Some(shadow_manifest) = load(&shadow_dir.join("manifest.json"))? else {
+        return Ok(false);
+    };
+    let local_uuid = local_manifest["authority_uuid"].as_str().unwrap_or("");
+    let shadow_uuid = shadow_manifest["authority_uuid"].as_str().unwrap_or("");
+    if local_uuid.is_empty() || local_uuid != shadow_uuid {
+        return Ok(false);
+    }
+    let recorded_shadow = local_manifest["shadow_dir"].as_str().unwrap_or("").trim();
+    if recorded_shadow.is_empty() {
+        return Ok(false);
+    }
+    let (Ok(recorded_canonical), Ok(shadow_canonical)) =
+        (fs::canonicalize(recorded_shadow), fs::canonicalize(&shadow_dir))
+    else {
+        return Ok(false);
+    };
+    Ok(recorded_canonical == shadow_canonical)
+}
+
+pub fn matching_local_fronts(data_dir: &Path) -> OpResult<Vec<PathBuf>> {
+    let mut matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (candidate, _) in candidate_dirs(data_dir)? {
+        let local_db = candidate.join("tofu.db");
+        if !local_front_matches_shadow(&local_db, data_dir)? {
+            continue;
+        }
+        let key = fs::canonicalize(&local_db).unwrap_or_else(|_| local_db.clone());
+        if seen.insert(key) {
+            matches.push(local_db);
+        }
+    }
+    Ok(matches)
+}
+
 pub fn select(data_dir: &Path, classic: &Path) -> OpResult<Selection> {
     let mode = match env("TOFU_STORAGE_FASTPATH").to_lowercase().as_str() {
         "" | "off" => "off",
@@ -61,22 +129,7 @@ pub fn select(data_dir: &Path, classic: &Path) -> OpResult<Selection> {
         );
     }
     let explicit = env("TOFU_STORAGE_FASTPATH_DIR");
-    let mut candidates = Vec::new();
-    if !explicit.is_empty() {
-        candidates.push((PathBuf::from(&explicit), false));
-    } else {
-        let canonical = fs::canonicalize(data_dir).map_err(io)?;
-        let key = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))[..12].to_owned();
-        let state = env("XDG_STATE_HOME");
-        let home = env("HOME");
-        if !state.is_empty() {
-            candidates.push((PathBuf::from(state).join("tofu-fastpath").join(&key), false))
-        } else if !home.is_empty() && home != "/" {
-            candidates.push((PathBuf::from(home).join(".local/state/tofu-fastpath").join(&key), false))
-        }
-        candidates
-            .push((std::env::temp_dir().join(format!("tofu-fastpath-{}-{key}", unsafe { libc::getuid() })), true));
-    }
+    let candidates = candidate_dirs(data_dir)?;
     let mut data_benchmark = None;
     for (candidate, temporary) in candidates {
         if temporary && !candidate.join("tofu.db").is_file() {
@@ -230,7 +283,7 @@ pub(super) fn reconcile(local: &Path, shadow: &Path, classic: &Path) -> OpResult
     }
     Ok(path)
 }
-fn install(destination: &Path, source: &Path, wal: &Path) -> OpResult<()> {
+pub(crate) fn install(destination: &Path, source: &Path, wal: &Path) -> OpResult<()> {
     let directory = destination.parent().expect("front parent");
     storage::require_capacity(directory, storage::size(source)? + storage::size(wal)?)?;
     let temporary = appended(destination, ".restore-tmp");

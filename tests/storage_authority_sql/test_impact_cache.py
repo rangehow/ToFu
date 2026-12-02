@@ -9,7 +9,7 @@ import zlib
 
 import pytest
 
-from lib.storage_authority_sql.impact_cache import ImpactCache, ImpactCacheError, Record
+from lib.project_mod.impact_cache import ImpactCache, ImpactCacheError, Record
 
 pytestmark = pytest.mark.unit
 

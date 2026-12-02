@@ -58,11 +58,14 @@ def test_all_default_execution_entry_points_consume_the_shared_policy():
     chat = (ROOT / 'lib/orchestration/chat_flow_runner.py').read_text()
     controls = (ROOT / 'lib/orchestration/_control_specs.py').read_text()
 
+    rust_specs = (
+        ROOT / 'packages/tofu-orchestration/src/specs.rs').read_text()
     for source in (engine, chat):
         assert 'DEFAULT_EXECUTOR_MAX_ITERATIONS' in source
     assert 'DEFAULT_GOAL_MAX_ITERATIONS' in builtins
-    assert 'MAX_EXECUTOR_MAX_ITERATIONS' in controls
-    assert 'DEFAULT_MAX_ITERATIONS' in controls
+    assert '_rust_call' in controls
+    assert 'MAX_EXECUTOR_MAX_ITERATIONS' in rust_specs
+    assert 'DEFAULT_MAX_ITERATIONS' in rust_specs
     assert '_DEFAULT_MAX_ITERATIONS = 12' not in engine
     assert "or 12" not in chat
 

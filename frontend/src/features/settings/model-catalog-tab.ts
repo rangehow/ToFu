@@ -114,6 +114,10 @@ function setModelCatalogSearch(value: unknown): unknown {
 function renderModelCatalogTab(): void {
   const list = document.getElementById('stgModelCatalog');
   if (!list) return;
+  // switchSettingsTab('models') always repaints this read-only registry tab on
+  // activation; skip building thousands of DOM nodes while the tab is hidden.
+  const panel = document.getElementById('settingsTab_models');
+  if (panel && !panel.classList.contains('active')) return;
   const routing = globals()._stgModelRouting;
   if (!routing) {
     const loadError = globals()._stgModelRoutingLoadError;

@@ -5,7 +5,15 @@ use reqwest::{
     header::{HeaderMap, CONTENT_TYPE},
     Client, Url,
 };
-use std::{future::Future, pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::watch;
 #[derive(Clone, Copy)]
 pub struct Policy {
@@ -147,7 +155,9 @@ impl Transport {
             policy,
         })
     }
-    pub(crate) fn write_timeout(&self) -> Option<Duration> { self.policy.write }
+    pub(crate) fn write_timeout(&self) -> Option<Duration> {
+        self.policy.write
+    }
 
     /// Diagnostic count; this observation never grants or refuses an attempt.
     pub fn active_requests(&self) -> usize {
@@ -228,7 +238,10 @@ impl Transport {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
             .map_err(|_| Error::Configuration)?;
         let _active = ActiveRequest(self.active.clone());
         let mut headers = request.headers;
@@ -355,9 +368,21 @@ async fn next_chunk(
         tokio::time::timeout(idle, response.chunk())
             .await
             .map_err(|_| Error::ReadTimeout)?
-            .map_err(|error| if error.is_write_timeout() { Error::WriteTimeout } else { Error::ReadFailure })
+            .map_err(|error| {
+                if error.is_write_timeout() {
+                    Error::WriteTimeout
+                } else {
+                    Error::ReadFailure
+                }
+            })
     } else {
-        response.chunk().await.map_err(|error| if error.is_write_timeout() { Error::WriteTimeout } else { Error::ReadFailure })
+        response.chunk().await.map_err(|error| {
+            if error.is_write_timeout() {
+                Error::WriteTimeout
+            } else {
+                Error::ReadFailure
+            }
+        })
     }
 }
 impl Transport {

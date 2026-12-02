@@ -129,6 +129,8 @@ def test_bound_coordinator_role_is_ordinary_root_guidance(setup, monkeypatch):
     assert 'emit independent sends, board updates and polls together in one round' in role
     assert 'do not call get_conversation_status per Worker' in role
     assert 'yield even if more work remains' in role
+    assert 'Never stop at 1–2 Workers while independent ready tasks wait' in role
+    assert 'close or re-dispatch stale in_progress rows whose Worker ended' in role
     assert 'default summary view' in role
     # Independent paper outcomes must not collapse into one main-paper lane.
     assert 'one accountable Worker per independent paper or outcome' in role

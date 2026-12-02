@@ -751,7 +751,8 @@
             {}
           ],
           "projectPathChange": {},
-          "relatedConversations": {}
+          "relatedConversations": {},
+          "toolCatalogDelta": {}
         },
         "providerId": "s",
         "provider_id": "s",

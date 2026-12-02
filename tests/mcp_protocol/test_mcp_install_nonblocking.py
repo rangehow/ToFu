@@ -31,7 +31,7 @@ import time
 import pytest
 
 import lib.mcp.client as mc
-from lib.mcp.client import MCPBridge, prewarm_vendored_launcher
+from lib.mcp.client import prewarm_vendored_launcher
 
 pytestmark = pytest.mark.unit
 
@@ -54,28 +54,6 @@ def _register_fake_vendor(tmp_path, monkeypatch, command='fake-mcp', layout='sib
     monkeypatch.setattr(mc, '_install_jobs', {})
     monkeypatch.setattr(mc, '_vendored_mtime', float('inf'))
     return str(src), str(repo)
-
-
-def test_server_owner_performs_no_blocking_subprocess_before_spawn():
-    """The owner task must not run a BLOCKING subprocess before spawning.
-
-    The original freeze came from a blocking pip inside ``_server_owner`` on
-    the shared event loop. After the isolation migration there is no install
-    step in the owner at all — pin that structurally so a future "just call
-    the installer here" convenience reintroduces the freeze loudly.
-    """
-    import inspect
-
-    from lib.mcp.client._bridge import MCPBridge  # noqa: F811
-
-    src = inspect.getsource(MCPBridge._server_owner)
-    assert 'subprocess.run' not in src, (
-        '_server_owner gained a blocking subprocess.run — that is the '
-        'event-loop freeze this suite exists to prevent'
-    )
-    assert '_try_autoinstall_launcher' not in src, (
-        'the deleted pip auto-install path is referenced again'
-    )
 
 
 def test_bridge_translates_vendored_command_to_uv(tmp_path, monkeypatch):
@@ -246,26 +224,6 @@ def test_cold_budget_check_ignores_non_vendored(tmp_path, monkeypatch):
     monkeypatch.setenv('TOFU_MCP_CACHE_DIR', str(tmp_path / 'c'))
     assert mc.vendored_needs_cold_budget('definitely-not-vendored') is False
     assert mc.vendored_needs_cold_budget('/abs/path/tool') is False
-
-
-def test_connect_server_wires_cold_budget_for_cold_vendored(tmp_path, monkeypatch):
-    """connect_server must pass cold_install=True for a cold vendored launch.
-
-    Source-asserted (spawning a real server is what hid the original race):
-    the wide budget is reachable for vendored launches, not only npx evictions.
-    """
-    import inspect
-
-    from lib.mcp.client._bridge import MCPBridge  # noqa: F811
-
-    src = inspect.getsource(MCPBridge.connect_server)
-    assert 'vendored_needs_cold_budget' in src, (
-        'connect_server never consults the vendored cold check, so a cold '
-        'uv isolated launch keeps the 65s ceiling and re-trips initialize'
-    )
-    assert 'cold_vendored' in src, (
-        'connect_server does not derive a cold_vendored flag to widen the budget'
-    )
 
 
 def test_start_install_job_warms_vendored_even_when_on_path(tmp_path, monkeypatch):

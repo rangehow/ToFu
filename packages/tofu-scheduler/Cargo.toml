@@ -1,0 +1,34 @@
+[package]
+name = "tofu-scheduler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust scheduler engine, CLI daemon, and optional PyO3 extension for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_scheduler"
+crate-type = ["cdylib", "rlib"]
+
+# Standalone pure-Rust CLI / persistent JSON-lines daemon (zero libpython link).
+[[bin]]
+name = "tofu-scheduler-cli"
+path = "src/bin/tofu_scheduler_cli.rs"
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+chrono = "0.4"
+chrono-tz = "0.10"
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+regex = "1"
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

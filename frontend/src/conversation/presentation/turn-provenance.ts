@@ -60,6 +60,7 @@ const FIELD_CLASS: Readonly<Record<string, string>> = {
   relatedConversations: 'tp-seg-convs',
   mcpToolsDelta: 'tp-seg-mcp',
   projectPathChange: 'tp-seg-path',
+  toolCatalogDelta: 'tp-seg-tools',
   mcpLoginHint: 'tp-seg-login',
 };
 
@@ -320,6 +321,55 @@ export function createTurnProvenancePresentation(
     };
   }
 
+  function toolCatalogDeltaFact(value: unknown): ContextProvenanceFact | null {
+    if (!value) return null;
+    const delta = record(value);
+    const namesOf = (field: string): readonly string[] => {
+      const raw = delta[field];
+      return Array.isArray(raw)
+        ? raw.filter((name): name is string => typeof name === 'string' && !!name)
+        : [];
+    };
+    const added = namesOf('added');
+    const removed = namesOf('removed');
+    const addedCount = Number(delta.addedCount) || added.length;
+    const removedCount = Number(delta.removedCount) || removed.length;
+    if (!addedCount && !removedCount) return null;
+    const headlineParts: string[] = [];
+    if (addedCount) {
+      headlineParts.push(addedCount === 1
+        ? translate('toolCatalogDelta.addedOne')
+        : translate('toolCatalogDelta.addedN', { n: addedCount }));
+    }
+    if (removedCount) {
+      headlineParts.push(removedCount === 1
+        ? translate('toolCatalogDelta.removedOne')
+        : translate('toolCatalogDelta.removedN', { n: removedCount }));
+    }
+    const rows = [
+      ...added.map((name) => (
+        `<li><span class="mp-mem-name">${escapeHtmlText(name)}</span>`
+        + ` <span class="mp-mem-scope">${escapeHtmlText(translate('toolCatalogDelta.addedTag'))}</span></li>`
+      )),
+      ...removed.map((name) => (
+        `<li><span class="mp-mem-name">${escapeHtmlText(name)}</span>`
+        + ` <span class="mp-mem-scope">${escapeHtmlText(translate('toolCatalogDelta.removedTag'))}</span></li>`
+      )),
+    ].join('');
+    const prefixPreserved = delta.prefixPreserved === true;
+    return {
+      field: 'toolCatalogDelta',
+      state: 'done',
+      glyph: 'wrench',
+      label: translate('toolCatalogDelta.tag'),
+      count: addedCount + removedCount,
+      headline: headlineParts.join(' · '),
+      detail: prefixPreserved ? translate('toolCatalogDelta.prefixPreservedSub') : '',
+      peek: [...added, ...removed].join(' · '),
+      bodyHtml: rows ? `<ul class="mp-mem-list">${rows}</ul>` : '',
+    };
+  }
+
   function projectPathChangeFact(value: unknown): ContextProvenanceFact | null {
     if (!value) return null;
     const change = record(value);
@@ -447,6 +497,7 @@ export function createTurnProvenancePresentation(
     const builders = {
       mcpLoginHint: mcpLoginFact,
       mcpToolsDelta: mcpToolsDeltaFact,
+      toolCatalogDelta: toolCatalogDeltaFact,
       projectPathChange: projectPathChangeFact,
       memoryPrefetch: memoryPrefetchFact,
       preferencesApplied: preferencesAppliedFact,

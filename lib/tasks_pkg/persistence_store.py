@@ -13,12 +13,11 @@ and the turn lifecycle.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import time
 import uuid
 
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
 
 
 logger = get_logger(__name__)
@@ -47,13 +46,11 @@ def _turn_snapshot_is_native(messages) -> bool:
     """Return whether every visible transcript row has a stable turn id."""
     if not messages:
         return False
-    identities = [
-        isinstance(message, dict) and bool(message.get("_turnId"))
-        for message in messages
-    ]
-    if any(identities) and not all(identities):
-        raise ValueError("Hybrid turn/blob transcript cannot be compacted")
-    return all(identities)
+    return bool(_core_bridge.call(
+        'runtime_and_workspace.turn_snapshot_is_native',
+        {'messages': list(messages)},
+        sanitize=True,
+    ))
 
 
 def _build_turn_compaction_payload(
@@ -71,103 +68,45 @@ def _build_turn_compaction_payload(
     from lib.turn_projection_patch import normalize_projection_document
 
     current_by_id = {
-        str(message["_turnId"]): message for message in current_messages
+        str(message["_turnId"]): message
+        for message in current_messages
+        if isinstance(message, dict) and message.get("_turnId")
     }
-    if len(current_by_id) != len(current_messages):
-        raise ValueError("Duplicate turn identity in current transcript")
-
-    desired_ids: list[str] = []
-    summary_message = None
-    summary_index = -1
-    for index, message in enumerate(compacted_messages):
+    before_projections = {}
+    after_projections = {}
+    summary_projection = None
+    for message in compacted_messages:
         if not isinstance(message, dict):
-            raise ValueError("Compacted transcript messages must be objects")
+            continue
         turn_id = str(message.get("_turnId") or "")
         if turn_id:
-            if turn_id not in current_by_id or turn_id in desired_ids:
-                raise ValueError("Compaction changed or duplicated a turn identity")
-            desired_ids.append(turn_id)
-            continue
-        if (
-            summary_message is not None
-            or message.get("_isCompactionSummary") is not True
-            or message.get("role") != "assistant"
+            if turn_id in current_by_id and turn_id not in after_projections:
+                before_projections[turn_id] = normalize_projection_document(
+                    current_by_id[turn_id]
+                )
+                after_projections[turn_id] = normalize_projection_document(message)
+        elif (
+            summary_projection is None
+            and message.get("_isCompactionSummary") is True
+            and message.get("role") == "assistant"
         ):
-            raise ValueError(
-                "Compaction may insert exactly one synthetic assistant summary"
-            )
-        summary_message = message
-        summary_index = index
-    if summary_message is None:
-        raise ValueError("Compacted transcript has no summary message")
+            summary_projection = normalize_projection_document(message)
 
-    current_order = [str(message["_turnId"]) for message in current_messages]
-    desired_id_set = set(desired_ids)
-    if desired_ids != [
-        turn_id for turn_id in current_order if turn_id in desired_id_set
-    ]:
-        raise ValueError("Compaction reordered retained turn identities")
-
-    previous_turn_id = ""
-    next_turn_id = ""
-    if summary_index > 0:
-        previous_turn_id = str(
-            compacted_messages[summary_index - 1].get("_turnId") or ""
-        )
-    if summary_index + 1 < len(compacted_messages):
-        next_turn_id = str(
-            compacted_messages[summary_index + 1].get("_turnId") or ""
-        )
-    if not previous_turn_id and not next_turn_id:
-        raise ValueError("Compaction summary has no retained insertion anchor")
-
-    projection_updates = []
-    for message in compacted_messages:
-        turn_id = str(message.get("_turnId") or "")
-        if not turn_id:
-            continue
-        before = current_by_id[turn_id]
-        before_projection = normalize_projection_document(before)
-        after_projection = normalize_projection_document(message)
-        if before_projection == after_projection:
-            continue
-        projection_revision = before.get("_projectionRevision")
-        if (
-            not isinstance(projection_revision, int)
-            or isinstance(projection_revision, bool)
-            or projection_revision < 0
-        ):
-            raise ValueError("Turn projection revision is missing or invalid")
-        projection_updates.append(
-            {
-                "turn_id": turn_id,
-                "expected_projection_revision": projection_revision,
-                "projection": after_projection,
-            }
-        )
-
-    summary_turn_id = str(
-        uuid.uuid5(uuid.NAMESPACE_URL, f"tofu:manual-compaction:{command_id}")
+    return _core_bridge.call(
+        'runtime_and_workspace.build_turn_compaction_payload',
+        {
+            'conv_id': str(conv_id),
+            'current_messages': list(current_messages),
+            'compacted_messages': list(compacted_messages),
+            'before_projections': before_projections,
+            'after_projections': after_projections,
+            'summary_projection': summary_projection,
+            'expected_revision': int(expected_revision),
+            'command_id': str(command_id),
+            'user_id': int(user_id),
+        },
+        sanitize=True,
     )
-    summary_projection = normalize_projection_document(summary_message)
-    # Projection normalization deliberately strips runtime-only legacy flags.
-    # ``turn.compact`` still requires this operation marker as proof that the
-    # caller intentionally minted a synthetic summary, so restore it only on
-    # the narrow compaction command wire.
-    summary_projection["_isCompactionSummary"] = True
-    return {
-        "conversation_id": conv_id,
-        "user_id": int(user_id),
-        "expected_conversation_revision": int(expected_revision),
-        "summary_turn_id": summary_turn_id,
-        "summary_projection": summary_projection,
-        "delete_turn_ids": [
-            turn_id for turn_id in current_order if turn_id not in desired_id_set
-        ],
-        "projection_updates": projection_updates,
-        "insert_after_turn_id": previous_turn_id,
-        "insert_before_turn_id": next_turn_id,
-    }
 
 
 class DefaultConversationStore:
@@ -406,24 +345,15 @@ class DefaultConversationStore:
         self, archive_id, summary, tokens_after, msgs_after, *, user_id,
         receipt=None, post_messages=None, archive_scope="",
     ):
-        receipt_json = (
-            json.dumps(
-                receipt, ensure_ascii=False, sort_keys=True,
-                separators=(",", ":"), allow_nan=False,
-            )
-            if receipt is not None else ""
+        digest = _core_bridge.call(
+            'runtime_and_workspace.archive_summary_update_digest',
+            {
+                'summary': summary or "",
+                'receipt': receipt,
+                'post_messages': post_messages,
+            },
+            strict=True,
         )
-        post_json = ""
-        if post_messages is not None:
-            post_json = json.dumps(
-                post_messages, ensure_ascii=False, sort_keys=True,
-                separators=(",", ":"), allow_nan=False,
-            )
-        digest = hashlib.sha256(
-            (
-                (summary or "") + "\0" + receipt_json + "\0" + post_json
-            ).encode("utf-8")
-        ).hexdigest()[:16]
         payload = {
             "archive_id": str(archive_id),
             "archive_scope": archive_scope,

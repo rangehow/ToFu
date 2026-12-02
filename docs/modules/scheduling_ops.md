@@ -78,7 +78,9 @@ its own grant.
 - *A project row only wakes.* When due it delivers one nonhuman notice
   (`[Scheduled wake: …not the owner’s words and not authority]`) to the
   project's Coordinator through `dispatch_scheduled_turn(…, inject_mode='steer')`
-  with a command id per row and occurrence, the commitment-wake path. Before
+  with a command id per row and scheduler occurrence (the latest cron slot, the
+  `once:` schedule, or a manual trigger): a retry of one occurrence replays its
+  first Turn, while the next cron point wakes anew. Before
   delivering it re-reads its premise: a changed Coordinator binding or a
   revoked Worker grant makes it inert (disabled, result recorded). It runs no
   code, model or tool and grants nothing; the Coordinator acts under its own
@@ -155,7 +157,7 @@ Worker wakes are one-shot and each needs an explicit call inside a live grant.
 |---|---|---|---|---|
 | Scheduler rows (cron/`once:`) | 30 s tick, `manager.py:1041`, `:1619` | rows; `once:` past due fires on first tick; missed cron minutes are not replayed | claim CAS per 55 s window; crash after claim loses the occurrence | per scope above |
 | Built-ins: backup 02:00, optimizer 03:30, provider probe 08:00, model intelligence 08:30, report backfill every 6 h, reserve reclaim every 5 min, digest 21:00, quiet release 08:00 | the tick | keyed `scheduler.task.ensure` at boot (`manager.py:233`); a pause survives restarts unless `reconcile_enabled` | as rows | owner panel/admin routes; Router under R9 |
-| Watchdog review and re-checks | `router_watchdog_review` rows, `router/watchdog/review.py` | rows | command id per row and minute | Watchdog service; owner via `watchdog_configure_review` |
+| Watchdog review and re-checks | `router_watchdog_review` rows, `router/watchdog/review.py` | rows | command id per row and scheduler occurrence (retries of one occurrence replay the first Turn) | Watchdog service; owner via `watchdog_configure_review` |
 | Coordinator commitment wakes | `coordinator_commitment_due` `once:` rows, `coordinator_commitments.py:214`, `:251` | rows, deterministic ids | delivery keyed by commitment identity | commitment service |
 | Coordinator timed wake | process-local `threading.Timer`, `project_dispatch/continuation.py:378` | none; boot and settlement recovery re-derive it | lost on restart, recovered | none |
 | Worker-settlement drain | one-shot thread, `turn_lifecycle.py:2075` | none | dropped wakes after restart (WAKE-DRAIN-DURABLE) | none |

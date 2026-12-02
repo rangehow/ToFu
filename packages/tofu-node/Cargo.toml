@@ -11,12 +11,16 @@ build = "build.rs"
 name = "tofu"
 path = "src/main.rs"
 
+[[bin]]
+name = "tofu-node"
+path = "src/bin/tofu_node.rs"
+
 [lib]
 name = "tofu_node"
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 # Project grep/find: the regex and glob dialects ripgrep uses (pure Rust).
@@ -66,7 +70,6 @@ tray-icon = { version = "0.24", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-jsonschema = { version = "0.61", default-features = false }
 
 [profile.release]
 lto = "thin"

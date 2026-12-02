@@ -1,96 +1,34 @@
-"""Incrementally translate narration while an authoritative turn runs.
-
-One accumulator belongs to one executor task. During generation it translates
-every closed narration/reasoning segment without count/character admission
-gates and emits live previews; pending narration is translated before pending
-reasoning.
-Task-local preview policy and completed segment cache survive idle thread
-retirement without retaining a full task or an idle worker. Writes still use
-settled Turn authority; running Turns defer their cache to terminal handoff,
-and ``preview_translations_for_conversation`` lets the owner's browser re-read
-the completed previews of a running Turn after a reload or a missed frame.
-Provider failures pause one preview kind (narration or reasoning) for a
-bounded window; missed blocks retry behind later submissions.
-
-The whole-turn terminal DELIVERABLE does NOT commit through this accumulator.
-Once the turn settles, ``lib.translate.terminal`` spawns a durable
-``_translate_runtime`` TaskRuntime task for it (the same authority the boot
-sweep and goal-mode per-turn boundary use), so a provider failure or process
-restart leaves a persisted ``_translateFailed`` verdict the boot sweep can
-re-spawn. ``finalize_incremental`` is therefore a STAMP-ONLY handoff: it pins
-the run's cached preview translations onto the projection's segments via
-``commit_translation_to_turn(field=None, ...)``. No conversation transcript or
-positional message identity participates.
-"""
+"""Incrementally translate narration while an authoritative turn runs."""
 
 from __future__ import annotations
 
 from contextlib import nullcontext
 import os
 import queue
-import re as re
 import threading
 import time
 import weakref
 from typing import Any
 
+from lib.knowledge import _rust_bridge
 from lib.log import get_logger, task_log_tag
-from lib.translate._operation_buffer import IncrementalOperationBuffer, segment_kind
 from lib.translate._completed_cache import CompletedTranslationCache
+from lib.translate._operation_buffer import IncrementalOperationBuffer, segment_kind
 from runtime_guards import resolve_resource_budget
 
-
 logger = get_logger(__name__)
-_SOURCE = "English"
-_STOP = object()
-# The knob is the floor of the preview deadline. A flat 30s cut previews in
-# proportion to their size (docs/modules/ingest_media.md, "Preview deadline"),
-# so longer sources earn the generation time they need: one response-header
-# bound plus 1s per 180 source characters, the slowest decile's ~100 output
-# chars/s at the p90 0.55 output/source ratio.
-# The cap bounds what one optional preview may hold its turn's worker for.
-_PREVIEW_DEADLINE_SECONDS = resolve_resource_budget(
-    'TOFU_INCREMENTAL_TRANSLATE_PREVIEW_DEADLINE_SECONDS',
-    minimum=5,
-    maximum=300,
-)
-_PREVIEW_SOURCE_CHARS_PER_SECOND = 180.0
-_PREVIEW_DEADLINE_CAP_SECONDS = 120.0
-_PREVIEW_MAX_429_ATTEMPTS = resolve_resource_budget(
-    'TOFU_INCREMENTAL_TRANSLATE_PREVIEW_MAX_429_ATTEMPTS',
-    minimum=1,
-    maximum=8,
-)
+_call = _rust_bridge.call
+_SOURCE, _STOP = 'English', object()
+_PREVIEW_DEADLINE_SECONDS = resolve_resource_budget('TOFU_INCREMENTAL_TRANSLATE_PREVIEW_DEADLINE_SECONDS', minimum=5, maximum=300)
+_PREVIEW_SOURCE_CHARS_PER_SECOND, _PREVIEW_DEADLINE_CAP_SECONDS = 180.0, 120.0
+_PREVIEW_MAX_429_ATTEMPTS = resolve_resource_budget('TOFU_INCREMENTAL_TRANSLATE_PREVIEW_MAX_429_ATTEMPTS', minimum=1, maximum=8)
 _TASK_PREVIEW_STATE = '_incremental_translate_preview_state'
-_PREVIEW_STATE_STARTED = 'started'
-# One circuit per preview kind (narration, reasoning) holds the three fields
-# below, so a failing kind never pauses or defers the other.
-_PREVIEW_STATE_CIRCUITS = 'circuits'
-_PREVIEW_STATE_FAILURES = 'failures'
-_PREVIEW_STATE_PAUSED_UNTIL = 'pausedUntil'
-_PREVIEW_STATE_PAUSE_SECONDS = 'pauseSeconds'
-_PREVIEW_STATE_ATTEMPTS = 'attempts'
-_PREVIEW_STATE_DEFERRED = 'deferred'
-# Consecutive failures of one preview kind that pause that kind's previews.
-# One transient 429 or read timeout used to disable them permanently, so a long
-# turn kept its opening translation and then silently reverted to the source
-# language for every later round. Retry across rounds instead; three misses in
-# a row leave the provider's capacity to the terminal deliverable translation
-# (a separate path) for one pause window.
-_PREVIEW_FAILURE_LIMIT = 3
-# A pause, not retirement for the rest of the turn: in the 2026-10-27/28 logs
-# another task's preview succeeded within 28 s after 5 of 7 trips, while each
-# tripped turn stayed in the source language until it settled. The window
-# doubles per failed probe, so a provider that stays down costs one probe per
-# window (docs/modules/ingest_media.md, "Preview circuit recovery").
-_PREVIEW_PAUSE_BASE_SECONDS = 60.0
-_PREVIEW_PAUSE_CAP_SECONDS = 600.0
-# Missed blocks retry behind later submissions; after this many provider
-# attempts a block waits for the settled-turn enrichment pass instead.
-_PREVIEW_MAX_ATTEMPTS_PER_BLOCK = 3
+_PREVIEW_STATE_STARTED, _PREVIEW_STATE_CIRCUITS = 'started', 'circuits'
+_PREVIEW_STATE_FAILURES, _PREVIEW_STATE_PAUSED_UNTIL, _PREVIEW_STATE_PAUSE_SECONDS = 'failures', 'pausedUntil', 'pauseSeconds'
+_PREVIEW_STATE_ATTEMPTS, _PREVIEW_STATE_DEFERRED = 'attempts', 'deferred'
+_PREVIEW_FAILURE_LIMIT, _PREVIEW_PAUSE_BASE_SECONDS, _PREVIEW_PAUSE_CAP_SECONDS, _PREVIEW_MAX_ATTEMPTS_PER_BLOCK = 3, 60.0, 600.0, 3
 
-
-_accumulators: dict[str, "_Accumulator"] = {}
+_accumulators: dict[str, '_Accumulator'] = {}
 _accumulators_lock = threading.RLock()
 _worker_threads: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
 _shutdown_started = False
@@ -99,54 +37,40 @@ _shutdown_condition = threading.Condition(_accumulators_lock)
 
 
 def _preview_deadline_seconds(source: str) -> float:
-    """Return the wall budget for previewing ``source``; reads no hardware."""
-    from lib.translate.engine import translation_first_byte_timeout_seconds
-
-    chars = len(source)
-    needed = (translation_first_byte_timeout_seconds(chars)
-              + chars / _PREVIEW_SOURCE_CHARS_PER_SECOND)
-    return max(float(_PREVIEW_DEADLINE_SECONDS),
-               min(_PREVIEW_DEADLINE_CAP_SECONDS, needed))
+    return float(_call('translate_incremental_preview_deadline', {'source_chars': len(source), 'floor_seconds': float(_PREVIEW_DEADLINE_SECONDS)}))
 
 
 def _enabled_for(task: dict[str, Any] | None) -> bool:
-    if os.environ.get("TOFU_INCREMENTAL_TRANSLATE", "1").lower() in {
-        "0", "false", "no", "off",
-    }:
-        return False
-    if not task or not task.get("id") or not task.get("convId"):
-        return False
-    if not task.get("_turnId"):
-        return False
-    config = task.get("config") or {}
-    from lib.conv_config import resolve_auto_translate
-
-    return bool(resolve_auto_translate(config))
+    auto = False
+    if task:
+        from lib.conv_config import resolve_auto_translate
+        auto = bool(resolve_auto_translate(task.get('config') or {}))
+    return bool(_call('translate_incremental_check_admission', {
+        'env_flag': os.environ.get('TOFU_INCREMENTAL_TRANSLATE', '1'),
+        'has_task': bool(task), 'has_id': bool(task and task.get('id')),
+        'has_conv_id': bool(task and task.get('convId')), 'has_turn_id': bool(task and task.get('_turnId')),
+        'auto_translate': auto,
+    }))
 
 
 def _owner_id(task: dict[str, Any]):
     from lib.tasks_pkg.manager._registry import task_user_id
-
     return task_user_id(task)
 
 
-def _task_preview_state(
-    task: dict[str, Any], *, create: bool = False,
-) -> dict[str, Any]:
+def _task_preview_state(task: dict[str, Any], *, create: bool = False) -> dict[str, Any]:
     state = task.get(_TASK_PREVIEW_STATE)
     if isinstance(state, dict):
         return state
     if not create:
         return {}
-    state = {}
-    task[_TASK_PREVIEW_STATE] = state
+    task[_TASK_PREVIEW_STATE] = state = {}
     return state
 
 
 def _task_preview_started(task: dict[str, Any]) -> int:
     try:
-        return max(0, int(
-            _task_preview_state(task).get(_PREVIEW_STATE_STARTED) or 0))
+        return max(0, int(_task_preview_state(task).get(_PREVIEW_STATE_STARTED) or 0))
     except (TypeError, ValueError):
         return 0
 
@@ -157,110 +81,64 @@ def _preview_circuit(state: dict[str, Any], kind: str) -> dict[str, Any]:
 
 def _preview_paused(state: dict[str, Any], kind: str) -> bool:
     circuit = (state.get(_PREVIEW_STATE_CIRCUITS) or {}).get(kind) or {}
-    paused_until = circuit.get(_PREVIEW_STATE_PAUSED_UNTIL)
-    return paused_until is not None and time.monotonic() < paused_until
+    return bool(_call('translate_incremental_preview_paused', {'circuit': circuit, 'now': time.monotonic()}))
 
 
-def _pause_preview_circuit(circuit: dict[str, Any]) -> float:
-    previous = circuit.get(_PREVIEW_STATE_PAUSE_SECONDS)
-    pause = (_PREVIEW_PAUSE_BASE_SECONDS if previous is None
-             else min(_PREVIEW_PAUSE_CAP_SECONDS, previous * 2))
-    circuit[_PREVIEW_STATE_PAUSE_SECONDS] = pause
-    circuit[_PREVIEW_STATE_PAUSED_UNTIL] = time.monotonic() + pause
-    return pause
+def _sync_circuit(circuit: dict[str, Any], updated: dict[str, Any]) -> None:
+    circuit.clear()
+    circuit.update(updated)
 
 
-def _defer_contended_preview(
-    state: dict[str, Any], key: int | str, original: str, exc: Exception,
-) -> float:
-    """Retain a contended preview and respect the dispatcher's retry time."""
-    circuit = _preview_circuit(state, segment_kind(key))
-    request_dispatched = not getattr(exc, 'request_not_dispatched', False)
-    pause = None
-    if request_dispatched:
-        failures = circuit.get(_PREVIEW_STATE_FAILURES, 0) + 1
-        circuit[_PREVIEW_STATE_FAILURES] = failures
-        if failures >= _PREVIEW_FAILURE_LIMIT:
-            pause = _pause_preview_circuit(circuit)
-    retry_after = getattr(exc, 'retry_after_s', None)
-    if pause is None and retry_after is not None and retry_after > 0:
-        pause = float(retry_after)
-    if pause is None:
-        pause = _pause_preview_circuit(circuit)
-    else:
-        circuit[_PREVIEW_STATE_PAUSED_UNTIL] = max(
-            circuit.get(_PREVIEW_STATE_PAUSED_UNTIL) or 0,
-            time.monotonic() + pause,
-        )
-    _defer_preview(state, key, original, failed=request_dispatched)
-    return pause
+def _pop_if_same(task_id: str, acc: Any) -> None:
+    with _accumulators_lock:
+        if _accumulators.get(task_id) is acc:
+            _accumulators.pop(task_id, None)
 
 
-def _defer_preview(
-    state: dict[str, Any], key: int | str, text: str, *, failed: bool = False,
-) -> bool:
-    """Keep a missed preview's source for a later attempt.
-
-    Sources live in their own lazy anonymous file, like the completed cache,
-    so a long pause never moves backlog text onto the heap. A block whose
-    attempts are spent is left to the settled-turn enrichment pass.
-    """
+def _defer_preview(state: dict[str, Any], key: int | str, text: str, *, failed: bool = False) -> bool:
     with state.setdefault('cacheLock', threading.Lock()):
-        if state.get('cancelled'):
-            return False
         attempts = state.setdefault(_PREVIEW_STATE_ATTEMPTS, {})
-        spent = attempts.get(key, 0) + int(failed)
-        if failed:
-            attempts[key] = spent
+        plan = _call('translate_incremental_defer_plan', {
+            'cancelled': bool(state.get('cancelled')), 'failed': bool(failed),
+            'current_attempts': int(attempts.get(key, 0)), 'max_attempts': int(_PREVIEW_MAX_ATTEMPTS_PER_BLOCK),
+        })
+        if plan['action'] == 'cancelled':
+            return False
+        if plan['update_attempts']:
+            attempts[key] = plan['spent']
         deferred = state.get(_PREVIEW_STATE_DEFERRED)
-        if spent >= _PREVIEW_MAX_ATTEMPTS_PER_BLOCK:
+        if plan['action'] == 'exhausted':
             if deferred is not None:
                 deferred.pop(key, None)
             return False
         if deferred is None:
-            deferred = CompletedTranslationCache().view('originals')
-            state[_PREVIEW_STATE_DEFERRED] = deferred
+            deferred = state[_PREVIEW_STATE_DEFERRED] = CompletedTranslationCache().view('originals')
         deferred[key] = str(text)
         return True
 
 
-def _clear_task_preview_state(
-    task: dict[str, Any] | None, *, cancelled: bool = False,
-) -> None:
-    if not isinstance(task, dict):
-        return
-    state = task.pop(_TASK_PREVIEW_STATE, None)
+def _clear_task_preview_state(task: dict[str, Any] | None, *, cancelled: bool = False) -> None:
+    state = task.pop(_TASK_PREVIEW_STATE, None) if isinstance(task, dict) else None
     if not isinstance(state, dict):
         return
     lock = state.get('cacheLock')
     with lock if lock is not None else nullcontext():
-        # Missed previews never outlive their turn's handoff: the settled-turn
-        # enrichment pass owns every block still lacking a translation.
-        deferred = state.get(_PREVIEW_STATE_DEFERRED)
-        if deferred is not None:
+        if (deferred := state.get(_PREVIEW_STATE_DEFERRED)) is not None:
             deferred.clear()
         if not cancelled:
             return
-        # A retiring worker holds the small state, never the full task. Stop
-        # invalidates that detached reference even after queue admission closed.
         state['cancelled'] = True
-        cache = state.get('cache')
-        if cache is not None:
+        if (cache := state.get('cache')) is not None:
             cache.clear()
         else:
             state.get('translations', {}).clear()
             state.get('originals', {}).clear()
 
 
-def _model_batch_segment_key(
-    task: dict[str, Any], segment_type: str, round_num: int,
-) -> str:
-    """Match the exact block id final segment assembly will persist."""
+def _model_batch_segment_key(task: dict[str, Any], segment_type: str, round_num: int) -> str:
     from lib.tool_results.tool_round_identity import model_batch_segment_block_id
-
     return model_batch_segment_block_id(
-        segment_type,
-        round_num,
+        segment_type, round_num,
         attempt_id=task.get('_attemptId') or task.get('attemptId') or '',
         task_id=task.get('id') or task.get('taskId') or '',
     )
@@ -271,41 +149,24 @@ class _Accumulator:
         from lib.conv_config import resolve_translate_target, target_lang_code
 
         self._preview_state = _task_preview_state(task, create=True)
-        self.task_id = str(task["id"])
-        self.conversation_id = str(task["convId"])
-        self.turn_id = str(task["_turnId"])
-        self.message_id = str(task.get("_assistantMsgId") or "")
-        self.user_id = _owner_id(task)
-        self.target = resolve_translate_target(task.get("config") or {})
+        self.task_id, self.conversation_id, self.turn_id = str(task['id']), str(task['convId']), str(task['_turnId'])
+        self.message_id, self.user_id = str(task.get('_assistantMsgId') or ''), _owner_id(task)
+        self.target = resolve_translate_target(task.get('config') or {})
         self.target_code = target_lang_code(self.target)
-        # Keys are stable segment blockIds. They carry attempt identity, so a
-        # Continue task's local R0 cannot overwrite an earlier attempt's R0.
-        # Cache views share one anonymous file and survive worker retirement.
         self._lock = self._preview_state.setdefault('cacheLock', threading.Lock())
         with self._lock:
             cache = self._preview_state.get('cache')
             if cache is None:
                 cache = CompletedTranslationCache()
                 originals, translations = cache.view('originals'), cache.view('translations')
-                for key, value in self._preview_state.get('originals', {}).items():
-                    originals[key] = value
-                for key, value in self._preview_state.get('translations', {}).items():
-                    translations[key] = value
+                originals.update(self._preview_state.get('originals', {}))
+                translations.update(self._preview_state.get('translations', {}))
                 self._preview_state.update(cache=cache, originals=originals, translations=translations)
-            self._cache = cache
-            self.originals = self._preview_state['originals']
-            self.translations = self._preview_state['translations']
-        self.model = "unknown"
-        self._preview_segments_started = _task_preview_started(task)
-        self._cancel_event = threading.Event()
-        self._startup_gate = threading.Event()
-        self._startup_requested = False
+            self._cache, self.originals, self.translations = cache, self._preview_state['originals'], self._preview_state['translations']
+        self.model, self._preview_segments_started = 'unknown', _task_preview_started(task)
+        self._cancel_event, self._startup_gate, self._startup_requested = threading.Event(), threading.Event(), False
         self._queue = IncrementalOperationBuffer()
-        self._thread = threading.Thread(
-            target=self._run,
-            daemon=True,
-            name=f"turn-translate-{self.turn_id[:8]}",
-        )
+        self._thread = threading.Thread(target=self._run, daemon=True, name=f'turn-translate-{self.turn_id[:8]}')
 
     def start(self) -> None:
         with _accumulators_lock:
@@ -334,12 +195,10 @@ class _Accumulator:
         return True
 
     def _requeue_deferred(self, submitted: int | str) -> None:
-        """Queue missed previews of unpaused kinds behind an accepted block."""
         with self._lock:
             deferred = self._preview_state.get(_PREVIEW_STATE_DEFERRED)
             if not deferred:
                 return
-            # A newer submission of the same block supersedes its old source.
             deferred.pop(submitted, None)
             for key in list(deferred):
                 if _preview_paused(self._preview_state, segment_kind(key)):
@@ -349,41 +208,24 @@ class _Accumulator:
                 del deferred[key]
 
     def finalize(self, content: str) -> bool:
-        # Migration: the whole-turn terminal DELIVERABLE no longer commits
-        # through this in-memory accumulator. It runs on the durable
-        # ``_translate_runtime`` TaskRuntime (terminal.py routes the root turn
-        # to ``_spawn_whole_turn_translation``), so a provider failure or
-        # process restart leaves a persisted ``_translateFailed`` verdict the
-        # boot sweep can re-spawn — instead of vanishing with the daemon
-        # thread. ``content`` is therefore no longer used here. This method
-        # remains only to pin the run's cached preview translations onto the
-        # projection's segments (enrich-only), identical to ``stamp_only``.
         return self.stamp_only()
 
     def stamp_only(self) -> bool:
         if self._cancel_event.is_set():
             return False
-        dropped = self._queue.put_terminal(
-            ("stamp",),
-            replace=True,
-            preserve_segment_keys=frozenset({'thinking:terminal'}),
-        )
-        return dropped >= 0
+        return self._queue.put_terminal(('stamp',), replace=True, preserve_segment_keys=frozenset({'thinking:terminal'})) >= 0
 
     def cancel(self) -> bool:
         self._cancel_event.set()
         with self._lock:
             self._preview_state['cancelled'] = True
             self._cache.clear()
-            deferred = self._preview_state.get(_PREVIEW_STATE_DEFERRED)
-            if deferred is not None:
+            if (deferred := self._preview_state.get(_PREVIEW_STATE_DEFERRED)) is not None:
                 deferred.clear()
         dropped = self._queue.put_terminal(_STOP, replace=True, discard_segments=True)
         if self._thread.ident is None:
             self._queue.close()
-            with _accumulators_lock:
-                if _accumulators.get(self.task_id) is self:
-                    _accumulators.pop(self.task_id, None)
+            _pop_if_same(self.task_id, self)
         return dropped >= 0
 
     def _run(self) -> None:
@@ -396,134 +238,91 @@ class _Accumulator:
                 try:
                     item = self._queue.get(timeout=0)
                 except queue.Empty:
-                    # Empty ownership retires immediately. Paid cache stays
-                    # task-local until terminal handoff; no full-cache idle
-                    # copy/commit is needed for each closed segment.
-                    logger.debug(
-                        "[IncTranslate] task=%s idle worker retired; "
-                        "completed segment cache retained for terminal handoff",
-                        task_log_tag(self.task_id),
-                    )
+                    logger.debug('[IncTranslate] task=%s idle worker retired; completed segment cache retained for terminal handoff', task_log_tag(self.task_id))
                     return
                 if item is _STOP:
                     return
-                operation = item[0]
-                if operation == "segment":
+                if item[0] == 'segment':
                     self._process_preview_segment(item[1], item[2])
                     continue
-                if operation == "stamp":
+                if item[0] == 'stamp':
                     self._commit_segments_only()
                     return
-                raise RuntimeError(f"Unknown incremental translation operation: {operation}")
+                raise RuntimeError(f'Unknown incremental translation operation: {item[0]}')
         except Exception as exc:
-            logger.error(
-                "[IncTranslate] task=%s failed: %s",
-                task_log_tag(self.task_id), exc, exc_info=True,
-            )
-            self._push({
-                "type": "error", "status": "error", "error": str(exc)[:300],
-            })
+            logger.error('[IncTranslate] task=%s failed: %s', task_log_tag(self.task_id), exc, exc_info=True)
+            self._push({'type': 'error', 'status': 'error', 'error': str(exc)[:300]})
         finally:
             try:
                 self._queue.close()
             finally:
-                with _accumulators_lock:
-                    if _accumulators.get(self.task_id) is self:
-                        _accumulators.pop(self.task_id, None)
+                _pop_if_same(self.task_id, self)
 
     def _process_preview_segment(self, key: int | str, original: str) -> None:
-        """Translate one optional preview without risking terminal delivery."""
-        terminal_reasoning = key == 'thinking:terminal'
-        kind = segment_kind(key)
+        terminal_reasoning, kind = key == 'thinking:terminal', segment_kind(key)
         if not terminal_reasoning and _preview_paused(self._preview_state, kind):
             _defer_preview(self._preview_state, key, original)
             return
         if not terminal_reasoning:
             self._preview_segments_started += 1
-            self._preview_state[_PREVIEW_STATE_STARTED] = (
-                self._preview_segments_started)
+            self._preview_state[_PREVIEW_STATE_STARTED] = self._preview_segments_started
         try:
             self._translate_segment(
-                key,
-                original,
-                max_429_attempts=(
-                    None if terminal_reasoning
-                    else _PREVIEW_MAX_429_ATTEMPTS),
+                key, original,
+                max_429_attempts=None if terminal_reasoning else _PREVIEW_MAX_429_ATTEMPTS,
                 defer_on_shared_contention=not terminal_reasoning,
             )
         except Exception as exc:
-            if (not terminal_reasoning
-                    and getattr(exc, 'is_shared_contention', False)):
-                pause = _defer_contended_preview(
-                    self._preview_state, key, original, exc)
-                logger.info(
-                    '[IncTranslate] task=%s %s preview yielded to shared '
-                    'contention for %.0fs; original retained; terminal '
-                    'translation remains enabled',
-                    task_log_tag(self.task_id), kind, pause,
-                )
-                return
-            # A preview is reconstructible enrichment. Do not tear down the
-            # accumulator and lose its final translation because a saturated
-            # provider or malformed intermediate segment failed.
-            pause = None
-            failures = 0
-            if not terminal_reasoning:
+            policy = {
+                'now': time.monotonic(), 'failure_limit': _PREVIEW_FAILURE_LIMIT,
+                'pause_base': _PREVIEW_PAUSE_BASE_SECONDS, 'pause_cap': _PREVIEW_PAUSE_CAP_SECONDS,
+                'task_tag': task_log_tag(self.task_id), 'kind': kind,
+            }
+            if not terminal_reasoning and getattr(exc, 'is_shared_contention', False):
                 circuit = _preview_circuit(self._preview_state, kind)
-                failures = circuit.get(_PREVIEW_STATE_FAILURES, 0) + 1
-                circuit[_PREVIEW_STATE_FAILURES] = failures
-                if failures >= _PREVIEW_FAILURE_LIMIT:
-                    pause = _pause_preview_circuit(circuit)
+                res = _call('translate_incremental_on_contention', {
+                    **policy, 'circuit': circuit,
+                    'request_dispatched': not getattr(exc, 'request_not_dispatched', False),
+                    'retry_after_s': getattr(exc, 'retry_after_s', None),
+                })
+                _sync_circuit(circuit, res['circuit'])
+                _defer_preview(self._preview_state, key, original, failed=res['defer_failed'])
+                logger.info('%s', res['log_message'])
+                return
+            circuit = _preview_circuit(self._preview_state, kind) if not terminal_reasoning else {}
+            res = _call('translate_incremental_on_failure', {
+                **policy, 'terminal_reasoning': terminal_reasoning, 'circuit': circuit,
+                'key_str': str(key), 'exc_str': str(exc),
+            })
+            if not terminal_reasoning:
+                _sync_circuit(circuit, res['circuit'])
                 _defer_preview(self._preview_state, key, original, failed=True)
-            logger.warning(
-                '[IncTranslate] task=%s %s segment %s failed '
-                '(%s consecutive=%d/%d); terminal translation remains enabled: %s',
-                task_log_tag(self.task_id),
-                ('terminal reasoning' if terminal_reasoning
-                 else 'preview retrying after'),
-                key, kind, failures, _PREVIEW_FAILURE_LIMIT,
-                str(exc)[:300],
-            )
-            if pause is not None:
-                logger.warning(
-                    '[IncTranslate] task=%s %s previews paused for %.0fs; '
-                    'missed blocks retry after the pause',
-                    task_log_tag(self.task_id), kind, pause,
-                )
+            for warn in res['warnings']:
+                logger.warning('%s', warn)
         else:
             if terminal_reasoning:
                 return
-            self._preview_state.get(_PREVIEW_STATE_ATTEMPTS, {}).pop(key, None)
             circuit = _preview_circuit(self._preview_state, kind)
-            circuit.pop(_PREVIEW_STATE_FAILURES, None)
-            if circuit.pop(_PREVIEW_STATE_PAUSE_SECONDS, None):
-                circuit.pop(_PREVIEW_STATE_PAUSED_UNTIL, None)
-                logger.info(
-                    '[IncTranslate] task=%s %s previews resumed after a pause',
-                    task_log_tag(self.task_id), kind)
+            res = _call('translate_incremental_on_success', {
+                'terminal_reasoning': False, 'circuit': circuit, 'task_tag': task_log_tag(self.task_id), 'kind': kind,
+            })
+            if res['pop_attempt']:
+                self._preview_state.get(_PREVIEW_STATE_ATTEMPTS, {}).pop(key, None)
+            _sync_circuit(circuit, res['circuit'])
+            if res['resumed_log']:
+                logger.info('%s', res['resumed_log'])
 
-    def _translate_segment(
-        self,
-        key: int | str,
-        original: str,
-        *,
-        max_429_attempts: int | None,
-        defer_on_shared_contention: bool,
-    ) -> None:
-        original = str(original or "")
+    def _translate_segment(self, key: int | str, original: str, *, max_429_attempts: int | None, defer_on_shared_contention: bool) -> None:
+        original = str(original or '')
         if not original.strip():
             return
         with self._lock:
             if key in self.originals:
                 return
         translated, model = self._translate(
-            original,
-            progress_cb=lambda partial: self._push_segment_progress(
-                key, partial,
-            ),
+            original, progress_cb=lambda partial: self._push_segment_progress(key, partial),
             overall_deadline=_preview_deadline_seconds(original),
-            max_429_attempts=max_429_attempts,
-            defer_on_shared_contention=defer_on_shared_contention,
+            max_429_attempts=max_429_attempts, defer_on_shared_contention=defer_on_shared_contention,
         )
         with self._lock:
             if self._cancel_event.is_set() or self._preview_state.get('cancelled'):
@@ -533,66 +332,33 @@ class _Accumulator:
                 self.model = model
         self._push_segment_progress(key, translated)
 
-    def _translate(
-        self,
-        original: str,
-        progress_cb=None,
-        overall_deadline: float | None = None,
-        max_429_attempts: int | None = None,
-        defer_on_shared_contention: bool = False,
-    ) -> tuple[str, str]:
-        from lib.translate.notranslate import (
-            _extract_notranslate_blocks,
-            _has_translatable_text,
-            _reattach_notranslate_blocks,
-            _reattach_notranslate_blocks_partial,
-        )
-
-        body, protected = _extract_notranslate_blocks(original)
-        if protected and not _has_translatable_text(body):
-            # A protected-only preview needs neither fastText nor a provider
-            # call. Restore the visible payload locally so markup never leaks
-            # into the live preview or terminal segment stamp.
-            return _reattach_notranslate_blocks(body, protected).strip(), "skipped"
-
-        from lib.translate.skip_policy import (
-            should_skip_automatic_translation,
-        )
-
-        if should_skip_automatic_translation(
-                original, self.target, self.target_code):
-            return original, "skipped"
-
+    def _translate(self, original: str, progress_cb=None, overall_deadline: float | None = None,
+                   max_429_attempts: int | None = None, defer_on_shared_contention: bool = False) -> tuple[str, str]:
+        prep = _call('translate_incremental_prepare_translate', {'original': original})
+        if prep['short_circuit']:
+            for warn in prep['warnings']:
+                logger.warning('%s', warn)
+            return prep['translated'], prep['model']
+        from lib.translate.skip_policy import should_skip_automatic_translation
+        if should_skip_automatic_translation(original, self.target, self.target_code):
+            return original, 'skipped'
         from lib.translate.engine import _translate_freetext
+        from lib.translate.notranslate import _reattach_notranslate_blocks_partial
         from lib.translate.prompt import _build_translate_prompt
 
-        def visible_progress(partial):
-            if progress_cb is not None:
-                progress_cb(_reattach_notranslate_blocks_partial(
-                    partial, protected,
-                ))
-
+        protected = prep['protected']
         translated, usage = _translate_freetext(
-            body,
-            _build_translate_prompt(self.target, _SOURCE),
-            source=_SOURCE,
-            target=self.target,
-            progress_cb=visible_progress if progress_cb is not None else None,
-            overall_deadline=overall_deadline,
-            abort_check=self._cancel_event.is_set,
-            max_429_attempts=max_429_attempts,
-            defer_on_shared_contention=defer_on_shared_contention,
+            prep['body'], _build_translate_prompt(self.target, _SOURCE), source=_SOURCE, target=self.target,
+            progress_cb=(lambda p: progress_cb(_reattach_notranslate_blocks_partial(p, protected))) if progress_cb is not None else None,
+            overall_deadline=overall_deadline, abort_check=self._cancel_event.is_set,
+            max_429_attempts=max_429_attempts, defer_on_shared_contention=defer_on_shared_contention,
         )
-        translated = (translated or "").strip()
-        if protected:
-            translated = _reattach_notranslate_blocks(translated, protected)
-        dispatch = usage.get("_dispatch", {}) if isinstance(usage, dict) else {}
-        model = dispatch.get("model") or (
-            usage.get("model") if isinstance(usage, dict) else None
-        ) or "unknown"
-        if not translated:
-            raise RuntimeError("Incremental translation produced empty content")
-        return translated, model
+        fin = _call('translate_incremental_finalize_translate', {
+            'translated': str(translated or ''), 'usage': usage if isinstance(usage, dict) else None, 'protected': protected,
+        })
+        for warn in fin['warnings']:
+            logger.warning('%s', warn)
+        return fin['translated'], fin['model']
 
     def _commit_segments_only(self, *, terminal: bool = True) -> bool:
         with self._lock:
@@ -605,203 +371,141 @@ class _Accumulator:
             snapshot.close()
 
     def _commit_cache_snapshot(self, snapshot, *, terminal: bool) -> bool:
-        # Commit reads only keys present in the authoritative Turn. These
-        # borrowed views remain pinned across storage/CAS retries and cancel.
         by_round, sources = snapshot.translations, snapshot.originals
         if not by_round:
             return False
         from lib.translate.commit import commit_translation_to_turn
         from lib.turn_lifecycle import LifecycleConflict
-
         try:
             commit_translation_to_turn(
-                self.conversation_id,
-                self.turn_id,
-                None,
-                "",
-                user_id=self.user_id,
-                segment_translations=by_round,
-                segment_sources=sources,
+                self.conversation_id, self.turn_id, None, '', user_id=self.user_id,
+                segment_translations=by_round, segment_sources=sources,
             )
         except Exception as exc:
             if terminal:
                 raise
             if isinstance(exc, LifecycleConflict) and exc.code == 'turn_in_progress':
-                logger.debug('[IncTranslate] task=%s cache awaits Turn settlement',
-                             task_log_tag(self.task_id))
+                logger.debug('[IncTranslate] task=%s cache awaits Turn settlement', task_log_tag(self.task_id))
             else:
-                logger.warning('[IncTranslate] task=%s idle stamp deferred: %s',
-                               task_log_tag(self.task_id), exc)
+                logger.warning('[IncTranslate] task=%s idle stamp deferred: %s', task_log_tag(self.task_id), exc)
             return False
         if terminal:
             with self._lock:
                 self._cache.clear()
-            self._push({
-                "type": "done",
-                "status": "done",
-            })
+            self._push({'type': 'done', 'status': 'done'})
         return True
 
     def _push_segment_progress(self, key: int | str, partial: str) -> None:
-        partial = str(partial or '')
-        if not partial.strip():
-            return
-        # The receiver owns a per-block ephemeral index. Do not clone/re-send
-        # completed history for every provider chunk or closed segment.
-        # Each partial is cumulative, so a socket that is behind skips to the
-        # block's newest value; the final translation is the last value.
-        self._push({
-            'type': 'running', 'status': 'running', 'statusKind': 'in_progress',
-            'partialByRound': {str(key): partial},
-        }, latest_value_key=str(key))
+        res = _call('translate_incremental_push_payload', {'segment_progress': True, 'key_str': str(key), 'partial': str(partial or '')})
+        if res['emit']:
+            self._push(res['payload'], latest_value_key=res['latest_value_key'])
 
-    def _push(self, payload: dict[str, Any], *,
-              latest_value_key: str | None = None) -> None:
+    def _push(self, payload: dict[str, Any], *, latest_value_key: str | None = None) -> None:
         if self._cancel_event.is_set():
             return
         try:
             from lib.agent_core.push import push_event
-
-            push_event("translate", self.task_id, {
-                **payload,
-                "convId": self.conversation_id,
-                "turnId": self.turn_id,
-                "msgId": self.message_id,
-                "field": "translatedContent",
-            }, user_id=self.user_id, latest_value_key=latest_value_key)
+            envelope = _call('translate_incremental_push_payload', {
+                'payload': payload, 'conversation_id': self.conversation_id, 'turn_id': self.turn_id, 'message_id': self.message_id,
+            })
+            push_event('translate', self.task_id, envelope, user_id=self.user_id, latest_value_key=latest_value_key)
         except Exception as exc:
-            logger.debug(
-                "[IncTranslate] task=%s push failed: %s",
-                task_log_tag(self.task_id), exc,
-            )
+            logger.debug('[IncTranslate] task=%s push failed: %s', task_log_tag(self.task_id), exc)
 
 
 def _submit_keyed(task, key: int | str, text) -> bool:
-    """Shared registry/queue path for narration rounds and reasoning blocks."""
     try:
         if not text or not str(text).strip() or not _enabled_for(task):
             return False
-        terminal_reasoning = key == 'thinking:terminal'
         preview_state = _task_preview_state(task)
-        if not terminal_reasoning and _preview_paused(
-                preview_state, segment_kind(key)):
-            # The block keeps its claim on a preview: it re-enters the queue
-            # behind the first accepted submission after its kind's pause.
+        if key != 'thinking:terminal' and _preview_paused(preview_state, segment_kind(key)):
             _defer_preview(preview_state, key, str(text))
             return False
-        task_id = str(task["id"])
+        task_id = str(task['id'])
         while True:
             created = False
             with _accumulators_lock:
                 if _shutdown_started or task.get('_incremental_translate_terminal_requested'):
                     return False
-                accumulator = _accumulators.get(task_id)
-                if accumulator is None:
-                    accumulator = _Accumulator(task)
-                    _accumulators[task_id] = accumulator
+                acc = _accumulators.get(task_id)
+                if acc is None:
+                    acc = _accumulators[task_id] = _Accumulator(task)
                     task['_incremental_translate_active'] = True
                     created = True
             try:
-                accepted = accumulator.submit(key, str(text))
-                if not accepted:
-                    if getattr(accumulator, '_queue', None) is not None and accumulator._queue.retired_for_idle():
-                        with _accumulators_lock:
-                            if _accumulators.get(task_id) is accumulator:
-                                _accumulators.pop(task_id, None)
+                if not acc.submit(key, str(text)):
+                    if getattr(acc, '_queue', None) is not None and acc._queue.retired_for_idle():
+                        _pop_if_same(task_id, acc)
                         continue
                     if created:
-                        accumulator._queue.close()
-                        with _accumulators_lock:
-                            if _accumulators.get(task_id) is accumulator:
-                                _accumulators.pop(task_id, None)
+                        acc._queue.close()
+                        _pop_if_same(task_id, acc)
                     return False
                 with _accumulators_lock:
-                    thread = getattr(accumulator, '_thread', None)
+                    thread = getattr(acc, '_thread', None)
                     if (created and thread is None) or (thread is not None and thread.ident is None):
-                        accumulator.start()
+                        acc.start()
                 return True
             except Exception:
-                queue_owner = getattr(accumulator, '_queue', None)
+                q = getattr(acc, '_queue', None)
                 with _accumulators_lock:
-                    thread = getattr(accumulator, '_thread', None)
-                    cancelled = getattr(accumulator, '_cancel_event', None)
-                    keep_owner = thread is not None and not (cancelled and cancelled.is_set())
-                    if keep_owner and thread.ident is None:
-                        if queue_owner is not None and queue_owner.snapshot()['depth'] and not _shutdown_started:
+                    thread, cancelled = getattr(acc, '_thread', None), getattr(acc, '_cancel_event', None)
+                    keep = thread is not None and not (cancelled and cancelled.is_set())
+                    if keep and thread.ident is None:
+                        if q is not None and q.snapshot()['depth'] and not _shutdown_started:
                             try:
-                                accumulator.start()
-                            except Exception as diagnostic_error:
-                                logger.debug('_submit_keyed failure handled: %s', type(diagnostic_error).__name__)
-                                keep_owner = False
+                                acc.start()
+                            except Exception as err:
+                                logger.debug('_submit_keyed failure handled: %s', type(err).__name__)
+                                keep = False
                         else:
-                            keep_owner = False
-                    if not keep_owner:
-                        if queue_owner is not None:
-                            queue_owner.close()
-                        if _accumulators.get(task_id) is accumulator:
+                            keep = False
+                    if not keep:
+                        if q is not None:
+                            q.close()
+                        if _accumulators.get(task_id) is acc:
                             _accumulators.pop(task_id, None)
                         task.pop('_incremental_translate_active', None)
                 raise
     except Exception as exc:
-        logger.warning("[IncTranslate] submit failed: %s", exc)
+        logger.warning('[IncTranslate] submit failed: %s', exc)
         return False
 
 
 def submit_round_segment(task, round_num, text) -> bool:
-    """Queue one closed narration round; return whether translation owns it."""
     try:
-        normalized_round = int(round_num)
+        return _submit_keyed(task, _model_batch_segment_key(task, 'text', int(round_num)), text)
     except (TypeError, ValueError):
         return False
-    key = _model_batch_segment_key(task, 'text', normalized_round)
-    return _submit_keyed(task, key, text)
 
 
 def submit_thinking_segment(task, block_id, text) -> bool:
-    """Queue one closed reasoning block, keyed by its segment blockId.
-
-    Reasoning shares its llmRound with the round's narration prose, so it is
-    keyed by the collision-free segment blockId — the same key
-    ``commit._stamp_segment_translations`` resolves when pinning. Oversize
-    reasoning defers to the retro/on-open path: stamping is enrich-only, so
-    pinning a truncated translation would freeze it permanently.
-    """
-    key = str(block_id or '').strip()
-    if not key:
+    parsed = _call('translate_incremental_parse_thinking_key', {'block_id': str(block_id or '')})
+    if not parsed['valid']:
         return False
-    # Compatibility call sites historically passed ``thinking:llm-N``. Scope
-    # that key at admission so it matches modern final segment assembly.
-    if key.startswith('thinking:llm-'):
-        try:
-            round_number = int(key.removeprefix('thinking:llm-'))
-        except ValueError:
-            pass
-        else:
-            key = _model_batch_segment_key(task, 'thinking', round_number)
+    key = _model_batch_segment_key(task, 'thinking', parsed['round_number']) if parsed['needs_batch_key'] else parsed['key']
     return _submit_keyed(task, key, text)
 
 
 def _stamp_retired_cache(task) -> bool:
-    """Own synchronous cache persistence until shutdown has joined it."""
-    thread_id = threading.get_ident()
+    tid = threading.get_ident()
     with _accumulators_lock:
         if _shutdown_started:
             return False
-        _retired_stamps[thread_id] = _retired_stamps.get(thread_id, 0) + 1
+        _retired_stamps[tid] = _retired_stamps.get(tid, 0) + 1
     try:
         return _stamp_retired_cache_owned(task)
     finally:
         with _shutdown_condition:
-            remaining = _retired_stamps[thread_id] - 1
-            if remaining:
-                _retired_stamps[thread_id] = remaining
+            rem = _retired_stamps[tid] - 1
+            if rem:
+                _retired_stamps[tid] = rem
             else:
-                del _retired_stamps[thread_id]
+                del _retired_stamps[tid]
             _shutdown_condition.notify_all()
 
 
 def _stamp_retired_cache_owned(task) -> bool:
-    """Consume completed cache after a worker retired, without provider work."""
     if not _task_preview_state(task).get('translations'):
         _clear_task_preview_state(task)
         return False
@@ -814,68 +518,47 @@ def _stamp_retired_cache_owned(task) -> bool:
     return committed
 
 
-def finalize_incremental(task, content, **_ignored) -> bool:
-    """Stamp completed segment overlays after the Turn projection settles."""
-    task_id = str((task or {}).get("id") or "")
+def _finalize_with(task, method_name: str, *args: Any) -> bool:
+    task_id = str((task or {}).get('id') or '')
     with _accumulators_lock:
         if isinstance(task, dict):
             task['_incremental_translate_terminal_requested'] = True
-        accumulator = _accumulators.get(task_id)
-    if accumulator is None:
-        return _stamp_retired_cache(task)
-    accepted = accumulator.finalize(str(content or ""))
-    if accepted:
+        acc = _accumulators.get(task_id)
+    if acc is not None and getattr(acc, method_name)(*args):
         _clear_task_preview_state(task)
         return True
     return _stamp_retired_cache(task)
+
+
+def finalize_incremental(task, content, **_ignored) -> bool:
+    return _finalize_with(task, 'finalize', str(content or ''))
 
 
 def finalize_incremental_stamp_only(task, **_ignored) -> bool:
-    """Persist cached narration/reasoning independently of the deliverable."""
-    task_id = str((task or {}).get("id") or "")
-    with _accumulators_lock:
-        if isinstance(task, dict):
-            task['_incremental_translate_terminal_requested'] = True
-        accumulator = _accumulators.get(task_id)
-    if accumulator is None:
-        return _stamp_retired_cache(task)
-    accepted = accumulator.stamp_only()
-    if accepted:
-        _clear_task_preview_state(task)
-        return True
-    return _stamp_retired_cache(task)
+    return _finalize_with(task, 'stamp_only')
 
 
 def cancel_incremental(task) -> bool:
-    """Release an accumulator when its turn cannot reach translation finalize."""
-    task_id = str((task or {}).get("id") or "")
+    task_id = str((task or {}).get('id') or '')
     with _accumulators_lock:
         if isinstance(task, dict):
             task['_incremental_translate_terminal_requested'] = True
-        accumulator = _accumulators.get(task_id)
-    accepted = accumulator.cancel() if accumulator is not None else False
+        acc = _accumulators.get(task_id)
+    accepted = acc.cancel() if acc is not None else False
     _clear_task_preview_state(task, cancelled=True)
     return accepted
 
 
 def shutdown_incremental_translations() -> None:
-    """Withdraw new work, cancel live owners and physically join every worker.
-
-    Weak thread handles cover the gap between accumulator deregistration and
-    actual thread exit without retaining task/cache payloads after retirement.
-    Synchronous retired-cache handoffs carry per-thread invocation counts and
-    drain alongside workers. Dependencies remain available until this returns.
-    A callback cannot close its own owner; repeated external close joins the same work.
-    """
     global _shutdown_started
     with _accumulators_lock:
         threads = tuple(_worker_threads)
         if threading.current_thread() in threads or threading.get_ident() in _retired_stamps:
             raise RuntimeError('incremental translation callback cannot join its own owner')
         _shutdown_started = True
-        accumulators = tuple(_accumulators.values())
-    for accumulator in accumulators:
-        accumulator.cancel()
+        accs = tuple(_accumulators.values())
+    for acc in accs:
+        acc.cancel()
     for thread in threads:
         thread.join()
     with _shutdown_condition:
@@ -884,31 +567,18 @@ def shutdown_incremental_translations() -> None:
             _worker_threads.discard(thread)
 
 
-def preview_translations_for_conversation(
-    conversation_id: str, *, user_id: int,
-) -> list[dict[str, Any]]:
-    """Return completed previews of the owner's live turns in one conversation.
-
-    Previews are push-only while their Turn runs and each block's final
-    preview is published once, so a browser that reloads, reconnects or
-    missed frames re-reads this task-local cache. The result is presentation
-    data: it reads no Turn and stamps nothing.
-    """
+def preview_translations_for_conversation(conversation_id: str, *, user_id: int) -> list[dict[str, Any]]:
     from lib.tasks_pkg.manager.runtime import chat_task_runtime
-
-    previews = []
-    for task in chat_task_runtime.snapshot_owned(user_id=user_id):
-        if (str(task.get('convId') or '') != conversation_id
-                or task.get('status') not in ('pending', 'running')
-                or task.get('aborted') or not task.get('_turnId')):
-            continue
-        translations = _completed_preview_translations(task)
-        if translations:
-            previews.append({
-                'turnId': str(task['_turnId']),
-                'partialByRound': translations,
-            })
-    return previews
+    candidates = [
+        {
+            'convId': str(t.get('convId') or ''), 'status': t.get('status'),
+            'aborted': bool(t.get('aborted')), 'turnId': str(t.get('_turnId') or ''),
+            'translations': _completed_preview_translations(t),
+        }
+        for t in chat_task_runtime.snapshot_owned(user_id=user_id)
+        if str(t.get('convId') or '') == conversation_id
+    ]
+    return _call('translate_incremental_rehydrate_filter', {'conversation_id': conversation_id, 'tasks': candidates})
 
 
 def _completed_preview_translations(task: dict[str, Any]) -> dict[str, str]:
@@ -924,11 +594,6 @@ def _completed_preview_translations(task: dict[str, Any]) -> dict[str, str]:
 
 
 __all__ = [
-    "preview_translations_for_conversation",
-    "submit_round_segment",
-    "submit_thinking_segment",
-    "finalize_incremental",
-    "finalize_incremental_stamp_only",
-    "cancel_incremental",
-    "shutdown_incremental_translations",
+    'preview_translations_for_conversation', 'submit_round_segment', 'submit_thinking_segment',
+    'finalize_incremental', 'finalize_incremental_stamp_only', 'cancel_incremental', 'shutdown_incremental_translations',
 ]

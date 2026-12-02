@@ -166,3 +166,23 @@ def test_existing_freshness_and_engine_policy_is_preserved_on_failover(monkeypat
         searxng.search_searxng(QUERY, freshness="month")
     assert all(call[1]["params"]["time_range"] == "month" for call in calls)
     assert all(call[1]["params"]["engines"] == "google,brave" for call in calls)
+
+
+def test_managed_transport_omits_explicit_proxies_and_preferred_gets_full_timeout(monkeypatch):
+    calls = use_responses(monkeypatch, [Response({"results": [GOOD]})])
+    with bind_call_config(SearchConfig(
+            searxng_url="http://127.0.0.1:8888",
+            searxng_instances=[],
+            proxy_url="http://127.0.0.1:17890",
+            requests_transport=object(),
+            search_deadline_secs=15.0)):
+        rows = searxng.search_searxng(QUERY)
+    assert rows and rows[0]["url"] == GOOD["url"]
+    assert "proxies" not in calls[0][1]
+    assert calls[0][1]["timeout"] > 2.0
+
+
+def test_root_redirect_classified_as_limiter_redirect(monkeypatch):
+    use_responses(monkeypatch, [Response(status=302, headers={"Location": "/"})])
+    with pytest.raises(requests.RequestException, match="limiter_redirect"):
+        search(instances=("https://first.invalid",))

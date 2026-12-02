@@ -44,281 +44,99 @@ the storyboard for it.
 
 from __future__ import annotations
 
-import re
-
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 
 logger = get_logger(__name__)
 
 __all__ = ['build_abstract_scenes', 'slice_abstract_beats',
            'start_video_abstract']
 
-#: Roughly 250 chars/min narration pace (podcast chain's estimate scale).
 _CHARS_PER_SECOND = 4.2
 _MIN_SCENE_S = 3.0
-#: Ceiling for a single beat. A scene is never PARKED here — reaching it means
-#: the beat must be split (the budget gate treats saturation as an error).
 _MAX_SCENE_S = 15.0
 _DEFAULT_MAX_SCENES = 8
-
-#: Spoken chars that fit one beat without saturating it. Leaves a margin below
-#: the ceiling so rounding can never land a scene exactly on it.
 _BEAT_CHAR_BUDGET = int((_MAX_SCENE_S - 1.0) * _CHARS_PER_SECOND)
-
-#: How far a beat may exceed the budget before it is SPLIT rather than absorbed.
-#: Splitting costs the authored caption and art direction of the tail piece, so
-#: a modest overrun is better absorbed. The factor is bounded by the ceiling:
-#: ``_BEAT_CHAR_BUDGET * 1.15 / _CHARS_PER_SECOND`` ≈ 15.3s would exceed 15.0s,
-#: so it is capped at whatever still lands strictly under ``_MAX_SCENE_S``.
 _OVERRUN_TOLERANCE = min(
     1.15, (_MAX_SCENE_S - 0.5) * _CHARS_PER_SECOND / _BEAT_CHAR_BUDGET)
-
-_MD_NOISE_RE = re.compile(
-    r'^\s{0,3}#{1,6}\s*|^\s{0,3}[-*+]\s+|^\s{0,3}>\s?|\*\*|__|`{1,3}|'
-    r'\[([^\]]+)\]\([^)]*\)|<[^>]+>',
-    re.M)
-
-_SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？!?…])\s*|(?<=[.!?])\s+')
+_CAPTION_MAX_SHARE = 0.75
 
 
 def _clean_markdown(text: str) -> str:
     """Strip markdown structure, keeping readable prose."""
-    text = _MD_NOISE_RE.sub(lambda m: m.group(1) or ' ', text)
-    lines = [ln.strip() for ln in text.split('\n')]
-    return '\n'.join(ln for ln in lines if ln)
+    return _rust_call('video_clean_markdown', {'text': text or ''})
 
 
 def _sentences(text: str) -> list[str]:
-    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(text or '') if s.strip()]
-
-
-#: Characters we may break a hard-split on, preferred over a mid-token cut.
-#: CJK text has no spaces, so punctuation and ASCII whitespace are the only
-#: honest boundaries available without a tokenizer.
-_BREAK_CHARS = ' \t，,、；;：:）)】」』—–/·'
+    return _rust_call('video_sentences', {'text': text or ''})
 
 
 def _hard_split(sent: str, budget: int) -> tuple[str, str]:
-    """Cut ``sent`` at or before ``budget``, preferring a token boundary.
-
-    Falls back to an exact cut only when no boundary exists in the last third
-    of the window — cutting 'Discriminative' into 'Di' + 'scriminative' is how
-    a caption turns into noise, so we look for somewhere legitimate first.
-    """
-    window = sent[:budget]
-    floor = max(1, int(budget * 0.6))
-    best = -1
-    for ch in _BREAK_CHARS:
-        idx = window.rfind(ch)
-        if idx >= floor:
-            best = max(best, idx)
-    if best < 0:
-        return window.rstrip(), sent[budget:].lstrip()
-    # +1 so the boundary char stays with the head when it is punctuation.
-    cut = best if window[best] in ' \t' else best + 1
-    return sent[:cut].rstrip(), sent[cut:].lstrip()
+    """Cut ``sent`` at or before ``budget``, preferring a token boundary."""
+    head, rest = _rust_call(
+        'video_hard_split',
+        {'sent': sent, 'budget': int(budget)},
+    )
+    return head, rest
 
 
 def _split_to_budget(spoken: str, budget: int) -> list[str]:
-    """Split one over-long beat into pieces that each fit ``budget`` chars.
-
-    Prefers sentence boundaries; a single sentence longer than the budget is
-    broken at a token boundary (never mid-word), because leaving it whole is
-    what the clamp used to do.
-    """
-    if len(spoken) <= budget:
-        return [spoken]
-    pieces: list[str] = []
-    cur = ''
-    for sent in _sentences(spoken) or [spoken]:
-        while len(sent) > budget:
-            head, sent = _hard_split(sent, budget)
-            if not head:
-                break
-            if cur:
-                pieces.append(cur)
-                cur = ''
-            pieces.append(head)
-        if not sent:
-            continue
-        if not cur:
-            cur = sent
-        elif len(cur) + 1 + len(sent) <= budget:
-            cur = f'{cur} {sent}'
-        else:
-            pieces.append(cur)
-            cur = sent
-    if cur:
-        pieces.append(cur)
-    return pieces or [spoken[:budget]]
-
-
-#: Clause separators used to break a beat into candidate caption units.
-_CLAUSE_SPLIT_RE = re.compile(r'[。！？!?…；;，,、:：\n]+')
+    """Split one over-long beat into pieces that each fit ``budget`` chars."""
+    return _rust_call(
+        'video_split_to_budget',
+        {'spoken': spoken, 'budget': int(budget)},
+    )
 
 
 def _salient_terms(text: str) -> dict:
-    """Character-bigram frequencies over the WHOLE document.
-
-    A deliberately simple, deterministic salience signal: CJK has no spaces,
-    so word frequency needs a tokenizer, but character bigrams approximate
-    term frequency well enough to rank clauses. Computed over the whole report
-    (not the beat) so a clause is scored by how central it is to the PAPER.
-    """
-    clean = re.sub(r'[\s\W_]+', '', text or '')
-    freq: dict = {}
-    for i in range(len(clean) - 1):
-        bg = clean[i:i + 2]
-        freq[bg] = freq.get(bg, 0) + 1
-    return freq
-
-
-#: A caption must be a real condensation of its beat, not a near-copy.
-_CAPTION_MAX_SHARE = 0.75
+    """Character-bigram frequencies over the WHOLE document."""
+    return _rust_call('video_salient_terms', {'text': text or ''})
 
 
 def _split_balanced(spoken: str, budget: int) -> list[str]:
-    """Split an over-long beat into NEARLY EQUAL pieces, never a runt tail.
-
-    ``_split_to_budget`` fills each piece to the budget, so a 67-char beat at
-    a 58-char budget yields 58 + 9 — and a 9-char scene is floored to
-    ``_MIN_SCENE_S``, i.e. three seconds of screen time carrying nothing.
-    Choosing the piece COUNT first and dividing evenly keeps every piece
-    substantial (67 -> 34 + 33).
-    """
-    if len(spoken) <= budget:
-        return [spoken]
-    import math
-    n = math.ceil(len(spoken) / budget)
-    target = math.ceil(len(spoken) / n)
-    pieces: list[str] = []
-    rest = spoken
-    while rest and len(pieces) < n - 1:
-        head, rest = _hard_split(rest, target)
-        if not head:
-            break
-        pieces.append(head)
-    if rest:
-        pieces.append(rest)
-    return [p for p in pieces if p] or [spoken[:budget]]
+    """Split an over-long beat into NEARLY EQUAL pieces, never a runt tail."""
+    return _rust_call(
+        'video_split_balanced',
+        {'spoken': spoken, 'budget': int(budget)},
+    )
 
 
 def _compress(spoken: str, capacity: int, terms: dict,
               *, index: int = 0, total: int = 0, lang: str = 'zh') -> str:
-    """The on-frame caption for a beat WITHOUT a model to write one.
-
-    **Why this does not extract a clause from the narration.** Measured on a
-    real 16.7k-char report: picking the most salient clause of each beat
-    produced grammatical debris in 6 of 8 scenes — ``qualitative/``,
-    ``prompted 39.7%）——``, ``2026 的 backward inference（small`` — because a
-    clause of running prose is not a headline, and no threshold turns it into
-    one. Tightening the length bounds only changes the SHAPE of the debris.
-
-    So the fallback stops pretending: it emits a **structural label** (beat
-    position) which is short, always grammatical, and honestly signals "no
-    model wrote this". The narration still carries the content, and the
-    real captions come from :func:`_llm_beats`. This is the floor that keeps
-    a model-less host renderable, not the intended output.
-    """
-    if total and index:
-        if lang == 'en':
-            return f'Key point {index} of {total}'
-        return f'要点 {index} / {total}'
-    return ('Key point' if lang == 'en' else '要点')
+    """The on-frame caption for a beat WITHOUT a model to write one."""
+    return _rust_call(
+        'video_compress_caption',
+        {'index': int(index), 'total': int(total), 'lang': lang},
+    )
 
 
 def _timeline(beats: list[dict], *, chars_per_second: float,
               min_scene_s: float, max_scene_s: float) -> list[dict]:
-    """Lay budgeted beats onto a contiguous timeline from 0.0.
-
-    Duration comes from the beat's spoken length. Because every beat was
-    already split to the char budget, no duration can reach ``max_scene_s`` —
-    so there is nothing to clamp. The assertion is the guard: if a beat still
-    over-runs we would rather fail loudly here than ship a clamped scene.
-    """
-    scenes: list[dict] = []
-    cursor = 0.0
-    for i, beat in enumerate(beats, 1):
-        spoken = beat['text']
-        dur = max(min_scene_s, len(spoken) / chars_per_second)
-        if dur >= max_scene_s:
-            raise ValueError(
-                f'beat {i} needs {dur:.1f}s (> {max_scene_s}s ceiling) after '
-                'budgeting — the split step failed to bound it')
-        dur = round(dur, 3)
-        scenes.append({
-            'id': f'scene-{i:03d}',
-            'start': round(cursor, 3),
-            'end': round(cursor + dur, 3),
-            'text': spoken,
-            'on_screen': beat['on_screen'],
-            'visual': beat.get('visual', ''),
-            'assets': beat.get('assets') or [],
-        })
-        cursor = round(cursor + dur, 3)
-    return scenes
+    """Lay budgeted beats onto a contiguous timeline from 0.0."""
+    return _rust_call(
+        'video_timeline',
+        {
+            'beats': sanitize_json(list(beats)),
+            'chars_per_second': float(chars_per_second),
+            'min_scene_s': float(min_scene_s),
+            'max_scene_s': float(max_scene_s),
+        },
+    )
 
 
 def slice_abstract_beats(source_text: str, *,
                          max_scenes: int = _DEFAULT_MAX_SCENES,
                          capacity: int = 0,
                          lang: str = 'zh') -> list[dict]:
-    """Zero-LLM fallback: one extractive beat per document SEGMENT.
-
-    Returns beat dicts (``text`` / ``on_screen`` / ``visual``), NOT scenes —
-    :func:`_timeline` turns them into a storyboard.
-
-    **Why segments and not the leading paragraphs.** A ``max_scenes``-beat film
-    can hold only ``max_scenes * _BEAT_CHAR_BUDGET`` spoken chars — 464 at the
-    defaults, against a ~16.7k-char report. Reading from the top until the
-    budget runs out therefore ships the first ~3% of the paper and silently
-    discards the rest, so the abstract never reaches the results or the
-    limitations. Instead the report is split into ``max_scenes`` equal
-    segments and each contributes its most salient sentence: the film samples
-    the WHOLE document (structure preserved, since segments stay in order)
-    rather than truncating it. Fidelity per beat is lower than an LLM rewrite
-    — that is the honest cost of having no model, and why this is the fallback.
-    """
-    from lib.motion_video._template import CAPTION_FONT_PX, on_screen_capacity
-
-    capacity = capacity or on_screen_capacity(font_px=CAPTION_FONT_PX)
-    clean = _clean_markdown(source_text or '')
-    sents = _sentences(clean)
-    if not sents:
-        return []
-
-    terms = _salient_terms(clean)
-    max_scenes = max(1, int(max_scenes))
-    # Contiguous segments covering every sentence; the last absorbs the
-    # remainder so no tail is dropped by integer division.
-    per = max(1, len(sents) // max_scenes)
-    segments: list[list[str]] = []
-    for i in range(max_scenes):
-        lo = i * per
-        if lo >= len(sents):
-            break
-        hi = len(sents) if i == max_scenes - 1 else min(len(sents), lo + per)
-        segments.append(sents[lo:hi])
-
-    def salience(sent: str) -> float:
-        body = re.sub(r'[\s\W_]+', '', sent)
-        if len(body) < 2:
-            return 0.0
-        total = sum(terms.get(body[i:i + 2], 0) for i in range(len(body) - 1))
-        return total / (len(body) - 1)
-
-    beats: list[dict] = []
-    for seg in segments:
-        if not seg:
-            continue
-        lead = max(seg, key=salience)
-        spoken = _split_to_budget(lead, _BEAT_CHAR_BUDGET)[0]
-        beats.append({'text': spoken, 'on_screen': '', 'visual': ''})
-    total = len(beats)
-    for i, beat in enumerate(beats, 1):
-        beat['on_screen'] = _compress(beat['text'], capacity, terms,
-                                      index=i, total=total, lang=lang)
-    return beats
+    """Zero-LLM fallback: one extractive beat per document SEGMENT."""
+    return _rust_call(
+        'slice_abstract_beats',
+        {
+            'source_text': source_text or '',
+            'max_scenes': max(1, int(max_scenes)),
+            'lang': lang,
+        },
+    )
 
 
 def _llm_beats(source_text: str, *, lang: str, max_scenes: int,
@@ -367,10 +185,7 @@ def build_abstract_scenes(source_text: str, *,
     """
     from lib.motion_video._template import CAPTION_FONT_PX, on_screen_capacity
 
-    # Budgeted at the CAPTION size, not the 46px floor: a caption that only
-    # fits at the floor is a paragraph on a title card.
     capacity = on_screen_capacity(font_px=CAPTION_FONT_PX)
-    terms = _salient_terms(_clean_markdown(source_text or ''))
     beats: list[dict] = []
     if use_llm:
         beats = _llm_beats(source_text, lang=lang, max_scenes=max_scenes,
@@ -381,48 +196,20 @@ def build_abstract_scenes(source_text: str, *,
     if not beats:
         return []
 
-    # Enforce the budget on WHATEVER produced the beats — the LLM is asked for
-    # bounded output but never trusted to have obeyed.
-    #
-    # Splitting is a LAST resort, not the normal path: a beat cut in two leaves
-    # the second half with no authored caption (it would fall back to a
-    # positional placeholder) and duplicates the first half's art direction.
-    # Measured on a real run, splitting at exactly the budget degraded 3 of 8
-    # scenes that way. A modest overrun is therefore ABSORBED — the beat keeps
-    # its authored caption and simply occupies a slightly longer slot, which is
-    # still bounded well under the saturation ceiling.
-    absorb = int(_BEAT_CHAR_BUDGET * _OVERRUN_TOLERANCE)
-    bounded: list[dict] = []
-    for beat in beats:
-        spoken = str(beat.get('text') or '').strip()
-        if not spoken:
-            continue
-        caption = str(beat.get('on_screen') or '').strip()
-        visual = str(beat.get('visual') or '').strip()
-        assets = beat.get('assets') or []
-        pieces = ([spoken] if len(spoken) <= absorb
-                  else _split_balanced(spoken, _BEAT_CHAR_BUDGET))
-        # A split beat is ONE beat continuing across two scenes, so its
-        # authored caption and art direction apply to every piece. Blanking
-        # them for the tail (an earlier attempt) produced placeholder captions
-        # on 3 of 8 scenes in a real run — the split is our doing, not a
-        # change of subject.
-        usable = (caption and len(caption) <= capacity
-                  and caption not in pieces)
-        for piece in pieces:
-            cap = caption if usable else _compress(
-                piece, capacity, terms, index=len(bounded) + 1,
-                total=max_scenes, lang=lang)
-            bounded.append({'text': piece, 'on_screen': cap,
-                            'visual': visual, 'assets': assets})
-        if len(bounded) >= max_scenes:
-            break
-    bounded = bounded[:max_scenes]
-    if not bounded:
+    scenes = _rust_call(
+        'bound_and_timeline_abstract_beats',
+        {
+            'beats': sanitize_json(beats),
+            'max_scenes': int(max_scenes),
+            'capacity': int(capacity),
+            'chars_per_second': float(chars_per_second),
+            'min_scene_s': float(min_scene_s),
+            'max_scene_s': float(max_scene_s),
+            'lang': lang,
+        },
+    )
+    if not scenes:
         return []
-
-    scenes = _timeline(bounded, chars_per_second=chars_per_second,
-                       min_scene_s=min_scene_s, max_scene_s=max_scene_s)
     logger.info('[Paper:Video] abstract scenes: %d beat(s), %.1fs total '
                 '(source=%s)', len(scenes), scenes[-1]['end'] if scenes else 0,
                 'llm' if use_llm and beats else 'sliced')

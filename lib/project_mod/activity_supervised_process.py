@@ -26,7 +26,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
 
 from lib.log import get_logger
 
@@ -52,25 +51,10 @@ class ProcessRetirementUnproven(RuntimeError):
 
 
 def _procfs_activity(pid: int) -> tuple:
+    from lib.project_mod import _rust_bridge
     from lib.project_mod.process_group import descendant_pids
-    sample = []
-    for member in (pid, *descendant_pids(pid)):
-        try:
-            with os.scandir(f'/proc/{member}/task') as entries:
-                threads = sorted(entry.name for entry in entries if entry.name.isdecimal())
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # The member exited between discovery and observation.
-        for thread in threads:
-            task = Path(f'/proc/{member}/task/{thread}')
-            try:
-                # minflt, cminflt, majflt, cmajflt, utime, stime
-                counters = (task / 'stat').read_bytes().rsplit(b')', 1)[-1].split()[7:13]
-                switches = [line for line in (task / 'status').read_bytes().splitlines()
-                            if b'ctxt_switches' in line]
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # The thread exited between discovery and observation.
-            sample.append((member, thread, *counters, *switches))
-    return tuple(sample)
+    rows = _rust_bridge.call('asp_procfs_activity', {'pids': [int(pid), *[int(p) for p in descendant_pids(pid)]]})
+    return tuple(tuple(row) for row in rows)
 
 
 def _portable_activity(pid: int) -> tuple:

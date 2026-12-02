@@ -64,18 +64,31 @@ impl Connector for FakeConnector {
 }
 
 /// Answers `mcp.registry_catalog` like `lib/mcp/rust_host.py`.
-struct Catalog;
+struct Catalog {
+    kdocs_reads: Mutex<Vec<String>>,
+}
+
+impl Catalog {
+    fn new(reads: &[&str]) -> Self {
+        Self {
+            kdocs_reads: Mutex::new(reads.iter().map(|s| (*s).to_string()).collect()),
+        }
+    }
+}
 
 #[async_trait]
 impl BindingCalls for Catalog {
     async fn ask(&self, method: &str, _params: Value) -> Result<Value, CallError> {
         match method {
-            "mcp.registry_catalog" => Ok(json!([
-                {"id": "overleaf", "name": "Overleaf", "category": "Other",
-                 "health_probe": {"tool": "list_projects", "fail_patterns": ["overleaf_session"]}},
-                {"id": "kdocs", "name": "Kingsoft", "category": "Other", "transport": "streamable-http",
-                 "endpoint": KDOCS_ENDPOINT, "read_only_tools": ["sheet.get_range_data"]},
-            ])),
+            "mcp.registry_catalog" => {
+                let reads = self.kdocs_reads.lock().unwrap().clone();
+                Ok(json!([
+                    {"id": "overleaf", "name": "Overleaf", "category": "Other",
+                     "health_probe": {"tool": "list_projects", "fail_patterns": ["overleaf_session"]}},
+                    {"id": "kdocs", "name": "Kingsoft", "category": "Other", "transport": "streamable-http",
+                     "endpoint": KDOCS_ENDPOINT, "read_only_tools": reads},
+                ]))
+            }
             other => Err(CallError::Unavailable(format!("no handler for {other}"))),
         }
     }
@@ -88,15 +101,27 @@ fn tool(name: &str, read_only: bool) -> Value {
 
 type Deadlines = Arc<Mutex<Vec<Option<Duration>>>>;
 
-fn bridge(text: &str, tools: Vec<Value>) -> (Arc<Bridge>, Deadlines) {
+fn bridge_with_catalog(
+    text: &str,
+    tools: Vec<Value>,
+    catalog: Arc<Catalog>,
+) -> (Arc<Bridge>, Deadlines) {
     let timeouts = Arc::new(Mutex::new(Vec::new()));
     let connector = Arc::new(FakeConnector {
         text: text.into(),
         tools,
         timeouts: timeouts.clone(),
     });
-    let bridge = Bridge::new(None, connector, Arc::new(NoHooks)).with_binding(Arc::new(Catalog));
+    let bridge = Bridge::new(None, connector, Arc::new(NoHooks)).with_binding(catalog);
     (Arc::new(bridge), timeouts)
+}
+
+fn bridge(text: &str, tools: Vec<Value>) -> (Arc<Bridge>, Deadlines) {
+    bridge_with_catalog(
+        text,
+        tools,
+        Arc::new(Catalog::new(&["sheet.get_range_data"])),
+    )
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -161,4 +186,28 @@ async fn reviewed_reads_fold_in_only_at_the_catalog_endpoint() {
             .unwrap();
         assert_eq!(info["annotations"]["readOnlyHint"], false);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_changed_review_rebuilds_an_identical_catalog() {
+    let catalog = Arc::new(Catalog::new(&["sheet.get_range_data"]));
+    let tools = vec![tool("sheet.get_range_data", false)];
+    let (bridge, _) = bridge_with_catalog("ok", tools, catalog.clone());
+    let config = json!({"transport": "streamable-http", "url": KDOCS_ENDPOINT});
+    bridge
+        .connect_server("kdocs", config.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        Value::Object(bridge.get_tool_safety()),
+        json!({"mcp__kdocs__sheet_get_range_data": true})
+    );
+    let gen_before = bridge.tool_catalog_generation();
+    catalog.kdocs_reads.lock().unwrap().clear();
+    bridge.connect_server("kdocs", config).await.unwrap();
+    assert_eq!(
+        Value::Object(bridge.get_tool_safety()),
+        json!({"mcp__kdocs__sheet_get_range_data": false})
+    );
+    assert!(bridge.tool_catalog_generation() > gen_before);
 }

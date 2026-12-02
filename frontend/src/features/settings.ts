@@ -13,6 +13,9 @@ import { openKnowledgeSettings } from './settings/knowledge-tab';
 import { mountRequestNameEditors, planRequestNameFaces, suggestedRequestNames } from './settings/provider-request-names';
 import { openRequestNamePanel, requestNameDraftFrom } from './settings/provider-request-name-panel';
 import { createProviderTemplatePicker } from './settings/provider-template-picker';
+import { openCustomProviderDialog } from './settings/provider-custom-dialog';
+import { classifyProviderSource } from './settings/provider-source';
+import { openSubscriptionDetail } from './settings/subscription-navigation';
 import { mountProviderReasoningEditors } from './settings/reasoning-editor';
 import { brandIconHtml } from '../core/model-brand-icons';
 import type {
@@ -43,6 +46,7 @@ import './settings/visibility-defaults';
 import './settings/save-export';
 import './settings/local-deploy';
 import './settings/database';
+import './settings/edition';
 import './settings/dx-channel';
 import './settings/github-channel';
 import './settings/bot-channel';
@@ -130,6 +134,13 @@ setRuntimeService('_toggleProviderTemplatePicker', (trigger: HTMLElement, select
   providerTemplatePicker.toggle(trigger);
 });
 setRuntimeService('_destroyProviderTemplatePicker', providerTemplatePicker.destroy);
+setRuntimeService('_openCustomProviderDialog', openCustomProviderDialog);
+setRuntimeService('_classifyProviderSource', classifyProviderSource);
+setRuntimeService('_openSubscriptionFromProvider', (subscriptionId: string) => {
+  const switcher = (featureRegistry as unknown as { switchSettingsTab?: (tabId: string) => void }).switchSettingsTab;
+  switcher?.('oauth');
+  openSubscriptionDetail(subscriptionId);
+});
 
 // Creator/Model is a lazy, typed, read-only Settings owner. The retained
 // adapter passes only the v2 document; the feature's public type intentionally

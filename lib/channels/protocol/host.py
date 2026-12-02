@@ -29,10 +29,12 @@ Responsibility: what the core does at the protocol boundary for one
 Every object crossing the boundary is validated against
 ``contracts/channel_protocol_v1.schema.json`` on the core side, whatever the
 binding. ``InProcessLink`` is the in-process binding (the adapter object is
-called directly); ``lib.channels.protocol.stdio`` is the out-of-process one.
+called directly); ``lib.channels.protocol.stdio.stdio_link`` (and
+``AdapterHost.from_stdio``) is the out-of-process one, backed solely by the
+Rust ``tofu-channel-stdio-link`` binary.
 
-Entry points: ``AdapterHost`` (``open``, ``events``, ``health``, ``tick``,
-``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
+Entry points: ``AdapterHost`` (``from_stdio``, ``open``, ``events``, ``health``,
+``tick``, ``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
 Dependencies: ``contract``, ``codec``, ``catchup``, ``lib.channels.ingress``
 (resolved at call time unless injected), ``ChannelStore``, ``policy`` (robot thread).
 """
@@ -42,9 +44,10 @@ import hashlib
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import ChannelEvent, ChannelMedia, ThreadKey
 from lib.channels.protocol.catchup import CatchUp
 from lib.channels.protocol.codec import (
@@ -128,6 +131,32 @@ class AdapterHost:
         self.catch_up = CatchUp(self)
         link.bind(self)
 
+    @classmethod
+    def from_stdio(
+        cls,
+        owner: int,
+        channel: str,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        store: ChannelStore | None = None,
+        record_status: bool = True,
+        ingest: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> 'AdapterHost':
+        """Build a host over the stdio binding (requires the Rust ``tofu-channel-stdio-link`` binary)."""
+        from lib.channels.protocol.stdio import stdio_link
+        return cls(
+            owner,
+            channel,
+            stdio_link(argv, env=env, cwd=cwd),
+            store=store,
+            record_status=record_status,
+            ingest=ingest,
+            clock=clock,
+        )
+
     # ── lifecycle ────────────────────────────────────────────────────
     def open(self, account: dict[str, Any] | None = None) -> dict[str, Any]:
         """initialize, then start from the persisted checkpoint; returns the adapter's descriptor."""
@@ -174,12 +203,10 @@ class AdapterHost:
     # ── core-to-adapter calls ────────────────────────────────────────
     def supports(self, method: str) -> bool:
         path = _CAPABILITY_PATHS.get(method)
-        if path is None:
-            return True
-        value: Any = self.descriptor or {}
-        for part in path:
-            value = value.get(part) if isinstance(value, dict) else None
-        return bool(value)
+        return bool(_rust('channels.host.supports', {
+            'descriptor': self.descriptor,
+            'capability_path': list(path) if path is not None else None,
+        })['supported'])
 
     def call(self, method: str, params: dict[str, Any]) -> Any:
         spec = METHODS[method]
@@ -290,13 +317,13 @@ class AdapterHost:
     def identity_for(self, thread: ThreadKey) -> str:
         """The outbound identity of a send (the fallback chain starts at bot only in the robot's chat, C6)."""
         identities = (self.descriptor or {}).get('identities') or {}
-        if 'self' not in identities:
-            return 'bot'
-        if 'bot' in identities:
+        is_robot = False
+        if 'self' in identities and 'bot' in identities:
             from lib.channels.policy import robot_thread
-            if robot_thread(self.store.account(self.channel)) == str(thread):
-                return 'bot'
-        return 'self'
+            is_robot = robot_thread(self.store.account(self.channel)) == str(thread)
+        return _rust('channels.host.identity_for', {
+            'descriptor': self.descriptor, 'is_robot_thread': is_robot,
+        })['identity']
 
     def sender(self) -> 'HostSender':
         return HostSender(self)
@@ -328,18 +355,14 @@ class HostSender:
         return legacy_from_receipt(receipt)
 
     def _rate_limit_remaining_ms(self) -> int | None:
-        health = self.host.last_health or {}
-        if health.get('state') != 'rate_limited' or not health.get('resumeAtMs'):
-            return None
-        remaining = int(health['resumeAtMs']) - self.host._now_ms()
-        return remaining if remaining > 0 else None
+        return _rust('channels.host.rate_limit_remaining_ms', {
+            'last_health': self.host.last_health, 'now_ms': self.host._now_ms(),
+        })['remaining_ms']
 
     def _documented_window_ms(self, identity: str) -> int | None:
-        """A rate-limit refusal that names no time waits out the identity's shortest documented window
-        (descriptor rateLimits, platform facts): the first moment a retry can be accepted; a refusal
-        then defers again. Without a documented window the next pass tries again."""
-        limits = (((self.host.descriptor or {}).get('identities') or {}).get(identity) or {}).get('rateLimits') or []
-        return min((int(limit['windowMs']) for limit in limits), default=None)
+        return _rust('channels.host.documented_window_ms', {
+            'descriptor': self.host.descriptor, 'identity': identity,
+        })['window_ms']
 
     def send(self, thread: ThreadKey, text: str, *, marker: str,
              reply_to_external_id: str | None) -> dict[str, Any]:
@@ -371,15 +394,9 @@ class HostSender:
         return self._history(thread, {'fromSeq': str(external_id)})
 
     def max_text_bytes(self, thread: ThreadKey) -> int | None:
-        """The chosen identity's documented text limit (descriptor ``maxTextBytes``): the outbox sends a
-        longer text as chunks, one intent each, reconciled by their markers (P4, P5). A markerless identity
-        on a platform with history (大象's robot) is reconciled by its exact posted texts instead, which only
-        its own send path records per item (C6 ``robotTexts``/``robotPosted``), so its texts are not chunked here."""
-        descriptor = self.host.descriptor or {}
-        identity = (descriptor.get('identities') or {}).get(self.host.identity_for(thread)) or {}
-        if not identity.get('markers') and (descriptor.get('history') or {}).get('read'):
-            return None
-        return identity.get('maxTextBytes')
+        return _rust('channels.host.max_text_bytes', {
+            'descriptor': self.host.descriptor, 'identity': self.host.identity_for(thread),
+        })['max_text_bytes']
 
 
 __all__ = ['AdapterHost', 'AdapterLink', 'HostSender', 'InProcessLink']

@@ -5,7 +5,9 @@ import {
   type CoordinatorProgressActions, type CoordinatorProgressPorts,
 } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText } from './coordinator-progress-summary';
-import type { CoordinatorProgressBoard, CoordinatorProgressTranslation } from '../api/project-coordination.generated';
+import type {
+  CoordinatorProgressBoard, CoordinatorProgressState, CoordinatorProgressTranslation,
+} from '../api/project-coordination.generated';
 vi.mock('../i18n', () => ({ t: (key: string, args?: Record<string, unknown>) => (args ? `${key}:${JSON.stringify(args)}` : key) }));
 const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
 
@@ -57,7 +59,7 @@ it('lists one line per task behind a status glyph: in-progress work first, finis
   // The head is the line a folded card shows: title, state, summary, then the update time.
   expect([...card.querySelector('summary')!.children].map(node => node.className)).toEqual(['coordinator-progress-title',
     'coordinator-progress-tally', 'coordinator-progress-summary', 'coordinator-progress-updated']);
-  // No session, worker, reference, usage or question vocabulary ever reaches the board.
+  // Without linked evidence, no session, worker, reference, usage or question vocabulary reaches the board.
   expect(card.textContent).not.toMatch(/projectCoordination\.(workList|dependencyGraph|report)|coordinatorBudget|coordinatorPlan/);
 });
 
@@ -259,13 +261,20 @@ it('distinguishes exact positive receipts from authored progress without claimin
   const openWorker = vi.fn();
   const current = { ...board, tasks: [{ title: 'Linked', status: 'in_progress' as const },
     { title: 'Manual or older request', status: 'in_progress' as const }] };
+  const phaseLabel = {
+    queued: 'projectCoordination.graph.status.queued', active: 'projectCoordination.graph.status.running',
+    awaiting_review: 'projectCoordination.graph.dependency.waiting_review',
+    awaiting_delivery: 'projectCoordination.graph.dependency.waiting_delivery',
+    delivered: 'projectCoordination.graph.deliveryConfirmed', held: 'projectCoordination.graph.status.blocked',
+    ended: 'projectCoordination.graph.status.ended', unknown: 'projectCoordination.graph.status.unknown',
+  } as const;
   for (const phase of ['queued', 'active', 'awaiting_review', 'awaiting_delivery', 'delivered', 'held', 'ended', 'unknown'] as const) {
     card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B], workEvidence: {
       scope: 'latest_request', coverage: 'unknown', requestId: 'request-b', sourceTurnId: 'owner-turn-b',
       rows: [{ assignmentId: 'assignment-b', conversationId: 'worker-b', taskKeys: [KEY_A], phase }],
     } }, { ...actions(), openWorker });
     const rows = card.el.querySelectorAll('.coordinator-progress-task');
-    expect(rows[0].textContent).toContain('projectCoordination.graph.assignmentCoverage');
+    expect(rows[0].querySelector('.coordinator-progress-workers > summary')?.textContent).toBe(phaseLabel[phase]);
     expect(rows[0].textContent).toContain(JSON.stringify({ requestId: 'request-b', sourceTurnId: 'owner-turn-b',
       assignmentId: 'assignment-b', phase }));
     expect(card.el.querySelector('.coordinator-progress-evidence-scope')?.textContent).toContain('"coverage":"unknown"');
@@ -276,15 +285,15 @@ it('distinguishes exact positive receipts from authored progress without claimin
     expect(card.el.querySelector('.coordinator-progress-evidence-scope > details > code')?.textContent)
       .toContain('"requestId":"request-b"');
     expect(rows[0].getAttribute('data-status')).toBe('in_progress');
-    expect(rows[1].textContent).toContain('projectCoordination.graph.missingConversation');
+    expect(rows[1].textContent).not.toContain('projectCoordination.graph.missingConversation');
     expect(rows[1].querySelector('[data-assignment-id]')).toBeNull();
     expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
   }
-  card.el.querySelector<HTMLButtonElement>('.coordinator-progress-live-receipt button')!.click();
+  card.el.querySelector<HTMLButtonElement>('.coordinator-progress-workers button')!.click();
   expect(openWorker).toHaveBeenCalledWith('worker-b');
   card.invalidateEvidence();
   expect(card.el.querySelector('[data-assignment-id]')).toBeNull();
-  expect(card.el.querySelector('.coordinator-progress-live-receipt')).toBeNull();
+  expect(card.el.querySelector('.coordinator-progress-workers')).toBeNull();
   expect(card.el.querySelector('.coordinator-progress-evidence-scope')?.textContent)
     .toBe('projectCoordination.graph.assignmentsUnavailable');
   card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B] }, actions());
@@ -319,18 +328,20 @@ it('shows two exact request receipts for one task without counting them or repla
   expect(rows[0].getAttribute('data-status')).toBe('pending');
   expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe('coordinatorProgress.sidebar.pending:{"count":2}');
   expect(rows[0].querySelector('.coordinator-progress-task-count')).toBeNull();
+  expect(rows[0].querySelector('.coordinator-progress-workers > summary')?.textContent)
+    .toBe('projectCoordination.graph.status.running +1');
   expect(rows[1].querySelector('[data-assignment-id]')).toBeNull();
-  expect(rows[1].textContent).toContain('projectCoordination.graph.missingConversation');
+  expect(rows[1].textContent).not.toContain('projectCoordination.graph.missingConversation');
   expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
-  const workerButtons = rows[0].querySelectorAll<HTMLButtonElement>('.coordinator-progress-live-receipt button');
+  const workerButtons = rows[0].querySelectorAll<HTMLButtonElement>('.coordinator-progress-workers button');
   workerButtons[0].click(); workerButtons[1].click();
   expect(openWorker.mock.calls).toEqual([['worker-b'], ['worker-a']]);
   expect(card.invalidateEvidence()).toBe(true);
   expect(card.el.querySelector('[data-assignment-id], [data-request-id]')).toBeNull();
-  expect(card.el.querySelectorAll('.coordinator-progress-live-receipt button, .coordinator-progress-live-receipt code')).toHaveLength(0);
+  expect(card.el.querySelectorAll('.coordinator-progress-workers button, .coordinator-progress-workers code')).toHaveLength(0);
   expect(card.el.querySelector('.coordinator-progress-evidence-scope')?.textContent)
     .toBe('projectCoordination.graph.assignmentsUnavailable');
-  expect(card.el.querySelectorAll('.coordinator-progress-live-receipt')).toHaveLength(0);
+  expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
   card.repaint();
   expect(card.el.querySelector('[data-assignment-id], [data-request-id]')).toBeNull();
   expect(card.invalidateEvidence()).toBe(false);
@@ -346,7 +357,7 @@ it('states unavailable assignment data once when the board observed no receipts 
     scope: 'latest_request', coverage: 'unknown', requestId: null, sourceTurnId: null, rows: [],
   } }, actions());
   expect(card.el.querySelectorAll('.coordinator-progress-task')).toHaveLength(2);
-  expect(card.el.querySelectorAll('.coordinator-progress-live-receipt')).toHaveLength(0);
+  expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
   expect(card.el.textContent).not.toContain('projectCoordination.graph.progressUnknown');
   const coverage = card.el.querySelector('.coordinator-progress-evidence-scope');
   expect(coverage?.textContent).toBe('projectCoordination.graph.assignmentsUnavailable');
@@ -354,7 +365,7 @@ it('states unavailable assignment data once when the board observed no receipts 
   expect([...card.el.querySelectorAll('.coordinator-progress-task')].map(row => row.getAttribute('data-status')))
     .toEqual(['in_progress', 'waiting']);
   card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B] }, actions());
-  expect(card.el.querySelectorAll('.coordinator-progress-live-receipt')).toHaveLength(0);
+  expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
   expect(card.el.textContent).toContain('projectCoordination.graph.assignmentsUnavailable');
 });
 
@@ -376,6 +387,53 @@ it('does not claim assignment data is unavailable when the request itself was re
     .not.toContain('"requestId"');
 });
 
+it('draws no per-task absence label on a large board and keeps only positive Worker disclosures', () => {
+  const card = createCoordinatorProgress(ports());
+  const taskKey = (index: number) => index.toString(16).padStart(32, '0');
+  const tasks = Array.from({ length: 60 }, (_, index) => ({ title: `Task ${index}`, status: 'in_progress' as const }));
+  const taskKeys = tasks.map((_, index) => taskKey(index));
+  card.render({ kind: 'board', board: { ...board, tasks }, taskKeys, workEvidence: {
+    scope: 'latest_request', coverage: 'unknown', requestId: 'request', sourceTurnId: 'turn',
+    rows: [{ assignmentId: 'assignment', conversationId: 'worker', taskKeys: [taskKey(0)], phase: 'active' }],
+  } }, actions());
+  expect(card.el.querySelectorAll('.coordinator-progress-task')).toHaveLength(60);
+  expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(1);
+  expect(card.el.querySelector('.coordinator-progress-workers')?.closest('.coordinator-progress-task'))
+    .toBe(card.el.querySelectorAll('.coordinator-progress-task')[0]);
+  expect(card.el.textContent).not.toContain('projectCoordination.graph.missingConversation');
+});
+
+it('links a Worker from per-task progress evidence when the latest work receipt page omits it', () => {
+  const card = createCoordinatorProgress(ports());
+  const openWorker = vi.fn();
+  const current = { ...board, tasks: [{ title: 'Linked by dispatch', status: 'in_progress' as const }] };
+  const lastEvidenceAt = Date.UTC(2026, 10, 2, 11, 58);
+  card.render({ kind: 'board', board: current, taskKeys: [KEY_A], workEvidence: {
+    scope: 'latest_request', coverage: 'unknown', requestId: 'request', sourceTurnId: 'turn', rows: [],
+  }, progressEvidence: [{ taskKey: KEY_A, status: 'in_progress', phase: 'active', assignmentId: 'assignment-c',
+    conversationId: 'worker-c', source: 'active_dispatch', lastEvidenceAt }] }, { ...actions(), openWorker });
+  const row = card.el.querySelector('.coordinator-progress-task')!;
+  expect(row.textContent).not.toContain('projectCoordination.graph.missingConversation');
+  expect(row.querySelector('.coordinator-progress-workers > summary')?.textContent)
+    .toBe('projectCoordination.graph.status.running');
+  row.querySelector<HTMLButtonElement>('.coordinator-progress-workers button')!.click();
+  expect(openWorker).toHaveBeenCalledWith('worker-c');
+  expect(JSON.parse(row.querySelector('.coordinator-progress-workers code')!.textContent!)).toEqual({
+    requestId: null, sourceTurnId: null, assignmentId: 'assignment-c', phase: 'active',
+    source: 'active_dispatch', lastEvidenceAt,
+  });
+});
+
+it('does not present an unverified progress row as a Worker conversation', () => {
+  const card = createCoordinatorProgress(ports());
+  const current = { ...board, tasks: [{ title: 'No linked Worker', status: 'in_progress' as const }] };
+  card.render({ kind: 'board', board: current, taskKeys: [KEY_A], progressEvidence: [{
+    taskKey: KEY_A, status: 'in_progress', phase: 'unverified',
+  }] }, actions());
+  expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
+  expect(card.el.textContent).not.toContain('projectCoordination.graph.missingConversation');
+});
+
 it('never links either request by task title or by a missing task key', () => {
   const card = createCoordinatorProgress(ports());
   const current = { ...board, tasks: [{ title: KEY_A, status: 'in_progress' as const }] };
@@ -390,7 +448,60 @@ it('never links either request by task title or by a missing task key', () => {
     card.render({ kind: 'board', board: current, taskKeys, workEvidence }, actions());
     expect(card.el.querySelector('[data-assignment-id]')).toBeNull();
     expect(card.el.querySelector('.coordinator-progress-task-title')?.textContent).toBe(KEY_A);
-    if (taskKeys?.length) expect(card.el.querySelector('.coordinator-progress-live-receipt')?.textContent)
-      .toBe('projectCoordination.graph.missingConversation');
+    expect(card.el.querySelectorAll('.coordinator-progress-workers')).toHaveLength(0);
+    expect(card.el.textContent).not.toContain('projectCoordination.graph.missingConversation');
   }
+});
+
+it('separates positively stalled in_progress rows in summary and floats live Workers above stalled rows', () => {
+  const card = createCoordinatorProgress(ports());
+  const KEY_C = 'c'.repeat(32), KEY_D = 'd'.repeat(32);
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    tasks: [
+      { title: 'Stalled ended task', status: 'in_progress' },
+      { title: 'Unverified task', status: 'in_progress' },
+      { title: 'Live running task', status: 'in_progress' },
+      { title: 'Stalled ready task', status: 'in_progress',
+        blocker: { kind: 'next_action', action: 'Dispatch worker' } },
+    ],
+  };
+  const progressEvidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'ended', assignmentId: 'a-dead', conversationId: 'w-dead' },
+    { taskKey: KEY_B, status: 'in_progress', phase: 'unverified' },
+    { taskKey: KEY_C, status: 'in_progress', phase: 'active', assignmentId: 'a-live', conversationId: 'w-live' },
+    { taskKey: KEY_D, status: 'in_progress', phase: 'ready_to_dispatch' },
+  ];
+
+  // Unverified stays in active (never mislabeled stalled); only positively stalled phases split out.
+  expect(coordinatorProgressTally(current, progressEvidence)).toEqual({
+    active: 2, stalled: 2, pending: 0, waiting: 0, finished: 0, total: 4,
+  });
+  expect(coordinatorProgressHeadline(current, progressEvidence)).toBe(
+    'coordinatorProgress.sidebar.active:{"count":2} · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+
+  card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B, KEY_C, KEY_D], progressEvidence }, actions());
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe(
+    'coordinatorProgress.sidebar.active:{"count":2} · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+  const rows = [...card.el.querySelectorAll<HTMLLIElement>('.coordinator-progress-task')];
+  // Live running task floats first, unverified stays neutral next, positively stalled tasks sink below.
+  expect(rows.map(row => row.querySelector('.coordinator-progress-task-title')?.textContent)).toEqual([
+    'Live running task', 'Unverified task', 'Stalled ended task', 'Stalled ready task',
+  ]);
+  expect(rows.map(row => row.dataset.status)).toEqual(['in_progress', 'in_progress', 'in_progress', 'in_progress']);
+  expect(rows.map(row => row.dataset.stalled ?? null)).toEqual([null, null, 'true', 'true']);
+  expect(rows[0].querySelector('.coordinator-progress-task-stalled')).toBeNull();
+  expect(rows[1].querySelector('.coordinator-progress-task-stalled')).toBeNull();
+  expect(rows[2].querySelector('.coordinator-progress-task-stalled')?.textContent).toBe('coordinatorProgress.status.stalled');
+  expect(rows[3].querySelector('.coordinator-progress-task-stalled')?.textContent).toBe('coordinatorProgress.status.stalled');
+  expect(rows[2].querySelector('.coordinator-progress-workers > summary')?.textContent)
+    .toBe('projectCoordination.graph.status.ended');
+  expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
+
+  // Invalidating evidence removes stalled cues as well as Worker disclosures.
+  expect(card.invalidateEvidence()).toBe(true);
+  expect(card.el.querySelectorAll('.coordinator-progress-task-stalled')).toHaveLength(0);
+  expect(card.el.querySelectorAll('[data-stalled]')).toHaveLength(0);
 });

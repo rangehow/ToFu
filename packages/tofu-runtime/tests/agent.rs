@@ -101,9 +101,13 @@ fn budget() -> Budget {
     }
 }
 fn task(sessions: &Sessions, deadline: Option<Duration>) -> (Arc<Task>, Arc<Published>) {
-    task_with_persistence(sessions,deadline,None)
+    task_with_persistence(sessions, deadline, None)
 }
-fn task_with_persistence(sessions:&Sessions,deadline:Option<Duration>,persistence:Option<Arc<dyn tofu_runtime::task::TerminalPersistence>>)->(Arc<Task>,Arc<Published>){
+fn task_with_persistence(
+    sessions: &Sessions,
+    deadline: Option<Duration>,
+    persistence: Option<Arc<dyn tofu_runtime::task::TerminalPersistence>>,
+) -> (Arc<Task>, Arc<Published>) {
     let session = sessions.start("agent", "task", 7, "", deadline).unwrap();
     let output = Arc::new(Published::default());
     (
@@ -209,14 +213,27 @@ fn run_with_handler_recovery(
     progress: Option<&dyn tofu_runtime::progress::Policy>,
     checkpoints: Option<&dyn tofu_runtime::agent_checkpoint::Port>,
 ) -> (Arc<TerminalCandidate>, usize) {
-    run_with_capture(provider, authorization, b, handler, calls, progress, checkpoints, false)
+    run_with_capture(
+        provider,
+        authorization,
+        b,
+        handler,
+        calls,
+        progress,
+        checkpoints,
+        false,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 fn run_with_capture(
-    provider: &dyn Provider, authorization: &dyn Authorization, b: Budget,
-    handler: Arc<dyn Handler>, calls: Arc<AtomicUsize>,
+    provider: &dyn Provider,
+    authorization: &dyn Authorization,
+    b: Budget,
+    handler: Arc<dyn Handler>,
+    calls: Arc<AtomicUsize>,
     progress: Option<&dyn tofu_runtime::progress::Policy>,
-    checkpoints: Option<&dyn tofu_runtime::agent_checkpoint::Port>, retain: bool,
+    checkpoints: Option<&dyn tofu_runtime::agent_checkpoint::Port>,
+    retain: bool,
 ) -> (Arc<TerminalCandidate>, usize) {
     let sessions = Sessions::new();
     let (t, output) = task(&sessions, None);
@@ -237,13 +254,20 @@ fn run_with_capture(
         round_admission: None,
         budget: b,
     };
-    let messages=vec![json!({"role":"user","content":"hello"})];
-    let original=messages[0]["content"].as_str().unwrap().as_ptr();
-    let result=if retain {agent.run_retained(&t,7,"agent",messages)}
-        else {agent.run(&t,7,"agent",messages)}.unwrap();
-    let history=result.result.as_ref().or(result.execution.as_ref());
-    if let Some(history)=history.filter(|_|checkpoints.is_none()) {
-        assert_eq!(history["messages"][0]["content"].as_str().unwrap().as_ptr(),original);
+    let messages = vec![json!({"role":"user","content":"hello"})];
+    let original = messages[0]["content"].as_str().unwrap().as_ptr();
+    let result = if retain {
+        agent.run_retained(&t, 7, "agent", messages)
+    } else {
+        agent.run(&t, 7, "agent", messages)
+    }
+    .unwrap();
+    let history = result.result.as_ref().or(result.execution.as_ref());
+    if let Some(history) = history.filter(|_| checkpoints.is_none()) {
+        assert_eq!(
+            history["messages"][0]["content"].as_str().unwrap().as_ptr(),
+            original
+        );
     }
     assert_eq!(sessions.active_count().unwrap(), 0);
     assert_eq!(output.0.lock().unwrap().len(), 1);
@@ -252,31 +276,62 @@ fn run_with_capture(
 
 #[test]
 fn retained_tool_history_survives_provider_error_cancel_and_panic_without_replay() {
-    struct Interrupted {calls:AtomicUsize,behavior:&'static str}
+    struct Interrupted {
+        calls: AtomicUsize,
+        behavior: &'static str,
+    }
     impl Provider for Interrupted {
-        fn round(&self,messages:&[Value],session:&Arc<ExecutionSession>)->Result<StreamResult,ProviderError>{
-            if self.calls.fetch_add(1,Ordering::SeqCst)==0 {return Ok(response(tools("{}")));}
-            assert_eq!(messages.len(),3);
+        fn round(
+            &self,
+            messages: &[Value],
+            session: &Arc<ExecutionSession>,
+        ) -> Result<StreamResult, ProviderError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(response(tools("{}")));
+            }
+            assert_eq!(messages.len(), 3);
             match self.behavior {
-                "cancel"=>{session.request_cancel("fixture_cancel").unwrap();Err(ProviderError::Stopped)},
-                "panic"=>panic!("provider failed after tool"),
-                _=>Err(ProviderError::Failed(json!({"kind":"fixture_transport"}))),
+                "cancel" => {
+                    session.request_cancel("fixture_cancel").unwrap();
+                    Err(ProviderError::Stopped)
+                }
+                "panic" => panic!("provider failed after tool"),
+                _ => Err(ProviderError::Failed(json!({"kind":"fixture_transport"}))),
             }
         }
     }
-    for behavior in ["error","cancel","panic"] {
-        let provider=Interrupted {calls:AtomicUsize::new(0),behavior};
-        let calls=Arc::new(AtomicUsize::new(0));
-        let (result,effects)=run_with_capture(&provider,&Allow,budget(),Arc::new(Echo(calls.clone())),calls,None,None,true);
-        assert_eq!(effects,1);
-        assert_eq!(provider.calls.load(Ordering::SeqCst),2);
-        assert_eq!(result.status,if behavior=="cancel" {TaskStatus::Aborted}else{TaskStatus::Error});
+    for behavior in ["error", "cancel", "panic"] {
+        let provider = Interrupted {
+            calls: AtomicUsize::new(0),
+            behavior,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (result, effects) = run_with_capture(
+            &provider,
+            &Allow,
+            budget(),
+            Arc::new(Echo(calls.clone())),
+            calls,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(effects, 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            result.status,
+            if behavior == "cancel" {
+                TaskStatus::Aborted
+            } else {
+                TaskStatus::Error
+            }
+        );
         assert!(result.result.is_none());
-        let execution=result.execution.as_ref().unwrap();
-        assert_eq!(execution["messages"].as_array().unwrap().len(),3);
-        assert_eq!(execution["messages"][2]["role"],"tool");
-        assert_eq!(execution["usage"].as_array().unwrap().len(),1);
-        assert_eq!(result.event()["execution"],*execution);
+        let execution = result.execution.as_ref().unwrap();
+        assert_eq!(execution["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(execution["messages"][2]["role"], "tool");
+        assert_eq!(execution["usage"].as_array().unwrap().len(), 1);
+        assert_eq!(result.event()["execution"], *execution);
         assert!(result.receipt.invariants_satisfied);
     }
 }
@@ -496,7 +551,7 @@ fn duplicate_ids_and_missing_continuation_budget_prevent_effects() {
     assert_eq!(c, 0);
     let p = rounds(vec![tools("{}")]);
     let mut b = budget();
-    b.rounds=Some(1);
+    b.rounds = Some(1);
     let (r, c) = run(&p, &Allow, b);
     assert_eq!(r.error.as_ref().unwrap()["kind"], "agent_round_budget");
     assert_eq!(c, 0);
@@ -537,7 +592,12 @@ fn read_request(stream: &mut std::net::TcpStream) -> Value {
         assert!(headers.len() < 16384);
     }
     let text = String::from_utf8(headers).unwrap();
-    assert_eq!(text.lines().filter(|line|line.to_ascii_lowercase().starts_with("content-type:")).count(),1);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+            .count(),
+        1
+    );
     let size: usize = text
         .lines()
         .find_map(|line| {
@@ -620,33 +680,55 @@ fn chat_wire_keeps_owned_context_metadata_outside_real_http() {
     let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let body = read_request(&mut stream);
         let wire = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{wire}", wire.len()).unwrap();
         body
     });
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let transport = {
         let _enter = runtime.enter();
         tofu_runtime::http::Transport::new(&endpoint, None, policy()).unwrap()
     };
     let cancel = tofu_runtime::http::Cancellation::new();
     let provider = tofu_runtime::agent_http::HttpProvider::new(
-        &runtime, &transport, provider_config(), &cancel).unwrap();
+        &runtime,
+        &transport,
+        provider_config(),
+        &cancel,
+    )
+    .unwrap();
     let sessions = Sessions::new();
     let session = sessions.start("chat-private", "task", 7, "", None).unwrap();
-    let messages = vec![json!({"role":"user","content":[{"type":"text","text":"question _isMeta"}],
+    let messages = vec![
+        json!({"role":"user","content":[{"type":"text","text":"question _isMeta"}],
         "_contextComposer":true,"_isMeta":true,"carrier":"context",
-        "_contextBlocks":[{"source":"private-host"}],"future_metadata":{"owner":7}})];
+        "_contextBlocks":[{"source":"private-host"}],"future_metadata":{"owner":7}}),
+    ];
     let before = messages.clone();
-    let result = provider.round(&messages, &session).unwrap_or_else(|_| panic!("Chat round failed"));
+    let result = provider
+        .round(&messages, &session)
+        .unwrap_or_else(|_| panic!("Chat round failed"));
     assert_eq!(result.message["content"], "done");
     assert_eq!(transport.active_requests(), 0);
     let body = server.join().unwrap();
-    assert_eq!(body["messages"][0], json!({"role":"user","content":messages[0]["content"]}));
+    assert_eq!(
+        body["messages"][0],
+        json!({"role":"user","content":messages[0]["content"]})
+    );
     assert_eq!(messages, before);
-    session.settle(tofu_runtime::execution_contract::ExecutionPhase::Completed, "").unwrap();
+    session
+        .settle(
+            tofu_runtime::execution_contract::ExecutionPhase::Completed,
+            "",
+        )
+        .unwrap();
 }
 
 #[test]
@@ -656,51 +738,93 @@ fn chat_wire_normalizes_context_seams_before_real_http_without_history_mutation(
     let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let body = read_request(&mut stream);
         let wire = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{wire}", wire.len()).unwrap();
         body
     });
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let transport = {
         let _enter = runtime.enter();
         tofu_runtime::http::Transport::new(&endpoint, None, policy()).unwrap()
     };
     let cancel = tofu_runtime::http::Cancellation::new();
     let provider = tofu_runtime::agent_http::HttpProvider::new(
-        &runtime, &transport, provider_config(), &cancel).unwrap().with_chat_text_parts(false);
+        &runtime,
+        &transport,
+        provider_config(),
+        &cancel,
+    )
+    .unwrap()
+    .with_chat_text_parts(false);
     let sessions = Sessions::new();
     let session = sessions.start("chat-seam", "task", 7, "", None).unwrap();
-    let messages = vec![json!({"role":"user","content":"question"}),
+    let messages = vec![
+        json!({"role":"user","content":"question"}),
         json!({"role":"assistant","content":null}),
-        json!({"role":"user","content":[{"type":"text","text":" ambient"}],"_contextComposer":true})];
+        json!({"role":"user","content":[{"type":"text","text":" ambient"}],"_contextComposer":true}),
+    ];
     let before = messages.clone();
     assert!(provider.round(&messages, &session).is_ok());
-    assert_eq!(server.join().unwrap()["messages"], json!([{"role":"user","content":"question ambient"}]));
+    assert_eq!(
+        server.join().unwrap()["messages"],
+        json!([{"role":"user","content":"question ambient"}])
+    );
     assert_eq!(transport.active_requests(), 0);
     assert_eq!(messages, before);
-    session.settle(tofu_runtime::execution_contract::ExecutionPhase::Completed, "").unwrap();
+    session
+        .settle(
+            tofu_runtime::execution_contract::ExecutionPhase::Completed,
+            "",
+        )
+        .unwrap();
 }
 
 #[test]
 fn chat_wire_invalid_adjacency_refuses_before_any_http_request() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let transport = {
         let _enter = runtime.enter();
-        tofu_runtime::http::Transport::new(&format!("http://{}/chat", listener.local_addr().unwrap()), None, policy()).unwrap()
+        tofu_runtime::http::Transport::new(
+            &format!("http://{}/chat", listener.local_addr().unwrap()),
+            None,
+            policy(),
+        )
+        .unwrap()
     };
     let cancel = tofu_runtime::http::Cancellation::new();
-    let provider = tofu_runtime::agent_http::HttpProvider::new(&runtime, &transport, provider_config(), &cancel).unwrap();
+    let provider = tofu_runtime::agent_http::HttpProvider::new(
+        &runtime,
+        &transport,
+        provider_config(),
+        &cancel,
+    )
+    .unwrap();
     let sessions = Sessions::new();
     let session = sessions.start("chat-invalid", "task", 7, "", None).unwrap();
-    let messages = vec![json!({"role":"user","content":2}), json!({"role":"user","content":"text"})];
-    assert!(matches!(provider.round(&messages,&session),Err(ProviderError::Failed(v)) if v["kind"]=="agent_chat_request_refused"));
+    let messages = vec![
+        json!({"role":"user","content":2}),
+        json!({"role":"user","content":"text"}),
+    ];
+    assert!(
+        matches!(provider.round(&messages,&session),Err(ProviderError::Failed(v)) if v["kind"]=="agent_chat_request_refused")
+    );
     assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     assert_eq!(transport.active_requests(), 0);
-    session.settle(tofu_runtime::execution_contract::ExecutionPhase::Failed, "").unwrap();
+    session
+        .settle(tofu_runtime::execution_contract::ExecutionPhase::Failed, "")
+        .unwrap();
 }
 
 #[test]
@@ -1559,10 +1683,17 @@ impl tofu_runtime::round_admission::Admission for RoundGate {
         )))
     }
 }
-fn run_round_gate(provider: &dyn Provider, gate: &dyn tofu_runtime::round_admission::Admission) -> (Arc<TerminalCandidate>, usize) {
+fn run_round_gate(
+    provider: &dyn Provider,
+    gate: &dyn tofu_runtime::round_admission::Admission,
+) -> (Arc<TerminalCandidate>, usize) {
     run_round_gate_budget(provider, gate, budget())
 }
-fn run_round_gate_budget(provider: &dyn Provider, gate: &dyn tofu_runtime::round_admission::Admission, budget: Budget) -> (Arc<TerminalCandidate>, usize) {
+fn run_round_gate_budget(
+    provider: &dyn Provider,
+    gate: &dyn tofu_runtime::round_admission::Admission,
+    budget: Budget,
+) -> (Arc<TerminalCandidate>, usize) {
     let sessions = Sessions::new();
     let (t, published) = task(&sessions, None);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1839,180 +1970,409 @@ fn admission_wait_observes_parent_deadline_without_starting_provider() {
 
 #[test]
 fn native_anthropic_model_tool_model_replays_signed_and_hosted_state() {
-    use std::{io::Write,net::TcpListener};
-    use tofu_runtime::{agent_http::HttpProvider,http::{Transport,Cancellation},anthropic};
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
-    let server=std::thread::spawn(move || {
-        let (mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut bodies=vec![];
+    use std::{io::Write, net::TcpListener};
+    use tofu_runtime::{
+        agent_http::HttpProvider,
+        anthropic,
+        http::{Cancellation, Transport},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bodies = vec![];
         for round in 0..2 {
-            let body=read_request(&mut stream);assert!(body.get("system").is_none());assert_eq!(body["tools"][0]["input_schema"],json!({"type":"object"}));
-            assert_eq!(body["messages"][0]["content"][0]["text"],"hello");
-            if round==1 {
-                let replay=&body["messages"][1]["content"];
-                assert_eq!(replay[0],json!({"type":"thinking","thinking":"plan","signature":"opaque"}));
-                assert_eq!(replay[1]["type"],"server_tool_use");assert_eq!(replay[1]["input"],json!({"q":"source"}));
-                assert_eq!(replay[2]["type"],"tool_use");assert_eq!(replay[2]["input"],json!({"value":42}));
-                assert_eq!(body["messages"][2]["content"][0],json!({"type":"tool_result","tool_use_id":"call","content":"42"}));
+            let body = read_request(&mut stream);
+            assert!(body.get("system").is_none());
+            assert_eq!(body["tools"][0]["input_schema"], json!({"type":"object"}));
+            assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
+            if round == 1 {
+                let replay = &body["messages"][1]["content"];
+                assert_eq!(
+                    replay[0],
+                    json!({"type":"thinking","thinking":"plan","signature":"opaque"})
+                );
+                assert_eq!(replay[1]["type"], "server_tool_use");
+                assert_eq!(replay[1]["input"], json!({"q":"source"}));
+                assert_eq!(replay[2]["type"], "tool_use");
+                assert_eq!(replay[2]["input"], json!({"value":42}));
+                assert_eq!(
+                    body["messages"][2]["content"][0],
+                    json!({"type":"tool_result","tool_use_id":"call","content":"42"})
+                );
             }
             bodies.push(body);
-            let events=if round==0 {vec![
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"plan","signature":"opaque"}}),
-                json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"host","name":"search","input":{"q":"source"}}}),
-                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call","name":"echo","input":{"value":42}}}),
-                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),json!({"type":"message_stop"}),
-            ]}else{vec![json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"native Anthropic answer"}}),json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),json!({"type":"message_stop"})]};
-            let wire=events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();stream.flush().unwrap();
+            let events = if round == 0 {
+                vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"plan","signature":"opaque"}}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"host","name":"search","input":{"q":"source"}}}),
+                    json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call","name":"echo","input":{"value":42}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"native Anthropic answer"}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ]
+            };
+            let wire = events
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();
+            stream.flush().unwrap();
         }
         bodies
     });
-    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let transport={let _entered=runtime.enter();Transport::new(&format!("http://{address}/v1/messages"),None,policy()).unwrap()};let cancel=Cancellation::new();
-    let mut configuration=provider_config();configuration.headers.insert("content-type",reqwest::header::HeaderValue::from_static("application/json"));
-    let provider=HttpProvider::new(&runtime,&transport,configuration,&cancel).unwrap().with_anthropic(anthropic::Budget{blocks:32,retained_bytes:65536}).unwrap();
-    let (result,calls)=run(&provider,&Allow,budget());assert_eq!(result.status,TaskStatus::Done);assert_eq!(calls,1);assert_eq!(transport.active_requests(),0);
-    let bodies=server.join().unwrap();assert_eq!(bodies.len(),2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let transport = {
+        let _entered = runtime.enter();
+        Transport::new(&format!("http://{address}/v1/messages"), None, policy()).unwrap()
+    };
+    let cancel = Cancellation::new();
+    let mut configuration = provider_config();
+    configuration.headers.insert(
+        "content-type",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let provider = HttpProvider::new(&runtime, &transport, configuration, &cancel)
+        .unwrap()
+        .with_anthropic(anthropic::Budget {
+            blocks: 32,
+            retained_bytes: 65536,
+        })
+        .unwrap();
+    let (result, calls) = run(&provider, &Allow, budget());
+    assert_eq!(result.status, TaskStatus::Done);
+    assert_eq!(calls, 1);
+    assert_eq!(transport.active_requests(), 0);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
 }
 
 #[test]
 fn unsupported_anthropic_request_refuses_before_any_tcp_effect() {
     use std::net::TcpListener;
-    use tofu_runtime::{agent_http::HttpProvider,http::{Transport,Cancellation},anthropic};
-    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
-    let transport={let _enter=runtime.enter();Transport::new(&format!("http://{}/v1/messages",listener.local_addr().unwrap()),None,policy()).unwrap()};
-    let cancel=Cancellation::new();let sessions=Sessions::new();
-    let cases=[
+    use tofu_runtime::{
+        agent_http::HttpProvider,
+        anthropic,
+        http::{Cancellation, Transport},
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let transport = {
+        let _enter = runtime.enter();
+        Transport::new(
+            &format!("http://{}/v1/messages", listener.local_addr().unwrap()),
+            None,
+            policy(),
+        )
+        .unwrap()
+    };
+    let cancel = Cancellation::new();
+    let sessions = Sessions::new();
+    let cases = [
         json!({"response_format":{"type":"json_object"}}),
         json!({"response_format":{"type":"json_schema","json_schema":{"schema":{},"strict":false}}}),
         json!({"response_format":{"type":"json_schema","json_schema":{"schema":{}}},"output_config":{"format":{"type":"json_schema","schema":{"type":"string"}}}}),
     ];
-    for (ordinal,fields) in cases.iter().enumerate(){
-        let mut config=provider_config();config.template.extend(fields.as_object().unwrap().clone());
-        let provider=HttpProvider::new(&runtime,&transport,config,&cancel).unwrap().with_anthropic(anthropic::Budget{blocks:32,retained_bytes:65536}).unwrap();
-        let session=sessions.start(&format!("unsupported-{ordinal}"),"task",7,"",None).unwrap();
-        assert!(matches!(provider.round(&[json!({"role":"user","content":"question"})],&session),Err(ProviderError::Failed(value)) if value["kind"]=="agent_anthropic_request_refused"));
-        assert!(matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock));
-        assert_eq!(transport.active_requests(),0);
-        session.settle(tofu_runtime::execution_contract::ExecutionPhase::Failed,"").unwrap();
+    for (ordinal, fields) in cases.iter().enumerate() {
+        let mut config = provider_config();
+        config.template.extend(fields.as_object().unwrap().clone());
+        let provider = HttpProvider::new(&runtime, &transport, config, &cancel)
+            .unwrap()
+            .with_anthropic(anthropic::Budget {
+                blocks: 32,
+                retained_bytes: 65536,
+            })
+            .unwrap();
+        let session = sessions
+            .start(&format!("unsupported-{ordinal}"), "task", 7, "", None)
+            .unwrap();
+        assert!(
+            matches!(provider.round(&[json!({"role":"user","content":"question"})],&session),Err(ProviderError::Failed(value)) if value["kind"]=="agent_anthropic_request_refused")
+        );
+        assert!(
+            matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(transport.active_requests(), 0);
+        session
+            .settle(tofu_runtime::execution_contract::ExecutionPhase::Failed, "")
+            .unwrap();
     }
 }
 
 #[test]
 fn native_responses_model_tool_model_replays_encrypted_state() {
-    for profile in [tofu_runtime::responses_request::Profile::Compatible, tofu_runtime::responses_request::Profile::Codex] {
+    for profile in [
+        tofu_runtime::responses_request::Profile::Compatible,
+        tofu_runtime::responses_request::Profile::Codex,
+    ] {
         responses_model_tool_model_with_profile(profile);
     }
 }
 fn responses_model_tool_model_with_profile(profile: tofu_runtime::responses_request::Profile) {
-    use std::{io::Write,net::TcpListener};
-    use tofu_runtime::{agent_http::HttpProvider,http::{Transport,Cancellation},responses};
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
-    let server=std::thread::spawn(move || {
-        let (mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut bodies=vec![];
+    use std::{io::Write, net::TcpListener};
+    use tofu_runtime::{
+        agent_http::HttpProvider,
+        http::{Cancellation, Transport},
+        responses,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bodies = vec![];
         for round in 0..2 {
-            let body=read_request(&mut stream);assert_eq!(body["store"],false);assert_eq!(body["tools"][0]["type"],"function");
+            let body = read_request(&mut stream);
+            assert_eq!(body["store"], false);
+            assert_eq!(body["tools"][0]["type"], "function");
             if profile == tofu_runtime::responses_request::Profile::Codex {
                 assert_eq!(body["instructions"], "");
                 assert_eq!(body["reasoning"]["summary"], "auto");
                 assert!(body.get("max_output_tokens").is_none());
                 assert!(body.get("temperature").is_none());
-            } else { assert!(body.get("instructions").is_none()); }
+            } else {
+                assert!(body.get("instructions").is_none());
+            }
 
-            assert_eq!(body["input"][0]["content"][0]["text"],"hello");
-            if round==1 {
-                assert_eq!(body["input"][1],json!({"type":"reasoning","id":"reason","encrypted_content":"opaque"}));
-                assert_eq!(body["input"][2]["type"],"function_call");
-                assert_eq!(body["input"][3],json!({"type":"function_call_output","call_id":"call","output":"42"}));
+            assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+            if round == 1 {
+                assert_eq!(
+                    body["input"][1],
+                    json!({"type":"reasoning","id":"reason","encrypted_content":"opaque"})
+                );
+                assert_eq!(body["input"][2]["type"], "function_call");
+                assert_eq!(
+                    body["input"][3],
+                    json!({"type":"function_call_output","call_id":"call","output":"42"})
+                );
             }
             bodies.push(body);
-            let events=if round==0 {vec![
-                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}}),
-                json!({"type":"response.completed","response":{"output":[{"type":"reasoning","id":"reason","encrypted_content":"opaque"},{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}]}}),
-            ]}else{vec![json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"native Responses answer"}]}]}})]};
-            let wire=events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();stream.flush().unwrap();
+            let events = if round == 0 {
+                vec![
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}}),
+                    json!({"type":"response.completed","response":{"output":[{"type":"reasoning","id":"reason","encrypted_content":"opaque"},{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}]}}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"native Responses answer"}]}]}}),
+                ]
+            };
+            let wire = events
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();
+            stream.flush().unwrap();
         }
         bodies
     });
-    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let transport={let _entered=runtime.enter();Transport::new(&format!("http://{address}/v1/responses"),None,policy()).unwrap()};let cancel=Cancellation::new();
-    let mut configuration=provider_config();configuration.headers.insert("content-type",reqwest::header::HeaderValue::from_static("application/json"));
-    let provider=HttpProvider::new(&runtime,&transport,configuration,&cancel).unwrap().with_responses_profile(responses::Budget{items:32,retained_bytes:65536},true,profile).unwrap();
-    let (result,calls)=run(&provider,&Allow,budget());assert_eq!(result.status,TaskStatus::Done);assert_eq!(calls,1);assert_eq!(transport.active_requests(),0);
-    let bodies=server.join().unwrap();assert_eq!(bodies.len(),2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let transport = {
+        let _entered = runtime.enter();
+        Transport::new(&format!("http://{address}/v1/responses"), None, policy()).unwrap()
+    };
+    let cancel = Cancellation::new();
+    let mut configuration = provider_config();
+    configuration.headers.insert(
+        "content-type",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let provider = HttpProvider::new(&runtime, &transport, configuration, &cancel)
+        .unwrap()
+        .with_responses_profile(
+            responses::Budget {
+                items: 32,
+                retained_bytes: 65536,
+            },
+            true,
+            profile,
+        )
+        .unwrap();
+    let (result, calls) = run(&provider, &Allow, budget());
+    assert_eq!(result.status, TaskStatus::Done);
+    assert_eq!(calls, 1);
+    assert_eq!(transport.active_requests(), 0);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
 }
-
 
 #[test]
 fn unsupported_responses_profile_refuses_before_tool_effects() {
-    use std::{io::Write,net::TcpListener};
-    use tofu_runtime::{agent_http::HttpProvider,http::{Transport,Cancellation},responses};
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
-    let server=std::thread::spawn(move || {
-        let (mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut bodies=vec![];
+    use std::{io::Write, net::TcpListener};
+    use tofu_runtime::{
+        agent_http::HttpProvider,
+        http::{Cancellation, Transport},
+        responses,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bodies = vec![];
         for round in 0..1 {
-            let body=read_request(&mut stream);assert_eq!(body["store"],false);assert_eq!(body["tools"][0]["type"],"function");
-            assert_eq!(body["input"][0]["content"][0]["text"],"hello");
-            if round==1 {
-                assert_eq!(body["input"][1],json!({"type":"reasoning","id":"reason","encrypted_content":"opaque"}));
-                assert_eq!(body["input"][2]["type"],"function_call");
-                assert_eq!(body["input"][3],json!({"type":"function_call_output","call_id":"call","output":"42"}));
+            let body = read_request(&mut stream);
+            assert_eq!(body["store"], false);
+            assert_eq!(body["tools"][0]["type"], "function");
+            assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+            if round == 1 {
+                assert_eq!(
+                    body["input"][1],
+                    json!({"type":"reasoning","id":"reason","encrypted_content":"opaque"})
+                );
+                assert_eq!(body["input"][2]["type"], "function_call");
+                assert_eq!(
+                    body["input"][3],
+                    json!({"type":"function_call_output","call_id":"call","output":"42"})
+                );
             }
             bodies.push(body);
-            let events=if round==0 {vec![
-                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}}),
-                json!({"type":"response.completed","response":{"output":[{"type":"program_output","id":"program","output":"unsupported"},{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}]}}),
-            ]}else{vec![json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"native Responses answer"}]}]}})]};
-            let wire=events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();stream.flush().unwrap();
+            let events = if round == 0 {
+                vec![
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}}),
+                    json!({"type":"response.completed","response":{"output":[{"type":"program_output","id":"program","output":"unsupported"},{"type":"function_call","id":"item","call_id":"call","name":"echo","arguments":"{\"value\":42}"}]}}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"native Responses answer"}]}]}}),
+                ]
+            };
+            let wire = events
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{wire}",wire.len()).unwrap();
+            stream.flush().unwrap();
         }
         bodies
     });
-    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let transport={let _entered=runtime.enter();Transport::new(&format!("http://{address}/v1/responses"),None,policy()).unwrap()};let cancel=Cancellation::new();
-    let mut configuration=provider_config();configuration.headers.insert("content-type",reqwest::header::HeaderValue::from_static("application/json"));
-    let provider=HttpProvider::new(&runtime,&transport,configuration,&cancel).unwrap().with_responses(responses::Budget{items:32,retained_bytes:65536},true).unwrap();
-    let (result,calls)=run(&provider,&Allow,budget());assert_eq!(result.status,TaskStatus::Error);assert_eq!(calls,0);assert_eq!(transport.active_requests(),0);
-    let bodies=server.join().unwrap();assert_eq!(bodies.len(),1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let transport = {
+        let _entered = runtime.enter();
+        Transport::new(&format!("http://{address}/v1/responses"), None, policy()).unwrap()
+    };
+    let cancel = Cancellation::new();
+    let mut configuration = provider_config();
+    configuration.headers.insert(
+        "content-type",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let provider = HttpProvider::new(&runtime, &transport, configuration, &cancel)
+        .unwrap()
+        .with_responses(
+            responses::Budget {
+                items: 32,
+                retained_bytes: 65536,
+            },
+            true,
+        )
+        .unwrap();
+    let (result, calls) = run(&provider, &Allow, budget());
+    assert_eq!(result.status, TaskStatus::Error);
+    assert_eq!(calls, 0);
+    assert_eq!(transport.active_requests(), 0);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
 }
 
 #[test]
 fn prepared_history_is_validated_and_invalid_permits_settle_before_dispatch() {
-    use tofu_runtime::round_admission::{Admission,Context,Permit,Evidence};
-    struct Prepare { messages: Vec<Value>, settled: Arc<Mutex<Vec<String>>> }
+    use tofu_runtime::round_admission::{Admission, Context, Evidence, Permit};
+    struct Prepare {
+        messages: Vec<Value>,
+        settled: Arc<Mutex<Vec<String>>>,
+    }
     impl Admission for Prepare {
-        fn reserve(&self, _:Context<'_>)->Result<Permit,Value>{
-            let settled=self.settled.clone();
-            Ok(Permit::new(Box::new(move |evidence|{
-                settled.lock().unwrap().push(match evidence {Evidence::NotDispatched=>"not_dispatched",Evidence::Returned(_)=>"returned",_=>"other"}.into());Ok(())
-            })).with_messages(self.messages.clone()))
+        fn reserve(&self, _: Context<'_>) -> Result<Permit, Value> {
+            let settled = self.settled.clone();
+            Ok(Permit::new(Box::new(move |evidence| {
+                settled.lock().unwrap().push(
+                    match evidence {
+                        Evidence::NotDispatched => "not_dispatched",
+                        Evidence::Returned(_) => "returned",
+                        _ => "other",
+                    }
+                    .into(),
+                );
+                Ok(())
+            }))
+            .with_messages(self.messages.clone()))
         }
     }
-    for messages in [vec![json!({"role":"user","content":"prepared"})],vec![json!(7)],vec![json!({"role":"user","content":"x".repeat(65536)})]] {
-        let provider=rounds(vec![json!({"role":"assistant","content":"done"})]);
-        let settled=Arc::new(Mutex::new(vec![]));let gate=Prepare{messages:messages.clone(),settled:settled.clone()};
-        let (result,calls)=run_round_gate(&provider,&gate);
-        assert_eq!(calls,0);
-        let valid=messages[0]["content"]=="prepared";
-        assert_eq!(result.status,if valid {TaskStatus::Done}else{TaskStatus::Error});
-        assert_eq!(settled.lock().unwrap().as_slice(),&[if valid {"returned"}else{"not_dispatched"}]);
-        if valid {assert_eq!(provider.seen.lock().unwrap()[0],messages);}else{assert!(provider.seen.lock().unwrap().is_empty());}
+    for messages in [
+        vec![json!({"role":"user","content":"prepared"})],
+        vec![json!(7)],
+        vec![json!({"role":"user","content":"x".repeat(65536)})],
+    ] {
+        let provider = rounds(vec![json!({"role":"assistant","content":"done"})]);
+        let settled = Arc::new(Mutex::new(vec![]));
+        let gate = Prepare {
+            messages: messages.clone(),
+            settled: settled.clone(),
+        };
+        let (result, calls) = run_round_gate(&provider, &gate);
+        assert_eq!(calls, 0);
+        let valid = messages[0]["content"] == "prepared";
+        assert_eq!(
+            result.status,
+            if valid {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Error
+            }
+        );
+        assert_eq!(
+            settled.lock().unwrap().as_slice(),
+            &[if valid { "returned" } else { "not_dispatched" }]
+        );
+        if valid {
+            assert_eq!(provider.seen.lock().unwrap()[0], messages);
+        } else {
+            assert!(provider.seen.lock().unwrap().is_empty());
+        }
     }
 }
-
 
 #[test]
 fn prepared_history_cannot_erase_retained_usage_charge() {
     use tofu_runtime::round_admission::{Admission, Context, Evidence, Permit};
-    struct Prepare { second: Vec<Value>, settled: Arc<Mutex<Vec<&'static str>>> }
+    struct Prepare {
+        second: Vec<Value>,
+        settled: Arc<Mutex<Vec<&'static str>>>,
+    }
     impl Admission for Prepare {
         fn reserve(&self, context: Context<'_>) -> Result<Permit, Value> {
             let settled = self.settled.clone();
-            let messages = if context.round == 0 { vec![] } else { self.second.clone() };
+            let messages = if context.round == 0 {
+                vec![]
+            } else {
+                self.second.clone()
+            };
             Ok(Permit::new(Box::new(move |evidence| {
                 settled.lock().unwrap().push(match evidence {
                     Evidence::Returned(_) => "returned",
@@ -2020,107 +2380,308 @@ fn prepared_history_cannot_erase_retained_usage_charge() {
                     _ => "other",
                 });
                 Ok(())
-            })).with_messages(messages))
+            }))
+            .with_messages(messages))
         }
     }
     let first = tools("{}");
     let last = json!({"role":"assistant","content":"done"});
     let huge_usage = json!({"provider_extension":"u".repeat(2048)});
-    struct Measured { count: AtomicUsize, first: Value, last: Value, usage: Value, large_final_usage: bool }
+    struct Measured {
+        count: AtomicUsize,
+        first: Value,
+        last: Value,
+        usage: Value,
+        large_final_usage: bool,
+    }
     impl Provider for Measured {
-        fn round(&self, _: &[Value], _: &Arc<ExecutionSession>) -> Result<StreamResult, ProviderError> {
+        fn round(
+            &self,
+            _: &[Value],
+            _: &Arc<ExecutionSession>,
+        ) -> Result<StreamResult, ProviderError> {
             let first = self.count.fetch_add(1, Ordering::SeqCst) == 0;
-            let mut result = response(if first {self.first.clone()} else {self.last.clone()});
-            if first || self.large_final_usage {result.usage = self.usage.clone();}
+            let mut result = response(if first {
+                self.first.clone()
+            } else {
+                self.last.clone()
+            });
+            if first || self.large_final_usage {
+                result.usage = self.usage.clone();
+            }
             Ok(result)
         }
     }
     // Each component fits independently; together they exceed the run budget.
-    for (second, large_final_usage) in [(vec![json!({"role":"user","content":"h".repeat(2048)})], false), (vec![], false), (vec![], true)] {
-        let provider = Measured {count: AtomicUsize::new(0), first: first.clone(), last: last.clone(), usage: huge_usage.clone(), large_final_usage};
+    for (second, large_final_usage) in [
+        (
+            vec![json!({"role":"user","content":"h".repeat(2048)})],
+            false,
+        ),
+        (vec![], false),
+        (vec![], true),
+    ] {
+        let provider = Measured {
+            count: AtomicUsize::new(0),
+            first: first.clone(),
+            last: last.clone(),
+            usage: huge_usage.clone(),
+            large_final_usage,
+        };
         let settled = Arc::new(Mutex::new(vec![]));
-        let gate = Prepare {second: second.clone(), settled: settled.clone()};
-        let mut b = budget(); b.retained_bytes = 3000;
+        let gate = Prepare {
+            second: second.clone(),
+            settled: settled.clone(),
+        };
+        let mut b = budget();
+        b.retained_bytes = 3000;
         let (result, calls) = run_round_gate_budget(&provider, &gate, b);
         assert_eq!(calls, 1);
         if second.is_empty() && !large_final_usage {
             assert_eq!(result.status, TaskStatus::Done);
             assert_eq!(provider.count.load(Ordering::SeqCst), 2);
-            assert_eq!(settled.lock().unwrap().as_slice(), &["returned", "returned"]);
+            assert_eq!(
+                settled.lock().unwrap().as_slice(),
+                &["returned", "returned"]
+            );
         } else {
             assert_eq!(result.status, TaskStatus::Error);
-            assert_eq!(provider.count.load(Ordering::SeqCst), if large_final_usage {2} else {1});
-            assert_eq!(settled.lock().unwrap().as_slice(), if large_final_usage {&["returned", "returned"]} else {&["returned", "not_dispatched"]});
-            assert_eq!(result.error.as_ref().unwrap()["kind"], "agent_context_budget");
+            assert_eq!(
+                provider.count.load(Ordering::SeqCst),
+                if large_final_usage { 2 } else { 1 }
+            );
+            assert_eq!(
+                settled.lock().unwrap().as_slice(),
+                if large_final_usage {
+                    &["returned", "returned"]
+                } else {
+                    &["returned", "not_dispatched"]
+                }
+            );
+            assert_eq!(
+                result.error.as_ref().unwrap()["kind"],
+                "agent_context_budget"
+            );
         }
     }
 }
 
-
 #[test]
 fn trusted_progress_halts_only_after_joined_tools() {
     use tofu_runtime::progress::{Context, Limits, Observation, Policy};
-    struct Probe { changed: bool, complete: bool, verified: bool, fail: bool, stop: bool }
+    struct Probe {
+        changed: bool,
+        complete: bool,
+        verified: bool,
+        fail: bool,
+        stop: bool,
+    }
     impl Policy for Probe {
-        fn limits(&self) -> Limits { Limits {no_progress_rounds: 2, nonretryable_failure_rounds: 2} }
+        fn limits(&self) -> Limits {
+            Limits {
+                no_progress_rounds: 2,
+                nonretryable_failure_rounds: 2,
+            }
+        }
         fn observe(&self, context: Context<'_>) -> Result<Observation, Value> {
             assert_eq!((context.owner, context.task_id), (7, "agent"));
             assert_eq!(context.messages.last().unwrap()["role"], "tool");
-            if self.fail { return Err(json!({"kind":"owned_progress_fault"})); }
-            if self.stop {context.session.request_cancel("owned_progress_stop").unwrap();}
+            if self.fail {
+                return Err(json!({"kind":"owned_progress_fault"}));
+            }
+            if self.stop {
+                context
+                    .session
+                    .request_cancel("owned_progress_stop")
+                    .unwrap();
+            }
             Ok(Observation {
-                evidence_ids: vec![if self.changed {context.round.to_string()} else {"same-result".into()}],
+                evidence_ids: vec![if self.changed {
+                    context.round.to_string()
+                } else {
+                    "same-result".into()
+                }],
                 evidence_complete: self.complete,
-                verification: if self.verified {"passed".into()} else {String::new()},
+                verification: if self.verified {
+                    "passed".into()
+                } else {
+                    String::new()
+                },
                 ..Observation::default()
             })
         }
     }
     for (probe, expected_rounds, expected_status) in [
-        (Probe{changed:false,complete:true,verified:false,fail:false,stop:false},3,TaskStatus::Error),
-        (Probe{changed:true,complete:true,verified:false,fail:false,stop:false},5,TaskStatus::Done),
-        (Probe{changed:false,complete:false,verified:false,fail:false,stop:false},5,TaskStatus::Done),
-        (Probe{changed:false,complete:true,verified:true,fail:false,stop:false},5,TaskStatus::Done),
-        (Probe{changed:false,complete:true,verified:false,fail:true,stop:false},1,TaskStatus::Error),
-        (Probe{changed:false,complete:true,verified:false,fail:false,stop:true},1,TaskStatus::Aborted),
+        (
+            Probe {
+                changed: false,
+                complete: true,
+                verified: false,
+                fail: false,
+                stop: false,
+            },
+            3,
+            TaskStatus::Error,
+        ),
+        (
+            Probe {
+                changed: true,
+                complete: true,
+                verified: false,
+                fail: false,
+                stop: false,
+            },
+            5,
+            TaskStatus::Done,
+        ),
+        (
+            Probe {
+                changed: false,
+                complete: false,
+                verified: false,
+                fail: false,
+                stop: false,
+            },
+            5,
+            TaskStatus::Done,
+        ),
+        (
+            Probe {
+                changed: false,
+                complete: true,
+                verified: true,
+                fail: false,
+                stop: false,
+            },
+            5,
+            TaskStatus::Done,
+        ),
+        (
+            Probe {
+                changed: false,
+                complete: true,
+                verified: false,
+                fail: true,
+                stop: false,
+            },
+            1,
+            TaskStatus::Error,
+        ),
+        (
+            Probe {
+                changed: false,
+                complete: true,
+                verified: false,
+                fail: false,
+                stop: true,
+            },
+            1,
+            TaskStatus::Aborted,
+        ),
     ] {
-        let provider = rounds(vec![tools("{}"),tools("{}"),tools("{}"),tools("{}"),json!({"role":"assistant","content":"done"})]);
+        let provider = rounds(vec![
+            tools("{}"),
+            tools("{}"),
+            tools("{}"),
+            tools("{}"),
+            json!({"role":"assistant","content":"done"}),
+        ]);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut b=budget(); b.rounds=Some(6);
-        let (result, count)=run_with_handler_progress(&provider,&Allow,b,Arc::new(Echo(calls.clone())),calls,Some(&probe));
+        let mut b = budget();
+        b.rounds = Some(6);
+        let (result, count) = run_with_handler_progress(
+            &provider,
+            &Allow,
+            b,
+            Arc::new(Echo(calls.clone())),
+            calls,
+            Some(&probe),
+        );
         assert_eq!(result.status, expected_status);
         assert_eq!(provider.seen.lock().unwrap().len(), expected_rounds);
         assert_eq!(count, expected_rounds.min(4));
-        if expected_rounds==3 {assert_eq!(result.error.as_ref().unwrap()["kind"],"agent_no_progress");}
-        if probe.fail {assert_eq!(result.error.as_ref().unwrap()["kind"],"owned_progress_fault");}
+        if expected_rounds == 3 {
+            assert_eq!(result.error.as_ref().unwrap()["kind"], "agent_no_progress");
+        }
+        if probe.fail {
+            assert_eq!(
+                result.error.as_ref().unwrap()["kind"],
+                "owned_progress_fault"
+            );
+        }
     }
 }
 
 #[test]
 fn native_progress_failure_policy_and_disabled_or_oversized_probes() {
     use tofu_runtime::progress::{Context, Limits, Observation, Policy};
-    struct Probe {disabled: bool, oversized: bool}
+    struct Probe {
+        disabled: bool,
+        oversized: bool,
+    }
     impl Policy for Probe {
-        fn limits(&self)->Limits {if self.disabled {Limits::default()} else {Limits{no_progress_rounds:0,nonretryable_failure_rounds:2}}}
-        fn observe(&self, context:Context<'_>)->Result<Observation,Value> {
-            assert!(!self.disabled,"disabled policy must not be invoked");
-            assert_eq!(context.messages.last().unwrap()["content"],"failed");
-            Ok(Observation{nonretryable_failure_signatures:vec!["permission".into()],world_version:if self.oversized {"w".repeat(4097)} else {String::new()},..Default::default()})
+        fn limits(&self) -> Limits {
+            if self.disabled {
+                Limits::default()
+            } else {
+                Limits {
+                    no_progress_rounds: 0,
+                    nonretryable_failure_rounds: 2,
+                }
+            }
+        }
+        fn observe(&self, context: Context<'_>) -> Result<Observation, Value> {
+            assert!(!self.disabled, "disabled policy must not be invoked");
+            assert_eq!(context.messages.last().unwrap()["content"], "failed");
+            Ok(Observation {
+                nonretryable_failure_signatures: vec!["permission".into()],
+                world_version: if self.oversized {
+                    "w".repeat(4097)
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            })
         }
     }
     struct Fail;
     impl Handler for Fail {
-        fn invoke(&self,_:InvocationContext<'_>,_:&Value)->Result<Value,Value>{Err(json!({"kind":"permission","retryable":false}))}
+        fn invoke(&self, _: InvocationContext<'_>, _: &Value) -> Result<Value, Value> {
+            Err(json!({"kind":"permission","retryable":false}))
+        }
     }
-    for (disabled,oversized,expected_rounds,expected_kind) in [(false,false,2,Some("agent_nonretryable_tool_failure")),(true,false,4,None),(false,true,1,Some("agent_progress_budget"))] {
-        let provider=rounds(vec![tools("{\"value\":1}"),tools("{\"value\":2}"),tools("{\"value\":3}"),json!({"role":"assistant","content":"done"})]);
-        let mut b=budget();b.rounds=Some(5);
-        let probe=Probe{disabled,oversized};
-        let (result,_)=run_with_handler_progress(&provider,&Allow,b,Arc::new(Fail),Arc::new(AtomicUsize::new(0)),Some(&probe));
-        assert_eq!(provider.seen.lock().unwrap().len(),expected_rounds);
+    for (disabled, oversized, expected_rounds, expected_kind) in [
+        (false, false, 2, Some("agent_nonretryable_tool_failure")),
+        (true, false, 4, None),
+        (false, true, 1, Some("agent_progress_budget")),
+    ] {
+        let provider = rounds(vec![
+            tools("{\"value\":1}"),
+            tools("{\"value\":2}"),
+            tools("{\"value\":3}"),
+            json!({"role":"assistant","content":"done"}),
+        ]);
+        let mut b = budget();
+        b.rounds = Some(5);
+        let probe = Probe {
+            disabled,
+            oversized,
+        };
+        let (result, _) = run_with_handler_progress(
+            &provider,
+            &Allow,
+            b,
+            Arc::new(Fail),
+            Arc::new(AtomicUsize::new(0)),
+            Some(&probe),
+        );
+        assert_eq!(provider.seen.lock().unwrap().len(), expected_rounds);
         match expected_kind {
-            Some(kind)=>{assert_eq!(result.status,TaskStatus::Error);assert_eq!(result.error.as_ref().unwrap()["kind"],kind);},
-            None=>assert_eq!(result.status,TaskStatus::Done),
+            Some(kind) => {
+                assert_eq!(result.status, TaskStatus::Error);
+                assert_eq!(result.error.as_ref().unwrap()["kind"], kind);
+            }
+            None => assert_eq!(result.status, TaskStatus::Done),
         }
     }
 }
@@ -2138,380 +2699,841 @@ struct RecoveryState {
 #[derive(Default)]
 struct Recovery(Mutex<RecoveryState>);
 impl tofu_runtime::agent_checkpoint::Port for Recovery {
-    fn binding(&self)->&str {"fixture-model-and-tools"}
-    fn load(&self,identity:tofu_runtime::agent_checkpoint::Identity<'_>)->Result<Option<Value>,Value>{
-        assert_eq!((identity.owner,identity.task_id),(7,"agent"));
-        let state=self.0.lock().unwrap();
-        if state.inflight {return Err(json!({"kind":"recovery_inflight"}));}
+    fn binding(&self) -> &str {
+        "fixture-model-and-tools"
+    }
+    fn load(
+        &self,
+        identity: tofu_runtime::agent_checkpoint::Identity<'_>,
+    ) -> Result<Option<Value>, Value> {
+        assert_eq!((identity.owner, identity.task_id), (7, "agent"));
+        let state = self.0.lock().unwrap();
+        if state.inflight {
+            return Err(json!({"kind":"recovery_inflight"}));
+        }
         Ok(state.saved.clone())
     }
-    fn begin(&self,_:tofu_runtime::agent_checkpoint::Identity<'_>,round:usize)->Result<(),Value>{
-        let mut state=self.0.lock().unwrap();
-        if state.reject_begin {return Err(json!({"kind":"recovery_begin"}));}
-        assert!(!state.inflight);state.inflight=true;state.starts.push(round);Ok(())
+    fn begin(
+        &self,
+        _: tofu_runtime::agent_checkpoint::Identity<'_>,
+        round: usize,
+    ) -> Result<(), Value> {
+        let mut state = self.0.lock().unwrap();
+        if state.reject_begin {
+            return Err(json!({"kind":"recovery_begin"}));
+        }
+        assert!(!state.inflight);
+        state.inflight = true;
+        state.starts.push(round);
+        Ok(())
     }
-    fn complete(&self,view:tofu_runtime::agent_checkpoint::View<'_>)->Result<tofu_runtime::agent_checkpoint::Disposition,Value>{
-        let mut state=self.0.lock().unwrap();assert!(state.inflight);
-        assert_eq!(state.starts.last().copied(),Some(view.next_round-1));
-        if state.reject_commit {return Err(json!({"kind":"recovery_commit"}));}
-        state.saved=Some(view.capture());state.inflight=false;state.commits.push(view.next_round);
-        Ok(if state.suspend {tofu_runtime::agent_checkpoint::Disposition::Suspend}else{tofu_runtime::agent_checkpoint::Disposition::Continue})
+    fn complete(
+        &self,
+        view: tofu_runtime::agent_checkpoint::View<'_>,
+    ) -> Result<tofu_runtime::agent_checkpoint::Disposition, Value> {
+        let mut state = self.0.lock().unwrap();
+        assert!(state.inflight);
+        assert_eq!(state.starts.last().copied(), Some(view.next_round - 1));
+        if state.reject_commit {
+            return Err(json!({"kind":"recovery_commit"}));
+        }
+        state.saved = Some(view.capture());
+        state.inflight = false;
+        state.commits.push(view.next_round);
+        Ok(if state.suspend {
+            tofu_runtime::agent_checkpoint::Disposition::Suspend
+        } else {
+            tofu_runtime::agent_checkpoint::Disposition::Continue
+        })
     }
 }
-fn recover(provider:&dyn Provider,b:Budget,port:&dyn tofu_runtime::agent_checkpoint::Port,progress:Option<&dyn tofu_runtime::progress::Policy>)->(Arc<TerminalCandidate>,usize) {
-    let calls=Arc::new(AtomicUsize::new(0));
-    run_with_handler_recovery(provider,&Allow,b,Arc::new(Echo(calls.clone())),calls,progress,Some(port))
+fn recover(
+    provider: &dyn Provider,
+    b: Budget,
+    port: &dyn tofu_runtime::agent_checkpoint::Port,
+    progress: Option<&dyn tofu_runtime::progress::Policy>,
+) -> (Arc<TerminalCandidate>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    run_with_handler_recovery(
+        provider,
+        &Allow,
+        b,
+        Arc::new(Echo(calls.clone())),
+        calls,
+        progress,
+        Some(port),
+    )
 }
 #[test]
 fn completed_frontier_resumes_without_replaying_provider_or_tools() {
-    let port=Recovery::default();port.0.lock().unwrap().suspend=true;
-    let first=rounds(vec![tools("{}")]);let (paused,calls)=recover(&first,budget(),&port,None);
-    assert_eq!(paused.status,TaskStatus::Aborted);assert_eq!(calls,1);
-    assert_eq!(first.seen.lock().unwrap().len(),1);
-    let saved=port.0.lock().unwrap().saved.clone().unwrap();
-    assert_eq!(saved["next_round"],1);assert_eq!(saved["usage"].as_array().unwrap().len(),1);
-    port.0.lock().unwrap().suspend=false;
-    let second=rounds(vec![json!({"role":"assistant","content":"done"})]);
-    let (done,calls)=recover(&second,budget(),&port,None);
-    assert_eq!(done.status,TaskStatus::Done);assert_eq!(calls,0);
-    assert_eq!(second.seen.lock().unwrap().len(),1);
-    assert_eq!(second.seen.lock().unwrap()[0],saved["messages"].as_array().unwrap().clone());
-    assert_eq!(done.result.as_ref().unwrap()["llm_rounds"],2);
-    assert_eq!(done.result.as_ref().unwrap()["tool_calls"],1);
-    assert_eq!(done.result.as_ref().unwrap()["usage"].as_array().unwrap().len(),2);
-    assert_eq!(port.0.lock().unwrap().starts,vec![0,1]);
+    let port = Recovery::default();
+    port.0.lock().unwrap().suspend = true;
+    let first = rounds(vec![tools("{}")]);
+    let (paused, calls) = recover(&first, budget(), &port, None);
+    assert_eq!(paused.status, TaskStatus::Aborted);
+    assert_eq!(calls, 1);
+    assert_eq!(first.seen.lock().unwrap().len(), 1);
+    let saved = port.0.lock().unwrap().saved.clone().unwrap();
+    assert_eq!(saved["next_round"], 1);
+    assert_eq!(saved["usage"].as_array().unwrap().len(), 1);
+    port.0.lock().unwrap().suspend = false;
+    let second = rounds(vec![json!({"role":"assistant","content":"done"})]);
+    let (done, calls) = recover(&second, budget(), &port, None);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 0);
+    assert_eq!(second.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        second.seen.lock().unwrap()[0],
+        saved["messages"].as_array().unwrap().clone()
+    );
+    assert_eq!(done.result.as_ref().unwrap()["llm_rounds"], 2);
+    assert_eq!(done.result.as_ref().unwrap()["tool_calls"], 1);
+    assert_eq!(
+        done.result.as_ref().unwrap()["usage"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(port.0.lock().unwrap().starts, vec![0, 1]);
 }
 #[test]
 fn invalid_frontiers_and_failed_fences_refuse_before_more_effects() {
-    let source=Recovery::default();source.0.lock().unwrap().suspend=true;
-    recover(&rounds(vec![tools("{}")]),budget(),&source,None);
-    let saved=source.0.lock().unwrap().saved.clone().unwrap();
-    for field in ["owner_user_id","task_id","epoch","binding","next_round","tool_calls","round_limit","tool_limit","progress","messages","usage","extra"] {
-        let mut invalid=saved.clone();
-        invalid[field]=match field {"next_round"|"tool_calls"=>json!(0),"owner_user_id"=>json!(8),"round_limit"|"tool_limit"=>json!(999),"messages"|"usage"=>json!([]),"progress"=>json!({}),_=>json!("invalid")};
-        let port=Recovery::default();port.0.lock().unwrap().saved=Some(invalid);
-        let provider=rounds(vec![]);let (result,calls)=recover(&provider,budget(),&port,None);
-        assert_eq!(result.status,TaskStatus::Error,"{field}");assert_eq!(calls,0);
-        assert!(provider.seen.lock().unwrap().is_empty());assert!(port.0.lock().unwrap().starts.is_empty());
+    let source = Recovery::default();
+    source.0.lock().unwrap().suspend = true;
+    recover(&rounds(vec![tools("{}")]), budget(), &source, None);
+    let saved = source.0.lock().unwrap().saved.clone().unwrap();
+    for field in [
+        "owner_user_id",
+        "task_id",
+        "epoch",
+        "binding",
+        "next_round",
+        "tool_calls",
+        "round_limit",
+        "tool_limit",
+        "progress",
+        "messages",
+        "usage",
+        "extra",
+    ] {
+        let mut invalid = saved.clone();
+        invalid[field] = match field {
+            "next_round" | "tool_calls" => json!(0),
+            "owner_user_id" => json!(8),
+            "round_limit" | "tool_limit" => json!(999),
+            "messages" | "usage" => json!([]),
+            "progress" => json!({}),
+            _ => json!("invalid"),
+        };
+        let port = Recovery::default();
+        port.0.lock().unwrap().saved = Some(invalid);
+        let provider = rounds(vec![]);
+        let (result, calls) = recover(&provider, budget(), &port, None);
+        assert_eq!(result.status, TaskStatus::Error, "{field}");
+        assert_eq!(calls, 0);
+        assert!(provider.seen.lock().unwrap().is_empty());
+        assert!(port.0.lock().unwrap().starts.is_empty());
     }
-    for mode in ["inflight","begin","commit"] {
-        let port=Recovery::default();{
-            let mut state=port.0.lock().unwrap();state.inflight=mode=="inflight";state.reject_begin=mode=="begin";state.reject_commit=mode=="commit";
+    for mode in ["inflight", "begin", "commit"] {
+        let port = Recovery::default();
+        {
+            let mut state = port.0.lock().unwrap();
+            state.inflight = mode == "inflight";
+            state.reject_begin = mode == "begin";
+            state.reject_commit = mode == "commit";
         }
-        let provider=rounds(if mode=="commit" {vec![tools("{}")]} else {vec![]});
-        let (result,calls)=recover(&provider,budget(),&port,None);
-        assert_eq!(result.status,TaskStatus::Error);assert_eq!(calls,usize::from(mode=="commit"));
-        assert_eq!(provider.seen.lock().unwrap().len(),usize::from(mode=="commit"));
-        if mode=="commit" {
+        let provider = rounds(if mode == "commit" {
+            vec![tools("{}")]
+        } else {
+            vec![]
+        });
+        let (result, calls) = recover(&provider, budget(), &port, None);
+        assert_eq!(result.status, TaskStatus::Error);
+        assert_eq!(calls, usize::from(mode == "commit"));
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            usize::from(mode == "commit")
+        );
+        if mode == "commit" {
             assert!(port.0.lock().unwrap().inflight);
-            let (result,calls)=recover(&rounds(vec![]),budget(),&port,None);
-            assert_eq!(result.error.as_ref().unwrap()["kind"],"recovery_inflight");assert_eq!(calls,0);
+            let (result, calls) = recover(&rounds(vec![]), budget(), &port, None);
+            assert_eq!(result.error.as_ref().unwrap()["kind"], "recovery_inflight");
+            assert_eq!(calls, 0);
         }
     }
 }
 
 #[test]
 fn recovery_preserves_progress_streaks_and_total_tool_budget() {
-    use tofu_runtime::progress::{Context,Limits,Observation,Policy};
+    use tofu_runtime::progress::{Context, Limits, Observation, Policy};
     struct Same;
     impl Policy for Same {
-        fn limits(&self)->Limits {Limits{no_progress_rounds:2,nonretryable_failure_rounds:0}}
-        fn observe(&self,_:Context<'_>)->Result<Observation,Value>{Ok(Observation{evidence_ids:vec!["visible".into()],evidence_complete:true,..Default::default()})}
+        fn limits(&self) -> Limits {
+            Limits {
+                no_progress_rounds: 2,
+                nonretryable_failure_rounds: 0,
+            }
+        }
+        fn observe(&self, _: Context<'_>) -> Result<Observation, Value> {
+            Ok(Observation {
+                evidence_ids: vec!["visible".into()],
+                evidence_complete: true,
+                ..Default::default()
+            })
+        }
     }
-    let port=Recovery::default();port.0.lock().unwrap().suspend=true;
-    let mut b=budget();b.rounds=Some(5);
-    let (paused,calls)=recover(&rounds(vec![tools("{}")]),b,&port,Some(&Same));
-    assert_eq!(paused.status,TaskStatus::Aborted);assert_eq!(calls,1);
-    let saved=port.0.lock().unwrap().saved.clone().unwrap();
-    for field in ["last_calls","last_evidence","no_progress_streak","codec","extra"] {
-        let mut invalid=saved.clone();invalid["progress"][field]=match field {"no_progress_streak"=>json!(2),"last_calls"|"last_evidence"=>json!("A".repeat(64)),_=>json!("invalid")};
-        let bad=Recovery::default();bad.0.lock().unwrap().saved=Some(invalid);
-        let (result,count)=recover(&rounds(vec![]),b,&bad,Some(&Same));
-        assert_eq!(result.status,TaskStatus::Error);assert_eq!(count,0);assert!(bad.0.lock().unwrap().starts.is_empty());
+    let port = Recovery::default();
+    port.0.lock().unwrap().suspend = true;
+    let mut b = budget();
+    b.rounds = Some(5);
+    let (paused, calls) = recover(&rounds(vec![tools("{}")]), b, &port, Some(&Same));
+    assert_eq!(paused.status, TaskStatus::Aborted);
+    assert_eq!(calls, 1);
+    let saved = port.0.lock().unwrap().saved.clone().unwrap();
+    for field in [
+        "last_calls",
+        "last_evidence",
+        "no_progress_streak",
+        "codec",
+        "extra",
+    ] {
+        let mut invalid = saved.clone();
+        invalid["progress"][field] = match field {
+            "no_progress_streak" => json!(2),
+            "last_calls" | "last_evidence" => json!("A".repeat(64)),
+            _ => json!("invalid"),
+        };
+        let bad = Recovery::default();
+        bad.0.lock().unwrap().saved = Some(invalid);
+        let (result, count) = recover(&rounds(vec![]), b, &bad, Some(&Same));
+        assert_eq!(result.status, TaskStatus::Error);
+        assert_eq!(count, 0);
+        assert!(bad.0.lock().unwrap().starts.is_empty());
     }
-    port.0.lock().unwrap().suspend=false;
-    let provider=rounds(vec![tools("{}"),tools("{}")]);
-    let (halted,calls)=recover(&provider,b,&port,Some(&Same));
-    assert_eq!(calls,2);assert_eq!(halted.error.as_ref().unwrap()["kind"],"agent_no_progress");
-    assert_eq!(halted.error.as_ref().unwrap()["noProgressStreak"],2);
-    assert_eq!(port.0.lock().unwrap().starts,vec![0,1,2]);
-    let limited=Recovery::default();limited.0.lock().unwrap().suspend=true;
-    let mut b=budget();b.tool_calls=Some(1);
-    recover(&rounds(vec![tools("{}")]),b,&limited,None);
-    limited.0.lock().unwrap().suspend=false;
-    let (halted,calls)=recover(&rounds(vec![tools("{}")]),b,&limited,None);
-    assert_eq!(calls,0);assert_eq!(halted.error.as_ref().unwrap()["kind"],"agent_tool_budget");
+    port.0.lock().unwrap().suspend = false;
+    let provider = rounds(vec![tools("{}"), tools("{}")]);
+    let (halted, calls) = recover(&provider, b, &port, Some(&Same));
+    assert_eq!(calls, 2);
+    assert_eq!(halted.error.as_ref().unwrap()["kind"], "agent_no_progress");
+    assert_eq!(halted.error.as_ref().unwrap()["noProgressStreak"], 2);
+    assert_eq!(port.0.lock().unwrap().starts, vec![0, 1, 2]);
+    let limited = Recovery::default();
+    limited.0.lock().unwrap().suspend = true;
+    let mut b = budget();
+    b.tool_calls = Some(1);
+    recover(&rounds(vec![tools("{}")]), b, &limited, None);
+    limited.0.lock().unwrap().suspend = false;
+    let (halted, calls) = recover(&rounds(vec![tools("{}")]), b, &limited, None);
+    assert_eq!(calls, 0);
+    assert_eq!(halted.error.as_ref().unwrap()["kind"], "agent_tool_budget");
 }
 
 #[test]
 fn recovery_load_cancel_dominates_loader_error_before_provider() {
-    use tofu_runtime::agent_checkpoint::{Disposition,Identity,Port,View};
+    use tofu_runtime::agent_checkpoint::{Disposition, Identity, Port, View};
     struct Stop;
     impl Port for Stop {
-        fn binding(&self)->&str {"bound"}
-        fn load(&self,identity:Identity<'_>)->Result<Option<Value>,Value>{identity.session.request_cancel("recovery_stop").unwrap();Err(json!({"kind":"loader_failed"}))}
-        fn begin(&self,_:Identity<'_>,_:usize)->Result<(),Value>{panic!("cancelled recovery began a round")}
-        fn complete(&self,_:View<'_>)->Result<Disposition,Value>{panic!("cancelled recovery committed")}
+        fn binding(&self) -> &str {
+            "bound"
+        }
+        fn load(&self, identity: Identity<'_>) -> Result<Option<Value>, Value> {
+            identity.session.request_cancel("recovery_stop").unwrap();
+            Err(json!({"kind":"loader_failed"}))
+        }
+        fn begin(&self, _: Identity<'_>, _: usize) -> Result<(), Value> {
+            panic!("cancelled recovery began a round")
+        }
+        fn complete(&self, _: View<'_>) -> Result<Disposition, Value> {
+            panic!("cancelled recovery committed")
+        }
     }
-    let calls=Arc::new(AtomicUsize::new(0));let provider=rounds(vec![]);
-    let (result,calls)=run_with_handler_recovery(&provider,&Allow,budget(),Arc::new(Echo(calls.clone())),calls,None,Some(&Stop));
-    assert_eq!(result.status,TaskStatus::Aborted);assert_eq!(calls,0);assert!(provider.seen.lock().unwrap().is_empty());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = rounds(vec![]);
+    let (result, calls) = run_with_handler_recovery(
+        &provider,
+        &Allow,
+        budget(),
+        Arc::new(Echo(calls.clone())),
+        calls,
+        None,
+        Some(&Stop),
+    );
+    assert_eq!(result.status, TaskStatus::Aborted);
+    assert_eq!(calls, 0);
+    assert!(provider.seen.lock().unwrap().is_empty());
 }
-
 
 #[path = "support/checkpoint_store.rs"]
 mod checkpoint_store;
 #[test]
 fn journal_port_resumes_agent_once_and_refuses_failed_begin_before_provider() {
-    use tofu_runtime::checkpoint_journal::{Journal,Policy,Scope,Recovery};
+    use tofu_runtime::checkpoint_journal::{Journal, Policy, Recovery, Scope};
     struct Restore(AtomicUsize);
     impl Recovery for Restore {
-        fn restore(&self,identity:tofu_runtime::agent_checkpoint::Identity<'_>,state:&Value)->Result<(),Value>{
-            assert_eq!(identity.owner,7);assert_eq!(state["next_round"],1);
-            self.0.fetch_add(1,Ordering::SeqCst);Ok(())
+        fn restore(
+            &self,
+            identity: tofu_runtime::agent_checkpoint::Identity<'_>,
+            state: &Value,
+        ) -> Result<(), Value> {
+            assert_eq!(identity.owner, 7);
+            assert_eq!(state["next_round"], 1);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
-    let store=checkpoint_store::MemoryStore::default();let restoration=Restore(AtomicUsize::new(0));
-    let journal=Journal::new(Scope{owner:7,task_id:"agent".into(),epoch:"epoch".into(),
-        binding:"fixture-model-and-tools".into()},&store,1048576,1024).unwrap();
-    let first=Policy::new(journal.acquire("first").unwrap(),&restoration,true);
-    let provider=rounds(vec![tools("{}")]);let (paused,calls)=recover(&provider,budget(),&first,None);
-    assert_eq!(paused.status,TaskStatus::Aborted);assert_eq!(calls,1);first.lease.release().unwrap();
-    let second=Policy::new(journal.acquire("second").unwrap(),&restoration,false);
-    let provider=rounds(vec![json!({"role":"assistant","content":"done"})]);
-    let (done,calls)=recover(&provider,budget(),&second,None);
-    assert_eq!(done.status,TaskStatus::Done);assert_eq!(calls,0);assert_eq!(restoration.0.load(Ordering::SeqCst),1);
-    second.lease.seal().unwrap();assert!(journal.acquire("third").is_err());
+    let store = checkpoint_store::MemoryStore::default();
+    let restoration = Restore(AtomicUsize::new(0));
+    let journal = Journal::new(
+        Scope {
+            owner: 7,
+            task_id: "agent".into(),
+            epoch: "epoch".into(),
+            binding: "fixture-model-and-tools".into(),
+        },
+        &store,
+        1048576,
+        1024,
+    )
+    .unwrap();
+    let first = Policy::new(journal.acquire("first").unwrap(), &restoration, true);
+    let provider = rounds(vec![tools("{}")]);
+    let (paused, calls) = recover(&provider, budget(), &first, None);
+    assert_eq!(paused.status, TaskStatus::Aborted);
+    assert_eq!(calls, 1);
+    first.lease.release().unwrap();
+    let second = Policy::new(journal.acquire("second").unwrap(), &restoration, false);
+    let provider = rounds(vec![json!({"role":"assistant","content":"done"})]);
+    let (done, calls) = recover(&provider, budget(), &second, None);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 0);
+    assert_eq!(restoration.0.load(Ordering::SeqCst), 1);
+    second.lease.seal().unwrap();
+    assert!(journal.acquire("third").is_err());
 
-    let store=checkpoint_store::MemoryStore::default();let journal=Journal::new(Scope{owner:7,
-        task_id:"agent".into(),epoch:"epoch".into(),binding:"fixture-model-and-tools".into()},&store,1048576,1024).unwrap();
-    let policy=Policy::new(journal.acquire("failed").unwrap(),&restoration,false);
-    store.fail_before.store(true,Ordering::Release);
-    let provider=rounds(vec![tools("{}")]);let (error,calls)=recover(&provider,budget(),&policy,None);
-    assert_eq!(error.status,TaskStatus::Error);assert_eq!(calls,0);assert!(provider.seen.lock().unwrap().is_empty());
+    let store = checkpoint_store::MemoryStore::default();
+    let journal = Journal::new(
+        Scope {
+            owner: 7,
+            task_id: "agent".into(),
+            epoch: "epoch".into(),
+            binding: "fixture-model-and-tools".into(),
+        },
+        &store,
+        1048576,
+        1024,
+    )
+    .unwrap();
+    let policy = Policy::new(journal.acquire("failed").unwrap(), &restoration, false);
+    store.fail_before.store(true, Ordering::Release);
+    let provider = rounds(vec![tools("{}")]);
+    let (error, calls) = recover(&provider, budget(), &policy, None);
+    assert_eq!(error.status, TaskStatus::Error);
+    assert_eq!(calls, 0);
+    assert!(provider.seen.lock().unwrap().is_empty());
     assert!(journal.acquire("another").is_err());
 }
 
-
 #[test]
 fn agent_terminal_persistence_automatically_seals_completion_and_preserves_suspend() {
-    use tofu_runtime::checkpoint_journal::{Journal,OwnedLease,OwnedPolicy,Scope,Recovery};
-    use tofu_runtime::task::{TerminalPersistence,PortError};
+    use tofu_runtime::checkpoint_journal::{Journal, OwnedLease, OwnedPolicy, Recovery, Scope};
+    use tofu_runtime::task::{PortError, TerminalPersistence};
     struct Restore;
     impl Recovery for Restore {
-        fn restore(&self,_:tofu_runtime::agent_checkpoint::Identity<'_>,_:&Value)->Result<(),Value>{Ok(())}
-    }
-    struct Persist(Arc<checkpoint_store::MemoryStore>,bool);
-    impl TerminalPersistence for Persist {
-        fn persist_once(&self,_:&TerminalCandidate)->Result<(),PortError>{
-            assert_eq!(self.0.record.lock().unwrap().as_ref().unwrap().1["phase"],if self.1 {"completed"}else{"terminal"});Ok(())
+        fn restore(
+            &self,
+            _: tofu_runtime::agent_checkpoint::Identity<'_>,
+            _: &Value,
+        ) -> Result<(), Value> {
+            Ok(())
         }
     }
-    for suspend in [false,true] {
-        let store=Arc::new(checkpoint_store::MemoryStore::default());let journal=Journal::new(Scope{owner:7,task_id:"agent".into(),epoch:"epoch".into(),binding:"fixture-model-and-tools".into()},store.as_ref(),65536,1024).unwrap();
-        let lease=OwnedLease::acquire(Scope{owner:7,task_id:"agent".into(),epoch:"epoch".into(),binding:"fixture-model-and-tools".into()},store.clone(),65536,1024,"run").unwrap();
-        let policy=OwnedPolicy::new(lease,Arc::new(Restore),suspend);
-        let persistence=policy.terminal_persistence(Arc::new(Persist(store.clone(),suspend))).unwrap();
-        let sessions=Sessions::new();let (task,output)=task_with_persistence(&sessions,None,Some(persistence));
-        let calls=Arc::new(AtomicUsize::new(0));let handlers=Registry::new(7,"epoch",vec![("echo".into(),Arc::new(Echo(calls.clone())) as Arc<dyn Handler>)]).unwrap();let catalog=catalog();
-        let provider=rounds(if suspend {vec![tools("{}")]}else{vec![tools("{}"),json!({"role":"assistant","content":"done"})]});
-        let agent=Agent{provider:&provider,catalog:&catalog,handlers:&handlers,authorization:&Allow,feedback:&Text,sessions:&sessions,epoch:"epoch",budget:budget(),checkpoints:Some(&policy),progress:None,scheduling:None,approvals:None,round_admission:None};
-        let candidate=agent.run(&task,7,"agent",vec![json!({"role":"user","content":"hello"})]).unwrap();
-        assert_eq!(candidate.status,if suspend {TaskStatus::Aborted}else{TaskStatus::Done});assert_eq!(calls.load(Ordering::SeqCst),1);assert_eq!(provider.seen.lock().unwrap().len(),if suspend {1}else{2});assert_eq!(output.0.lock().unwrap().len(),1);
-        if suspend {policy.release().unwrap();assert!(journal.acquire("resume").is_ok());}else{assert!(journal.acquire("resume").is_err());}
+    struct Persist(Arc<checkpoint_store::MemoryStore>, bool);
+    impl TerminalPersistence for Persist {
+        fn persist_once(&self, _: &TerminalCandidate) -> Result<(), PortError> {
+            assert_eq!(
+                self.0.record.lock().unwrap().as_ref().unwrap().1["phase"],
+                if self.1 { "completed" } else { "terminal" }
+            );
+            Ok(())
+        }
+    }
+    for suspend in [false, true] {
+        let store = Arc::new(checkpoint_store::MemoryStore::default());
+        let journal = Journal::new(
+            Scope {
+                owner: 7,
+                task_id: "agent".into(),
+                epoch: "epoch".into(),
+                binding: "fixture-model-and-tools".into(),
+            },
+            store.as_ref(),
+            65536,
+            1024,
+        )
+        .unwrap();
+        let lease = OwnedLease::acquire(
+            Scope {
+                owner: 7,
+                task_id: "agent".into(),
+                epoch: "epoch".into(),
+                binding: "fixture-model-and-tools".into(),
+            },
+            store.clone(),
+            65536,
+            1024,
+            "run",
+        )
+        .unwrap();
+        let policy = OwnedPolicy::new(lease, Arc::new(Restore), suspend);
+        let persistence = policy
+            .terminal_persistence(Arc::new(Persist(store.clone(), suspend)))
+            .unwrap();
+        let sessions = Sessions::new();
+        let (task, output) = task_with_persistence(&sessions, None, Some(persistence));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handlers = Registry::new(
+            7,
+            "epoch",
+            vec![(
+                "echo".into(),
+                Arc::new(Echo(calls.clone())) as Arc<dyn Handler>,
+            )],
+        )
+        .unwrap();
+        let catalog = catalog();
+        let provider = rounds(if suspend {
+            vec![tools("{}")]
+        } else {
+            vec![tools("{}"), json!({"role":"assistant","content":"done"})]
+        });
+        let agent = Agent {
+            provider: &provider,
+            catalog: &catalog,
+            handlers: &handlers,
+            authorization: &Allow,
+            feedback: &Text,
+            sessions: &sessions,
+            epoch: "epoch",
+            budget: budget(),
+            checkpoints: Some(&policy),
+            progress: None,
+            scheduling: None,
+            approvals: None,
+            round_admission: None,
+        };
+        let candidate = agent
+            .run(
+                &task,
+                7,
+                "agent",
+                vec![json!({"role":"user","content":"hello"})],
+            )
+            .unwrap();
+        assert_eq!(
+            candidate.status,
+            if suspend {
+                TaskStatus::Aborted
+            } else {
+                TaskStatus::Done
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            if suspend { 1 } else { 2 }
+        );
+        assert_eq!(output.0.lock().unwrap().len(), 1);
+        if suspend {
+            policy.release().unwrap();
+            assert!(journal.acquire("resume").is_ok());
+        } else {
+            assert!(journal.acquire("resume").is_err());
+        }
     }
 }
 
 #[test]
 fn absent_round_limit_preserves_other_admission_boundaries() {
-    let messages = (0..7).map(|_| tools("{}")).chain(std::iter::once(json!({"role":"assistant","content":"done"}))).collect();
+    let messages = (0..7)
+        .map(|_| tools("{}"))
+        .chain(std::iter::once(
+            json!({"role":"assistant","content":"done"}),
+        ))
+        .collect();
     let p = rounds(messages);
     let mut b = budget();
     b.rounds = None;
-    let (done,calls) = run(&p,&Allow,b);
-    assert_eq!(done.status,TaskStatus::Done);
-    assert_eq!(calls,7);
-    assert_eq!(p.seen.lock().unwrap().len(),8);
-    let p = rounds(vec![tools("{}"),tools("{}")]);
+    let (done, calls) = run(&p, &Allow, b);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 7);
+    assert_eq!(p.seen.lock().unwrap().len(), 8);
+    let p = rounds(vec![tools("{}"), tools("{}")]);
     b.tool_calls = Some(1);
-    let (failed,calls) = run(&p,&Allow,b);
-    assert_eq!(failed.status,TaskStatus::Error);
-    assert_eq!(calls,1);
+    let (failed, calls) = run(&p, &Allow, b);
+    assert_eq!(failed.status, TaskStatus::Error);
+    assert_eq!(calls, 1);
 }
 
 #[test]
 fn unbounded_round_checkpoint_cannot_change_its_declared_limit() {
     let port = Recovery::default();
     port.0.lock().unwrap().suspend = true;
-    let mut b = budget(); b.rounds = None;
-    let (paused,calls) = recover(&rounds(vec![tools("{}")]),b,&port,None);
-    assert_eq!(paused.status,TaskStatus::Aborted);
-    assert_eq!(calls,1);
+    let mut b = budget();
+    b.rounds = None;
+    let (paused, calls) = recover(&rounds(vec![tools("{}")]), b, &port, None);
+    assert_eq!(paused.status, TaskStatus::Aborted);
+    assert_eq!(calls, 1);
     assert!(port.0.lock().unwrap().saved.as_ref().unwrap()["round_limit"].is_null());
-    port.0.lock().unwrap().suspend=false;
+    port.0.lock().unwrap().suspend = false;
     let p = rounds(vec![json!({"role":"assistant","content":"done"})]);
-    let mut changed=b;changed.rounds=Some(3);
-    let (refused,calls)=recover(&p,changed,&port,None);
-    assert_eq!(refused.status,TaskStatus::Error);
-    assert_eq!(calls,0);
+    let mut changed = b;
+    changed.rounds = Some(3);
+    let (refused, calls) = recover(&p, changed, &port, None);
+    assert_eq!(refused.status, TaskStatus::Error);
+    assert_eq!(calls, 0);
     assert!(p.seen.lock().unwrap().is_empty());
     let p = rounds(vec![json!({"role":"assistant","content":"done"})]);
-    let (done,calls)=recover(&p,b,&port,None);
-    assert_eq!(done.status,TaskStatus::Done);
-    assert_eq!(calls,0);
+    let (done, calls) = recover(&p, b, &port, None);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 0);
 }
 
 #[test]
 fn absent_total_tool_limit_continues_and_zero_refuses_before_effects() {
-    let mut b=budget();b.rounds=None;b.tool_calls=None;
-    let messages=(0..12).map(|_|tools("{}")).chain(std::iter::once(json!({"role":"assistant","content":"done"}))).collect();
-    let provider=rounds(messages);
-    let (done,calls)=run(&provider,&Allow,b);
-    assert_eq!(done.status,TaskStatus::Done);assert_eq!(calls,12);
-    assert_eq!(provider.seen.lock().unwrap().len(),13);
-    b.tool_calls=Some(0);
-    let (failed,calls)=run(&rounds(vec![tools("{}")]),&Allow,b);
-    assert_eq!(failed.error.as_ref().unwrap()["kind"],"agent_tool_budget");assert_eq!(calls,0);
-    let (done,calls)=run(&rounds(vec![json!({"role":"assistant","content":"answer"})]),&Allow,b);
-    assert_eq!(done.status,TaskStatus::Done);assert_eq!(calls,0);
+    let mut b = budget();
+    b.rounds = None;
+    b.tool_calls = None;
+    let messages = (0..12)
+        .map(|_| tools("{}"))
+        .chain(std::iter::once(
+            json!({"role":"assistant","content":"done"}),
+        ))
+        .collect();
+    let provider = rounds(messages);
+    let (done, calls) = run(&provider, &Allow, b);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 12);
+    assert_eq!(provider.seen.lock().unwrap().len(), 13);
+    b.tool_calls = Some(0);
+    let (failed, calls) = run(&rounds(vec![tools("{}")]), &Allow, b);
+    assert_eq!(failed.error.as_ref().unwrap()["kind"], "agent_tool_budget");
+    assert_eq!(calls, 0);
+    let (done, calls) = run(
+        &rounds(vec![json!({"role":"assistant","content":"answer"})]),
+        &Allow,
+        b,
+    );
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 0);
 }
 
 #[test]
 fn nullable_total_tool_checkpoint_keeps_exact_recovery_policy() {
-    let port=Recovery::default();port.0.lock().unwrap().suspend=true;
-    let mut b=budget();b.rounds=None;b.tool_calls=None;
-    let (paused,calls)=recover(&rounds(vec![tools("{}")]),b,&port,None);
-    assert_eq!(paused.status,TaskStatus::Aborted);assert_eq!(calls,1);
+    let port = Recovery::default();
+    port.0.lock().unwrap().suspend = true;
+    let mut b = budget();
+    b.rounds = None;
+    b.tool_calls = None;
+    let (paused, calls) = recover(&rounds(vec![tools("{}")]), b, &port, None);
+    assert_eq!(paused.status, TaskStatus::Aborted);
+    assert_eq!(calls, 1);
     assert!(port.0.lock().unwrap().saved.as_ref().unwrap()["tool_limit"].is_null());
-    port.0.lock().unwrap().suspend=false;
-    let mut changed=b;changed.tool_calls=Some(8);
-    let provider=rounds(vec![json!({"role":"assistant","content":"done"})]);
-    let (failed,calls)=recover(&provider,changed,&port,None);
-    assert_eq!(failed.status,TaskStatus::Error);assert_eq!(calls,0);
+    port.0.lock().unwrap().suspend = false;
+    let mut changed = b;
+    changed.tool_calls = Some(8);
+    let provider = rounds(vec![json!({"role":"assistant","content":"done"})]);
+    let (failed, calls) = recover(&provider, changed, &port, None);
+    assert_eq!(failed.status, TaskStatus::Error);
+    assert_eq!(calls, 0);
     assert!(provider.seen.lock().unwrap().is_empty());
-    let (done,calls)=recover(&provider,b,&port,None);
-    assert_eq!(done.status,TaskStatus::Done);assert_eq!(calls,0);
-    assert_eq!(provider.seen.lock().unwrap().len(),1);
+    let (done, calls) = recover(&provider, b, &port, None);
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(calls, 0);
+    assert_eq!(provider.seen.lock().unwrap().len(), 1);
 }
 
-struct PendingProgress { fail: bool, observed: AtomicUsize }
+struct PendingProgress {
+    fail: bool,
+    observed: AtomicUsize,
+}
 impl tofu_runtime::progress::Policy for PendingProgress {
     fn limits(&self) -> tofu_runtime::progress::Limits {
-        tofu_runtime::progress::Limits { no_progress_rounds: 2, nonretryable_failure_rounds: 0 }
+        tofu_runtime::progress::Limits {
+            no_progress_rounds: 2,
+            nonretryable_failure_rounds: 0,
+        }
     }
-    fn observe(&self, context: tofu_runtime::progress::Context<'_>) -> Result<tofu_runtime::progress::Observation,Value> {
-        assert_eq!(context.round,0);
-        self.observed.fetch_add(1,Ordering::SeqCst);
-        if self.fail { return Err(json!({"kind":"worker_lost_after_tool"})); }
-        assert_eq!(context.messages.last().unwrap()["content"],"observed existing effect");
-        Ok(tofu_runtime::progress::Observation { world_version:"world-after-tool".into(), evidence_ids:vec!["effect-1".into()],evidence_complete:true,..Default::default() })
+    fn observe(
+        &self,
+        context: tofu_runtime::progress::Context<'_>,
+    ) -> Result<tofu_runtime::progress::Observation, Value> {
+        assert_eq!(context.round, 0);
+        self.observed.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(json!({"kind":"worker_lost_after_tool"}));
+        }
+        assert_eq!(
+            context.messages.last().unwrap()["content"],
+            "observed existing effect"
+        );
+        Ok(tofu_runtime::progress::Observation {
+            world_version: "world-after-tool".into(),
+            evidence_ids: vec!["effect-1".into()],
+            evidence_complete: true,
+            ..Default::default()
+        })
     }
 }
-struct PendingRecovery { mode: &'static str, restored: AtomicUsize }
+struct PendingRecovery {
+    mode: &'static str,
+    restored: AtomicUsize,
+}
 impl tofu_runtime::checkpoint_journal::Recovery for PendingRecovery {
-    fn restore(&self, identity:tofu_runtime::agent_checkpoint::Identity<'_>, saved:&Value) -> Result<(),Value> {
-        assert_eq!((identity.owner,identity.task_id),(7,"agent"));
-        assert_eq!(saved["usage"],json!([{"total_tokens":1}]));
-        assert_eq!(saved["next_round"],1);
-        self.restored.fetch_add(1,Ordering::SeqCst); Ok(())
+    fn restore(
+        &self,
+        identity: tofu_runtime::agent_checkpoint::Identity<'_>,
+        saved: &Value,
+    ) -> Result<(), Value> {
+        assert_eq!((identity.owner, identity.task_id), (7, "agent"));
+        assert_eq!(saved["usage"], json!([{"total_tokens":1}]));
+        assert_eq!(saved["next_round"], 1);
+        self.restored.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
-    fn reconcile(&self, identity:tofu_runtime::agent_checkpoint::Identity<'_>, saved:&Value)
-        -> Result<Vec<tofu_runtime::agent_checkpoint::ReconciledTool>,Value> {
+    fn reconcile(
+        &self,
+        identity: tofu_runtime::agent_checkpoint::Identity<'_>,
+        saved: &Value,
+    ) -> Result<Vec<tofu_runtime::agent_checkpoint::ReconciledTool>, Value> {
         use tofu_runtime::agent_checkpoint::ReconciledTool;
-        assert_eq!(saved["messages"].as_array().unwrap().last().unwrap()["tool_calls"][0]["id"],"a1");
-        if self.mode=="unknown" { return Err(json!({"kind":"effect_outcome_unknown"})); }
-        if self.mode=="missing" { return Ok(vec![]); }
-        if self.mode=="cancel" { identity.session.request_cancel("owner_stop").unwrap(); }
-        let content=if self.mode=="oversized" {"x".repeat(4097)} else {"observed existing effect".into()};
-        let mut observations: Vec<_> = saved["messages"].as_array().unwrap().last().unwrap()["tool_calls"]
-            .as_array().unwrap().iter().map(|call| ReconciledTool {
-                call_id:if self.mode=="wrong_call" {"other".into()} else {call["id"].as_str().unwrap().into()},
-                content:json!(content),
-            }).collect();
-        if self.mode=="missing_one" { observations.pop(); }
-        if self.mode=="reordered" { observations.reverse(); }
+        assert_eq!(
+            saved["messages"].as_array().unwrap().last().unwrap()["tool_calls"][0]["id"],
+            "a1"
+        );
+        if self.mode == "unknown" {
+            return Err(json!({"kind":"effect_outcome_unknown"}));
+        }
+        if self.mode == "missing" {
+            return Ok(vec![]);
+        }
+        if self.mode == "cancel" {
+            identity.session.request_cancel("owner_stop").unwrap();
+        }
+        let content = if self.mode == "oversized" {
+            "x".repeat(4097)
+        } else {
+            "observed existing effect".into()
+        };
+        let mut observations: Vec<_> = saved["messages"].as_array().unwrap().last().unwrap()
+            ["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| ReconciledTool {
+                call_id: if self.mode == "wrong_call" {
+                    "other".into()
+                } else {
+                    call["id"].as_str().unwrap().into()
+                },
+                content: json!(content),
+            })
+            .collect();
+        if self.mode == "missing_one" {
+            observations.pop();
+        }
+        if self.mode == "reordered" {
+            observations.reverse();
+        }
         Ok(observations)
     }
 }
 
 #[test]
 fn paid_pending_batch_reconciles_without_replaying_tools_or_old_model_round() {
-    use tofu_runtime::checkpoint_journal::{Journal,Policy,Scope};
-    for (mode,count) in [("proved",1),("proved",2),("unknown",1),("missing",1),
-        ("wrong_call",1),("oversized",1),("cancel",1),("missing_one",2),("reordered",2)] {
-        let store=checkpoint_store::MemoryStore::default();
-        *store.writer.lock().unwrap()=Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
-        let journal=Journal::new(Scope {owner:7,task_id:"agent".into(),epoch:"epoch".into(),binding:"fixture-model-and-tools".into()},&store,65536,1024).unwrap();
-        let restoration=PendingRecovery {mode,restored:AtomicUsize::new(0)};
-        let first=Policy::new(journal.acquire("first").unwrap(),&restoration,false);
-        let mut batch=tools("{}");
-        if count==2 { let mut second=batch["tool_calls"][0].clone();second["id"]=json!("a2");batch["tool_calls"].as_array_mut().unwrap().push(second); }
-        let provider=rounds(vec![batch]);
-        let probe=PendingProgress {fail:true,observed:AtomicUsize::new(0)};
-        let (failed,calls)=recover(&provider,budget(),&first,Some(&probe));
-        assert_eq!(failed.status,TaskStatus::Error); assert_eq!(calls,count);
-        assert_eq!(provider.seen.lock().unwrap().len(),1);
-        assert_eq!(store.record.lock().unwrap().as_ref().unwrap().1["phase"],"tools_pending");
+    use tofu_runtime::checkpoint_journal::{Journal, Policy, Scope};
+    for (mode, count) in [
+        ("proved", 1),
+        ("proved", 2),
+        ("unknown", 1),
+        ("missing", 1),
+        ("wrong_call", 1),
+        ("oversized", 1),
+        ("cancel", 1),
+        ("missing_one", 2),
+        ("reordered", 2),
+    ] {
+        let store = checkpoint_store::MemoryStore::default();
+        *store.writer.lock().unwrap() =
+            Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+        let journal = Journal::new(
+            Scope {
+                owner: 7,
+                task_id: "agent".into(),
+                epoch: "epoch".into(),
+                binding: "fixture-model-and-tools".into(),
+            },
+            &store,
+            65536,
+            1024,
+        )
+        .unwrap();
+        let restoration = PendingRecovery {
+            mode,
+            restored: AtomicUsize::new(0),
+        };
+        let first = Policy::new(journal.acquire("first").unwrap(), &restoration, false);
+        let mut batch = tools("{}");
+        if count == 2 {
+            let mut second = batch["tool_calls"][0].clone();
+            second["id"] = json!("a2");
+            batch["tool_calls"].as_array_mut().unwrap().push(second);
+        }
+        let provider = rounds(vec![batch]);
+        let probe = PendingProgress {
+            fail: true,
+            observed: AtomicUsize::new(0),
+        };
+        let (failed, calls) = recover(&provider, budget(), &first, Some(&probe));
+        assert_eq!(failed.status, TaskStatus::Error);
+        assert_eq!(calls, count);
+        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.record.lock().unwrap().as_ref().unwrap().1["phase"],
+            "tools_pending"
+        );
         assert!(journal.recover("second").is_err());
-        store.writer_dead.store(true,Ordering::SeqCst);
-        let second=Policy::new(journal.recover("second").unwrap(),&restoration,false);
-        let provider=rounds(if mode=="proved" {vec![json!({"role":"assistant","content":"done"})]} else {vec![]});
-        let probe=PendingProgress {fail:false,observed:AtomicUsize::new(0)};
-        let (result,calls)=recover(&provider,budget(),&second,Some(&probe));
-        assert_eq!(calls,0,"{mode}");
-        assert_eq!(restoration.restored.load(Ordering::SeqCst),1);
-        if mode=="proved" {
-            assert_eq!(result.status,TaskStatus::Done);
-            let result=result.result.as_ref().unwrap();
-            assert_eq!(result["usage"],json!([{"total_tokens":1},{"total_tokens":1}]));
-            assert_eq!(result["llm_rounds"],2); assert_eq!(result["tool_calls"],count);
-            assert_eq!(provider.seen.lock().unwrap().len(),1);
-            assert_eq!(probe.observed.load(Ordering::SeqCst),1);
+        store.writer_dead.store(true, Ordering::SeqCst);
+        let second = Policy::new(journal.recover("second").unwrap(), &restoration, false);
+        let provider = rounds(if mode == "proved" {
+            vec![json!({"role":"assistant","content":"done"})]
         } else {
-            assert_eq!(result.status,if mode=="cancel" {TaskStatus::Aborted} else {TaskStatus::Error});
-            assert!(provider.seen.lock().unwrap().is_empty(),"{mode}");
-            assert_eq!(probe.observed.load(Ordering::SeqCst),0);
-            assert_eq!(store.record.lock().unwrap().as_ref().unwrap().1["phase"],"tools_pending");
+            vec![]
+        });
+        let probe = PendingProgress {
+            fail: false,
+            observed: AtomicUsize::new(0),
+        };
+        let (result, calls) = recover(&provider, budget(), &second, Some(&probe));
+        assert_eq!(calls, 0, "{mode}");
+        assert_eq!(restoration.restored.load(Ordering::SeqCst), 1);
+        if mode == "proved" {
+            assert_eq!(result.status, TaskStatus::Done);
+            let result = result.result.as_ref().unwrap();
+            assert_eq!(
+                result["usage"],
+                json!([{"total_tokens":1},{"total_tokens":1}])
+            );
+            assert_eq!(result["llm_rounds"], 2);
+            assert_eq!(result["tool_calls"], count);
+            assert_eq!(provider.seen.lock().unwrap().len(), 1);
+            assert_eq!(probe.observed.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(
+                result.status,
+                if mode == "cancel" {
+                    TaskStatus::Aborted
+                } else {
+                    TaskStatus::Error
+                }
+            );
+            assert!(provider.seen.lock().unwrap().is_empty(), "{mode}");
+            assert_eq!(probe.observed.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                store.record.lock().unwrap().as_ref().unwrap().1["phase"],
+                "tools_pending"
+            );
         }
     }
 }
 
 #[test]
 fn pending_recovery_keeps_prior_progress_streak_and_halts_before_new_reservation() {
-    use tofu_runtime::checkpoint_journal::{Journal,Policy,Scope,Recovery};
-    struct Progress { fail_second: bool }
+    use tofu_runtime::checkpoint_journal::{Journal, Policy, Recovery, Scope};
+    struct Progress {
+        fail_second: bool,
+    }
     impl tofu_runtime::progress::Policy for Progress {
-        fn limits(&self)->tofu_runtime::progress::Limits {
-            tofu_runtime::progress::Limits {no_progress_rounds:1,nonretryable_failure_rounds:0}
+        fn limits(&self) -> tofu_runtime::progress::Limits {
+            tofu_runtime::progress::Limits {
+                no_progress_rounds: 1,
+                nonretryable_failure_rounds: 0,
+            }
         }
-        fn observe(&self, context:tofu_runtime::progress::Context<'_>)->Result<tofu_runtime::progress::Observation,Value> {
-            if self.fail_second && context.round==1 { return Err(json!({"kind":"worker_lost"})); }
-            Ok(tofu_runtime::progress::Observation {world_version:"same".into(),evidence_complete:true,..Default::default()})
+        fn observe(
+            &self,
+            context: tofu_runtime::progress::Context<'_>,
+        ) -> Result<tofu_runtime::progress::Observation, Value> {
+            if self.fail_second && context.round == 1 {
+                return Err(json!({"kind":"worker_lost"}));
+            }
+            Ok(tofu_runtime::progress::Observation {
+                world_version: "same".into(),
+                evidence_complete: true,
+                ..Default::default()
+            })
         }
     }
     struct Restore;
     impl Recovery for Restore {
-        fn restore(&self,_:tofu_runtime::agent_checkpoint::Identity<'_>,state:&Value)->Result<(),Value> {
-            assert_eq!(state["next_round"],2);assert_eq!(state["usage"].as_array().unwrap().len(),2);Ok(())
+        fn restore(
+            &self,
+            _: tofu_runtime::agent_checkpoint::Identity<'_>,
+            state: &Value,
+        ) -> Result<(), Value> {
+            assert_eq!(state["next_round"], 2);
+            assert_eq!(state["usage"].as_array().unwrap().len(), 2);
+            Ok(())
         }
-        fn reconcile(&self,_:tofu_runtime::agent_checkpoint::Identity<'_>,_:&Value)
-            ->Result<Vec<tofu_runtime::agent_checkpoint::ReconciledTool>,Value> {
-            Ok(vec![tofu_runtime::agent_checkpoint::ReconciledTool {call_id:"a1".into(),content:json!("existing effect")}])
+        fn reconcile(
+            &self,
+            _: tofu_runtime::agent_checkpoint::Identity<'_>,
+            _: &Value,
+        ) -> Result<Vec<tofu_runtime::agent_checkpoint::ReconciledTool>, Value> {
+            Ok(vec![tofu_runtime::agent_checkpoint::ReconciledTool {
+                call_id: "a1".into(),
+                content: json!("existing effect"),
+            }])
         }
     }
-    let store=checkpoint_store::MemoryStore::default();
-    *store.writer.lock().unwrap()=Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
-    let journal=Journal::new(Scope {owner:7,task_id:"agent".into(),epoch:"epoch".into(),binding:"fixture-model-and-tools".into()},&store,65536,1024).unwrap();
-    let first=Policy::new(journal.acquire("first").unwrap(),&Restore,false);
-    let mut limits=budget();limits.rounds=Some(4);
-    let provider=rounds(vec![tools("{}"),tools("{}")]);
-    let (failed,calls)=recover(&provider,limits,&first,Some(&Progress {fail_second:true}));
-    assert_eq!(failed.status,TaskStatus::Error);assert_eq!(calls,2);
-    store.writer_dead.store(true,Ordering::SeqCst);
-    let second=Policy::new(journal.recover("second").unwrap(),&Restore,false);
-    let provider=rounds(vec![]);
-    let (failed,calls)=recover(&provider,limits,&second,Some(&Progress {fail_second:false}));
-    assert_eq!(failed.error.as_ref().unwrap()["kind"],"agent_no_progress");
-    assert_eq!(failed.error.as_ref().unwrap()["noProgressStreak"],1);
-    assert_eq!(calls,0);assert!(provider.seen.lock().unwrap().is_empty());
+    let store = checkpoint_store::MemoryStore::default();
+    *store.writer.lock().unwrap() =
+        Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+    let journal = Journal::new(
+        Scope {
+            owner: 7,
+            task_id: "agent".into(),
+            epoch: "epoch".into(),
+            binding: "fixture-model-and-tools".into(),
+        },
+        &store,
+        65536,
+        1024,
+    )
+    .unwrap();
+    let first = Policy::new(journal.acquire("first").unwrap(), &Restore, false);
+    let mut limits = budget();
+    limits.rounds = Some(4);
+    let provider = rounds(vec![tools("{}"), tools("{}")]);
+    let (failed, calls) = recover(
+        &provider,
+        limits,
+        &first,
+        Some(&Progress { fail_second: true }),
+    );
+    assert_eq!(failed.status, TaskStatus::Error);
+    assert_eq!(calls, 2);
+    store.writer_dead.store(true, Ordering::SeqCst);
+    let second = Policy::new(journal.recover("second").unwrap(), &Restore, false);
+    let provider = rounds(vec![]);
+    let (failed, calls) = recover(
+        &provider,
+        limits,
+        &second,
+        Some(&Progress { fail_second: false }),
+    );
+    assert_eq!(failed.error.as_ref().unwrap()["kind"], "agent_no_progress");
+    assert_eq!(failed.error.as_ref().unwrap()["noProgressStreak"], 1);
+    assert_eq!(calls, 0);
+    assert!(provider.seen.lock().unwrap().is_empty());
 }

@@ -19,7 +19,9 @@ use crate::session::{Row, Session, SqlValue};
 mod clone;
 mod diagnostic;
 pub(crate) mod legacy;
+mod portable_import;
 mod search;
+mod segments;
 pub(crate) mod support;
 mod usage;
 
@@ -48,6 +50,11 @@ pub fn register(registry: &mut Registry) {
     add(registry, "conversation.delete", OperationSpec::command(true, conversation_delete));
     add(registry, "conversation.restore", OperationSpec::command(true, conversation_restore));
     add(registry, "conversation.clone", OperationSpec::command(true, conversation_clone));
+    add(
+        registry,
+        "conversation.portable_import",
+        OperationSpec::command(true, portable_import::conversation_portable_import),
+    );
     add(registry, "conversation.purge", OperationSpec::command(true, conversation_purge));
     add(registry, "conversation.trash.prune", OperationSpec::command(false, conversation_trash_prune));
 }
@@ -850,10 +857,11 @@ fn activity_timestamp_json(value: &Value) -> OpResult<i64> {
 fn activity_timestamp_sql(value: &SqlValue) -> OpResult<i64> {
     match value {
         SqlValue::Null => Ok(0),
+        SqlValue::Bool(flag) => Ok(*flag as i64),
         SqlValue::Integer(integer) => Ok(*integer),
         SqlValue::Real(real) => activity_timestamp_json(&json::float_value(*real)),
         SqlValue::Text(text) => Ok(python_int_text(text).map(saturate).unwrap_or(0)),
-        SqlValue::Blob(bytes) => {
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => {
             Ok(std::str::from_utf8(bytes).ok().and_then(python_int_text).map(saturate).unwrap_or(0))
         }
     }
@@ -1054,7 +1062,7 @@ fn conversation_count(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 
 // ── Header commands ───────────────────────────────────────────────────────
 
-fn conversation_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn conversation_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
     let settings = match get(payload, "settings") {
         value if !truthy(value) => Value::Object(Map::new()),

@@ -251,8 +251,24 @@ pub trait VfsFile: Send {
         self.write_all_vectored_at(offset, buffers)
     }
     fn set_len(&mut self, length: u64) -> io::Result<()>;
+    /// Extends the file with zero-initialized allocated extents up to at least
+    /// `target_len` and synchronizes metadata once, so subsequent positioned
+    /// writes below `target_len` do not extend `i_size` or convert unwritten
+    /// extents during `sync_data`. Implementations that do not benefit (such as
+    /// in-memory simulators or framed encrypting wrappers) return `Ok(0)`.
+    fn preallocate_zeroed(&mut self, _target_len: u64) -> io::Result<u64> {
+        Ok(0)
+    }
     fn sync_data(&mut self) -> io::Result<()>;
     fn sync_all(&mut self) -> io::Result<()>;
+    /// Whether durability barriers must issue a second sync call to tolerate a
+    /// single silently lost sync in fault simulation. Real filesystems
+    /// (`RealFile`) return `false` so barriers issue one fsync instead of two;
+    /// `SimulatedFile` overrides this to `true` so `DeterministicVfs` `DropSync`
+    /// fault-injection suites keep exercising single-lost-sync resilience.
+    fn requires_double_sync_barrier(&self) -> bool {
+        false
+    }
     fn try_lock_exclusive(&mut self) -> io::Result<()>;
 }
 
@@ -334,23 +350,38 @@ impl SharedReadFile {
     }
 }
 
-/// Persists file data across one sync call that reports success without
-/// reaching stable storage. Explicit sync errors still fail immediately.
+/// Persists file data. Issues a second sync only on VFS implementations that
+/// explicitly request double-sync barriers for single-lost-sync fault
+/// simulation (`DeterministicVfs`); real filesystems pay a single `fdatasync`.
+/// Explicit sync errors always fail immediately.
 pub(crate) fn sync_data_barrier(file: &mut dyn VfsFile) -> io::Result<()> {
     file.sync_data()?;
-    file.sync_data()
+    if file.requires_double_sync_barrier() {
+        file.sync_data()?;
+    }
+    Ok(())
 }
 
-/// Persists file data and metadata across one silently lost sync call.
+/// Persists file data and metadata. Issues a second sync only when the file's
+/// VFS requests double-sync barriers (`DeterministicVfs`); real filesystems pay
+/// a single `fsync`.
 pub(crate) fn sync_all_barrier(file: &mut dyn VfsFile) -> io::Result<()> {
     file.sync_all()?;
-    file.sync_all()
+    if file.requires_double_sync_barrier() {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
-/// Publishes namespace changes across one silently lost directory sync call.
+/// Publishes namespace changes. Issues a second directory sync only when the
+/// VFS requests double-sync barriers (`DeterministicVfs`); real filesystems pay
+/// a single directory `fsync`.
 pub(crate) fn sync_directory_barrier(vfs: &dyn Vfs, path: &Path) -> io::Result<()> {
     vfs.sync_directory(path)?;
-    vfs.sync_directory(path)
+    if vfs.requires_double_sync_barrier() {
+        vfs.sync_directory(path)?;
+    }
+    Ok(())
 }
 
 /// Names the staging file a rename-publishing writer fills and syncs beside
@@ -393,6 +424,14 @@ pub trait Vfs: Send + Sync {
     /// race specifications) or keep per-store mutable state default to one
     /// caller at a time.
     fn supports_concurrent_file_publication(&self) -> bool {
+        false
+    }
+
+    /// Whether directory durability barriers must issue a second
+    /// `sync_directory` call to tolerate a single silently dropped sync in
+    /// fault simulation (`DeterministicVfs`). Real filesystems (`RealVfs`)
+    /// return `false` to avoid redundant directory fsyncs.
+    fn requires_double_sync_barrier(&self) -> bool {
         false
     }
 
@@ -608,6 +647,38 @@ impl VfsFile for RealFile {
         self.file
             .set_len(length)
             .map_err(on_path("set_len", &self.path))
+    }
+
+    fn preallocate_zeroed(&mut self, target_len: u64) -> io::Result<u64> {
+        let current_len = VfsFile::len(self)?;
+        if target_len <= current_len {
+            return Ok(current_len);
+        }
+        static ZERO_CHUNK: [u8; 64 * 1024] = [0_u8; 64 * 1024];
+        let _profile = crate::request_profile::Probe::new(crate::request_profile::VFS_WRITE);
+        self.file
+            .seek(SeekFrom::Start(current_len))
+            .map_err(on_path("preallocate_zeroed", &self.path))?;
+        let mut remaining = target_len - current_len;
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(ZERO_CHUNK.len());
+            if let Err(error) = self.file.write_all(&ZERO_CHUNK[..chunk]) {
+                // Restore original length so a volume-full refusal leaves the
+                // file untouched and callers can fall back to exact-size writes.
+                let _ = self.file.set_len(current_len);
+                return Err(annotate("preallocate_zeroed", &self.path, None, error));
+            }
+            remaining -= chunk as u64;
+        }
+        crate::request_profile::work(
+            crate::request_profile::Work::WriteBytes,
+            target_len - current_len,
+        );
+        if let Err(error) = self.file.sync_all() {
+            let _ = self.file.set_len(current_len);
+            return Err(annotate("preallocate_zeroed", &self.path, None, error));
+        }
+        Ok(target_len)
     }
 
     fn sync_data(&mut self) -> io::Result<()> {
@@ -910,6 +981,11 @@ struct SimulatedState {
     operation_count: u64,
     faults: Vec<FaultRule>,
     trace: Vec<Operation>,
+    /// Paths whose entries a test listing read since the last fault reset.
+    /// `trace` records only the operation kind, so a specification that must
+    /// separate a data-root scan from a block-shard listing reads this.
+    #[cfg(test)]
+    directory_reads: Vec<PathBuf>,
     #[cfg(test)]
     operation_fault: Option<(Operation, usize, FaultAction, bool)>,
     #[cfg(test)]
@@ -1079,6 +1155,8 @@ impl DeterministicVfs {
                 faults: fault.into_iter().collect(),
                 trace: Vec::new(),
                 #[cfg(test)]
+                directory_reads: Vec::new(),
+                #[cfg(test)]
                 operation_fault: None,
                 #[cfg(test)]
                 capacity: FilesystemCapacity::default(),
@@ -1109,6 +1187,8 @@ impl DeterministicVfs {
                 operation_count: 0,
                 faults: Vec::new(),
                 trace: Vec::new(),
+                #[cfg(test)]
+                directory_reads: Vec::new(),
                 #[cfg(test)]
                 operation_fault: None,
                 #[cfg(test)]
@@ -1147,6 +1227,7 @@ impl DeterministicVfs {
         state.trace.clear();
         #[cfg(test)]
         {
+            state.directory_reads.clear();
             state.operation_fault = None;
         }
         let mut rules = faults.to_vec();
@@ -1182,6 +1263,15 @@ impl DeterministicVfs {
         Ok(state(&self.shared)?.trace.clone())
     }
 
+    /// Paths whose entries a test directory listing read since the last
+    /// [`Self::arm_fault`] reset, in call order. The operation trace names only
+    /// the kind, so a specification that must separate a data-root scan from a
+    /// block-shard listing reads this.
+    #[cfg(test)]
+    pub(crate) fn directory_reads(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(state(&self.shared)?.directory_reads.clone())
+    }
+
     pub fn durable_file(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         Ok(state(&self.shared)?.durable_files.get(path).cloned())
     }
@@ -1189,6 +1279,9 @@ impl DeterministicVfs {
 
 impl Vfs for DeterministicVfs {
     fn supports_buffered_wal_writes(&self) -> bool {
+        true
+    }
+    fn requires_double_sync_barrier(&self) -> bool {
         true
     }
     fn supports_concurrent_file_publication(&self) -> bool {
@@ -1344,6 +1437,8 @@ impl Vfs for DeterministicVfs {
     fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1364,6 +1459,8 @@ impl Vfs for DeterministicVfs {
     fn read_directory_entries(&self, path: &Path) -> io::Result<Vec<DirectoryEntry>> {
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1404,6 +1501,8 @@ impl Vfs for DeterministicVfs {
         }
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1439,6 +1538,8 @@ impl Vfs for DeterministicVfs {
         }
         let mut state = state(&self.shared)?;
         before(&mut state, Operation::ReadDirectory)?;
+        #[cfg(test)]
+        state.directory_reads.push(path.to_path_buf());
         if !state.working_directories.contains(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1616,6 +1717,10 @@ impl VfsFile for SimulatedFile {
 
     fn sync_all(&mut self) -> io::Result<()> {
         self.sync(Operation::SyncAll)
+    }
+
+    fn requires_double_sync_barrier(&self) -> bool {
+        true
     }
 
     fn try_lock_exclusive(&mut self) -> io::Result<()> {
@@ -2393,6 +2498,150 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             b"old"
+        );
+    }
+
+    #[test]
+    fn real_vfs_barriers_issue_single_sync_while_deterministic_vfs_survives_drop_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingFile {
+            inner: Box<dyn VfsFile>,
+            data_syncs: Arc<AtomicUsize>,
+            all_syncs: Arc<AtomicUsize>,
+        }
+        impl VfsFile for CountingFile {
+            fn len(&self) -> io::Result<u64> {
+                self.inner.len()
+            }
+            fn read_all(&mut self, max: usize) -> io::Result<Vec<u8>> {
+                self.inner.read_all(max)
+            }
+            fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.inner.read_exact_at(offset, bytes)
+            }
+            fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+                self.inner.write_all_at(offset, bytes)
+            }
+            fn set_len(&mut self, length: u64) -> io::Result<()> {
+                self.inner.set_len(length)
+            }
+            fn sync_data(&mut self) -> io::Result<()> {
+                self.data_syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync_data()
+            }
+            fn sync_all(&mut self) -> io::Result<()> {
+                self.all_syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync_all()
+            }
+            fn requires_double_sync_barrier(&self) -> bool {
+                self.inner.requires_double_sync_barrier()
+            }
+            fn try_lock_exclusive(&mut self) -> io::Result<()> {
+                self.inner.try_lock_exclusive()
+            }
+        }
+        struct CountingVfs {
+            inner: RealVfs,
+            dir_syncs: Arc<AtomicUsize>,
+            data_syncs: Arc<AtomicUsize>,
+            all_syncs: Arc<AtomicUsize>,
+        }
+        impl Vfs for CountingVfs {
+            fn requires_double_sync_barrier(&self) -> bool {
+                self.inner.requires_double_sync_barrier()
+            }
+            fn open(&self, path: &Path, request: OpenRequest) -> io::Result<Box<dyn VfsFile>> {
+                Ok(Box::new(CountingFile {
+                    inner: self.inner.open(path, request)?,
+                    data_syncs: Arc::clone(&self.data_syncs),
+                    all_syncs: Arc::clone(&self.all_syncs),
+                }))
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+                self.inner.rename(source, destination)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn metadata(&self, path: &Path) -> io::Result<FileKind> {
+                self.inner.metadata(path)
+            }
+            fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+                self.inner.read_directory(path)
+            }
+            fn read_directory_bounded(
+                &self,
+                path: &Path,
+                maximum_entries: usize,
+            ) -> io::Result<BoundedDirectoryEntries> {
+                self.inner.read_directory_bounded(path, maximum_entries)
+            }
+            fn match_directory_prefix_bounded(
+                &self,
+                path: &Path,
+                name_prefix: &str,
+                maximum_entries_scanned: usize,
+                maximum_matches: usize,
+            ) -> io::Result<BoundedDirectoryMatches> {
+                self.inner.match_directory_prefix_bounded(
+                    path,
+                    name_prefix,
+                    maximum_entries_scanned,
+                    maximum_matches,
+                )
+            }
+            fn sync_directory(&self, path: &Path) -> io::Result<()> {
+                self.dir_syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync_directory(path)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_syncs = Arc::new(AtomicUsize::new(0));
+        let all_syncs = Arc::new(AtomicUsize::new(0));
+        let dir_syncs = Arc::new(AtomicUsize::new(0));
+        let counting = CountingVfs {
+            inner: RealVfs,
+            dir_syncs: Arc::clone(&dir_syncs),
+            data_syncs: Arc::clone(&data_syncs),
+            all_syncs: Arc::clone(&all_syncs),
+        };
+        assert!(!counting.requires_double_sync_barrier());
+        let mut file = counting
+            .open(&dir.path().join("probe"), writable(true))
+            .unwrap();
+        assert!(!file.requires_double_sync_barrier());
+        file.write_all_at(0, b"single-sync").unwrap();
+        sync_data_barrier(file.as_mut()).unwrap();
+        sync_all_barrier(file.as_mut()).unwrap();
+        sync_directory_barrier(&counting, dir.path()).unwrap();
+        assert_eq!(data_syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(all_syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(dir_syncs.load(Ordering::Relaxed), 1);
+
+        // DeterministicVfs requests double sync barriers so single DropSync
+        // injection still reaches durable storage on data, all, and dir syncs.
+        let sim = DeterministicVfs::new(None);
+        assert!(sim.requires_double_sync_barrier());
+        sim.create_dir(Path::new("/data")).unwrap();
+        sim.sync_directory(Path::new("/")).unwrap();
+        let mut sim_file = sim.open(Path::new("/data/item"), writable(true)).unwrap();
+        assert!(sim_file.requires_double_sync_barrier());
+        sim_file.write_all_at(0, b"durable-across-drop-sync").unwrap();
+        sim.arm_operation_fault(Operation::SyncAll, 1, FaultAction::DropSync)
+            .unwrap();
+        sync_all_barrier(sim_file.as_mut()).unwrap();
+        sim.arm_operation_fault(Operation::SyncDirectory, 1, FaultAction::DropSync)
+            .unwrap();
+        sync_directory_barrier(&sim, Path::new("/data")).unwrap();
+        sim.crash().unwrap();
+        assert_eq!(
+            sim.durable_file(Path::new("/data/item")).unwrap().unwrap(),
+            b"durable-across-drop-sync"
         );
     }
 }

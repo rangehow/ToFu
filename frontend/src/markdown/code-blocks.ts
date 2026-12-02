@@ -71,15 +71,17 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
             try {
               if (language && highlighter.getLanguage(language)) {
                 code.innerHTML = highlighter.highlight(text, { language }).value;
+              } else if (language && ports.ensureHighlightLanguage
+                && (ports.canEnsureHighlightLanguage?.(language) ?? true)) {
+                // Skip synchronous multi-grammar highlightAuto() when the
+                // exact requested grammar is being lazy-loaded and will
+                // upgrade this node as soon as its bundle resolves.
+                code.dataset.markdownRenderer = owner;
+                code.dataset.markdownStreaming = 'false';
+                cacheable = false;
+                requestLanguage(language, environment);
               } else {
                 code.innerHTML = highlighter.highlightAuto(text).value;
-                if (language && ports.ensureHighlightLanguage
-                  && (ports.canEnsureHighlightLanguage?.(language) ?? true)) {
-                  code.dataset.markdownRenderer = owner;
-                  code.dataset.markdownStreaming = 'false';
-                  cacheable = false;
-                  requestLanguage(language, environment);
-                }
               }
             } catch (error) { cacheable = false; report(error); }
             code.classList.add('hljs');

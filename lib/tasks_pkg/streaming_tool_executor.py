@@ -51,6 +51,7 @@ from lib.observability import InstrumentedThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeoutError
 
 from lib.log import get_logger, task_log_tag
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tool_results.tool_call_identity import ensure_unique_tool_call_ids
 from lib.tool_results.tool_caller_identity import (
     MAX_TOOL_CALLER_ID_CHARS,
@@ -205,87 +206,43 @@ def _shared_prefetch_pool() -> InstrumentedThreadPoolExecutor:
 _INTERNAL_TOOL_PREFIXES = ('antml:', 'anthropic.', '__')
 
 def _stream_occurrence_signature(tool_call: dict) -> tuple | None:
-    """Return a strict identity for one callback-visible response position.
-
-    A provider retry is a new response attempt even when it recycles the same
-    correlation id.  Within one attempt, the signature lets us distinguish an
-    exact duplicate callback from a second, conflicting position before the
-    ordinary dispatch layer gets a chance to remint duplicate ids.
-    """
+    """Return a strict identity for one callback-visible response position."""
     if not isinstance(tool_call, dict):
         return None
-    function = tool_call.get('function')
-    if not isinstance(function, dict):
-        return None
-    name = function.get('name')
-    arguments = function.get('arguments')
-    if not isinstance(name, str) or not name or not isinstance(arguments, str):
-        return None
-    try:
-        decoded_arguments = json.loads(arguments) if arguments.strip() else {}
-        canonical_arguments = json.dumps(
-            decoded_arguments, ensure_ascii=False, sort_keys=True,
-            separators=(',', ':'), default=str)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        canonical_arguments = f'raw:{arguments}'
-
     caller, caller_error = normalize_tool_caller(
         tool_call.get('caller') if 'caller' in tool_call else None,
         require_program_identity=False,
     )
-    if caller_error:
+    authority = list(
+        tool_caller_authority(caller) if caller is not None else ('root', '')
+    )
+    res = _bridge.call('runtime_and_workspace.stream_occurrence_signature', {
+        'tool_call': tool_call,
+        'caller_authority': authority,
+        'caller_error': bool(caller_error),
+    })
+    if res is None:
         return None
-    authority = (tool_caller_authority(caller)
-                 if caller is not None else ('root', ''))
-    return name, canonical_arguments, authority
+    return res[0], res[1], tuple(res[2])
 
 
 def _has_executable_target(fn_name: str, fn_args: dict) -> bool:
-    """True if a streamable read-only call has a usable target to pre-execute.
-
-    Guards against phantom/placeholder calls the model sometimes emits, e.g.
-    ``fetch_url({"reason": "placeholder", "urls": []})`` — an empty ``urls``
-    array is falsy so it falls through to single-URL mode with ``url=''``.
-    Pre-executing that would run ``fetch_page_content('')`` and CACHE a bogus
-    ``"Failed to fetch ."`` result (tagged ``source: "Prefetch"``) that the
-    real handler then never gets a chance to reject cleanly. Returning False
-    here defers the call to the normal handler, which rejects it with a clear
-    "no URL provided" message instead.
-    """
+    """True if a streamable read-only call has a usable target to pre-execute."""
+    local_file_fetch = False
+    rewrite_filter = False
     if fn_name == 'fetch_url':
-        # A local file is read_files' authority, not an HTTP fetch. Defer it to
-        # post-stream ingest, whose redirect produces the same call identity for
-        # prefetch/cache as the canonical handler (no speculative refusal is
-        # cached under fetch_url). The predicate is shared with that redirect.
         from lib.tool_input_repair import local_file_fetch_paths
-        if local_file_fetch_paths(fn_args) is not None:
-            return False
-        # Extract needs the serial handler's model pass and canonical source
-        # retention. A speculative raw-fetch cache hit skips that handler.
-        if fn_args.get('extract'):
-            return False
-        from tofu_search.config import get_config
-        if get_config().filter_enabled and get_config().filter_mode == 'rewrite':
-            return False
-        urls = fn_args.get('urls')
-        if isinstance(urls, list) and any(
-            (isinstance(s, dict) and s.get('url')) or (isinstance(s, str) and s.strip())
-            for s in urls
-        ):
-            return True
-        url = fn_args.get('url')
-        return isinstance(url, str) and bool(url.strip())
-    if fn_name == 'web_search':
-        queries = fn_args.get('queries')
-        if isinstance(queries, list) and any(
-            (isinstance(s, dict) and s.get('query')) or (isinstance(s, str) and s.strip())
-            for s in queries
-        ):
-            return True
-        query = fn_args.get('query')
-        return isinstance(query, str) and bool(query.strip())
-    # Project tools (read_files, search_files, …) — let the handler validate.
-    return True
+        local_file_fetch = local_file_fetch_paths(fn_args) is not None
+        if not local_file_fetch and not fn_args.get('extract'):
+            from tofu_search.config import get_config
+            cfg = get_config()
+            rewrite_filter = bool(cfg.filter_enabled and cfg.filter_mode == 'rewrite')
+    return bool(_bridge.call('runtime_and_workspace.has_executable_target', {
+        'fn_name': fn_name,
+        'fn_args': fn_args if isinstance(fn_args, dict) else {},
+        'local_file_fetch': local_file_fetch,
+        'rewrite_filter': rewrite_filter,
+    }))
 
 
 class StreamingToolAccumulator:
@@ -485,36 +442,32 @@ class StreamingToolAccumulator:
         if _fr_adopted:
             self.on_provider_attempt_restart(reason='floor-retry adoption')
 
-        final_occurrences: dict[str, list[tuple]] = {}
-        raw_final_calls = (
-            assistant_msg.get('tool_calls')
-            if isinstance(assistant_msg, dict) else None)
-        for tool_call in raw_final_calls if isinstance(raw_final_calls, list) else []:
-            if not isinstance(tool_call, dict):
-                continue
-            call_id = tool_call.get('id')
-            signature = _stream_occurrence_signature(tool_call)
-            if (isinstance(call_id, str) and call_id and signature is not None):
-                final_occurrences.setdefault(call_id, []).append(signature)
-
+        raw_final_calls = assistant_msg.get('tool_calls') if isinstance(assistant_msg, dict) else None
+        final_occurrences = [
+            [tc.get('id'), list(sig)]
+            for tc in (raw_final_calls if isinstance(raw_final_calls, list) else ())
+            if isinstance(tc, dict) and isinstance(tc.get('id'), str) and tc.get('id')
+            and (sig := _stream_occurrence_signature(tc)) is not None
+        ]
+        orphan_ids = _bridge.call('lifecycle_and_delivery.streaming_match_announced_orphans', {
+            'final_occurrences': final_occurrences,
+            'announced': [
+                [tc_id, list(sig) if (sig := self._announced_signatures.get(tc_id)) is not None else None]
+                for tc_id in self._announced
+            ],
+        }, sanitize=True)['orphan_ids']
         orphans = list(self._discarded_announced)
         self._discarded_announced.clear()
-        for tc_id, (rn, entry) in list(self._announced.items()):
-            signature = self._announced_signatures.get(tc_id)
-            candidates = final_occurrences.get(tc_id) or []
-            if signature in candidates:
-                candidates.remove(signature)
-                continue
+        for tc_id in orphan_ids:
+            rn, entry = self._announced.pop(tc_id)
             orphans.append((tc_id, rn, entry))
             from lib.tasks_pkg.tool_dispatch._prefetch import discard_prefetch
             discard_prefetch(self._task, entry.get('toolName'), entry)
-            self._announced.pop(tc_id, None)
             self._announced_signatures.pop(tc_id, None)
             discarded_future = self._futures.pop(tc_id, None)
             if discarded_future is not None:
-                future = discarded_future[0]
-                future.cancel()
-                self._discarded_futures.append(future)
+                discarded_future[0].cancel()
+                self._discarded_futures.append(discarded_future[0])
         if not orphans:
             return 0
 
@@ -531,21 +484,11 @@ class StreamingToolAccumulator:
                 continue
             tool_name = entry.get('toolName') or 'tool'
             query = entry.get('query') or tool_name
-            _snippet = ('Superseded — an identical-body resend recovered a '
-                        'cheaper cache read and its response was adopted, so '
-                        'this earlier call was dropped.' if _fr_adopted
-                        else 'Superseded — the stream reconnected and re-issued '
-                        'this call.')
-            meta = {
-                'toolName': tool_name,
-                'title': query,
-                'snippet': _snippet,
-                'source': 'Interrupted',
-                'fetched': False,
-                'fetchedChars': 0,
-                'badge': 'superseded',
-                'interrupted': True,
-            }
+            meta = _bridge.call('runtime_and_workspace.build_superseded_round_meta', {
+                'tool_name': str(tool_name),
+                'query': str(query),
+                'floor_retry_adopted': _fr_adopted,
+            })
             # This row is a discarded transport-attempt announcement, not a
             # tool execution.  Stamp the semantic marker before settlement so
             # both the fallback path and every persisted projection retain it.
@@ -616,76 +559,36 @@ class StreamingToolAccumulator:
            (``tool_dispatch._execution``).
         2. Submits read-only, concurrency-safe tools for pre-execution.
         """
-        if not isinstance(tool_call, dict):
+        if not isinstance(tool_call, dict) or self._closed or self._task.get('aborted'):
             return
-        if self._closed:
+        parsed = _bridge.call('lifecycle_and_delivery.streaming_validate_tool_call_ready', {
+            'tool_call': tool_call,
+            'max_caller_id_chars': MAX_TOOL_CALLER_ID_CHARS,
+        }, sanitize=True)
+        if not parsed['accept']:
             return
-        function = tool_call.get('function')
-        if not isinstance(function, dict):
-            return
-        fn_name = function.get('name', '')
-        tc_id = tool_call.get('id', '')
-        fn_args_raw = function.get('arguments', '')
-
-        if (not isinstance(fn_name, str) or not isinstance(tc_id, str)
-                or not isinstance(fn_args_raw, str)
-                or not fn_name or not tc_id
-                or len(fn_name) > 512
-                or len(tc_id) > MAX_TOOL_CALLER_ID_CHARS):
-            return
-
-        # Skip internal/spurious tool names (proxy artifacts)
-        if any(fn_name.startswith(p) for p in _INTERNAL_TOOL_PREFIXES):
-            return
-
-        # Don't announce if task is aborted
-        if self._task.get('aborted'):
-            return
-
-        # A program item and its children arrive in the same Responses stream.
-        # Defer program-issued calls until post-stream reconciliation so the
-        # canonical program parent + hard call budget exist before any child
-        # is announced or executed. Direct calls keep the latency prefetch.
+        fn_name, tc_id, fn_args_raw = parsed['fn_name'], parsed['tc_id'], parsed['fn_args_raw']
         caller, caller_error = normalize_tool_caller(
             tool_call.get('caller'), require_program_identity=False)
         caller_type = caller.get('type') if caller is not None else ''
         if ('caller' in tool_call and tool_call.get('caller') is not None
                 and caller_error is not None):
-            logger.warning(
-                '[%s] StreamingToolExec: deferring invalid attributed call '
-                '%s (tc_id=%s) to the authority validator',
-                self._tid, fn_name, tc_id)
+            logger.warning('[%s] StreamingToolExec: deferring invalid attributed call %s (tc_id=%s) to the authority validator',
+                           self._tid, fn_name, tc_id)
             return
         if caller is not None:
             tool_call['caller'] = caller
         if caller_type == 'program':
-            logger.debug(
-                '[%s] StreamingToolExec: deferring program child %s '
-                '(tc_id=%s caller=%s) until parent reconciliation',
-                self._tid, fn_name, tc_id, caller.get('caller_id', ''))
+            logger.debug('[%s] StreamingToolExec: deferring program child %s (tc_id=%s caller=%s) until parent reconciliation',
+                         self._tid, fn_name, tc_id, caller.get('caller_id', ''))
             return
-
-        # Do not filter empty-args calls here. A distinct provider occurrence
-        # may be a legitimate no-arg call; otherwise the request-owned schema
-        # validator returns its typed rejection after streaming. Similarity to
-        # a same-named sibling is not evidence that either occurrence is fake.
-
-        # ── Parse arguments ──
-        try:
-            fn_args = json.loads(fn_args_raw) if fn_args_raw.strip() else {}
-        except (json.JSONDecodeError, TypeError) as _e_audit:
-            # Can't parse → still emit tool_start with empty args for UI feedback
-            logger.debug('[streaming_tool_executor] on_tool_call_ready caught %s: %s', type(_e_audit).__name__, _e_audit)
-            fn_args = {}
-        if not isinstance(fn_args, dict):
-            logger.warning(
-                '[%s] StreamingToolExec: deferring non-object arguments for '
-                '%s (tc_id=%s) to the typed parser',
-                self._tid, fn_name, tc_id)
-            fn_args = {}
-            contract_allows_prefetch = False
-        else:
-            contract_allows_prefetch = True
+        fn_args = parsed['fn_args']
+        if parsed.get('parse_error'):
+            logger.debug('[streaming_tool_executor] on_tool_call_ready caught JSONDecodeError: %s', parsed['parse_error'])
+        if parsed.get('non_object_args'):
+            logger.warning('[%s] StreamingToolExec: deferring non-object arguments for %s (tc_id=%s) to the typed parser',
+                           self._tid, fn_name, tc_id)
+        contract_allows_prefetch = bool(parsed['contract_allows_prefetch'])
 
         # A read-only prefetch still executes real code. Validate it against
         # the same request-owned contract before submitting the future; the
@@ -1188,39 +1091,30 @@ class StreamingToolAccumulator:
                 selected_binding = select_search_browser(
                     task=self._task, client_id=configured_client_id)
 
-                # Batch mode: run concurrent searches (lightweight, no SSE events)
-                # Parity with serial _handle_web_search_batch (handlers/search.py):
-                # same (query, freshness, vertical) specs, run_batch_concurrent
-                # orchestration, per-query `_q` tagging, and {'batch': [...]}
-                # vertical carrier (consumed at tool_dispatch.py:1063).
-                batch_vertical = fn_args.get('vertical', 'auto')
+                batch_plan = _bridge.call('runtime_and_workspace.extract_web_search_batch_specs', {
+                    'fn_args': fn_args,
+                })
+                batch_depth = batch_plan['batch_depth']
                 if batch_mode:
                     from lib.tasks_pkg.handlers._adapter import run_batch_concurrent
                     from threading import Event
                     observed_drift = Event()
-                    batch_freshness = fn_args.get('freshness', '')
-                    specs = []
-                    for s in queries:
-                        if isinstance(s, dict):
-                            q = s.get('query', '')
-                            if isinstance(q, str) and q.strip():
-                                specs.append((q.strip(),
-                                              s.get('freshness', '') or batch_freshness,
-                                              s.get('vertical') or batch_vertical))
-                        elif isinstance(s, str) and s.strip():
-                            specs.append((s.strip(), batch_freshness, batch_vertical))
+                    specs = [tuple(spec) for spec in batch_plan['specs']]
 
                     def _worker(spec):
-                        q, f, v = spec
+                        q, f, v, d = spec
+                        call_ctx = dict(search_context)
+                        if d != 'standard':
+                            call_ctx['depth'] = d
                         with selected_binding.activate(), search_knowledge_scope(
                                 self._task, selected_binding) as knowledge:
                             results, search_diag, breakdown, vertical_result = search_core._web_search_one(
-                                q, user_question, f, vertical=v, **search_context)
+                                q, user_question, f, vertical=v, **call_ctx)
                             if knowledge is not None and knowledge.observed_drift:
                                 observed_drift.set()
                         return (results, search_diag, breakdown, vertical_result)
 
-                    refusals = [oversized_query_refusal(q) for q, _f, _v in specs]
+                    refusals = [oversized_query_refusal(q) for q, _f, _v, _d in specs]
                     ran = iter(run_batch_concurrent(
                         [spec for spec, refusal in zip(specs, refusals) if not refusal],
                         _worker, max_workers=5, tag='Search',
@@ -1229,7 +1123,7 @@ class StreamingToolAccumulator:
                     verticals = []
                     observations = []
                     diagnostics = []
-                    for (q, _f, _v), refusal in zip(specs, refusals):
+                    for (q, _f, _v, _d), refusal in zip(specs, refusals):
                         if refusal:
                             observations.append(failed_search_observation(q, refusal))
                             continue
@@ -1268,11 +1162,14 @@ class StreamingToolAccumulator:
                 query = fn_args.get('query', '')
                 vertical_param = fn_args.get('vertical', 'auto')
                 freshness = fn_args.get('freshness', '')
+                single_ctx = dict(search_context)
+                if batch_depth != 'standard':
+                    single_ctx['depth'] = batch_depth
                 with selected_binding.activate(), search_knowledge_scope(
                         self._task, selected_binding) as knowledge:
                     results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
                         query, user_question, freshness, vertical=vertical_param,
-                        **search_context)
+                        **single_ctx)
                 formatted_text = format_search_observations([
                     search_observation(query, results, search_diag,
                                        engine_breakdown, vertical_result)],
@@ -1304,7 +1201,8 @@ class StreamingToolAccumulator:
                 from lib.tasks_pkg.handlers.search._core import _fetch_url_one
                 from lib.tasks_pkg.handlers.search._display import _format_fetch_display
                 from lib.tasks_pkg.handlers.search._presentation import (
-                    fetch_failure_text, join_fetch_results, retain_fetch_sources,
+                    fetch_failure_text, format_focused_fetch_passages,
+                    join_fetch_results, retain_fetch_sources,
                 )
                 from lib.tasks_pkg.tool_display import _short_url
                 user_question = self._task.get('lastUserQuery', '')
@@ -1314,17 +1212,13 @@ class StreamingToolAccumulator:
                 selected_binding = select_search_browser(
                     task=self._task, client_id=configured_client_id)
 
-                # Batch mode: run concurrent fetches (lightweight, no SSE events),
-                # with the same arguments as the serial batch worker.
                 urls = fn_args.get('urls')
                 if urls and isinstance(urls, list):
                     from concurrent.futures import Future, as_completed as _ac
                     from lib.observability import InstrumentedThreadPoolExecutor as _TP
-                    url_list = [
-                        (s.get('url') if isinstance(s, dict) else s)
-                        for s in urls
-                        if (isinstance(s, dict) and s.get('url')) or (isinstance(s, str) and s.strip())
-                    ]
+                    url_list = _bridge.call('runtime_and_workspace.extract_fetch_url_targets', {
+                        'fn_args': fn_args,
+                    })
                     parts = [None] * len(url_list)
                     display_results = [None] * len(url_list)
                     image_groups = [()] * len(url_list)
@@ -1374,11 +1268,12 @@ class StreamingToolAccumulator:
                             fetched[idx] = bool(page_content)
                             filtered_chars = item.get('filtered_chars', 0)
                             if page_content:
-                                note = (' [HTTP status unknown: the browser did not '
-                                        'report the final document status; content is unverified.]'
-                                        if item.get('browser_status_unknown') else '')
-                                parts[idx] = (f"Content from {u} "
-                                              f"({filtered_chars:,} chars):\n\n{page_content}{note}")
+                                parts[idx] = _bridge.call('runtime_and_workspace.format_fetch_content_part', {
+                                    'url': u,
+                                    'page_content': page_content,
+                                    'filtered_chars': int(filtered_chars or 0),
+                                    'browser_status_unknown': bool(item.get('browser_status_unknown')),
+                                })
                             else:
                                 parts[idx] = fetch_failure_text(item, task=self._task)
                             display_results[idx] = _format_fetch_display(item, _short_url)
@@ -1412,15 +1307,25 @@ class StreamingToolAccumulator:
                     note = (' [HTTP status unknown: the browser did not report the '
                             'final document status; content is unverified.]'
                             if item.get('browser_status_unknown') else '')
-                    text = (f"Content from {url} "
-                            f"({filtered_chars:,} chars):\n\n{page_content}{note}")
+                    focus_q = str(fn_args.get('query') or '').strip()
+                    focused_trimmed = False
+                    if focus_q and not str(fn_args.get('extract') or '').strip():
+                        raw_source = item.get('fetched_source') or page_content
+                        text, focused_trimmed = format_focused_fetch_passages(
+                            url, focus_q, raw_source, unknown_note=note)
+                        retained = retain_fetch_sources(text, [(url, item, text)], force=True)
+                    else:
+                        text = (f"Content from {url} "
+                                f"({filtered_chars:,} chars):\n\n{page_content}{note}")
+                        retained = retain_fetch_sources(text, [(url, item, text)])
                     formatted = _ContentWithDisplayResults(
-                        retain_fetch_sources(text, [(url, item, text)]),
+                        retained,
                         [_format_fetch_display(item, _short_url)],
                     )
-                    if item.get('source_truncated') or item.get('browser_status_unknown'):
+                    if (item.get('source_truncated') or focused_trimmed
+                            or item.get('browser_status_unknown')):
                         metadata = ({'truncated': True}
-                                    if item.get('source_truncated') else {})
+                                    if (item.get('source_truncated') or focused_trimmed) else {})
                         if item.get('browser_status_unknown'):
                             metadata['browserHttpStatusUnknown'] = True
                         formatted.result_producer_metadata = metadata
@@ -1461,43 +1366,12 @@ class StreamingToolAccumulator:
 
     @staticmethod
     def _normalize_image_result(content):
-        """Convert image dict results to __screenshot__ protocol.
-
-        read_files returns ``{'__batch_images__': {idx: screenshot_dict}, '_text_content': ...}``
-        for image files.  The handler in ``handlers/project.py`` normally converts
-        this to a ``__screenshot__`` dict, but the streaming executor bypasses handlers.
-
-        Without this conversion, ``str(content)`` on the batch dict would dump
-        800K+ of base64 text into the cache, which then gets injected as plain text
-        into the conversation context (blowing up the token count).
-
-        Returns:
-            The original content (if not an image dict), or the extracted
-            ``__screenshot__`` dict (preserving _text_fallback).
-        """
+        """Convert image dict results to __screenshot__ protocol."""
         if not isinstance(content, dict):
             return content
-        # Single __screenshot__ — already in the right format
-        if content.get('__screenshot__'):
-            return content
-        # __batch_images__ — preserve EVERY image (the model and UI both need
-        # all of them).  We keep the first image's fields at the top level for
-        # backward compatibility with single-image consumers, and add an
-        # ``images`` list carrying the full batch so downstream code can emit
-        # one image_url block / thumbnail per image.
-        if content.get('__batch_images__'):
-            images = content['__batch_images__']
-            text = content.get('_text_content', '')
-            img_list = [v for v in images.values()
-                        if isinstance(v, dict) and v.get('__screenshot__')]
-            if img_list:
-                first_img = dict(img_list[0])
-                if text and not first_img.get('_text_fallback'):
-                    first_img['_text_fallback'] = text
-                if len(img_list) > 1:
-                    first_img['images'] = img_list
-                return first_img
-        return content
+        return _bridge.call('runtime_and_workspace.normalize_image_result', {
+            'content': content,
+        })
 
     def _prepare_cache_value(self, content, fn_name):
         """Prepare a tool result for cache storage.
@@ -1552,177 +1426,84 @@ class StreamingToolAccumulator:
             return bool(announced and task is self._task and publish_prefetch(
                 task, content, fn_args, announced[1], self._project_path))
 
+        def _publish_result(content, tc_id, fn_name, fn_args, t0, *, waited=False) -> bool:
+            if isinstance(content, PrefetchedToolResult):
+                return publish_occurrence(content, tc_id, fn_args)
+            generation = getattr(content, 'generation', None)
+            if isinstance(content, _ToolResultCacheReceipt):
+                if not _project_cache_entry_is_current(fn_name, content):
+                    return False
+                content = content[0]
+            if not getattr(content, 'cacheable', True):
+                logger.info('[%s] StreamingToolExec: %s%s outcome is not cacheable; deferring to normal pipeline',
+                            self._tid, 'waited ' if waited else '', fn_name)
+                return False
+            elapsed = time.monotonic() - t0
+            cache_key = _make_cache_key(fn_name, fn_args)
+            _disp = getattr(content, 'display_results', None)
+            _projection = getattr(content, 'result_projection_items', None)
+            _producer_metadata = getattr(content, 'result_producer_metadata', None)
+            cache_val, content_len = self._prepare_cache_value(content, fn_name)
+            cache_entry = (
+                cache_val, fn_name in SEARCH_EVIDENCE_TOOLS, 'prefetch', _disp,
+                getattr(content, 'engine_breakdown', None),
+                getattr(content, 'vertical', None),
+                getattr(content, 'search_diag', None),
+            )
+            if _projection is not None or _producer_metadata is not None:
+                cache_entry += (_projection,)
+            if _producer_metadata is not None:
+                cache_entry += (_producer_metadata,)
+            _store_tool_result_cache_entry(task, cache_key, cache_entry, generation=generation)
+            if not _project_cache_entry_is_current(fn_name, task['_tool_result_cache'].get(cache_key)):
+                return False
+            logger.info('[%s] StreamingToolExec: %s%s into dedup cache (%.1fs, %d chars%s)',
+                        self._tid, 'waited and injected ' if waited else 'injected ',
+                        fn_name, elapsed, content_len,
+                        ', %d display_results' % len(_disp) if _disp else '')
+            return True
+
         injected = 0
-        # First pass: collect already-done futures immediately
         pending = []
         for tc_id, (future, fn_name, fn_args, t0) in self._futures.items():
             if future.done() and not future.cancelled():
                 try:
-                    content = future.result(timeout=0)
-
-                    if isinstance(content, PrefetchedToolResult):
-                        injected += int(publish_occurrence(content, tc_id, fn_args))
-                        continue
-
-                    generation = getattr(content, 'generation', None)
-                    if isinstance(content, _ToolResultCacheReceipt):
-                        if not _project_cache_entry_is_current(fn_name, content):
-                            continue
-                        content = content[0]
-                    if not getattr(content, 'cacheable', True):
-                        logger.info(
-                            '[%s] StreamingToolExec: %s pre-exec outcome is '
-                            'not cacheable; deferring to normal pipeline',
-                            self._tid, fn_name)
-                        continue
-                    elapsed = time.monotonic() - t0
-                    # A replayed prefetch has no handler to declare evidence.
-                    is_search = fn_name in SEARCH_EVIDENCE_TOOLS
-                    cache_key = _make_cache_key(fn_name, fn_args)
-                    # Extract display_results + engine_breakdown + vertical (web_search)
-                    _disp = getattr(content, 'display_results', None)
-                    _eng_bkdn = getattr(content, 'engine_breakdown', None)
-                    _vert = getattr(content, 'vertical', None)
-                    # Zero-result searches carry the diagnostic explaining WHY
-                    # (network outage vs no matches) — cache it too, or a
-                    # prefetch hit renders a fake single "result" row.
-                    _sd = getattr(content, 'search_diag', None)
-                    _projection = getattr(
-                        content, 'result_projection_items', None)
-                    _producer_metadata = getattr(
-                        content, 'result_producer_metadata', None)
-                    cache_val, content_len = self._prepare_cache_value(content, fn_name)
-                    cache_entry = (
-                        cache_val, is_search, 'prefetch', _disp, _eng_bkdn,
-                        _vert, _sd)
-                    if _projection is not None or _producer_metadata is not None:
-                        cache_entry += (_projection,)
-                    if _producer_metadata is not None:
-                        cache_entry += (_producer_metadata,)
-                    _store_tool_result_cache_entry(
-                        task, cache_key, cache_entry, generation=generation)
-                    if not _project_cache_entry_is_current(
-                            fn_name, task['_tool_result_cache'].get(cache_key)):
-                        continue
-                    injected += 1
-                    logger.info('[%s] StreamingToolExec: injected %s into '
-                                'dedup cache (%.1fs, %d chars%s)',
-                                self._tid, fn_name, elapsed, content_len,
-                                ', %d display_results' % len(_disp) if _disp else '')
+                    injected += int(_publish_result(future.result(timeout=0), tc_id, fn_name, fn_args, t0))
                 except Exception as e:
-                    logger.debug('[%s] StreamingToolExec: %s pre-exec failed, '
-                                 'deferring to normal pipeline: %s',
+                    logger.debug('[%s] StreamingToolExec: %s pre-exec failed, deferring to normal pipeline: %s',
                                  self._tid, fn_name, e)
             elif not future.done() and not future.cancelled():
                 pending.append((tc_id, future, fn_name, fn_args, t0))
 
-        # Second pass: wait for still-running futures — they're already
-        # in-progress and would be executed serially anyway, so waiting
-        # is always faster than cancelling + re-executing.
-        # BUT: if user aborted, cancel remaining futures immediately.
         _stragglers_timed_out = False
         if pending and task.get('aborted'):
-            logger.info('[%s] StreamingToolExec: task aborted — cancelling %d '
-                        'pending tool(s): %s',
-                        self._tid, len(pending),
-                        ', '.join(fn for _, _, fn, _, _ in pending))
-            for tc_id, future, fn_name, fn_args, t0 in pending:
+            logger.info('[%s] StreamingToolExec: task aborted — cancelling %d pending tool(s): %s',
+                        self._tid, len(pending), ', '.join(fn for _, _, fn, _, _ in pending))
+            for _tc, future, *_ in pending:
                 future.cancel()
         elif pending:
-            logger.info('[%s] StreamingToolExec: waiting for %d still-running '
-                        'tool(s): %s',
-                        self._tid, len(pending),
-                        ', '.join(fn for _, _, fn, _, _ in pending))
+            logger.info('[%s] StreamingToolExec: waiting for %d still-running tool(s): %s',
+                        self._tid, len(pending), ', '.join(fn for _, _, fn, _, _ in pending))
             for tc_id, future, fn_name, fn_args, t0 in pending:
-                # Check abort between each future wait
                 if task.get('aborted'):
-                    logger.info('[%s] StreamingToolExec: abort detected while '
-                                'waiting — cancelling remaining', self._tid)
+                    logger.info('[%s] StreamingToolExec: abort detected while waiting — cancelling remaining', self._tid)
                     future.cancel()
                     continue
                 try:
-                    # Timeout should match the underlying tool's I/O
-                    #   timeout (cross-DC multiplier adjusts for slow
-                    #   FUSE/NFS mounts — see lib.cross_dc).  The old
-                    #   hard-coded 60s threw away in-flight rg work on
-                    #   slow mounts, only for the serial pipeline to
-                    #   then re-run the same rg from scratch → wasted
-                    #   60s + a fresh full scan.  We now align, so the
-                    #   pre-execution's result gets injected.
-                    #
-                    #   Grace window: _run_grep_subprocess kills the
-                    #   subprocess *at* io_timeout and then spends up to
-                    #   ~5s collecting partial output.  If we wait for
-                    #   exactly io_timeout we race the kill-and-collect
-                    #   phase and abandon the in-flight result, only for
-                    #   the serial pipeline to re-execute the same query
-                    #   for another full io_timeout.  Add a 10s slack so
-                    #   the partial-results banner gets cached instead.
                     _wait_timeout = 60
-                    if fn_name in ('search_files', 'grep_search',
-                                   'read_files', 'find_files', 'list_dir'):
+                    if fn_name in ('search_files', 'grep_search', 'read_files', 'find_files', 'list_dir'):
                         try:
                             from lib.project_mod.read_tools import _get_io_timeout
-                            _wait_timeout = _get_io_timeout(
-                                self._project_path or '.', default=60) + 10
+                            _wait_timeout = _get_io_timeout(self._project_path or '.', default=60) + 10
                         except Exception as _e:
-                            logger.debug('[%s] StreamingToolExec: cross-DC '
-                                         'timeout probe unavailable: %s',
-                                         self._tid, _e)
-                    content = future.result(timeout=_wait_timeout)
-
-                    if isinstance(content, PrefetchedToolResult):
-                        injected += int(publish_occurrence(content, tc_id, fn_args))
-                        continue
-
-                    generation = getattr(content, 'generation', None)
-                    if isinstance(content, _ToolResultCacheReceipt):
-                        if not _project_cache_entry_is_current(fn_name, content):
-                            continue
-                        content = content[0]
-                    if not getattr(content, 'cacheable', True):
-                        logger.info(
-                            '[%s] StreamingToolExec: waited %s outcome is not '
-                            'cacheable; deferring to normal pipeline',
-                            self._tid, fn_name)
-                        continue
-                    elapsed = time.monotonic() - t0
-                    is_search = fn_name in SEARCH_EVIDENCE_TOOLS
-                    cache_key = _make_cache_key(fn_name, fn_args)
-                    _disp = getattr(content, 'display_results', None)
-                    _eng_bkdn = getattr(content, 'engine_breakdown', None)
-                    _vert = getattr(content, 'vertical', None)
-                    _sd = getattr(content, 'search_diag', None)
-                    _projection = getattr(
-                        content, 'result_projection_items', None)
-                    _producer_metadata = getattr(
-                        content, 'result_producer_metadata', None)
-                    cache_val, content_len = self._prepare_cache_value(content, fn_name)
-                    cache_entry = (
-                        cache_val, is_search, 'prefetch', _disp, _eng_bkdn,
-                        _vert, _sd)
-                    if _projection is not None or _producer_metadata is not None:
-                        cache_entry += (_projection,)
-                    if _producer_metadata is not None:
-                        cache_entry += (_producer_metadata,)
-                    _store_tool_result_cache_entry(
-                        task, cache_key, cache_entry, generation=generation)
-                    if not _project_cache_entry_is_current(
-                            fn_name, task['_tool_result_cache'].get(cache_key)):
-                        continue
-                    injected += 1
-                    logger.info('[%s] StreamingToolExec: waited and injected '
-                                '%s into dedup cache (%.1fs, %d chars%s)',
-                                self._tid, fn_name, elapsed, content_len,
-                                ', %d display_results' % len(_disp) if _disp else '')
+                            logger.debug('[%s] StreamingToolExec: cross-DC timeout probe unavailable: %s', self._tid, _e)
+                    injected += int(_publish_result(future.result(timeout=_wait_timeout), tc_id, fn_name, fn_args, t0, waited=True))
                 except (TimeoutError, _FuturesTimeoutError):
                     _stragglers_timed_out = True
-                    logger.warning('[%s] StreamingToolExec: %s timed out after '
-                                   '%ds, deferring to normal pipeline',
+                    logger.warning('[%s] StreamingToolExec: %s timed out after %ds, deferring to normal pipeline',
                                    self._tid, fn_name, _wait_timeout)
                 except Exception as e:
-                    logger.debug('[%s] StreamingToolExec: %s pre-exec failed, '
-                                 'deferring to normal pipeline: %s',
+                    logger.debug('[%s] StreamingToolExec: %s pre-exec failed, deferring to normal pipeline: %s',
                                  self._tid, fn_name, e)
 
         # Shutdown thread pool — cancel futures on abort, wait otherwise.

@@ -60,35 +60,27 @@ from lib.tasks_pkg.tool_display._renderers import (
     _tool_display_tool_search,
     _tool_display_web_search,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.tool_display._context import enrich_display_args
 from lib.tasks_pkg.tool_display._roots import _resolve_tool_root_name
 
 
 def _tool_attention_kind(task, tool_name):
-    """Return stable semantic importance from the request-owned contract.
-
-    Runtime/error state remains a separate frontend concern.  This field says
-    whether a settled call is routine observation, an attended interaction,
-    or an operation worth keeping exposed.  Unknown contracts fail visible.
-    """
-    documents = ((task or {}).get('_toolContractDocumentsByName') or {})
+    """Return stable semantic importance from the request-owned contract."""
+    documents = (task or {}).get('_toolContractDocumentsByName') or {}
     document = documents.get(tool_name) if isinstance(documents, dict) else None
-    permission = (str(document.get('permission') or '')
-                  if isinstance(document, dict) else '')
-    if permission == 'approval':
-        return 'interactive'
-    if permission == 'read' or tool_name in TOOL_RESULT_ARTIFACT_NAMES:
-        return 'routine'
-    return 'important'
+    permission = str(document.get('permission') or '') if isinstance(document, dict) else ''
+    return str(
+        _rust_bridge.call(
+            'tool_display.tool_attention_kind',
+            {
+                'permission': permission,
+                'is_artifact_tool': tool_name in TOOL_RESULT_ARTIFACT_NAMES,
+            },
+            sanitize=True,
+        )
+    )
 
-
-# ══════════════════════════════════════════════════════════════════════
-#  Module-level dispatch table (hoisted from _build_tool_round_entry)
-# ══════════════════════════════════════════════════════════════════════
-# This dict is built once at module load time instead of being rebuilt on
-# every call.  The only runtime-dynamic part is CODE_EXEC_TOOL_NAMES
-# which depends on the ``project_enabled`` flag — that is handled inside
-# _build_tool_round_entry with a cheap conditional override.
 
 def _build_display_dispatch_table():
     """Build the static tool-name → handler dispatch table.
@@ -111,9 +103,6 @@ def _build_display_dispatch_table():
     table['download_url_to_server'] = _tool_display_server_download
     table['context_compact'] = _tool_display_compact
 
-    # Progressive MCP bridge tools are built-ins too. Route them through the
-    # MCP renderer so discovery shows its query and read/write calls show the
-    # underlying namespaced resource instead of a generic bare function name.
     from lib.mcp.progressive import MCP_PROGRESSIVE_TOOL_NAMES
     for name in MCP_PROGRESSIVE_TOOL_NAMES:
         table[name] = _tool_display_mcp
@@ -127,9 +116,6 @@ def _build_display_dispatch_table():
     for name in PROJECT_TOOL_NAMES:
         table.setdefault(name, _tool_display_project)
 
-    # read_files — global tool (not in PROJECT_TOOL_NAMES), uses same
-    #   project-style display rendering (path + line ranges; icon is the
-    #   frontend SVG, no emoji prefix).
     table.setdefault('read_files', _tool_display_project)
 
     # Browser tools (basic + advanced).
@@ -152,9 +138,6 @@ def _build_display_dispatch_table():
     # Skill tools (load_skill — read-only progressive disclosure)
     for name in SKILL_TOOL_NAMES:
         table[name] = _tool_display_skills
-    # Display-only migration shim: old persisted conversations may contain
-    # activate_skill calls. It is intentionally absent from tool schemas,
-    # execution handlers, and authority catalogs, so it cannot be called.
     table['activate_skill'] = _tool_display_skills
 
     # Conversation reference tools
@@ -204,9 +187,6 @@ def _build_display_dispatch_table():
     for name in VIDEO_INSPECT_TOOL_NAMES:
         table[name] = _tool_display_inspect_video
 
-    # Motion-video pipeline tools (env/storyboard/static gates/render/probe/
-    # concat/narrate/mux) — friendly labels naming the scene / files, no
-    # spurious "unregistered tool" WARNING on every call.
     from lib.tools.motion_video import MOTION_VIDEO_TOOL_NAMES
     for name in MOTION_VIDEO_TOOL_NAMES:
         table[name] = _tool_display_motion_video
@@ -312,9 +292,6 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
     else:
         handler = _TOOL_DISPLAY_DISPATCH.get(fn_name, _tool_display_generic)
 
-    # Readability enrichment: resolve machine handles (conversation ids,
-    # tab ids) into human titles on a throwaway args COPY for the renderer.
-    # The original fn_args continues to execution/persistence untouched.
     display_args = fn_args
     if task is not None:
         try:
@@ -346,20 +323,11 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
         extra = {'toolName': fn_name}
 
 
-    # Continuation tools (read/search_tool_artifact) label their target as
-    # "tool-result:<hash>" — a content digest that answers none of the
-    # user's questions. When the spill site registered the artifact's origin
-    # on this task, relabel the row with the SOURCE round + tool display
-    # BEFORE the round is ever announced, so the live row, the persisted
-    # round, and every replay are all born with the readable label.
     if task is not None and fn_name in TOOL_RESULT_ARTIFACT_NAMES:
         try:
             from lib.tool_results.tool_result_artifacts import (
                 artifact_provenance, continuation_display_label,
                 continuation_origin_meta, resolve_artifact_ref)
-            # Resolve the owner once so a cross-turn read-back can fall back
-            # to the durable origin store. A task without a resolvable owner
-            # (transient runtime) keeps the in-task map only.
             _origin_uid = None
             try:
                 from lib.tasks_pkg.manager import task_user_id as _task_uid
@@ -370,10 +338,6 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
                 _origin_uid = None
 
             def _provenance_for(raw_ref):
-                # Provenance keys on the canonical digest; the model-visible
-                # semantic alias resolves first. An unresolvable alias keeps
-                # the raw ref (provenance misses → legacy label), and a store
-                # error propagates to the block's advisory catch.
                 resolved = resolve_artifact_ref(
                     task, str(raw_ref or ''), user_id=_origin_uid)
                 return artifact_provenance(
@@ -382,11 +346,6 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
 
             _origin = _provenance_for((fn_args or {}).get('artifact_ref'))
             if not _origin:
-                # Batch form carries no top-level ref — each searches[]/
-                # reads[] item has its own. The common batch searches ONE
-                # spill with several patterns, so the first resolvable item
-                # origin labels the row; a mixed-spill batch keeps the first
-                # match (per-item chips would not fit the one-line row).
                 _items = ((fn_args or {}).get('searches')
                           or (fn_args or {}).get('reads'))
                 if isinstance(_items, list):
@@ -400,13 +359,6 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
                 _origin_args = fn_args if isinstance(fn_args, dict) else {}
                 display_query = continuation_display_label(
                     fn_name, _origin_args, _origin)
-                # Structured twin of the flat label, riding the round entry +
-                # tool_start event exactly like ``_toolRoot``: the frontend
-                # renders an origin chip (``R54 compacted``) before the source
-                # label instead of stacking two "Read" verbs. Recovery-rebuilt
-                # rounds lose this key and fall back to parsing the flat label.
-                # The source call is provenance only; it never becomes
-                # ``parentToolCallId``, the execution-child edge.
                 _origin_meta = continuation_origin_meta(
                     fn_name, _origin_args, _origin)
                 if _origin_meta:
@@ -416,72 +368,45 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
         except Exception as _origin_err:
             logger.debug('[ToolDisplay] artifact origin relabel failed for '
                          '%s: %s', fn_name, _origin_err)
-    # Stamp the producing invocation before a parent/display carrier can
-    # checkpoint this round. The task event envelope alone is not the round.
-    if (task or {}).get('id'):
-        extra['taskId'] = task['id']
-
-    if (task or {}).get('_attemptId'):
-        extra['attemptId'] = task['_attemptId']
-    if isinstance((task or {}).get('_inspectorRef'), dict):
-        extra['inspectorRef'] = dict(task['_inspectorRef'])
     tool_round_num += 1
     rn = tool_round_num
-
-    # Start clock (). Stamped HERE — the instant the round is
-    #   announced — so a still-running tool can render a truthful "running for
-    #   38s" from a SERVER clock. A client-side stopwatch cannot: it re-mints on
-    #   every paint and on every reconnect, washing a long call into looking
-    #   fresh (the bug `_pmAdoptServerClocks` exists to prevent in the media
-    #   tabs). Carried onto every later frame for this round by
-    #   `_finalize_tool_round`, so the row is self-describing even on a cold
-    #   replay that never saw this tool_start.
     _t_start = task_execution_time_ms(task)
-    # Build round_entry
-    round_entry = {
-        'roundNum': rn,
-        'query': display_query,
-        'results': None,
-        'status': 'searching',
-        'toolCallId': tc_id,
-        'toolArgs': tc_args_str,
-        'tStart': _t_start,
-        'attentionKind': _tool_attention_kind(task, fn_name),
-    }
-    round_entry.update(extra)
-
-    # Build tool_start event — same fields + type.
-    # Routed through build_event so `emittedAt` is stamped at the ONE chokepoint
-    # (lib/agent_core/events.build_event). A second stamper here would drift
-    # from the one every other tool frame uses and make the transport segment
-    # incomparable — the whole point of having a single constructor.
-    from lib.agent_core.events import EventType, build_event
-    event = build_event(
-        EventType.TOOL_START,
-        roundNum=rn,
-        query=extra.get('_display_query', display_query),
-        toolCallId=tc_id,
-        toolArgs=tc_args_str,
-        tStart=_t_start,
-        attentionKind=round_entry['attentionKind'],
-    )
-    # Copy relevant extra fields into event (toolName, _swarm, etc.)
-    for k, v in extra.items():
-        if not k.startswith('_display_'):
-            event[k] = v
-
-    # ── Multi-root workspace pill: attach the workspace-root name the
-    #    tool call resolves to, so the frontend can render a
-    #    ``rootname:`` prefix on the tool-call line. Only meaningful for
-    #    filesystem tools, and only when more than one root is registered.
     try:
         root_name = _resolve_tool_root_name(fn_name, fn_args, conv_id=conv_id)
     except Exception as e:
-        logger.debug('[ToolDisplay] _resolve_tool_root_name failed for %s: %s',
-                     fn_name, e)
+        logger.debug('[ToolDisplay] _resolve_tool_root_name failed for %s: %s', fn_name, e)
         root_name = ''
-    if root_name:
-        round_entry['_toolRoot'] = root_name
-        event['_toolRoot'] = root_name
 
+    from lib.tasks_pkg.segments import _rust_bridge
+    built = _rust_bridge.call(
+        'tool_display.build_round_and_event_fields',
+        {
+            'rn': rn,
+            'display_query': display_query,
+            'tc_id': tc_id,
+            'tc_args_str': tc_args_str,
+            't_start': _t_start,
+            'attention_kind': _tool_attention_kind(task, fn_name),
+            'extra': extra,
+            'task_id': (task or {}).get('id') or '',
+            'attempt_id': (task or {}).get('_attemptId') or '',
+            'inspector_ref': (
+                dict(task['_inspectorRef'])
+                if isinstance((task or {}).get('_inspectorRef'), dict)
+                else None
+            ),
+            'root_name': root_name or '',
+        },
+        sanitize=True,
+    )
+    round_entry = dict(built['round_entry'])
+    ev_fields = dict(built['event_fields'])
+    base_fields = {
+        k: ev_fields.pop(k)
+        for k in ('roundNum', 'query', 'toolCallId', 'toolArgs', 'tStart', 'attentionKind')
+        if k in ev_fields
+    }
+    from lib.agent_core.events import EventType, build_event
+    event = build_event(EventType.TOOL_START, **base_fields)
+    event.update(ev_fields)
     return tool_round_num, round_entry, event

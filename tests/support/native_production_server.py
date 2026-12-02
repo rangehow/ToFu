@@ -44,12 +44,16 @@ def main(values):
         from lib.goal_runs.native_recovery import NativeGoalRecoveryConfiguration
         from tests.support.native_production_goal import actor_checkpoint_factory
         if backend != 'tofudb':
-            from lib.storage_authority_sql.native_checkpoint_config import NativeCheckpointConfiguration
-            scope = NativeCheckpointConfiguration.from_environment()
-            assert scope is not None
-            values['goal_checkpoint_bounds'] = values.get('goal_checkpoint_bounds') or dict(header_bytes=scope.document_bytes,
-                snapshot_bytes=scope.document_bytes, identity_bytes=scope.identity_bytes,
-                evidence_bytes=scope.document_bytes)
+            from lib.native_binary.generated_checkpoint_storage_contract import SPEC as CHECKPOINT_SPEC
+            raw_scope = os.environ.get(CHECKPOINT_SPEC['application']['environment'], '')
+            assert raw_scope
+            scope = json.loads(raw_scope)
+            values['goal_checkpoint_bounds'] = values.get('goal_checkpoint_bounds') or dict(
+                header_bytes=int(scope['document_bytes']),
+                snapshot_bytes=int(scope['document_bytes']),
+                identity_bytes=int(scope['identity_bytes']),
+                evidence_bytes=int(scope['document_bytes']),
+            )
         flow_profile = dict(configuration, checkpoint_actor_account=True,
             checkpoint_shared_account=True, checkpoint_frame_bytes=budget.frame_bytes)
         flow_options = dict(flow_configuration=flow_profile, flow_archive=True,

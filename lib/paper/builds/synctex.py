@@ -12,6 +12,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from lib.paper._rust_bridge import call as _rust_call
 from .errors import BuildError
 
 
@@ -76,53 +77,27 @@ def _decoded_lines(source):
 
 
 def locate_stream(source, *, build_id: str, file: str, line: int) -> dict:
-    from lib.paper.latex_layout import parse_synctex
     from .contract import validate
-    result = _location_result(build_id, file, line)
-    parsed = parse_synctex(_decoded_lines(source))
-    labels = {tag for tag, label in parsed['inputs'].items()
-              if os.path.normpath(label).replace('\\', '/') == file}
-    candidates = []
-    for tag in labels:
-        for source_line in parsed['lines_by_tag'].get(tag, []):
-            box = (parsed['hbox_last_by_line'].get((tag, source_line))
-                   or parsed['by_line'][(tag, source_line)])
-            candidates.append((abs(source_line - line), -source_line, tag, box))
-    if candidates:
-        box = min(candidates, key=lambda entry: entry[:3])[3]
-        result['page'] = box['page']
-        result['rects'] = [{'page': box['page'], 'h': max(0, box['h']),
-                            'v': max(0, box['v'] - box['height']),
-                            'width': max(0, box['width']), 'height': max(0, box['height'])}]
+    raw = ''.join(_decoded_lines(source))
+    result = _rust_call(
+        'synctex_locate',
+        {'raw': raw, 'build_id': build_id, 'file': file, 'line': int(line)},
+    )
     return validate(result, 'PaperBuildLocationV1')
 
 
 def inverse_stream(source, *, build_id: str, page: int, h: float, v: float) -> dict:
-    """Map a PDF point (bp, origin top-left) back to its nearest source line.
-
-    Boxes carry baseline v and height, so a click is measured against each
-    box's [top, bottom] × [left, right] interval; the nearest box wins, with
-    vertical distance dominating (clicks between lines still resolve).
-    """
-    from lib.paper.latex_layout import parse_synctex
+    """Map a PDF point (bp, origin top-left) back to its nearest source line."""
     from .contract import validate
-    parsed = parse_synctex(_decoded_lines(source))
-    best = None
-    for (tag, source_line), box in parsed['by_line'].items():
-        if box['page'] != page:
-            continue
-        label = parsed['inputs'].get(tag, '')
-        if not label or label.startswith('@toolchain/'):
-            continue
-        top, bottom = box['v'] - box['height'], box['v']
-        left, right = box['h'], box['h'] + box['width']
-        dy = 0.0 if top <= v <= bottom else min(abs(v - top), abs(v - bottom))
-        dx = 0.0 if left <= h <= right else min(abs(h - left), abs(h - right))
-        key = (dy, dx, source_line)
-        if best is None or key < best[0]:
-            best = (key, label, source_line)
-    result = {'build_id': build_id, 'page': page, 'file': '', 'line': None}
-    if best is not None:
-        result['file'] = best[1][:1024]
-        result['line'] = best[2]
+    raw = ''.join(_decoded_lines(source))
+    result = _rust_call(
+        'synctex_inverse',
+        {
+            'raw': raw,
+            'build_id': build_id,
+            'page': int(page),
+            'h': float(h),
+            'v': float(v),
+        },
+    )
     return validate(result, 'PaperBuildInverseLocationV1')

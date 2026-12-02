@@ -54,15 +54,24 @@ verification.
   reset generated files to unblock it. If it refuses, nothing was changed;
   follow its printed instruction (merge the current branch into the worktree
   branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). A non-fast-forward landing verifies the
-  merged result's affected tests (owner decision 2026-11-28); a fast-forward
-  uses the lane's verified tree. A retriable refusal — branch or
-  generated-output conflict, overlapping uncommitted checkout bytes, index
-  lock, operation in progress, or a regression — is recorded by the durable
-  merge queue: the command prints `Queued ...` and exits 0. The queue retries
-  when the branch or shared branch moves and sends the lane's conversation one
-  automatic repair Turn with the printed steps. A permanent refusal changes
-  nothing and exits 1.
+  overlapping lines are committed). Landing uses fast in-memory ORT merge +
+  sub-second structural checks + atomic delta publication (`protected_step` is
+  held only during ~50ms publication, never during test runs; owner decision
+  2026-11-30). Merged-result verification runs asynchronously in the
+  Rust-backed Green Spine (`packages/tofu-workspace` `tofu-land`,
+  `refs/tofu/verified`, inspectable via `python3 scripts/lane.py green`): it
+  batches landed commits, CAS-advances `refs/tofu/verified` when green, and on
+  a reproduced regression bisects in O(log N) over failing nodeids,
+  auto-reverts only the culprit merge (`mainline=1`) while keeping siblings and
+  live uncommitted edits intact, creates `repair/<branch>-<sha>`, and
+  dispatches one repair Turn to the culprit's owner. Pass `--verify` only when
+  explicitly requesting synchronous pre-publication verification. A retriable
+  refusal — branch or generated-output conflict, overlapping uncommitted
+  checkout bytes, index lock, or operation in progress — is recorded by the
+  durable merge queue: the command prints `Queued ...` and exits 0. The queue
+  retries when the branch or shared branch moves and sends the lane's
+  conversation one automatic repair Turn with the printed steps. A permanent
+  refusal changes nothing and exits 1.
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
   command) and merge the current branch before verifying. A task is not
@@ -102,6 +111,17 @@ verification.
   explicit refusals, and the still-pending source-bound post-build oracles.
   Do not delete another user's targets or caches, and do not treat a local
   test as deployment or provenance certification.
+- New backend runtime code is Rust. Owner decision 2026-11-30: “I want all
+  backend code added from now on to be Rust rather than Python.” Author each new
+  backend owner, module, service, route surface, or durable-state authority in
+  the existing Cargo workspace, through the phase that owns it. Do not add a new
+  Python backend module or a second implementation/state authority for an
+  existing owner. Python remains allowed for behavioral oracles, tests, fixtures
+  and generators that verify or derive a Rust path, build/release and `debug/`
+  inspection tooling, and thin glue at an already-declared boundary; name any
+  exception in the change. `docs/MONOREPO.md` owns the decision;
+  `docs/RUST_REWRITE_EVIDENCE.md` owns the phased parity gates. A big-bang
+  rewrite stays rejected.
 - Use `docs/README.md` as the first-hop map to the owning module and contract;
   `docs/catalog.json` is the machine-readable documentation inventory. Change
   the authority first, then derive generated clients and bundles. Edit

@@ -42,6 +42,7 @@ import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
 
+from lib.browser import _rust_bridge
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -63,24 +64,6 @@ _MAX_FAILED = 20
 _TEXT_ITEM_CHARS = 300
 _SHOT_MAX_BYTES = 500 * 1024  # JPEG recompress threshold (mirrors extension path)
 _POLICY_ERROR = 'browser_policy_unenforceable'
-
-# This deliberately small HTML language contains no attributes, scripting,
-# stylesheets, embeds, URLs, or automatic navigations. It is an admission proof
-# for a pinned local document, NOT a URL matcher or a network policy.
-_PASSIVE_TAGS = frozenset('html head body title main section article header footer nav div span p '
-    'h1 h2 h3 h4 h5 h6 b strong em i s pre code blockquote ul ol li dl dt dd '
-    'table thead tbody tfoot tr th td caption br hr small sup sub mark abbr cite '
-    'q samp kbd var details summary figure figcaption address bdi bdo wbr'.split())
-_PASSIVE_MARKUP = re.compile(r'<(/?)([a-zA-Z][a-zA-Z0-9]*)(/?)>|<!doctype\s+html\s*>', re.I)
-
-# Explicit MIME map for the extensions where a wrong Content-Type breaks
-# the preview (ES modules are refused outright on a non-JS mime).
-_MIME_OVERRIDES = {
-    '.js': 'text/javascript', '.mjs': 'text/javascript',
-    '.css': 'text/css', '.html': 'text/html', '.htm': 'text/html',
-    '.json': 'application/json', '.svg': 'image/svg+xml',
-    '.wasm': 'application/wasm', '.map': 'application/json',
-}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -126,19 +109,9 @@ def _passive_document(content):
     """Prove a bounded UTF-8 document contains only passive, attribute-free tags."""
     if not isinstance(content, bytes) or len(content) > _MAX_FILE_BYTES:
         return False
-    try:
-        text = content.decode('utf-8')
-    except UnicodeDecodeError:
-        return False
-    if any(ord(char) < 32 and char not in '\t\n\r' or ord(char) == 127 for char in text):
-        return False
-    offset = 0
-    while (offset := text.find('<', offset)) != -1:
-        match = _PASSIVE_MARKUP.match(text, offset)
-        if not match or (match.group(2) and match.group(2).lower() not in _PASSIVE_TAGS):
-            return False
-        offset = match.end()
-    return True
+    return bool(_rust_bridge.call('preview_is_passive_document', {
+        'content_b64': base64.b64encode(content).decode('ascii'),
+    }))
 
 
 def _read_passive_file(root, entry):
@@ -226,9 +199,9 @@ def _resolve_virtual_root(web_root, url):
 
 
 def _guess_mime(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext in _MIME_OVERRIDES:
-        return _MIME_OVERRIDES[ext]
+    hit = _rust_bridge.call('preview_guess_mime', {'path': str(path or '')})
+    if hit:
+        return str(hit)
     return mimetypes.guess_type(path)[0] or 'application/octet-stream'
 
 
@@ -394,6 +367,17 @@ _registered = False
 _register_lock = threading.Lock()
 
 
+def _preview_pool_policy_guard(payload):
+    """Pool-side pre-start guard for the production preview custom kind.
+
+    This is the same host policy check used before submission. It permits the
+    already-pinned passive local document under a ban and refuses URL/active
+    payloads. It is intentionally synchronous; the pool calls it before
+    acquiring any browser resource.
+    """
+    return _preview_policy_problem(payload, capture_local=False) is None
+
+
 def _register_once():
     """Register the task kind on the shared pool exactly once.
 
@@ -411,7 +395,19 @@ def _register_once():
         prepare_search_dependency_import()
         from tofu_search import get_playwright_pool
         _pw_pool = get_playwright_pool()
-        _pw_pool.register_async_task_kind(_TASK_KIND, _do_page_preview)
+        register = _pw_pool.register_async_task_kind
+        try:
+            supports_guard = 'policy_guard' in inspect.signature(register).parameters
+        except (TypeError, ValueError):
+            supports_guard = False
+        if supports_guard:
+            register(_TASK_KIND, _do_page_preview,
+                     policy_guard=_preview_pool_policy_guard)
+        else:
+            # Older package: its pool has no pre-start custom-kind guard. The
+            # host still checks before registration, after readiness, and in
+            # the worker; keep the feature compatible rather than failing it.
+            register(_TASK_KIND, _do_page_preview)
         _registered = True
 
 
@@ -437,43 +433,10 @@ def _compress_shot(jpeg_bytes, full_page):
 
 def _build_report(payload_desc, res):
     """Assemble the model-facing text report (rides ``_text_fallback``)."""
-    lines = [f'Page preview — {payload_desc}']
-    lines.append(f'Final URL: {res.get("url", "")}    Title: {res.get("title", "")}')
-    vw = res.get('viewport') or [0, 0]
-    lines.append(f'Viewport: {vw[0]}x{vw[1]}'
-                 + (', full page' if res.get('full_page') else '')
-                 + f' (rendered in {res.get("elapsed_s", "?")}s)')
-    if res.get('nav_error'):
-        lines.append(f'NAVIGATION WARNING: {res["nav_error"]}')
-    console = res.get('console') or []
-    lines.append(f'Console messages: {len(console)}')
-    for m in console[:8]:
-        lines.append(f'  [{m.get("type", "log")}] {m.get("text", "")}')
-    if len(console) > 8:
-        lines.append(f'  … {len(console) - 8} more')
-    errors = res.get('page_errors') or []
-    lines.append(f'Uncaught page errors: {len(errors)}')
-    for e in errors[:8]:
-        lines.append(f'  {e}')
-    if len(errors) > 8:
-        lines.append(f'  … {len(errors) - 8} more')
-    failed = res.get('failed_requests') or []
-    missing = res.get('missing_files') or []
-    blocked = res.get('blocked_external') or []
-    if failed:
-        lines.append(f'Failed requests: {len(failed)}')
-        for r in failed[:8]:
-            lines.append(f'  {r.get("url", "")} — {r.get("error", "")}')
-    if missing:
-        lines.append(f'Files the page asked for but the project does not have: {len(missing)}')
-        for u in missing[:8]:
-            lines.append(f'  {u}')
-    if blocked:
-        lines.append(f'External requests blocked (offline preview): {len(blocked)}')
-        for u in blocked[:5]:
-            lines.append(f'  {u}')
-    lines.append('The rendered page is displayed above — analyze the screenshot visually.')
-    return '\n'.join(lines)
+    safe_res = {k: v for k, v in (res or {}).items() if k != 'screenshot'}
+    return str(_rust_bridge.call('preview_build_report', {
+        'payload_desc': str(payload_desc or ''), 'res': safe_res,
+    }, sanitize=True))
 
 
 def _raise_if_preview_cancelled(cancellation):

@@ -11,9 +11,7 @@ import orjson
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql import archived_message_codec as codec
-from lib.storage_authority_sql.operations_pkg import _archives as archives
-from lib.storage_authority_sql.operations_pkg import _conversations as conversations
+from lib.storage.tofudb_migration import codecs as codec
 
 
 pytestmark = pytest.mark.unit
@@ -182,64 +180,3 @@ def test_declared_length_caps_zlib_output(monkeypatch):
 
     with pytest.raises(codec.ArchivedMessageCodecError):
         codec.decode_archived_message_sequence_from_storage([stored])
-
-
-def test_tail_window_decompresses_only_the_selected_message(monkeypatch):
-    messages = [
-        {"role": "assistant", "content": f"message-{index} " * 20_000}
-        for index in range(4)
-    ]
-    stored = codec.encode_archived_message_sequence_for_storage(messages)
-    assert all(codec.ARCHIVED_MESSAGE_CODEC_KEY in item for item in stored)
-    raw = _canonical(stored)
-    decoded_envelopes: list[dict] = []
-    original_decode = codec._decode_compressed_message
-
-    def _recording_decode(message):
-        decoded_envelopes.append(message)
-        return original_decode(message)
-
-    monkeypatch.setattr(codec, "_decode_compressed_message", _recording_decode)
-
-    result = conversations._archived_conversation_tail_window(
-        raw, window=1, expected_count=len(messages)
-    )
-
-    assert result is not None
-    selected, total, start, end = result
-    assert selected == messages[-1:]
-    assert (total, start, end) == (4, 3, 4)
-    assert len(decoded_envelopes) == 1
-
-
-def test_runtime_maps_compressed_corruption_to_storage_integrity():
-    stored = deepcopy(_valid_envelope())
-    stored[codec.ARCHIVED_MESSAGE_CODEC_KEY]["decodedBytes"] -= 1
-
-    with pytest.raises(StorageError) as raised:
-        conversations._archived_conversation_messages(_canonical([stored]))
-
-    assert raised.value.code == "database_integrity"
-
-
-def test_compaction_archive_runtime_codec_is_lossless_and_fail_closed():
-    messages = _compressible_messages()
-
-    stored = archives._encoded_messages(messages)
-
-    assert len(stored) < len(_canonical(messages)) * 0.1
-    assert _canonical(archives._decoded_messages(stored)) == _canonical(messages)
-    invalid = deepcopy(_valid_envelope())
-    invalid[codec.ARCHIVED_MESSAGE_CODEC_KEY]["decodedBytes"] -= 1
-    with pytest.raises(StorageError) as raised:
-        archives._decoded_messages(_canonical([invalid]))
-    assert raised.value.code == "database_integrity"
-
-
-def test_compaction_archive_runtime_rejects_non_finite_public_numbers():
-    messages = [{"role": "assistant", "content": float("nan")}]
-
-    with pytest.raises(StorageError) as raised:
-        archives._encoded_messages(messages)
-
-    assert raised.value.code == "database_protocol_error"

@@ -60,6 +60,44 @@ Source length, framed format and footer ID are checked on opening. Every
 payload still checks its offset/length bound and exact content ID. Truncation,
 read errors and corruption invalidate the cached source handle; routing still
 verifies published source membership and alternative-copy fallback.
+
+Loose blocks at or above 4 KiB may be written as `TDBBLK01` version 2 seekable
+64 KiB chunked Zstd files with a trailing seek table, and packed payload
+segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
+(bit 31 length flag, skipping already-compressed `TDBHLP01` and nested
+`TDBSEG01`). `HistorySourceHandle` loads the v2 seek table at open and serves
+random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
+while keeping exact BLAKE3/CRC32C verification and full backward compatibility
+with v1 loose blocks and v1 payload segments.
+
+An authority's block store opens through `BlockStore::open_with_vfs`, which
+reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`
+(one `Open` + one 1024-byte `Read`, never walking `blocks/`,
+`blocks-overflow/`, or `payload-segments/`). Before publishing the first loose
+block or payload segment whose format version exceeds the recorded watermark,
+the writer atomically updates the alternating inactive slot of
+`store-format.v1` and syncs it so a newer-format file is never visible without
+the watermark recording it. A recorded block or segment version above
+`MAX_SUPPORTED_BLOCK_VERSION` / `MAX_SUPPORTED_SEGMENT_VERSION` fails the open
+immediately with the typed `UnsupportedBlockFormat` refusal
+(`code() == "unsupported_block_format"`), naming the authority path, witness
+file path, found version and supported version, before any catalog or payload
+read. The refusal is an `InvalidData` error, so the storage.v2 daemon keeps its
+shared non-retryable `database_integrity` startup verdict, while the diagnostic
+tells the operator to upgrade the engine or restore the authority from a backup
+written by this engine version.
+
+For legacy unmarked authorities created before `store-format.v1` existed,
+`BlockStore::open_with_vfs` and `PayloadSegmentStore::open_with_vfs` fall back
+to scanning loose block headers (`blocks/` and `blocks-overflow/`, 16-byte
+header per `.blk`) and segment headers (`payload-segments/`, 48-byte header per
+`.pseg`). Individual loose-block, history-source, and payload-segment read paths
+also return the same typed `UnsupportedBlockFormat` refusal if an unsupported
+file header is ever encountered directly. `FORMAT_VERSION` stays 1, v2 writes
+and reads are unchanged, and a refused open runs before any store value is
+constructed so it leaves no partially initialized reader, cache or payload
+result.
+
 Positioned source-read timers also include the small framing reads at open;
 source-file wait timers belong only to the cursor fallback. Other VFS and
 caller admission bounds, prepared snapshot pins and authority fences remain.

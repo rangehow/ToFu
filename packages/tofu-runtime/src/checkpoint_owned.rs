@@ -23,12 +23,24 @@ pub struct OwnedLease {
     state: Arc<LeaseState>,
 }
 impl OwnedLease {
-    pub fn handoff(scope: Scope, store: Arc<dyn Store>, snapshot_bytes: usize,
-        identity_bytes: usize, token: &str, lineage: &super::ResumeLineage) -> Result<Self, Error> {
+    pub fn handoff(
+        scope: Scope,
+        store: Arc<dyn Store>,
+        snapshot_bytes: usize,
+        identity_bytes: usize,
+        token: &str,
+        lineage: &super::ResumeLineage,
+    ) -> Result<Self, Error> {
         let journal = Journal::new(scope, store.as_ref(), snapshot_bytes, identity_bytes)?;
         let state = journal.handoff(token, lineage)?.state.clone();
         let scope = journal.scope.into_owned();
-        Ok(Self { scope, store, snapshot_bytes, identity_bytes, state })
+        Ok(Self {
+            scope,
+            store,
+            snapshot_bytes,
+            identity_bytes,
+            state,
+        })
     }
     pub fn acquire(
         scope: Scope,
@@ -185,10 +197,15 @@ impl Port for OwnedPolicy {
             .map_err(journal_error)?
     }
     fn pending(&self, state: View<'_>) -> Result<(), Value> {
-        self.with_policy(|policy| policy.pending(state)).map_err(journal_error)?
+        self.with_policy(|policy| policy.pending(state))
+            .map_err(journal_error)?
     }
-    fn reconcile(&self, identity: Identity<'_>, state: &Value)
-        -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
-        self.with_policy(|policy| policy.reconcile(identity, state)).map_err(journal_error)?
+    fn reconcile(
+        &self,
+        identity: Identity<'_>,
+        state: &Value,
+    ) -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
+        self.with_policy(|policy| policy.reconcile(identity, state))
+            .map_err(journal_error)?
     }
 }

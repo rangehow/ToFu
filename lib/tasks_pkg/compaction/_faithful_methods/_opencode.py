@@ -51,68 +51,31 @@ _OC_PRUNE_SKIP_RECENT_TURNS = 2
 
 @register_step('prune_tool_outputs_opencode')
 def prune_tool_outputs_opencode(ctx: CompactionContext) -> int:
-    """OpenCode prune(): walk backwards over messages; skip the 2
-    most-recent turns; protect the most-recent 40k tokens of tool output;
-    mark older completed tool outputs (>2000 chars, tool not in {skill})
-    for pruning; only commit if reclaimed > 20k. Strips OUTPUT, keeps call.
-    """
+    """OpenCode prune() via Rust planner."""
+    from lib.tasks_pkg.compaction import _rust_bridge
+
     messages = ctx.messages
-    # Turn index by counting user messages from the end (backward).
-    user_seen = 0
-    protected_recent: set[int] = set()
-    cur_turn_msgs: list[int] = []
-    for i in range(len(messages) - 1, -1, -1):
-        cur_turn_msgs.append(i)
-        if messages[i].get('role') == 'user':
-            user_seen += 1
-            if user_seen <= _OC_PRUNE_SKIP_RECENT_TURNS:
-                protected_recent.update(cur_turn_msgs)
-            cur_turn_msgs = []
-
-    tool_idx = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
-    if not tool_idx:
-        return 0
-
-    # Protect most-recent 40k tokens of tool output (backward).
-    protect_tail: set[int] = set()
-    acc = 0
-    for i in reversed(tool_idx):
-        if acc >= _OC_PRUNE_PROTECT:
-            break
-        protect_tail.add(i)
-        acc += _msg_tokens(messages[i])
-
-    candidates = []
-    reclaim = 0
-    for i in tool_idx:
-        if i in protect_tail or i in protected_recent or ctx.is_in_cache_prefix(i):
-            continue
-        if messages[i].get('name', '') in _OC_PRUNE_PROTECTED_TOOLS:
-            continue
-        text = _content_text(messages[i])
-        if not text or (text.startswith('[') and 'pruned' in text[:40]):
-            continue
-        if len(text) <= _OC_TOOL_OUTPUT_MAX_CHARS:
-            continue
-        reclaim += _msg_tokens(messages[i])
-        candidates.append((i, len(text)))
-
-    if reclaim < _OC_PRUNE_MINIMUM:
+    plan = _rust_bridge.call(
+        'methods_plan_prune_opencode',
+        {
+            'messages': messages,
+            'cache_prefix_count': int(ctx.cache_prefix_count),
+            'ignore_cache_prefix': bool(ctx.ignore_cache_prefix),
+        },
+    )
+    mutations = plan['mutations']
+    reclaim = int(plan['reclaim'])
+    if not mutations:
         logger.debug('[OCprune] conv=%s reclaim=%d < %d — skip',
                      _log_id(ctx.conv_id), reclaim, _OC_PRUNE_MINIMUM)
         return 0
-
-    saved = 0
-    for i, old_len in candidates:
-        msg = messages[i]
-        stub = '[Tool output pruned to save context]'
-        saved += (old_len - len(stub)) // 4
-        msg['content'] = stub
-        ctx.stamp(msg, old_len, len(stub))
-
+    for m in mutations:
+        msg = messages[int(m['idx'])]
+        msg['content'] = m['newContent']
+        ctx.stamp(msg, int(m['beforeChars']), int(m['afterChars']))
     logger.info('[OCprune] conv=%s pruned %d tool outputs (reclaim≈%d ≥ %d)',
-                _log_id(ctx.conv_id), len(candidates), reclaim, _OC_PRUNE_MINIMUM)
-    return saved
+                _log_id(ctx.conv_id), len(mutations), reclaim, _OC_PRUNE_MINIMUM)
+    return int(plan['tokensSaved'])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

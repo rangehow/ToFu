@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from lib.orchestration._rust_bridge import call as _rust_call
+
 
 class ValidationIssueList(list[str]):
     """A normal string list that retains structured metadata on insertion."""
@@ -91,26 +93,21 @@ def report_nested_validation_verdict(
 
 def join_json_pointer(prefix: str, child: str) -> str:
     """Join two already-encoded JSON Pointer paths."""
-    left = str(prefix or '').rstrip('/')
-    right = str(child or '')
-    if not right:
-        return left
-    if not right.startswith('/'):
-        right = '/' + right
-    return left + right
+    return _rust_call('validate.join_json_pointer', {
+        'prefix': str(prefix or ''), 'child': str(child or ''),
+    })
 
 
 def json_pointer_token(value: object) -> str:
     """Encode one RFC 6901 reference token."""
-    return str(value).replace('~', '~0').replace('/', '~1')
+    return _rust_call('validate.json_pointer_token', {'value': str(value)})
 
 
 def json_pointer_path(prefix: str, *tokens: object) -> str:
     """Append encoded reference tokens to a JSON Pointer prefix."""
-    path = str(prefix or '').rstrip('/')
-    for token in tokens:
-        path += '/' + json_pointer_token(token)
-    return path
+    return _rust_call('validate.json_pointer_path', {
+        'prefix': str(prefix or ''), 'tokens': [str(t) for t in tokens],
+    })
 
 
 __all__ = [

@@ -43,6 +43,15 @@ const _DEPTH_ICON_FALLBACK = '';
 let _reasoningControls; // undefined only for rolling-upgrade backends without controls
 /* Controls for one route selection ({model, modelRef, preferredProviderId}). */
 function _reasoningOptionsFor(selection) {
+  if (selection?.externalRuntime && typeof selection.externalRuntime === 'object') {
+    return {
+      levels: ['default'],
+      visible: false,
+      defaultDepth: 'default',
+      available: true,
+      notice: '',
+    };
+  }
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
@@ -132,53 +141,37 @@ function _applyModelUI(modelId) {
   }
   config.model = modelId;
   config._modelIsProvisional = _provisional;
-  const brand = typeof _modelBrand === 'function'
-    ? _modelBrand(modelId)
-    : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic');
-  const shortName = _modelShortName(modelId);
+  const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
+    ? config.externalRuntime : null;
+  const _matchedRow = _registeredModels.find(m => m.model_id === modelId
+    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+  const brand = _extRuntime
+    ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
+    : (typeof _modelBrand === 'function'
+      ? _modelBrand(modelId)
+      : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
+  const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
+    ? _matchedRow.display_name
+    : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  /* Ensure thinkingDepth is always set for thinking models, null for non-thinking.
-   * This prevents the || "medium" fallback from leaking depth to non-thinking models. */
-  // Rendering never rewrites saved depth, including before authority arrives.
   const depth = _composerDepthIntent(config.thinkingDepth);
-  /* Metadata controls available choices; it never rewrites saved intent.
-   * During loading/unknown capability, max must not become an explicit off.
-   * The compatibility toggle is server-derived from thinkingDepth. */
-
-  /* PERF: Skip all DOM work + reflow if model hasn't actually changed.
-   * This is the common case when switching between conversations that use
-   * the same model (e.g. the default model). Saves:
-   *   - querySelectorAll(".preset-dropdown-item").forEach (N items)
-   *   - _scheduleReflow → _reflowToolbar (toolbar width recalc)
-   *   - depth bar show/hide DOM manipulation
-   * Still update config.model / config.thinkingDepth above so state is correct. */
-  const thinkingChanged = _lastAppliedIsThinking !== isThinking;
-  if (_lastAppliedModelId === modelId && !thinkingChanged) {
-    /* Model unchanged, but depth might have changed — just update badges */
-    _updateDepthButtons(depth);
+  const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
+  const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (modelBadge) {
-      if (isThinking && depth !== 'off') {
-        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-      } else {
-        modelBadge.textContent = shortName;
-      }
-    }
+    if (!modelBadge) return;
+    if (isThinking && depth !== 'off') {
+      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+    } else modelBadge.textContent = shortName;
+  };
+  if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
+    _updateDepthButtons(depth);
+    paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
   }
-  _lastAppliedModelId = modelId;
+  _lastAppliedModelId = _modelPaintKey;
   _lastAppliedIsThinking = isThinking;
-
-  // Update model badge
-  const modelBadge = document.getElementById("modelBadge");
-  if (modelBadge) {
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else {
-      modelBadge.textContent = shortName;
-    }
-  }
+  paintBadge();
 
   // Update toggle button
   const toggle = document.getElementById("presetToggle");
@@ -246,6 +239,8 @@ function _scheduleReflow() {
  *   3. Set --toolbar-w to that measured value (clamped to viewport - padding).
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
+let _lastToolbarReflowSig = '';
+
 function _reflowToolbar() {
   const inputBox = document.querySelector('.input-box');
   const isIgMode = inputBox && inputBox.classList.contains('ig-active');
@@ -261,6 +256,21 @@ function _reflowToolbar() {
    * persists after returning to chat. Skip entirely; exitPaperMode()
    * re-runs the reflow once the area is visible again. */
   if (inputInner.offsetParent === null) return;
+
+  /* Skip the 9999px blow-out + forced synchronous layout when neither the
+   * toolbar's visible child structure/labels nor viewport/theme/font status
+   * changed since the last settled measurement. */
+  const vw = document.documentElement.clientWidth;
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
+  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
 
   /* 1. Blow out max-width so toolbar lays out naturally */
   inputInner.style.transition = 'none';
@@ -310,7 +320,6 @@ function _reflowToolbar() {
    *    browser's gap/margin computation that getBoundingClientRect
    *    might not perfectly capture. */
   w = Math.ceil(w) + 1;
-  const vw = document.documentElement.clientWidth;
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -344,6 +353,7 @@ function _reflowToolbar() {
     : 3;
   w += boxBorder;
 
+  _lastToolbarReflowSig = sig;
   inputInner.style.setProperty('--toolbar-w', w + 'px');
 
   /* Re-enable transition after a frame so the initial set is instant */
@@ -603,6 +613,97 @@ function toggleImageGenTool() {
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
+const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+function _normalizeDisabledToolRules(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const rule = item.trim();
+    if (!rule || rule.length > 160 || _GATEWAY_TOOLS.has(rule)) continue;
+    seen.add(rule);
+  }
+  return Array.from(seen).sort();
+}
+function _applyDisabledToolsUI(list) {
+  disabledTools = _normalizeDisabledToolRules(list);
+  const count = disabledTools.length;
+  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  const badge = document.getElementById('convToolsDisabledBadge');
+  if (badge) {
+    badge.textContent = count > 0 ? `-${count}` : '';
+    badge.classList.toggle('visible', count > 0);
+    badge.hidden = count === 0;
+  }
+  document.querySelectorAll('.ptool-tool-search-disable-btn[data-tool-name]').forEach((el) => {
+    const off = _isConversationToolDisabled(el.dataset.toolName || '');
+    el.classList.toggle('is-disabled', off);
+    el.setAttribute('aria-pressed', off ? 'true' : 'false');
+    el.textContent = typeof t === 'function'
+      ? t(off ? 'toolSearch.enableInConv' : 'toolSearch.disableInConv')
+      : (off ? 'Disabled' : 'Disable');
+  });
+  runtimeScope._onConversationDisabledToolsChanged?.(disabledTools.slice());
+}
+function _isConversationToolDisabled(name, ns = '') {
+  const clean = String(name || '').trim();
+  if (!clean) return false;
+  if (disabledTools.includes(clean)) return true;
+  if (clean.startsWith('mcp__')) {
+    const srv = clean.split('__')[1];
+    if (srv && (disabledTools.includes(`mcp__${srv}__*`) || disabledTools.includes(`namespace:${srv.toLowerCase()}`))) return true;
+    if (disabledTools.includes('namespace:mcp')) return true;
+  }
+  return Boolean(ns && disabledTools.includes(`namespace:${String(ns).trim().toLowerCase()}`));
+}
+function _persistDisabledTools(nextList) {
+  _applyDisabledToolsUI(nextList);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.disabledTools = disabledTools.slice();
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+}
+function getConversationDisabledTools() { return disabledTools.slice(); }
+function setConversationToolDisabled(rule, disable) {
+  const clean = String(rule || '').trim();
+  if (!clean || _GATEWAY_TOOLS.has(clean)) return false;
+  const next = new Set(disabledTools);
+  if (disable ? next.has(clean) : !next.has(clean)) return false;
+  if (disable) next.add(clean); else next.delete(clean);
+  _persistDisabledTools(Array.from(next));
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t(disable ? 'convTools.toastDisabled' : 'convTools.toastEnabled', { name: clean }), disable ? 'info' : 'success');
+  }
+  return true;
+}
+function toggleConversationToolDisabled(rule, buttonEl) {
+  const clean = String(rule || '').trim();
+  if (!clean) return false;
+  const off = disabledTools.includes(clean);
+  const ok = setConversationToolDisabled(clean, !off);
+  buttonEl?.classList?.toggle('is-disabled', !off);
+  return ok;
+}
+function restoreAllConversationTools() {
+  if (!disabledTools.length) return false;
+  _persistDisabledTools([]);
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t('convTools.toastRestoredAll'), 'success');
+  }
+  return true;
+}
+if (typeof window !== 'undefined') {
+  Object.assign(runtimeScope, {
+    _applyDisabledToolsUI,
+    _getActiveConvId: () => getActiveConv()?.id || '',
+    getConversationDisabledTools,
+    setConversationToolDisabled,
+    toggleConversationToolDisabled,
+    restoreAllConversationTools,
+  });
+}
 function _applyHumanGuidanceUI(enabled) {
   humanGuidanceEnabled = !!enabled;
   const row = document.getElementById("humanGuidanceToggle");
@@ -685,6 +786,7 @@ function captureActiveConversationSettings() {
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
+  conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -746,6 +848,8 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   config.modelRef = (conv.modelRef && typeof conv.modelRef === 'object')
     ? Object.assign({}, conv.modelRef) : null;
   config.preferredProviderId = conv.preferredProviderId || '';
+  config.externalRuntime = (conv.externalRuntime && typeof conv.externalRuntime === 'object')
+    ? Object.assign({}, conv.externalRuntime) : null;
   config.routing = config.preferredProviderId
     ? { preferred_provider_id: config.preferredProviderId } : {};
   /* Pass the conversation's OWN value only — no `|| serverModel` here. A conv
@@ -763,6 +867,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -815,6 +920,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
 }
 function _resetToolsToDefaults() {
   config.thinkingDepth = config.defaultThinkingDepth;   // ← reset to default depth BEFORE applying model UI (let _applyModelUI normalize)
+  config.externalRuntime = null;
   /* A brand-new chat has stored nothing — pass nothing, so the default is
    * painted as provisional rather than immediately owned. */
   _applyModelUI();
@@ -836,6 +942,7 @@ function _resetToolsToDefaults() {
    * any single Plan use left it ON for every subsequent new chat. Same
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
@@ -987,9 +1094,10 @@ function _startBuildWatch() {
     },
     composer: {
       contextIdentity: () => activeConvId,
-      pendingCleanOriginalText: () => _pendingLogClean?.originalText || null,
+      pendingCleanOriginalText: () => runtimeScope._pendingLogClean?.originalText || null,
       handleImage: _handleImageDrop, detectLogNoise: text => runtimeScope.detectLogNoise(text),
-      showLogClean: showLogCleanBanner, hideLogClean: hideLogCleanBanner,
+      showLogClean: result => runtimeScope.showLogCleanBanner?.(result),
+      hideLogClean: () => runtimeScope.hideLogCleanBanner?.(),
       reportFailure: reportInteractionFailure,
     },
     files: {

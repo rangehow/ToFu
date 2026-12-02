@@ -3720,6 +3720,17 @@ mod tests {
         assert!(refuse(json!({"root": "app", "command": "  "}))
             .contains("command must be a non-empty string"));
         assert!(refuse(json!({"root": "app", "command": "shutdown -h now"})).contains("blocked"));
+        assert_eq!(
+            refuse(
+                json!({"root": "app", "command": "sh -c 'dd if=/dev/null of=/dev/null count=0'"})
+            ),
+            "command blocked by dangerous-pattern guard"
+        );
+        assert!(validate_project_run(&json!({
+            "root": "app",
+            "command": "cat > x.py <<'EOF'\nexecutor.shutdown(wait=True)\nEOF"
+        }))
+        .is_ok());
         assert!(refuse(json!({"root": "app", "command": "rm -rf /"})).contains("blocked"));
         assert!(
             refuse(json!({"root": "app", "command": "rm -rf ../app-secrets"}))
@@ -3744,5 +3755,64 @@ mod tests {
         assert!(command_timeout(Some(&json!(-1))).is_err());
         assert!(command_timeout(Some(&json!(true))).is_err());
         assert_eq!(command_timeout(None), Ok(None));
+    }
+
+    #[test]
+    fn partial_edit_batch_and_apply_diff_emit_distinct_receipts() {
+        let fx = fixture();
+        declare(&fx);
+        let created = write_file(&json!({
+            "root": "app",
+            "path": "main.tex",
+            "content": "first version",
+            "file_receipts_version": 1,
+        }));
+        assert_eq!(created["file_receipts_version"], 1);
+        assert_eq!(created["file_changes"][0]["action"], "created");
+        let id1 = created["file_changes"][0]["changeId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let legacy = write_file(&json!({
+            "root": "app",
+            "path": "legacy.tex",
+            "content": "v0",
+            "file_receipts_version": 0,
+        }));
+        assert!(legacy.get("file_receipts_version").is_none());
+
+        let batch = edit_file(&json!({
+            "root": "app",
+            "file_receipts_version": 1,
+            "edits": [
+                {"path": "main.tex", "operation": "replace", "anchor": "first", "content": "second"},
+                {"path": "main.tex", "operation": "replace", "anchor": "missing", "content": "bad"},
+                {"path": "main.tex", "operation": "replace", "anchor": "second", "content": "third"},
+            ],
+        }));
+        let changes = batch["file_changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_ne!(changes[0]["changeId"], changes[1]["changeId"]);
+        assert_ne!(changes[0]["changeId"], id1);
+        let out = batch["output"].as_str().unwrap();
+        assert!(
+            out.contains("Applied 2/3") && out.contains("1 failed"),
+            "{out}"
+        );
+
+        let patched = apply_diff(&json!({
+            "root": "app",
+            "path": "main.tex",
+            "search": "third",
+            "replace": "fourth",
+            "file_receipts_version": 1,
+        }));
+        assert_eq!(patched["file_changes"][0]["action"], "patched");
+        assert_eq!(
+            fs::read_to_string(fx.root.join("main.tex")).unwrap(),
+            "fourth version"
+        );
+        set_test_roots(None);
     }
 }

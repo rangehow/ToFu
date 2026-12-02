@@ -1312,12 +1312,13 @@ def test_projection_normalizer_retains_timing_trace():
 
 
 def test_perception_storage_lane_avoids_receipt_and_sync_write_amplification():
-    from lib.storage_authority_sql.operation_domains.turns import OPERATIONS
+    from tests.support.rust_sql_authority import operations_for_domain
+    OPERATIONS = operations_for_domain('turns')
 
     operation = OPERATIONS['turn.perception.record']
     assert operation.kind == 'command'
     assert operation.receipt_required is False
-    assert operation.after is None
+    assert operation.receipt_when_true is None
 
 
 # ── 12b. Workspace admission waits (lease-owner evidence) ──

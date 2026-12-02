@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 
 
 logger = get_logger(__name__)
@@ -33,14 +34,16 @@ def restart_settlement_scope_ms() -> int | None:
 
 
 def _interruption_reason(previous_shutdown: Any) -> str:
-    if not isinstance(previous_shutdown, dict):
-        return "server_restart"
-    verdict = str(previous_shutdown.get("verdict") or "")
-    if verdict == "unclean":
-        return "process_killed"
-    if verdict == "clean":
-        return "manual_restart"
-    return "server_restart"
+    verdict = (
+        str(previous_shutdown.get("verdict") or "")
+        if isinstance(previous_shutdown, dict)
+        else None
+    )
+    return str(
+        _rust_bridge.call(
+            "manager.interruption_reason", {"verdict": verdict}, sanitize=True
+        )
+    )
 
 
 def _has_orphaned_recovery_work(client: Any) -> bool:

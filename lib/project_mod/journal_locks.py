@@ -30,7 +30,7 @@ import stat
 import threading
 import time
 
-from lib.project_mod import file_lock, post_commit
+from lib.project_mod import _rust_bridge, file_lock, post_commit
 from lib.tools.execution_timing import timing_phase
 
 _LOCK_DIRECTORY = 'file-locks'
@@ -58,13 +58,12 @@ class JournalLockBusy(JournalLockError):
         self.session_dir = session_dir
         self.subject = subject
         self.holders = tuple(holders)
-        holder = (' Held by ' + '; '.join(self.holders) + '.' if self.holders
-                  else ' Held by another operation.')
-        super().__init__(
-            f'Journal lock for {subject} is busy after {waited_seconds:.2f}s; '
-            'no file mutation was performed. Wait for the active operation on this '
-            'file, then re-read the file and recompute the edit before retrying.'
-            + holder + f' Journal: {session_dir}.')
+        super().__init__(_rust_bridge.call('jl_busy_message', {
+            'waited_seconds': float(waited_seconds),
+            'session_dir': str(session_dir),
+            'subject': str(subject),
+            'holders': list(self.holders),
+        }))
 
 
 class _Local:
@@ -102,8 +101,8 @@ if hasattr(os, 'register_at_fork'):
 
 
 def path_key(path):
-    """Stable lock name of one attributed relative path."""
-    return hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()
+    """Stable lock name of one attributed relative path (zero extra FDs)."""
+    return hashlib.sha256(path.encode('utf-8')).hexdigest()
 
 
 def _wait_seconds():
@@ -121,24 +120,11 @@ def _operation():
 
 
 def _describe(evidence, now_wall):
-    """Name the holder by its tool call and task, not only its thread.
-
-    Every task's tool pool names its first worker ``tool-parallel_0``, so a
-    thread name alone cannot tell a sibling call from another conversation.
-    """
-    tool, task = evidence.get('tool'), evidence.get('task')
-    where = f'thread {evidence.get("thread")}, pid {evidence.get("pid")}'
-    if tool:
-        _tool, own_task = _operation()
-        relation = ''
-        if task is not None and own_task is not None:
-            relation = ' in this task' if task == own_task else ' in another task'
-        who = f'{tool}{relation} ({where})'
-    else:
-        who = f'{where} outside a project tool call'
-    since = evidence.get('since')
-    held = f' for {max(0.0, now_wall - since):.2f}s' if isinstance(since, (int, float)) else ''
-    return who + held
+    """Name the holder by its tool call and task, not only its thread (Rust)."""
+    _tool, own_task = _operation() if evidence.get('tool') else (None, None)
+    return _rust_bridge.call('jl_describe_holder', {
+        'evidence': evidence, 'now_wall': float(now_wall), 'own_task': own_task,
+    }, sanitize=True)
 
 
 def _thread_holds():
@@ -387,25 +373,16 @@ def held_paths(session_dir):
 
 
 def next_journal_key(session_dir, path):
-    """Allocate the next commit key of ``path``; the caller holds its lock.
-
-    Time orders commits of different files approximately; for one file the time
-    is forced strictly above its previous commit, so file order is exact.
-    """
+    """Allocate the next commit key of ``path``; the caller holds its lock (Rust)."""
     directory = os.path.abspath(session_dir)
     entry = _thread_holds().get((directory, path_key(path)))
     if entry is None:
         raise JournalLockError('Journal commit requires the file lock of its path')
-    state = _read_state(entry.descriptor)
-    previous_ns = state.get('lastNs') if type(state.get('lastNs')) is int else 0
-    sequence = (state.get('sequence') if type(state.get('sequence')) is int else 0) + 1
-    moment = max(time.time_ns(), previous_ns + 1)
-    state.update(sequence=sequence, lastNs=moment)
-    # Not fsynced: the state survives a process crash in the page cache; only a
-    # host crash combined with a clock stepped backwards could reorder this
-    # file's next commit, and the record itself is durable either way.
-    _write_state(entry.descriptor, state, durable=False)
-    return f'{moment:020d}-{sequence:012d}'
+    res = _rust_bridge.call('jl_next_key', {
+        'state': _read_state(entry.descriptor), 'now_ns': time.time_ns(),
+    })
+    _write_state(entry.descriptor, res['state'], durable=False)
+    return res['key']
 
 
 @contextmanager

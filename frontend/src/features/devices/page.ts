@@ -20,6 +20,7 @@ import {
   KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
+import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 
 export interface DevicesPagePorts {
@@ -44,6 +45,7 @@ function sourceName(key: keyof FleetSources): string {
     case 'browsers': return t('devicesPage.source.browsers');
     case 'waits': return t('devicesPage.source.waits');
     case 'home': return t('devicesPage.source.home');
+    case 'fabric': return t('devicesPage.fabric.title');
   }
 }
 
@@ -135,6 +137,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   let relay: RelayState = 'idle';
   let dismissedRestart: number | null = null;
   let closeFilter: (() => void) | undefined;
+  const fabricState = createFabricPanelState();
 
   const page = el('section', 'devices-page');
   page.setAttribute('aria-labelledby', 'devicesPageTitle');
@@ -156,7 +159,13 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     title.id = 'devicesPageTitle';
     const heading = el('div', 'devices-page__heading');
     heading.append(title, el('p', 'devices-page__subtitle', t('devicesPage.subtitle')));
-    page.replaceChildren(nav(), heading, ...banners(snapshot), overview(snapshot), fleetSection(snapshot), topology(snapshot, topologyOpen));
+    const fabricSection = snapshot.sources?.fabric?.state === 'ok'
+      ? renderFabricPanel(snapshot.sources.fabric.value, store, fabricState, () => render(store.snapshot()))
+      : null;
+    page.replaceChildren(
+      nav(), heading, ...banners(snapshot), overview(snapshot), fleetSection(snapshot),
+      ...(fabricSection ? [fabricSection] : []), topology(snapshot, topologyOpen),
+    );
     if (focusKey) focus(focusKey);
   };
 
@@ -199,7 +208,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     }
     const sources = snapshot.sources;
     const failed = sources ? (Object.keys(sources) as Array<keyof FleetSources>)
-      .filter(key => sources[key].state === 'failed') : [];
+      .filter(key => key !== 'fabric' && sources[key]?.state === 'failed') : [];
     if (failed.length) {
       const alert = createAlert({
         variant: 'error', title: t('devicesPage.banner.failed', { sources: failed.map(sourceName).join(', ') }),

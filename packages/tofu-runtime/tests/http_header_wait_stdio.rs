@@ -49,8 +49,12 @@ fn start_with_limit(limit: usize) -> Process {
 }
 
 fn request_headers(listener: &TcpListener) -> (TcpStream, usize) {
+    request_headers_within(listener, Duration::from_secs(5))
+}
+
+fn request_headers_within(listener: &TcpListener, timeout: Duration) -> (TcpStream, usize) {
     listener.set_nonblocking(true).unwrap();
-    let expires = Instant::now() + Duration::from_secs(5);
+    let expires = Instant::now() + timeout;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -215,7 +219,8 @@ fn stalled_upload_retains_typed_terminal_phase_and_closes_the_physical_peer() {
     let (release, released) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
-            let (mut peer, length) = request_headers(&listener);
+            // The debug binary must parse and hash the 32 MiB configuration before connecting.
+            let (mut peer, length) = request_headers_within(&listener, Duration::from_secs(30));
             assert!(length > 32 << 20 && length < 64 << 20);
             released.recv_timeout(Duration::from_secs(5)).unwrap();
             let mut received = 0;

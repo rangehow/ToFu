@@ -51,7 +51,8 @@ fn change_row_digest(row: &Row) -> String {
     for column in columns {
         let encoded: Vec<u8> = match row.get(column) {
             SqlValue::Null => b"n".to_vec(),
-            SqlValue::Blob(bytes) => [b"b".as_slice(), bytes].concat(),
+            SqlValue::Bool(flag) => [b"i".as_slice(), (*flag as i64).to_string().as_bytes()].concat(),
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => [b"b".as_slice(), bytes].concat(),
             SqlValue::Text(text) => [b"s".as_slice(), text.as_bytes()].concat(),
             SqlValue::Integer(value) => [b"i".as_slice(), value.to_string().as_bytes()].concat(),
             SqlValue::Real(value) => {

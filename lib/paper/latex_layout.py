@@ -44,6 +44,7 @@ from pathlib import Path
 from collections.abc import Iterable
 
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 
 logger = get_logger(__name__)
 
@@ -53,59 +54,25 @@ _TEXROOT = _REPO_ROOT / '.texlive'
 _COMPILE_TIMEOUT_S = 600
 
 
-# Windows/macOS font names that CJK/Latin academic templates request by
-# name (ctex fontset=windows, \setmainfont{Times New Roman}), mapped to the
-# metric-compatible clones bundled in TeX Live. Append mode: the requested
-# family stays primary, the clone is only a fallback when the original is
-# absent — output is unchanged on hosts that have the real fonts.
-_FONT_FALLBACKS = {
-    'Times New Roman': 'TeX Gyre Termes',
-    'Arial': 'TeX Gyre Heros',
-    'Helvetica': 'TeX Gyre Heros',
-    'Courier New': 'TeX Gyre Cursor',
-    'SimSun': 'FandolSong',
-    'NSimSun': 'FandolSong',
-    'SimHei': 'FandolHei',
-    'SimKai': 'FandolKai',
-    'KaiTi': 'FandolKai',
-    'SimFang': 'FandolFang',
-    'FangSong': 'FandolFang',
-    'Microsoft YaHei': 'FandolHei',
-}
-
-
 def _fonts_conf_text(workdir: Path, cachedir: Path,
                      base_conf: str | None = None, *, texroot: Path | None = None) -> str:
-    from xml.sax.saxutils import escape
-    base = base_conf or '/etc/fonts/fonts.conf'
-    parts = [
-        '<?xml version="1.0"?>',
-        '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">',
-        '<fontconfig>',
-        f'  <include ignore_missing="yes">{escape(base)}</include>',
-        f'  <dir>{escape(str(workdir))}</dir>',
-    ]
-    # TeX Live's bundled opentype fonts (TeX Gyre clones, Fandol CJK, Latin
-    # Modern) — invisible to fontconfig unless this dir is registered.
     selected_root = texroot if texroot is not None else _TEXROOT
+    extra_dirs: list[str] = []
     tl_otf = selected_root / 'texmf-dist' / 'fonts' / 'opentype'
     if tl_otf.is_dir():
-        parts.append(f'  <dir>{escape(str(tl_otf))}</dir>')
-    # Renamed TeX Gyre clones whose name tables carry the Windows family
-    # names verbatim — XeTeX rejects fontconfig family substitutions, so
-    # aliases alone can never satisfy \setmainfont{Times New Roman}.
+        extra_dirs.append(str(tl_otf))
     renamed = selected_root / 'fonts'
     if renamed.is_dir():
-        parts.append(f'  <dir>{escape(str(renamed))}</dir>')
-    for want, fallback in _FONT_FALLBACKS.items():
-        parts.append(
-            '  <match target="pattern">'
-            f'<test qual="any" name="family"><string>{escape(want)}</string></test>'
-            f'<edit name="family" mode="append">'
-            f'<string>{escape(fallback)}</string></edit></match>')
-    parts.append(f'  <cachedir>{escape(str(cachedir))}</cachedir>')
-    parts.append('</fontconfig>')
-    return '\n'.join(parts) + '\n'
+        extra_dirs.append(str(renamed))
+    return _rust_call(
+        'fonts_conf_text',
+        {
+            'workdir': str(workdir),
+            'cachedir': str(cachedir),
+            'base_conf': base_conf,
+            'extra_dirs': extra_dirs,
+        },
+    )
 
 
 def _tex_env(workdir: Path | None = None) -> dict:
@@ -172,19 +139,9 @@ def find_compile_root(workdir: str | os.PathLike) -> Path:
 
 # ── Compile ───────────────────────────────────────────────────────────
 
-_ERROR_LINE_RE = re.compile(r'^! ', re.MULTILINE)
-
-
 def _extract_errors(log_text: str, limit: int = 10) -> list[str]:
     """First ``! `` error blocks (line + 2 context lines) from a LaTeX log."""
-    lines = log_text.split('\n')
-    out = []
-    for i, line in enumerate(lines):
-        if line.startswith('! '):
-            out.append('\n'.join(lines[i:i + 3]))
-            if len(out) >= limit:
-                break
-    return out
+    return _rust_call('extract_latex_errors', {'log_text': log_text, 'limit': int(limit)})
 
 
 def kpsewhich(names: list[str]) -> set[str] | None:
@@ -270,20 +227,13 @@ def compile_project(workdir: str | os.PathLike, engine: str = 'pdflatex',
 
 # ── Page count / geometry / MediaBox (ported from overleaf-mcp, offline) ──
 
-_PAGES_RE = re.compile(r"Output written on\s+\S+\s+\((\d+)\s+pages?", re.IGNORECASE)
-
 _TEX_PT_TO_BP = 72.0 / 72.27
 _ONE_INCH_PT = 72.27
 _ASSUMED_LETTER_HEIGHT_PT = 792.0
 
-_GEOMETRY_FIELD_RE = re.compile(r"^\*\s*\\([A-Za-z]+)\s*=\s*(-?[\d.]+)pt", re.MULTILINE)
-
 
 def _pages_from_log_text(log_text: str | None) -> int | None:
-    if not log_text:
-        return None
-    m = _PAGES_RE.search(log_text)
-    return int(m.group(1)) if m else None
+    return _rust_call('pages_from_log_text', {'log_text': log_text})
 
 
 def _pages_from_pdf_bytes(data: bytes) -> int | None:
@@ -293,34 +243,12 @@ def _pages_from_pdf_bytes(data: bytes) -> int | None:
 
 def _parse_geometry_fields(log_text: str | None) -> dict[str, float]:
     """``* \\field=NNNpt`` layout block the geometry package writes to the log."""
-    if not log_text:
-        return {}
-    out: dict[str, float] = {}
-    for name, val in _GEOMETRY_FIELD_RE.findall(log_text):
-        try:
-            out[name] = float(val)
-        except (ValueError, TypeError):
-            continue
-    return out
+    return _rust_call('parse_geometry_fields', {'log_text': log_text})
 
 
 def _text_block_bottom_bp(fields: dict[str, float]) -> float | None:
-    """Text-body bottom edge (from page top, in bp) from geometry fields.
-
-    text_top = 1in + voffset + topmargin + headheight + headsep; the body then
-    spans textheight. Converted pt→bp to match SyncTeX/MediaBox coordinates.
-    """
-    required = ('textheight', 'topmargin', 'headheight', 'headsep')
-    if not all(k in fields for k in required):
-        return None
-    top_pt = (
-        _ONE_INCH_PT
-        + fields.get('voffset', 0.0)
-        + fields['topmargin']
-        + fields['headheight']
-        + fields['headsep']
-    )
-    return (top_pt + fields['textheight']) * _TEX_PT_TO_BP
+    """Text-body bottom edge (from page top, in bp) from geometry fields."""
+    return _rust_call('text_block_bottom_bp', {'fields': sanitize_json(fields)})
 
 
 _MEDIABOX_RE = re.compile(
@@ -372,17 +300,7 @@ def _read(path: Path | None, binary: bool = False):
 
 def _text_block_top_bp(fields: dict[str, float]) -> float | None:
     """Text-body TOP edge (from page top, in bp) from geometry fields."""
-    required = ('topmargin', 'headheight', 'headsep')
-    if not all(k in fields for k in required):
-        return None
-    top_pt = (
-        _ONE_INCH_PT
-        + fields.get('voffset', 0.0)
-        + fields['topmargin']
-        + fields['headheight']
-        + fields['headsep']
-    )
-    return top_pt * _TEX_PT_TO_BP
+    return _rust_call('text_block_top_bp', {'fields': sanitize_json(fields)})
 
 
 _MAX_DRAWINGS_SCANNED = 2000
@@ -440,99 +358,30 @@ def page_count(workdir: str | os.PathLike, root: str | None = None) -> dict:
 
 # ── SyncTeX offline engine (ported from overleaf-mcp layout.py) ────────
 
-# sp → bp: (72/72.27)/65536. Reproduces the live endpoint to < 0.001 bp.
 _SP_TO_BP = (72.0 / 72.27) / 65536.0
-
-# TYPE TAG,LINE:H,V:WIDTH,HEIGHT,DEPTH  with TYPE ∈ ``( [ h v``.
-_SYNCTEX_BOX_RE = re.compile(
-    r"^[\(\[hv](\d+),(\d+):(-?\d+),(-?\d+):(-?\d+),(-?\d+),(-?\d+)"
-)
-
-# Slack (bp) for a box to still count as "within the text body" vs the footer.
 _BODY_BOTTOM_EPS_BP = 3.0
 
 
+def _decode_tuple_map(raw_map: dict) -> dict[tuple[int, int], dict]:
+    out: dict[tuple[int, int], dict] = {}
+    for k, v in raw_map.items():
+        tag_s, ln_s = k.split(',', 1)
+        out[(int(tag_s), int(ln_s))] = v
+    return out
+
+
 def parse_synctex(raw: str | Iterable[str]) -> dict:
-    """Decode a raw (decompressed) ``.synctex`` body into a queryable map.
-
-    Returns ``{inputs, by_line, hbox_last_by_line, lines_by_tag,
-    page_bottoms, page_box_vs, max_page}`` — ``by_line`` holds the FIRST
-    box per source line (what forward-sync returns); ``hbox_last_by_line``
-    holds the LAST hbox record per source line. TeX tags every hbox of a
-    paragraph with the line current at paragraph *end*, so when a heading
-    directly follows a paragraph with no blank line, the previous
-    paragraph's boxes and the heading's boxes share one source line — the
-    heading is the LAST hbox, not the first. ``lines_by_tag`` enables
-    nearest-line fallback; ``page_bottoms``/``page_box_vs`` feed last-page
-    fullness and exclude ``[``-opened container vboxes: the output
-    routine's body container always reports V+depth at the text-block
-    bottom (and the footer container below it) regardless of how much
-    content the page holds, which would pin fullness at ~100% on every
-    page.
-    """
-    inputs: dict[int, str] = {}
-    by_line: dict[tuple[int, int], dict] = {}
-    hbox_last_by_line: dict[tuple[int, int], dict] = {}
-    lines_by_tag: dict[int, list[int]] = {}
-    page_bottoms: dict[int, float] = {}
-    page_box_vs: dict[int, list[float]] = {}
-    page = None
-    max_page = 0
-
-    for line in raw.split('\n') if isinstance(raw, str) else raw:
-        if not line:
-            continue
-        c = line[0]
-        if c == 'I':
-            mm = re.match(r"Input:(\d+):(.+)$", line)
-            if mm:
-                inputs[int(mm.group(1))] = mm.group(2).strip()
-            continue
-        if c == '{':
-            num = line[1:].strip()
-            if num.isdigit():
-                page = int(num)
-                max_page = max(max_page, page)
-            continue
-        if c == '}':
-            page = None
-            continue
-        if page is None:
-            continue
-        m = _SYNCTEX_BOX_RE.match(line)
-        if not m:
-            continue
-        tag, ln, h_sp, v_sp, w_sp, ht_sp, d_sp = (int(x) for x in m.groups())
-        v_bp = (v_sp + d_sp) * _SP_TO_BP
-        key = (tag, ln)
-        rec = {
-            'page': page,
-            'v': v_bp,
-            'h': h_sp * _SP_TO_BP,
-            'width': w_sp * _SP_TO_BP,
-            'height': (ht_sp + d_sp) * _SP_TO_BP,
-        }
-        if key not in by_line:
-            by_line[key] = rec
-            lines_by_tag.setdefault(tag, []).append(ln)
-        if c in ('(', 'h'):
-            hbox_last_by_line[key] = rec
-        if c != '[':
-            if v_bp > page_bottoms.get(page, float('-inf')):
-                page_bottoms[page] = v_bp
-            page_box_vs.setdefault(page, []).append(v_bp)
-
-    for tag in lines_by_tag:
-        lines_by_tag[tag].sort()
-
+    """Decode a raw (decompressed) ``.synctex`` body into a queryable map."""
+    body = raw if isinstance(raw, str) else ''.join(raw)
+    res = _rust_call('parse_synctex', {'raw': body})
     return {
-        'inputs': inputs,
-        'by_line': by_line,
-        'hbox_last_by_line': hbox_last_by_line,
-        'lines_by_tag': lines_by_tag,
-        'page_bottoms': page_bottoms,
-        'page_box_vs': page_box_vs,
-        'max_page': max_page,
+        'inputs': {int(k): v for k, v in res['inputs'].items()},
+        'by_line': _decode_tuple_map(res['by_line']),
+        'hbox_last_by_line': _decode_tuple_map(res['hbox_last_by_line']),
+        'lines_by_tag': {int(k): v for k, v in res['lines_by_tag'].items()},
+        'page_bottoms': {int(k): v for k, v in res['page_bottoms'].items()},
+        'page_box_vs': {int(k): v for k, v in res['page_box_vs'].items()},
+        'max_page': int(res['max_page']),
     }
 
 
@@ -613,42 +462,14 @@ SECTION_PATTERN = re.compile(
 _SECTION_DEPTH = {name: max(0, i - 2) for i, name in enumerate(SECTION_LEVELS)}
 
 
-def _extract_braced(content: str, open_idx: int) -> tuple[str, int] | None:
-    """Balanced-brace walk from ``content[open_idx] == '{'`` → (body, after)."""
-    if open_idx >= len(content) or content[open_idx] != '{':
-        return None
-    depth = 1
-    i = open_idx + 1
-    n = len(content)
-    while i < n:
-        ch = content[i]
-        if ch == '\\' and i + 1 < n:
-            i += 2
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                return content[open_idx + 1:i], i + 1
-        i += 1
-    return None
-
-
 def _iter_section_lines(text: str):
     """Yield ``(line_no, type, title)`` per sectioning command (1-based lines)."""
-    for m in SECTION_PATTERN.finditer(text):
-        extracted = _extract_braced(text, m.end() - 1)
-        title = extracted[0] if extracted else ''
-        yield text.count('\n', 0, m.start()) + 1, m.group(1), title
+    for ln, cmd, title in _rust_call('iter_section_headings', {'text': text}):
+        yield int(ln), cmd, title
 
 
 def iter_section_headings(text: str):
-    """Shared balanced heading scanner, including paragraph/star/short titles.
-
-    Yields ``(line, command, raw_title)``. Callers normalize formatting as needed;
-    this scans common LaTeX commands, not arbitrary macro expansion.
-    """
+    """Shared balanced heading scanner, including paragraph/star/short titles."""
     yield from _iter_section_lines(text)
 
 
@@ -763,54 +584,7 @@ def compile_and_report(workdir: str | os.PathLike, engine: str = 'pdflatex',
 
 def format_section_page_map(result: dict) -> str:
     """Render a :func:`section_page_map` / :func:`compile_and_report` result."""
-    if result.get('error'):
-        return f"Error: {result['error']}"
-    lines = [
-        f"Layout map — root {result.get('root')!r}, "
-        f"total {result.get('pages', '?')} page(s), status={result.get('status', '?')}",
-        '',
-    ]
-    if not result.get('sections'):
-        lines.append('(no sectioning commands found in the root file)')
-    for s in result.get('sections', []):
-        pg = s['page'] if s['page'] is not None else '?'
-        indent = '  ' * _SECTION_DEPTH.get(s['type'], 0)
-        lines.append(f"  p.{pg:<3} {indent}\\{s['type']}{{{s['title']}}}  (line {s['line']})")
-    if result.get('unresolved'):
-        lines.append('')
-        lines.append(f"  Note: {result['unresolved']} line(s) unresolved (p.?) — "
-                     'typically commented-out or box-less headings.')
-    ph = result.get('page_height_pt')
-    if ph:
-        measured = ('measured from PDF MediaBox'
-                    if result.get('page_height_source') == 'mediabox'
-                    else f"ASSUMED ({result.get('page_height_source')})")
-        lines += ['', f'  Page height: {ph} pt ({measured})']
-    end = result.get('end')
-    if end:
-        ta_rem = end.get('text_area_remaining_pt')
-        ta_fill = end.get('text_area_fill_pct')
-        fill = end.get('fill_pct')
-        rem = end.get('remaining_pt')
-        if ta_rem is not None:
-            lines.append(
-                f"  Last page (p.{end['page']}) text area is ~{ta_fill}% full — "
-                f"≈{ta_rem} pt of body space remain (bottom margin excluded; "
-                f"roughly {max(0, int(ta_rem // 11))} more line(s) at ≈11-12 pt/line)")
-            if fill is not None:
-                lines.append(
-                    f"    (physical page incl. margin: ~{fill}% full, ≈{rem} pt; "
-                    f"last baseline v={end.get('v')} pt from top, "
-                    f"source={end.get('bottom_source', 'synctex')})")
-        elif fill is not None:
-            lines.append(
-                f"  Last page (p.{end['page']}) is ~{fill}% full — ≈{rem} pt remain "
-                f"(includes bottom margin; geometry not reported; "
-                f"last baseline v={end.get('v')} pt from top)")
-    if result.get('errors'):
-        lines += ['', '  Compile errors (first few):']
-        lines += [f'    {e}' for e in result['errors'][:5]]
-    return '\n'.join(lines)
+    return _rust_call('format_section_page_map', {'result': sanitize_json(result)})
 
 
 def main(argv: list[str] | None = None) -> int:

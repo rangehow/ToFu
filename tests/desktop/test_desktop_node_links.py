@@ -1,181 +1,230 @@
-"""Node links: one outbound bridge loop per joined server plus the local server.
+"""Node links: Rust ``tofu-node`` child supervision and attachment config rules.
 
 Contract: docs/modules/remote_execution.md ("Nodes and pairing",
 "Client execution and connection lifecycle"); owner lib/desktop_agent/links.py.
 """
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
 import subprocess
 import sys
-import threading
 import time
 
 import pytest
 
-from lib.desktop_agent._pair import resume_attachment as resume_routes
-
 pytestmark = pytest.mark.unit
 
 
-class Relay:
-    def __init__(self):
-        self.closed = False
+def _make_stub_node(tmp_path: Path, record_file: Path) -> Path:
+    """An executable ``tofu-node`` test double delegating config/links/host-identity to Rust."""
+    from tests.support.tofu_node import node_binary as built_node_binary
 
-    def close(self):
-        self.closed = True
+    real_node = str(built_node_binary())
+    stub = tmp_path / 'tofu-node'
+    stub.write_text(
+        f"""#!{sys.executable}
+import hashlib, json, os, signal, sys, time
+
+if len(sys.argv) > 1 and sys.argv[1] in ("host-identity", "config", "links", "post-install"):
+    os.execv({real_node!r}, [{real_node!r}, *sys.argv[1:]])
+
+if len(sys.argv) > 1 and sys.argv[1] == "attach":
+    spec = json.loads(sys.stdin.read() or "{{}}")
+    raw = str(spec.get("input") or "")
+    base = raw.split("#", 1)[0].rstrip("/")
+    tok = os.environ.get("STUB_ATTACH_TOKEN", "tok-new")
+    att_id = hashlib.sha256(base.encode()).hexdigest()[:12]
+    print(json.dumps({{
+        "id": att_id,
+        "url": base,
+        "secret": tok,
+        "candidates": [],
+        "label": base,
+        "paired_at": time.time(),
+        "state": "active",
+        "fingerprint": "ABCD-1234",
+    }}))
+    sys.exit(0)
+
+cfg_path = os.environ.get("TOFU_DESKTOP_CONFIG", "")
+attachments = []
+if cfg_path and os.path.isfile(cfg_path):
+    data = json.loads(open(cfg_path, encoding="utf-8").read() or "{{}}")
+    attachments = list(data.get("attachments") or [])
+    for rows in (data.get("host_attachments") or {{}}).values():
+        attachments.extend(rows)
+
+record = {{
+    "argv": sys.argv[1:],
+    "token": os.environ.get("TOFU_DESKTOP_AGENT_TOKEN", ""),
+    "urls": [r.get("url") for r in attachments if r.get("state", "active") == "active"],
+    "secrets": {{r.get("url"): r.get("secret") for r in attachments if r.get("state", "active") == "active"}},
+}}
+with open({str(record_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+
+if "--local-server" in sys.argv:
+    local_url = sys.argv[sys.argv.index("--local-server") + 1]
+    print(f"1.0 INFO [tofu-node] Link status ({{local_url}}): Ok {{{{ via_browser: false }}}}", flush=True)
+for row in attachments:
+    if row.get("state", "active") != "active":
+        continue
+    label = row.get("label") or row.get("url") or ""
+    if row.get("secret") == "tok-revoked":
+        print(f"1.0 INFO [tofu-node] Link status ({{label}}): Auth", flush=True)
+    else:
+        print(f"1.0 INFO [tofu-node] Link status ({{label}}): Ok {{{{ via_browser: false }}}}", flush=True)
+
+stop = False
+def _stop(_signum, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+while not stop:
+    time.sleep(0.02)
+""",
+        encoding='utf-8',
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return stub
 
 
 @pytest.fixture
 def node(tmp_path, monkeypatch):
-    """A NodeLinks over a private config with run_agent stubbed per link."""
+    """A ``RustNodeLinks`` over an isolated config and stub ``tofu-node`` binary."""
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(tmp_path / 'agent.json'))
-    import lib.desktop_agent as agent
-    import lib.desktop_agent._pair as pair
     from lib.desktop_agent import links
+    from lib.desktop_wire import node_protocol
 
-    calls = {}
-    lock = threading.Lock()
+    record_file = tmp_path / 'invocations.jsonl'
+    stub = _make_stub_node(tmp_path, record_file)
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: str(stub) if explicit is None else str(explicit),
+    )
 
-    def run(url, perms, **kwargs):
-        with lock:
-            calls[url] = (perms, kwargs)
-        kwargs['stop_event'].wait(5)
+    def invocations() -> list[dict]:
+        if not record_file.exists():
+            return []
+        return [json.loads(line) for line in record_file.read_text(encoding='utf-8').splitlines() if line]
 
-    monkeypatch.setattr(agent, 'run_agent', run)
-    monkeypatch.setattr(pair, 'resume_attachment', lambda url, secret, **kw: (url, secret))
-    monkeypatch.setattr(links, 'ensure_relay',
-                        lambda state, log: state.setdefault('browser_relay', Relay()))
-    return links, calls
+    return links, stub, invocations
 
 
-def _wait_for(predicate):
-    deadline = time.monotonic() + 2
+def _wait_for(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.01)
+        time.sleep(0.02)
     return False
 
 
-def _attach(url, secret):
+def _attach(url: str, secret: str) -> dict:
     from lib.desktop_agent.config import save_attachment
     from lib.desktop_wire.node_protocol import attachment_id
-    return save_attachment({'id': attachment_id(url), 'url': url, 'secret': secret,
-                            'candidates': [url + '/alt'], 'label': url,
-                            'state': 'active'})
+    return save_attachment({
+        'id': attachment_id(url),
+        'url': url,
+        'secret': secret,
+        'candidates': [url + '/alt'],
+        'label': url,
+        'state': 'active',
+    })
 
 
-def test_one_link_per_server_sharing_one_permission_dict(node):
-    links, calls = node
+def test_rust_node_links_supervises_local_and_remote_attachments(node):
+    links, stub, invocations = node
     _attach('https://a.example', 'tok-a')
     _attach('https://b.example', 'tok-b')
     perms = {'allow_exec': False}
-    runtime = links.NodeLinks(perms, lambda msg: None)
+    runtime = links.RustNodeLinks(stub, perms, lambda _msg: None)
     try:
-        runtime.start(local=('http://127.0.0.1:15432', 'process-cap'))
-        assert _wait_for(lambda: len(calls) == 3)
-        assert set(calls) == {'http://127.0.0.1:15432', 'https://a.example',
-                              'https://b.example'}
-        assert all(live is perms for live, _ in calls.values())
-        local_hooks = calls['http://127.0.0.1:15432'][1]
-        assert local_hooks['bridge_secret'] == 'process-cap'
-        assert local_hooks['route_repair'] is None
-        assert local_hooks['browser_relay'] is None
-        remote_hooks = calls['https://a.example'][1]
-        assert remote_hooks['bridge_secret'] == 'tok-a'
-        assert isinstance(remote_hooks['browser_relay'], Relay)
+        assert runtime.start(local=('http://127.0.0.1:15432', 'process-cap')) is True
+        assert _wait_for(lambda: len(invocations()) == 1)
+        assert _wait_for(lambda: all(
+            row['last_status'].get('state') == 'ok' for row in runtime.statuses()
+        ))
+        first = invocations()[0]
+        assert first['argv'] == ['--local-server', 'http://127.0.0.1:15432']
+        assert first['token'] == 'process-cap'
+        assert 'TOFU_DESKTOP_AGENT_TOKEN' not in os.environ
+        assert set(first['urls']) == {'https://a.example', 'https://b.example'}
         rows = {row['id']: row for row in runtime.statuses()}
-        assert rows['local']['local'] is True
+        assert rows[links.LOCAL_LINK]['local'] is True
         assert sum(1 for row in rows.values() if not row['local']) == 2
     finally:
-        assert runtime.stop()
+        assert runtime.stop() is True
     assert all(not row['enabled'] for row in runtime.statuses())
 
 
-def test_revoked_link_stops_and_is_persisted(node):
-    links, calls = node
-    record = _attach('https://a.example', 'tok-a')
-    runtime = links.NodeLinks({}, lambda msg: None)
+def test_revoked_status_line_marks_attachment_revoked(node):
+    links, stub, _invocations = node
+    record = _attach('https://a.example', 'tok-revoked')
+    runtime = links.RustNodeLinks(stub, {}, lambda _msg: None)
     try:
         runtime.start()
-        assert _wait_for(lambda: 'https://a.example' in calls)
-        hooks = calls['https://a.example'][1]
-        hooks['on_status']({'state': 'auth'})
-        assert hooks['stop_event'].is_set()
-        from lib.desktop_agent.config import attachments
-        assert attachments()[0]['state'] == 'revoked'
+        assert _wait_for(lambda: any(
+            row['id'] == record['id'] and row['state'] == 'revoked'
+            for row in runtime.statuses()
+        ))
         row = next(r for r in runtime.statuses() if r['id'] == record['id'])
-        assert row['state'] == 'revoked'
-    finally:
-        runtime.stop()
-    # A revoked attachment does not start again on the next launch.
-    calls.clear()
-    again = links.NodeLinks({}, lambda msg: None)
-    try:
-        again.start()
-        time.sleep(0.05)
-        assert 'https://a.example' not in calls
-    finally:
-        again.stop()
-
-
-def test_route_repair_uses_own_candidates_and_persists(node, monkeypatch):
-    links, calls = node
-    import lib.desktop_agent._pair as pair
-    _attach('https://a.example', 'tok-a')
-    seen = {}
-
-    def resume(url, secret, **kw):
-        seen.update(kw)
-        kw['persist']('https://a.example/alt')
-        return 'https://a.example/alt', secret
-
-    monkeypatch.setattr(pair, 'resume_attachment', resume)
-    runtime = links.NodeLinks({}, lambda msg: None)
-    try:
-        runtime.start()
-        assert _wait_for(lambda: 'https://a.example' in calls)
-        assert calls['https://a.example'][1]['route_repair']() == (
-            'https://a.example/alt', 'tok-a')
-        assert list(seen['candidates']) == ['https://a.example/alt']
-        from lib.desktop_agent.config import attachments
-        assert attachments()[0]['url'] == 'https://a.example/alt'
+        assert row['last_status'] == {'state': 'auth'}
+        assert row['enabled'] is False
     finally:
         runtime.stop()
 
 
-def test_join_starts_a_link_and_leave_stops_it(node, monkeypatch):
-    links, calls = node
-    import lib.desktop_agent.attachments as attachments_mod
-    monkeypatch.setattr(attachments_mod, '_redeem',
-                        lambda url, body, timeout: ({'token': 'tok-new', 'id': 'k1'}, ''))
-    runtime = links.NodeLinks({}, lambda msg: None)
+def test_join_reloads_rust_node_and_leave_stops_it(node, monkeypatch):
+    links, stub, invocations = node
+    from lib.desktop_agent.config import attachments
+
+    monkeypatch.setenv('STUB_ATTACH_TOKEN', 'tok-new')
+    runtime = links.RustNodeLinks(stub, {}, lambda _msg: None)
     try:
-        runtime.start()
-        record = runtime.join('https://c.example/proxy/15000/#tofu-pair=abcdefgh',
-                              node_id='node-1', name='laptop')
-        assert _wait_for(lambda: 'https://c.example/proxy/15000' in calls)
+        # No attachments and no local server yet → running flag set, nothing spawned.
+        assert runtime.start() is False
+        assert invocations() == []
+        record = runtime.join(
+            'https://c.example/proxy/15000/#tofu-pair=abcdefgh',
+            node_id='node-1',
+            name='laptop',
+        )
+        assert _wait_for(lambda: len(invocations()) == 1)
+        assert invocations()[-1]['urls'] == ['https://c.example/proxy/15000']
         assert runtime.leave(record['id']) is True
-        assert calls['https://c.example/proxy/15000'][1]['stop_event'].is_set()
-        from lib.desktop_agent.config import attachments
         assert attachments() == []
+        assert runtime.statuses() == []
     finally:
         runtime.stop()
 
 
-def test_restart_refuses_worker_that_has_not_stopped():
-    from lib.desktop_agent import links
+def test_rejoining_one_attachment_renews_only_that_attachment(node, monkeypatch):
+    links, stub, invocations = node
+    from lib.desktop_agent.config import attachments
 
-    class Stuck:
-        def is_alive(self):
-            return True
-
-        def join(self, timeout):
-            assert timeout == 5
-
-    state = {'thread': Stuck(), 'stop': threading.Event(), 'enabled': True}
-    assert links.restart(state, {}, lambda msg: None) is False
-    assert state['stop'].is_set()
-    assert isinstance(state['thread'], Stuck)
-    assert not state['enabled']
+    a = _attach('https://a.example', 'tok-a')
+    b = _attach('https://b.example', 'tok-b')
+    monkeypatch.setenv('STUB_ATTACH_TOKEN', 'tok-renewed')
+    runtime = links.RustNodeLinks(stub, {'allow_exec': False}, lambda _msg: None)
+    try:
+        runtime.start()
+        assert _wait_for(lambda: len(invocations()) == 1)
+        renewed = runtime.join(a['url'] + '/#tofu-pair=abcdefgh', node_id='node-1')
+        assert renewed['id'] == a['id']
+        assert _wait_for(lambda: len(invocations()) == 2)
+        assert invocations()[-1]['secrets'] == {
+            'https://a.example': 'tok-renewed',
+            'https://b.example': 'tok-b',
+        }
+        assert next(row for row in attachments() if row['id'] == b['id']) == b
+        assert len(attachments()) == 2
+    finally:
+        runtime.stop()
 
 
 def test_links_module_import_is_headless():
@@ -188,406 +237,23 @@ assert not any(name in sys.modules for name in
     assert result.returncode == 0, result.stderr
 
 
-def test_relay_is_per_link_with_dynamic_routes_and_cleanup(monkeypatch):
-    from lib.desktop_agent import _browser_relay, links
-    created = []
-
-    class Broker(Relay):
-        def __init__(self, urls, **kwargs):
-            super().__init__()
-            self.urls = urls
-            created.append(self)
-
-        def start(self):
-            return True
-
-    monkeypatch.setattr(_browser_relay, 'BrowserRelay', Broker)
-    state = {'url': 'https://original.test', 'candidates': ['https://candidate.test']}
-    links.ensure_relay(state, lambda msg: None)
-    links.ensure_relay(state, lambda msg: None)
-    assert len(created) == 1
-    state['url'] = 'https://new.test'
-    assert created[0].urls() == ['https://new.test', 'https://candidate.test']
-    links.stop(state, lambda msg: None)
-    assert created[0].closed
-    assert 'browser_relay' not in state
-
-
 def test_launcher_runs_the_local_link_read_only_by_default(node, monkeypatch):
-    links, calls = node
+    _links, _stub, invocations = node
     from desktop import launcher
     from lib.desktop_agent._permissions import safe_default
-    monkeypatch.setattr(launcher, '_log', lambda msg: None)
-    state = {}
+
+    monkeypatch.setattr(launcher, '_log', lambda _msg: None)
+    state: dict = {}
     try:
         launcher._start_computer_control(15432, state)
         launcher._start_computer_control(15432, state)
-        assert _wait_for(lambda: 'http://127.0.0.1:15432' in calls)
-        assert len(calls) == 1
-        perms, _hooks = calls['http://127.0.0.1:15432']
-        assert perms == safe_default()
-        assert state['enabled']
+        assert _wait_for(lambda: len(invocations()) == 1)
+        assert invocations()[0]['argv'] == ['--local-server', 'http://127.0.0.1:15432']
+        assert state['perms'] == safe_default()
+        assert state['enabled'] is True
     finally:
         launcher._stop_computer_control(state)
     assert not state['enabled']
-
-
-@pytest.mark.parametrize('cancel', [None, threading.Event])
-def test_rejoining_one_running_attachment_preserves_the_other(node, monkeypatch, cancel):
-    links, calls = node
-    import lib.desktop_agent.attachments as attachments_mod
-    from lib.desktop_agent.config import attachments
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    monkeypatch.setattr(attachments_mod, '_redeem',
-                        lambda *args, **kwargs: ({'token': 'tok-renewed', 'id': 'k2'}, ''))
-    runtime = links.NodeLinks({'allow_exec': False}, lambda msg: None)
-    try:
-        runtime.start()
-        assert _wait_for(lambda: len(calls) == 2)
-        old_a = calls[a['url']][1]
-        old_b = calls[b['url']][1]
-        renewed = runtime.join(a['url'] + '/#tofu-pair=abcdefgh',
-                               node_id='node-1', stop=cancel() if cancel else None)
-        assert renewed['id'] == a['id']
-        assert _wait_for(lambda: calls[a['url']][1] is not old_a)
-        assert old_a['stop_event'].is_set()
-        assert calls[b['url']][1] is old_b
-        assert not old_b['stop_event'].is_set()
-        assert next(row for row in attachments() if row['id'] == b['id']) == b
-        assert len(attachments()) == 2
-    finally:
-        runtime.stop()
-
-
-@pytest.fixture
-def controlled_workers(node, monkeypatch):
-    from types import SimpleNamespace
-
-    links, _ = node
-    workers = []
-
-    class Worker:
-        def __init__(self, **kwargs):
-            self.alive = False
-            self.stuck = False
-            workers.append(self)
-
-        def start(self):
-            self.alive = True
-
-        def is_alive(self):
-            return self.alive
-
-        def join(self, timeout):
-            assert timeout == 5
-            if not self.stuck:
-                self.alive = False
-
-    monkeypatch.setattr(links, 'threading', SimpleNamespace(
-        RLock=threading.RLock, Event=threading.Event, Thread=Worker,
-        current_thread=threading.current_thread))
-    return links, workers
-
-
-def test_unsuccessful_rejoin_retains_worker_and_preserves_other_link(controlled_workers,
-                                                                   monkeypatch):
-    links, workers = controlled_workers
-    import lib.desktop_agent.attachments as attachments_mod
-    from lib.desktop_agent.config import attachments
-
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    monkeypatch.setattr(attachments_mod, '_redeem',
-                        lambda *args, **kwargs: ({'token': 'tok-renewed', 'id': 'k2'}, ''))
-    runtime = links.NodeLinks({}, lambda msg: None)
-    runtime.start()
-    old_a = runtime._links[a['id']]
-    old_b = runtime._links[b['id']]
-    old_a['thread'].stuck = True
-    try:
-        renewed = runtime.join(a['url'] + '/#tofu-pair=abcdefgh', node_id='node-1')
-        assert renewed['secret'] == 'tok-renewed'
-        assert runtime._links[a['id']] is old_a
-        assert old_a['stop'].is_set()
-        assert old_a['thread'].is_alive()
-        assert len(workers) == 2
-        assert runtime._links[b['id']] is old_b
-        assert not old_b['stop'].is_set()
-        assert next(row for row in attachments() if row['id'] == b['id']) == b
-
-        old_a['thread'].alive = False
-        runtime.start()
-        assert runtime._links[a['id']] is not old_a
-        assert runtime._links[a['id']]['secret'] == 'tok-renewed'
-        assert runtime._links[b['id']] is old_b
-        assert len(workers) == 3
-        assert sum(worker.is_alive() for worker in workers) == 2
-    finally:
-        old_a['thread'].stuck = False
-        runtime.stop()
-
-
-@pytest.mark.parametrize('stuck_id', ['attachment', 'local'])
-def test_unsuccessful_stop_start_retains_survivor_without_overlap(controlled_workers,
-                                                                stuck_id):
-    links, workers = controlled_workers
-    from lib.desktop_agent.config import attachments
-
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    runtime = links.NodeLinks({}, lambda msg: None)
-    local = ('http://127.0.0.1:15432', 'process-cap')
-    runtime.start(local=local)
-    key = a['id'] if stuck_id == 'attachment' else links.LOCAL_LINK
-    survivor = runtime._links[key]
-    survivor['thread'].stuck = True
-    try:
-        assert runtime.stop() is False
-        assert not runtime.running
-        assert runtime._links == {key: survivor}
-        assert survivor['stop'].is_set()
-        assert sum(worker.is_alive() for worker in workers) == 1
-
-        runtime.start(local=local)
-        assert runtime._links[key] is survivor
-        assert len(workers) == 5
-        assert sum(worker.is_alive() for worker in workers) == 3
-        assert next(row for row in attachments() if row['id'] == b['id']) == b
-        other_states = {key: state for key, state in runtime._links.items()
-                        if state is not survivor}
-
-        survivor['thread'].alive = False
-        runtime.start(local=local)
-        assert runtime._links[key] is not survivor
-        assert len(workers) == 6
-        assert sum(worker.is_alive() for worker in workers) == 3
-        assert all(runtime._links[key] is state for key, state in other_states.items())
-    finally:
-        survivor['thread'].stuck = False
-        assert runtime.stop()
-
-
-def test_unsuccessful_leave_retains_worker_until_stopped(controlled_workers):
-    links, workers = controlled_workers
-    from lib.desktop_agent.config import attachments
-
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    runtime = links.NodeLinks({}, lambda msg: None)
-    runtime.start()
-    old_a = runtime._links[a['id']]
-    old_b = runtime._links[b['id']]
-    old_a['thread'].stuck = True
-    try:
-        assert runtime.leave(a['id']) is True
-        assert runtime._links[a['id']] is old_a
-        assert old_a['stop'].is_set()
-        assert old_a['thread'].is_alive()
-        assert attachments() == [b]
-        runtime.start()
-        assert len(workers) == 2
-        assert runtime._links[b['id']] is old_b
-        assert not old_b['stop'].is_set()
-
-        old_a['thread'].stuck = False
-        assert runtime.stop()
-        assert runtime._links == {}
-        assert not any(worker.is_alive() for worker in workers)
-    finally:
-        old_a['thread'].stuck = False
-        runtime.stop()
-
-
-def test_retiring_refusal_cannot_revoke_renewed_attachment(node, monkeypatch):
-    links, calls = node
-    from lib.desktop_agent import attachments as joining, config
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    monkeypatch.setattr(joining, '_redeem',
-                        lambda *args, **kwargs: ({'token': 'tok-renewed', 'id': 'k2'}, ''))
-    runtime = links.NodeLinks({}, lambda msg: None)
-    runtime.start()
-    assert _wait_for(lambda: len(calls) == 2)
-    old_a = calls[a['url']][1]
-    old_b = calls[b['url']][1]
-    real_stop = links.stop
-
-    def delayed_refusal(state, log, **kwargs):
-        if state.get('secret') == a['secret']:
-            assert next(r for r in config.attachments() if r['id'] == a['id'])['secret'] == 'tok-renewed'
-            old_a['on_status']({'state': 'auth'})
-        return real_stop(state, log, **kwargs)
-
-    monkeypatch.setattr(links, 'stop', delayed_refusal)
-    try:
-        renewed = runtime.join(a['url'] + '/#tofu-pair=abcdefgh', node_id='node-1')
-        assert next(r for r in config.attachments() if r['id'] == a['id']) == renewed
-        assert calls[b['url']][1] is old_b
-        assert not old_b['stop_event'].is_set()
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-        assert runtime.stop()
-        calls.clear()
-        runtime.start()
-        assert _wait_for(lambda: len(calls) == 2)
-        assert calls[a['url']][1]['bridge_secret'] == 'tok-renewed'
-        calls[a['url']][1]['on_status']({'state': 'auth'})
-        assert next(r for r in config.attachments() if r['id'] == a['id'])['state'] == 'revoked'
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-    finally:
-        runtime.stop()
-
-
-def test_route_round_trip_survives_restart_without_losing_authorized_routes(node, monkeypatch):
-    links, calls = node
-    from lib.desktop_agent import _pair, config
-    primary, alternate = 'http://127.0.0.1:19101', 'http://127.0.0.1:19102'
-    record = _attach(primary, 'route-token')
-    config.update_attachment(record['id'], candidates=[alternate])
-    b = _attach('http://127.0.0.1:19103', 'other-token')
-    monkeypatch.setattr(_pair, 'resume_attachment', resume_routes)
-    live = {alternate}
-    monkeypatch.setattr(_pair, 'probe_server', lambda url, **kwargs: (url in live, ''))
-    runtime = links.NodeLinks({}, lambda msg: None)
-    try:
-        runtime.start()
-        assert _wait_for(lambda: len(calls) == 2)
-        b_worker = runtime._links[b['id']]['thread']
-        repair = calls[primary][1]['route_repair']
-        assert repair() == (alternate, 'route-token')
-        saved = next(r for r in config.attachments() if r['id'] == record['id'])
-        assert {saved['url'], *saved['candidates']} == {primary, alternate}
-        live.clear()
-        live.add(primary)
-        assert repair() == (primary, 'route-token')
-        assert runtime._links[b['id']]['thread'] is b_worker
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-        live.clear()
-        live.add(alternate)
-        assert repair() == (alternate, 'route-token')
-        assert runtime.stop()
-        calls.clear()
-        runtime.start()
-        assert _wait_for(lambda: alternate in calls)
-        live.clear()
-        live.add(primary)
-        assert calls[alternate][1]['route_repair']() == (primary, 'route-token')
-        saved = next(r for r in config.attachments() if r['id'] == record['id'])
-        assert saved['secret'] == 'route-token'
-        assert {saved['url'], *saved['candidates']} == {primary, alternate}
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-    finally:
-        runtime.stop()
-
-
-@pytest.mark.parametrize('newer_action', ['join', 'leave'])
-def test_delayed_join_return_cannot_install_superseded_or_removed_record(node, monkeypatch,
-                                                                       newer_action):
-    links, calls = node
-    from lib.desktop_agent import attachments as joining, config
-    a = _attach('https://a.example', 'tok-a')
-    b = _attach('https://b.example', 'tok-b')
-    saved_first, release_first = threading.Event(), threading.Event()
-    real_join = joining.join
-    errors = []
-
-    def redeem(url, body, timeout):
-        return {'token': body['code'], 'id': body['code']}, ''
-
-    def paused_join(text, **kwargs):
-        record = real_join(text, **kwargs)
-        if record['secret'] == 'credential-1':
-            saved_first.set()
-            assert release_first.wait(5)
-        return record
-
-    monkeypatch.setattr(joining, '_redeem', redeem)
-    monkeypatch.setattr(joining, 'join', paused_join)
-    runtime = links.NodeLinks({}, lambda msg: None)
-    runtime.start()
-    assert _wait_for(lambda: len(calls) == 2)
-    b_state = runtime._links[b['id']]
-
-    def first_join():
-        try:
-            runtime.join(a['url'] + '/#tofu-pair=credential-1', node_id='node-1')
-        except BaseException as exc:
-            errors.append(exc)
-
-    worker = threading.Thread(target=first_join)
-    worker.start()
-    try:
-        assert saved_first.wait(5)
-        if newer_action == 'join':
-            runtime.join(a['url'] + '/#tofu-pair=credential-2', node_id='node-1')
-            current_worker = runtime._links[a['id']]['thread']
-        else:
-            assert runtime.leave(a['id'])
-        release_first.set()
-        worker.join(5)
-        assert not worker.is_alive() and not errors
-        if newer_action == 'join':
-            assert runtime._links[a['id']]['secret'] == 'credential-2'
-            assert runtime._links[a['id']]['thread'] is current_worker
-            assert next(r for r in config.attachments() if r['id'] == a['id'])['secret'] == 'credential-2'
-        else:
-            assert a['id'] not in runtime._links
-            assert config.attachments() == [b]
-        assert runtime._links[b['id']] is b_state
-        assert not b_state['stop'].is_set()
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-    finally:
-        release_first.set()
-        worker.join(5)
-        runtime.stop()
-
-
-@pytest.mark.parametrize('repair_first', [False, True])
-def test_rejoin_through_authorized_route_keeps_stable_attachment_identity(node, monkeypatch,
-                                                                        repair_first):
-    links, calls = node
-    from lib.desktop_agent import attachments as joining, config, _pair
-    primary, alternate = 'http://127.0.0.1:19201', 'http://127.0.0.1:19202'
-    redeemed = []
-
-    def redeem(url, body, timeout):
-        redeemed.append(url)
-        return {'token': body['code'], 'id': body['code']}, ''
-
-    monkeypatch.setattr(joining, '_redeem', redeem)
-    monkeypatch.setattr(_pair, 'resume_attachment', resume_routes)
-    monkeypatch.setattr(_pair, 'probe_server', lambda url, **kwargs: (url == primary, ''))
-    runtime = links.NodeLinks({}, lambda msg: None)
-    try:
-        original = runtime.join(primary + '/#tofu-pair=credential-1&via=' + alternate,
-                                node_id='node-1')
-        assert original['url'] == alternate
-        b = runtime.join('http://127.0.0.1:19203/#tofu-pair=credential-b', node_id='node-1')
-        runtime.start()
-        assert _wait_for(lambda: len(calls) == 2)
-        old_a = runtime._links[original['id']]
-        b_state = runtime._links[b['id']]
-        if repair_first:
-            assert calls[alternate][1]['route_repair']() == (primary, 'credential-1')
-        renewed = runtime.join(primary + '/#tofu-pair=credential-2', node_id='node-1')
-        assert renewed['id'] == original['id']
-        assert len(config.attachments()) == len(runtime._links) == 2
-        assert old_a['stop'].is_set() and not old_a['thread'].is_alive()
-        assert runtime._links[original['id']]['secret'] == 'credential-2'
-        assert runtime._links[b['id']] is b_state and not b_state['stop'].is_set()
-        assert next(r for r in config.attachments() if r['id'] == b['id']) == b
-        assert {renewed['url'], *renewed['candidates']} == {primary, alternate}
-        assert runtime.stop()
-        calls.clear()
-        runtime.start()
-        assert _wait_for(lambda: len(calls) == 2)
-        assert runtime._links[original['id']]['secret'] == 'credential-2'
-        assert runtime.leave(renewed['id'])
-        assert config.attachments() == [b]
-        assert set(runtime._links) == {b['id']}
-        assert redeemed == [alternate, b['url'], primary]
-    finally:
-        runtime.stop()
 
 
 def test_route_association_uses_only_saved_routes_and_refuses_ambiguous_renewal(node):
@@ -602,3 +268,56 @@ def test_route_association_uses_only_saved_routes_and_refuses_ambiguous_renewal(
     with pytest.raises(ValueError, match='multiple saved attachments'):
         config.save_attachment(dict(incoming, secret='renewed'), renew_route=True)
     assert config.attachments() == before
+
+
+def test_rust_node_links_and_post_install_cli_subcommands(tmp_path, monkeypatch):
+    from tests.support.tofu_node import node_command
+
+    # 1. links parse handles pairing link, 6-digit code, legacy token, and invalid input.
+    parsed = json.loads(subprocess.run(
+        node_command('links', 'parse', 'https://home.example/#tofu-pair=secret123', '--json'),
+        capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert parsed['kind'] == 'pairing'
+    assert parsed['server_url'] == 'https://home.example'
+    assert parsed['secret'] == 'secret123'
+
+    # 2. links parse-status parses Rust status log lines cleanly.
+    status_proc = subprocess.run(
+        node_command('links', 'parse-status', '--stdin', '--json'),
+        input='1.0 INFO [tofu-node] Link status (Home): Ok { via_browser: true }\n',
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert json.loads(status_proc.stdout)['statuses']['Home'] == {
+        'state': 'ok', 'transport': 'browser',
+    }
+
+    # 3. post-install status, mark-prompted, and check-chromium (shell-only cache).
+    data_dir = tmp_path / 'data'
+    cache_dir = tmp_path / 'ms-playwright'
+    shell_bin = (
+        cache_dir / 'chromium_headless_shell-1223'
+        / 'chrome-headless-shell-linux64' / 'chrome-headless-shell'
+    )
+    shell_bin.parent.mkdir(parents=True)
+    shell_bin.write_text('bin', encoding='utf-8')
+    env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(cache_dir))
+    env.pop('HYPERFRAMES_BROWSER_PATH', None)
+
+    st1 = json.loads(subprocess.run(
+        node_command('post-install', 'status', '--data-dir', str(data_dir), '--no-system', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert st1['first_launch'] is True
+    assert st1['components'][0]['installed'] is True
+    assert st1['components'][0]['executable'] == str(shell_bin)
+
+    subprocess.run(
+        node_command('post-install', 'mark-prompted', '--data-dir', str(data_dir), '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    st2 = json.loads(subprocess.run(
+        node_command('post-install', 'status', '--data-dir', str(data_dir), '--no-system', '--json'),
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    ).stdout)
+    assert st2['first_launch'] is False

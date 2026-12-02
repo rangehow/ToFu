@@ -7,9 +7,9 @@ binding check. This module never synthesizes human principals or starts a model 
 """
 from __future__ import annotations
 
-import hashlib
 import json
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -35,34 +35,14 @@ def _scope(task: dict) -> dict:
 
 
 def _summary_assignment_view(view):
-    """Default assignment read: final answer and receipt, no background payload.
-
-    ``execution.result._bgCommandInjects`` carries the Worker's background
-    command output. It is evidence only when that output is the subject; the
-    final answer, acceptance checks, review, publication and delivery stay.
-    """
-    if not isinstance(view, dict):
-        return view
-    result = dict(view)
-    execution = result.get('execution')
-    if isinstance(execution, dict):
-        execution = dict(execution)
-        worker_result = execution.get('result')
-        if isinstance(worker_result, dict):
-            worker_result = dict(worker_result)
-            worker_result.pop('_bgCommandInjects', None)
-            execution['result'] = worker_result
-        result['execution'] = execution
-    return result
+    """Default assignment read: final answer and receipt, no background payload."""
+    return _rb.call('conversations_ext', {'action': 'summary_assignment_view', 'view': view})
 
 
 def worker_identity(scope: dict, key: str) -> tuple[str, str]:
     """``(conversation ID, creation digest)`` of the conversation created for ``key``."""
-    digest = hashlib.sha256(json.dumps(
-        [scope['user_id'], scope['project_path'], scope['conversation_id'],
-         scope['binding_revision'], key],
-        separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
-    return 'worker-' + digest[:24], digest
+    res = _rb.invoke('conversations_ext', 'worker_identity', scope=scope, key=key)
+    return res['conversation_id'], res['digest']
 
 
 def coordinator_folder(scope: dict):
@@ -115,75 +95,38 @@ def _publish_report_files(task: dict, scope: dict, paths) -> list[dict]:
 
 
 _READ_FOLDER = object()
+_WORKER_OWNERSHIP_KEYS = ('projectPath', '_coordinatorSource', '_coordinatorCreationKey', '_coordinatorCreationRequest')
 
 
 def _create(scope: dict, arguments: dict, *, folder=_READ_FOLDER) -> dict:
-    """Create the empty conversation of ``arguments``' key, or adopt the one it created.
-
-    ``folder`` is the Coordinator's folder when the caller already knows it.
-    The header is created outright: storage refuses an existing ID and replays
-    this command's original receipt, so only that refusal reads the existing
-    conversation, which only the same creation request may adopt.
-    """
+    """Create the empty conversation of ``arguments``' key, or adopt the one it created."""
     from lib.conversations.repository import ConversationRepository
     from lib.storage import get_storage_client
     from lib.storage.errors import StorageError
-    title = arguments.get('title')
-    key = arguments.get('idempotency_key')
-    if not isinstance(title, str) or not title.strip() or len(title) > 160:
-        raise ValueError('title must contain 1–160 characters')
-    if not isinstance(key, str) or not key.strip() or len(key) > 200:
-        raise ValueError('idempotency_key must contain 1–200 characters')
-    conversation_id, digest = worker_identity(scope, key)
-    request_digest = hashlib.sha256(json.dumps(
-        [digest, title.strip()], separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
-    settings = {'projectPath': scope['project_path'],
-                '_coordinatorSource': scope['conversation_id'], '_coordinatorCreationKey': digest,
-                '_coordinatorCreationRequest': request_digest}
     if folder is _READ_FOLDER:
+        _rb.call('conversations_ext', {'action': 'prepare_worker_create', 'scope': scope, 'arguments': arguments, 'folder': None})
         folder = coordinator_folder(scope)
-    initial_settings = {**settings, **({'folderId': folder} if folder else {})}
+    prep = _rb.call('conversations_ext', {'action': 'prepare_worker_create', 'scope': scope, 'arguments': arguments, 'folder': folder})
+    conversation_id, settings = prep['conversation_id'], prep['settings']
     try:
         get_storage_client(write=True).command('conversation.create', {
             'conv_id': conversation_id, 'user_id': scope['user_id'],
-            'title': title.strip(), 'settings': initial_settings,
-        }, 'coordinator-worker-' + digest)
+            'title': prep['trimmed_title'], 'settings': prep['initial_settings'],
+        }, prep['command_id'])
     except StorageError as error:
         if error.code != 'database_conflict':
             raise
-        existing = ConversationRepository().get(conversation_id, user_id=scope['user_id'],
-                                                include_messages=False)
+        existing = ConversationRepository().get(conversation_id, user_id=scope['user_id'], include_messages=False)
         existing = getattr(existing, 'metadata', existing)
         actual_settings = (existing or {}).get('settings') or {}
-        # Title and ordinary settings remain editable. Only the original request
-        # marker and owner/project/binding identity decide idempotent replay; losing
-        # a marker or reparenting never silently adopts an unrelated conversation.
-        if existing is None or any(actual_settings.get(name) != value for name, value in settings.items()):
+        if existing is None or any(actual_settings.get(k) != settings.get(k) for k in _WORKER_OWNERSHIP_KEYS):
             raise ValueError('Conversation creation key conflicts with an existing conversation') from error
-    return {'conversation_id': conversation_id, 'created_only': True,
-            'execution_started': False, 'project_path': scope['project_path'],
-            'next_step': ('For work within the current authorized request, use delegate_project_work; '
-                          'it creates and starts its own Worker without a separate per-worker '
-                          'authorization step. This empty conversation grants no execution rights. '
-                          'Use dispatch_project_assignment only for an already-authorized assignment.')}
+    return prep['response']
 
 
 def _work_receipt(view: dict, decision: str, next_step: str) -> dict:
-    """What a review or cancel changed: identity, decision, revisions, delivery and next step.
-
-    The brief, granted tools and Worker transcript stay with get_project_assignment
-    and get_conversation; echoing that view cost thousands of tokens per call.
-    """
-    execution = view.get('execution') or {}
-    # conversation_id names the Worker conversation, whose title is the task's
-    # name for every assignment in it, so a reader of the receipt can title it.
-    return {'assignment_id': view['assignmentId'], 'conversation_id': view['request']['recipientId'],
-            'decision': decision, 'grant_revision': view['grantRevision'], 'revoked': view['revoked'],
-            'result_revision': (view.get('review') or {}).get('resultRevision', execution.get('resultRevision')),
-            'execution_status': execution.get('status'),
-            'checkpoint_sha': (view.get('publication') or {}).get('checkpointSha'),
-            'delivery': view.get('delivery'), 'canonical_delivery': view['canonicalDelivery'],
-            'next_step': next_step}
+    """What a review or cancel changed: identity, decision, revisions, delivery and next step."""
+    return _rb.invoke('conversations_ext', 'work_receipt', view=view, decision=decision, next_step=next_step)
 
 
 def _audited_worker_control(task, scope, name, arguments, act):
@@ -196,31 +139,7 @@ def _audited_worker_control(task, scope, name, arguments, act):
 
 
 def _review_receipt(view: dict) -> dict:
-    decision = view['review']['decision']
-    if decision != 'accept':
-        step = ('Repair with control_conversation follow_up on the Worker session (its successor links to '
-                'this result) or delegate_project_work with rework_of {assignmentId, grantRevision, '
-                'resultRevision} copied from this receipt. Only a rework may supersede an undelivered accept '
-                'or reject; otherwise the review is immutable.')
-    elif view['canonicalDelivery']:
-        step = ('Recorded as Coordinator judgment, not human acceptance. Delivery is canonical; '
-                'no publication action is needed for this result.')
-    elif view.get('publication'):
-        step = ('Publication is asynchronous: poll this assignment_id with wait_s, which waits until its '
-                'delivery is canonical or held, and confirm canonical_delivery before reporting completion.')
-    else:
-        step = ('Recorded as Coordinator judgment, not human acceptance. No code is published without '
-                'checkpoint_sha (the exact delivery.checkpointSha). To publish this accept, repeat it with the '
-                'same note, the current result_revision and checkpoint_sha.')
-    receipt = _work_receipt(view, decision, step)
-    # Counts only: the checks and per-check verdicts stay with get_project_assignment.
-    counts = view['review'].get('acceptanceCounts')
-    if counts is not None:
-        receipt['acceptance_counts'] = counts
-        if decision == 'accept' and counts['unknown']:
-            receipt['next_step'] += (f" {counts['unknown']} acceptance check(s) are unknown: report them "
-                                     'to the human as unverified, never as met.')
-    return receipt
+    return _rb.call('conversations_ext', {'action': 'review_receipt', 'view': view})
 
 
 def execute_coordinator_tool(task: dict, name: str, arguments: dict, *, runtime_context=None) -> str:
@@ -436,24 +355,25 @@ def start_streamed_call(task: dict, name: str, arguments: dict) -> None:
 
 
 def refusal_payload(name: str, error: BaseException) -> dict:
-    """What a refused call reports: its cause, effect and recovery.
-
-    A typed refusal states its own effect and recovery; generic errors stay uncertain.
-    """
-    typed = {'code': error.code} if isinstance(getattr(error, 'code', None), str) else {}
-    if typed and isinstance(getattr(error, 'details', None), dict):
-        typed['details'] = error.details
-    return {'error': str(error) or type(error).__name__, **typed,
-            'execution_started': getattr(error, 'execution_started',
-                None if name in {'dispatch_project_assignment', 'delegate_project_work', 'review_project_work',
-                                 'route_to_project'} else False),
-            'recovery': getattr(error, 'recovery', None) or (
-                'Read get_project_assignment before retrying an uncertain dispatch.'
-                if name == 'dispatch_project_assignment' else
-                'Retry delegate_project_work with unchanged arguments and the same idempotency_key; it reuses any accepted worker.'
-                if name == 'delegate_project_work' else
-                'Retry route_to_project with unchanged arguments; it never forwards twice.'
-                if name == 'route_to_project' else '')}
+    """What a refused call reports: its cause, effect and recovery."""
+    payload = {
+        'action': 'refusal_payload',
+        'name': name,
+        'error_str': str(error),
+        'error_type': type(error).__name__,
+    }
+    code = getattr(error, 'code', None)
+    if isinstance(code, str):
+        payload['code'] = code
+    details = getattr(error, 'details', None)
+    if isinstance(details, dict):
+        payload['details'] = details
+    if hasattr(error, 'execution_started'):
+        payload['execution_started'] = getattr(error, 'execution_started')
+    recovery = getattr(error, 'recovery', None)
+    if recovery is not None:
+        payload['recovery'] = recovery
+    return _rb.call('conversations_ext', payload)
 
 
 def failed_result(value: dict) -> str:

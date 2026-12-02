@@ -36,9 +36,6 @@ from lib.log import get_logger
 
 logger = get_logger(__name__)
 
-# Refresh cadence. MUST stay comfortably below
-# lib.presence.registry.ACTIVE_TTL_SEC (25s) so a peer's lastBeatTs never ages
-# past the TTL between ticks even with scheduling jitter.
 KEEPALIVE_INTERVAL_SEC = 10.0
 
 _lock = threading.Lock()

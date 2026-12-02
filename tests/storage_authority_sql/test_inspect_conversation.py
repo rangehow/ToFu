@@ -138,7 +138,7 @@ def test_turn_native_conversation_projects_transcript(tmp_path):
 
 
 def test_inspector_auto_discovers_authority_from_live_lease(tmp_path):
-    from lib.storage_authority_sql.preflight import ProjectLease
+    from lib.storage.preflight import ProjectLease
 
     data_dir = tmp_path / 'data'
     data_dir.mkdir()
@@ -194,14 +194,7 @@ def test_inspector_renders_compaction_summary_and_receipt(tmp_path):
 def test_authority_discovery_prefers_manifest_proven_fastpath_and_fails_closed(
     tmp_path,
 ):
-    from lib.storage_authority_sql.fastpath import (
-        write_local_manifest,
-        write_shadow_manifest,
-    )
-    from lib.storage_authority_sql.offline import (
-        SQLiteAuthorityDiscoveryError,
-        resolve_readonly_sqlite_authority,
-    )
+    from debug import inspect_conversation as inspector
 
     data_dir = tmp_path / 'data'
     data_dir.mkdir()
@@ -210,23 +203,39 @@ def test_authority_discovery_prefers_manifest_proven_fastpath_and_fails_closed(
     local_dir.mkdir()
     local_db = local_dir / 'tofu.db'
     _create_sidecar_schema(local_db)
+    _insert_turn_native_conversation(local_db, 'conv-fp')
     shadow_dir = data_dir / 'fastpath-shadow'
     shadow_dir.mkdir()
-    write_shadow_manifest(shadow_dir, {'authority_uuid': 'authority-1'})
-    write_local_manifest(local_dir, {
-        'authority_uuid': 'authority-1',
-        'shadow_dir': str(shadow_dir.resolve()),
-    })
-    environment = {'TOFU_STORAGE_FASTPATH_DIR': str(local_dir)}
+    (shadow_dir / 'manifest.json').write_text(
+        json.dumps({'authority_uuid': 'authority-1'}), encoding='utf-8')
+    (local_dir / 'tofu-fastpath.json').write_text(
+        json.dumps({
+            'authority_uuid': 'authority-1',
+            'shadow_dir': str(shadow_dir.resolve()),
+        }), encoding='utf-8')
+    environment = dict(os.environ)
+    environment['TOFU_STORAGE_FASTPATH_DIR'] = str(local_dir)
 
-    location = resolve_readonly_sqlite_authority(
-        data_dir, environ=environment)
-    assert location.path == local_db.resolve()
-    assert location.source == 'fastpath_manifest_lineage'
+    inspected = inspector._rust_inspect_sqlite(
+        'conv-fp',
+        data_dir=data_dir,
+        explicit_db=None,
+        user_id=None,
+        environ=environment,
+    )
+    assert Path(inspected['authority']['path']).resolve() == local_db.resolve()
+    assert inspected['authority']['source'] == 'fastpath_manifest_lineage'
+    assert inspected['document']['metadata']['id'] == 'conv-fp'
 
     (local_dir / 'tofu-fastpath.json').unlink()
-    with pytest.raises(SQLiteAuthorityDiscoveryError, match='possibly stale'):
-        resolve_readonly_sqlite_authority(data_dir, environ=environment)
+    with pytest.raises(inspector._SQLiteAuthorityDiscoveryError, match='possibly stale'):
+        inspector._rust_inspect_sqlite(
+            'conv-fp',
+            data_dir=data_dir,
+            explicit_db=None,
+            user_id=None,
+            environ=environment,
+        )
 
 
 def test_transcript_marker_surfaces_failed_stream_verdict():
@@ -646,7 +655,7 @@ def test_auto_discovery_refuses_non_sqlite_project_configuration(tmp_path, monke
     monkeypatch.setenv('PORT', '1')
     def forbidden(*args, **kwargs):
         pytest.fail('must not resolve a leftover SQLite database for another backend')
-    monkeypatch.setattr(inspector, 'resolve_readonly_sqlite_authority', forbidden)
+    monkeypatch.setattr(inspector, '_rust_inspect_sqlite', forbidden)
     assert inspector.main(['conv-owner', '--no-logs']) == 1
     assert 'configuration' in capsys.readouterr().err.lower()
 
@@ -664,7 +673,7 @@ def test_tofudb_backend_auto_discovers_application_api(tmp_path, monkeypatch, ca
     monkeypatch.setenv('TOFU_DEPLOYMENT_MODE', 'personal')
     monkeypatch.setenv('TOFU_PROCESS_ROLE', 'all')
     monkeypatch.setattr(
-        inspector, 'resolve_readonly_sqlite_authority',
+        inspector, '_rust_inspect_sqlite',
         lambda *a, **k: pytest.fail('tofudb must not open SQLite'))
     calls = []
     class FakeAPI:
@@ -718,7 +727,6 @@ def test_tofudb_auto_api_honors_explicit_environment_port(tmp_path, monkeypatch)
 
 def test_sqlite_environment_override_beats_project_backend(tmp_path, monkeypatch, capsys):
     from debug import inspect_conversation as inspector
-    from lib.storage_authority_sql.offline import SQLiteAuthorityDiscoveryError
     monkeypatch.setattr(inspector, 'REPO_ROOT', tmp_path)
     (tmp_path / '.env').write_text('TOFU_PERSONAL_STORAGE_BACKEND=tofudb\n')
     monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'sqlite')
@@ -727,8 +735,8 @@ def test_sqlite_environment_override_beats_project_backend(tmp_path, monkeypatch
     called=[]
     def discover(*args, **kwargs):
         called.append(True)
-        raise SQLiteAuthorityDiscoveryError('expected fixture discovery')
-    monkeypatch.setattr(inspector, 'resolve_readonly_sqlite_authority', discover)
+        raise inspector._SQLiteAuthorityDiscoveryError('expected fixture discovery')
+    monkeypatch.setattr(inspector, '_rust_inspect_sqlite', discover)
     assert inspector.main(['conv-owner', '--no-logs']) == 1
     assert called == [True]
     assert 'expected fixture discovery' in capsys.readouterr().err
@@ -745,11 +753,11 @@ def test_auto_discovery_uses_dotenv_data_root_without_creating_it(tmp_path, monk
     monkeypatch.setenv('TOFU_DEPLOYMENT_MODE', 'personal')
     monkeypatch.setenv('TOFU_PROCESS_ROLE', 'all')
     discovered=[]
-    def discover(data_dir, **kwargs):
+    def discover(_conv_id, *, data_dir, **kwargs):
         discovered.append(Path(data_dir))
         assert kwargs['environ']['TOFU_DATA_DIR'] == str(target)
         raise FileNotFoundError('expected missing authority')
-    monkeypatch.setattr(inspector, 'resolve_readonly_sqlite_authority', discover)
+    monkeypatch.setattr(inspector, '_rust_inspect_sqlite', discover)
     assert inspector.main(['conv-owner', '--no-logs']) == 1
     assert discovered == [target / 'data']
     assert not target.exists(), 'read-only diagnostic created runtime directories'

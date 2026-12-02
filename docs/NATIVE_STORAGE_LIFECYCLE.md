@@ -842,6 +842,15 @@ and `tests/storage/test_native_storage_connection.py` (retained attachment).
 
 ## Engine certification gate
 
+**Owner decision 2026-11-30.** The gate is disabled by configuration:
+`TOFUDB_ENGINE_CERTIFICATION=off` in `.env`. A changed `packages/tofu-db` source
+(includes uncommitted working-tree edits) is still compiled from that exact
+source, identity-verified, smoke-probed on a disposable authority and deployed
+with an audited `owner-policy` environment override; an unchanged source keeps
+the existing engine. Certification remains available (`scripts/engine_certify.py`)
+but is no longer a prerequisite for a planned restart. The owner rejected
+keeping an older certified binary when the engine source changed.
+
 Problem (2026-11-12): restart preparation treated "compiles from the checkout and
 passes three disposable probes" as deployable, and every path that spawned a
 worker ran it, including crash recovery. Engine-input commits land several times

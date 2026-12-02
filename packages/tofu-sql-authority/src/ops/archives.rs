@@ -232,25 +232,45 @@ fn archive_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(json!({"created": inserted != 0, "archiveId": archive_id}))
 }
 
-fn archive_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+const MAX_RESUME_ARCHIVE_CANDIDATES: i64 = 8;
+const MAX_SELECTION_ENTRY_BYTES: i64 = 8 * 1024 * 1024;
+
+fn decode_archive_evidence<T>(selection: bool, decode: impl FnOnce() -> OpResult<T>) -> OpResult<Option<T>> {
+    match decode() {
+        Ok(value) => Ok(Some(value)),
+        Err(crate::error::Failure::Storage(ref err)) if selection && err.code == "database_integrity" => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+fn archive_list_inner(session: &Session<'_>, payload: &Payload, selection: bool) -> OpResult<Option<Value>> {
     let (conversation_id, user_id) = identity(payload)?;
     let scope = archive_scope(session, payload, &conversation_id, user_id)?;
     require_owned_conversation(session, &conversation_id, user_id)?;
     let limit = integer(payload, "limit", Some(200), Some(1), Some(1000))?;
+    let order_clause = session.utf8_byte_order("archive_id", false)?;
     let rows = session.fetch_all(
-        "SELECT archive_id,conversation_id,created_at_ms,trigger,task_id,\
-         round_num,model,tokens_before,tokens_after,msgs_before,msgs_after,\
-         reason,payload_size,SUBSTR(summary,1,240) AS summary,receipt_json \
-         FROM storage_compaction_archives \
-         WHERE conversation_id=? AND user_id=? AND archive_scope=? \
-         ORDER BY created_at_ms,archive_id LIMIT ?",
+        &format!(
+            "SELECT archive_id,conversation_id,created_at_ms,trigger,task_id,\
+             round_num,model,tokens_before,tokens_after,msgs_before,msgs_after,\
+             reason,payload_size,SUBSTR(summary,1,240) AS summary,receipt_json \
+             FROM storage_compaction_archives \
+             WHERE conversation_id=? AND user_id=? AND archive_scope=? \
+             ORDER BY created_at_ms,{order_clause} LIMIT ?"
+        ),
         &params![conversation_id.as_str(), user_id, scope.as_str(), limit],
     )?;
-    let archives = rows.iter().map(|row| metadata(row).map(Value::Object)).collect::<OpResult<Vec<_>>>()?;
-    Ok(json!({"archives": archives}))
+    decode_archive_evidence(selection, || {
+        let archives = rows.iter().map(|row| metadata(row).map(Value::Object)).collect::<OpResult<Vec<_>>>()?;
+        Ok(json!({"archives": archives}))
+    })
 }
 
-fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+fn archive_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    Ok(archive_list_inner(session, payload, false)?.unwrap_or(Value::Null))
+}
+
+fn archive_get_inner(session: &Session<'_>, payload: &Payload, selection: bool) -> OpResult<Option<Value>> {
     let (conversation_id, user_id) = identity(payload)?;
     let scope = archive_scope(session, payload, &conversation_id, user_id)?;
     let archive_id = required_text(payload, "archive_id", 128)?;
@@ -286,32 +306,85 @@ fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         &params![archive_id.as_str(), conversation_id.as_str(), user_id, scope.as_str()],
     )?
     else {
+        return Ok(None);
+    };
+    decode_archive_evidence(selection, || {
+        let mut archive = metadata(&row)?;
+        archive.insert("summary".into(), Value::String(str_or(row.get("summary"), "")));
+        archive.insert("receipt".into(), Value::Object(decoded_receipt(&row)?));
+        archive.insert(
+            "messagesCount".into(),
+            Value::from(super::conversations::support::int_or_zero(row.get("msgs_before"))?),
+        );
+        let mut messages = None;
+        if include_messages {
+            let decoded = decoded_messages(row.get("messages_json"))?;
+            archive.insert("messagesCount".into(), Value::from(decoded.len()));
+            messages = Some(decoded);
+        }
+        let mut result = Map::new();
+        result.insert("archive".into(), Value::Object(archive));
+        if let Some(messages) = messages {
+            result.insert("messages".into(), Value::Array(messages));
+        }
+        if include_post_messages {
+            let stored_post = row.get("post_messages_json");
+            let post = if stored_post.is_null() { Value::Null } else { Value::Array(decoded_messages(stored_post)?) };
+            result.insert("postMessages".into(), post);
+        }
+        Ok(Value::Object(result))
+    })
+}
+
+fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    Ok(archive_get_inner(session, payload, false)?.unwrap_or(Value::Null))
+}
+
+/// `operations_pkg/_archives.py::resume_selection_inputs`.
+pub(crate) fn resume_selection_inputs(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<Value> {
+    let mut list_payload = Map::new();
+    list_payload.insert("conversation_id".into(), Value::String(conversation_id.to_owned()));
+    list_payload.insert("user_id".into(), Value::from(user_id));
+    list_payload.insert("limit".into(), Value::from(MAX_RESUME_ARCHIVE_CANDIDATES + 1));
+    let Some(listing) = archive_list_inner(session, &list_payload, true)? else {
         return Ok(Value::Null);
     };
-    let mut archive = metadata(&row)?;
-    archive.insert("summary".into(), Value::String(str_or(row.get("summary"), "")));
-    archive.insert("receipt".into(), Value::Object(decoded_receipt(&row)?));
-    archive.insert(
-        "messagesCount".into(),
-        Value::from(super::conversations::support::int_or_zero(row.get("msgs_before"))?),
-    );
-    let mut messages = None;
-    if include_messages {
-        let decoded = decoded_messages(row.get("messages_json"))?;
-        archive.insert("messagesCount".into(), Value::from(decoded.len()));
-        messages = Some(decoded);
+    let Some(archives) = listing.get("archives").and_then(Value::as_array) else {
+        return Ok(Value::Null);
+    };
+    if archives.len() as i64 > MAX_RESUME_ARCHIVE_CANDIDATES {
+        return Ok(Value::Null);
     }
-    let mut result = Map::new();
-    result.insert("archive".into(), Value::Object(archive));
-    if let Some(messages) = messages {
-        result.insert("messages".into(), Value::Array(messages));
+    let mut items: Vec<Value> = Vec::new();
+    let mut remaining = MAX_SELECTION_ENTRY_BYTES - 2;
+    for meta in archives.iter().rev() {
+        if meta.get("resultStatus").and_then(Value::as_str) != Some("completed") {
+            continue;
+        }
+        let Some(archive_id) = meta.get("id").and_then(Value::as_str) else {
+            return Ok(Value::Null);
+        };
+        let mut get_payload = Map::new();
+        get_payload.insert("conversation_id".into(), Value::String(conversation_id.to_owned()));
+        get_payload.insert("user_id".into(), Value::from(user_id));
+        get_payload.insert("archive_id".into(), Value::String(archive_id.to_owned()));
+        get_payload.insert("include_messages".into(), Value::Bool(false));
+        get_payload.insert("include_post_messages".into(), Value::Bool(true));
+        let Some(item) = archive_get_inner(session, &get_payload, true)? else {
+            return Ok(Value::Null);
+        };
+        let item_bytes = crate::ops::turns::normalize::py_json_dumps(&item, false).len() as i64;
+        remaining -= if items.is_empty() { 0 } else { 1 } + item_bytes;
+        if remaining < 0 {
+            return Ok(Value::Null);
+        }
+        items.push(item);
     }
-    if include_post_messages {
-        let stored_post = row.get("post_messages_json");
-        let post = if stored_post.is_null() { Value::Null } else { Value::Array(decoded_messages(stored_post)?) };
-        result.insert("postMessages".into(), post);
+    if !items.is_empty() || archives.is_empty() {
+        Ok(Value::Array(items))
+    } else {
+        Ok(Value::Null)
     }
-    Ok(Value::Object(result))
 }
 
 fn archive_update_summary(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -380,10 +453,13 @@ fn archive_prune(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conversation_id, user_id) = identity(payload)?;
     let scope = archive_scope(session, payload, &conversation_id, user_id)?;
     let keep = integer(payload, "keep", None, Some(1), Some(1000))?;
+    let order_clause = session.utf8_byte_order("archive_id", true)?;
     let rows = session.fetch_all(
-        "SELECT archive_id FROM storage_compaction_archives \
-         WHERE conversation_id=? AND user_id=? AND archive_scope=? \
-         ORDER BY created_at_ms DESC,archive_id DESC",
+        &format!(
+            "SELECT archive_id FROM storage_compaction_archives \
+             WHERE conversation_id=? AND user_id=? AND archive_scope=? \
+             ORDER BY created_at_ms DESC,{order_clause}"
+        ),
         &params![conversation_id.as_str(), user_id, scope.as_str()],
     )?;
     let stale_ids: Vec<String> = rows.iter().skip(keep as usize).map(|row| py_str(row.get("archive_id"))).collect();

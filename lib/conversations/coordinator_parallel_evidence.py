@@ -3,6 +3,7 @@
 The subset is never a current-request registry. Point documents and source gates
 are rechecked after hydration; no dependency/cohort/history expansion is used.
 """
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 from lib.storage.errors import StorageError
 from lib.storage.generated_project_dispatch_contract import SPEC
@@ -38,38 +39,24 @@ def _candidates(store, scope, head, latest_id, principal):
     repository = store.repo
     page = store.query('list', collection='indexes', prefix='assignments:order:',
                        after_key='', reverse=True, limit=SPEC['limits']['pageRows'])
-    if not isinstance(page, list) or len(page) > SPEC['limits']['pageRows']:
-        raise ValueError('Invalid parallel-request page')
-    seen, previous = set(), None
-    for entry in page:
-        item = entry['value']
-        expected = repository.key + ':indexes:assignments:order:' + f"{item['sequence']:020d}"
-        if (type(item['sequence']) is not int or item['sequence'] < 1
-                or entry['key'] != expected or previous is not None and expected >= previous
-                or item['id'] in seen):
-            raise ValueError('Invalid parallel-request index identity/order')
-        seen.add(item['id'])
-        previous = expected
-    documents = store.get_many(('assignments', entry['value']['id']) for entry in page)
+    entry_ids = _rb.invoke('conversations_ext', 'validate_parallel_index_page',
+        page=page, repo_key=repository.key, page_rows_limit=int(SPEC['limits']['pageRows']),
+    )
+    documents = store.get_many(('assignments', ident) for ident in entry_ids)
     records = _records(documents)
-    candidates = []
-    keys = set(board_task_keys(head))
-    for entry in page:
-        ident = entry['value']['id']
-        row = records['assignments', ident]
-        if row is None or documents['assignments', ident]['value']['sequence'] != entry['value']['sequence']:
-            raise ValueError('Parallel-request index lost assignment evidence')
-        request, grant = row['request'], row['grant']
-        delegation = request.get('delegation') or {}
-        budget = delegation.get('policy', {}).get('requestBudgetId')
-        if (not budget or budget == latest_id or grant['owner'] != repository.owner
-                or grant['tenant'] != principal.tenant_id or request['projectPath'] != repository.project
-                or request['coordinatorId'] != scope['coordinatorId']
-                or grant.get('bindingRevision') != scope['bindingRevision']
-                or request.get('profile', {}).get('mode') == 'coordinator'
-                or not keys.intersection(request.get('boardTaskKeys', ()))):
-            continue
-        candidates.append((row, budget, delegation['attemptId']))
+    doc_sequences = {
+        ident: (documents['assignments', ident]['value']['sequence']
+                if documents['assignments', ident] is not None else None)
+        for ident in entry_ids
+    }
+    rec_map = {ident: records['assignments', ident] for ident in entry_ids}
+    selected = _rb.invoke('conversations_ext', 'filter_parallel_candidates',
+        page=page, doc_sequences=doc_sequences, records=rec_map, repo_owner=int(repository.owner),
+        repo_project=repository.project, scope=scope, latest_id=latest_id, tenant_id=principal.tenant_id,
+        board_keys=list(board_task_keys(head)),
+    )
+    candidates = [(records['assignments', ident], budget, attempt_id)
+                  for ident, budget, attempt_id in selected]
     return documents, records, candidates
 
 

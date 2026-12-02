@@ -18,6 +18,7 @@ from lib.log import get_logger
 from lib.project_mod.download_intent import (
     parse_authenticated_download_command,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -46,25 +47,23 @@ def maybe_redirect_authenticated_download(
     if intent is None:
         return None
 
-    display_command = (
-        f'[cookie-authenticated {intent.downloader} file download intercepted]')
     if intent.block_reason:
         reason = text_for_log(intent.block_reason, max_chars=260)
-        tool_content = (
-            f'$ {display_command}\n'
-            'The command was blocked before subprocess spawn: browser cookie '
-            f'material may not be replayed through shell HTTP. Reason: {reason}.\n'
-            'Call browser_download_url_to_server({"url":"<exact file URL>"}) instead; '
-            'it automatically selects server HTTP or the logged-in browser.\n'
-            '[exit code: 2]'
+        spec = _rust_bridge.call(
+            'handlers.build_download_redirect_blocked',
+            {'downloader': intent.downloader, 'reason': reason},
+            sanitize=True,
         )
-        logger.warning('[DownloadRedirect] blocked ambiguous cookie-bearing %s '
-                       'download before shell spawn: %s',
-                       intent.downloader, reason)
+        logger.warning(
+            '[DownloadRedirect] blocked ambiguous cookie-bearing %s '
+            'download before shell spawn: %s',
+            intent.downloader,
+            reason,
+        )
         return AuthenticatedDownloadRedirect(
-            tool_content=tool_content,
-            display_command=display_command,
-            badge='cookie download blocked',
+            tool_content=spec['tool_content'],
+            display_command=spec['display_command'],
+            badge=spec['badge'],
             ok=False,
         )
 
@@ -80,61 +79,53 @@ def maybe_redirect_authenticated_download(
 
     requested_output = _safe_requested_output(intent.requested_output)
     if result.get('error_code'):
-        error = {
-            'code': result['error_code'],
-            'message': result.get('error_msg') or 'Download failed.',
-            'retryable': bool(result.get('retryable')),
-            'nextAction': result.get('next_action') or (
-                'Use browser_download_url_to_server; do not retry with cookie replay.'),
-        }
-        tool_content = (
-            f'$ {display_command}\n'
-            'The cookie-bearing shell command was not executed. Its file '
-            'acquisition was automatically routed to browser_download_url_to_server, '
-            'which failed with:\n'
-            f'{json.dumps(error, ensure_ascii=False, sort_keys=True)}\n'
-            '[exit code: 1]'
+        spec = _rust_bridge.call(
+            'handlers.build_download_redirect_error',
+            {
+                'downloader': intent.downloader,
+                'error_code': result['error_code'],
+                'error_msg': result.get('error_msg'),
+                'retryable': bool(result.get('retryable')),
+                'next_action': result.get('next_action'),
+            },
+            sanitize=True,
         )
-        logger.info('[DownloadRedirect] canonical acquisition failed for %s: %s',
-                    url_for_log(intent.url), result['error_code'])
+        logger.info(
+            '[DownloadRedirect] canonical acquisition failed for %s: %s',
+            url_for_log(intent.url),
+            result['error_code'],
+        )
         return AuthenticatedDownloadRedirect(
-            tool_content=tool_content,
-            display_command=display_command,
-            badge=result['error_code'],
+            tool_content=spec['tool_content'],
+            display_command=spec['display_command'],
+            badge=spec['badge'],
             ok=False,
         )
 
-    receipt = {
-        'location': 'server_staging',
-        'path': result['saved_path'],
-        'sizeBytes': int(result.get('size_bytes') or 0),
-        'sha256': result.get('sha256') or '',
-        'contentType': result.get('content_type') or '',
-        'transport': result.get('transport') or '',
-        'temporary': True,
-        'requestedDestination': requested_output,
-        'destinationWritten': False,
-        'nextAction': (
-            'The original -o/-O destination was intentionally not written by '
-            'the transport redirect. If it is the user-approved final path, '
-            'copy/move this staging file there with an authorized filesystem '
-            'operation and verify the destination.'
-        ),
-    }
-    tool_content = (
-        f'$ {display_command}\n'
-        'The cookie-bearing shell command was not executed. The file was '
-        'automatically fetched through the canonical server download path:\n'
-        f'{json.dumps(receipt, ensure_ascii=False, sort_keys=True)}\n'
-        '[exit code: 0]'
+    spec = _rust_bridge.call(
+        'handlers.build_download_redirect_success',
+        {
+            'downloader': intent.downloader,
+            'saved_path': result['saved_path'],
+            'size_bytes': int(result.get('size_bytes') or 0),
+            'sha256': result.get('sha256') or '',
+            'content_type': result.get('content_type') or '',
+            'transport': result.get('transport') or '',
+            'requested_output': requested_output,
+        },
+        sanitize=True,
     )
-    logger.info('[DownloadRedirect] safely staged %d bytes via %s for %s',
-                receipt['sizeBytes'], receipt['transport'],
-                url_for_log(intent.url))
+    receipt = spec['receipt']
+    logger.info(
+        '[DownloadRedirect] safely staged %d bytes via %s for %s',
+        receipt['sizeBytes'],
+        receipt['transport'],
+        url_for_log(intent.url),
+    )
     return AuthenticatedDownloadRedirect(
-        tool_content=tool_content,
-        display_command=display_command,
-        badge='server staged',
+        tool_content=spec['tool_content'],
+        display_command=spec['display_command'],
+        badge=spec['badge'],
         ok=True,
         receipt=receipt,
     )

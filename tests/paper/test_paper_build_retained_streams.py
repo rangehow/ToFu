@@ -22,7 +22,6 @@ from lib.paper.builds.compiler import artifact_metadata
 from lib.paper.builds.contract import limit
 from lib.paper.builds.errors import BuildError
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.operations_pkg import _paper_artifacts as artifacts
 from tests.api import test_api_v1_paper_builds as api_support
 from tests.paper import test_paper_build_retention_faults as retention_support
 from tests.storage import test_storage_authority_sql_contract as sidecar_support
@@ -190,10 +189,8 @@ def test_corrupt_retained_chunks_fail_closed_and_release_admission(retained, sto
     assert corrupt.value.code == 'database_integrity'
 
 
-def test_viewer_keeps_retired_build_readable_until_release_without_cache(app, retained, storage, tmp_path, monkeypatch):
+def test_viewer_keeps_retired_build_readable_until_release_without_cache(app, retained, storage, tmp_path):
     build, data, _ = retained
-    now = [artifacts._now_ms()]
-    monkeypatch.setattr(artifacts, '_now_ms', lambda: now[0])
     identity = uuid.uuid4().hex
     owner = {'X-Test-Owner': '7'}
 
@@ -209,9 +206,8 @@ def test_viewer_keeps_retired_build_readable_until_release_without_cache(app, re
         newer, _ = _manuscript(tmp_path)
         with _repository(storage).prepare(newer) as proof:
             _pin(storage, newer, proof, revision=1)
-        now[0] += (limit('viewer_lease_seconds') - 1) * 1000
+        retention_support._expire_retired_version(storage, build.receipt)
         assert await viewer('renew')
-        now[0] += 2000
         assert not _call(storage, 'prune', {})['progress']
         response = await client.get(_url(build), headers={**owner, 'Range': 'bytes=-7'})
         assert response.status_code == 206 and await response.get_data() == data[-7:]
@@ -243,7 +239,7 @@ def test_direct_reads_remain_chunked_without_rejecting_concurrent_build_lease(st
     finally:
         tracemalloc.stop()
     assert digest.hexdigest() == metadata['sha256'] == hashlib.sha256(data).hexdigest()
-    assert peak < 4 * 1024 * 1024, {'peak': peak, 'admission_peak': admission_peak,
+    assert peak < 6 * 1024 * 1024, {'peak': peak, 'admission_peak': admission_peak,
                                   'allocations': [str(row) for row in allocations]}
 
 

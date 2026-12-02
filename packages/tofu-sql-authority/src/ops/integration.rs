@@ -927,10 +927,20 @@ fn record_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(json!({"ok": true}))
 }
 
-/// `_status`.
-fn status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    let user_id = integer(payload, "user_id", 1)?;
-    let project_root = text(payload, "project_root", 4096, true)?;
+/// `integration.status` documents for one owner/project (`status_documents`).
+/// Shared by the live `integration.status` operation and the read-only
+/// `integration-status` CLI subcommand so both execute the exact same SQL and
+/// document projection.
+pub fn status_documents(session: &Session<'_>, user_id: i64, project_root: &str) -> OpResult<Value> {
+    if user_id < 1 {
+        return Err(protocol("Invalid user_id in integration storage request"));
+    }
+    if char_len(project_root) > 4096 {
+        return Err(protocol("Invalid project_root in integration storage request"));
+    }
+    if project_root.is_empty() {
+        return Err(protocol("Missing project_root in integration storage request"));
+    }
     let rows = session.fetch_all(
         "SELECT w.id, w.user_id, w.project_root, w.task_id, w.title, \
          w.workspace_path, \
@@ -942,19 +952,26 @@ fn status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
          AND m.task_id = w.task_id \
          WHERE w.user_id = ? AND w.project_root = ? \
          ORDER BY w.updated_at DESC",
-        &params![user_id, &project_root],
+        &params![user_id, project_root],
     )?;
     let events = session.fetch_all(
         "SELECT id, user_id, project_root, task_id, kind, message, detail, \
          created_at FROM integration_events \
          WHERE user_id = ? AND project_root = ? \
          ORDER BY id DESC LIMIT 30",
-        &params![user_id, &project_root],
+        &params![user_id, project_root],
     )?;
     Ok(json!({
         "rows": rows.iter().map(row_document).collect::<OpResult<Vec<_>>>()?,
         "events": events.iter().map(event_document).collect::<OpResult<Vec<_>>>()?,
     }))
+}
+
+/// `_status`.
+fn status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let user_id = integer(payload, "user_id", 1)?;
+    let project_root = text(payload, "project_root", 4096, true)?;
+    status_documents(session, user_id, &project_root)
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from lib.llm.llm_errors import AbortedError
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tools.execution_timing import timing_phase
 
 logger = get_logger(__name__)
@@ -106,6 +107,38 @@ def conversation_project_path(task: dict, owner: int) -> str | None:
                            'using the Turn project path', exc_info=True)
     task['_coordinatorConversationPath'] = path
     return path or None
+
+
+def pinned_coordinator_scope(task: dict | None) -> dict | None:
+    """Return the Coordinator scope already pinned on ``task``, without storage I/O.
+
+    Covers both ordinary Coordinator Turns (``_coordinatorDispatchScope``) and
+    bound Coordinator continuation grants (``_projectDispatchRole``'s
+    ``coordinatorScope``). Returns None for Workers, child invocations and
+    ordinary conversations, and never raises on a missing carrier.
+    """
+    if not isinstance(task, dict):
+        return None
+    scope = task.get('_coordinatorDispatchScope')
+    if isinstance(scope, dict) and scope:
+        return scope
+    from lib.project_dispatch.admission import ROLE_KEY
+    role = task.get(ROLE_KEY)
+    if isinstance(role, dict):
+        granted = role.get('coordinatorScope')
+        if isinstance(granted, dict) and granted:
+            return granted
+    return None
+
+
+def is_dispatch_only_coordinator(task: dict | None) -> bool:
+    """Whether ``task`` runs the dispatch-only Coordinator role (storage-free)."""
+    if not isinstance(task, dict):
+        return False
+    if pinned_coordinator_scope(task) is not None:
+        return True
+    config = task.get('config')
+    return isinstance(config, dict) and bool(config.get('_coordinatorProvision'))
 
 
 def coordinator_scope(task: dict, project_path: str | None = None) -> dict | None:
@@ -280,34 +313,23 @@ def coordinator_call_rejection(task: dict, name: str, arguments: dict,
         logger.warning('[Coordinator] tool ceiling lookup failed; refusing tool %s', name,
                        exc_info=True)
         return 'Coordinator policy unavailable; tool execution refused (fail closed).'
-    if name in ceiling or (name == 'execute' and 'execute_tools' in ceiling):
-        # Batch transport is allowed, arbitrary program execution is not. Every
-        # child still crosses the same pipeline/executor admission boundary.
-        if name not in {'execute', 'execute_tools'}:
-            return None
-        args = arguments if isinstance(arguments, dict) else {}
-        if name == 'execute':
-            from lib.tools.gateway import normalize_unified_execute_payload
-            try:
-                args = normalize_unified_execute_payload(args)
-            except ValueError:
-                args = {}
-        calls = args.get('calls')
-        if (isinstance(calls, list) and calls and not args.get('program')
-                and all(isinstance(call, dict)
-                        and call.get('name') not in {'execute', 'execute_tools', 'execute_program', 'search_tools'}
-                        and call.get('name') in ceiling
-                        for call in calls)):
-            return None
-    # A narrowed ceiling (lib.channels.assistant.ReviewCeiling) names what its Turn may do instead.
-    if getattr(ceiling, 'denial', ''):
-        return f'{name} is not allowed here. {ceiling.denial}'
-    return (f'Coordinator dispatch-only policy: {name} is not allowed. '
-            'Delegate the current human request with delegate_project_work, '
-            'wait for independent worker results with poll, '
-            'and follow evidence with get_project_assignment '
-            'or get_conversation. Do not execute file, shell, browser, program, '
-            'or temporary Swarm work in the Coordinator.')
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == 'execute':
+        from lib.tools.gateway import normalize_unified_execute_payload
+        try:
+            args = normalize_unified_execute_payload(args)
+        except ValueError:
+            args = {}
+    return _bridge.call(
+        'policy_and_modes.coordinator_call_rejection_check',
+        {
+            'name': str(name),
+            'normalized_args': args,
+            'ceiling': sorted(ceiling),
+            'ceiling_denial': str(getattr(ceiling, 'denial', '') or ''),
+        },
+        sanitize=True,
+    )
 
 
 def filter_coordinator_tools(task: dict, tools: list[dict] | None,
@@ -319,24 +341,16 @@ def filter_coordinator_tools(task: dict, tools: list[dict] | None,
     if not scope:
         return tools
     ceiling = coordinator_tool_ceiling(scope, task)
-    return [tool for tool in tools
-            if (tool.get('function') or {}).get('name') in ceiling]
+    return _bridge.call(
+        'policy_and_modes.filter_tools_by_ceiling',
+        {'tools': list(tools), 'ceiling': sorted(ceiling)},
+        sanitize=True,
+    )
 
 
 def prepare_coordinator_tool_surface(task: dict, cfg: dict, tools: list[dict] | None,
                                      project_path: str | None = None) -> list[dict] | None:
-    """Keep this role's admitted tools eager, independent of intent/discovery.
-
-    Only the role's direct core is required-direct: ``ROUTER_DIRECT_TOOLS`` for
-    the Global Router, ``COORDINATOR_DIRECT_TOOLS`` for a Project Coordinator
-    and every admitted Watchdog tool. The Router's and a Project Coordinator's
-    whole surfaces exceed a route's tool-name budget, which may hide their
-    other tools behind search_tools/execute_tools.
-    Call after ordinary registry, owner, explicit selection and Plan filters.
-    The existing executable catalog is the ceiling: this never builds schemas
-    or restores a denied capability. Continuation grant filtering still runs
-    afterward and every tool call retains its ordinary execution gates.
-    """
+    """Keep this role's admitted tools eager, independent of intent/discovery."""
     scope = coordinator_scope(task, project_path)
     if not scope:
         return tools
@@ -344,36 +358,41 @@ def prepare_coordinator_tool_surface(task: dict, cfg: dict, tools: list[dict] | 
     catalog = cfg.get('_executableToolCatalog')
     if not isinstance(catalog, list):
         catalog = tools or []
-    admitted = [tool for tool in catalog
-                if (tool.get('function') or {}).get('name') in ceiling]
     from lib.conversations.project_coordination import COORDINATOR_QUESTION_DISCIPLINE
-    admitted = [
-        {**tool, 'function': {**tool['function'], 'description':
-            tool['function'].get('description', '').removesuffix(
-                '\n' + COORDINATOR_QUESTION_DISCIPLINE) + '\n' + COORDINATOR_QUESTION_DISCIPLINE}}
-        if tool['function']['name'] == 'ask_human' else tool
-        for tool in admitted]
-    allowed = {tool['function']['name'] for tool in admitted}
-    cfg['_executableToolCatalog'] = admitted
-    for key in ('_toolContractDocumentsByName', '_executableToolNamespaceByName',
-                '_toolScriptSafeByName', '_executableToolSearchTextByName'):
-        cfg[key] = {name: value for name, value in (cfg.get(key) or {}).items()
-                    if name in allowed}
-    cfg['_toolNamespaceByName'] = dict(cfg['_executableToolNamespaceByName'])
-    cfg['_frontendSelectedToolNames'] = sorted(
-        set(cfg.get('_frontendSelectedToolNames') or ()) & allowed)
-    # Shared direct-wire projection protects these exact live schemas across
-    # local/native discovery, schema budgets and replayed initial visibility.
-    # Do not mark entire ToolSpec families eager: project_integration also owns
-    # workspace mutation tools that the Coordinator must never acquire. Tools
-    # outside a role's core stay eager but unprotected so a route's tool-name
-    # budget can fit them (docs/LLM_COST_OPTIMIZATION.md section 6).
     from lib.router.policy import ROUTER_DIRECT_TOOLS, is_router_scope
     from lib.router.watchdog.binding import is_watchdog_scope
-    core = (ROUTER_DIRECT_TOOLS if is_router_scope(scope)
-            else allowed if is_watchdog_scope(scope) else COORDINATOR_DIRECT_TOOLS)
-    cfg['_requiredDirectToolNames'] = sorted(allowed & core)
-    cfg['_toolDiscoveryPolicyByName'] = {name: 'eager' for name in allowed}
+    core_tools = (
+        sorted(ROUTER_DIRECT_TOOLS) if is_router_scope(scope)
+        else None if is_watchdog_scope(scope)
+        else sorted(COORDINATOR_DIRECT_TOOLS)
+    )
+    cfg_maps = {
+        key: dict(cfg.get(key) or {})
+        for key in (
+            '_toolContractDocumentsByName', '_executableToolNamespaceByName',
+            '_toolScriptSafeByName', '_executableToolSearchTextByName',
+        )
+    }
+    plan = _bridge.call(
+        'policy_and_modes.prepare_coordinator_surface_plan',
+        {
+            'catalog': list(catalog),
+            'ceiling': sorted(ceiling),
+            'core_tools': core_tools,
+            'question_discipline': COORDINATOR_QUESTION_DISCIPLINE,
+            'cfg_maps': cfg_maps,
+            'frontend_selected': list(cfg.get('_frontendSelectedToolNames') or ()),
+        },
+        sanitize=True,
+    )
+    admitted = plan['admitted']
+    cfg['_executableToolCatalog'] = admitted
+    for key, val in (plan.get('filtered_maps') or {}).items():
+        cfg[key] = val
+    cfg['_toolNamespaceByName'] = dict(cfg['_executableToolNamespaceByName'])
+    cfg['_frontendSelectedToolNames'] = plan['frontend_selected']
+    cfg['_requiredDirectToolNames'] = plan['required_direct']
+    cfg['_toolDiscoveryPolicyByName'] = plan['discovery_policy']
     cfg['_toolSearchCatalogSize'] = len(admitted)
     cfg['_toolSearchableCount'] = 0
     return list(admitted)

@@ -1,0 +1,40 @@
+[package]
+name = "tofu-swarm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust multi-agent swarm planning, contracts, presentation, coordination, messaging, and recovery engine + CLI daemon (zero libpython)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_swarm"
+crate-type = ["rlib"]
+
+# Standalone pure-Rust CLI & persistent JSON-lines RPC daemon (zero CPython link).
+[[bin]]
+name = "tofu-swarm-cli"
+path = "src/bin/tofu_swarm_cli.rs"
+
+[features]
+default = ["harness-store"]
+harness-store = ["dep:thiserror", "dep:tofu-harness-db"]
+
+[dependencies]
+base64 = "0.22"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = { version = "2", optional = true }
+tofu-harness-db = { path = "../tofu-harness-db", optional = true }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

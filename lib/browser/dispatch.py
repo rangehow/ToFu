@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
-import re
 import threading
 from collections import OrderedDict
 
+from lib.browser import _rust_bridge
 from lib.browser.handlers import (
     _handle_check,
     _handle_click,
@@ -59,9 +58,9 @@ def _pick_connected_client(owner_user_id, owned):
             _STICKY_CLIENTS.move_to_end(owner_user_id)
             return sticky
         _STICKY_CLIENTS.pop(owner_user_id, None)
-        chosen = str(max(
-            owned, key=lambda row: row.get('last_poll', 0)
-        ).get('client_id') or '')
+        chosen = str(_rust_bridge.call(
+            'dispatch_pick_most_recent_client', {'owned': list(owned)}, sanitize=True,
+        ))
         if chosen:
             _STICKY_CLIENTS[owner_user_id] = chosen
             capacity = max(1, int(_sticky_capacity()))
@@ -91,54 +90,9 @@ def _clear_sticky_clients() -> int:
         return dropped
 
 
-# Tool schemas use snake_case; the extension wire uses camelCase. This is the
-# one translation boundary. Direct camelCase tool arguments are rejected so
-# there is one callable contract for models and tests.
-_SNAKE_TO_WIRE = {
-    'tab_id': 'tabId',
-    'tab_ids': 'tabIds',
-    'max_chars': 'maxChars',
-    'max_results': 'maxResults',
-    'max_elements': 'maxElements',
-    'max_scrolls': 'maxScrolls',
-    'max_pages': 'maxPages',
-    'observe_ms': 'observeMs',
-    'max_depth': 'maxDepth',
-    'session_ttl_ms': 'sessionTtlMs',
-    'await_promise': 'awaitPromise',
-    'context_id': 'contextId',
-    'source_url': 'sourceUrl',
-    'line_number': 'lineNumber',
-    'column_number': 'columnNumber',
-    'breakpoint_id': 'breakpointId',
-    'call_frame_id': 'callFrameId',
-    'script_id': 'scriptId',
-    'session_id': 'sessionId',
-    'full_page': 'fullPage',
-    'right_click': 'rightClick',
-    'scroll_to': 'scrollTo',
-    'wait_for_load': 'waitForLoad',
-    'wait_ms': 'waitMs',
-    'timeout_ms': 'timeoutMs',
-    'new_tab': 'newTab',
-    'clear_first': 'clearFirst',
-}
-
-
 def normalize_browser_args(fn_args):
     """Validate model arguments and translate schema names to wire names."""
-    if not isinstance(fn_args, dict):
-        raise ValueError('Browser tool arguments must be an object')
-    wire_keys = sorted(set(fn_args) & set(_SNAKE_TO_WIRE.values()))
-    if wire_keys:
-        raise ValueError(
-            'Browser tool arguments must use snake_case: '
-            + ', '.join(wire_keys))
-    out = dict(fn_args)
-    for schema_name, wire_name in _SNAKE_TO_WIRE.items():
-        if schema_name in out:
-            out[wire_name] = out.pop(schema_name)
-    return out
+    return _rust_bridge.call('dispatch_normalize_args', {'fn_args': fn_args}, sanitize=True)
 
 
 def _handle_advanced_tool(fn_name, fn_args, runtime):
@@ -188,20 +142,9 @@ def _handle_advanced_tool(fn_name, fn_args, runtime):
             route_key=runtime.route_key,
             send=runtime.send,
         )
-        if not isinstance(result, dict):
-            return str(result) + receipt
-        if result.get('success'):
-            steps = result.get('steps_completed', '?')
-            details = result.get('details', {})
-            parts = [f'{fn_name} succeeded ({steps} steps)']
-            if details:
-                parts.append(json.dumps(details, ensure_ascii=False, indent=2))
-            return '\n'.join(parts) + receipt
-        return (
-            f'{fn_name} failed: {result.get("error", "unknown error")} '
-            f'(completed {result.get("steps_completed", 0)} steps)'
-            + receipt
-        )
+        return str(_rust_bridge.call('dispatch_format_advanced_result', {
+            'fn_name': fn_name, 'result': result, 'receipt': receipt,
+        }, sanitize=True))
     except Exception as exc:
         logger.warning(
             'Browser tool %s error: %s', fn_name, exc, exc_info=True)
@@ -254,15 +197,10 @@ _WORKING_TAB_TOOLS = frozenset({
     'browser_screenshot',
 })
 
-_ORIGIN_RELATIVE_FETCH_RE = re.compile(
-    r"\bfetch\s*\(\s*(['\"`])/(?!/)", re.IGNORECASE,
-)
-
-
 def _origin_relative_js_requires_explicit_tab(fn_name: str, fn_args: dict) -> bool:
-    if fn_name != 'browser_execute_js' or fn_args.get('tabId') is not None:
-        return False
-    return bool(_ORIGIN_RELATIVE_FETCH_RE.search(str(fn_args.get('code') or '')))
+    return bool(_rust_bridge.call('dispatch_origin_relative_js_requires_tab', {
+        'fn_name': fn_name, 'fn_args': fn_args,
+    }, sanitize=True))
 
 
 def _explicit_browser_tab_error() -> str:
@@ -287,71 +225,43 @@ def _terminal_access_error(
     fn_args: dict | None,
 ) -> str:
     """Serialize a stable, non-retryable browser authority failure."""
-    args = fn_args or {}
-    domain = str(getattr(exc, 'domain', '') or 'unknown-domain')
-    tab_id = args.get('tabId', args.get('tab_id'))
-    target = f'tab #{tab_id} on {domain}' if tab_id is not None else domain
-    if code == 'browser_write_authorization_required':
-        message = str(exc)
-        if fn_name == 'browser_execute_js':
-            message = (
-                'browser_execute_js is treated as a browser write because '
-                'arbitrary JavaScript can mutate the page. Write '
-                f'authorization is missing for {target}.')
-        next_action = (
-            f'Check that {target} is intended. If wrong, call '
-            'browser_list_tabs and retry with explicit tab_id. If correct, '
-            'ask the user to grant browser access. For read-only work use '
-            'browser_read_page or browser_research_page.')
-    else:
-        message = str(exc)
-        next_action = (
-            f'Stop this browser action and verify the owner, device, and '
-            f'access policy for {target} before retrying.')
+    spec = _rust_bridge.call('dispatch_terminal_access_error_spec', {
+        'code': code,
+        'exc_message': str(exc),
+        'domain': str(getattr(exc, 'domain', '') or ''),
+        'fn_name': fn_name,
+        'fn_args': fn_args,
+    }, sanitize=True)
     return typed_tool_error(
-        code,
-        retryable=False,
-        next_action=next_action,
-        message=message,
+        spec['code'],
+        retryable=bool(spec['retryable']),
+        next_action=spec['next_action'],
+        message=spec['message'],
     ).to_envelope_text()
 
 
 def _route_unpinned_client(owner_user_id, owned):
-    """Device routing for a browser tool call that names no client (decision 7).
-
-    The owner's only connected browser runs it; with several connected, the
-    owner-marked default browser (contracts/device_routing_v1.schema.json)
-    runs it when connected, otherwise the call is refused. Never the most
-    recently polled client.
-    """
-    if len(owned) == 1:
-        return str(owned[0].get('client_id') or ''), None
-    from lib.desktop import device_policy
-    try:
-        default = device_policy.defaults(owner_user_id).get('browser')
-    except Exception as error:
-        logger.warning('[Browser] default browser unavailable: %s', error)
-        default = None
-    names = ', '.join(sorted(f"{row.get('name') or row['client_id']} ({row['client_id']})"
-                             for row in owned))
-    if default and any(str(row.get('client_id') or '') == default for row in owned):
-        return default, None
-    if default:
+    """Device routing for a browser tool call that names no client (decision 7)."""
+    default = None
+    if len(owned) != 1:
+        from lib.desktop import device_policy
+        try:
+            default = device_policy.defaults(owner_user_id).get('browser')
+        except Exception as error:
+            logger.warning('[Browser] default browser unavailable: %s', error)
+            default = None
+    routed = _rust_bridge.call('dispatch_route_unpinned_client', {
+        'owned': list(owned), 'default_client': default,
+    }, sanitize=True)
+    refusal = routed.get('refusal')
+    if refusal is not None:
         return None, typed_tool_error(
-            'device_offline', retryable=True,
-            message=(f'Your default browser {default} is not connected; it is not replaced '
-                     f'by another one. Connected browsers: {names}.'),
-            next_action=('Report this connection blocker, or ask the owner to change the '
-                         'default browser on the Devices page.'),
+            refusal['code'],
+            retryable=bool(refusal['retryable']),
+            message=refusal['message'],
+            next_action=refusal['next_action'],
         ).to_envelope_text()
-    return None, typed_tool_error(
-        'device_ambiguous', retryable=False,
-        message=(f'{len(owned)} of your browsers are connected ({names}), the conversation '
-                 'pins none and no default browser is marked, so nothing was sent.'),
-        next_action=('Ask the owner to mark a default browser on the Devices page '
-                     '(PUT /api/v4/devices/defaults) or to pin one browser for this '
-                     'conversation.'),
-    ).to_envelope_text()
+    return str(routed.get('client_id') or ''), None
 
 
 def execute_browser_tool(

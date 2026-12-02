@@ -5,9 +5,24 @@ The existing lib.cost engine owns pricing. Request snapshots use request-bound
 routes; terminal folding retains its explicit checkpoint/provider fallback.
 Frozen native receipts never acquire Python price-lookup authority.
 """
+from math import isfinite
+
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
+
+_USAGE_TOKEN_KEYS = (
+    'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens',
+    'cache_read_input_tokens', 'cache_read_tokens',
+    'cache_creation_input_tokens', 'cache_write_tokens',
+)
+
+
+def _finite_number_or_none(val):
+    if type(val) in (int, float) and (not isinstance(val, float) or isfinite(val)):
+        return val
+    return None
 
 
 def stamp_round_costs(task, api_rounds, *, model):
@@ -27,7 +42,6 @@ def stamp_round_costs(task, api_rounds, *, model):
     from lib.cost import compute_cost
     from lib.pricing import declared_pricing
     from lib.request_quotes import merge_usage_observations, receipt_identity
-    from math import isfinite
 
     groups = {}
     for index, row in enumerate(api_rounds):
@@ -68,15 +82,9 @@ def stamp_round_costs(task, api_rounds, *, model):
             continue
         usage, route = joined.get(index, (row.get('usage'), {}))
         route = {**row, **route}
-        if not isinstance(usage, dict) or not any(
-            not isinstance(usage.get(key), bool)
-            and isinstance(usage.get(key), (int, float))
-            and usage[key] >= 0
-            and (not isinstance(usage[key], float) or isfinite(usage[key]))
-            for key in ('prompt_tokens', 'input_tokens', 'completion_tokens',
-                        'output_tokens', 'cache_read_input_tokens',
-                        'cache_read_tokens', 'cache_creation_input_tokens',
-                        'cache_write_tokens')
+        if not isinstance(usage, dict) or not _bridge.call(
+            'execution_and_rounds.has_valid_usage_tokens',
+            {'usage': {k: _finite_number_or_none(usage.get(k)) for k in _USAGE_TOKEN_KEYS}},
         ):
             continue
         try:
@@ -122,18 +130,21 @@ def stamp_round_costs(task, api_rounds, *, model):
 
 def usage_with_round_costs(usage, api_rounds):
     """Fold request-local prices, never reprice cumulative restored tokens."""
-    from math import isfinite
     result = dict(usage or {})
-    priced = []
-    for row in api_rounds:
-        if not isinstance(row, dict):
-            continue
-        reported = (row.get('usage') or {}).get('cost_usd')
-        cost = reported if reported is not None else (row.get('cost') or {}).get('costUsd')
-        if type(cost) in (int, float) and isfinite(cost) and cost >= 0:
-            priced.append(cost)
-    if priced:
-        result['cost_usd'] = sum(priced)
+    slim_rounds = [
+        {
+            'usage': {'cost_usd': _finite_number_or_none((row.get('usage') or {}).get('cost_usd'))},
+            'cost': {'costUsd': _finite_number_or_none((row.get('cost') or {}).get('costUsd'))},
+        }
+        for row in api_rounds
+        if isinstance(row, dict)
+    ]
+    folded = _bridge.call('execution_and_rounds.usage_with_round_costs', {
+        'usage': {},
+        'api_rounds': slim_rounds,
+    })
+    if 'cost_usd' in folded:
+        result['cost_usd'] = folded['cost_usd']
     return result
 
 

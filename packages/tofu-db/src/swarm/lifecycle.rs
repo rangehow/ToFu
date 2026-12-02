@@ -947,7 +947,7 @@ fn put_lifecycle_row(
             expected_version: None,
             updated_at_ms,
         },
-        row.owner_id,
+        crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
         MAX_SWARM_AGENT_CORE_BYTES,
     )?;
     let compact = encode(
@@ -969,11 +969,22 @@ fn read_lifecycle_row(
     tx: &mut AuthorityTransaction,
     run: &str,
 ) -> io::Result<Option<LifecycleRow>> {
+    Ok(read_lifecycle_row_with_form(database, tx, run)?
+        .map(|(row, _)| row))
+}
+
+/// Returns the row and whether it was read through the legacy owner-scoped
+/// receipt blob. A restore of that form must rewrite and commit.
+fn read_lifecycle_row_with_form(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &str,
+) -> io::Result<Option<(LifecycleRow, bool)>> {
     let Some(raw) = database.entity_get(tx, &lifecycle_receipt_key(tx, run)?)? else {
         return Ok(None);
     };
     match decode_stored_row(&raw)? {
-        StoredLifecycleRow::Inline(row) => Ok(Some(row)),
+        StoredLifecycleRow::Inline(row) => Ok(Some((row, false))),
         StoredLifecycleRow::Document {
             swarm_key,
             owner_id,
@@ -983,25 +994,54 @@ fn read_lifecycle_row(
                 return Err(invalid_data("swarm run lifecycle document identity differs"));
             }
             let key = lifecycle_document_key(tx, run)?;
-            let Some((receipt, _)) = versioned_document::get_value_with_version(
+            // Current rows publish a tenant-global receipt blob. Rows written
+            // before that ownership rule (2026-11-30 migration repair) carry
+            // an owner-scoped blob; read them through the transaction owner
+            // until restore rewrites the document.
+            let mut normalized = false;
+            let receipt = match versioned_document::get_value_with_version_for_owner(
                 database,
                 tx,
                 &key,
                 SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
                 run,
-            )?
-            else {
-                return Err(invalid_data(
-                    "swarm run lifecycle receipt document is missing",
-                ));
+                crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
+                MAX_SWARM_AGENT_CORE_BYTES,
+            ) {
+                Ok(Some((receipt, _))) => receipt,
+                Ok(None) => {
+                    return Err(invalid_data(
+                        "swarm run lifecycle receipt document is missing",
+                    ))
+                }
+                Err(global_error) => {
+                    match versioned_document::get_value_with_version_for_owner(
+                        database,
+                        tx,
+                        &key,
+                        SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+                        run,
+                        tx.owner_user_id(),
+                        MAX_SWARM_AGENT_CORE_BYTES,
+                    ) {
+                        Ok(Some((receipt, _))) => {
+                            normalized = true;
+                            receipt
+                        }
+                        _ => return Err(global_error),
+                    }
+                }
             };
             let receipt = serde_json::from_slice(&receipt)
                 .map_err(|_| invalid_data("swarm run lifecycle receipt document is malformed"))?;
-            Ok(Some(LifecycleRow {
-                swarm_key,
-                owner_id,
-                receipt,
-            }))
+            Ok(Some((
+                LifecycleRow {
+                    swarm_key,
+                    owner_id,
+                    receipt,
+                },
+                normalized,
+            )))
         }
     }
 }
@@ -1257,8 +1297,14 @@ pub(super) fn restore_receipt(
     {
         return Err(invalid_data("swarm lifecycle receipt identity mismatch"));
     }
-    if let Some(row) = read_lifecycle_row(database, tx, run)? {
+    if let Some((row, normalized)) = read_lifecycle_row_with_form(database, tx, run)? {
         if row.swarm_key == swarm_key && row.owner_id == owner && row.receipt == *receipt {
+            if normalized {
+                // Rewrite the legacy owner-scoped receipt blob as the current
+                // tenant-global document and let the caller commit the repair.
+                put_lifecycle_row(database, tx, run, &row)?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         return Err(conflict("swarm run lifecycle snapshot conflict"));

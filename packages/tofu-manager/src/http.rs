@@ -7,7 +7,6 @@
 //! thread, as `ThreadingHTTPServer` does, so a long restart never queues a
 //! status poll behind it and nothing is sized from the host.
 
-use crate::bridge::Bridge;
 use crate::envpolicy::path_is_pytest_owned;
 use crate::fingerprint::{self, SUPERVISOR_PROTOCOL_VERSION, SUPERVISOR_VERSION};
 use crate::json::{Object, ObjectExt};
@@ -308,16 +307,16 @@ fn send_json(stream: &mut TcpStream, status: u16, payload: &Value) {
 
 impl Server {
     pub fn new(config: Config) -> Result<Arc<Server>, String> {
-        let bridge = Arc::new(Bridge::new(
-            config.python.clone(),
-            config.source_root.clone(),
-        ));
         let mut managers = BTreeMap::new();
         for project in &config.allowlist {
             if is_allowed(project, &config.allowlist) {
                 managers.insert(
                     project.clone(),
-                    LifecycleManager::new(Path::new(project), &config.python, bridge.clone())?,
+                    LifecycleManager::new(
+                        Path::new(project),
+                        &config.python,
+                        config.source_root.clone(),
+                    )?,
                 );
             }
         }
@@ -672,7 +671,7 @@ impl Server {
     /// Release process/port budget exactly once on ownership loss.
     fn retire_owned_workers(&self) {
         for (project, manager) in &self.managers {
-            if !manager.worker_running() {
+            if !manager.worker_running() && !manager.front_door_running() {
                 continue;
             }
             let result = manager.stop("supervisor-ownership-lost");

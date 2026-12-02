@@ -1,0 +1,3067 @@
+//! Resident execution-host `command_control_v1` loopback control server and
+//! active-Turn registry (`contracts/command_control_v1.json`).
+//!
+//! Responsibility: expose the private incarnation-bound loopback control
+//! protocol (`tofu.execution-command-control/v1`) for resident `tofu-engine`
+//! control: active-Turn registration & health snapshots, owner-scoped
+//! cancellation/interruption via `CancelToken`, owner-scoped steer enqueue,
+//! and strict fail-closed authentication and wire validation.
+//!
+//! Wire contract (`contracts/command_control_v1.json`):
+//! - Loopback-only bind (`127.0.0.1:0`); never binds a non-loopback address.
+//! - One TCP connection per control request, framed as big-endian `u32` byte
+//!   length followed by one UTF-8 JSON object.
+//! - Exact 9 request fields (`format`, `serviceId`, `token`, `requestId`,
+//!   `ownerId`, `method`, `taskId`, `params`, `deadlineUnixMs`) and exact 4
+//!   response fields (`format`, `requestId`, `result`, `error`).
+//! - Constant-time bearer token verification and incarnation `serviceId` match.
+//! - Thread-per-connection (`std::thread::spawn`): no fixed pool or hardware
+//!   capacity cap ("Hardware never limits work").
+//! - Closing withdraws admission and joins every entered control callback
+//!   before returning; dropping a network client never abandons physical work.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Map, Value};
+use tofu_storage_client::{StorageObserver, StorageV2Client};
+
+use super::cancel::CancelToken;
+use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
+use super::storage_v2::{dispatch_attempt_worker, read_attempt};
+use crate::pyjson::py_prefix;
+use std::process::Child;
+
+/// Contract format string (`contracts/command_control_v1.json`).
+pub const FORMAT: &str = "tofu.execution-command-control/v1";
+/// Shared confirmation budget (`contracts/command_control_v1.json`).
+pub const ACKNOWLEDGEMENT_MS: u64 = 2000;
+/// `lib/human_gate_contract.py::MAX_HUMAN_GATE_RESPONSE_LENGTH`.
+pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
+/// `contracts/command_control_v1.json::semantics.manualDetectWire`.
+pub const MANUAL_DETECT_TASK_ID_MAX: usize = 256;
+pub const MANUAL_DETECT_PARAM_ID_MAX: usize = 128;
+pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
+/// Protocol bound on a single control frame payload (generously above any
+/// contracted request/response while refusing corrupt u32 allocations).
+const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+pub const METHODS: [&str; 16] = [
+    "interrupt",
+    "background",
+    "swarm_abort",
+    "swarm_agent_stop",
+    "swarm_status",
+    "background_activity",
+    "storage_rpc_metrics",
+    "task_view",
+    "task_abort",
+    "guidance_answer",
+    "mcp_reconcile",
+    "device_policy_reconcile",
+    "retained_source_fingerprint",
+    "channel_outbox_wake",
+    "channel_outbox_state",
+    "manual_detect",
+];
+
+pub const OWNER_METHODS: [&str; 7] = [
+    "background_activity",
+    "storage_rpc_metrics",
+    "mcp_reconcile",
+    "device_policy_reconcile",
+    "retained_source_fingerprint",
+    "channel_outbox_wake",
+    "channel_outbox_state",
+];
+
+/// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
+pub const RESIDENT_OWNER_METHODS: [&str; 4] = ["health", "active_turns", "wake", "shutdown"];
+/// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).
+pub const RESIDENT_TASK_METHODS: [&str; 2] = ["steer", "abort"];
+
+const REQUEST_FIELDS: [&str; 9] = [
+    "format",
+    "serviceId",
+    "token",
+    "requestId",
+    "ownerId",
+    "method",
+    "taskId",
+    "params",
+    "deadlineUnixMs",
+];
+
+const RESPONSE_FIELDS: [&str; 4] = ["format", "requestId", "result", "error"];
+
+const MANUAL_DETECT_FIELDS: [&str; 4] = ["conversation_id", "turn_id", "attempt_id", "schedule_id"];
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Constant-time byte-slice comparison for bearer token verification.
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let max_len = left.len().max(right.len());
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn generate_bearer_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut urandom = std::fs::File::open("/dev/urandom")?;
+        urandom.read_exact(&mut bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest, Sha256};
+        let seed = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            now_unix_ms(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        bytes.copy_from_slice(&Sha256::digest(seed.as_bytes()));
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Private endpoint descriptor published in the execution incarnation's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlEndpoint {
+    pub format: String,
+    pub service_id: String,
+    pub token: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl ControlEndpoint {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "format": self.format,
+            "serviceId": self.service_id,
+            "token": self.token,
+            "host": self.host,
+            "port": self.port,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "control endpoint must be a JSON object".to_owned())?;
+        let format = obj
+            .get("format")
+            .or_else(|| obj.get("protocol"))
+            .and_then(Value::as_str)
+            .filter(|f| *f == FORMAT)
+            .ok_or_else(|| format!("control endpoint format/protocol must be {FORMAT:?}"))?;
+        let service_id = obj
+            .get("serviceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "control endpoint missing non-empty serviceId".to_owned())?;
+        let token = obj
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "control endpoint missing non-empty token".to_owned())?;
+        let host = obj
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|h| *h == "127.0.0.1")
+            .ok_or_else(|| "control endpoint host must be 127.0.0.1".to_owned())?;
+        let port = obj
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "control endpoint requires positive port".to_owned())?;
+        Ok(Self {
+            format: format.to_owned(),
+            service_id: service_id.to_owned(),
+            token: token.to_owned(),
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading control file {}: {err}", path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid control file JSON {}: {err}", path.display()))?;
+        Self::from_json(&parsed)
+    }
+
+    /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
+    /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
+    pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid state file JSON {}: {err}", path.display()))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "state file must be a JSON object".to_owned())?;
+        if obj.get("format").and_then(Value::as_str) != Some("tofu.execution-service/v1") {
+            return Err("state file format must be tofu.execution-service/v1".into());
+        }
+        if obj.get("state").and_then(Value::as_str) != Some("ready") {
+            return Err("execution service state is not ready".into());
+        }
+        let service_id = obj
+            .get("serviceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "state file missing non-empty serviceId".to_owned())?;
+        let cc = obj
+            .get("commandControl")
+            .ok_or_else(|| "state file missing commandControl".to_owned())?;
+        let endpoint = Self::from_json(cc)?;
+        if endpoint.service_id != service_id {
+            return Err("commandControl.serviceId does not match state file serviceId".into());
+        }
+        Ok(endpoint)
+    }
+}
+
+/// Snapshot of the resident control server's health and live workload counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentHealth {
+    pub state: &'static str,
+    pub service_id: String,
+    pub host: String,
+    pub port: u16,
+    pub active_turns: usize,
+    pub active_connections: usize,
+    pub started_at_ms: u64,
+}
+
+impl ResidentHealth {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "state": self.state,
+            "serviceId": self.service_id,
+            "host": self.host,
+            "port": self.port,
+            "activeTurns": self.active_turns,
+            "activeConnections": self.active_connections,
+            "startedAtMs": self.started_at_ms,
+        })
+    }
+}
+
+/// Handoff callback invoked by `command_control_v1` `background` RPC.
+/// Returns `Some(background_command_id)` ONLY after the running command has
+/// actually transferred its child process and pipe readers to background tracking.
+pub type BackgroundHandoffFn = Arc<dyn Fn(Duration) -> Option<String> + Send + Sync>;
+
+struct ForegroundCommandSlot {
+    tool_call_id: String,
+    pid: u32,
+    handoff: BackgroundHandoffFn,
+}
+
+/// Live backgrounded command tracked by the resident execution host.
+pub struct BackgroundCommandHandle {
+    pub owner_user_id: u64,
+    pub command_id: String,
+    pub command: String,
+    pub pid: u32,
+    pub started_at_ms: u64,
+    running: Arc<AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    reaper: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BackgroundCommandHandle {
+    /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
+    /// tracking its liveness until physical exit.
+    pub fn spawn_tracker(
+        owner_user_id: u64,
+        command_id: String,
+        command: String,
+        pid: u32,
+        mut child: Child,
+        stdout_handle: Option<JoinHandle<String>>,
+        stderr_handle: Option<JoinHandle<String>>,
+    ) -> Arc<Self> {
+        let running = Arc::new(AtomicBool::new(true));
+        let exit_code = Arc::new(Mutex::new(None));
+        let run_flag = Arc::clone(&running);
+        let code_slot = Arc::clone(&exit_code);
+        let reaper = thread::spawn(move || {
+            let status = child.wait().ok();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = status.and_then(|s| s.code());
+            run_flag.store(false, Ordering::SeqCst);
+        });
+        Arc::new(Self {
+            owner_user_id,
+            command_id,
+            command,
+            pid,
+            started_at_ms: now_unix_ms(),
+            running,
+            exit_code,
+            reaper: Mutex::new(Some(reaper)),
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn to_activity_json(&self) -> Value {
+        let code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "command_id": self.command_id,
+            "command": self.command,
+            "pid": self.pid,
+            "status": if self.is_running() { "running" } else { "exited" },
+            "exitCode": code,
+            "startedAtMs": self.started_at_ms,
+        })
+    }
+
+    pub fn terminate_and_join(&self) {
+        if self.is_running() && self.pid > 0 {
+            #[cfg(unix)]
+            // SAFETY: signaling the isolated process group of the backgrounded child.
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGTERM);
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        if let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Registration descriptor for a live Turn executing in this resident process.
+#[derive(Clone)]
+pub struct ActiveTurnRegistration {
+    pub owner_user_id: u64,
+    pub task_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub status: String,
+    pub cancel: CancelToken,
+    pub pid: Option<u32>,
+}
+
+struct ActiveTurnEntry {
+    owner_user_id: u64,
+    task_id: String,
+    conversation_id: String,
+    turn_id: String,
+    attempt_id: String,
+    status: String,
+    cancel: CancelToken,
+    pid: Option<u32>,
+    work_unit: Option<Value>,
+    foreground_command: Option<ForegroundCommandSlot>,
+    started_at_ms: u64,
+    steers: VecDeque<Value>,
+    guidance_answers: VecDeque<String>,
+}
+
+/// RAII guard that automatically unregisters an active Turn when dropped.
+pub struct ActiveTurnGuard {
+    registry: Arc<ActiveTurnRegistry>,
+    task_id: Option<String>,
+}
+
+impl ActiveTurnGuard {
+    pub fn task_id(&self) -> &str {
+        self.task_id.as_deref().unwrap_or("")
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Some(task_id) = self.task_id.take() {
+            self.registry.unregister(&task_id);
+        }
+    }
+}
+
+/// Owner-scoped registry of live Turns and background commands hosted in this
+/// resident process. Holds no capacity cap: every accepted Turn registers freely.
+#[derive(Default)]
+pub struct ActiveTurnRegistry {
+    turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
+}
+
+impl ActiveTurnRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(
+        self: &Arc<Self>,
+        reg: ActiveTurnRegistration,
+    ) -> Result<ActiveTurnGuard, &'static str> {
+        if reg.owner_user_id == 0 || reg.task_id.is_empty() {
+            return Err(
+                "active turn registration requires positive owner_user_id and non-empty task_id",
+            );
+        }
+        let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(&reg.task_id) {
+            return Err("task_id is already registered as an active turn");
+        }
+        let task_id = reg.task_id.clone();
+        guard.insert(
+            task_id.clone(),
+            ActiveTurnEntry {
+                owner_user_id: reg.owner_user_id,
+                task_id: reg.task_id,
+                conversation_id: reg.conversation_id,
+                turn_id: reg.turn_id,
+                attempt_id: reg.attempt_id,
+                status: reg.status,
+                cancel: reg.cancel,
+                pid: reg.pid,
+                work_unit: None,
+                foreground_command: None,
+                started_at_ms: now_unix_ms(),
+                steers: VecDeque::new(),
+                guidance_answers: VecDeque::new(),
+            },
+        );
+        Ok(ActiveTurnGuard {
+            registry: Arc::clone(self),
+            task_id: Some(task_id),
+        })
+    }
+
+    pub fn unregister(&self, task_id: &str) -> bool {
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id)
+            .is_some()
+    }
+
+    pub fn set_status(&self, task_id: &str, status: &str) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.status = status.to_owned();
+        }
+    }
+
+    pub fn set_pid(&self, task_id: &str, pid: Option<u32>) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.pid = pid;
+        }
+    }
+
+    pub fn set_work_unit(&self, task_id: &str, work_unit: Option<Value>) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.work_unit = work_unit;
+        }
+    }
+
+    pub fn register_foreground_command(
+        &self,
+        task_id: &str,
+        tool_call_id: &str,
+        pid: u32,
+        handoff: BackgroundHandoffFn,
+    ) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.pid = Some(pid);
+            entry.foreground_command = Some(ForegroundCommandSlot {
+                tool_call_id: tool_call_id.to_owned(),
+                pid,
+                handoff,
+            });
+        }
+    }
+
+    pub fn clear_foreground_command(&self, task_id: &str) {
+        if let Some(entry) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            entry.foreground_command = None;
+        }
+    }
+
+    pub fn register_background_command(&self, handle: Arc<BackgroundCommandHandle>) {
+        let mut bg = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        bg.retain(|_, existing| existing.is_running());
+        bg.insert(handle.command_id.clone(), handle);
+    }
+
+    /// List running background commands strictly belonging to `owner_user_id`.
+    pub fn list_background_commands_owned(&self, owner_user_id: u64) -> Vec<Value> {
+        let bg = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = bg
+            .values()
+            .filter(|cmd| cmd.owner_user_id == owner_user_id && cmd.is_running())
+            .map(|cmd| cmd.to_activity_json())
+            .collect();
+        rows.sort_by(|a, b| a["command_id"].as_str().cmp(&b["command_id"].as_str()));
+        rows
+    }
+
+    /// Reap all tracked background commands during host shutdown.
+    pub fn shutdown_background_commands(&self) {
+        let handles: Vec<Arc<BackgroundCommandHandle>> = {
+            let mut bg = self
+                .background_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            bg.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            handle.terminate_and_join();
+        }
+    }
+
+    /// Owner-scoped `background` handoff: transfers an active foreground
+    /// command to background tracking ONLY when the running command worker
+    /// confirms transfer within `deadline_unix_ms`.
+    pub fn background_owned(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        tool_call_id: &str,
+        deadline_unix_ms: u64,
+    ) -> Option<Value> {
+        let handoff: Result<BackgroundHandoffFn, &'static str> = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get(task_id)
+                .filter(|e| e.owner_user_id == owner_user_id)?;
+            if entry.status != "running" || entry.cancel.is_cancelled() {
+                Err("task_not_running")
+            } else {
+                match &entry.foreground_command {
+                    Some(slot) if slot.tool_call_id == tool_call_id && slot.pid > 0 => {
+                        Ok(Arc::clone(&slot.handoff))
+                    }
+                    _ => Err("no_active_command"),
+                }
+            }
+        };
+        match handoff {
+            Err(reason) => Some(json!({
+                "backgrounded": false,
+                "reason": reason,
+            })),
+            Ok(cb) => {
+                let remaining_ms = deadline_unix_ms
+                    .saturating_sub(now_unix_ms())
+                    .clamp(50, ACKNOWLEDGEMENT_MS);
+                match cb(Duration::from_millis(remaining_ms)) {
+                    Some(bg_id) => Some(json!({
+                        "backgrounded": true,
+                        "commandId": bg_id,
+                    })),
+                    None => Some(json!({
+                        "backgrounded": false,
+                        "reason": "handoff_timeout",
+                    })),
+                }
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// List live Turns belonging strictly to `owner_user_id`.
+    pub fn list_owned(&self, owner_user_id: u64) -> Vec<Value> {
+        let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = guard
+            .values()
+            .filter(|entry| entry.owner_user_id == owner_user_id)
+            .map(Self::project_task_view)
+            .collect();
+        rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        rows
+    }
+
+    fn project_task_view(entry: &ActiveTurnEntry) -> Value {
+        json!({
+            "id": entry.task_id,
+            "conversationId": entry.conversation_id,
+            "turnId": entry.turn_id,
+            "attemptId": entry.attempt_id,
+            "status": entry.status,
+            "aborted": entry.cancel.is_cancelled(),
+            "abortReason": entry.cancel.reason(),
+            "pendingSteers": entry.steers.len(),
+            "startedAtMs": entry.started_at_ms,
+        })
+    }
+
+    /// Owner-scoped `task_view` (`{"task": ..., "workUnit": ...}` or `None`).
+    pub fn task_view_owned(&self, owner_user_id: u64, task_id: &str) -> Option<Value> {
+        let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get(task_id)
+            .filter(|e| e.owner_user_id == owner_user_id)?;
+        Some(json!({
+            "task": Self::project_task_view(entry),
+            "workUnit": entry.work_unit.clone().unwrap_or(Value::Null),
+        }))
+    }
+
+    /// Owner-scoped `task_abort`: triggers `CancelToken::cancel` and returns
+    /// `{"aborting": true, "status": <observed status>}` (or `None` if absent/foreign).
+    pub fn abort_owned(&self, owner_user_id: u64, task_id: &str, reason: &str) -> Option<Value> {
+        let (cancel, status) = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get(task_id)
+                .filter(|e| e.owner_user_id == owner_user_id)?;
+            (entry.cancel.clone(), entry.status.clone())
+        };
+        cancel.cancel(reason);
+        Some(json!({
+            "aborting": true,
+            "status": status,
+        }))
+    }
+
+    /// Owner-scoped `interrupt`: triggers `CancelToken::cancel` and reports
+    /// `{"interrupted": true, "pid": pid}` only when a positive PID exists, or
+    /// `{"interrupted": false, "reason": ...}` without `pid` otherwise.
+    pub fn interrupt_owned(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        reason: &str,
+    ) -> Option<Value> {
+        let (cancel, pid) = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get(task_id)
+                .filter(|e| e.owner_user_id == owner_user_id)?;
+            (entry.cancel.clone(), entry.pid)
+        };
+        cancel.cancel(reason);
+        match pid.filter(|&p| p > 0) {
+            Some(live_pid) => Some(json!({
+                "interrupted": true,
+                "pid": live_pid,
+            })),
+            None => Some(json!({
+                "interrupted": false,
+                "reason": "no_live_command_process",
+            })),
+        }
+    }
+
+    /// Owner-scoped steer enqueue into a live Turn's FIFO queue.
+    pub fn enqueue_steer(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        steer: Value,
+    ) -> Result<usize, &'static str> {
+        let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get_mut(task_id)
+            .filter(|e| e.owner_user_id == owner_user_id)
+            .ok_or("active turn not found for authenticated owner")?;
+        entry.steers.push_back(steer);
+        Ok(entry.steers.len())
+    }
+
+    /// Drain pending steers in FIFO order for consumption at the Turn's next boundary.
+    pub fn drain_steers(&self, task_id: &str) -> Vec<Value> {
+        let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(task_id) {
+            Some(entry) => entry.steers.drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Owner-scoped `guidance_answer`: delivers a validated response text to the
+    /// active Turn and returns `{"resolved": true}` (or `None` if absent/foreign).
+    pub fn resolve_guidance_owned(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        response: &str,
+    ) -> Option<Value> {
+        let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get_mut(task_id)
+            .filter(|e| e.owner_user_id == owner_user_id)?;
+        entry.guidance_answers.push_back(response.to_owned());
+        Some(json!({"resolved": true}))
+    }
+
+    /// Drain resolved guidance answers in FIFO order for `task_id`.
+    pub fn drain_guidance_answers(&self, task_id: &str) -> Vec<String> {
+        let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(task_id) {
+            Some(entry) => entry.guidance_answers.drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Cancel a single active Turn by `task_id` (used for storage-propagated
+    /// durable cancellation signals). Drops the registry lock before invoking
+    /// `CancelToken::cancel` hooks.
+    pub fn cancel_task(&self, task_id: &str, reason: &str) -> bool {
+        let token = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(task_id).map(|entry| entry.cancel.clone())
+        };
+        token.is_some_and(|cancel| cancel.cancel(reason))
+    }
+
+    /// Cancel every currently registered active Turn with `reason` (used on
+    /// graceful `SIGTERM`/`SIGINT` drain). Drops the registry lock before
+    /// invoking `CancelToken::cancel` hooks.
+    pub fn cancel_all(&self, reason: &str) -> usize {
+        let tokens: Vec<CancelToken> = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().map(|entry| entry.cancel.clone()).collect()
+        };
+        let mut newly_cancelled = 0usize;
+        for token in tokens {
+            if token.cancel(reason) {
+                newly_cancelled += 1;
+            }
+        }
+        newly_cancelled
+    }
+}
+
+// ── Owner-scoped Swarm / Subagent session registry ───────────────────────────
+
+/// Registration descriptor for one subagent inside a live swarm session.
+#[derive(Clone)]
+pub struct SwarmAgentState {
+    pub agent_id: String,
+    pub role: String,
+    pub status: String,
+    pub cancel: CancelToken,
+}
+
+/// Registration descriptor for one live swarm session hosted in this process.
+#[derive(Clone)]
+pub struct SwarmSessionState {
+    pub owner_user_id: u64,
+    pub swarm_id: String,
+    pub swarm_run_id: String,
+    pub task_aliases: Vec<String>,
+    pub active: bool,
+    pub terminated: bool,
+    pub awaiting_continue: bool,
+    pub cancel: CancelToken,
+    pub agents: Vec<SwarmAgentState>,
+}
+
+/// Owner-scoped registry of live swarm sessions for `swarm_status`,
+/// `swarm_abort`, `swarm_agent_stop`, and `background_activity`.
+#[derive(Default)]
+pub struct SwarmSessionRegistry {
+    sessions: Mutex<HashMap<String, SwarmSessionState>>,
+}
+
+impl SwarmSessionRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(&self, session: SwarmSessionState) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.swarm_id.clone(), session);
+    }
+
+    pub fn unregister(&self, swarm_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(swarm_id)
+            .is_some()
+    }
+
+    fn find_owned_mut<'a>(
+        map: &'a mut HashMap<String, SwarmSessionState>,
+        owner_user_id: u64,
+        key: &str,
+    ) -> Option<&'a mut SwarmSessionState> {
+        map.values_mut().find(|s| {
+            s.owner_user_id == owner_user_id
+                && (s.swarm_id == key
+                    || s.swarm_run_id == key
+                    || s.task_aliases.iter().any(|alias| alias == key))
+        })
+    }
+
+    fn project_status(session: &SwarmSessionState) -> Value {
+        let agents: Vec<Value> = session
+            .agents
+            .iter()
+            .map(|a| {
+                json!({
+                    "agent_id": a.agent_id,
+                    "role": a.role,
+                    "status": a.status,
+                    "aborted": a.cancel.is_cancelled(),
+                })
+            })
+            .collect();
+        json!({
+            "active": session.active && !session.terminated,
+            "known": true,
+            "terminated": session.terminated,
+            "awaitingContinue": session.awaiting_continue,
+            "swarm_id": session.swarm_id,
+            "swarm_run_id": session.swarm_run_id,
+            "agents": agents,
+        })
+    }
+
+    pub fn status_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+        Some(Self::project_status(session))
+    }
+
+    pub fn abort_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
+        let tokens: Vec<CancelToken> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+            session.active = false;
+            session.terminated = true;
+            let mut list = vec![session.cancel.clone()];
+            for agent in &mut session.agents {
+                if agent.status == "running" || agent.status == "queued" {
+                    agent.status = "stopped".to_owned();
+                }
+                list.push(agent.cancel.clone());
+            }
+            list
+        };
+        for token in tokens {
+            token.cancel("swarm_abort");
+        }
+        Some(json!({"aborted": true}))
+    }
+
+    pub fn stop_agent_owned(
+        &self,
+        owner_user_id: u64,
+        swarm_key: &str,
+        agent_id: &str,
+    ) -> Option<Value> {
+        let action: Result<CancelToken, String> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = Self::find_owned_mut(&mut map, owner_user_id, swarm_key)?;
+            let agent = session.agents.iter_mut().find(|a| a.agent_id == agent_id)?;
+            if agent.status == "running" || agent.status == "queued" {
+                agent.status = "stopped".to_owned();
+                Ok(agent.cancel.clone())
+            } else {
+                Err(agent.status.clone())
+            }
+        };
+        match action {
+            Ok(cancel) => {
+                cancel.cancel("swarm_agent_stop");
+                Some(json!({"stopped": true, "status": "stopped"}))
+            }
+            Err(status) => Some(json!({
+                "stopped": false,
+                "reason": "not_running",
+                "status": status,
+            })),
+        }
+    }
+
+    pub fn list_active_owned(&self, owner_user_id: u64) -> Vec<Value> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = map
+            .values()
+            .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
+            .map(Self::project_status)
+            .collect();
+        rows.sort_by(|a, b| a["swarm_id"].as_str().cmp(&b["swarm_id"].as_str()));
+        rows
+    }
+
+    pub fn cancel_all(&self, reason: &str) {
+        let tokens: Vec<CancelToken> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for session in map.values_mut() {
+                session.active = false;
+                session.terminated = true;
+                out.push(session.cancel.clone());
+                for agent in &mut session.agents {
+                    out.push(agent.cancel.clone());
+                }
+            }
+            out
+        };
+        for token in tokens {
+            token.cancel(reason);
+        }
+    }
+}
+
+// ── Owner-scoped Pending Human-Gate Registry ─────────────────────────────────
+
+struct HumanGateSlot {
+    owner_user_id: u64,
+    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+}
+
+/// Owner-scoped registry of pending human guidance gates that block a Turn
+/// until resolved via `command_control_v1` `guidance_answer`.
+#[derive(Default)]
+pub struct PendingHumanGateRegistry {
+    gates: Mutex<HashMap<String, HumanGateSlot>>,
+}
+
+impl PendingHumanGateRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Open a pending gate for `(owner_user_id, guidance_id)` and return a waiter handle.
+    pub fn open_gate(&self, owner_user_id: u64, guidance_id: impl Into<String>) -> HumanGateWaiter {
+        let guidance_id = guidance_id.into();
+        let answer = Arc::new((Mutex::new(None), Condvar::new()));
+        self.gates.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            guidance_id.clone(),
+            HumanGateSlot {
+                owner_user_id,
+                answer: Arc::clone(&answer),
+            },
+        );
+        HumanGateWaiter {
+            guidance_id,
+            answer,
+        }
+    }
+
+    /// Resolve a pending gate belonging to `owner_user_id`.
+    /// Returns `Some({"resolved": true})` if found and woken, `None` if absent/foreign.
+    pub fn resolve_owned(
+        &self,
+        owner_user_id: u64,
+        guidance_id: &str,
+        response: &str,
+    ) -> Option<Value> {
+        let answer = {
+            let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = gates
+                .get(guidance_id)
+                .is_some_and(|slot| slot.owner_user_id == owner_user_id);
+            if !owned {
+                return None;
+            }
+            gates.remove(guidance_id)?.answer
+        };
+        let (lock, cv) = &*answer;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(response.to_owned());
+        cv.notify_all();
+        Some(json!({"resolved": true}))
+    }
+}
+
+pub struct HumanGateWaiter {
+    pub guidance_id: String,
+    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+}
+
+impl HumanGateWaiter {
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<String> {
+        let (lock, cv) = &*self.answer;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ans) = *guard {
+            return Some(ans.clone());
+        }
+        let (guard, _) = cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+}
+
+// ── Live `tofu_storage_rpc_seconds` histogram observer ───────────────────────
+
+/// Exact bucket boundaries from `lib/observability.py::_STORAGE_BUCKETS`.
+pub const STORAGE_RPC_BUCKETS: [f64; 13] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
+
+#[derive(Default)]
+struct HistogramSeries {
+    bucket_counts: [u64; 13],
+    sum: f64,
+    count: u64,
+}
+
+/// Implements `tofu_storage_client::StorageObserver` and exports exact
+/// `command_control_v1` `storage_rpc_metrics` cumulative histogram rows.
+#[derive(Default)]
+pub struct StorageRpcMetricsObserver {
+    series: Mutex<BTreeMap<(String, String, String), HistogramSeries>>,
+}
+
+impl StorageRpcMetricsObserver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn snapshot(&self) -> Vec<Value> {
+        let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|((kind, operation, outcome), stats)| {
+                let mut cumulative = Vec::with_capacity(STORAGE_RPC_BUCKETS.len());
+                let mut acc = 0u64;
+                for c in stats.bucket_counts {
+                    acc += c;
+                    cumulative.push(acc);
+                }
+                let mut labels = Map::new();
+                labels.insert("kind".into(), json!(kind));
+                labels.insert("operation".into(), json!(operation));
+                labels.insert("outcome".into(), json!(outcome));
+                if outcome == "error" {
+                    labels.insert("code".into(), json!("database_internal"));
+                }
+                json!({
+                    "labels": Value::Object(labels),
+                    "buckets": STORAGE_RPC_BUCKETS,
+                    "counts": cumulative,
+                    "sum": stats.sum,
+                    "count": stats.count,
+                })
+            })
+            .collect()
+    }
+}
+
+impl StorageObserver for StorageRpcMetricsObserver {
+    fn rpc(&self, kind: &str, operation: &str, elapsed: Duration, outcome: &str, _attempts: u32) {
+        let seconds = elapsed.as_secs_f64();
+        let norm_outcome = match outcome {
+            "success" | "error" | "cancelled" => outcome,
+            _ => "error",
+        };
+        let key = (
+            kind.to_owned(),
+            operation.to_owned(),
+            norm_outcome.to_owned(),
+        );
+        let mut map = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_default();
+        entry.sum += seconds;
+        entry.count += 1;
+        for (idx, &bound) in STORAGE_RPC_BUCKETS.iter().enumerate() {
+            if seconds <= bound {
+                entry.bucket_counts[idx] += 1;
+                break;
+            }
+        }
+    }
+}
+
+/// Authenticated, contract-validated `command_control_v1` request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlRequest {
+    pub request_id: String,
+    pub owner_id: u64,
+    pub method: String,
+    pub task_id: String,
+    pub params: Map<String, Value>,
+    pub deadline_unix_ms: u64,
+}
+
+/// Control execution port injected into [`CommandControlServer`].
+pub trait ControlHandler: Send + Sync + 'static {
+    fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String>;
+}
+
+/// Optional source pin metadata for `retained_source_fingerprint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedSourceFingerprint {
+    pub source_sha256: String,
+    pub source_files: u64,
+}
+
+pub type McpReconcileCallback = Arc<dyn Fn(u64, String, String) + Send + Sync>;
+pub type ManualDetectCallback =
+    Arc<dyn Fn(u64, &str, &str, &str, &str, &str) -> (Option<bool>, String) + Send + Sync>;
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+pub type ShutdownCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ChannelWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct OwnerChannelEntry {
+    channel: String,
+    wake: ChannelWakeCallback,
+}
+
+/// Full resident control handler wired to [`ActiveTurnRegistry`],
+/// [`SwarmSessionRegistry`], [`PendingHumanGateRegistry`],
+/// [`StorageRpcMetricsObserver`], and optional [`StorageV2Client`] / host hooks.
+pub struct ResidentControlHandler {
+    pub registry: Arc<ActiveTurnRegistry>,
+    pub swarms: Arc<SwarmSessionRegistry>,
+    pub human_gates: Arc<PendingHumanGateRegistry>,
+    pub storage_metrics: Arc<StorageRpcMetricsObserver>,
+    pub source_fingerprint: Option<RetainedSourceFingerprint>,
+    pub hosted_channels: Mutex<Vec<String>>,
+    owner_channels: Mutex<HashMap<u64, Vec<OwnerChannelEntry>>>,
+    device_policy_cache: Mutex<HashMap<u64, Value>>,
+    pub device_policy_invalidations: AtomicUsize,
+    mcp_reconcile_log: Mutex<Vec<(u64, String, String)>>,
+    mcp_reconcile_hook: Mutex<Option<McpReconcileCallback>>,
+    manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
+    storage_client: OnceLock<Arc<StorageV2Client>>,
+    wake_hook: OnceLock<WakeCallback>,
+    shutdown_hook: OnceLock<ShutdownCallback>,
+    endpoint: OnceLock<ControlEndpoint>,
+    started_at_ms: u64,
+    steer_seq: AtomicU64,
+}
+
+impl ResidentControlHandler {
+    pub fn new(registry: Arc<ActiveTurnRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            swarms: SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            storage_metrics: StorageRpcMetricsObserver::new(),
+            source_fingerprint: None,
+            hosted_channels: Mutex::new(Vec::new()),
+            owner_channels: Mutex::new(HashMap::new()),
+            device_policy_cache: Mutex::new(HashMap::new()),
+            device_policy_invalidations: AtomicUsize::new(0),
+            mcp_reconcile_log: Mutex::new(Vec::new()),
+            mcp_reconcile_hook: Mutex::new(None),
+            manual_detect_hook: Mutex::new(None),
+            storage_client: OnceLock::new(),
+            wake_hook: OnceLock::new(),
+            shutdown_hook: OnceLock::new(),
+            endpoint: OnceLock::new(),
+            started_at_ms: now_unix_ms(),
+            steer_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn with_source_fingerprint(
+        registry: Arc<ActiveTurnRegistry>,
+        fingerprint: RetainedSourceFingerprint,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            swarms: SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            storage_metrics: StorageRpcMetricsObserver::new(),
+            source_fingerprint: Some(fingerprint),
+            hosted_channels: Mutex::new(Vec::new()),
+            owner_channels: Mutex::new(HashMap::new()),
+            device_policy_cache: Mutex::new(HashMap::new()),
+            device_policy_invalidations: AtomicUsize::new(0),
+            mcp_reconcile_log: Mutex::new(Vec::new()),
+            mcp_reconcile_hook: Mutex::new(None),
+            manual_detect_hook: Mutex::new(None),
+            storage_client: OnceLock::new(),
+            wake_hook: OnceLock::new(),
+            shutdown_hook: OnceLock::new(),
+            endpoint: OnceLock::new(),
+            started_at_ms: now_unix_ms(),
+            steer_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Bind the listening loopback endpoint after `CommandControlServer::start`
+    /// so `health` RPCs report exact `serviceId`, `host`, and `port`.
+    pub fn bind_endpoint(&self, endpoint: ControlEndpoint) {
+        let _ = self.endpoint.set(endpoint);
+    }
+
+    /// Bind the authoritative `StorageV2Client` for storage-backed RPCs (`wake`,
+    /// `manual_detect`, metrics observer).
+    pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
+        client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
+        let _ = self.storage_client.set(client);
+    }
+
+    /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.
+    pub fn bind_wake_hook(&self, hook: WakeCallback) {
+        let _ = self.wake_hook.set(hook);
+    }
+
+    /// Bind a shutdown callback invoked by the resident `shutdown` RPC to trigger clean drain.
+    pub fn bind_shutdown_hook(&self, hook: ShutdownCallback) {
+        let _ = self.shutdown_hook.set(hook);
+    }
+
+    /// Bind an async MCP reconciliation worker callback (invoked on a fresh
+    /// thread so `mcp_reconcile` acknowledges queueing immediately).
+    pub fn set_mcp_reconcile_hook(&self, hook: McpReconcileCallback) {
+        *self
+            .mcp_reconcile_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Bind a primary scheduler `manual_detect` callback.
+    pub fn set_manual_detect_hook(&self, hook: ManualDetectCallback) {
+        *self
+            .manual_detect_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a live owner-scoped channel executor for `channel_outbox_state` / `channel_outbox_wake`.
+    pub fn register_channel_executor(
+        &self,
+        owner_user_id: u64,
+        channel: impl Into<String>,
+        wake: ChannelWakeCallback,
+    ) {
+        self.owner_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(owner_user_id)
+            .or_default()
+            .push(OwnerChannelEntry {
+                channel: channel.into(),
+                wake,
+            });
+    }
+
+    /// Populate per-owner cached device policy (evicted synchronously by `device_policy_reconcile`).
+    pub fn cache_device_policy(&self, owner_user_id: u64, policy: Value) {
+        self.device_policy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(owner_user_id, policy);
+    }
+
+    pub fn cached_device_policy(&self, owner_user_id: u64) -> Option<Value> {
+        self.device_policy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&owner_user_id)
+            .cloned()
+    }
+
+    pub fn recorded_mcp_reconciles(&self) -> Vec<(u64, String, String)> {
+        self.mcp_reconcile_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl ControlHandler for ResidentControlHandler {
+    fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String> {
+        match request.method.as_str() {
+            "health" => {
+                let (service_id, host, port) = match self.endpoint.get() {
+                    Some(ep) => (ep.service_id.as_str(), ep.host.as_str(), ep.port),
+                    None => ("", "127.0.0.1", 0),
+                };
+                Ok(json!({
+                    "state": if closing { "closing" } else { "ready" },
+                    "serviceId": service_id,
+                    "host": host,
+                    "port": port,
+                    "pid": std::process::id(),
+                    "activeTurns": self.registry.active_count(),
+                    "startedAtMs": self.started_at_ms,
+                    "implementation": "rust",
+                }))
+            }
+            "active_turns" => Ok(json!({
+                "turns": self.registry.list_owned(request.owner_id),
+            })),
+            "wake" => {
+                let mut dispatched_attempt_id = Value::Null;
+                if let Some(attempt_id) = request
+                    .params
+                    .get("attemptId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(client) = self.storage_client.get() else {
+                        return Err("control_unavailable".to_owned());
+                    };
+                    if client.owner_id() != request.owner_id {
+                        return Err("control_refused".to_owned());
+                    }
+                    let cmd_id = format!("ctrl-wake:{}:{attempt_id}", request.request_id);
+                    dispatch_attempt_worker(
+                        client,
+                        request.owner_id,
+                        attempt_id,
+                        now_unix_ms(),
+                        &cmd_id,
+                    )
+                    .map_err(|_| "control_failed".to_owned())?;
+                    dispatched_attempt_id = json!(attempt_id);
+                }
+                if let Some(hook) = self.wake_hook.get() {
+                    hook();
+                }
+                Ok(json!({
+                    "woken": true,
+                    "dispatchedAttemptId": dispatched_attempt_id,
+                }))
+            }
+            "shutdown" => {
+                let reason = request
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("control_shutdown");
+                let active = self.registry.active_count();
+                if let Some(hook) = self.shutdown_hook.get() {
+                    hook(reason);
+                } else {
+                    self.registry.cancel_all(reason);
+                    self.swarms.cancel_all(reason);
+                }
+                Ok(json!({
+                    "draining": true,
+                    "activeTurns": active,
+                }))
+            }
+            "abort" => {
+                let reason = request
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user_abort");
+                Ok(self
+                    .registry
+                    .abort_owned(request.owner_id, &request.task_id, reason)
+                    .unwrap_or(Value::Null))
+            }
+            "steer" => {
+                let text = request
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                let command_id = request
+                    .params
+                    .get("commandId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "ctrl-{}-{}",
+                            std::process::id(),
+                            self.steer_seq.fetch_add(1, Ordering::Relaxed)
+                        )
+                    });
+                let block_id = format!("{STEER_BLOCK_PREFIX}{command_id}");
+                let record = json!({
+                    "blockId": block_id,
+                    "commandId": command_id,
+                    "count": 1,
+                    "previews": [{"text": py_prefix(text, INJECTION_PREVIEW_CHARS)}],
+                    "author": {"actor": "human", "text": text},
+                    "deliveryState": "pending",
+                });
+                match self
+                    .registry
+                    .enqueue_steer(request.owner_id, &request.task_id, record)
+                {
+                    Ok(pending) => Ok(json!({
+                        "steered": true,
+                        "pending": pending,
+                        "blockId": block_id,
+                        "commandId": command_id,
+                    })),
+                    Err(_) => Ok(Value::Null),
+                }
+            }
+            "task_view" => Ok(self
+                .registry
+                .task_view_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
+            "task_abort" => Ok(self
+                .registry
+                .abort_owned(request.owner_id, &request.task_id, "user_abort")
+                .unwrap_or(Value::Null)),
+            "interrupt" => Ok(self
+                .registry
+                .interrupt_owned(request.owner_id, &request.task_id, "user_abort")
+                .unwrap_or(Value::Null)),
+            "background" => {
+                let tool_call_id = request
+                    .params
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                Ok(self
+                    .registry
+                    .background_owned(
+                        request.owner_id,
+                        &request.task_id,
+                        tool_call_id,
+                        request.deadline_unix_ms,
+                    )
+                    .unwrap_or(Value::Null))
+            }
+            "swarm_abort" => Ok(self
+                .swarms
+                .abort_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
+            "swarm_agent_stop" => {
+                let agent_id = request
+                    .params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                Ok(self
+                    .swarms
+                    .stop_agent_owned(request.owner_id, &request.task_id, agent_id)
+                    .unwrap_or(Value::Null))
+            }
+            "swarm_status" => Ok(self
+                .swarms
+                .status_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
+            "guidance_answer" => {
+                let response = request
+                    .params
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(res) =
+                    self.human_gates
+                        .resolve_owned(request.owner_id, &request.task_id, response)
+                {
+                    return Ok(res);
+                }
+                Ok(self
+                    .registry
+                    .resolve_guidance_owned(request.owner_id, &request.task_id, response)
+                    .unwrap_or(Value::Null))
+            }
+            "background_activity" => Ok(json!({
+                "swarms": self.swarms.list_active_owned(request.owner_id),
+                "backgroundCommands": self.registry.list_background_commands_owned(request.owner_id),
+            })),
+            "storage_rpc_metrics" => Ok(json!({
+                "histograms": self.storage_metrics.snapshot(),
+            })),
+            "mcp_reconcile" => {
+                if closing {
+                    return Ok(json!({"scheduled": false}));
+                }
+                let server = request
+                    .params
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let action = request
+                    .params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.mcp_reconcile_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((request.owner_id, server.clone(), action.clone()));
+                let hook = self
+                    .mcp_reconcile_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = hook {
+                    let owner = request.owner_id;
+                    thread::spawn(move || cb(owner, server, action));
+                }
+                Ok(json!({
+                    "scheduled": true,
+                }))
+            }
+            "device_policy_reconcile" => {
+                self.device_policy_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request.owner_id);
+                self.device_policy_invalidations
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "applied": true,
+                }))
+            }
+            "channel_outbox_wake" => {
+                let wakes: Vec<ChannelWakeCallback> = {
+                    let map = self
+                        .owner_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(&request.owner_id)
+                        .map(|list| list.iter().map(|e| Arc::clone(&e.wake)).collect())
+                        .unwrap_or_default()
+                };
+                if !wakes.is_empty() {
+                    for wake in wakes {
+                        wake();
+                    }
+                    return Ok(json!({"woken": true}));
+                }
+                let has_channels = !self
+                    .hosted_channels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                Ok(json!({"woken": has_channels}))
+            }
+            "channel_outbox_state" => {
+                let mut channels: Vec<String> = {
+                    let map = self
+                        .owner_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(&request.owner_id)
+                        .map(|list| list.iter().map(|e| e.channel.clone()).collect())
+                        .unwrap_or_default()
+                };
+                channels.extend(
+                    self.hosted_channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned(),
+                );
+                channels.sort();
+                channels.dedup();
+                Ok(json!({"channels": channels}))
+            }
+            "retained_source_fingerprint" => match &self.source_fingerprint {
+                Some(pin) => Ok(json!({
+                    "sourceSha256": pin.source_sha256,
+                    "sourceFiles": pin.source_files,
+                })),
+                None => Err("control_unavailable".into()),
+            },
+            "manual_detect" => {
+                let conv_id = request.params["conversation_id"].as_str().unwrap_or("");
+                let turn_id = request.params["turn_id"].as_str().unwrap_or("");
+                let attempt_id = request.params["attempt_id"].as_str().unwrap_or("");
+                let schedule_id = request.params["schedule_id"].as_str().unwrap_or("");
+                let hook = self
+                    .manual_detect_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = hook {
+                    let (success, result) = cb(
+                        request.owner_id,
+                        &request.task_id,
+                        conv_id,
+                        turn_id,
+                        attempt_id,
+                        schedule_id,
+                    );
+                    let bounded = py_prefix(&result, MANUAL_DETECT_RESULT_MAX);
+                    return Ok(json!({
+                        "success": success,
+                        "result": bounded,
+                    }));
+                }
+                if let Some(client) = self.storage_client.get() {
+                    if client.owner_id() != request.owner_id {
+                        return Ok(json!({
+                            "success": Value::Null,
+                            "result": "manual_detect refused: owner mismatch",
+                        }));
+                    }
+                    match read_attempt(client, request.owner_id, attempt_id, false) {
+                        Ok(att)
+                            if att.get("conversationId").and_then(Value::as_str)
+                                == Some(conv_id)
+                                && att.get("turnId").and_then(Value::as_str) == Some(turn_id) =>
+                        {
+                            return Ok(json!({
+                                "success": Value::Null,
+                                "result": format!(
+                                    "manual_detect validated attempt {attempt_id} for schedule {schedule_id}; scheduler runner not attached"
+                                ),
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({
+                                "success": Value::Null,
+                                "result": "manual_detect refused: attempt identity does not match",
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "success": Value::Null,
+                    "result": "manual_detect requires primary scheduler binding",
+                }))
+            }
+            _ => Err("control_refused".into()),
+        }
+    }
+}
+
+fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> bool {
+    match method {
+        "manual_detect" => {
+            task_id.chars().count() <= MANUAL_DETECT_TASK_ID_MAX
+                && params.len() == MANUAL_DETECT_FIELDS.len()
+                && MANUAL_DETECT_FIELDS.iter().all(|key| {
+                    params.get(*key).and_then(Value::as_str).is_some_and(|v| {
+                        !v.is_empty() && v.chars().count() <= MANUAL_DETECT_PARAM_ID_MAX
+                    })
+                })
+        }
+        "background" => {
+            params.len() == 2
+                && params
+                    .get("round_num")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|r| r >= 1)
+                && params
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+        }
+        "swarm_agent_stop" => {
+            params.len() == 1
+                && params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+        }
+        "guidance_answer" => {
+            params.len() == 1
+                && params
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| {
+                        !r.trim().is_empty() && r.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
+                    })
+        }
+        "mcp_reconcile" => {
+            params.len() == 2
+                && params
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| matches!(a, "connect" | "disconnect" | "tools"))
+        }
+        "abort" | "shutdown" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.is_empty() && r.chars().count() <= 128))
+        }
+        "wake" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params
+                        .get("attemptId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty() && id.chars().count() <= 128))
+        }
+        "steer" => {
+            params
+                .keys()
+                .all(|key| matches!(key.as_str(), "text" | "commandId"))
+                && params.get("text").and_then(Value::as_str).is_some_and(|t| {
+                    !t.trim().is_empty() && t.chars().count() <= MAX_STEER_TEXT_CHARS
+                })
+                && params.get("commandId").is_none_or(|v| {
+                    v.as_str()
+                        .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
+                })
+        }
+        _ => params.is_empty(),
+    }
+}
+
+/// Strictly validate a parsed JSON frame against `contracts/command_control_v1.json`
+/// plus the resident `tofu-engine serve` control extensions (`health`, `active_turns`,
+/// `steer`, `abort`).
+pub fn validate_request(
+    raw: &Value,
+    expected_service_id: &str,
+    expected_token: &str,
+) -> Result<ControlRequest, &'static str> {
+    let obj = raw.as_object().ok_or("control_refused")?;
+    if obj.len() != REQUEST_FIELDS.len()
+        || !REQUEST_FIELDS.iter().all(|field| obj.contains_key(*field))
+    {
+        return Err("control_refused");
+    }
+    if obj.get("format").and_then(Value::as_str) != Some(FORMAT) {
+        return Err("control_refused");
+    }
+    let service_id = obj
+        .get("serviceId")
+        .and_then(Value::as_str)
+        .ok_or("control_refused")?;
+    let token = obj
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or("control_refused")?;
+    if service_id != expected_service_id
+        || !constant_time_eq(token.as_bytes(), expected_token.as_bytes())
+    {
+        return Err("control_refused");
+    }
+    let request_id = obj
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or("control_refused")?;
+    let owner_id = obj
+        .get("ownerId")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or("control_refused")?;
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| {
+            METHODS.contains(m)
+                || RESIDENT_OWNER_METHODS.contains(m)
+                || RESIDENT_TASK_METHODS.contains(m)
+        })
+        .ok_or("control_refused")?;
+    let task_id = obj
+        .get("taskId")
+        .and_then(Value::as_str)
+        .ok_or("control_refused")?;
+    let is_owner_method =
+        OWNER_METHODS.contains(&method) || RESIDENT_OWNER_METHODS.contains(&method);
+    if task_id.is_empty() != is_owner_method {
+        return Err("control_refused");
+    }
+    let deadline_unix_ms = obj
+        .get("deadlineUnixMs")
+        .and_then(Value::as_u64)
+        .ok_or("control_refused")?;
+    let params = obj
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or("control_refused")?;
+    if !is_valid_params(method, task_id, params) {
+        return Err("control_refused");
+    }
+    Ok(ControlRequest {
+        request_id: request_id.to_owned(),
+        owner_id,
+        method: method.to_owned(),
+        task_id: task_id.to_owned(),
+        params: params.clone(),
+        deadline_unix_ms,
+    })
+}
+
+fn encode_frame(value: &Value) -> io::Result<Vec<u8>> {
+    let payload =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control frame exceeds u32"))?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn read_frame(stream: &mut TcpStream) -> io::Result<Value> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid control frame length {len}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+struct ServerShared {
+    service_id: String,
+    token: String,
+    closing: AtomicBool,
+    active_connections: AtomicUsize,
+    next_conn_id: AtomicU64,
+    conn_handles: Mutex<HashMap<u64, JoinHandle<()>>>,
+    registry: Option<Arc<ActiveTurnRegistry>>,
+    started_at_ms: u64,
+}
+
+/// Loopback-only `command_control_v1` control server.
+/// Spawns one OS thread per connection (no pool cap) and joins every active
+/// handler before `close()` returns.
+pub struct CommandControlServer {
+    endpoint: ControlEndpoint,
+    shared: Arc<ServerShared>,
+    acceptor: Option<JoinHandle<()>>,
+}
+
+impl CommandControlServer {
+    /// Start a loopback-only control server with a fresh 256-bit random bearer token.
+    pub fn start(
+        service_id: impl Into<String>,
+        handler: Arc<dyn ControlHandler>,
+        registry: Option<Arc<ActiveTurnRegistry>>,
+    ) -> io::Result<Self> {
+        let token = generate_bearer_token()?;
+        Self::start_with_token(service_id, token, handler, registry)
+    }
+
+    /// Start a loopback-only control server with an explicit bearer token.
+    pub fn start_with_token(
+        service_id: impl Into<String>,
+        token: impl Into<String>,
+        handler: Arc<dyn ControlHandler>,
+        registry: Option<Arc<ActiveTurnRegistry>>,
+    ) -> io::Result<Self> {
+        let service_id = service_id.into();
+        let token = token.into();
+        if service_id.is_empty() || token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service_id and bearer token must be non-empty",
+            ));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let local_addr = listener.local_addr()?;
+        debug_assert!(local_addr.ip().is_loopback());
+
+        let endpoint = ControlEndpoint {
+            format: FORMAT.to_owned(),
+            service_id: service_id.clone(),
+            token: token.clone(),
+            host: "127.0.0.1".to_owned(),
+            port: local_addr.port(),
+        };
+        let shared = Arc::new(ServerShared {
+            service_id,
+            token,
+            closing: AtomicBool::new(false),
+            active_connections: AtomicUsize::new(0),
+            next_conn_id: AtomicU64::new(1),
+            conn_handles: Mutex::new(HashMap::new()),
+            registry,
+            started_at_ms: now_unix_ms(),
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        let acceptor = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if accept_shared.closing.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    if accept_shared.closing.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                };
+                if accept_shared.closing.load(Ordering::SeqCst) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    break;
+                }
+                let conn_id = accept_shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                accept_shared
+                    .active_connections
+                    .fetch_add(1, Ordering::SeqCst);
+                let conn_shared = Arc::clone(&accept_shared);
+                let conn_handler = Arc::clone(&handler);
+                // Reap any already-finished connection handles opportunistically
+                // without capping admission.
+                let handle = thread::spawn(move || {
+                    serve_connection(stream, &conn_shared, conn_handler.as_ref());
+                    conn_shared
+                        .active_connections
+                        .fetch_sub(1, Ordering::SeqCst);
+                });
+                let mut handles = accept_shared
+                    .conn_handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let finished_ids: Vec<u64> = handles
+                    .iter()
+                    .filter(|(_, h)| h.is_finished())
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in finished_ids {
+                    if let Some(done) = handles.remove(&id) {
+                        let _ = done.join();
+                    }
+                }
+                handles.insert(conn_id, handle);
+            }
+        });
+
+        Ok(Self {
+            endpoint,
+            shared,
+            acceptor: Some(acceptor),
+        })
+    }
+
+    pub fn endpoint(&self) -> &ControlEndpoint {
+        &self.endpoint
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.shared.active_connections.load(Ordering::SeqCst)
+    }
+
+    pub fn health(&self) -> ResidentHealth {
+        ResidentHealth {
+            state: if self.shared.closing.load(Ordering::SeqCst) {
+                "closing"
+            } else {
+                "ready"
+            },
+            service_id: self.endpoint.service_id.clone(),
+            host: self.endpoint.host.clone(),
+            port: self.endpoint.port,
+            active_turns: self
+                .shared
+                .registry
+                .as_ref()
+                .map_or(0, |reg| reg.active_count()),
+            active_connections: self.active_connections(),
+            started_at_ms: self.shared.started_at_ms,
+        }
+    }
+
+    /// Withdraw admission, wake the accept loop, and join every entered control
+    /// callback thread before returning.
+    pub fn close(mut self) {
+        self.shutdown_and_join();
+    }
+
+    fn shutdown_and_join(&mut self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        // Unblock listener.incoming() cleanly on loopback.
+        let addr: SocketAddr = format!("{}:{}", self.endpoint.host, self.endpoint.port)
+            .parse()
+            .expect("loopback control address parses");
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut map = self
+                .shared
+                .conn_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CommandControlServer {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
+fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn ControlHandler) {
+    let ack_timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
+    let _ = stream.set_read_timeout(Some(ack_timeout));
+    let _ = stream.set_write_timeout(Some(ack_timeout));
+    let _ = stream.set_nodelay(true);
+
+    let mut request_id = String::new();
+    let (result, error): (Value, Option<String>) = match read_frame(&mut stream) {
+        Err(_) => (Value::Null, Some("control_refused".to_owned())),
+        Ok(raw) => {
+            if let Some(id) = raw.get("requestId").and_then(Value::as_str) {
+                request_id = id.to_owned();
+            }
+            match validate_request(&raw, &shared.service_id, &shared.token) {
+                Err(code) => (Value::Null, Some(code.to_owned())),
+                Ok(req) => {
+                    let closing = shared.closing.load(Ordering::SeqCst);
+                    if closing || req.deadline_unix_ms <= now_unix_ms() {
+                        (Value::Null, Some("control_unavailable".to_owned()))
+                    } else {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handler.handle(&req, closing)
+                        })) {
+                            Ok(Ok(value)) => (value, None),
+                            Ok(Err(code))
+                                if matches!(
+                                    code.as_str(),
+                                    "control_refused" | "control_unavailable" | "control_failed"
+                                ) =>
+                            {
+                                (Value::Null, Some(code))
+                            }
+                            Ok(Err(_)) | Err(_) => (Value::Null, Some("control_failed".to_owned())),
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let response = json!({
+        "format": FORMAT,
+        "requestId": request_id,
+        "result": result,
+        "error": error,
+    });
+    if let Ok(encoded) = encode_frame(&response) {
+        let _ = stream.write_all(&encoded);
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlClientError {
+    pub code: String,
+    pub detail: String,
+}
+
+impl fmt::Display for ControlClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for ControlClientError {}
+
+/// One-shot loopback `command_control_v1` client (no automatic replay).
+pub struct CommandControlClient;
+
+impl CommandControlClient {
+    pub fn call(
+        endpoint: &ControlEndpoint,
+        method: &str,
+        task_id: &str,
+        owner_id: u64,
+        params: Value,
+        deadline_unix_ms: Option<u64>,
+    ) -> Result<Value, ControlClientError> {
+        if endpoint.format != FORMAT || endpoint.host != "127.0.0.1" || endpoint.port == 0 {
+            return Err(ControlClientError {
+                code: "control_unavailable".into(),
+                detail: "invalid loopback command_control_v1 endpoint".into(),
+            });
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let request_id = format!(
+            "req-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let deadline = deadline_unix_ms.unwrap_or_else(|| now_unix_ms() + ACKNOWLEDGEMENT_MS);
+        let payload = json!({
+            "format": FORMAT,
+            "serviceId": endpoint.service_id,
+            "token": endpoint.token,
+            "requestId": request_id,
+            "ownerId": owner_id,
+            "method": method,
+            "taskId": task_id,
+            "params": params,
+            "deadlineUnixMs": deadline,
+        });
+        let response = Self::send_raw_json(endpoint, &payload)?;
+        let obj = response.as_object().ok_or_else(|| ControlClientError {
+            code: "control_unavailable".into(),
+            detail: "response is not a JSON object".into(),
+        })?;
+        if obj.len() != RESPONSE_FIELDS.len()
+            || !RESPONSE_FIELDS.iter().all(|k| obj.contains_key(*k))
+            || obj.get("format").and_then(Value::as_str) != Some(FORMAT)
+            || obj.get("requestId").and_then(Value::as_str) != Some(request_id.as_str())
+        {
+            return Err(ControlClientError {
+                code: "control_unavailable".into(),
+                detail: "malformed command_control_v1 response envelope".into(),
+            });
+        }
+        if let Some(error) = obj.get("error").and_then(Value::as_str) {
+            return Err(ControlClientError {
+                code: error.to_owned(),
+                detail: format!("control server returned error {error}"),
+            });
+        }
+        Ok(obj.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn send_raw_json(
+        endpoint: &ControlEndpoint,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        let addr: SocketAddr = format!("{}:{}", endpoint.host, endpoint.port)
+            .parse()
+            .map_err(|err| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("invalid endpoint address: {err}"),
+            })?;
+        if !addr.ip().is_loopback() {
+            return Err(ControlClientError {
+                code: "control_unavailable".into(),
+                detail: "command_control_v1 client connects to loopback only".into(),
+            });
+        }
+        let timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
+        let mut stream =
+            TcpStream::connect_timeout(&addr, timeout).map_err(|err| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("connect failed: {err}"),
+            })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_nodelay(true);
+        let encoded = encode_frame(payload).map_err(|err| ControlClientError {
+            code: "control_failed".into(),
+            detail: format!("encode failed: {err}"),
+        })?;
+        stream
+            .write_all(&encoded)
+            .and_then(|()| stream.flush())
+            .map_err(|err| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("write failed: {err}"),
+            })?;
+        read_frame(&mut stream).map_err(|err| ControlClientError {
+            code: "control_unavailable".into(),
+            detail: format!("read response failed: {err}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn register_turn(
+        registry: &Arc<ActiveTurnRegistry>,
+        owner: u64,
+        task_id: &str,
+        pid: Option<u32>,
+    ) -> (CancelToken, ActiveTurnGuard) {
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: owner,
+                task_id: task_id.into(),
+                conversation_id: "conv-resident".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid,
+            })
+            .unwrap();
+        (cancel, guard)
+    }
+
+    #[test]
+    fn loopback_server_supports_health_registry_abort_interrupt_guidance_and_owner_isolation() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::with_source_fingerprint(
+            Arc::clone(&registry),
+            RetainedSourceFingerprint {
+                source_sha256: "a".repeat(64),
+                source_files: 42,
+            },
+        );
+        let server =
+            CommandControlServer::start("svc-test-1", handler.clone(), Some(Arc::clone(&registry)))
+                .unwrap();
+        assert_eq!(server.endpoint().host, "127.0.0.1");
+        assert!(server.endpoint().port > 0);
+        assert_eq!(server.endpoint().token.len(), 64);
+
+        let (cancel_a, _guard_a) = register_turn(&registry, 7, "task-owner-7", Some(4242));
+        let (cancel_b, _guard_b) = register_turn(&registry, 9, "task-owner-9", None);
+
+        let health = server.health();
+        assert_eq!(health.state, "ready");
+        assert_eq!(health.active_turns, 2);
+        assert_eq!(health.service_id, "svc-test-1");
+
+        // Owner 7 can inspect its own turn; owner 9 sees null.
+        let view = CommandControlClient::call(
+            server.endpoint(),
+            "task_view",
+            "task-owner-7",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(view["task"]["id"], "task-owner-7");
+        assert_eq!(view["task"]["status"], "running");
+        assert_eq!(view["task"]["aborted"], false);
+        assert_eq!(view["workUnit"], Value::Null);
+
+        let foreign_view = CommandControlClient::call(
+            server.endpoint(),
+            "task_view",
+            "task-owner-7",
+            9,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_view, Value::Null);
+
+        // Foreign owner CANNOT abort owner 7's turn.
+        let foreign_abort = CommandControlClient::call(
+            server.endpoint(),
+            "task_abort",
+            "task-owner-7",
+            9,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_abort, Value::Null);
+        assert!(!cancel_a.is_cancelled());
+
+        // Steer enqueue enforces owner isolation and preserves FIFO order.
+        assert!(registry
+            .enqueue_steer(9, "task-owner-7", json!({"blockId": "foreign"}))
+            .is_err());
+        assert_eq!(
+            registry
+                .enqueue_steer(
+                    7,
+                    "task-owner-7",
+                    json!({"blockId": "steer-1", "text": "first"})
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            registry
+                .enqueue_steer(
+                    7,
+                    "task-owner-7",
+                    json!({"blockId": "steer-2", "text": "second"})
+                )
+                .unwrap(),
+            2
+        );
+        let drained = registry.drain_steers("task-owner-7");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0]["blockId"], "steer-1");
+        assert_eq!(drained[1]["blockId"], "steer-2");
+
+        // Guidance answer resolves owned turn.
+        let resolved = CommandControlClient::call(
+            server.endpoint(),
+            "guidance_answer",
+            "task-owner-7",
+            7,
+            json!({"response": "proceed with option A"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved, json!({"resolved": true}));
+        assert_eq!(
+            registry.drain_guidance_answers("task-owner-7"),
+            vec!["proceed with option A".to_owned()]
+        );
+
+        // Interrupt returns positive pid when live command PID exists, and cancels token.
+        let interrupted = CommandControlClient::call(
+            server.endpoint(),
+            "interrupt",
+            "task-owner-7",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(interrupted, json!({"interrupted": true, "pid": 4242}));
+        assert!(cancel_a.is_cancelled());
+
+        // Interrupt without a live PID omits `pid` per contract.
+        let no_pid = CommandControlClient::call(
+            server.endpoint(),
+            "interrupt",
+            "task-owner-9",
+            9,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_pid["interrupted"], false);
+        assert!(no_pid.get("pid").is_none());
+        assert!(cancel_b.is_cancelled());
+
+        // Owner methods work with empty taskId.
+        let activity = CommandControlClient::call(
+            server.endpoint(),
+            "background_activity",
+            "",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(activity, json!({"swarms": [], "backgroundCommands": []}));
+
+        let fp = CommandControlClient::call(
+            server.endpoint(),
+            "retained_source_fingerprint",
+            "",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fp,
+            json!({"sourceSha256": "a".repeat(64), "sourceFiles": 42})
+        );
+
+        let policy = CommandControlClient::call(
+            server.endpoint(),
+            "device_policy_reconcile",
+            "",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(policy, json!({"applied": true}));
+        assert_eq!(
+            handler.device_policy_invalidations.load(Ordering::SeqCst),
+            1
+        );
+
+        drop(_guard_a);
+        assert_eq!(server.health().active_turns, 1);
+        server.close();
+    }
+
+    #[test]
+    fn server_fails_closed_on_bad_auth_malformed_requests_and_expired_deadlines() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::new(Arc::clone(&registry));
+        let server = CommandControlServer::start_with_token(
+            "svc-auth",
+            "expected-secret-token",
+            handler,
+            Some(Arc::clone(&registry)),
+        )
+        .unwrap();
+        let ep = server.endpoint().clone();
+
+        // Wrong token
+        let mut wrong_token = ep.clone();
+        wrong_token.token = "wrong-secret-token".into();
+        let err =
+            CommandControlClient::call(&wrong_token, "background_activity", "", 7, json!({}), None)
+                .unwrap_err();
+        assert_eq!(err.code, "control_refused");
+
+        // Wrong serviceId
+        let mut wrong_svc = ep.clone();
+        wrong_svc.service_id = "other-service".into();
+        let err =
+            CommandControlClient::call(&wrong_svc, "background_activity", "", 7, json!({}), None)
+                .unwrap_err();
+        assert_eq!(err.code, "control_refused");
+
+        // Owner method with non-empty taskId refused
+        let err = CommandControlClient::call(
+            &ep,
+            "background_activity",
+            "should-be-empty",
+            7,
+            json!({}),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "control_refused");
+
+        // Task method with empty taskId refused
+        let err =
+            CommandControlClient::call(&ep, "task_abort", "", 7, json!({}), None).unwrap_err();
+        assert_eq!(err.code, "control_refused");
+
+        // Uncontracted method refused
+        let err = CommandControlClient::call(&ep, "invented_method", "t1", 7, json!({}), None)
+            .unwrap_err();
+        assert_eq!(err.code, "control_refused");
+
+        // Extra unknown field refused
+        let bad_envelope = json!({
+            "format": FORMAT,
+            "serviceId": ep.service_id,
+            "token": ep.token,
+            "requestId": "req-extra",
+            "ownerId": 7,
+            "method": "background_activity",
+            "taskId": "",
+            "params": {},
+            "deadlineUnixMs": now_unix_ms() + 2000,
+            "extra": true,
+        });
+        let resp = CommandControlClient::send_raw_json(&ep, &bad_envelope).unwrap();
+        assert_eq!(resp["error"], "control_refused");
+
+        // Expired deadline returns control_unavailable
+        let err = CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), Some(1))
+            .unwrap_err();
+        assert_eq!(err.code, "control_unavailable");
+
+        // Retained source fingerprint absent returns control_unavailable
+        let err =
+            CommandControlClient::call(&ep, "retained_source_fingerprint", "", 7, json!({}), None)
+                .unwrap_err();
+        assert_eq!(err.code, "control_unavailable");
+
+        server.close();
+    }
+
+    #[test]
+    fn thread_per_connection_handles_concurrent_calls_and_close_joins_entered_callbacks() {
+        struct BarrierHandler {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+            completed: AtomicBool,
+        }
+        impl ControlHandler for BarrierHandler {
+            fn handle(&self, req: &ControlRequest, _closing: bool) -> Result<Value, String> {
+                if req.method == "mcp_reconcile" {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self
+                        .release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    self.completed.store(true, Ordering::SeqCst);
+                    return Ok(json!({"scheduled": true}));
+                }
+                Ok(json!({"applied": true}))
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handler = Arc::new(BarrierHandler {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(release_rx),
+            completed: AtomicBool::new(false),
+        });
+        let server = CommandControlServer::start("svc-join", handler.clone(), None).unwrap();
+        let ep = server.endpoint().clone();
+
+        // Start a blocking callback on connection 1.
+        let ep_slow = ep.clone();
+        let slow_client = thread::spawn(move || {
+            CommandControlClient::call(
+                &ep_slow,
+                "mcp_reconcile",
+                "",
+                7,
+                json!({"server": "srv-1", "action": "connect"}),
+                Some(now_unix_ms() + 5000),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow callback entered");
+
+        // Connection 2 MUST complete concurrently while connection 1 is blocked.
+        let fast =
+            CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(fast, json!({"applied": true}));
+
+        // Close must wait for entered connection 1 to finish before returning.
+        let handler_check = Arc::clone(&handler);
+        let closer = thread::spawn(move || {
+            server.close();
+            assert!(
+                handler_check.completed.load(Ordering::SeqCst),
+                "close() returned before entered callback joined"
+            );
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!handler.completed.load(Ordering::SeqCst));
+        release_tx.send(()).unwrap();
+        closer.join().unwrap();
+        assert_eq!(
+            slow_client.join().unwrap().unwrap(),
+            json!({"scheduled": true})
+        );
+    }
+
+    #[test]
+    fn resident_rpc_extensions_support_health_active_turns_steer_and_abort_with_owner_isolation() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::new(Arc::clone(&registry));
+        let server =
+            CommandControlServer::start("svc-ext-1", handler.clone(), Some(Arc::clone(&registry)))
+                .unwrap();
+        handler.bind_endpoint(server.endpoint().clone());
+        let ep = server.endpoint().clone();
+
+        // ControlEndpoint round-trip via protocol/format field.
+        let parsed = ControlEndpoint::from_json(&json!({
+            "protocol": FORMAT,
+            "serviceId": ep.service_id,
+            "token": ep.token,
+            "host": ep.host,
+            "port": ep.port,
+            "pid": std::process::id(),
+        }))
+        .unwrap();
+        assert_eq!(parsed, ep);
+
+        let (cancel_7, _guard_7) = register_turn(&registry, 7, "task-7", None);
+        let (cancel_9, _guard_9) = register_turn(&registry, 9, "task-9", None);
+
+        let health = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
+        assert_eq!(health["state"], "ready");
+        assert_eq!(health["serviceId"], "svc-ext-1");
+        assert_eq!(health["port"], ep.port);
+        assert_eq!(health["activeTurns"], 2);
+
+        let turns_7 =
+            CommandControlClient::call(&ep, "active_turns", "", 7, json!({}), None).unwrap();
+        assert_eq!(turns_7["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(turns_7["turns"][0]["id"], "task-7");
+
+        // Owner 7 steers task-7; foreign owner 9 receives null.
+        let foreign_steer =
+            CommandControlClient::call(&ep, "steer", "task-7", 9, json!({"text": "hijack"}), None)
+                .unwrap();
+        assert_eq!(foreign_steer, Value::Null);
+
+        let steer_ack = CommandControlClient::call(
+            &ep,
+            "steer",
+            "task-7",
+            7,
+            json!({"text": "switch plan", "commandId": "cmd-steer-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(steer_ack["steered"], true);
+        assert_eq!(steer_ack["pending"], 1);
+        assert_eq!(steer_ack["blockId"], "injection:user-steer:cmd-steer-1");
+
+        let drained = registry.drain_steers("task-7");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["blockId"], "injection:user-steer:cmd-steer-1");
+        assert_eq!(drained[0]["previews"][0]["text"], "switch plan");
+
+        // Empty steer text or extra params fail closed.
+        let bad_steer =
+            CommandControlClient::call(&ep, "steer", "task-7", 7, json!({"text": "  "}), None)
+                .unwrap_err();
+        assert_eq!(bad_steer.code, "control_refused");
+
+        // Owner 7 aborts task-7 via `abort` RPC; task-9 remains active.
+        let aborted = CommandControlClient::call(
+            &ep,
+            "abort",
+            "task-7",
+            7,
+            json!({"reason": "user_abort"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(aborted["aborting"], true);
+        assert!(cancel_7.is_cancelled());
+        assert!(!cancel_9.is_cancelled());
+
+        // cancel_all cancels remaining active turns cleanly.
+        assert_eq!(registry.cancel_all("server_shutdown"), 1);
+        assert!(cancel_9.is_cancelled());
+        assert_eq!(cancel_9.reason().as_deref(), Some("server_shutdown"));
+
+        server.close();
+    }
+
+    #[test]
+    fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolation() {
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::with_source_fingerprint(
+            Arc::clone(&registry),
+            RetainedSourceFingerprint {
+                source_sha256: "b".repeat(64),
+                source_files: 7,
+            },
+        );
+
+        let mcp_calls: Arc<Mutex<Vec<(u64, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (mcp_tx, mcp_rx) = mpsc::channel();
+        {
+            let mcp_calls = Arc::clone(&mcp_calls);
+            handler.set_mcp_reconcile_hook(Arc::new(move |owner, srv, act| {
+                mcp_calls
+                    .lock()
+                    .unwrap()
+                    .push((owner, srv.clone(), act.clone()));
+                let _ = mcp_tx.send((owner, srv, act));
+            }));
+        }
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        {
+            let wc = Arc::clone(&wake_count);
+            handler.bind_wake_hook(Arc::new(move || {
+                wc.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        let shutdown_reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let sr = Arc::clone(&shutdown_reasons);
+            handler.bind_shutdown_hook(Arc::new(move |reason| {
+                sr.lock().unwrap().push(reason.to_owned());
+            }));
+        }
+
+        handler.set_manual_detect_hook(Arc::new(|owner, task_id, conv, turn, att, sched| {
+            let oversized = format!(
+                "ok:{owner}:{task_id}:{conv}:{turn}:{att}:{sched}:{}",
+                "x".repeat(6000)
+            );
+            (Some(true), oversized)
+        }));
+
+        let channel_wakes = Arc::new(AtomicUsize::new(0));
+        {
+            let cw = Arc::clone(&channel_wakes);
+            handler.register_channel_executor(
+                7,
+                "telegram",
+                Arc::new(move || {
+                    cw.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+        handler.cache_device_policy(7, json!({"tier": "strict"}));
+        handler.cache_device_policy(9, json!({"tier": "standard"}));
+
+        // Seed storage_rpc_metrics observer with two RPC observations.
+        handler.storage_metrics.rpc(
+            "query",
+            "worker_job.claim_horizon",
+            Duration::from_millis(3),
+            "success",
+            1,
+        );
+        handler.storage_metrics.rpc(
+            "command",
+            "turn.commit_event",
+            Duration::from_millis(20),
+            "error",
+            2,
+        );
+
+        let server =
+            CommandControlServer::start("svc-all-16", handler.clone(), Some(Arc::clone(&registry)))
+                .unwrap();
+        handler.bind_endpoint(server.endpoint().clone());
+        let ep = server.endpoint().clone();
+
+        // 1. `background`: live foreground command handoff + negative cases + owner isolation.
+        let (_cancel_7, _guard_7) = register_turn(&registry, 7, "task-bg-7", None);
+        let handoff_called = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&handoff_called);
+            registry.register_foreground_command(
+                "task-bg-7",
+                "call-cmd-1",
+                9876,
+                Arc::new(move |_budget| {
+                    flag.store(true, Ordering::SeqCst);
+                    Some("bg-9876-call-cmd-1".to_owned())
+                }),
+            );
+        }
+        // Foreign owner sees null and never triggers handoff.
+        let foreign_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            9,
+            json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_bg, Value::Null);
+        assert!(!handoff_called.load(Ordering::SeqCst));
+
+        // Wrong tool_call_id reports no_active_command.
+        let wrong_call_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            7,
+            json!({"round_num": 1, "tool_call_id": "other-call"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wrong_call_bg["backgrounded"], false);
+        assert_eq!(wrong_call_bg["reason"], "no_active_command");
+
+        // Matching tool_call_id transfers cleanly.
+        let ok_bg = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            7,
+            json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_bg["backgrounded"], true);
+        assert_eq!(ok_bg["commandId"], "bg-9876-call-cmd-1");
+        assert!(handoff_called.load(Ordering::SeqCst));
+
+        // 2. `swarm_status`, `swarm_agent_stop`, `swarm_abort`, `background_activity`.
+        let swarm_cancel = CancelToken::new();
+        let agent_a_cancel = CancelToken::new();
+        let agent_b_cancel = CancelToken::new();
+        handler.swarms.register(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "swarm-1".into(),
+            swarm_run_id: "run-1".into(),
+            task_aliases: vec!["task-swarm-alias".into()],
+            active: true,
+            terminated: false,
+            awaiting_continue: false,
+            cancel: swarm_cancel.clone(),
+            agents: vec![
+                SwarmAgentState {
+                    agent_id: "agent-a".into(),
+                    role: "research".into(),
+                    status: "running".into(),
+                    cancel: agent_a_cancel.clone(),
+                },
+                SwarmAgentState {
+                    agent_id: "agent-b".into(),
+                    role: "coder".into(),
+                    status: "running".into(),
+                    cancel: agent_b_cancel.clone(),
+                },
+            ],
+        });
+
+        // Owner 7 resolves swarm via alias; owner 9 sees null.
+        let sw_status =
+            CommandControlClient::call(&ep, "swarm_status", "task-swarm-alias", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(sw_status["active"], true);
+        assert_eq!(sw_status["swarm_id"], "swarm-1");
+        assert_eq!(sw_status["agents"].as_array().unwrap().len(), 2);
+
+        let foreign_sw =
+            CommandControlClient::call(&ep, "swarm_status", "swarm-1", 9, json!({}), None).unwrap();
+        assert_eq!(foreign_sw, Value::Null);
+
+        let activity_7 =
+            CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), None).unwrap();
+        assert_eq!(activity_7["swarms"].as_array().unwrap().len(), 1);
+        let activity_9 =
+            CommandControlClient::call(&ep, "background_activity", "", 9, json!({}), None).unwrap();
+        assert!(activity_9["swarms"].as_array().unwrap().is_empty());
+
+        // Stop single agent `agent-a`.
+        let stop_a = CommandControlClient::call(
+            &ep,
+            "swarm_agent_stop",
+            "swarm-1",
+            7,
+            json!({"agent_id": "agent-a"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stop_a["stopped"], true);
+        assert!(agent_a_cancel.is_cancelled());
+        assert!(!agent_b_cancel.is_cancelled());
+
+        // Second stop on already-stopped agent reports not_running.
+        let stop_a_again = CommandControlClient::call(
+            &ep,
+            "swarm_agent_stop",
+            "swarm-1",
+            7,
+            json!({"agent_id": "agent-a"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stop_a_again["stopped"], false);
+        assert_eq!(stop_a_again["reason"], "not_running");
+
+        // Abort entire swarm cancels swarm + remaining agent-b.
+        let aborted_sw =
+            CommandControlClient::call(&ep, "swarm_abort", "run-1", 7, json!({}), None).unwrap();
+        assert_eq!(aborted_sw["aborted"], true);
+        assert!(swarm_cancel.is_cancelled());
+        assert!(agent_b_cancel.is_cancelled());
+
+        // 3. `guidance_answer` waking a live blocking `PendingHumanGateRegistry` waiter.
+        let waiter = handler.human_gates.open_gate(7, "gate-42");
+        let waiter_thread = thread::spawn(move || waiter.wait_timeout(Duration::from_secs(3)));
+        // Foreign owner cannot resolve gate-42.
+        let foreign_gate = CommandControlClient::call(
+            &ep,
+            "guidance_answer",
+            "gate-42",
+            9,
+            json!({"response": "hijack"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(foreign_gate, Value::Null);
+        let resolved_gate = CommandControlClient::call(
+            &ep,
+            "guidance_answer",
+            "gate-42",
+            7,
+            json!({"response": "approved"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_gate, json!({"resolved": true}));
+        assert_eq!(waiter_thread.join().unwrap().as_deref(), Some("approved"));
+
+        // 4. `storage_rpc_metrics`.
+        let metrics =
+            CommandControlClient::call(&ep, "storage_rpc_metrics", "", 7, json!({}), None).unwrap();
+        let hists = metrics["histograms"].as_array().unwrap();
+        assert_eq!(hists.len(), 2);
+        assert_eq!(hists[0]["buckets"].as_array().unwrap().len(), 13);
+        assert_eq!(hists[0]["counts"].as_array().unwrap().len(), 13);
+
+        // 5. `mcp_reconcile` queues asynchronously.
+        let mcp_res = CommandControlClient::call(
+            &ep,
+            "mcp_reconcile",
+            "",
+            7,
+            json!({"server": "filesystem", "action": "connect"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(mcp_res, json!({"scheduled": true}));
+        let received = mcp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(received, (7, "filesystem".into(), "connect".into()));
+        assert_eq!(handler.recorded_mcp_reconciles().len(), 1);
+
+        // 6. `device_policy_reconcile` evicts only caller's cached policy.
+        let policy_res =
+            CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(policy_res, json!({"applied": true}));
+        assert!(handler.cached_device_policy(7).is_none());
+        assert!(handler.cached_device_policy(9).is_some());
+
+        // 7. `channel_outbox_state` & `channel_outbox_wake` (owner-scoped).
+        let ch_state_7 =
+            CommandControlClient::call(&ep, "channel_outbox_state", "", 7, json!({}), None)
+                .unwrap();
+        assert_eq!(ch_state_7, json!({"channels": ["telegram"]}));
+        let ch_state_9 =
+            CommandControlClient::call(&ep, "channel_outbox_state", "", 9, json!({}), None)
+                .unwrap();
+        assert_eq!(ch_state_9, json!({"channels": []}));
+        let ch_wake_7 =
+            CommandControlClient::call(&ep, "channel_outbox_wake", "", 7, json!({}), None).unwrap();
+        assert_eq!(ch_wake_7, json!({"woken": true}));
+        assert_eq!(channel_wakes.load(Ordering::SeqCst), 1);
+        let ch_wake_9 =
+            CommandControlClient::call(&ep, "channel_outbox_wake", "", 9, json!({}), None).unwrap();
+        assert_eq!(ch_wake_9, json!({"woken": false}));
+
+        // 8. `manual_detect` bounds result to 5000 chars and enforces exact params.
+        let md_res = CommandControlClient::call(
+            &ep,
+            "manual_detect",
+            "task-md-1",
+            7,
+            json!({
+                "conversation_id": "conv-1",
+                "turn_id": "turn-1",
+                "attempt_id": "att-1",
+                "schedule_id": "sched-1",
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(md_res["success"], true);
+        assert_eq!(
+            md_res["result"].as_str().unwrap().chars().count(),
+            MANUAL_DETECT_RESULT_MAX
+        );
+
+        // 9. Resident extensions: `wake` and `shutdown`.
+        let wake_res = CommandControlClient::call(&ep, "wake", "", 7, json!({}), None).unwrap();
+        assert_eq!(wake_res["woken"], true);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        let shutdown_res = CommandControlClient::call(
+            &ep,
+            "shutdown",
+            "",
+            7,
+            json!({"reason": "planned_drain"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(shutdown_res["draining"], true);
+        assert_eq!(
+            shutdown_reasons.lock().unwrap().as_slice(),
+            &["planned_drain".to_owned()]
+        );
+
+        // 10. `ControlEndpoint::from_service_state_file` validation (valid, non-ready, mismatch).
+        let state_dir =
+            std::env::temp_dir().join(format!("tofu-state-file-unit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&state_dir);
+        let state_path = state_dir.join("service.json");
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": ep.service_id,
+                "state": "ready",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ControlEndpoint::from_service_state_file(&state_path).unwrap(),
+            ep
+        );
+        // Non-ready state fails closed.
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": ep.service_id,
+                "state": "stopped",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+        // Mismatched serviceId fails closed.
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": "other-service",
+                "state": "ready",
+                "commandControl": ep.to_json(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        server.close();
+    }
+}

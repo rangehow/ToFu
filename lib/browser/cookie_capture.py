@@ -36,6 +36,7 @@ import time
 from collections import OrderedDict
 from urllib.parse import urlparse
 
+from lib.browser import _rust_bridge
 from lib.browser.log_safety import text_for_log, url_for_log
 from lib.log import audit_log, get_logger
 
@@ -49,10 +50,6 @@ __all__ = [
 _CAPTURE_POLL_S = 3.0           # get_cookies poll cadence while user logs in
 _CAPTURE_TIMEOUT_S = 600        # give up waiting for the session after this
 _ATTEMPT_COOLDOWN_S = 900       # suppress a second login tab for this long
-
-_SSO_HOST_MARKERS = ('sso', 'passport', 'login', 'cas', 'auth')
-_SSO_PATH_PREFIXES = ('/sso', '/login', '/signin', '/passport', '/auth')
-_LOGIN_TITLE_MARKERS = ('登录', '登陆', 'log in', 'login', 'sign in')
 
 _capture_lock = threading.RLock()
 # ``None`` reserves the route during its synchronous probe; a Thread means the
@@ -97,38 +94,12 @@ def _record_attempt_locked(
 # ══════════════════════════════════════════════════════════
 
 def looks_like_login_wall(target_url: str, final_url: str, title: str = '') -> bool:
-    """True when a fetch of ``target_url`` ended on a login/SSO page.
-
-    Conservative by design: a bare cross-domain redirect (CDN, shortener,
-    http→https host move) is NOT a wall — we require the final page to look
-    like a login surface (host/path/title markers) AND to have left the
-    target's registrable host family.
-    """
-    try:
-        t_host = urlparse(target_url).netloc.lower().split(':')[0]
-        f_host = urlparse(final_url).netloc.lower().split(':')[0]
-        f_path = urlparse(final_url).path.lower()
-    except Exception as e:
-        logger.debug('[CookieCapture] wall-check URL parse failed: %s', e)
-        return False
-    if not t_host or not f_host:
-        return False
-
-    title_l = (title or '').lower()
-    login_surface = (
-        any(m in f_host for m in _SSO_HOST_MARKERS)
-        or f_path.startswith(_SSO_PATH_PREFIXES)
-        or any(m in title_l for m in _LOGIN_TITLE_MARKERS)
-    )
-    if not login_surface:
-        return False
-    from lib.auth_sources import _host_matches
-    left_family = not (_host_matches(f_host, t_host) or _host_matches(t_host, f_host))
-    # Same host: only a login PATH is a wall. The title marker is reserved
-    # for cross-domain redirects — a fully rendered same-host page whose
-    # title merely mentions "login" (newsletter CTA etc.) is content.
-    same_host_login = f_host == t_host and f_path.startswith(_SSO_PATH_PREFIXES)
-    return left_family or same_host_login
+    """True when a fetch of ``target_url`` ended on a login/SSO page."""
+    return bool(_rust_bridge.call('cookie_looks_like_login_wall', {
+        'target_url': str(target_url or ''),
+        'final_url': str(final_url or ''),
+        'title': str(title or ''),
+    }))
 
 
 # ══════════════════════════════════════════════════════════
@@ -155,7 +126,7 @@ def _fetch_cookies(
             logger.debug('[CookieCapture] get_cookies domain=%s → %s',
                          dom, (str(error)[:120] if error else 'non-list result'))
             return []
-        return [c for c in result if isinstance(c, dict) and c.get('name')]
+        return list(_rust_bridge.call('cookie_filter_rows', {'result': result}, sanitize=True))
     except Exception as e:
         logger.warning('[CookieCapture] get_cookies failed domain=%s: %s', dom, e)
         return []
@@ -206,10 +177,9 @@ def _probe_no_longer_walled(
             logger.debug('[CookieCapture] probe fetch failed for %s: %s',
                          url_for_log(url), text_for_log(error, max_chars=120))
             return False
-        walled = looks_like_login_wall(url, result.get('url', '') or '',
-                                       result.get('title', '') or '')
-        text = (result.get('text') or result.get('html') or '')
-        return (not walled) and len(text) > 200
+        return bool(_rust_bridge.call('cookie_evaluate_probe_result', {
+            'url': str(url or ''), 'result': result,
+        }, sanitize=True))
     except Exception as e:
         logger.warning('[CookieCapture] probe failed for %s: %s',
                        url_for_log(url), text_for_log(e))

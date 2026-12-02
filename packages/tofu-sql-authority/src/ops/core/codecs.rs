@@ -39,7 +39,7 @@ fn zlib_exact(data: &[u8], expected: usize) -> Result<Vec<u8>, bool> {
 
 pub const TASK_RESULT_FIELD_CODEC_KEY: &str = "_tofuTaskResultFieldCodec";
 const TASK_RESULT_FIELD_CODEC_VERSION: i64 = 1;
-const TASK_RESULT_FIELD_COMPRESSION_MIN_BYTES: usize = 32 * 1024;
+pub const TASK_RESULT_FIELD_COMPRESSION_MIN_BYTES: usize = 32 * 1024;
 const MAX_DECODED_TASK_RESULT_FIELD_BYTES: usize = MAX_FRAME_BYTES;
 const MAX_STORED_TASK_RESULT_FIELD_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES;
 pub const TASK_RESULT_COMPRESSIBLE_FIELDS: [&str; 6] =
@@ -83,10 +83,15 @@ fn encoded_text_field(text: &str) -> Result<Option<Value>, CodecError> {
     Ok(if encoded.len() < source.len() { Some(envelope) } else { None })
 }
 
-/// `encode_task_result_fields_for_storage(value).stored_document`.
-pub fn encode_task_result_document(value: &Value) -> Result<Vec<u8>, CodecError> {
-    let Value::Object(public) = value else { return serialized_document(value) };
+/// `encode_task_result_fields_for_storage(value)` returning `(stored_document, stored_value, compressed_fields)`.
+pub fn encode_task_result_document_with_metrics(
+    value: &Value,
+) -> Result<(Vec<u8>, Value, Vec<&'static str>), CodecError> {
+    let Value::Object(public) = value else {
+        return Ok((serialized_document(value)?, value.clone(), Vec::new()));
+    };
     let mut stored: Option<Map<String, Value>> = None;
+    let mut compressed_fields = Vec::new();
     for field in TASK_RESULT_COMPRESSIBLE_FIELDS {
         let candidate = public.get(field);
         if let Some(Value::Object(map)) = candidate {
@@ -97,11 +102,20 @@ pub fn encode_task_result_document(value: &Value) -> Result<Vec<u8>, CodecError>
         let Some(Value::String(text)) = candidate else { continue };
         let Some(encoded) = encoded_text_field(text)? else { continue };
         stored.get_or_insert_with(|| public.clone()).insert(field.to_owned(), encoded);
+        compressed_fields.push(field);
     }
     match stored {
-        Some(stored) => serialized_document(&Value::Object(stored)),
-        None => serialized_document(value),
+        Some(stored) => {
+            let stored_value = Value::Object(stored);
+            Ok((serialized_document(&stored_value)?, stored_value, compressed_fields))
+        }
+        None => Ok((serialized_document(value)?, value.clone(), compressed_fields)),
     }
+}
+
+/// `encode_task_result_fields_for_storage(value).stored_document`.
+pub fn encode_task_result_document(value: &Value) -> Result<Vec<u8>, CodecError> {
+    Ok(encode_task_result_document_with_metrics(value)?.0)
 }
 
 fn decoded_text_field(
@@ -208,10 +222,10 @@ pub fn hydrated_task_result_value(value: Value, fields: Option<&[&str]>) -> OpRe
 
 // ── task_event_codec.py ──────────────────────────────────────────────────
 
-const TASK_EVENT_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
+pub const TASK_EVENT_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
 const MAX_DECODED_TASK_EVENT_BYTES: usize = MAX_FRAME_BYTES;
 const MAX_STORED_TASK_EVENT_BYTES: usize = MAX_FRAME_BYTES;
-const COMPRESSED_TASK_EVENT_MAGIC: &[u8] = b"tofu.task-event.zlib.v1\x00";
+pub const COMPRESSED_TASK_EVENT_MAGIC: &[u8] = b"tofu.task-event.zlib.v1\x00";
 const TASK_EVENT_MAGIC_PREFIX: &[u8] = b"tofu.task-event.";
 
 fn integrity(message: &str) -> StorageError {

@@ -1,57 +1,46 @@
 """Condition-based retry evidence for the existing durable delivery queue.
 
-Entry points: input_fingerprint, retry_evidence, conflicted_paths. Inputs are
-immutable Git objects; receipts remain owned by delivery.py and never authorize
-model execution. Schema: contracts/workspace_delivery_retry_v1.schema.json.
+Pure evidence helpers (``input_fingerprint``, ``retry_evidence``,
+``conflicted_paths``) execute in pure Rust (``packages/tofu-project``).
 """
 from __future__ import annotations
 
-import hashlib
-import json
+from lib.project_mod import _rust_bridge
 
 MAX_CONFLICT_PATHS = 64
 MAX_CONFLICT_PATH_BYTES = 4096
 
 
 def input_fingerprint(*, baseline, checkpoint, branch, source_tree, command, gate_options):
-    payload = dict(baseline=baseline, checkpoint=checkpoint, branch=branch,
-                   sourceTree=source_tree, command=command, gateOptions=gate_options)
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
-                                    separators=(',', ':')).encode('utf-8')).hexdigest()
+    return _rust_bridge.call('delivery_input_fingerprint', {
+        'baseline': baseline,
+        'checkpoint': checkpoint,
+        'branch': branch,
+        'source_tree': source_tree,
+        'command': command,
+        'gate_options': gate_options,
+    })
 
 
 def retry_evidence(condition, fingerprint, baseline, checkpoint, source, paths=()):
-    evidence = dict(condition=condition, fingerprint=fingerprint,
-                    baselineSha=baseline, checkpointSha=checkpoint, sourceSha=source)
-    if condition == 'conflict_inputs_changed':
-        selected, encoded_bytes = [], 2
-        for path in paths:
-            size = len(json.dumps(path, ensure_ascii=False).encode('utf-8')) + 1
-            if len(selected) >= MAX_CONFLICT_PATHS or encoded_bytes + size > MAX_CONFLICT_PATH_BYTES:
-                continue
-            selected.append(path)
-            encoded_bytes += size
-        evidence.update(conflictPaths=selected, conflictPathCount=len(paths),
-                        conflictPathsTruncated=len(selected) < len(paths),
-                        resolution='owned_repair_checkpoint_required')
-    return evidence
+    return _rust_bridge.call('delivery_retry_evidence', {
+        'condition': condition,
+        'fingerprint': fingerprint,
+        'baseline': baseline,
+        'checkpoint': checkpoint,
+        'source': source,
+        'paths': list(paths),
+    })
 
 
 def conflicted_paths(unmerged_index):
-    # Git -z preserves literal tabs/newlines in names. The first tab separates
-    # stage metadata; paths are identifiers, never shell programs or file reads.
-    return sorted({entry.split('\t', 1)[1] for entry in unmerged_index.split('\0')
-                   if '\t' in entry})
+    return _rust_bridge.call('delivery_conflicted_paths', {
+        'unmerged_index': unmerged_index,
+    })
 
 
 def prepare_conflict_repair(row, receipt):
-    """Build a scoped proposal from immutable registered repair bytes.
-
-    Called outside writer/repository locks; the caller rechecks registration,
-    terminal intent and receipt before admitting the proposal. A model may
-    supply source edits through ordinary authorized tools, never canonical
-    writes or unverified arbitrary patch publication.
-    """
+    """Build a scoped proposal from immutable registered repair bytes."""
     import contextlib
     from pathlib import Path
     import tempfile
@@ -87,8 +76,6 @@ def prepare_conflict_repair(row, receipt):
                 ic._git(scratch, ['apply', '--binary', '--whitespace=nowarn', str(patch_path)], check=True)
             target = ic._alternate_index_checkpoint(scratch, source, row['task_id'])
         finally:
-            # Only this call's temporary proposal is reclaimable, never the
-            # registered source or the durable conflict input/checkpoint.
             with contextlib.suppress(Exception):
                 ic._remove_controlled_worktree(root, scratch)
     return dict(originalBaselineSha=baseline, registeredCheckpointSha=checkpoint,
@@ -96,11 +83,7 @@ def prepare_conflict_repair(row, receipt):
 
 
 def pin_receipt(root, ref, target, persist):
-    """Replace one evidence anchor with rollback on failed durable admission.
-
-    Caller owns repository serialization. CAS restoration cannot overwrite a
-    concurrent external ref move; failure remains visible to the caller.
-    """
+    """Replace one evidence anchor with rollback on failed durable admission."""
     from lib import integration_control as ic
 
     previous = ic._rev(root, ref)

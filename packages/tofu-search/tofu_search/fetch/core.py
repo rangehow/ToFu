@@ -57,6 +57,7 @@ from tofu_search.fetch.utils import (
     _normalize_code_hosting_url,
     _session,
     _should_fetch,
+    verified_host_scope,
 )
 from tofu_search.log import get_logger
 from tofu_search.providers import (
@@ -246,7 +247,7 @@ def _fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
     if deadline_secs is None:
         deadline_secs = getattr(cfg, 'fetch_url_deadline_secs', 0) or 0
     try:
-        with page_budget(deadline_secs), capture_fetch_cache(
+        with page_budget(deadline_secs), verified_host_scope(), capture_fetch_cache(
                 url, _normalize_code_hosting_url(url)) as capture:
             return _fetch_page_with_budget(
                 url, max_chars, pdf_max_chars, timeout, diag, cfg, capture)

@@ -137,7 +137,34 @@ fn every_tool_search_case_matches_the_python_golden_bytes() {
 fn claude_name_budget_hides_only_optional_names_behind_discovery() {
     let golden = golden();
     let names = sealed(&golden, "claude-anthropic-name-budget").tool_names;
-    assert!(names.iter().map(|n| n.len() + 1).sum::<usize>() <= 448);
+    let budget = golden["gateway_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|profile| profile["traits"]["anthropic_claude_tool_name_budget_bytes"].as_u64())
+        .unwrap_or(0) as usize;
+    if budget == 0 {
+        // This checkout has no installed gateway-profile bundle, so the oracle
+        // recorded no budget: the full name-budget surface must survive.
+        let case = golden["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "claude-anthropic-name-budget")
+            .unwrap();
+        let expected: Vec<String> = case["payload_skeleton"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names, expected,
+            "no profile: the full oracle surface survives"
+        );
+    } else {
+        assert!(names.iter().map(|n| n.len() + 1).sum::<usize>() <= budget);
+    }
     for floor in [
         "search_tools",
         "execute",

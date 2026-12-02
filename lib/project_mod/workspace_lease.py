@@ -72,12 +72,12 @@ import hashlib
 import math
 import os
 from pathlib import Path
-import re
 import stat
 import sys
 import threading
 import time
 
+from lib.project_mod import _rust_bridge
 from lib.tools.execution_timing import timing_phase
 
 
@@ -161,80 +161,28 @@ def set_admission_wait_observer(observer):
 
 _NEUTRAL_BINDING = object()  # Physical tree keys are not Git checkout identities.
 
-def _metadata(path: Path) -> str:
-    with path.open('r', encoding='utf-8') as stream:
-        value = stream.read(8193)
-    if len(value) > 8192 or not value.strip():
-        raise WorkspaceBusyError(f'Invalid Git workspace metadata: {path}')
-    return value.strip()
+
+def _decode_binding(raw):
+    if raw is None:
+        return None
+    if raw == '__NEUTRAL__':
+        return _NEUTRAL_BINDING
+    return (
+        raw[0], Path(raw[1]), raw[2],
+        (raw[3][0], raw[3][1]), (raw[4][0], raw[4][1]), (raw[5][0], raw[5][1]),
+        raw[6], raw[7],
+    )
 
 
 def _binding_at_root(root):
-    """Read a root's complete binding once; no timestamp-based identity cache."""
-    marker = root / '.git'
-    try:
-        marker_info = marker.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return None  # A path below an existing file must still search its ancestors.
-    marker_is_symlink = stat.S_ISLNK(marker_info.st_mode)
-    if marker_is_symlink:
-        try:
-            marker_info = marker.stat()
-        except FileNotFoundError as error:
-            raise WorkspaceBusyError(f'Broken Git directory pointer: {marker}') from error
-    pointer = None
-    if stat.S_ISDIR(marker_info.st_mode):
-        # Discovery roots are already real paths. Non-symlink .git directories
-        # need no repeated full-prefix readlink walk; final topology validation
-        # still detects root relocation/rebinding before protected work.
-        git_dir = marker.resolve() if marker_is_symlink else marker
-        git_info = marker_info
-    elif stat.S_ISREG(marker_info.st_mode):
-        pointer = _metadata(marker)
-        if not pointer.startswith('gitdir: '):
-            raise WorkspaceBusyError(f'Invalid Git directory pointer: {marker}')
-        git_dir = (root / pointer[8:]).resolve()
-        git_info = git_dir.stat()
-    else:
-        raise WorkspaceBusyError(f'Invalid Git workspace marker type: {marker}')
-    if not stat.S_ISDIR(git_info.st_mode):
-        raise WorkspaceBusyError(f'Git directory is unavailable: {git_dir}')
-    common_file = git_dir / 'commondir'
-    try:
-        common_marker = common_file.lstat()
-    except FileNotFoundError:
-        common_marker = None
-    if common_marker is None:
-        common_pointer, common, common_info = None, git_dir, git_info
-    else:
-        if stat.S_ISLNK(common_marker.st_mode):
-            try:
-                common_marker = common_file.stat()
-            except FileNotFoundError as error:
-                raise WorkspaceBusyError(f'Invalid Git common-directory pointer: {common_file}') from error
-        if not stat.S_ISREG(common_marker.st_mode):
-            raise WorkspaceBusyError(f'Invalid Git common-directory pointer: {common_file}')
-        common_pointer = _metadata(common_file)
-        common = (git_dir / common_pointer).resolve()
-        common_info = git_info if common == git_dir else common.stat()
-    if not stat.S_ISDIR(common_info.st_mode):
-        raise WorkspaceBusyError(f'Git common directory is unavailable: {common}')
-    root_info = root.stat()
-    return (str(root), common, str(git_dir), (root_info.st_dev, root_info.st_ino),
-            (git_info.st_dev, git_info.st_ino), (common_info.st_dev, common_info.st_ino),
-            pointer, common_pointer)
+    """Read a root's complete binding once (Rust)."""
+    return _decode_binding(_rust_bridge.call('wl_binding_at_root', {'root': str(root)}))
 
 
 def _checkout_binding(path):
-    """Discover existing ancestor checkouts without Git env/config overrides."""
-    current = Path(os.path.realpath(os.path.expanduser(os.fspath(path))))
-    if not current.is_dir():
-        current = current.parent
-    for root in (current, *current.parents):
-        binding = _binding_at_root(root)
-        if binding is not None:
-            return binding
-    return None
+    """Discover existing ancestor checkouts without Git env/config overrides (Rust)."""
+    expanded = os.path.expanduser(os.fspath(path))
+    return _decode_binding(_rust_bridge.call('wl_checkout_binding', {'path': expanded}))
 
 
 def _checkout_identity(path):
@@ -244,24 +192,15 @@ def _checkout_identity(path):
 
 
 def _checkout_chain(path):
-    """One real-path/ancestor walk, outermost first; no persistent cache/scan."""
-    current = Path(os.path.realpath(os.path.expanduser(os.fspath(path))))
-    if not current.is_dir():
-        current = current.parent
-    chain = []
-    for root in (current, *current.parents):
-        binding = _binding_at_root(root)
-        if binding is not None:
-            chain.append(binding)
-    return tuple(reversed(chain))
+    """One real-path/ancestor walk, outermost first (Rust)."""
+    expanded = os.path.expanduser(os.fspath(path))
+    raw_chain = _rust_bridge.call('wl_checkout_chain', {'path': expanded})
+    return tuple(_decode_binding(item) for item in raw_chain)
 
 
 def _validate_binding(path, expected):
-
     if expected is _NEUTRAL_BINDING:
-        return  # Lock inode validated separately; public caller validates topology.
-    # The fence captured each known root. Check that binding directly here;
-    # _validate_chain still rediscovers the full topology immediately before body.
+        return
     try:
         actual = (_binding_at_root(Path(expected[0])) if expected is not None
                   else _checkout_binding(path))
@@ -273,39 +212,24 @@ def _validate_binding(path, expected):
 
 
 def lease_claim_order(claim):
-    """Deterministic TREE/metadata/ROOT/FILE order for multi-claim wrappers.
-
-    Ancestor lifecycle barriers are acquired in canonical path order. Public
-    tree ancestors come first; checkout groups retain root-before-file order.
-    Invalid metadata fails closed before any caller acquires a claim.
-    """
+    """Deterministic TREE/metadata/ROOT/FILE order for multi-claim wrappers (Rust)."""
     scope, path = claim
-    if scope not in ('root', 'file', 'metadata', 'tree'):
-        raise ValueError('workspace lease claim scope must be root, file, metadata or tree')
-    target = os.path.realpath(os.path.expanduser(os.fspath(path)))
-    try:
-        chain = _checkout_chain(target)
-    except (OSError, UnicodeError) as error:
-        raise WorkspaceBusyError(f'Cannot resolve workspace lease order: {error}') from error
-    checkout = chain[-1][0] if chain else target
-    common = str(chain[-1][1]) if chain else str(_tree_lock_namespace())
-    # Semantic ordering is alias-independent. Multi-target callers also use
-    # workspace_claims_lease to order the implicit physical barriers together.
-    if scope == 'tree':
-        return 0, target, 0, '', target
-    if scope == 'metadata':
-        return 1, common, 0, '', common
-    return 1, common, 1, checkout, (scope != 'root', target)
+    raw = _rust_bridge.call('wl_lease_claim_order', {
+        'scope': scope,
+        'path': os.path.expanduser(os.fspath(path)),
+        'neutral_ns': str(_tree_lock_namespace()),
+    })
+    last = tuple(raw[4]) if isinstance(raw[4], list) else raw[4]
+    return raw[0], raw[1], raw[2], raw[3], last
 
 
 def is_source_workspace_path(path) -> bool:
-    """Runtime/user data beneath a Git root is not a source checkout writer."""
+    """Runtime/user data beneath a Git root is not a source checkout writer (Rust)."""
     from lib.git_checkpoint_policy import FORBIDDEN_CHECKPOINT_ROOTS
-    identity = _checkout_identity(path)
-    if identity is None:
-        return True  # Non-Git Edit still needs canonical-file transaction protection.
-    relative = Path(os.path.realpath(os.path.expanduser(os.fspath(path)))).relative_to(identity[0])
-    return not relative.parts or relative.parts[0] not in FORBIDDEN_CHECKPOINT_ROOTS
+    return bool(_rust_bridge.call('wl_is_source_workspace_path', {
+        'path': os.path.expanduser(os.fspath(path)),
+        'forbidden_roots': sorted(FORBIDDEN_CHECKPOINT_ROOTS),
+    }))
 
 
 _registry_lock = threading.Lock()
@@ -602,8 +526,7 @@ def start_lock_file_reclamation():
 
 
 def _bounded_identifier(value):
-    value = str(value or '')
-    return value if re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', value) else ''
+    return _rust_bridge.call('wl_bounded_identifier', {'value': str(value or '')})
 
 
 def _holder_identity(cancel_event):
@@ -640,24 +563,29 @@ _REQUEST_CLAIMS_SHOWN = 4
 _PURPOSE_CHARS = 160
 
 
+def _request_to_json(request):
+    if request is None:
+        return None
+    return {'claims': [list(c) for c in request.claims], 'total': request.total, 'purpose': request.purpose}
+
+
+def _holder_to_json(holder):
+    return {**holder, 'request': _request_to_json(holder.get('request'))}
+
+
 def _describe_request(claims, purpose):
     claims = tuple(claims)
-    shown = tuple((str(scope), os.path.abspath(os.path.expanduser(os.fspath(path))))
-                  for scope, path in claims[:_REQUEST_CLAIMS_SHOWN])
-    text = ' '.join(''.join(char if char.isprintable() else ' '
-                            for char in str(purpose or '')).split())
-    if len(text) > _PURPOSE_CHARS:
-        text = text[:_PURPOSE_CHARS - 1] + '…'
-    return _LeaseRequest(shown, len(claims), text)
+    expanded = [[str(scope), os.path.abspath(os.path.expanduser(os.fspath(path)))]
+                for scope, path in claims]
+    raw = _rust_bridge.call('wl_describe_request', {
+        'claims': expanded, 'purpose': str(purpose or ''),
+    })
+    return _LeaseRequest(tuple((c[0], c[1]) for c in raw['claims']), int(raw['total']), raw['purpose'])
 
 
 @contextlib.contextmanager
 def _lease_request(claims, *, purpose=''):
-    """Name this thread's outermost lease request for holder/waiter diagnostics.
-
-    Nested public scopes re-enter keys the outer transaction already admitted,
-    so the outermost request names them. Naming never decides admission.
-    """
+    """Name this thread's outermost lease request for holder/waiter diagnostics."""
     state = _admission_request_state
     if getattr(state, 'request', None) is not None:
         yield
@@ -665,7 +593,6 @@ def _lease_request(claims, *, purpose=''):
     try:
         request = _describe_request(claims, purpose)
     except Exception as error:
-        # Diagnostics never decide admission.
         from lib.log import get_logger
         get_logger(__name__).debug('[WorkspaceLease] request description dropped: %s', error)
         request = None
@@ -677,20 +604,15 @@ def _lease_request(claims, *, purpose=''):
 
 
 def _path_label(path):
-    """A path's basename, bounded and restricted to model-safe characters."""
-    name = os.path.basename(path.rstrip(os.sep)) or os.sep
-    return re.sub(r'[^\w .@+=,~-]', '?', name)[:96]
+    return _rust_bridge.call('wl_path_label', {'path': path})
 
 
 def _request_label(request, *, full_paths=False):
-    """'scope:name,...' for a named request; '' when none was named."""
-    if request is None or not request.claims:
+    if request is None:
         return ''
-    parts = [f'{scope}:{path if full_paths else _path_label(path)}'
-             for scope, path in request.claims]
-    if request.total > len(request.claims):
-        parts.append(f'+{request.total - len(request.claims)} more')
-    return ','.join(parts)
+    return _rust_bridge.call('wl_request_label', {
+        'request': _request_to_json(request), 'full_paths': bool(full_paths),
+    })
 
 
 def _purpose(holder):
@@ -745,14 +667,12 @@ def _log_admission_wait(root, mode, active, entry, waited_s, waiter):
 
 
 def _blocking_owners(entry, active):
-    """Every (mode, thread) hold that blocks under the caller's condition."""
-    if entry['writer_thread'] is not None:
-        return [(_WRITE, entry['writer_thread'])]
-    if active == _READ:
-        return [(_READ, thread) for thread in entry['readers']]
-    if entry['file_writers']:
-        return [(_FILE_BARRIER, thread) for thread in entry['file_writers']]
-    return []
+    """Every (mode, thread) hold that blocks under the caller's condition (Rust)."""
+    rows = _rust_bridge.call('wl_blocking_owners', {
+        'writer_thread': entry['writer_thread'], 'active': active,
+        'readers': list(entry['readers']), 'file_writers': list(entry['file_writers']),
+    })
+    return [(r[0], r[1]) for r in rows]
 
 
 def _blocking_holders(entry, active, mode=None):
@@ -772,55 +692,38 @@ def _blocking_holders(entry, active, mode=None):
 
 
 def _holder_fields(holder, show_command):
-    age = f'{max(0.0, time.monotonic() - holder["since"]):.1f}'
-    fields = [f'pid={holder["pid"]}', f'thread={holder["thread"]}',
-              f'queued_seconds={age}' if holder.get('queued') else f'held_seconds={age}']
-    if holder.get('mode'):
-        fields.append(f'mode={_holder_mode_label(holder)}')
-    fields.extend(f'{name}={holder[name]}'
-                  for name in ('thread_name', 'tool', 'task', 'conversation')
-                  if holder.get(name))
-    claims = _request_label(holder.get('request'), full_paths=True)
-    if claims:
-        fields.append(f'claims={claims}')
-    purpose = _purpose(holder)
-    if purpose and show_command:
-        fields.append('cmd=' + _quoted(purpose))
-    return ', '.join(fields)
+    return _rust_bridge.call('wl_holder_fields', {
+        'holder': _holder_to_json(holder), 'show_command': bool(show_command),
+        'now': time.monotonic(),
+    })
 
 
 def _holder_summary(entry, active, mode=None, viewer=None):
-    """Render the ACTUAL blockers under the caller's condition; '' if unknown.
+    blockers = [_holder_to_json(h) for h in _blocking_holders(entry, active, mode)]
+    if not blockers:
+        return ''
+    return _rust_bridge.call('wl_holder_summary', {
+        'blockers': blockers,
+        'viewer': None if viewer is None else _holder_to_json(viewer),
+        'now': time.monotonic(),
+    })
 
-    ``viewer`` is the waiting identity when the text returns to a model; a
-    blocker's command summary is then shown only to the blocker's owner.
-    """
-    details = [_holder_fields(holder, viewer is None or _same_owner(holder, viewer))
-               for holder in _blocking_holders(entry, active, mode)]
-    return (' [holder: ' + '; '.join(details) + ']') if details else ''
 
 def _lease_domain(root):
-    """(domain name, path) of a lock key for refusal messages."""
-    if root.startswith('tree:'):
-        return 'Workspace tree lifecycle', root[len('tree:'):]
-    if root.startswith('git-metadata:'):
-        return 'Git common-directory metadata', root[len('git-metadata:'):]
-    return 'Workspace', root
+    d, p = _rust_bridge.call('wl_lease_domain', {'root': root})
+    return d, p
 
 
 def _busy(root, active, entry=None, mode=None, viewer=None):
-    domain, root = _lease_domain(root)
-    if active == _UNKNOWN:
-        return WorkspaceBusyError(
-            f'{domain} lease contention is active (holder type unknown): {root}')
-    if active == _QUEUED:
-        message = f'{domain} admission is queued behind an earlier conflicting request: {root}'
-    else:
-        message = f'{domain} {active} is active: {root}'
-    # Called under the same condition as admission/release. Report actual
-    # blockers, not the waiting caller or an invented cross-process owner.
-    message += _holder_summary(entry, active, mode, viewer)
-    return WorkspaceBusyError(message)
+    blockers = [_holder_to_json(h) for h in _blocking_holders(entry, active, mode)] if active != _UNKNOWN else []
+    msg = _rust_bridge.call('wl_busy_message', {
+        'root': root,
+        'active': active,
+        'blockers': blockers,
+        'viewer': None if viewer is None else _holder_to_json(viewer),
+        'now': time.monotonic(),
+    })
+    return WorkspaceBusyError(msg)
 
 
 def _check_cancelled(root, cancel_event):
@@ -828,67 +731,51 @@ def _check_cancelled(root, cancel_event):
         raise WorkspaceLeaseCancelled(f'Workspace lease admission cancelled: {root}')
 
 
+def _entry_queue_payload(entry):
+    queued = [{'owner': owner, 'mode': req['mode'], 'since': req['since']}
+              for owner, req in entry['queued'].items()]
+    holders = [{'owner': owner, 'mode': held, 'since': h['since']}
+               for (held, owner), h in entry['holders'].items()]
+    return queued, holders
+
+
 def _try_acquire(entry, thread_id, mode):
-    """Attempt admission under entry['cond']; busy markers name ACTUAL blockers."""
-    if entry['acquiring_thread'] is not None:
-        return _UNKNOWN
-    if entry['writer_thread'] == thread_id:
+    """Attempt admission under entry['cond']; busy markers name ACTUAL blockers (Rust)."""
+    queued, holders = _entry_queue_payload(entry)
+    decision = _rust_bridge.call('wl_try_acquire_decision', {
+        'acquiring_thread': entry['acquiring_thread'],
+        'writer_thread': entry['writer_thread'],
+        'readers': list(entry['readers'].keys()),
+        'file_writers': list(entry['file_writers'].keys()),
+        'queued': queued,
+        'holders': holders,
+        'thread_id': thread_id,
+        'mode': mode,
+        'now': time.monotonic(),
+        'max_holder_age': float(_QUEUE_ORDER_MAX_HOLDER_AGE_SECONDS),
+    })
+    if decision == 'enter':
         if mode == _READ:
             entry['reader_reentry'] += 1
         else:
             entry['writer_depth'] += 1
-        return 'enter'
-    if entry['writer_thread'] is not None:
-        return _WRITE
-    if mode == _FILE_BARRIER:
-        if entry['readers']:
-            return _READ
-    elif mode == _WRITE:
-        if entry['file_writers']:
-            return _WRITE
-        if entry['readers'] and not (
-                len(entry['readers']) == 1 and thread_id in entry['readers']):
-            return _READ
-    elif entry['file_writers']:
-        return _WRITE
-    # A thread already holding this key keeps its admission (an upgrading sole
-    # reader, a nested file barrier); waiting behind a request that waits for
-    # this very thread could not end.
-    if (entry['queued'] and thread_id not in entry['readers']
-            and thread_id not in entry['file_writers']
-            and _queued_ahead(entry, thread_id, mode, time.monotonic()) is not None):
-        return _QUEUED
-    return 'acquire'
-
-
-def _modes_conflict(first, second):
-    return not (first == second and first in (_FILE_BARRIER, _READ))
-
-
-def _conflicting_holds(entry, mode, thread_id):
-    return [holder for (held, owner), holder in entry['holders'].items()
-            if owner != thread_id and _modes_conflict(held, mode)]
+    return decision
 
 
 def _queued_ahead(entry, thread_id, mode, now):
-    """The earliest queued request a fresh *mode* request may not overtake.
-
-    Called under entry['cond'] for a thread holding nothing on this key. An
-    earlier queued request of a conflicting mode keeps precedence only while
-    every holder blocking it is younger than _QUEUE_ORDER_MAX_HOLDER_AGE_SECONDS:
-    behind an older holder it cannot be admitted anyway. Precedence follows
-    strictly earlier queue times, so queued requests never hold each other back.
-    """
-    own = entry['queued'].get(thread_id)
-    arrived = own['since'] if own is not None else now
-    for owner, request in entry['queued'].items():
-        if (owner == thread_id or request['since'] >= arrived
-                or not _modes_conflict(request['mode'], mode)):
-            continue
-        if all(now - holder['since'] < _QUEUE_ORDER_MAX_HOLDER_AGE_SECONDS
-               for holder in _conflicting_holds(entry, request['mode'], owner)):
-            return request
-    return None
+    """The earliest queued request a fresh *mode* request may not overtake (Rust)."""
+    if not entry['queued']:
+        return None
+    queued, holders = _entry_queue_payload(entry)
+    owner = _rust_bridge.call('wl_queued_ahead_owner', {
+        'queued': queued,
+        'holders': holders,
+        'thread_id': thread_id,
+        'mode': mode,
+        'now': float(now),
+        'max_holder_age': float(_QUEUE_ORDER_MAX_HOLDER_AGE_SECONDS),
+    })
+    return entry['queued'].get(owner) if owner is not None else None
 
 
 def _publish_hold(entry, thread_id, mode, holder):
@@ -1279,18 +1166,9 @@ def _show_admission_marker(task):
         task[WORKSPACE_ADMISSION_KEY] = marker
 
 
-_LOCK_KEY_DOMAINS = ('tree:', 'git-metadata:', 'runtime-setup:')
-
-
 def _lock_root_label(root):
-    """(domain, basename) of a lock key; full paths never leave this module."""
-    for prefix in _LOCK_KEY_DOMAINS:
-        if root.startswith(prefix):
-            domain, path = prefix[:-1], root[len(prefix):]
-            break
-    else:
-        domain, path = 'workspace', root
-    return domain, os.path.basename(path.rstrip(os.sep)) or os.sep
+    d, label = _rust_bridge.call('wl_lock_root_label', {'root': root})
+    return d, label
 
 
 def _waiter_call(cancel_event):
@@ -1315,20 +1193,16 @@ def _report_admission_wait(task, cancel_event, record, outcome, ended):
         domain, root = _lock_root_label(record.root)
         call_id, round_num = _waiter_call(cancel_event)
         waiter = _holder_identity(cancel_event)
-        observer(task, AdmissionWait(
-            started_monotonic=record.started,
-            ended_monotonic=max(record.started, ended),
-            mode=record.mode, lock_domain=domain, lock_root=root, outcome=outcome,
-            waiter_tool=waiter['tool'],
-            tool_call_id=call_id, round_num=round_num,
-            holder_tool=holder.get('tool', ''), holder_task=holder.get('task', ''),
-            holder_conversation=holder.get('conversation', ''),
-            holder_held_ms=(max(0, int((record.dominant_last - holder['since']) * 1000))
-                            if holder else None),
-            waiter_claims=_request_label(record.request),
-            holder_mode=_holder_mode_label(holder),
-            holder_claims=_request_label(holder.get('request')),
-            holder_command=_purpose(holder) if holder and _same_owner(holder, waiter) else ''))
+        fields = _rust_bridge.call('wl_build_admission_wait', {
+            'started': float(record.started), 'ended': float(ended), 'mode': record.mode,
+            'domain': domain, 'root_label': root, 'outcome': outcome,
+            'waiter': _holder_to_json(waiter), 'call_id': call_id, 'round_num': round_num,
+            'holder': _holder_to_json(holder) if holder else {},
+            'dominant_last': float(record.dominant_last),
+            'waiter_claims': _request_label(record.request),
+            'holder_claims': _request_label(holder.get('request')),
+        }, sanitize=True)
+        observer(task, AdmissionWait(**fields))
     except Exception:
         # The observer contract forbids raising; evidence never decides admission.
         from lib.log import get_logger
@@ -1545,9 +1419,9 @@ def _metadata_fence(paths, exclusive, deadline, cancel_event):
 
 
 def _protect_lease_namespace(target, *, tree=False):
-    namespace = os.path.realpath(_tree_lock_namespace())
-    shared = os.path.commonpath((target, namespace))
-    if shared == namespace or (tree and shared == target):
+    if _rust_bridge.call('wl_check_lease_namespace', {
+        'target': str(target), 'namespace': str(_tree_lock_namespace()), 'tree': bool(tree),
+    }):
         raise WorkspaceLeaseNamespaceError('Internal workspace lease namespace cannot be mutated: ' + target)
 
 
@@ -1601,12 +1475,7 @@ def _root_lease(path, mode, timeout, cancel_event):
 
 
 def _regular_file_destination(target):
-    try:
-        return stat.S_ISREG(os.stat(target).st_mode)
-    except FileNotFoundError:
-        return True  # Missing file destinations still have path identity.
-    except OSError:
-        return False
+    return bool(_rust_bridge.call('wl_regular_file_destination', {'target': str(target)}))
 
 
 @contextlib.contextmanager
@@ -1637,16 +1506,7 @@ def _plain_file_transaction(lexical, target, deadline, cancel_event, chain=()):
 
 
 def _protect_file_identity_metadata(target):
-    """Raw Git pointer edits can split lock namespaces for the same working file.
-
-    Use admitted Git lifecycle operations rather than a regular-file transaction
-    for checkout markers and worktree common-directory pointers. This check is
-    before non-Git/runtime exemptions; no descendant scan or owner cache exists.
-    """
-    path = Path(target)
-    if ((path.name == '.git' and not path.is_dir())
-            or (path.name == 'commondir' and (path.parent.parent.name == 'worktrees'
-                                            or (path.parent / 'HEAD').is_file()))):
+    if _rust_bridge.call('wl_check_file_identity_metadata', {'target': str(target)}):
         raise WorkspaceBusyError('Git workspace identity metadata cannot be rebound by a file lease; '
                                  'use an admitted Git lifecycle operation: ' + target)
 
@@ -1793,11 +1653,8 @@ def workspace_git_metadata_lease(path, *, timeout=0.0, cancel_event=None):
 
 
 def _tree_target_node(target):
-    try:
-        info = os.stat(target)
-        return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
-    except FileNotFoundError:
-        return None
+    raw = _rust_bridge.call('wl_tree_target_node', {'target': str(target)})
+    return tuple(raw) if raw is not None else None
 
 
 @contextlib.contextmanager
@@ -1837,90 +1694,31 @@ def workspace_tree_write_lease(path, *, timeout=0.0, cancel_event=None):
         yield
 
 
-def _physical_claim_order(item):
-    return item[0], str(item[3][1]), item[1]
-
-
 def _physical_claim_plan(claims, neutral):
-    """Expand implicit barriers once; merge stronger claims on identical keys.
-
-    Logical ordering alone cannot prevent TREE(A)+ROOT(B) from inverting
-    ROOT(A)+TREE(B). All callers sharing a multi-target transaction admit the
-    complete physical set before public-scope validation or filesystem reads.
-    """
-    physical = {}
-    evidence = []
-
-    def add(phase, key, mode, common, binding, path):
-        identity = (key, common)
-        address = (key, str(common))
-        previous = physical.get(address)
-        if previous is None or mode == _WRITE:
-            physical[address] = (phase, key, mode, identity, binding, path)
-
-    def ancestors(paths, prefix, exclusive=None):
-        targets = set()
-        for path in paths:
-            target = Path(path)
-            targets.update(str(parent) for parent in (target, *target.parents))
-        for target in targets:
-            add(0 if prefix == 'tree:' else 1, prefix + target,
-                _WRITE if target == exclusive else _FILE_BARRIER,
-                neutral, _NEUTRAL_BINDING, target)
-
-    for scope, path in claims:
-        lexical = os.path.abspath(os.path.expanduser(os.fspath(path)))
-        target = os.path.realpath(lexical)
-        if scope == 'tree':
-            _protect_lease_namespace(target, tree=True)
-        elif scope == 'file':
-            _protect_lease_namespace(target)
-        chain = _checkout_chain(target)
-        binding = chain[-1] if chain else None
-        node = _tree_target_node(target) if scope == 'tree' else None
-        evidence.append((scope, lexical, target, chain, node))
-
-        if scope == 'file':
-            _protect_file_identity_metadata(target)
-        if scope == 'tree':
-            ancestors((target,), 'tree:', target)
-            ancestors((target,), 'git-metadata:')
-            continue
-        if not chain:
-            if scope != 'file':
-                continue  # No invented Git checkout/metadata identity.
-            if _regular_file_destination(target):
-                ancestors((target,), 'tree:')
-                ancestors((target,), 'git-metadata:')
-                add(3, target, _WRITE, neutral, _NEUTRAL_BINDING, target)
-            else:
-                ancestors((target,), 'tree:', target)
-                ancestors((target,), 'git-metadata:')
-            continue
-        root, common = binding[:2]
-        lifecycle_paths = (target, root, binding[2], str(common),
-                           str(common / 'tofu-workspace-leases'))
-        ancestors(lifecycle_paths, 'tree:')
-        ancestors((target,), 'git-metadata:')
-        if scope == 'metadata':
-            ancestors((str(common),), 'git-metadata:', str(common))
-            add(2, root, _FILE_BARRIER, common, binding, target)
-        elif scope == 'root':
-            add(2, root, _WRITE, common, binding, target)
-        elif scope == 'file':
-            if not is_source_workspace_path(target):
-                if _regular_file_destination(target):
-                    add(3, target, _WRITE, neutral, _NEUTRAL_BINDING, target)
-                else:
-                    ancestors((target,), 'tree:', target)
-            elif _regular_file_destination(target):
-                add(2, root, _FILE_BARRIER, common, binding, target)
-                add(3, target, _WRITE, common, binding, target)
-            else:
-                add(2, root, _WRITE, common, binding, target)
-        else:
-            raise ValueError('Unknown workspace effect scope: ' + str(scope))
-    ordered = sorted(physical.values(), key=_physical_claim_order)
+    """Expand implicit barriers once; merge stronger claims on identical keys (Rust)."""
+    from lib.git_checkpoint_policy import FORBIDDEN_CHECKPOINT_ROOTS
+    res = _rust_bridge.call('wl_physical_claim_plan', {
+        'claims': [[str(scope), os.path.abspath(os.path.expanduser(os.fspath(path)))]
+                   for scope, path in claims],
+        'neutral_ns': str(neutral),
+        'forbidden_roots': sorted(FORBIDDEN_CHECKPOINT_ROOTS),
+    })
+    if not res['ok']:
+        kind = res['error_kind']
+        if kind == 'namespace':
+            raise WorkspaceLeaseNamespaceError(res['message'])
+        if kind == 'value':
+            raise ValueError(res['message'])
+        raise WorkspaceBusyError(res['message'])
+    ordered = [
+        (phase, key, mode, (key, Path(common)), _decode_binding(binding), path)
+        for phase, key, mode, common, binding, path in res['ordered']
+    ]
+    evidence = [
+        (scope, lexical, target, tuple(_decode_binding(b) for b in chain),
+         tuple(node) if node is not None else None)
+        for scope, lexical, target, chain, node in res['evidence']
+    ]
     return ordered, evidence
 
 

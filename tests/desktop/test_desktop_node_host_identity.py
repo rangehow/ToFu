@@ -6,41 +6,39 @@ changed must keep its node when it is provably the same device (same
 container renamed) and otherwise name its predecessor when it pairs again.
 """
 import json
-import sys
 import threading
-import types
 
 import pytest
 
 from lib.desktop_agent import config, host_identity
+from lib.desktop_wire import node_protocol
+from tests.support.tofu_node import node_binary as built_node_binary
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def shared_home(tmp_path, monkeypatch):
+    binary = str(built_node_binary())
+    monkeypatch.setattr(
+        node_protocol,
+        'node_binary',
+        lambda explicit=None: binary if explicit is None else str(explicit),
+    )
     path = tmp_path / 'home' / '.tofu' / 'desktop_agent.json'
     monkeypatch.setenv('TOFU_DESKTOP_CONFIG', str(path))
     return path
 
 
 def _on(monkeypatch, *, machine='image-mid', hostname='host', container=''):
-    monkeypatch.setattr(host_identity, '_machine_id', lambda: machine)
-    monkeypatch.setattr(host_identity, '_hostname_scoped', lambda: True)
-    monkeypatch.setattr(host_identity.socket, 'gethostname', lambda: hostname)
-    monkeypatch.setattr(host_identity, '_container_id', lambda: container)
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', (machine, hostname, container))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', 'linux')
 
 
 def _on_platform(monkeypatch, platform, *, machine, hostname='fixture-host', container=''):
-    """Run as a fixture host of ``platform``; never touches the real OS readers.
-
-    Only the identity seams are substituted: ``_hostname_scoped`` follows the
-    patched ``sys.platform``, so Windows/macOS hosts scope by machine id alone.
-    """
-    monkeypatch.setattr(host_identity.sys, 'platform', platform)
-    monkeypatch.setattr(host_identity, '_machine_id', lambda: machine)
-    monkeypatch.setattr(host_identity.socket, 'gethostname', lambda: hostname)
-    monkeypatch.setattr(host_identity, '_container_id', lambda: container)
+    """Run as a fixture host of ``platform`` through Rust ``tofu-node``."""
+    monkeypatch.setattr(host_identity, '_SIMULATE_HOST', (machine, hostname, container))
+    monkeypatch.setattr(host_identity, '_SIMULATE_PLATFORM', platform)
 
 
 def _attach(url, secret):
@@ -194,54 +192,30 @@ def test_a_missing_machine_identifier_falls_back_to_the_hostname(
     assert [a['secret'] for a in config.attachments()] == ['fallback-secret']
 
 
-def test_windows_machine_guid_is_read_through_the_registry_seam(monkeypatch):
-    class _Key:
-        def __enter__(self):
-            return self
+def test_host_identity_delegates_to_rust_and_fails_closed_when_absent(shared_home, monkeypatch):
+    real = host_identity.identity()
+    assert len(real['host_key']) == 32
+    assert len(real['phase0_host_key']) == 32
+    assert set(real['host_facts']) == {'machine', 'hostname', 'container'}
+    assert len(real['fingerprint']) == 9 and real['fingerprint'][4] == '-'
 
-        def __exit__(self, *exc):
-            return False
-
-    fake = types.SimpleNamespace(
-        HKEY_LOCAL_MACHINE=object(), OpenKey=lambda *a, **k: _Key(),
-        QueryValueEx=lambda key, name: ('WIN-GUID-FIXTURE', 1))
-    monkeypatch.setitem(sys.modules, 'winreg', fake)
-    monkeypatch.setattr(host_identity.sys, 'platform', 'win32')
-    assert host_identity._machine_id() == 'WIN-GUID-FIXTURE'
-    # An unreadable value is a missing id, never an exception.
-    def _unreadable(key, name):
-        raise FileNotFoundError(name)
-
-    fake.QueryValueEx = _unreadable
-    assert host_identity._machine_id() == ''
-
-
-def test_macos_platform_uuid_is_read_through_the_ioreg_seam(monkeypatch):
-    class _Out:
-        stdout = '    "IOPlatformUUID" = "MAC-UUID-FIXTURE"\n'
-
-    monkeypatch.setattr(host_identity.sys, 'platform', 'darwin')
-    monkeypatch.setattr(host_identity.subprocess, 'run', lambda *a, **k: _Out())
-    assert host_identity._machine_id() == 'MAC-UUID-FIXTURE'
-
-    def _missing(*a, **k):
-        raise FileNotFoundError('ioreg')
-
-    monkeypatch.setattr(host_identity.subprocess, 'run', _missing)
-    assert host_identity._machine_id() == ''
+    monkeypatch.setattr(host_identity, 'node_binary', lambda _explicit=None: None)
+    with pytest.raises(node_protocol.RustNodeBinaryError, match='packages/tofu-node'):
+        host_identity.identity()
 
 
 def test_concurrent_first_starts_on_one_file_get_distinct_ids(shared_home, monkeypatch):
+    binary = str(built_node_binary())
     ids, errors = {}, []
-    real_container = host_identity._container_id
-    local = threading.local()
-    monkeypatch.setattr(host_identity, '_machine_id', lambda: 'm')
-    monkeypatch.setattr(host_identity, '_container_id', lambda: getattr(local, 'c', ''))
 
     def start(index):
-        local.c = '%064x' % (index + 1)
+        c = '%064x' % (index + 1)
         try:
-            ids[index] = config.node_identity()['node_id']
+            ids[index] = host_identity._run_node_json(
+                'config', 'identity', '--json',
+                '--simulate-host', 'm', 'host', c, '--platform', 'linux',
+                binary=binary,
+            )['node_id']
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(exc)
 
@@ -251,4 +225,3 @@ def test_concurrent_first_starts_on_one_file_get_distinct_ids(shared_home, monke
     for thread in threads:
         thread.join(30)
     assert not errors and len(set(ids.values())) == 5
-    assert callable(real_container)

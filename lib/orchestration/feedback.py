@@ -1,10 +1,4 @@
-"""Shared-context feedback and convergence state for orchestration loops.
-
-The feedback channel owns the lifecycle that connects verifier turns to the
-next shared-context producer: bounded prior-attempt memory, pending reviewer
-feedback/directives, repeating-feedback detection and the virtual-user
-progress ledger.  It deliberately has no graph-walk or agent dependency.
-"""
+"""Shared-context feedback and convergence state for orchestration loops (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -19,6 +13,7 @@ from lib.agent_verdict import (
     detect_stuck,
     parse_progress,
 )
+from lib.orchestration._rust_bridge import call as _rust_call
 
 CARRY_ATTEMPT_CHARS = 1800
 CARRY_FEEDBACK_CHARS = 1800
@@ -41,14 +36,11 @@ class OrchestrationFeedbackState:
         self._node_memory: dict[str, str] = {}
         self._pending_feedback = ''
         self._pending_directive = ''
-        # Similarity history supports a non-terminal strategy hint only. It is
-        # never sufficient evidence for a loop cutoff.
         self._history: list[str] = []
         self._vu_progress: list[dict] = []
         self._verifier_tool_rounds = 0
 
     def reset_loop(self) -> None:
-        """Reset loop-local state while retaining per-node attempt memory."""
         with self._lock:
             self._pending_feedback = ''
             self._pending_directive = ''
@@ -56,37 +48,26 @@ class OrchestrationFeedbackState:
             self._vu_progress = []
             self._verifier_tool_rounds = 0
 
-    def compose_shared_context(self, node_id: str, upstream: str, *,
-                               include_history: bool = True) -> str:
-        """Compose bounded memory and pending control feedback for a producer."""
+    def compose_shared_context(
+        self, node_id: str, upstream: str, *, include_history: bool = True,
+    ) -> str:
         with self._lock:
             prior = self._node_memory.get(node_id, '')
             feedback = self._pending_feedback
             directive = self._pending_directive
-
-        parts = [upstream] if upstream else []
-        if prior and include_history:
-            parts.append(
-                '## Your previous attempt\n' + prior[-self._attempt_chars:]
-            )
-        if feedback and include_history:
-            parts.append(
-                '## Reviewer feedback to address\n'
-                + feedback[-self._feedback_chars:]
-            )
-        if directive:
-            parts.append('## ⚠️ Directive\n' + directive)
-        return '\n\n'.join(parts)
+        return _rust_call('runtime.compose_shared_context', {
+            'upstream': upstream or '',
+            'prior': prior,
+            'feedback': feedback,
+            'directive': directive,
+            'include_history': bool(include_history),
+            'attempt_chars': self._attempt_chars,
+            'feedback_chars': self._feedback_chars,
+        })
 
     def complete_role(
-        self,
-        node_id: str,
-        output: str,
-        *,
-        shared: bool,
-        verifier: bool,
+        self, node_id: str, output: str, *, shared: bool, verifier: bool,
     ) -> None:
-        """Commit a role turn and advance the single-valued feedback channel."""
         with self._lock:
             if shared:
                 self._node_memory[node_id] = output
@@ -96,19 +77,13 @@ class OrchestrationFeedbackState:
                 self._pending_feedback = output
 
     def record_verifier_tool_rounds(self, count: int) -> None:
-        """Accumulate verifier-owned tool rounds for the current loop.
-
-        The VU stop-acceptance gate requires independent verification
-        evidence: a stop declared while the verifier never touched a tool
-        this loop is challenged instead of accepted.  Recorded for every
-        verifier role; only the virtual_user gate consumes it today.
-        """
         with self._lock:
             self._verifier_tool_rounds += max(0, int(count or 0))
 
     def verifier_tool_rounds(self) -> int:
         with self._lock:
             return self._verifier_tool_rounds
+
     def set_directive(self, directive: str) -> None:
         with self._lock:
             self._pending_directive = directive or ''
@@ -124,60 +99,27 @@ class OrchestrationFeedbackState:
         *,
         progress_parser: Callable[[str], tuple] = parse_progress,
     ) -> dict:
-        """Record one VU hard-progress signal and deterministic churn targets."""
         resolved, _remaining = progress_parser(verifier_output or '')
         with self._lock:
-            previous = next(
-                (
-                    entry.get('cum_resolved')
-                    for entry in reversed(self._vu_progress)
-                    if entry.get('cum_resolved') is not None
-                ),
-                None,
-            )
-            if resolved is None:
-                delta, cumulative = None, previous
-            else:
-                delta = resolved - previous if previous is not None else resolved
-                delta = max(0, delta)
-                cumulative = resolved
-            targets = sorted({
-                str(name)
-                for name in (producer_snapshot.get('names') or [])
-                if name
+            entry = _rust_call('runtime.compute_vu_progress_entry', {
+                'resolved': resolved,
+                'previous_history': self._vu_progress,
+                'producer_snapshot': producer_snapshot or {},
             })
-            entry = {
-                'resolved_delta': delta,
-                'cum_resolved': cumulative,
-                'targets': targets,
-            }
             self._vu_progress.append(entry)
             return dict(entry)
 
     def append_native_progress(self, entry: dict) -> None:
-        """Project an accepted native loop receipt into the existing run ledger."""
         with self._lock:
             self._vu_progress.append({**entry, 'targets': list(entry['targets'])})
 
     def detects_stuck(self, *, verifier_role: str = '') -> bool:
-        """Detect repeated feedback for an advisory strategy nudge.
-
-        Kept under its compatibility name, but callers must not treat prose
-        similarity as terminal evidence: identical acceptance feedback can be
-        legitimate while the worker is still making progress.
-        """
         window = AUTOPILOT_STUCK_WINDOW if verifier_role == 'virtual_user' else 2
         with self._lock:
             history = list(self._history)
         return detect_stuck(history, threshold=STUCK_JACCARD, window=window)
 
     def no_progress_window(self) -> int:
-        """Return an advisory VU diminishing-returns window, or zero.
-
-        Even complete structured progress plus overlapping edits cannot prove
-        that a complex fix has stopped advancing, so this signal may nudge a
-        strategy review but must never terminate a loop.
-        """
         window = autopilot_progress_window()
         if not window:
             return 0
@@ -225,14 +167,11 @@ class OrchestrationFeedbackState:
             self._vu_progress = [dict(entry) for entry in progress or []]
 
     def replace_verifier_tool_rounds(self, count: int) -> None:
-        """Compatibility/test seam for restoring the verifier tool counter."""
         with self._lock:
             self._verifier_tool_rounds = max(0, int(count or 0))
 
 
 __all__ = [
-    'CARRY_ATTEMPT_CHARS',
-    'CARRY_FEEDBACK_CHARS',
-    'STUCK_JACCARD',
+    'CARRY_ATTEMPT_CHARS', 'CARRY_FEEDBACK_CHARS', 'STUCK_JACCARD',
     'OrchestrationFeedbackState',
 ]

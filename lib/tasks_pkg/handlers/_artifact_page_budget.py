@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from lib.tasks_pkg.segments import _rust_bridge
+
 
 def plan_source_limit(fn_name: str, result: dict, token_budget: int, source_tokens: int,
                       count_page: Callable[[dict], int]) -> int | None:
@@ -21,48 +23,38 @@ def plan_source_limit(fn_name: str, result: dict, token_budget: int, source_toke
         return None
     spans = result.get('provenance') if is_read else None
     if spans is not None:
-        if not isinstance(spans, list) or any(
-                not isinstance(span, dict)
-                or type(span.get('start')) is not int
-                or type(span.get('end')) is not int
-                or span['start'] < 0 or span['end'] < span['start'] for span in spans):
-            return None
-        if sum(span['end'] - span['start'] for span in spans) != len(values.encode('utf-8')):
+        if not _rust_bridge.call(
+            'handlers.validate_provenance_spans',
+            {'spans': spans, 'utf8_len': len(values.encode('utf-8'))},
+            sanitize=True,
+        ):
             return None
     partial = {**result, 'nextCursor': cursor, 'truncated': True}
     if partial.get('coverage') == 'complete':
         partial['coverage'] = 'incomplete'
     if is_read:
         partial.pop('sizeBytes', None)
-    # Cursor signatures and integer widths may change at the source. Actual
-    # returned pages are still measured; this margin is only a planning hint.
     planning_budget = max(1, token_budget - min(64, max(1, token_budget // 20)))
 
     def prefix(count):
-        selected = values[:count]
-        candidate = {**partial, 'content' if is_read else 'items': selected}
-        extent = len(selected.encode('utf-8')) if is_read else count
-        if spans is not None:
-            remaining = extent
-            selected_spans = []
-            for span in spans:
-                if remaining <= 0:
-                    break
-                taken = min(remaining, span['end'] - span['start'])
-                if taken:
-                    selected_spans.append({**span, 'end': span['start'] + taken})
-                    remaining -= taken
-            candidate['provenance'] = selected_spans
-        return candidate, extent
+        res = _rust_bridge.call(
+            'handlers.build_prefix_candidate',
+            {
+                'partial': partial,
+                'is_read': is_read,
+                'values': values,
+                'count': int(count),
+                'spans': spans,
+            },
+            sanitize=True,
+        )
+        return res['candidate'], int(res['extent'])
 
     smallest, best = prefix(1)
     low_cost = count_page(smallest)
     if low_cost > planning_budget:
         return None
     low, high, high_cost = 1, len(values), source_tokens
-    # A minimum-prefix probe plus at most three interpolated probes bounds
-    # tokenizer work. The observed full-page cost is already available. Binary
-    # search to the final character spent more CPU than the avoided queries.
     for _ in range(3):
         if high - low <= 1:
             break

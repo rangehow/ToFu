@@ -1,762 +1,247 @@
-"""Tests for supervisor.py — the remote start/stop daemon for Tofu projects.
+"""Tests for ``supervisor.py`` exec shim, ``supervisor.sh`` watchdog, and ``supervisor_protocol.py``.
 
-Covers the pure logic (allow-list, status parsing, idempotency, auth) and a
-live HTTP round-trip against a fake project dir containing stub server.py /
-stop.sh scripts, so no real Tofu server is spawned.
-
-Run: pytest -p no:napari tests/server/test_supervisor.py
+Phase 2 cutover retired the Python supervisor HTTP daemon; Rust ``tofu-manager``
+is the sole lifecycle manager (covered by ``packages/tofu-manager`` unit tests
+and ``tests/server/rust_manager_parity/``). This module specifies:
+  1. ``supervisor.py`` binary resolution, fail-closed errors, and ``os.execv``
+     delegation into ``tofu-manager manager --source-root <checkout>``.
+  2. ``supervisor_protocol.py`` client fingerprint, generation matching,
+     refresh timeout/refusal/legacy compatibility, and production guardrails.
+  3. ``supervisor.sh`` setsid/watchdog detachment, per-port PID ownership,
+     owner-exit retirement, checkout-sentinel retirement, escalating fast-fail
+     backoff, and fail-closed Rust binary discovery.
 """
+from __future__ import annotations
 
 import contextlib
 import json
 import os
+from pathlib import Path
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.request
-import urllib.error
-import shutil
 
 import pytest
-
-from tofu_db._loopback import bind_ephemeral_loopback
 
 import server_manager
 import supervisor
 import supervisor_protocol
 
-
 pytestmark = pytest.mark.unit
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REAL_SUPERVISOR_SH = os.path.join(_REPO_ROOT, 'supervisor.sh')
 
-def test_repeated_shutdown_signals_defer_logging_and_close_once(monkeypatch):
-    """Group SIGTERM plus watchdog forwarding must not reenter buffered I/O."""
-    handlers = {}
-    in_signal = False
-    shutdown_calls = []
-    closed = []
-    logs = []
-    stopped = threading.Event()
+_needs_bash_setsid = pytest.mark.skipif(
+    shutil.which('bash') is None or shutil.which('setsid') is None,
+    reason='requires bash + setsid (util-linux)',
+)
 
-    class FakeServer:
-        def serve_forever(self):
-            nonlocal in_signal
-            try:
-                in_signal = True
-                handlers[signal.SIGTERM](signal.SIGTERM, None)
-                handlers[signal.SIGTERM](signal.SIGTERM, None)
-            finally:
-                in_signal = False
-            assert stopped.wait(2), 'signal did not wake the serving loop'
 
-        def shutdown(self):
-            shutdown_calls.append(True)
-            stopped.set()
+def _write_fake_rust_manager(path: Path, tag: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nprintf "%s|%s\\n" "{tag}" "$*"\n', encoding='utf-8')
+    os.chmod(path, 0o755)
 
-        def server_close(self):
-            closed.append(True)
 
-    def log_info(message, *args):
-        if in_signal and threading.current_thread() is threading.main_thread():
-            raise RuntimeError('reentrant call inside buffered log writer')
-        logs.append((message, args))
-
-    monkeypatch.setattr(supervisor, 'build_server', FakeServer)
-    monkeypatch.setattr(
-        supervisor.signal, 'signal',
-        lambda signum, callback: handlers.__setitem__(signum, callback))
-    monkeypatch.setattr(supervisor.logger, 'info', log_info)
-
-    supervisor.main()
-
-    assert shutdown_calls == [True]
-    assert closed == [True]
-    assert sum('Received signal' in message for message, _ in logs) == 1
-
-
-# ── fixtures ──────────────────────────────────────────────────────────
-
-def _make_project(tmp_path, with_scripts=True):
-    """Create a fake project dir with stub server.py / stop.sh + data/."""
-    proj = tmp_path / 'proj'
-    proj.mkdir()
-    (proj / 'data').mkdir()
-    if with_scripts:
-        # A stub server.py that just sleeps; a stub stop.sh that exits 0.
-        (proj / 'server.py').write_text('import time; time.sleep(300)\n')
-        (proj / 'stop.sh').write_text('#!/usr/bin/env bash\necho stopped\nexit 0\n')
-        os.chmod(proj / 'stop.sh', 0o755)
-    return proj
-
-
-def _write_lock(proj, pid, host='thishost'):
-    (proj / 'data' / '.server.lock').write_text(f'{pid}@{host}\n')
-
-
-# ── allow-list ────────────────────────────────────────────────────────
-
-def test_parse_allowlist_normalizes_and_dedupes(tmp_path):
-    a = str(tmp_path / 'a')
-    raw = f'{a}{os.pathsep}{a}{os.pathsep}  {os.pathsep}'
-    result = supervisor.parse_allowlist(raw)
-    assert result == {os.path.realpath(a)}
-
-
-def test_parse_allowlist_empty():
-    assert supervisor.parse_allowlist('') == set()
-    assert supervisor.parse_allowlist(None) == set()
-
-
-def test_parse_owner_pid_is_explicit_and_validated():
-    assert supervisor.parse_owner_pid(None) is None
-    assert supervisor.parse_owner_pid('') is None
-    assert supervisor.parse_owner_pid(' 42 ') == 42
-    for invalid in ('not-a-pid', '0', '-1'):
-        with pytest.raises(ValueError, match='positive PID'):
-            supervisor.parse_owner_pid(invalid)
-
-
-def test_supervisor_source_fingerprint_changes_with_dependency_content(tmp_path):
-    for relative_name in supervisor_protocol.SUPERVISOR_SOURCE_FILES:
-        (tmp_path / relative_name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / relative_name).write_text(relative_name, encoding='utf-8')
-    before = supervisor_protocol.supervisor_source_fingerprint(str(tmp_path))
-    (tmp_path / 'runtime_guards.py').write_text('new policy', encoding='utf-8')
-    after = supervisor_protocol.supervisor_source_fingerprint(str(tmp_path))
-    assert len(before) == 64
-    assert before != after
-
-
-def test_supervisor_generation_match_requires_loaded_source_root(tmp_path):
-    for relative_name in supervisor_protocol.SUPERVISOR_SOURCE_FILES:
-        (tmp_path / relative_name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / relative_name).write_text(relative_name, encoding='utf-8')
-    project = os.path.realpath(str(tmp_path))
-    fingerprint = supervisor_protocol.supervisor_source_fingerprint(project)
-    health = {
-        'ok': True,
-        'projects': [project],
-        'sourceProjectPath': project,
-        'sourceFingerprint': fingerprint,
-    }
-    assert supervisor_protocol.supervisor_generation_matches(health, project)
-    health['sourceFingerprint'] = '0' * 64
-    assert not supervisor_protocol.supervisor_generation_matches(health, project)
-
-
-def test_deferred_restart_is_deduplicated_and_runs_after_ack_window(monkeypatch):
-    monkeypatch.setattr(supervisor, '_worker_quiescence', lambda manager: True)
-    restarted = threading.Event()
-
-    class _Manager:
-        def restart(self, *, source):
-            assert source == 'http-deferred'
-            restarted.set()
-            return {'ok': True}
-
-    class _Server:
-        managers = {'/project': _Manager()}
-
-    server = _Server()
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred') is True
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred') is False
-    assert restarted.wait(timeout=2)
-
-
-def test_deferred_restart_threads_requested_at_into_manager_kwargs(monkeypatch):
-    monkeypatch.setattr(supervisor, '_worker_quiescence', lambda manager: True)
-    restarted = threading.Event()
-    seen = {}
-
-    class _Manager:
-        def restart(self, *, source, requested_at=None):
-            seen['source'] = source
-            seen['requested_at'] = requested_at
-            restarted.set()
-            return {'ok': True}
-
-    class _Server:
-        managers = {'/project': _Manager()}
-
-    epoch = time.time() - 1.5
-    server = _Server()
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred',
-        requested_at=epoch) is True
-    assert restarted.wait(timeout=2)
-    assert seen == {'source': 'http-deferred', 'requested_at': epoch}
-
-    # Without an epoch the manager sees the plain call (legacy doubles keep
-    # working unchanged).
-    seen.clear()
-    restarted.clear()
-
-    class _LegacyManager:
-        def restart(self, *, source):
-            restarted.set()
-            return {'ok': True}
-
-    server.managers['/project'] = _LegacyManager()
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred') is True
-    assert restarted.wait(timeout=2)
-
-
-def test_deferred_restart_waits_for_worker_quiescence(monkeypatch):
-    restarted = threading.Event()
-    polls = []
-
-    class _Manager:
-        def restart(self, *, source):
-            restarted.set()
-            return {'ok': True}
-
-    class _Server:
-        managers = {'/project': _Manager()}
-
-    states = iter([False, False, True])
-
-    def _probe(manager):
-        polls.append(time.monotonic())
-        return next(states)
-
-    monkeypatch.setattr(supervisor, '_worker_quiescence', _probe)
-    monkeypatch.setenv(supervisor.ENV_DEFER_QUIESCE_POLL_S, '0.01')
-    server = _Server()
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred') is True
-    assert restarted.wait(timeout=5)
-    assert len(polls) == 3
-
-
-def test_await_worker_quiescence_outcomes(monkeypatch):
-    monkeypatch.setattr(
-        supervisor, '_worker_quiescence', lambda manager: False)
-    assert supervisor._await_worker_quiescence(
-        object(), max_wait_s=0.05, poll_s=0.01) == 'timeout'
-    monkeypatch.setattr(
-        supervisor, '_worker_quiescence', lambda manager: None)
-    assert supervisor._await_worker_quiescence(
-        object(), max_wait_s=5.0, poll_s=0.01) == 'unknown'
-    monkeypatch.setattr(
-        supervisor, '_worker_quiescence', lambda manager: True)
-    assert supervisor._await_worker_quiescence(
-        object(), max_wait_s=5.0, poll_s=0.01) == 'quiet'
-
-
-def test_deferred_quiesce_max_wait_s_by_source(monkeypatch):
-    monkeypatch.delenv(supervisor.ENV_DEFER_QUIESCE_MAX_WAIT_S, raising=False)
-    monkeypatch.delenv(
-        supervisor.ENV_APPLICATION_DEFER_QUIESCE_MAX_WAIT_S, raising=False)
-    assert supervisor.deferred_quiesce_max_wait_s('application-update') == 0.0
-    assert supervisor.deferred_quiesce_max_wait_s('http-deferred') == 3600.0
-    assert supervisor.deferred_quiesce_max_wait_s('application-test') == 3600.0
-    assert supervisor.deferred_quiesce_max_wait_s('application-unknown') == 3600.0
-    monkeypatch.setenv(supervisor.ENV_DEFER_QUIESCE_MAX_WAIT_S, '8')
-    assert supervisor.deferred_quiesce_max_wait_s('application-update') == 8.0
-
-
-def test_approved_application_restart_does_not_repeat_interruption_wait(monkeypatch):
-    restarted = threading.Event()
-    seen = {}
-
-    class _Manager:
-        def restart(self, *, source):
-            restarted.set()
-            return {'ok': True}
-
-    class _Server:
-        managers = {'/project': _Manager()}
-
-    def _await(manager, *, max_wait_s, poll_s):
-        seen['max_wait_s'] = max_wait_s
-        return 'timeout'
-
-    monkeypatch.setattr(supervisor, '_await_worker_quiescence', _await)
-    monkeypatch.delenv(supervisor.ENV_DEFER_QUIESCE_MAX_WAIT_S, raising=False)
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        _Server(), '/project', source='application-update') is True
-    assert restarted.wait(timeout=2)
-    assert seen == {}, 'approved interruption must not wait for unrelated tasks to finish'
-
-
-def test_application_restart_preserves_explicit_quiescence_wait(monkeypatch):
-    restarted = threading.Event()
-    waits = []
-
-    class Manager:
-        def restart(self, *, source):
-            restarted.set()
-            return {'ok': True}
-
-    class Server:
-        managers = {'/project': Manager()}
-
-    monkeypatch.delenv(supervisor.ENV_DEFER_QUIESCE_MAX_WAIT_S, raising=False)
-    monkeypatch.setenv(supervisor.ENV_APPLICATION_DEFER_QUIESCE_MAX_WAIT_S, '4')
-    monkeypatch.setattr(supervisor, '_await_worker_quiescence',
-                        lambda _manager, *, max_wait_s, poll_s:
-                        waits.append(max_wait_s) or 'timeout')
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        Server(), '/project', source='application-update') is True
-    assert restarted.wait(timeout=2)
-    assert waits == [4.0]
-
-
-def test_worker_quiescence_probe_semantics(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    manager = SimpleNamespace(data_dir=tmp_path, port=15000)
-    monkeypatch.setattr(
-        supervisor, '_read_probe_json',
-        lambda url, *, timeout, context=None: (404, {'ok': False}))
-    assert supervisor._worker_quiescence(manager) is None
-    seen = []
-
-    def _probe(url, *, timeout, context=None):
-        seen.append(url)
-        return 200, {'ok': True, 'quiet': True, 'runningTasks': 0}
-
-    monkeypatch.setattr(supervisor, '_read_probe_json', _probe)
-    assert supervisor._worker_quiescence(manager) is True
-    assert seen[0].endswith('/health/quiescence')
-
-
-def test_is_allowed_requires_membership_and_scripts(tmp_path):
-    proj = _make_project(tmp_path)
-    allow = {os.path.realpath(str(proj))}
-    assert supervisor.is_allowed(str(proj), allow) is True
-    # Not in allow-list.
-    assert supervisor.is_allowed(str(proj), set()) is False
-    # Empty path.
-    assert supervisor.is_allowed('', allow) is False
-
-
-def test_is_allowed_rejects_traversal(tmp_path):
-    """A '..' path that canonicalises OUTSIDE the allow-list is rejected."""
-    proj = _make_project(tmp_path)
-    allow = {os.path.realpath(str(proj))}
-    sneaky = str(proj / '..' / 'proj' / '..' / 'other')
-    assert supervisor.is_allowed(sneaky, allow) is False
-
-
-def test_is_allowed_rejects_dir_without_scripts(tmp_path):
-    proj = _make_project(tmp_path, with_scripts=False)
-    allow = {os.path.realpath(str(proj))}
-    # In allow-list but missing server.py/stop.sh → not runnable.
-    assert supervisor.is_allowed(str(proj), allow) is False
-
-
-# ── status ────────────────────────────────────────────────────────────
-
-def test_read_status_no_lock(tmp_path):
-    proj = _make_project(tmp_path)
-    st = supervisor.read_status(str(proj))
-    assert st['running'] is False
-    assert st['lockPresent'] is False
-    assert st['pid'] is None
-
-
-def test_read_status_stale_lock_dead_pid(tmp_path):
-    proj = _make_project(tmp_path)
-    # A pid that is (almost certainly) not alive.
-    _write_lock(proj, 999999)
-    st = supervisor.read_status(str(proj))
-    assert st['lockPresent'] is True
-    assert st['running'] is False
-    assert st['stale'] is True
-
-
-def test_read_status_malformed_lock(tmp_path):
-    proj = _make_project(tmp_path)
-    (proj / 'data' / '.server.lock').write_text('garbage-no-at-sign\n')
-    st = supervisor.read_status(str(proj))
-    assert st['running'] is False
-    assert st['stale'] is True
-
-
-def test_read_status_running(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    _write_lock(proj, 4242)
-    # Force the liveness probe to say "yes, that's a live server.py".
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: pid == 4242)
-    st = supervisor.read_status(str(proj))
-    assert st['running'] is True
-    assert st['pid'] == 4242
-
-
-# ── start idempotency ─────────────────────────────────────────────────
-
-def test_do_start_idempotent_when_running(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    _write_lock(proj, 4242)
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: True)
-    spawned = []
-    monkeypatch.setattr(supervisor.subprocess, 'Popen',
-                        lambda *a, **k: spawned.append(a) or pytest.fail('spawned'))
-    res = supervisor.do_start(str(proj))
-    assert res['ok'] is True
-    assert res['alreadyRunning'] is True
-    assert spawned == []  # no second process
-
-
-def test_do_start_spawns_when_stopped(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-
-    class FakeProc:
-        pid = 7777
-
-    calls = {}
-
-    def fake_popen(cmd, **kw):
-        calls['cmd'] = cmd
-        calls['cwd'] = kw.get('cwd')
-        calls['new_session'] = kw.get('start_new_session')
-        return FakeProc()
-
-    monkeypatch.setattr(supervisor.subprocess, 'Popen', fake_popen)
-    res = supervisor.do_start(str(proj))
-    assert res['ok'] is True
-    assert res['alreadyRunning'] is False
-    assert res['launcherPid'] == 7777
-    assert calls['cmd'][1] == 'server.py'
-    assert calls['cwd'] == os.path.realpath(str(proj))
-    assert calls['new_session'] is True
-
-
-def test_do_start_takes_current_dotenv_over_stale_supervisor_env(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    canon = os.path.realpath(str(proj))
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-    monkeypatch.setenv('CODEX_HOME', '/stale-supervisor-launch-shell/.codex-local')
-    monkeypatch.setenv('TOFU_AMBIENT_ONLY_SENTINEL', 'ambient')
-    monkeypatch.setenv('TOFU_AGENT_QUEUE_CAPACITY', '2')
-    (proj / '.env').write_text(
-        'CODEX_HOME=/current-project-dotenv/.codex\n'
-        'TOFU_PROJECT_PATH=/another/project\n'
-        'TOFU_EXTERNAL_CONSOLE_LOG=/another/console.log\n'
-        'TOFU_AGENT_QUEUE_CAPACITY=8\n')
-    spawned = {}
-
-    class FakeProc:
-        pid = 7778
-
-    def fake_popen(cmd, **kw):
-        spawned.update(kw['env'])
-        return FakeProc()
-
-    monkeypatch.setattr(supervisor.subprocess, 'Popen', fake_popen)
-    assert supervisor.do_start(str(proj))['ok'] is True
-    assert spawned['CODEX_HOME'] == '/current-project-dotenv/.codex'
-    assert spawned['TOFU_AMBIENT_ONLY_SENTINEL'] == 'ambient'
-    assert spawned['TOFU_PROJECT_PATH'] == canon
-    assert spawned['TOFU_EXTERNAL_CONSOLE_LOG'] == os.path.join(
-        canon, 'data', 'supervisor-server.log')
-    assert spawned['TOFU_AGENT_QUEUE_CAPACITY'] == '8'
-    assert os.environ['CODEX_HOME'] == '/stale-supervisor-launch-shell/.codex-local'
-
-
-def test_do_start_with_non_utf8_dotenv_spawns_on_inherited_values(
-        tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-    monkeypatch.setenv('CODEX_HOME', '/stale-supervisor-launch-shell/.codex-local')
-    monkeypatch.delenv('TOFU_AGENT_QUEUE_CAPACITY', raising=False)
-    (proj / '.env').write_bytes(
-        b'CODEX_HOME=/current-project-dotenv/.codex\n'
-        b'TOFU_AGENT_QUEUE_CAPACITY=8\n\xff\n')
-    spawned = {}
-
-    class FakeProc:
-        pid = 7779
-
-    def fake_popen(cmd, **kw):
-        spawned.update(kw['env'])
-        return FakeProc()
-
-    monkeypatch.setattr(supervisor.subprocess, 'Popen', fake_popen)
-    result = supervisor.do_start(str(proj))
-
-    assert result['ok'] is True, result
-    assert spawned['CODEX_HOME'] == '/stale-supervisor-launch-shell/.codex-local'
-    assert 'TOFU_AGENT_QUEUE_CAPACITY' not in spawned
-
-
-# ── stop ──────────────────────────────────────────────────────────────
-
-def test_do_stop_runs_stop_sh(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-    res = supervisor.do_stop(str(proj))
-    # stub stop.sh exits 0 → ok.
-    assert res['ok'] is True
-    assert res['exitCode'] == 0
-
-
-def test_do_stop_missing_script(tmp_path):
-    proj = _make_project(tmp_path, with_scripts=False)
-    res = supervisor.do_stop(str(proj))
-    assert res['ok'] is False
-    assert 'stop.sh not found' in res['message']
-
-
-def test_do_stop_refused_exit1(tmp_path, monkeypatch):
-    proj = _make_project(tmp_path)
-    (proj / 'stop.sh').write_text('#!/usr/bin/env bash\nexit 1\n')
-    os.chmod(proj / 'stop.sh', 0o755)
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-    res = supervisor.do_stop(str(proj))
-    assert res['ok'] is False   # exit 1 = refused
-    assert res['exitCode'] == 1
-
-
-# ── auth helpers ──────────────────────────────────────────────────────
-
-# ── live HTTP round-trip ──────────────────────────────────────────────
-
-@pytest.fixture
-def live_server(tmp_path, monkeypatch):
-    """Start the real ThreadingHTTPServer on an ephemeral port (no auth)."""
-    proj = _make_project(tmp_path)
-    canon = os.path.realpath(str(proj))
-    monkeypatch.setenv(supervisor.ENV_HOST, '127.0.0.1')
-    monkeypatch.setenv(supervisor.ENV_PORT, '0')      # ephemeral
-    monkeypatch.setenv(supervisor.ENV_PROJECTS, canon)
-    monkeypatch.setattr(
-        server_manager,
-        'run_frontend_preflight',
-        lambda *_args, **_kwargs: (True, ''),
+def _clean_path_without_tofu_manager() -> str:
+    return os.pathsep.join(
+        entry for entry in os.environ.get('PATH', '').split(os.pathsep)
+        if not (entry and os.path.isfile(os.path.join(entry, 'tofu-manager')))
     )
-    # The project manager's worker port must be isolated from the developer's
-    # real :15000 server; the stub never binds it, but conflict detection is
-    # deliberately strict before spawn.
-    with socket.socket() as worker_socket:
-        bind_ephemeral_loopback(worker_socket)
-        monkeypatch.setenv('PORT', str(worker_socket.getsockname()[1]))
-    # Never actually spawn server.py in the HTTP test.
-    monkeypatch.setattr(supervisor, '_pid_is_server', lambda pid: False)
-    httpd = supervisor.build_server()
-    host, port = httpd.server_address
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t.start()
-    yield {'base': f'http://{host}:{port}', 'proj': canon}
-    for manager in httpd.managers.values():
-        manager.stop(source='test-cleanup')
-    httpd.shutdown()
-    httpd.server_close()
 
 
-def _req(url, method='GET', token=None, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    if token:
-        req.add_header('Authorization', f'Bearer {token}')
-    if data:
-        req.add_header('Content-Type', 'application/json')
-    try:
-        with supervisor_protocol.loopback_urlopen(req, timeout=5) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode())
+def _real_rust_manager_binary() -> Path | None:
+    configured = os.environ.get('TOFU_MANAGER_BINARY', '').strip()
+    if configured and configured != 'python':
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    for candidate in (
+        Path(_REPO_ROOT) / 'target' / 'release' / 'tofu-manager',
+        Path(_REPO_ROOT) / 'target' / 'debug' / 'tofu-manager',
+        Path(_REPO_ROOT) / 'packages' / 'tofu-manager' / 'target' / 'release' / 'tofu-manager',
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
-def test_http_health_no_auth(live_server):
-    status, body = _req(live_server['base'] + '/health')
-    assert status == 200
-    assert body['ok'] is True
-    assert body['version'] == supervisor_protocol.SUPERVISOR_VERSION
-    assert body['protocolVersion'] \
-        == supervisor_protocol.SUPERVISOR_PROTOCOL_VERSION
-    assert len(body['sourceFingerprint']) == 64
-    assert body['sourceProjectPath'] == os.path.realpath(
-        os.path.dirname(supervisor.__file__))
+# ── supervisor.py thin exec shim ──────────────────────────────────────────────
+
+def test_supervisor_py_resolves_tofu_manager_precedence_and_fails_closed(tmp_path):
+    base = tmp_path / 'checkout'
+    base.mkdir()
+    safe_path = _clean_path_without_tofu_manager()
+
+    # 1. Missing binary fails closed with build hint.
+    with pytest.raises(RuntimeError, match='cargo build --release -p tofu-manager'):
+        supervisor.resolve_manager_binary(base, {'PATH': safe_path})
+
+    # 2. Retired TOFU_MANAGER_BINARY=python fails closed explicitly.
+    with pytest.raises(RuntimeError, match='retired in Phase 2'):
+        supervisor.resolve_manager_binary(
+            base, {'PATH': safe_path, 'TOFU_MANAGER_BINARY': 'python'})
+
+    # 3. Non-existent explicit TOFU_MANAGER_BINARY fails closed.
+    with pytest.raises(RuntimeError, match='cargo build --release -p tofu-manager'):
+        supervisor.resolve_manager_binary(
+            base, {'PATH': safe_path, 'TOFU_MANAGER_BINARY': str(tmp_path / 'missing')})
+
+    # 4. PATH discovery works when no in-tree binary exists.
+    path_bin_dir = tmp_path / 'path-bin'
+    path_bin = path_bin_dir / 'tofu-manager'
+    _write_fake_rust_manager(path_bin, 'path-rust')
+    path_with_rust = f'{path_bin_dir}{os.pathsep}{safe_path}'
+    assert supervisor.resolve_manager_binary(base, {'PATH': path_with_rust}) == str(path_bin)
+
+    # 5. Crate-local release output beats PATH.
+    crate_bin = base / 'packages' / 'tofu-manager' / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(crate_bin, 'crate-rust')
+    assert supervisor.resolve_manager_binary(base, {'PATH': path_with_rust}) == str(crate_bin)
+
+    # 6. Workspace release output beats crate-local and PATH.
+    workspace_bin = base / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(workspace_bin, 'workspace-rust')
+    assert supervisor.resolve_manager_binary(base, {'PATH': path_with_rust}) == str(workspace_bin)
+
+    # 7. Explicit TOFU_MANAGER_BINARY override beats everything.
+    explicit_bin = tmp_path / 'explicit-manager'
+    _write_fake_rust_manager(explicit_bin, 'explicit-rust')
+    assert supervisor.resolve_manager_binary(
+        base, {'PATH': path_with_rust, 'TOFU_MANAGER_BINARY': str(explicit_bin)}
+    ) == str(explicit_bin)
 
 
-def _closure_project(tmp_path):
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    project = tmp_path / 'reload-project'
-    project.mkdir()
-    (project / 'data').mkdir()
-    (project / 'logs').mkdir()
-    # Deliberately only the declared closure: it is the generation identity,
-    # so a module the manager loads outside it would survive an update stale.
-    for name in supervisor_protocol.SUPERVISOR_SOURCE_FILES:
-        (project / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(os.path.join(root, name), project / name)
-    (project / 'server.py').write_text(
-        'import time; time.sleep(300)\n', encoding='utf-8')
-    (project / 'stop.sh').write_text(
-        '#!/usr/bin/env bash\nexit 0\n', encoding='utf-8')
-    os.chmod(project / 'stop.sh', 0o755)
-    return project
+def test_supervisor_py_main_execs_tofu_manager_with_source_root(tmp_path, monkeypatch):
+    fake_bin = tmp_path / 'tofu-manager'
+    _write_fake_rust_manager(fake_bin, 'shim-exec')
+    monkeypatch.setenv('TOFU_MANAGER_BINARY', str(fake_bin))
+
+    res = subprocess.run(
+        [sys.executable, str(Path(_REPO_ROOT) / 'supervisor.py')],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == f'shim-exec|manager --source-root {Path(_REPO_ROOT).resolve()}'
 
 
-@contextlib.contextmanager
-def _real_supervisor(project):
-    """Run *project*'s supervisor.py on a private loopback port."""
-    with socket.socket() as probe:
-        bind_ephemeral_loopback(probe)
-        port = int(probe.getsockname()[1])
+def test_supervisor_py_main_exits_nonzero_when_binary_missing(tmp_path):
+    proj = tmp_path / 'unbuilt'
+    proj.mkdir()
+    shutil.copy2(Path(_REPO_ROOT) / 'supervisor.py', proj / 'supervisor.py')
     env = {
-        **{key: value for key, value in os.environ.items()
-           if key != 'PYTHONPATH'},
+        key: value for key, value in os.environ.items()
+        if key != 'TOFU_MANAGER_BINARY'
+    }
+    env['PATH'] = _clean_path_without_tofu_manager()
+    res = subprocess.run(
+        [sys.executable, str(proj / 'supervisor.py')],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 1
+    assert 'cargo build --release -p tofu-manager' in res.stderr
+
+
+@pytest.mark.serial
+def test_supervisor_py_exec_shim_launches_real_rust_manager(tmp_path):
+    """Running ``python3 supervisor.py`` seamlessly execs into Rust ``tofu-manager``."""
+    binary = _real_rust_manager_binary()
+    if binary is None:
+        pytest.skip('Rust tofu-manager binary not built')
+    project = tmp_path / 'project'
+    (project / 'data').mkdir(parents=True)
+    (project / 'logs').mkdir()
+    with contextlib.closing(socket.socket()) as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    env = {
+        **os.environ,
+        'TOFU_MANAGER_BINARY': str(binary),
         'TOFU_SUPERVISOR_HOST': '127.0.0.1',
         'TOFU_SUPERVISOR_PORT': str(port),
         'TOFU_SUPERVISOR_PROJECTS': str(project),
         'TOFU_SUPERVISOR_PYTHON': sys.executable,
+        'TOFU_SUPERVISOR_OWNER_PID': str(os.getpid()),
     }
-    startup_log = project / 'logs' / 'supervisor-startup.log'
-    with startup_log.open('wb') as startup_output:
-        # -S: an editable install's finder would otherwise satisfy a missing
-        # module from the checkout the environment was installed from.
-        process = subprocess.Popen(
-            [sys.executable, '-S', 'supervisor.py'],
-            cwd=project,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=startup_output,
-            start_new_session=True,
-        )
-    base = f'http://127.0.0.1:{port}'
+    process = subprocess.Popen(
+        [sys.executable, str(Path(_REPO_ROOT) / 'supervisor.py')],
+        cwd=_REPO_ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        before = None
-        for _ in range(100):
+        health = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                err = process.stderr.read().decode(errors='replace')
+                pytest.fail(f'supervisor.py shim exited {process.returncode}: {err}')
             try:
-                status, before = _req(base + '/health')
+                with urllib.request.urlopen(
+                        f'http://127.0.0.1:{port}/health', timeout=2) as resp:
+                    health = json.loads(resp.read())
+                break
             except OSError:
                 time.sleep(0.05)
-                continue
-            if status == 200:
-                break
-        assert before and before['managerPid'] == process.pid, startup_log.read_text()[-2000:]
-        yield process, base, env, before
+        assert health is not None
+        assert health['ok'] is True
+        assert health['implementation'] == 'rust'
+        assert health['managerPid'] == process.pid
     finally:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        if process.poll() is None:
+            process.terminate()
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.wait(timeout=5)
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        process.stderr.close()
 
 
-@pytest.mark.serial
-def test_real_supervisor_reexec_loads_new_generation_with_same_pid(tmp_path):
-    project = _closure_project(tmp_path)
-    with _real_supervisor(project) as (process, base, _environment, before):
-        policy = project / 'runtime_guards.py'
-        policy.write_text(
-            policy.read_text(encoding='utf-8') + '\n# next generation\n',
-            encoding='utf-8')
-        expected = supervisor_protocol.supervisor_source_fingerprint(
-            str(project))
-        status, accepted = _req(
-            base + '/reload',
-            method='POST',
-            body={
-                'projectPath': str(project),
-                'expectedFingerprint': expected,
-                'source': 'pytest',
-            },
-        )
-        assert status == 202
-        assert accepted['reloading'] is True
+# ── supervisor_protocol.py client contracts ───────────────────────────────────
 
-        after = None
-        for _ in range(160):
-            try:
-                status, candidate = _req(base + '/health')
-            except OSError:
-                time.sleep(0.05)
-                continue
-            if status == 200 and candidate.get('sourceFingerprint') == expected:
-                after = candidate
-                break
-            time.sleep(0.05)
-        assert after is not None
-        assert after['managerPid'] == process.pid
-        assert after['startedAt'] >= before['startedAt']
+def test_supervisor_source_fingerprint_changes_with_dependency_content(tmp_path):
+    for relative in supervisor_protocol.SUPERVISOR_SOURCE_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'# {relative}\n', encoding='utf-8')
+    first = supervisor_protocol.supervisor_source_fingerprint(str(tmp_path))
+    (tmp_path / 'runtime_guards.py').write_text('# updated\n', encoding='utf-8')
+    second = supervisor_protocol.supervisor_source_fingerprint(str(tmp_path))
+    assert first != second
 
 
-def test_real_supervisor_reloads_in_place_when_its_closure_definition_changes(tmp_path):
-    """A generation that extends SUPERVISOR_SOURCE_FILES still re-execs in place.
-
-    The running manager can only hash disk with its own, older closure list,
-    so it never agrees with the newer client's fingerprint. Treating that
-    refusal as a pre-protocol manager signalled it instead (2026-11-05), and
-    the manager-bound storage host drained under the preserved worker.
-    """
-    project = _closure_project(tmp_path)
-    protocol = project / 'supervisor_protocol.py'
-    current = protocol.read_text(encoding='utf-8')
-    previous = current.replace("    'bootstrap_pkg/process_roles.py',\n", '', 1)
-    assert previous != current
-    protocol.write_text(previous, encoding='utf-8')
-    with _real_supervisor(project) as (process, base, environment, before):
-        protocol.write_text(current, encoding='utf-8')
-
-        refreshed = supervisor_protocol.refresh_supervisor(
-            str(project), environment=environment, timeout=20.0)
-
-        assert refreshed['reloaded'] is True
-        assert refreshed['managerPid'] == process.pid
-        assert process.poll() is None, 'the manager must re-exec, never be signalled'
-        status, after = _req(base + '/health')
-        assert status == 200
-        assert after['managerPid'] == process.pid
-        assert after['startedAt'] >= before['startedAt']
-        assert after['sourceFingerprint'] == supervisor_protocol.supervisor_source_fingerprint(
-            str(project))
-
-
-def test_a_client_that_loaded_an_older_closure_list_still_proves_the_reexec(tmp_path, monkeypatch):
-    """The refreshing client hashes disk with the closure list on disk, not its import.
-
-    Live incident 2026-11-18 18:01: the serving worker had imported
-    supervisor_protocol before a landing added a closure entry. It and the
-    live manager both hashed disk with the older list, so the manager accepted
-    the reload, re-execed under its pid in 0.4 s and then reported the new
-    list's fingerprint. The worker waited 42 s for its own stale digest and
-    refused the owner's restart (restart_supervisor_stale), and every retry was
-    refused with 409 because the reloaded manager's disk digest never matched
-    the worker's.
-    """
-    project = _closure_project(tmp_path)
-    protocol = project / 'supervisor_protocol.py'
-    current = protocol.read_text(encoding='utf-8')
-    removed = "    'bootstrap_pkg/process_roles.py',\n"
-    previous = current.replace(removed, '', 1)
-    assert previous != current
-    protocol.write_text(previous, encoding='utf-8')
-    with _real_supervisor(project) as (process, base, environment, before):
-        protocol.write_text(current, encoding='utf-8')
-        monkeypatch.setattr(supervisor_protocol, 'SUPERVISOR_SOURCE_FILES', tuple(
-            name for name in supervisor_protocol.SUPERVISOR_SOURCE_FILES
-            if name != 'bootstrap_pkg/process_roles.py'))
-
-        refreshed = supervisor_protocol.refresh_supervisor(
-            str(project), environment=environment, timeout=20.0)
-
-        assert refreshed['reloaded'] is True
-        assert refreshed['managerPid'] == process.pid
-        assert process.poll() is None
-        status, after = _req(base + '/health')
-        assert after['startedAt'] > before['startedAt']
-        assert after['sourceFingerprint'] == refreshed['sourceFingerprint']
-        again = supervisor_protocol.refresh_supervisor(
-            str(project), environment=environment, timeout=5.0)
-        assert again['reloaded'] is False
+def test_supervisor_generation_match_requires_loaded_source_root(tmp_path):
+    for relative in supervisor_protocol.SUPERVISOR_SOURCE_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'# {relative}\n', encoding='utf-8')
+    digest = supervisor_protocol.supervisor_source_fingerprint(str(tmp_path))
+    health = {
+        'ok': True,
+        'projects': [os.path.realpath(tmp_path)],
+        'sourceProjectPath': os.path.realpath(tmp_path),
+        'sourceFingerprint': digest,
+    }
+    assert supervisor_protocol.supervisor_generation_matches(health, str(tmp_path))
+    health['sourceProjectPath'] = '/tmp/other-checkout'
+    assert not supervisor_protocol.supervisor_generation_matches(health, str(tmp_path))
 
 
 def test_refresh_timeout_names_the_generation_the_manager_answers(tmp_path, monkeypatch):
@@ -786,74 +271,6 @@ def test_refresh_timeout_names_the_generation_the_manager_answers(tmp_path, monk
     assert 'ffffffffffff' in str(refused.value)
 
 
-@pytest.mark.serial
-def test_refresh_waits_out_a_slow_accepted_reexec_without_launching_a_rival(
-        tmp_path, monkeypatch):
-    """An accepted reload re-execs the same manager; its gap is not an absence.
-
-    Live incident od-81d08dc3 (2026-11-17): under load the re-exec took 3.8s,
-    the refresh launched ``supervisor.sh daemon`` into that gap (a second
-    watchdog that loops on "Address already in use" and took the PID file),
-    and the blocking launcher consumed the deadline, so every restart bridge
-    refused while the reloaded manager was in fact healthy.
-    """
-    project = _closure_project(tmp_path)
-    with _real_supervisor(project) as (process, base, environment, before):
-        script = project / 'supervisor.py'
-        # The next generation binds its port only after a gap longer than the
-        # refresh's launch fallback, as the loaded live re-exec did.
-        script.write_text('import time; time.sleep(5)\n'
-                          + script.read_text(encoding='utf-8'), encoding='utf-8')
-        launches = []
-        monkeypatch.setattr(supervisor_protocol, '_launch_supervisor',
-                            lambda *args: launches.append(args))
-
-        refreshed = supervisor_protocol.refresh_supervisor(
-            str(project), environment=environment, timeout=30.0)
-
-        assert launches == [], 'an accepted reload must never launch a rival manager'
-        assert refreshed['reloaded'] is True
-        assert refreshed['reloadAccepted'] is True
-        assert refreshed['managerPid'] == process.pid
-        assert process.poll() is None
-
-
-@pytest.mark.serial
-def test_the_restart_delegate_waits_out_a_reexec_slower_than_twelve_seconds_within_its_budget(
-        tmp_path, monkeypatch):
-    """The refresh inside the real delegate child polls within the delegate's own
-    deadline (DELEGATION_TIMEOUT_SECONDS), not a separate 12 s default: under the
-    live incident's load a healthy reload outlasted 12 s and every bridge refused."""
-    from serverctl_pkg import application_restart
-    project = _closure_project(tmp_path)
-    with _real_supervisor(project) as (process, base, environment, before):
-        script = project / 'supervisor.py'
-        script.write_text('import time; time.sleep(15)\n'
-                          + script.read_text(encoding='utf-8'), encoding='utf-8')
-        for key in ('TOFU_PROJECT_PATH', 'PORT', 'TOFU_MANAGER_PORT'):
-            monkeypatch.delenv(key, raising=False)
-        for key in ('TOFU_SUPERVISOR_HOST', 'TOFU_SUPERVISOR_PORT', 'TOFU_SUPERVISOR_PROJECTS',
-                    'TOFU_SUPERVISOR_PYTHON'):
-            monkeypatch.setenv(key, environment[key])
-        # The delegate child runs from the target checkout (cwd), as in production.
-        # The closure already holds some serverctl_pkg files; identical copies
-        # leave the Supervisor's generation unchanged.
-        shutil.copytree(os.path.join(_REPO_ROOT, 'serverctl_pkg'), project / 'serverctl_pkg',
-                        dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
-        if not (project / 'lib').exists():
-            (project / 'lib').symlink_to(os.path.join(_REPO_ROOT, 'lib'), target_is_directory=True)
-        started = time.monotonic()
-
-        result = application_restart.run_application_restart_control(
-            str(project), stage='delegate', reason='pytest')
-
-        assert time.monotonic() - started > 12.0
-        assert result['ok'] is True
-        assert result['supervisorRefresh']['reloadAccepted'] is True
-        assert result['supervisorRefresh']['managerPid'] == process.pid
-        assert process.poll() is None
-
-
 @pytest.mark.parametrize(('refusal', 'detail'), [
     ({'ok': False, 'httpStatus': 409, 'message': 'Supervisor reload is already in progress.'},
      'already in progress'),
@@ -865,7 +282,6 @@ def test_refresh_never_signals_a_manager_that_speaks_the_reload_protocol(
         tmp_path, monkeypatch, refusal, detail):
     project = tmp_path / 'protocol-project'
     project.mkdir()
-    # A process whose identity passes the pre-protocol retirement checks.
     manager = subprocess.Popen(
         [sys.executable, '-c', 'import time; time.sleep(60)', 'supervisor.py'],
         cwd=project)
@@ -919,206 +335,88 @@ def test_refresh_retires_only_a_verified_pre_protocol_manager(tmp_path, monkeypa
             legacy.wait(timeout=5)
 
 
-def test_http_status_no_auth(live_server):
-    # Personal app: no token anywhere. /status just works.
-    url = live_server['base'] + '/status?projectPath=' + live_server['proj']
-    status, body = _req(url)
-    assert status == 200
-    assert body['ok'] is True
-    assert body['running'] is False
+@pytest.mark.parametrize('clean_environment', [False, True])
+def test_test_client_refuses_production_restart_before_manager_refresh(monkeypatch, clean_environment):
+    calls = []
+    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'test_restart')
+    monkeypatch.setattr(supervisor_protocol, 'refresh_supervisor', lambda *a, **kw: calls.append('refresh'))
+    monkeypatch.setattr(supervisor_protocol, 'request_supervisor_json', lambda *a, **kw: calls.append('request'))
+    environment = {} if clean_environment else None
+    with pytest.raises(supervisor_protocol.SupervisorRefreshError, match='production lifecycle refused'):
+        supervisor_protocol.request_deferred_worker_restart(
+            '/production/tofu', source='application-update', environment=environment)
+    assert calls == []
 
 
-def test_http_status_enforces_allowlist(live_server):
-    # The allow-list is the ONLY guard kept (config, not auth).
-    status, body = _req(live_server['base'] + '/status?projectPath=/etc')
-    assert status == 403
+# ── supervisor.sh setsid/watchdog & Rust binary discovery ─────────────────────
 
-
-def test_http_start_no_auth_works(live_server):
-    # start needs no token now; but stub server.py never binds so it reports
-    # not-yet-running — the call itself must be accepted (200, ok).
-    status, body = _req(live_server['base'] + '/start', method='POST',
-                        body={'projectPath': live_server['proj']})
-    assert status == 200
-    assert body['ok'] is True
-
-
-def test_http_server_retires_when_checkout_ownership_disappears(
-        tmp_path, monkeypatch):
-    """A detached manager cannot outlive its removed source checkout."""
-    proj = _make_project(tmp_path)
-    canon = os.path.realpath(str(proj))
-    monkeypatch.setenv(supervisor.ENV_HOST, '127.0.0.1')
-    monkeypatch.setenv(supervisor.ENV_PORT, '0')
-    monkeypatch.setenv(supervisor.ENV_PROJECTS, canon)
-    # service_actions() asks the project's manager for its status, which probes the worker port:
-    # isolated from the real :15000 server like the live_server fixture's.
-    with socket.socket() as worker_socket:
-        bind_ephemeral_loopback(worker_socket)
-        monkeypatch.setenv('PORT', str(worker_socket.getsockname()[1]))
-    httpd = supervisor.build_server()
-    checkout = tmp_path / 'manager-checkout'
-    checkout.mkdir()
-    sentinel = checkout / 'supervisor.py'
-    sentinel.write_text('# owner\n')
-    clock = [100.0]
-    httpd.ownership = server_manager.SupervisorOwnership(
-        str(sentinel), clock=lambda: clock[0])
-    try:
-        httpd.service_actions()
-        shutil.rmtree(checkout)
-        httpd.service_actions()
-        clock[0] += server_manager.SUPERVISOR_CHECKOUT_MISSING_GRACE_SECONDS
-        with pytest.raises(
-                supervisor.SupervisorOwnershipLost,
-                match='ownership sentinel disappeared'):
-            httpd.service_actions()
-        assert httpd._ownership_retired is True
-    finally:
-        httpd.server_close()
-
-
-def test_http_server_retires_when_ephemeral_owner_disappears(
-        tmp_path, monkeypatch):
-    """Opt-in test/dev supervisors cannot survive their declared owner."""
-    proj = _make_project(tmp_path)
-    canon = os.path.realpath(str(proj))
-    monkeypatch.setenv(supervisor.ENV_HOST, '127.0.0.1')
-    monkeypatch.setenv(supervisor.ENV_PORT, '0')
-    monkeypatch.setenv(supervisor.ENV_PROJECTS, canon)
-    monkeypatch.setenv(supervisor.ENV_OWNER_PID, '424242')
-    with socket.socket() as worker_socket:  # as above: the manager's status probes this port
-        bind_ephemeral_loopback(worker_socket)
-        monkeypatch.setenv('PORT', str(worker_socket.getsockname()[1]))
-    httpd = supervisor.build_server()
-    monkeypatch.setattr(server_manager, 'pid_is_alive', lambda _pid: False)
-    try:
-        assert httpd.ownership.owner_pid == 424242
-        with pytest.raises(
-                supervisor.SupervisorOwnershipLost,
-                match='owner process disappeared'):
-            httpd.service_actions()
-        assert httpd._ownership_retired is True
-    finally:
-        httpd.server_close()
-
-
-def test_http_start_rejects_unlisted_path(live_server):
-    status, body = _req(live_server['base'] + '/start', method='POST',
-                        body={'projectPath': '/etc'})
-    assert status == 403
-
-
-def test_http_stop_roundtrip(live_server):
-    status, body = _req(live_server['base'] + '/stop', method='POST',
-                        body={'projectPath': live_server['proj']})
-    assert status == 200
-    assert body['ok'] is True   # stub stop.sh exits 0
-
-
-# ── supervisor.sh setsid + watchdog + PID-file launch path ────────────
-#
-# The no-systemd fallback must be a REAL durable root: fully detached from the
-# launching terminal (its own session leader, so a terminal-close SIGHUP can't
-# reach it) + a PID file so status/stop can manage it. These drive the actual
-# supervisor.sh via subprocess against a stub supervisor.py that just sleeps.
-
-import signal as _signal
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_REAL_SUPERVISOR_SH = os.path.join(_REPO_ROOT, 'supervisor.sh')
-
-_needs_bash_setsid = pytest.mark.skipif(
-    shutil.which('bash') is None or shutil.which('setsid') is None,
-    reason='requires bash + setsid (util-linux)',
-)
-
-
-def _make_sh_project(tmp_path, neuter_setsid=False):
-    """Copy supervisor.sh + a sleeping stub supervisor.py into a temp dir.
-
-    When *neuter_setsid* is True, rewrite the script to drop ``setsid`` from
-    the launch — the reverted/old behaviour — so we can prove setsid is what
-    provides session detachment.
-    """
+def _make_sh_project(tmp_path: Path, neuter_setsid: bool = False, install_stub_bin: bool = True) -> Path:
+    """Copy supervisor.sh, sentinel supervisor.py, and an optional sleeping stub tofu-manager."""
     proj = tmp_path / 'shproj'
     proj.mkdir()
     (proj / 'data').mkdir()
-    src = open(_REAL_SUPERVISOR_SH).read()
+    src = Path(_REAL_SUPERVISOR_SH).read_text(encoding='utf-8')
     # Disposable shell tests exercise the PID-owned fallback only. Their
     # status/stop paths must never consult or mutate the caller's user unit.
     src = src.replace('set -euo pipefail\n',
                       'set -euo pipefail\nsystemctl() { return 1; }\n', 1)
     if neuter_setsid:
-        # Force the non-setsid path: make `command -v setsid` fail AND turn the
-        # setsid launch into a bare background job in the caller's session.
         src = src.replace('setsid bash "$BASE_DIR/supervisor.sh"',
                           'bash "$BASE_DIR/supervisor.sh"')
-    (proj / 'supervisor.sh').write_text(src)
+    (proj / 'supervisor.sh').write_text(src, encoding='utf-8')
     os.chmod(proj / 'supervisor.sh', 0o755)
-    # Stub daemon target: stay live like supervisor.py, while honoring the
-    # same optional owner boundary so fixture teardown is self-cleaning even
-    # when an assertion bypasses the explicit shell stop.
-    stub = (
-        'import os, time\n'
-        "owner = int(os.environ.get('TOFU_SUPERVISOR_OWNER_PID', '0'))\n"
-        'def owner_gone():\n'
-        '    try:\n'
-        '        os.kill(owner, 0)\n'
-        '    except OSError:\n'
-        '        return True\n'
-        '    try:\n'
-        "        with open(f'/proc/{owner}/stat') as handle:\n"
-        "            return handle.read().rsplit(')', 1)[1].split()[0] in 'ZX'\n"
-        '    except OSError:\n'
-        '        return False\n'
-        'deadline = time.monotonic() + 300\n'
-        'while time.monotonic() < deadline:\n'
-        '    if owner and owner_gone():\n'
-        '        break\n'
-        '    time.sleep(0.05)\n'
-    )
-    (proj / 'supervisor.py').write_text(stub)
+    # Checkout ownership sentinel watched by supervisor.sh and tofu-manager.
+    (proj / 'supervisor.py').write_text('# sentinel\n', encoding='utf-8')
+    if install_stub_bin:
+        stub_bin = proj / 'target' / 'release' / 'tofu-manager'
+        stub_bin.parent.mkdir(parents=True, exist_ok=True)
+        stub_bin.write_text(
+            f'#!{sys.executable}\n'
+            'import os, time\n'
+            "owner = int(os.environ.get('TOFU_SUPERVISOR_OWNER_PID', '0'))\n"
+            'def owner_gone():\n'
+            '    try:\n'
+            '        os.kill(owner, 0)\n'
+            '    except OSError:\n'
+            '        return True\n'
+            '    try:\n'
+            "        with open(f'/proc/{owner}/stat') as handle:\n"
+            "            return handle.read().rsplit(')', 1)[1].split()[0] in 'ZX'\n"
+            '    except OSError:\n'
+            '        return False\n'
+            'deadline = time.monotonic() + 300\n'
+            'while time.monotonic() < deadline:\n'
+            '    if owner and owner_gone():\n'
+            '        break\n'
+            '    time.sleep(0.05)\n',
+            encoding='utf-8',
+        )
+        os.chmod(stub_bin, 0o755)
     return proj
 
 
-@_needs_bash_setsid
-def test_shell_fixture_never_reaches_the_users_systemctl(tmp_path):
-    """Disposable watchdog controls own only their PID group, not a user unit."""
-    import shlex
-
-    proj = _make_sh_project(tmp_path)
-    binaries = tmp_path / 'host-binaries'
-    binaries.mkdir()
-    trace = tmp_path / 'systemctl-calls'
-    host_systemctl = binaries / 'systemctl'
-    host_systemctl.write_text(
-        '#!/bin/sh\n'
-        f'printf "%s\\n" "$*" >> {shlex.quote(str(trace))}\n'
-        'exit 0\n', encoding='utf-8')
-    host_systemctl.chmod(0o755)
-    env = dict(os.environ, PATH=f'{binaries}{os.pathsep}{os.environ["PATH"]}')
-    env.pop('BASH_ENV', None)
-    env.pop('BASH_FUNC_systemctl%%', None)
-    result = subprocess.run(
-        ['bash', str(proj / 'supervisor.sh'), 'stop'], env=env,
-        capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert not trace.exists(), 'a disposable fixture reached the host user unit'
+def _sh_env(proj: Path, **extra: str) -> dict[str, str]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if key != 'TOFU_MANAGER_BINARY'
+    }
+    env['TOFU_SUPERVISOR_PROJECTS'] = str(proj)
+    env.update(extra)
+    return env
 
 
-def _read_pid(proj):
+def _read_pid(proj: Path) -> int | None:
     pf = proj / 'data' / 'supervisor.pid'
     if not pf.is_file():
         return None
-    raw = pf.read_text().strip()
+    raw = pf.read_text(encoding='utf-8').strip()
     return int(raw) if raw.isdigit() else None
 
 
-def _kill_group(pid):
+def _kill_group(pid: int | None) -> None:
     if not pid:
         return
-    for sig in (_signal.SIGTERM, _signal.SIGKILL):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)
         except OSError:
@@ -1154,6 +452,30 @@ def supervisor_owner_lease():
 
 
 @_needs_bash_setsid
+def test_shell_fixture_never_reaches_the_users_systemctl(tmp_path):
+    """Disposable watchdog controls own only their PID group, not a user unit."""
+    proj = _make_sh_project(tmp_path, install_stub_bin=False)
+    binaries = tmp_path / 'host-binaries'
+    binaries.mkdir()
+    trace = tmp_path / 'systemctl-calls'
+    host_systemctl = binaries / 'systemctl'
+    host_systemctl.write_text(
+        '#!/bin/sh\n'
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(trace))}\n'
+        'exit 0\n', encoding='utf-8')
+    host_systemctl.chmod(0o755)
+    env = _sh_env(proj, PATH=f'{binaries}{os.pathsep}{os.environ["PATH"]}')
+    env.pop('BASH_ENV', None)
+    env.pop('BASH_FUNC_systemctl%%', None)
+    # status/stop must remain usable even when no tofu-manager binary is built.
+    result = subprocess.run(
+        ['bash', str(proj / 'supervisor.sh'), 'stop'], env=env,
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert not trace.exists(), 'a disposable fixture reached the host user unit'
+
+
+@_needs_bash_setsid
 @pytest.mark.serial
 @pytest.mark.parametrize('launch_via_alias', [False, True])
 def test_daemon_checkout_alias_preserves_lifecycle_ownership(
@@ -1163,9 +485,8 @@ def test_daemon_checkout_alias_preserves_lifecycle_ownership(
     alias = tmp_path / 'checkout-alias'
     alias.symlink_to(proj, target_is_directory=True)
     launch_path, control_path = (alias, proj) if launch_via_alias else (proj, alias)
-    env = dict(
-        os.environ,
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
+    env = _sh_env(
+        proj,
         TOFU_SUPERVISOR_PYTHON=sys.executable,
         TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
     )
@@ -1205,13 +526,8 @@ def test_daemon_watchdog_retires_after_explicit_owner_exits(tmp_path):
     """The self-healing shell must not restart an owner-retired manager."""
     proj = _make_sh_project(tmp_path)
     sh = str(proj / 'supervisor.sh')
-    owner = subprocess.Popen(
-        [sys.executable, '-c', 'import time; time.sleep(300)'])
-    env = dict(
-        os.environ,
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
-        TOFU_SUPERVISOR_OWNER_PID=str(owner.pid),
-    )
+    owner = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+    env = _sh_env(proj, TOFU_SUPERVISOR_OWNER_PID=str(owner.pid))
     watchdog_pid = None
     try:
         launched = subprocess.run(
@@ -1240,27 +556,7 @@ def test_daemon_watchdog_retires_after_explicit_owner_exits(tmp_path):
         _kill_group(watchdog_pid)
 
 
-def _make_real_supervisor_project(tmp_path):
-    """A checkout copy that runs the real supervisor.sh + supervisor.py."""
-    proj = tmp_path / 'real-supervisor-project'
-    for name in ('supervisor.sh', 'supervisor.py', 'server_manager.py', 'supervisor_protocol.py',
-                 'tofu_dotenv.py', 'runtime_guards.py', 'runtime_path_policy.py',
-                 'tofu_db/__init__.py', 'tofu_db/_loopback.py', 'bootstrap_pkg/__init__.py',
-                 'bootstrap_pkg/resource_policy_generated.py', 'bootstrap_pkg/process_roles.py'):
-        (proj / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(os.path.join(_REPO_ROOT, name), proj / name)
-    for name in ('data', 'logs'):
-        (proj / name).mkdir()
-    (proj / 'server.py').write_text('raise SystemExit(0)\n')
-    (proj / 'stop.sh').write_text('#!/bin/sh\nexit 0\n')
-    src = (proj / 'supervisor.sh').read_text()
-    (proj / 'supervisor.sh').write_text(
-        src.replace('set -euo pipefail\n', 'set -euo pipefail\nsystemctl() { return 1; }\n', 1))
-    os.chmod(proj / 'supervisor.sh', 0o755)
-    return proj
-
-
-def _supervisor_health(port):
+def _supervisor_health(port: int) -> dict | None:
     try:
         with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5) as response:
             return json.loads(response.read())
@@ -1272,11 +568,13 @@ def _supervisor_health(port):
 @pytest.mark.serial
 def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_pid_entry(
         tmp_path, supervisor_owner_lease):
-    """Incident 2026-11-17: an isolated watchdog launched from the live
-    checkout on another TOFU_SUPERVISOR_PORT rewrote ``data/supervisor.pid``,
-    so status/stop/daemon of the live instance addressed the wrong process.
-    Each supervisor port owns its own PID entry and launch lock."""
-    proj = _make_real_supervisor_project(tmp_path)
+    """Each supervisor port owns its own PID entry and launch lock."""
+    binary = _real_rust_manager_binary()
+    if binary is None:
+        pytest.skip('Rust tofu-manager binary not built')
+    proj = _make_sh_project(tmp_path, install_stub_bin=False)
+    for name in ('data', 'logs'):
+        (proj / name).mkdir(exist_ok=True)
     ports = []
     for _ in range(2):
         with contextlib.closing(socket.socket()) as probe:
@@ -1285,11 +583,15 @@ def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_p
     first_port, second_port = ports
     base_env = {key: value for key, value in os.environ.items()
                 if key not in ('TOFU_PROJECT_PATH', 'TOFU_SUPERVISOR_PORT', 'PORT')}
-    base_env.update(TOFU_SUPERVISOR_PROJECTS=str(proj), TOFU_SUPERVISOR_HOST='127.0.0.1',
-                    TOFU_SUPERVISOR_PYTHON=sys.executable,
-                    TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
-                    TOFU_DATA_DIR=str(tmp_path / 'storage'),
-                    TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'))
+    base_env.update(
+        TOFU_SUPERVISOR_PROJECTS=str(proj),
+        TOFU_SUPERVISOR_HOST='127.0.0.1',
+        TOFU_SUPERVISOR_PYTHON=sys.executable,
+        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+        TOFU_MANAGER_BINARY=str(binary),
+        TOFU_DATA_DIR=str(tmp_path / 'storage'),
+        TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'),
+    )
 
     def shell(port, command):
         return subprocess.run(['bash', str(proj / 'supervisor.sh'), command], cwd=proj,
@@ -1298,7 +600,7 @@ def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_p
 
     def entry(port):
         path = proj / 'data' / f'supervisor-{port}.pid'
-        return int(path.read_text()) if path.is_file() else None
+        return int(path.read_text(encoding='utf-8')) if path.is_file() else None
 
     def wait_health(port):
         deadline = time.monotonic() + 30
@@ -1317,6 +619,7 @@ def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_p
         first = entry(first_port)
         assert first is not None and server_manager.pid_is_alive(first)
         first_health = wait_health(first_port)
+        assert first_health['implementation'] == 'rust'
 
         launched = shell(second_port, 'daemon')
         assert launched.returncode == 0, launched.stdout + launched.stderr
@@ -1349,13 +652,11 @@ def test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_p
 @_needs_bash_setsid
 @pytest.mark.serial
 def test_the_default_supervisor_port_keeps_its_established_pid_entry(tmp_path, supervisor_owner_lease):
-    """The durable default instance (port 15001) keeps ``data/supervisor.pid``,
-    so a watchdog launched before per-port entries stays visible to
-    status/stop/daemon after this code lands; another port never touches it."""
+    """The durable default instance (port 15001) keeps ``data/supervisor.pid``."""
     proj = _make_sh_project(tmp_path)
     sh = str(proj / 'supervisor.sh')
-    env = {key: value for key, value in os.environ.items() if key != 'TOFU_SUPERVISOR_PORT'}
-    env.update(TOFU_SUPERVISOR_PROJECTS=str(proj), TOFU_SUPERVISOR_PYTHON=sys.executable,
+    env = {key: value for key, value in _sh_env(proj).items() if key != 'TOFU_SUPERVISOR_PORT'}
+    env.update(TOFU_SUPERVISOR_PYTHON=sys.executable,
                TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease)
     isolated_env = {**env, 'TOFU_SUPERVISOR_PORT': '17412'}
     default_pid = isolated_pid = None
@@ -1368,7 +669,7 @@ def test_the_default_supervisor_port_keeps_its_established_pid_entry(tmp_path, s
         launched = subprocess.run(['bash', sh, 'daemon'], env=isolated_env, capture_output=True,
                                   text=True, timeout=30)
         assert launched.returncode == 0, launched.stderr
-        isolated_pid = int((proj / 'data' / 'supervisor-17412.pid').read_text())
+        isolated_pid = int((proj / 'data' / 'supervisor-17412.pid').read_text(encoding='utf-8'))
         assert isolated_pid != default_pid and _read_pid(proj) == default_pid
         assert subprocess.run(['bash', sh, 'stop'], env=isolated_env, capture_output=True,
                               text=True, timeout=30).returncode == 0
@@ -1389,18 +690,13 @@ def test_the_default_supervisor_port_keeps_its_established_pid_entry(tmp_path, s
 @_needs_bash_setsid
 @pytest.mark.serial
 def test_daemon_watchdog_retires_when_its_owner_exits_unreaped(tmp_path):
-    """``kill -0`` still reaches an exited owner its parent has not reaped;
-    the watchdog must not keep restarting a Supervisor that already retired."""
+    """``kill -0`` still reaches an exited owner its parent has not reaped."""
     proj = _make_sh_project(tmp_path)
     sh = str(proj / 'supervisor.sh')
     owner = subprocess.Popen(
         [sys.executable, '-c', 'import sys; sys.stdin.buffer.read()'],
         stdin=subprocess.PIPE)
-    env = dict(
-        os.environ,
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
-        TOFU_SUPERVISOR_OWNER_PID=str(owner.pid),
-    )
+    env = _sh_env(proj, TOFU_SUPERVISOR_OWNER_PID=str(owner.pid))
     watchdog_pid = None
     try:
         launched = subprocess.run(
@@ -1422,7 +718,7 @@ def test_daemon_watchdog_retires_when_its_owner_exits_unreaped(tmp_path):
         assert not server_manager.pid_is_alive(watchdog_pid)
         assert not (proj / 'data' / 'supervisor.pid').exists()
         assert 'configured owner disappeared' in (
-            proj / 'logs' / 'server-manager.log').read_text()
+            proj / 'logs' / 'server-manager.log').read_text(encoding='utf-8')
         watchdog_pid = None
     finally:
         owner.wait(timeout=5)
@@ -1438,11 +734,7 @@ def test_daemon_launches_detached_session_leader_with_pidfile(
         tmp_path, supervisor_owner_lease):
     proj = _make_sh_project(tmp_path)
     sh = str(proj / 'supervisor.sh')
-    env = dict(
-        os.environ,
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
-        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
-    )
+    env = _sh_env(proj, TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease)
     pid = None
     inherited_read_fd, inherited_write_fd = os.pipe()
     os.set_inheritable(inherited_read_fd, True)
@@ -1454,11 +746,7 @@ def test_daemon_launches_detached_session_leader_with_pidfile(
         assert res.returncode == 0, res.stderr
         pid = _read_pid(proj)
         assert pid is not None, f'no PID file written; stdout={res.stdout}'
-        # The watchdog is alive…
         os.kill(pid, 0)
-        # …and is its OWN session leader → fully detached from our session.
-        # This is exactly what setsid buys us; a terminal-close SIGHUP to the
-        # launcher's session can never reach it.
         assert os.getsid(pid) == pid, 'watchdog is not a detached session leader'
         watchdog_fd_targets = {
             os.readlink(entry.path)
@@ -1467,18 +755,15 @@ def test_daemon_launches_detached_session_leader_with_pidfile(
         assert inherited_target not in watchdog_fd_targets, (
             'detached watchdog retained a caller-owned control descriptor')
 
-        # status reports it running.
         st = subprocess.run(['bash', sh, 'status'], env=env,
                             capture_output=True, text=True, timeout=15)
         assert 'RUNNING' in st.stdout
 
-        # stop tears it down and clears the PID file.
         sp = subprocess.run(['bash', sh, 'stop'], env=env,
                             capture_output=True, text=True, timeout=30)
         assert sp.returncode == 0, sp.stderr
         time.sleep(0.5)
         assert not (proj / 'data' / 'supervisor.pid').is_file()
-        # process group gone.
         with pytest.raises(OSError):
             os.kill(pid, 0)
         pid = None
@@ -1492,23 +777,12 @@ def test_daemon_launches_detached_session_leader_with_pidfile(
 @pytest.mark.serial
 def test_daemon_identity_ignores_the_callers_terminal_width(
         tmp_path, supervisor_owner_lease):
-    """An inherited COLUMNS must not hide a live watchdog from its controls.
-
-    Readline-using parents (pytest's controller among them) export
-    COLUMNS=80. A checkout whose watchdog argv is wider than that must still
-    have exactly one lifecycle owner that daemon, status and stop recognize.
-    """
     wide_parent = tmp_path / ('wide-checkout-' + 'w' * 80)
     wide_parent.mkdir()
     proj = _make_sh_project(wide_parent)
     sh = str(proj / 'supervisor.sh')
     assert len(f'bash {sh} __watchdog__') > 80
-    env = dict(
-        os.environ,
-        COLUMNS='80',
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
-        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
-    )
+    env = _sh_env(proj, COLUMNS='80', TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease)
 
     def invoke(command):
         return subprocess.run(
@@ -1540,19 +814,9 @@ def test_daemon_identity_ignores_the_callers_terminal_width(
 @_needs_bash_setsid
 @pytest.mark.serial
 def test_setsid_is_load_bearing_neuter(tmp_path, supervisor_owner_lease):
-    """NEUTER: strip setsid → the watchdog is NOT its own session leader.
-
-    Proves the detachment assertion above is real: with setsid removed (the
-    old bare-background behaviour), the watchdog inherits the launcher's
-    session and a terminal SIGHUP could take it down.
-    """
     proj = _make_sh_project(tmp_path, neuter_setsid=True)
     sh = str(proj / 'supervisor.sh')
-    env = dict(
-        os.environ,
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
-        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
-    )
+    env = _sh_env(proj, TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease)
     pid = None
     try:
         subprocess.run(['bash', sh, 'daemon'], env=env,
@@ -1560,48 +824,38 @@ def test_setsid_is_load_bearing_neuter(tmp_path, supervisor_owner_lease):
         pid = _read_pid(proj)
         assert pid is not None
         os.kill(pid, 0)
-        # Without setsid the watchdog is NOT a session leader.
         assert os.getsid(pid) != pid, (
-            'expected non-detached watchdog when setsid is stripped — '
-            'the detachment test would give a false pass'
-        )
+            'expected non-detached watchdog when setsid is stripped')
     finally:
         _kill_group(pid)
 
 
-
 def _run_watchdog_with_fastfail(
-        tmp_path, owner_pid, neuter_backoff=False):
-    """Observe real watchdog launches/sleep requests over 15 injected seconds.
-
-    Interpreter startup and scheduling must not consume the observation window
-    or make the fast-failing child look healthy. BASH_ENV replaces only this
-    copied shell's date/sleep boundary: time stands still while the child runs,
-    and each sleep advances by its actual requested duration after our ACK.
-    Longer real sleeps/deadlines would merely hide the next loaded-host failure.
-    """
+        tmp_path: Path, owner_pid: str, neuter_backoff: bool = False):
     from lib.project_mod.process_group import (
         group_has_live_members, retire_process_group,
     )
 
-    proj = _make_sh_project(tmp_path)
+    proj = _make_sh_project(tmp_path, install_stub_bin=False)
     sh = proj / 'supervisor.sh'
     if neuter_backoff:
-        # Mutate only escalation in the disposable copy, not any watchdog
-        # constants, lifecycle checks, or the injected observation window.
         src = sh.read_text(encoding='utf-8')
         neutered = src.replace(
             '_backoff=$(( _backoff * 2 ))', '_backoff="$_backoff"', 1)
         assert neutered != src, 'escalation fault injection did not apply'
         sh.write_text(neutered, encoding='utf-8')
     launches = proj / 'launches.log'
-    (proj / 'supervisor.py').write_text(
-        "import sys\n"
-        f"with open({str(launches)!r}, 'a') as log:\n"
-        "    log.write('x\\n')\n"
-        "sys.exit(1)\n",
+    failing_bin = proj / 'target' / 'release' / 'tofu-manager'
+    failing_bin.parent.mkdir(parents=True, exist_ok=True)
+    failing_bin.write_text(
+        f'#!{sys.executable}\n'
+        'import sys\n'
+        f'with open({str(launches)!r}, "a") as log:\n'
+        '    log.write("x\\n")\n'
+        'sys.exit(1)\n',
         encoding='utf-8',
     )
+    os.chmod(failing_bin, 0o755)
     clock = proj / 'watchdog-test-clock.sh'
     clock.write_text(r'''
 _watchdog_test_now=0
@@ -1617,15 +871,12 @@ sleep() {
     _watchdog_test_now=$(( _watchdog_test_now + advance ))
 }
 ''', encoding='utf-8')
-    env = dict(
-        os.environ,
+    env = _sh_env(
+        proj,
         BASH_ENV=str(clock),
-        TOFU_SUPERVISOR_PROJECTS=str(proj),
         TOFU_SUPERVISOR_PYTHON=sys.executable,
         TOFU_SUPERVISOR_OWNER_PID=owner_pid,
     )
-    # The watchdog closes inherited fds >2; the handshake deliberately uses
-    # only stdin/stdout. No timer releases a producer before it reaches sleep.
     p = subprocess.Popen(
         ['bash', str(sh), '__watchdog__'], cwd=proj, env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1635,8 +886,6 @@ sleep() {
     elapsed = 0
 
     def join_leader(timeout):
-        # The group owner sends TERM before this callback. EOF also releases
-        # a sleep whose blocking read started just after the signal arrived.
         p.stdin.close()
         return p.wait(timeout=timeout)
 
@@ -1650,8 +899,6 @@ sleep() {
             assert int(now) == elapsed, 'sleep did not advance the owned clock'
             assert _read_pid(proj) == p.pid
             backoffs.append(seconds)
-            # This sleep spans the end of the original 15s window. Keep the
-            # producer blocked until owned-group retirement, not another run.
             if elapsed + seconds >= 15:
                 break
             elapsed += seconds
@@ -1659,9 +906,6 @@ sleep() {
             p.stdin.flush()
     finally:
         try:
-            # start_new_session gives this unreaped Popen its own group. The
-            # shared owner joins the leader AND retires any remaining members;
-            # no shell stop command can reach a shared supervisor service.
             retire_process_group(p.pid, wait_leader=join_leader)
         finally:
             p.stdin.close()
@@ -1678,11 +922,8 @@ sleep() {
 @_needs_bash_setsid
 def test_watchdog_backs_off_on_persistent_fast_fail(
         tmp_path, supervisor_owner_lease):
-    """Persistent fast failure must request escalating waits, not a 2s storm."""
     n, backoffs = _run_watchdog_with_fastfail(
         tmp_path, supervisor_owner_lease, neuter_backoff=False)
-    # The real copied loop launches at virtual t=0,2,6,14. Its fourth sleep
-    # request is 16s, spanning the end of the same 15s observation window.
     assert backoffs == [2, 4, 8, 16]
     assert 1 <= n <= 4, f'expected escalating backoff to cap launches (got {n})'
 
@@ -1690,88 +931,121 @@ def test_watchdog_backs_off_on_persistent_fast_fail(
 @_needs_bash_setsid
 def test_backoff_escalation_is_load_bearing_neuter(
         tmp_path, supervisor_owner_lease):
-    """NEUTER: defeat only *=2; the same injected window must reveal a storm."""
     n_fixed, backoffs = _run_watchdog_with_fastfail(
         tmp_path, supervisor_owner_lease, neuter_backoff=True)
-    # Fixed 2s launches at virtual t=0,2,4,...14: both the requested sequence
-    # and actual launch count defeat the production case's assertions.
     assert backoffs == [2] * 8
-    assert n_fixed >= 5, (
-        f'without escalation the loop should restart every 2s (got {n_fixed}) — '
-        'if this is low, the backoff test would give a false pass'
+    assert n_fixed >= 5
+
+
+@_needs_bash_setsid
+def test_supervisor_sh_requires_rust_manager_and_honors_overrides(tmp_path):
+    """supervisor.sh runs Rust tofu-manager exclusively, honors explicit overrides,
+    and fails closed when no binary exists or TOFU_MANAGER_BINARY=python is set."""
+    proj = _make_sh_project(tmp_path, install_stub_bin=False)
+    sh = str(proj / 'supervisor.sh')
+    resolved = str(proj.resolve())
+    safe_path = _clean_path_without_tofu_manager()
+    base_env = _sh_env(proj, TOFU_SUPERVISOR_PYTHON=sys.executable, PATH=safe_path)
+
+    def run_raw(extra_env=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ['bash', sh, 'run'], cwd=proj, env=env,
+            capture_output=True, text=True, timeout=15)
+
+    def run_ok(extra_env=None):
+        res = run_raw(extra_env)
+        assert res.returncode == 0, res.stderr
+        return res.stdout.strip()
+
+    # 1. Fresh unbuilt checkout (no binary on disk or PATH) -> fails closed.
+    missing = run_raw()
+    assert missing.returncode != 0
+    assert 'cargo build --release -p tofu-manager' in missing.stderr
+
+    # 2. Installed tofu-manager on PATH -> auto-discovered.
+    path_bin_dir = tmp_path / 'path-bin'
+    _write_fake_rust_manager(path_bin_dir / 'tofu-manager', 'path-rust')
+    path_with_rust = f'{path_bin_dir}{os.pathsep}{safe_path}'
+    assert run_ok({'PATH': path_with_rust}) == f'path-rust|manager --source-root {resolved}'
+
+    # 3. Crate-local target/release/tofu-manager takes precedence over PATH.
+    crate_bin = proj / 'packages' / 'tofu-manager' / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(crate_bin, 'crate-release-rust')
+    assert run_ok({'PATH': path_with_rust}) == (
+        f'crate-release-rust|manager --source-root {resolved}'
     )
 
+    # 4. Workspace target/release/tofu-manager takes precedence over crate-local and PATH.
+    workspace_bin = proj / 'target' / 'release' / 'tofu-manager'
+    _write_fake_rust_manager(workspace_bin, 'workspace-release-rust')
+    assert run_ok({'PATH': path_with_rust}) == (
+        f'workspace-release-rust|manager --source-root {resolved}'
+    )
 
-@pytest.mark.parametrize('outcome', ['timeout', 'unknown', 'error'])
-def test_unapproved_deferred_restart_retains_worker_and_releases_pending(monkeypatch, outcome):
-    finished = threading.Event()
-    restarts = []
+    # 5. Explicit TOFU_MANAGER_BINARY=<path> overrides auto-discovery.
+    custom_bin = tmp_path / 'custom-manager'
+    _write_fake_rust_manager(custom_bin, 'explicit-rust')
+    assert run_ok({'PATH': path_with_rust, 'TOFU_MANAGER_BINARY': str(custom_bin)}) == (
+        f'explicit-rust|manager --source-root {resolved}'
+    )
 
-    class Manager:
-        def restart(self, **kwargs):
-            restarts.append(kwargs)
-            return {'ok': True}
-
-    class Server:
-        managers = {'/project': Manager()}
-
-    def await_quiet(*args, **kwargs):
-        if outcome == 'error':
-            raise OSError('probe unavailable')
-        return outcome
-
-    def warning(*args, **kwargs):
-        if 'cancelled' in args[0]:
-            finished.set()
-
-    monkeypatch.setattr(supervisor, '_await_worker_quiescence', await_quiet)
-    monkeypatch.setattr(supervisor.logger, 'warning', warning)
-    server = Server()
-    assert supervisor.ManagerHTTPServer.schedule_deferred_restart(
-        server, '/project', source='http-deferred')
-    assert finished.wait(2)
-    # Join the bounded restart thread to observe its finally cleanup.
-    for thread in threading.enumerate():
-        if thread.name == 'tofu-worker-restart-project':
-            thread.join(2)
-    assert restarts == []
-    assert not server._deferred_restarts
+    # 6. TOFU_MANAGER_BINARY=python is rejected (Python supervisor daemon retired).
+    retired = run_raw({'PATH': path_with_rust, 'TOFU_MANAGER_BINARY': 'python'})
+    assert retired.returncode != 0
+    assert 'retired in Phase 2' in retired.stderr
 
 
-@pytest.mark.parametrize('route', ['/start', '/stop', '/restart', '/reload', '/restart-deferred'])
-def test_http_test_control_refused_for_production_project(live_server, monkeypatch, route):
-    monkeypatch.setattr(supervisor, '_path_is_pytest_owned', lambda *args: False)
-    status, body = _req(live_server['base'] + route, method='POST', body={
-        'projectPath': live_server['proj'], 'source': 'application-test'})
-    assert status == 403
-    assert body['ok'] is False
-    assert 'production checkout' in body['message']
+@_needs_bash_setsid
+@pytest.mark.serial
+def test_supervisor_sh_watchdog_retires_rust_manager_when_checkout_sentinel_disappears(
+        tmp_path, supervisor_owner_lease):
+    """Watchdog checkout-ownership retirement fires when the supervisor.py sentinel disappears."""
+    proj = _make_sh_project(tmp_path, install_stub_bin=False)
+    sh = str(proj / 'supervisor.sh')
+    rust_bin = proj / 'target' / 'release' / 'tofu-manager'
+    marker = proj / 'rust-argv.txt'
+    rust_bin.parent.mkdir(parents=True, exist_ok=True)
+    rust_bin.write_text(
+        '#!/bin/sh\n'
+        f'printf "%s\\n" "$*" > "{marker}"\n'
+        f'while [ -f "{proj / "supervisor.py"}" ]; do sleep 0.05; done\n'
+        'exit 0\n',
+        encoding='utf-8',
+    )
+    os.chmod(rust_bin, 0o755)
+    env = _sh_env(
+        proj,
+        TOFU_SUPERVISOR_PYTHON=sys.executable,
+        TOFU_SUPERVISOR_OWNER_PID=supervisor_owner_lease,
+    )
+    pid = None
+    try:
+        res = subprocess.run(
+            ['bash', sh, 'daemon'], cwd=proj, env=env,
+            capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        pid = _read_pid(proj)
+        assert pid is not None
+        deadline = time.monotonic() + 5.0
+        while not marker.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.read_text(encoding='utf-8').strip() == (
+            f'manager --source-root {proj.resolve()}'
+        )
 
-
-def test_test_control_remains_available_for_disposable_project(tmp_path):
-    assert supervisor.lifecycle_control_source_error(str(tmp_path), 'application-test') == ''
-    assert supervisor.lifecycle_control_source_error('/production/tofu', 'application-test')
-    assert supervisor.lifecycle_control_source_error('/production/tofu', 'pytest')
-    assert supervisor.lifecycle_control_source_error('/production/tofu', 'application-update') == ''
-
-
-@pytest.mark.parametrize('clean_environment', [False, True])
-def test_test_client_refuses_production_restart_before_manager_refresh(monkeypatch, clean_environment):
-    calls = []
-    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'test_restart')
-    monkeypatch.setattr(supervisor_protocol, 'refresh_supervisor', lambda *a, **kw: calls.append('refresh'))
-    monkeypatch.setattr(supervisor_protocol, 'request_supervisor_json', lambda *a, **kw: calls.append('request'))
-    environment = {} if clean_environment else None
-    with pytest.raises(supervisor_protocol.SupervisorRefreshError, match='production lifecycle refused'):
-        supervisor_protocol.request_deferred_worker_restart(
-            '/production/tofu', source='application-update', environment=environment)
-    assert calls == []
-
-
-@pytest.mark.parametrize('quiet', ['false', 'true', 1, 0, None])
-def test_worker_quiescence_requires_boolean_evidence(monkeypatch, tmp_path, quiet):
-    from types import SimpleNamespace
-    manager = SimpleNamespace(data_dir=tmp_path, port=12345)
-    monkeypatch.setattr(supervisor, '_read_probe_json',
-                        lambda *a, **kw: (200, {'quiet': quiet}))
-    assert supervisor._worker_quiescence(manager) is None
+        (proj / 'supervisor.py').unlink()
+        deadline = time.monotonic() + 10.0
+        while server_manager.pid_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not server_manager.pid_is_alive(pid)
+        assert not (proj / 'data' / 'supervisor.pid').exists()
+        assert 'source checkout disappeared' in (
+            proj / 'logs' / 'server-manager.log').read_text(encoding='utf-8')
+        pid = None
+    finally:
+        subprocess.run(['bash', sh, 'stop'], cwd=proj, env=env,
+                       capture_output=True, text=True, timeout=20)
+        _kill_group(pid)

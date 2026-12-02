@@ -1,21 +1,4 @@
-"""lib/swarm/protocol.py — Facade re-exporting all swarm protocol types.
-
-This module was the original monolith (887 lines).  It has been
-decomposed into focused submodules:
-
-  • ``lib.swarm.types``          — SubAgentStatus, SubTaskSpec, SubAgentResult,
-                                   SESSION_TTL_SECONDS, MAX_COMPRESSED_RESULT_CHARS
-  • ``lib.swarm.events``         — SwarmEventType, SwarmEvent
-  • ``lib.swarm.messages``       — AgentMessage
-  • ``lib.swarm.artifact_store`` — ArtifactBackend, InMemoryBackend, ArtifactStore
-  • ``lib.swarm.result_format``  — _CODE_BLOCK_RE, compress_result,
-                                   format_sub_results_for_master
-  • ``lib.swarm.planner``        — resolve_execution_order
-
-All symbols are re-exported here so existing imports like
-``from lib.swarm.protocol import ArtifactStore`` continue to work
-without any changes.
-"""
+"""lib/swarm/protocol.py — Facade re-exporting all swarm protocol types."""
 
 from __future__ import annotations
 

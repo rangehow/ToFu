@@ -200,9 +200,9 @@
   --focus-ring:0 0 0 3px rgba(110,86,207,0.35);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.30);
   /* Theme picker swatches depict each theme, so they are fixed in every theme. */
-  --theme-swatch-dark:linear-gradient(135deg,#0a0a0c 0%,#1a1a21 40%,#6e56cf 100%);
-  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#f0f2f5 40%,#6366f1 100%);
-  --theme-swatch-tofu:linear-gradient(135deg,#F5F3ED 0%,#E9E5DC 40%,#BB9572 100%);
+  --theme-swatch-dark:linear-gradient(135deg,#1c1b18 0%,#2b2824 55%,#d9c3a1 100%);
+  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#eef0f4 55%,#4F46E5 100%);
+  --theme-swatch-tofu:linear-gradient(135deg,#FFFEFA 0%,#EFE8DA 55%,#8F5126 100%);
 
   /* ── Office game palette ──
      Theme-invariant art direction for the pixel office (features/office-game):
@@ -301,6 +301,13 @@
   --signal-latency-gap:6px;
   --signal-latency-inline-pad:10px;
   --signal-latency-bar-gap:2px;
+
+  /* ── Toast notifications (14-toasts.css) ── */
+  --toast-accent-info:#60a5fa;
+  --toast-accent-success:#34d399;
+  --toast-accent-error:#f87171;
+  --toast-accent-warning:#fbbf24;
+  --toast-shadow:0 10px 30px -8px rgba(0,0,0,0.45),0 2px 8px rgba(0,0,0,0.18),inset 0 1px 0 rgba(255,255,255,0.05);
 }
 
 /* Swarm inbox receipts (08-injection-receipts.css): peer-bubble ink, update
@@ -359,9 +366,87 @@
   --chip-warn-border:var(--warning-border);
   --focus-ring:0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
   --md-sans:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',var(--cjk-fallback),sans-serif;
+
+  /* ── Unified semantic surfaces & settings/modal tokens (Dark) ── */
+  --surface-elevated:#2a2723;
+  --surface-panel:#1c1b18;
+  --surface-sunken:#181714;
+  --surface-control:#302d28;
+  --surface-control-hover:#3a3630;
+  --shadow-card:0 1px 2px rgba(0,0,0,0.28),0 4px 14px rgba(0,0,0,0.22);
+  --shadow-popover:0 12px 36px rgba(0,0,0,0.45),0 2px 10px rgba(0,0,0,0.24);
+  --shadow-modal:0 24px 64px rgba(0,0,0,0.56),0 6px 20px rgba(0,0,0,0.32);
+
+  --s-white:#24221f;
+  --s-cream:#1c1b18;
+  --s-skin:#34302a;
+  --s-board:#302d28;
+  --s-board-lit:#3a3630;
+  --s-gold:#d9c3a1;
+  --s-gold-dim:#e5d1b2;
+  --s-gold-glow:rgba(217,195,161,0.18);
+  --s-ink:#f0e7d8;
+  --s-ink-soft:#b9ae9c;
+  --s-done:#86d896;
+  --s-blocked:#e4a193;
+  --s-accent:#d9c3a1;
+  --s-danger:#e4a193;
+  --s-line:rgba(240,231,216,0.10);
+  --s-line-strong:rgba(240,231,216,0.18);
+  --s-shadow:0 4px 12px rgba(0,0,0,0.28),0 18px 44px rgba(0,0,0,0.42);
+  --s-shadow-md:0 2px 6px rgba(0,0,0,0.24),0 8px 22px rgba(0,0,0,0.32);
+  --s-shadow-sm:0 1px 3px rgba(0,0,0,0.20),0 3px 10px rgba(0,0,0,0.24);
+  --s-shadow-xs:0 1px 2px rgba(0,0,0,0.22);
+  --s-border:1px solid var(--s-line-strong);
+  --s-border-sm:1px solid var(--s-line);
+  --s-radius:10px;
+  --s-radius-sm:6px;
+  --s-radius-lg:16px;
+  --s-toggle-track:#34302a;
+  --s-toggle-thumb:#d8cebe;
 }
 
-[data-theme="light"]{
+:root[data-theme="light"]{
+  /* Deepened indigo accent clears WCAG AA (6.29:1 with white label);
+     tertiary ink deepened to clear AA on panel and control surfaces. */
+  --accent:#4F46E5;
+  --accent-hover:#4338CA;
+  --accent-subtle:rgba(79,70,229,0.09);
+  --text-tertiary:#5E5D6A;
+  --surface-elevated:#ffffff;
+  --surface-panel:#f5f4f0;
+  --surface-sunken:#eceae3;
+  --surface-control:#ffffff;
+  --surface-control-hover:#f5f4f0;
+  --shadow-card:0 1px 2px rgba(24,24,27,0.05),0 4px 14px rgba(24,24,27,0.06);
+  --shadow-popover:0 10px 30px rgba(24,24,27,0.12),0 2px 8px rgba(24,24,27,0.06);
+  --shadow-modal:0 24px 64px rgba(24,24,27,0.18),0 6px 20px rgba(24,24,27,0.08);
+
+  --s-white:#ffffff;
+  --s-cream:#f5f4f0;
+  --s-skin:#e6e4dc;
+  --s-board:#272732;
+  --s-board-lit:#383847;
+  --s-gold:#4F46E5;
+  --s-gold-dim:#4338CA;
+  --s-gold-glow:rgba(79,70,229,0.14);
+  --s-ink:#1c1b18;
+  --s-ink-soft:#57534e;
+  --s-done:#19664D;
+  --s-blocked:#b91c1c;
+  --s-accent:#4F46E5;
+  --s-danger:#b91c1c;
+  --s-line:rgba(28,27,24,0.09);
+  --s-line-strong:rgba(28,27,24,0.16);
+  --s-shadow:0 4px 10px rgba(28,27,24,0.06),0 18px 44px rgba(28,27,24,0.12);
+  --s-shadow-md:0 2px 4px rgba(28,27,24,0.05),0 8px 22px rgba(28,27,24,0.08);
+  --s-shadow-sm:0 1px 2px rgba(28,27,24,0.04),0 3px 8px rgba(28,27,24,0.05);
+  --s-shadow-xs:0 1px 2px rgba(28,27,24,0.04);
+  --s-border:1px solid var(--s-line-strong);
+  --s-border-sm:1px solid var(--s-line);
+  --s-radius:10px;
+  --s-radius-sm:6px;
+  --s-radius-lg:16px;
   --sw-peer-ink:#3b5bdb;
   --sw-raw-surface:rgba(0,0,0,0.03);
   --success-text:#19664D;
@@ -373,16 +458,54 @@
   --info-text:#385B9E;
   --info-bg:rgba(64,104,184,0.08);
   --info-border:rgba(64,104,184,0.25);
-  --signal-proactive-bg:rgba(124,58,237,0.07);
-  --signal-proactive-border:rgba(124,58,237,0.28);
-  --signal-proactive-ink:#6d28d9;
+  --signal-proactive-bg:rgba(79,70,229,0.07);
+  --signal-proactive-border:rgba(79,70,229,0.26);
+  --signal-proactive-ink:#4338CA;
   --backdrop:rgba(30,28,20,0.28);
-  --focus-ring:0 0 0 3px rgba(99,102,241,0.25);
+  --focus-ring:0 0 0 3px rgba(79,70,229,0.22);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.18);
+  --s-toggle-track:#d7dbe3;
+  --s-toggle-thumb:#ffffff;
 }
 
-[data-theme="tofu"]{
+:root[data-theme="tofu"]{
   --font-ui:var(--sans-body);
+  --surface-elevated:#FFFEFA;
+  --surface-panel:#F3EDE0;
+  --surface-sunken:#EAE1CE;
+  --surface-control:#FFFEFA;
+  --surface-control-hover:#F7F1E6;
+  --shadow-card:0 1px 2px rgba(92,72,44,0.05),0 4px 14px rgba(92,72,44,0.07);
+  --shadow-popover:0 12px 32px rgba(80,58,32,0.14),0 2px 8px rgba(80,58,32,0.07);
+  --shadow-modal:0 24px 64px rgba(68,50,28,0.22),0 6px 20px rgba(68,50,28,0.10);
+
+  --s-white:#FFFEFA;
+  --s-cream:#F3EDE0;
+  --s-skin:#E6DCC7;
+  --s-board:#35302a;
+  --s-board-lit:#443c32;
+  --s-gold:#8F5126;
+  --s-gold-dim:#7A441F;
+  --s-gold-glow:rgba(143,81,38,0.14);
+  --s-ink:#2C261D;
+  --s-ink-soft:#635847;
+  --s-done:#4E7A42;
+  --s-blocked:#9E4838;
+  --s-accent:#8F5126;
+  --s-danger:#9E4838;
+  --s-line:rgba(44,38,29,0.09);
+  --s-line-strong:rgba(44,38,29,0.16);
+  --s-toggle-track:#dfd5c2;
+  --s-toggle-thumb:#fffefa;
+  --s-shadow:0 4px 10px rgba(74,56,32,0.06),0 18px 44px rgba(74,56,32,0.12);
+  --s-shadow-md:0 2px 4px rgba(74,56,32,0.05),0 8px 22px rgba(74,56,32,0.09);
+  --s-shadow-sm:0 1px 2px rgba(74,56,32,0.04),0 3px 8px rgba(74,56,32,0.06);
+  --s-shadow-xs:0 1px 2px rgba(74,56,32,0.05);
+  --s-border:1px solid var(--s-line-strong);
+  --s-border-sm:1px solid var(--s-line);
+  --s-radius:10px;
+  --s-radius-sm:6px;
+  --s-radius-lg:16px;
   --sw-peer-ink:#5b54c7;
   --sw-card-stripe:#d98c3f;
   --sw-card-agent-ink:#b06d28;
@@ -391,16 +514,16 @@
   --sw-raw-surface:rgba(0,0,0,0.04);
   --sw-raw-ink:#3a342c;
 
-  /* CO-PILOT keeps its established paper/ink/gold chrome independently of chat. */
-  --project-surface:#faf8f3;
-  --project-panel:#fff;
-  --project-band:#f2ecda;
-  --project-ink:#1a1814;
-  --project-muted:#716a55;
-  --project-line:#d8d1c0;
-  --project-accent:#c9993f;
-  --project-accent-hover:#b58936;
-  --project-on-accent:#1a1814;
+  /* CO-PILOT aligns cleanly with the warm paper/caramel palette. */
+  --project-surface:#FFFEFA;
+  --project-panel:#F7F1E6;
+  --project-band:#F1EADC;
+  --project-ink:#2C261D;
+  --project-muted:#6A5F4C;
+  --project-line:#DED2B9;
+  --project-accent:#8F5126;
+  --project-accent-hover:#7A441F;
+  --project-on-accent:#FFFEFA;
   /* Darkened derivatives of the tofu palette (fetch-teal / thinking amber /
      search-blue) so text clears 4.5:1 on the paper canvas. */
   --success-text:#3D7263;
@@ -409,14 +532,14 @@
   --warning-text:#8B560F;
   --warning-bg:rgba(139,86,15,0.06);
   --warning-border:rgba(139,86,15,0.25);
-  --info-text:#3F6E8C;
+  --info-text:#335E7A;
   --info-bg:rgba(94,144,174,0.12);
   --info-border:rgba(94,144,174,0.35);
   --signal-proactive-bg:rgba(124,92,184,0.10);
   --signal-proactive-border:rgba(124,92,184,0.32);
   --signal-proactive-ink:#5b4a8a;
-  --backdrop:rgba(74,63,47,0.35);
-  --focus-ring:0 0 0 3px rgba(201,122,29,0.25);
+  --backdrop:rgba(44,36,26,0.36);
+  --focus-ring:0 0 0 3px rgba(143,81,38,0.20);
   --knob-shadow:0 1px 2px rgba(19,25,31,0.16);
 }
 

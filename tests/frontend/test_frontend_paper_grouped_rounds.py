@@ -107,8 +107,13 @@ recHeader.focus(); recHeader.click();
 const newStart = {seq:events.length, type:'tool_start', roundNum:102,
   toolName:'web_search', toolCallId:'call-102', attentionKind:'routine', query:'Synthetic query 102'};
 const newDone = {seq:events.length+1, type:'tool_done', roundNum:102, results:[result(102)]};
+// The fixture only marks the stream done to paint its settled panel; keep it
+// live while injecting the new round so this stays an ordering assertion, not
+// a claim that terminal streams accept late activity.
+stream.status='running';
 paperIngestEvent(stream, newStart, rec.applyRecommendEvent);
 paperIngestEvent(stream, newDone, rec.applyRecommendEvent);
+stream.status='done';
 rec.paintRecommendNow();
 check('rec_new_event_keeps_order_and_reader_state', research.querySelectorAll('[data-prn]').length === 102
   && research.querySelector('[data-prn="102"]').textContent.includes('Synthetic result 102')

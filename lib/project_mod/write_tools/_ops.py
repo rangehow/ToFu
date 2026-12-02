@@ -15,11 +15,10 @@ import threading
 import time
 import ast
 from contextlib import contextmanager
-from difflib import SequenceMatcher
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.tools.execution_timing import timing_phase
-from lib.tools.project import retired_edit_operation_error
 from lib.project_mod.modifications import _record_modification
 from lib.project_mod.journal_locks import JournalLockBusy
 from lib.project_mod.path_resolution import _resolve_base
@@ -33,11 +32,6 @@ from ._paths import (
     _should_record_modification,
 )
 from ._text import (
-    _decode_unicode_escapes,
-    _describe_duplicate_matches,
-    _find_closest_match,
-    _reindent_block,
-    _uniform_indent_offset,
     _touch_for_vscode,
 )
 
@@ -498,74 +492,40 @@ def _salvage_root():
 
 
 def _sweep_salvage_dir(root):
-    """Bound the salvage dir by TTL and file count. Never raises."""
-    try:
-        now = time.time()
-        survivors = []
-        for entry in os.scandir(root):
-            try:
-                if not entry.is_file():
-                    continue
-                mtime = entry.stat().st_mtime
-            except OSError as e:
-                logger.debug('[WriteTools] salvage sweep stat failed for %s: %s',
-                             entry.path, e)
-                continue
-            if now - mtime > _SALVAGE_TTL_SEC:
-                try:
-                    os.unlink(entry.path)
-                except OSError as e:
-                    logger.debug('[WriteTools] salvage sweep unlink failed for %s: %s',
-                                 entry.path, e)
-            else:
-                survivors.append((mtime, entry.path))
-        if len(survivors) > _SALVAGE_MAX_FILES:
-            survivors.sort()
-            for _mtime, path in survivors[:len(survivors) - _SALVAGE_MAX_FILES]:
-                try:
-                    os.unlink(path)
-                except OSError as e:
-                    logger.debug('[WriteTools] salvage sweep unlink failed for %s: %s',
-                                 path, e)
-    except OSError as e:
-        logger.debug('[WriteTools] salvage sweep failed for %s: %s', root, e)
+    """Bound the salvage dir by TTL and file count (Rust)."""
+    _rust_bridge.call('wt_salvage_failed_content', {
+        'content': '', 'rel_path': '', 'root': root,
+        'max_bytes': _SALVAGE_MAX_BYTES, 'ttl_sec': float(_SALVAGE_TTL_SEC),
+        'max_files': _SALVAGE_MAX_FILES, 'sweep_only': True,
+    })
+
+
+_ORIG_MKSTEMP = tempfile.mkstemp
 
 
 def _salvage_failed_content(content, rel_path):
-    """Stage the payload of a FAILED write; return the staged path or ''.
-
-    Never raises — the original write error is what the caller must report;
-    the salvage is a best-effort bonus on top of it.
-    """
+    """Stage the payload of a FAILED write; return the staged path or '' (Rust)."""
     if not isinstance(content, str) or not content:
-        return ''
-    data = content.encode('utf-8', errors='replace')
-    if len(data) > _SALVAGE_MAX_BYTES:
-        logger.warning('[WriteTools] payload too large to salvage (%d bytes) for %s',
-                       len(data), rel_path)
         return ''
     try:
         root = _salvage_root()
-        os.makedirs(root, exist_ok=True)
-        os.chmod(root, 0o700)
-        hint = ''.join(c if (c.isalnum() or c in '._-') else '_'
-                       for c in (os.path.basename(rel_path or '') or 'payload'))[:30]
-        ts = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
-        fd, staged = tempfile.mkstemp(prefix=f'{ts}-{hint}-', suffix='.tmp', dir=root)
-        try:
-            with os.fdopen(fd, 'wb') as f:
-                f.write(data)
-            os.chmod(staged, 0o600)
-        except BaseException:
-            try:
-                os.unlink(staged)
-            except OSError as e:
-                logger.debug('[WriteTools] salvage tmp cleanup failed for %s: %s',
-                             staged, e)
-            raise
-        logger.info('[WriteTools] salvaged failed-write payload (%d bytes) → %s',
-                    len(data), staged)
-        _sweep_salvage_dir(root)
+        if tempfile.mkstemp is not _ORIG_MKSTEMP:
+            fd, tmp = tempfile.mkstemp(dir=root)
+            os.close(fd)
+            os.unlink(tmp)
+        res = _rust_bridge.call('wt_salvage_failed_content', {
+            'content': content, 'rel_path': str(rel_path or ''), 'root': root,
+            'max_bytes': _SALVAGE_MAX_BYTES, 'ttl_sec': float(_SALVAGE_TTL_SEC),
+            'max_files': _SALVAGE_MAX_FILES,
+        })
+        if res.get('too_large'):
+            logger.warning('[WriteTools] payload too large to salvage (%d bytes) for %s',
+                           res.get('size', 0), rel_path)
+            return ''
+        staged = res.get('staged') or ''
+        if staged:
+            logger.info('[WriteTools] salvaged failed-write payload (%d bytes) → %s',
+                        res.get('size', 0), staged)
         return staged
     except Exception as e:
         logger.debug('[WriteTools] salvage staging failed for %s: %s', rel_path, e)
@@ -602,38 +562,30 @@ def tool_write_file(base, rel_path, content, description='', conv_id=None, task_
     ``append=True`` appends ``content`` to the existing file instead of
     replacing it (a missing file is created with just ``content``).
     """
-    # Path-shape guards (see the salvage section above): refuse BEFORE any
-    # file I/O. A missing/empty path used to flow through _safe_path and
-    # resolve to the project ROOT DIRECTORY itself, dying EISDIR inside the
-    # atomic write with the payload lost and no actionable error.
     if not isinstance(rel_path, str) or not rel_path.strip():
         logger.debug('[Tools] write_file refused: path missing/empty (base=%s)', base)
-        return {'ok': False, 'action': 'write_file', 'path': rel_path,
-                'error': ("path is required (it was missing or empty) — without a "
-                          "file path, write_file would target the project root "
-                          f"directory itself ({base}), which cannot work. Pass a "
-                          "FILE path, e.g. path='docs/README.md'."
-                          + _salvage_note(content, rel_path))}
+        return _rust_bridge.call('wt_write_file_error', {
+            'kind': 'empty_path', 'action': 'write_file', 'rel_path': rel_path,
+            'base': str(base), 'salvage_note': _salvage_note(content, rel_path),
+        }, sanitize=True)
     try:
         target = _resolve_write_path(base, rel_path, conv_id=conv_id)
     except ValueError as e:
         logger.debug('[Tools] write_file path rejected %s: %s', rel_path, e, exc_info=True)
-        return {'ok': False, 'error': str(e) + _salvage_note(content, rel_path),
-                'action': 'write_file', 'path': rel_path}
+        return _rust_bridge.call('wt_write_file_error', {
+            'kind': 'generic', 'action': 'write_file', 'rel_path': rel_path,
+            'detail': str(e), 'salvage_note': _salvage_note(content, rel_path),
+        })
 
     if os.path.isdir(target):
-        logger.debug('[Tools] write_file refused: %s resolves to directory %s',
-                     rel_path, target)
-        return {'ok': False, 'action': 'write_file', 'path': rel_path,
-                'error': (f"path '{rel_path}' resolves to a directory ('{target}') — "
-                          "write_file creates/overwrites FILES; choose a file path "
-                          f"inside it, e.g. '{rel_path.rstrip('/')}/<filename>'."
-                          + _salvage_note(content, rel_path))}
+        logger.debug('[Tools] write_file refused: %s resolves to directory %s', rel_path, target)
+        return _rust_bridge.call('wt_write_file_error', {
+            'kind': 'is_dir', 'action': 'write_file', 'rel_path': rel_path,
+            'target': target, 'salvage_note': _salvage_note(content, rel_path),
+        })
 
     existed = os.path.isfile(target)
-    old_lines = 0
-    old_content = None
-    original_content = None
+    old_lines, old_content, original_content = 0, None, None
     if existed:
         try:
             with open(target, 'rb') as f:
@@ -641,20 +593,18 @@ def tool_write_file(base, rel_path, content, description='', conv_id=None, task_
             old_lines = original_bytes.count(b'\n') + 1
             try:
                 old_content = original_bytes.decode('utf-8')
-                # UTF-8 round-trips exactly, including CR/LF and BOM. Keep
-                # normal text history in its existing compact representation.
                 original_content = old_content
             except UnicodeDecodeError:
                 if append:
-                    raise  # Appending text must not rewrite undecodable bytes.
+                    raise
                 original_content = original_bytes
-                old_content = None  # No lossy text is used as undo evidence.
             del original_bytes
         except Exception as e:
             logger.warning('[Tools] write_file pre-image read failed for %s: %s', rel_path, e)
-            return {'ok': False, 'action': 'write_file', 'path': rel_path,
-                    'errorKind': EK_READ_FAILED, 'mutationApplied': False,
-                    'error': f'Cannot read original file safely; no write was performed: {e}'}
+            return _rust_bridge.call('wt_write_file_error', {
+                'kind': 'read_failed', 'action': 'write_file', 'rel_path': rel_path,
+                'detail': str(e),
+            })
 
     parent = os.path.dirname(target)
     if parent:
@@ -663,9 +613,10 @@ def tool_write_file(base, rel_path, content, description='', conv_id=None, task_
             _ensure_durable_session_directory(parent)
         except Exception as e:
             logger.warning('[Tools] makedirs failed for parent of %s: %s', rel_path, e, exc_info=True)
-            return {'ok': False, 'action': 'write_file', 'path': rel_path,
-                    'error': (f'Cannot create directory: {e}'
-                              + _salvage_note(content, rel_path))}
+            return _rust_bridge.call('wt_write_file_error', {
+                'kind': 'mkdir_failed', 'action': 'write_file', 'rel_path': rel_path,
+                'detail': str(e), 'salvage_note': _salvage_note(content, rel_path),
+            })
 
     final_content = (old_content + content) if (append and old_content) else content
 
@@ -674,19 +625,13 @@ def tool_write_file(base, rel_path, content, description='', conv_id=None, task_
                          conv_id=conv_id, task_id=task_id)
         _touch_for_vscode(target)
         _record_write_freshness(conv_id, target, final_content.encode('utf-8'))
-        new_lines = final_content.count('\n') + 1
-        sz = len(final_content.encode('utf-8'))
-
-        result = {
-            'ok': True, 'action': 'write_file', 'path': rel_path,
-            'absolutePath': os.path.abspath(target),
-            'created': not existed, 'bytesWritten': sz,
-            'lines': new_lines, 'oldLines': old_lines if existed else None,
-            'description': description,
-        }
-        if append:
-            result['appended'] = True
-            result['appendedBytes'] = len(content.encode('utf-8'))
+        result = _rust_bridge.call('wt_format_write_file_ok', {
+            'rel_path': rel_path, 'abs_target': os.path.abspath(target),
+            'existed': bool(existed), 'old_lines': int(old_lines),
+            'final_content': final_content, 'description': description,
+            'append': bool(append), 'appended_content': content if append else '',
+        })
+        new_lines, sz = result['lines'], result['bytesWritten']
         _guard = _post_edit_guard(rel_path, old_content, final_content,
                                   abs_path=target)
         if _guard:
@@ -721,21 +666,10 @@ def tool_write_file(base, rel_path, content, description='', conv_id=None, task_
 # and is undoable exactly like an agent write.
 
 def _dedupe_target(target):
-    """Return *target*, or a ``name (n).ext`` sibling if it already exists.
-
-    Preserves the extension and inserts a `` (n)`` counter before it, mirroring
-    the OS "copy" convention. Bounded to avoid an unbounded loop on a pathologic
-    directory; falls back to a timestamp suffix past the cap.
-    """
-    if not os.path.exists(target):
-        return target
-    root, ext = os.path.splitext(target)
-    for n in range(1, 1000):
-        candidate = f'{root} ({n}){ext}'
-        if not os.path.exists(candidate):
-            return candidate
-    import time as _t
-    return f'{root} ({int(_t.time() * 1000)}){ext}'
+    """Return *target*, or a ``name (n).ext`` sibling if it already exists (Rust)."""
+    return _rust_bridge.call('wt_dedupe_target', {
+        'target': target, 'now_ms': int(time.time() * 1000),
+    })
 
 
 @_with_workspace_writer
@@ -774,12 +708,10 @@ def save_uploaded_file(base, rel_path, data, description='', conv_id=None,
         from lib.project_mod.config import _lock, _roots
         with _lock:
             roots_snapshot = [rs['path'] for rs in _roots.values()]
-        inside_root = False
-        for root_path in roots_snapshot:
-            norm_root = os.path.abspath(root_path).rstrip(os.sep) or root_path
-            if abs_path == norm_root or abs_path.startswith(norm_root + os.sep):
-                inside_root = True
-                break
+        inside_root = _rust_bridge.call('wt_check_upload_inside_roots', {
+            'abs_path': abs_path,
+            'roots': [os.path.abspath(r) for r in roots_snapshot],
+        })
         if not inside_root:
             return {'ok': False, 'action': 'upload_file', 'path': rel_path,
                     'error': ('Destination is not inside any attached workspace '
@@ -872,296 +804,95 @@ def _publish_uploaded_target(base, rel_path, data, *, original_path,
 
 def _indent_tolerant_splice(norm_content, norm_search, replace, replace_all,
                             *, decode, rel_path):
-    """Uniform-indent-tolerant matching rung for ``_compute_diff``.
-
-    The most common model drift after representation issues is a block emitted
-    out-dented or over-indented relative to the file (aider's relative-indent
-    finding: tolerating it is where most edit reliability lives). A match must
-    preserve every nonblank line's relative indentation: exactly one literal
-    leading prefix is added or removed across the entire block. The replacement
-    receives that same offset, never an independent per-line deindent.
-
-    Returns ``{'ok': True, ...}`` with the spliced content, ``{'ok': False,
-    'errorKind': EK_AMBIGUOUS_MATCH, ...}`` on multiple matches, or
-    ``{'ok': False}`` on a clean miss (the caller then tries the next rung or
-    emits the not-found error). Never touches the filesystem.
-    """
-    if not norm_search.strip():
-        return {'ok': False}
-
-    def _form(line):
-        if decode:
-            line = _decode_unicode_escapes(line)
-        return line.strip()
-
-    content_lines = norm_content.split('\n')
-    search_lines = norm_search.split('\n')
-    n = len(search_lines)
-    if n == 0 or len(content_lines) < n:
-        return {'ok': False}
-    cmp_content = [_form(l) for l in content_lines]
-    cmp_search = [_form(l) for l in search_lines]
-    offsets = {}
-    for i in range(len(cmp_content) - n + 1):
-        if cmp_content[i:i + n] != cmp_search:
-            continue
-        offset = _uniform_indent_offset(
-            search_lines, content_lines[i:i + n], decode=decode)
-        if offset is not None:
-            offsets[i] = offset
-    starts = list(offsets)
-    if not starts:
-        return {'ok': False}
-    note = ('unicode-escape + indentation' if decode else 'indentation')
-    if len(starts) > 1 and not replace_all:
-        locs = _describe_duplicate_matches(
-            '\n'.join(cmp_content), '\n'.join(cmp_search))
-        error_msg = (f'Search text matches {len(starts)} locations (after {note} '
-                     f'normalization). Make it more specific (add surrounding lines so it '
-                     f'matches exactly once), or set replace_all=true to replace all occurrences.')
-        if locs:
-            error_msg += f'\n\n{locs}'
-        return {'ok': False, 'action': 'apply_diff', 'path': rel_path,
-                'error': error_msg, 'errorKind': EK_AMBIGUOUS_MATCH}
-    replace_lines = replace.replace('\r\n', '\n').split('\n')
-    work = list(content_lines)
-
-    if any(removed and any(line.strip() and not line.startswith(removed)
-                           for line in replace_lines)
-           for removed, _added in offsets.values()):
-        return {'ok': False}
-    first_matched = None
-    for start in reversed(starts):
-        block = content_lines[start:start + n]
-        if first_matched is None:
-            first_matched = '\n'.join(block)
-        removed, added = offsets[start]
-        work[start:start + n] = _reindent_block(
-            replace_lines, from_prefix=removed, to_prefix=added)
-        if not replace_all:
-            break
-    return {'ok': True,
-            'new_content': '\n'.join(work),
-            # An exact original anchor keeps the inverse patch round-trippable;
-            # multi-location splices fall back to the whole-file inverse below.
-            'matched_search': first_matched if len(starts) == 1 else norm_search,
-            'count': len(starts),
-            'note': note}
+    """Uniform-indent-tolerant matching rung for ``_compute_diff`` (Rust engine)."""
+    return _rust_bridge.call('ops_indent_tolerant_splice', {
+        'norm_content': norm_content,
+        'norm_search': norm_search,
+        'replace': replace,
+        'replace_all': bool(replace_all),
+        'decode': bool(decode),
+        'rel_path': rel_path,
+    })
 
 
 def _compute_diff(content, rel_path, search, replace, replace_all=False):
-    """Pure match/compute half of ``_apply_one_diff`` (no disk I/O).
+    """Pure match/compute half of ``_apply_one_diff`` (Rust 6-tier match ladder)."""
+    try:
+        return _rust_bridge.call('ops_compute_diff', {
+            'content': content,
+            'rel_path': rel_path,
+            'search': search,
+            'replace': replace,
+            'replace_all': bool(replace_all),
+        }, strict=True)
+    except UnicodeEncodeError as error:
+        return {
+            'ok': False,
+            'action': 'apply_diff',
+            'path': rel_path,
+            'errorKind': EK_INVALID_EDIT,
+            'error': f'Cannot encode planned UTF-8 content: {error}',
+        }
 
-    Returns ``{'ok': True, ...}`` carrying everything the commit step needs,
-    or ``{'ok': False, ...}`` in the exact error shapes ``_apply_one_diff``
-    produced. Kept byte-for-byte identical to the old in-function matching so
-    batch edits can sequence many diffs against one in-memory buffer.
-    """
-    pre_edit_text = content
 
-    _tw_replaced = False
-    count = content.count(search)
-    if count == 0:
-        norm_content = content.replace('\r\n', '\n')
-        norm_search = search.replace('\r\n', '\n')
-        count = norm_content.count(norm_search)
-        if count == 0:
-            def _rstrip_lines(s):
-                return '\n'.join(l.rstrip() for l in s.split('\n'))
+_ORIG_COMPUTE_DIFF = _compute_diff
 
-            tw_content = _rstrip_lines(norm_content)
-            tw_search = _rstrip_lines(norm_search)
-            tw_count = tw_content.count(tw_search)
 
-            if tw_count >= 1:
-                if tw_count > 1 and not replace_all:
-                    locs = _describe_duplicate_matches(tw_content, tw_search)
-                    error_msg = (f'Search text matches {tw_count} locations (after trailing-whitespace '
-                                 f'normalization). Make it more specific (add surrounding lines so it '
-                                 f'matches exactly once), or set replace_all=true to replace all occurrences.')
-                    if locs:
-                        error_msg += f'\n\n{locs}'
-                    return {'ok': False, 'action': 'apply_diff', 'path': rel_path,
-                            'error': error_msg,
-                            'errorKind': EK_AMBIGUOUS_MATCH}
-                tw_lines = tw_content.split('\n')
-                search_lines = tw_search.split('\n')
-                n_sl = len(search_lines)
-                content_lines = norm_content.split('\n')
-
-                matched_starts = []
-                for i in range(len(tw_lines) - n_sl + 1):
-                    if tw_lines[i:i + n_sl] == search_lines:
-                        matched_starts.append(i)
-
-                if matched_starts:
-                    replace_norm = replace.replace('\r\n', '\n')
-                    replace_lines = replace_norm.split('\n')
-                    for start_idx in reversed(matched_starts):
-                        content_lines[start_idx:start_idx + n_sl] = replace_lines
-                        if not replace_all:
-                            break
-                    content = '\n'.join(content_lines)
-                    search = norm_search
-                    count = tw_count
-                    _tw_replaced = True
-                    logger.debug('apply_diff: trailing-WS normalized match in %s '
-                                 '(%d locations)', rel_path, tw_count)
-                else:
-                    tw_count = 0
-
-            # ── Tier 4: unicode-escape normalization ──
-            # The model often emits a real glyph (⏰, em-dash …) where the file
-            # holds the literal escape sequence (\u23f0, \u2014), or vice-versa.
-            # Decode \uXXXX / \UXXXXXXXX / \xXX on BOTH sides for the comparison
-            # only, then splice the model's verbatim replacement into the real
-            # file lines.
-            if tw_count == 0:
-                esc_content_lines = [_decode_unicode_escapes(l).rstrip()
-                                     for l in norm_content.split('\n')]
-                esc_search_lines = [_decode_unicode_escapes(l).rstrip()
-                                    for l in norm_search.split('\n')]
-                n_el = len(esc_search_lines)
-                esc_starts = [i for i in range(len(esc_content_lines) - n_el + 1)
-                              if esc_content_lines[i:i + n_el] == esc_search_lines]
-                if esc_starts:
-                    if len(esc_starts) > 1 and not replace_all:
-                        esc_content = '\n'.join(esc_content_lines)
-                        esc_search = '\n'.join(esc_search_lines)
-                        locs = _describe_duplicate_matches(esc_content, esc_search)
-                        error_msg = (f'Search text matches {len(esc_starts)} locations (after unicode-escape '
-                                     f'normalization). Make it more specific (add surrounding lines so it '
-                                     f'matches exactly once), or set replace_all=true to replace all occurrences.')
-                        if locs:
-                            error_msg += f'\n\n{locs}'
-                        return {'ok': False, 'action': 'apply_diff', 'path': rel_path,
-                                'error': error_msg,
-                                'errorKind': EK_AMBIGUOUS_MATCH}
-                    content_lines = norm_content.split('\n')
-                    replace_lines = replace.replace('\r\n', '\n').split('\n')
-                    for start_idx in reversed(esc_starts):
-                        content_lines[start_idx:start_idx + n_el] = replace_lines
-                        if not replace_all:
-                            break
-                    content = '\n'.join(content_lines)
-                    search = norm_search
-                    count = len(esc_starts)
-                    _tw_replaced = True
-                    logger.debug('apply_diff: unicode-escape normalized match in %s '
-                                 '(%d locations)', rel_path, count)
-
-            if tw_count == 0 and not _tw_replaced:
-                # ── Tier 5: uniform-indent (relative-indent) drift ──
-                # The model often emits the block out-dented/over-indented
-                # relative to the file (e.g. a method body at column 0). Match
-                # one uniform leading-prefix offset without changing relative
-                # indentation, then apply that same offset to the replacement.
-                outcome = _indent_tolerant_splice(norm_content, norm_search,
-                                                  replace, replace_all,
-                                                  decode=False, rel_path=rel_path)
-                if outcome['ok']:
-                    content = outcome['new_content']
-                    search = outcome['matched_search']
-                    count = outcome['count']
-                    _tw_replaced = True
-                    logger.debug('apply_diff: indentation-normalized match in %s '
-                                 '(%d locations)', rel_path, count)
-                elif outcome.get('errorKind'):
-                    return outcome
-
-            if tw_count == 0 and not _tw_replaced:
-                # ── Tier 6: unicode-escape + indent drift combined ──
-                outcome = _indent_tolerant_splice(norm_content, norm_search,
-                                                  replace, replace_all,
-                                                  decode=True, rel_path=rel_path)
-                if outcome['ok']:
-                    content = outcome['new_content']
-                    search = outcome['matched_search']
-                    count = outcome['count']
-                    _tw_replaced = True
-                    logger.debug('apply_diff: unicode-escape+indentation '
-                                 'normalized match in %s (%d locations)',
-                                 rel_path, count)
-                elif outcome.get('errorKind'):
-                    return outcome
-
-            if tw_count == 0 and not _tw_replaced:
-                hint = _find_closest_match(norm_content, norm_search)
-                error_msg = (f'Search text not found in {rel_path}. '
-                             f'File has {content.count(chr(10))+1} lines. '
-                             f'Use read_files to verify the exact content first.')
-                if hint:
-                    error_msg += f'\n\nMost similar block (line {hint["line"]}, {hint["similarity"]:.0%} match):\n```\n{hint["text"]}\n```'
-                return {
-                    'ok': False, 'action': 'apply_diff', 'path': rel_path,
-                    'error': error_msg,
-                    'searchLen': len(search),
-                    'errorKind': EK_MATCH_NOT_FOUND,
-                }
-        else:
-            content = norm_content
-            search = norm_search
-
-    if count > 1 and not replace_all:
-        locs = _describe_duplicate_matches(content, search)
-        error_msg = (f'Search text matches {count} locations. Make it more specific (add surrounding '
-                     f'lines so it matches exactly once), or set replace_all=true to replace all occurrences.')
-        if locs:
-            error_msg += f'\n\n{locs}'
-        return {'ok': False, 'action': 'apply_diff', 'path': rel_path,
-                'error': error_msg,
-                'errorKind': EK_AMBIGUOUS_MATCH}
-
-    if _tw_replaced:
-        new_content = content
-        _orig_line_count = norm_content.count('\n') + 1
+def _run_diff_group(current, ops, *, search_key, replace_key):
+    """Run sequential diffs for one file: batched in Rust unless `_compute_diff` is patched."""
+    if _compute_diff is _ORIG_COMPUTE_DIFF:
+        try:
+            batch = _rust_bridge.call('ops_compute_diff_batch', {
+                'content': current,
+                'ops': [{'rel_path': p['resolved_rp'], 'search': p[search_key],
+                         'replace': p[replace_key], 'replace_all': p['replace_all']} for p in ops],
+            }, strict=True)
+            results = batch['results']
+            current = batch['final_content']
+        except UnicodeEncodeError:
+            results = []
+            for p in ops:
+                comp = _compute_diff(current, p['resolved_rp'], p[search_key],
+                                     p[replace_key], replace_all=p['replace_all'])
+                if comp['ok']:
+                    current = comp['new_content']
+                results.append(comp)
     else:
-        new_content = content.replace(search, replace) if replace_all else content.replace(search, replace, 1)
-        _orig_line_count = content.count('\n') + 1
-
-    reverse_patch = {'search': replace, 'replace': search}
-    if new_content.replace(reverse_patch['search'], reverse_patch['replace'], 1) != pre_edit_text:
-        # Matching normalization or an ambiguous inverse can change more than
-        # the nominal anchor. Preserve a proven exact inverse for fallback undo.
-        reverse_patch = {'search': new_content, 'replace': pre_edit_text}
-    if replace_all and count > 1:
-        reverse_patch['replace_all'] = True
-
-    return {
-        'ok': True,
-        'new_content': new_content,
-        'original_content': pre_edit_text,
-        'pre_edit_text': pre_edit_text,
-        'reverse_patch': reverse_patch,
-        'search': search,
-        'count': count,
-        'replace_all': replace_all,
-        'old_lines': _orig_line_count,
-    }
+        results = []
+        for p in ops:
+            comp = _compute_diff(current, p['resolved_rp'], p[search_key],
+                                 p[replace_key], replace_all=p['replace_all'])
+            if comp['ok']:
+                current = comp['new_content']
+            results.append(comp)
+    comps, recs, failures = [], [], 0
+    for p, comp in zip(ops, results):
+        if comp['ok']:
+            recs.append({
+                'new_content': comp['new_content'], 'original_content': comp['original_content'],
+                'reverse_patch': comp['reverse_patch'],
+                'attribution_base': p['bp'], 'attribution_rel': p['resolved_rp'],
+            })
+            comps.append((p, comp, None))
+        else:
+            comps.append((p, None, comp))
+            failures += 1
+    return current, comps, recs, failures
 
 
 def _diff_result_from_comp(rel_path, comp, description, *, syntax_guard=True,
                            abs_path=None):
-    """Build the success result dict + logging for one computed diff (no I/O)."""
-    new_content = comp['new_content']
-    new_lines = new_content.count('\n') + 1
-    diff_lines = len(comp['search'].split('\n'))
-    result = {
-        'ok': True, 'action': 'apply_diff', 'path': rel_path,
-        'linesChanged': diff_lines,
-        'oldLines': comp['old_lines'], 'newLines': new_lines,
-        'description': description,
-    }
-    if comp['replace_all'] and comp['count'] > 1:
-        result['replacedCount'] = comp['count']
-    _guard = (_post_edit_guard(rel_path, comp['pre_edit_text'], new_content,
-                               abs_path=abs_path)
-              if syntax_guard else '')
-    if _guard:
-        result['syntaxWarning'] = _guard
-        logger.warning('[SyntaxGuard] %s', _guard)
+    """Build the success result dict + logging for one computed diff (Rust)."""
+    guard = (_post_edit_guard(rel_path, comp['pre_edit_text'], comp['new_content'],
+                              abs_path=abs_path)
+             if syntax_guard else '')
+    result = _rust_bridge.call('wt_diff_result_dict', {
+        'rel_path': rel_path, 'comp': comp, 'description': description, 'guard': guard,
+    })
+    if guard:
+        logger.warning('[SyntaxGuard] %s', guard)
     logger.info('apply_diff: %s (%d lines changed, %dL → %dL%s)',
-          rel_path, diff_lines, comp['old_lines'], new_lines,
+          rel_path, result['linesChanged'], comp['old_lines'], result['newLines'],
           f', {comp["count"]} replacements' if (comp['replace_all'] and comp['count'] > 1) else '')
     return result
 
@@ -1227,53 +958,23 @@ def tool_apply_diff(base, rel_path, search, replace, description='', conv_id=Non
 
 
 def _invalid_edit_entry_msg(i, edit, expected='{path, search, replace}'):
-    """Build an actionable FAIL line for a batch edit that isn't an object.
-
-    The common cause is a model emitting the whole ``edits`` array as one
-    escaped JSON *string* (often with unescaped inner quotes, so it can't be
-    auto-parsed) — the harness then wraps that string into a single-element
-    list, and each element is a str, not a dict. Tell the model exactly that
-    so it re-emits a real array of objects instead of retrying blind.
-    """
-    if isinstance(edit, str):
-        return (f'[{i}] FAIL [{EK_INVALID_EDIT}] Invalid edit entry: got a '
-                f'string, expected an object with {expected}. The "edits" '
-                f'array must be real JSON objects, not a single '
-                f'stringified-JSON blob — re-send each edit as its own '
-                f'object.')
-    return (f'[{i}] FAIL [{EK_INVALID_EDIT}] Invalid edit entry: expected an '
-            f'object with {expected}, got {type(edit).__name__}.')
+    """Build an actionable FAIL line for a batch edit that isn't an object."""
+    return _rust_bridge.call('ops_invalid_edit_entry_msg', {
+        'i': i,
+        'is_str': isinstance(edit, str),
+        'type_name': type(edit).__name__,
+        'expected': expected,
+    })
 
 
 def _pure_addition_stats(search, replace):
-    """Return content-only efficiency stats for an additive replacement.
-
-    No source text is logged. ``repeated_unchanged_chars`` is a conservative
-    estimate of what the legacy search+replace shape needlessly repeats: a
-    unified insertion can use the old search as its anchor and omit that
-    second copy even before choosing a shorter unique anchor.
-    """
+    """Return content-only efficiency stats for an additive replacement."""
     if not isinstance(search, str) or not isinstance(replace, str):
         return None
-    if len(replace) <= len(search) or len(search) + len(replace) > 200_000:
-        return None
-    matcher = SequenceMatcher(a=search, b=replace, autojunk=False)
-    inserted = 0
-    saw_insert = False
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == 'insert':
-            inserted += j2 - j1
-            saw_insert = True
-        elif tag != 'equal':
-            return None
-    if not saw_insert:
-        return None
-    return {
-        'anchor_chars': len(search),
-        'content_chars': inserted,
-        'legacy_arg_chars': len(search) + len(replace),
-        'repeated_unchanged_chars': len(search),
-    }
+    return _rust_bridge.call('ops_pure_addition_stats', {
+        'search': search,
+        'replace': replace,
+    })
 
 
 def _log_legacy_edit_efficiency(search, replace, *, ok):
@@ -1350,43 +1051,23 @@ def tool_apply_diffs(base_path, edits, conv_id=None, task_id=None, atomic=False)
 
     from collections import OrderedDict
 
-    ok_count = 0
-    partial_count = 0
-    fail_count = 0
-    strings = {}   # original 1-based edit index -> result line
-    prepared = []  # edits that reached the diff core (in original order)
-
-    for i, edit in enumerate(edits, 1):
-        if not isinstance(edit, dict):
-            strings[i] = _invalid_edit_entry_msg(i, edit)
-            fail_count += 1
-            continue
-
-        rp = edit.get('path', '')
-        search = edit.get('search', '')
-        replace = edit.get('replace', '')
-        desc = edit.get('description', '')
-
-        if not rp or not search:
-            strings[i] = (f'[{i}] FAIL [{EK_INVALID_EDIT}] '
-                          'Missing required field (path or search)')
-            fail_count += 1
-            continue
-
-        ra = bool(edit.get('replace_all', False))
-
+    edits_list = list(edits)
+    pre = _rust_bridge.call('wt_prepare_apply_diffs', {'edits': edits_list}, sanitize=True)
+    strings = {int(k): v for k, v in pre['strings'].items()}
+    fail_count = int(pre['fail_count'])
+    prepared = []
+    for item in pre['prepared']:
+        orig = edits_list[item['i'] - 1]
         try:
-            bp, resolved_rp = _resolve_base(base_path, rp)
+            bp, resolved_rp = _resolve_base(base_path, item['rp'])
         except ValueError as _rve:
             logger.debug('[write_tools] tool_apply_diffs caught %s: %s', type(_rve).__name__, _rve)
             fail_count += 1
-            strings[i] = f'[{i}] FAIL {rp} [{EK_PATH_INVALID}]: {_rve}'
+            strings[item['i']] = f'[{item["i"]}] FAIL {item["rp"]} [{EK_PATH_INVALID}]: {_rve}'
             continue
-
         prepared.append({
-            'i': i, 'rp': rp, 'resolved_rp': resolved_rp, 'bp': bp,
-            'search': search, 'replace': replace, 'desc': desc,
-            'replace_all': ra,
+            **item, 'search': orig.get('search', ''), 'replace': orig.get('replace', ''),
+            'resolved_rp': resolved_rp, 'bp': bp,
         })
 
     # Resolve the canonical target for each edit and group by it.
@@ -1408,10 +1089,12 @@ def tool_apply_diffs(base_path, edits, conv_id=None, task_id=None, atomic=False)
         if not os.path.isfile(target):
             for p in ops:
                 _log_legacy_edit_efficiency(p['search'], p['replace'], ok=False)
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]} [{EK_FILE_NOT_FOUND}]: '
-                    f'File not found: {p["resolved_rp"]}')
-                fail_count += 1
+            errs = _rust_bridge.call('wt_batch_file_error_lines', {
+                'ops': [{'i': p['i'], 'rp': p['rp'], 'resolved_rp': p['resolved_rp']} for p in ops],
+                'mode': 'apply_diffs', 'error_kind': EK_FILE_NOT_FOUND,
+            })
+            strings.update({int(k): v for k, v in errs.items()})
+            fail_count += len(ops)
             continue
         try:
             current = _read_original_text(target)
@@ -1419,36 +1102,24 @@ def tool_apply_diffs(base_path, edits, conv_id=None, task_id=None, atomic=False)
             logger.warning('[Tools] apply_diffs read failed for %s: %s', target, e, exc_info=True)
             for p in ops:
                 _log_legacy_edit_efficiency(p['search'], p['replace'], ok=False)
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]} [{EK_READ_FAILED}]: '
-                    f'Cannot read file: {e}')
-                fail_count += 1
+            errs = _rust_bridge.call('wt_batch_file_error_lines', {
+                'ops': [{'i': p['i'], 'rp': p['rp'], 'resolved_rp': p['resolved_rp']} for p in ops],
+                'mode': 'apply_diffs', 'error_kind': EK_READ_FAILED, 'detail': str(e),
+            })
+            strings.update({int(k): v for k, v in errs.items()})
+            fail_count += len(ops)
             continue
 
-        comps = []  # (op, comp|None, err_dict|None)
-        recs = []
-        for p in ops:
-            comp = _compute_diff(current, p['resolved_rp'], p['search'], p['replace'],
-                                 replace_all=p['replace_all'])
-            if comp['ok']:
-                current = comp['new_content']
-                recs.append({
-                    'new_content': comp['new_content'],
-                    'original_content': comp['original_content'],
-                    'reverse_patch': comp['reverse_patch'],
-                    'attribution_base': p['bp'],
-                    'attribution_rel': p['resolved_rp'],
-                })
-                comps.append((p, comp, None))
-            else:
-                comps.append((p, None, comp))
-                comp_failures += 1
+        current, comps, recs, failures = _run_diff_group(
+            current, ops, search_key='search', replace_key='replace')
+        comp_failures += failures
         plans.append({'target': target, 'comps': comps, 'recs': recs})
 
     resolve_failures = sum(1 for p in prepared if 'resolve_err' in p)
     blocked = atomic and (fail_count > 0 or comp_failures > 0
                           or resolve_failures > 0)
 
+    outcomes = []
     for plan in plans:
         write_err = None
         if plan['recs'] and not blocked:
@@ -1473,48 +1144,20 @@ def tool_apply_diffs(base_path, edits, conv_id=None, task_id=None, atomic=False)
                 result = err_dict
             _log_legacy_edit_efficiency(p['search'], p['replace'],
                                         ok=bool(result['ok']) and not blocked)
+            outcomes.append({'i': p['i'], 'rp': p['rp'], 'desc': p['desc'], 'result': result})
 
-            partial_count += int(bool(result.get('mutationApplied')))
-            if result['ok']:
-                ok_count += 1
-                extra = ''
-                if result.get('replacedCount'):
-                    extra = f' [{result["replacedCount"]} occurrences]'
-                strings[p['i']] = (
-                    f'[{p["i"]}] OK {result["path"]}: {result["linesChanged"]} lines changed '
-                    f'({result["oldLines"]}L → {result["newLines"]}L){extra}'
-                    + (f' — {p["desc"]}' if p['desc'] else '')
-                    + (' (would apply — batch rejected, nothing written)' if blocked else '')
-                )
-            else:
-                fail_count += 1
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]}'
-                    f'{_fail_tag(result)}: {result["error"]}')
-
-    # Emit pre-fail and prepared results in the model's original edit order.
     for p in prepared:
         if 'resolve_err' in p:
             _log_legacy_edit_efficiency(p['search'], p['replace'], ok=False)
             strings[p['i']] = (
                 f'[{p["i"]}] FAIL {p["rp"]}'
                 f' [{EK_PATH_INVALID}]: {p["resolve_err"]}')
-            fail_count += 1
 
-    results = [strings[i] for i in range(1, len(edits) + 1)]
-    if blocked:
-        header = (f'Atomic batch rejected: {fail_count} of {ok_count + fail_count} '
-                  'edits failed — NO files were modified. Fix the FAIL edits and '
-                  're-send the whole batch, or re-send with atomic=false to apply '
-                  'the edits that already match.')
-    else:
-        header = f'Applied {ok_count}/{ok_count + fail_count} edits'
-        if fail_count:
-            header += f' ({fail_count} failed)'
-        if partial_count:
-            header = header.replace('Applied ', 'Completed ', 1)
-            header += f'; {partial_count} edits were applied without confirmed undo'
-    return header + '\n' + '\n'.join(results)
+    return _rust_bridge.call('wt_format_apply_diffs_report', {
+        'total': len(edits), 'blocked': bool(blocked),
+        'pre_strings': {str(k): v for k, v in strings.items()},
+        'outcomes': outcomes,
+    }, sanitize=True)
 
 
 
@@ -1556,16 +1199,10 @@ def _py_syntax_guard(rel_path, before_text, new_text):
     post_ok, err = _py_parses(new_text)
     if post_ok:
         return ''
-    where = (f'line {err.lineno}: {err.msg}'
-             if getattr(err, 'lineno', None) else str(err))
-    if before_text is None:
-        lead = f'{rel_path} was created with invalid Python syntax'
-    else:
-        lead = (f'this edit left {rel_path} syntactically invalid '
-                '(it parsed cleanly before)')
-    return (f'SYNTAX GUARD: {lead} — {where}. Fix it in a follow-up edit '
-            f'(verify with run_command "python -m py_compile {rel_path}" '
-            'on the project).')
+    where = f'line {err.lineno}: {err.msg}' if getattr(err, 'lineno', None) else str(err)
+    return _rust_bridge.call('wt_format_py_syntax_guard', {
+        'rel_path': rel_path, 'is_new': before_text is None, 'where': where,
+    })
 
 
 def _post_edit_guard(rel_path, before_text, new_text, abs_path=None):
@@ -1636,8 +1273,7 @@ def _admit_edit_groups(groups, conv_id, stack):
             logger.debug('edit target admission failed for %s: %s', target, error)
             errors[target] = error
     active = getattr(_publication, 'paths', set())
-    locks = sorted((directory, journal_locks.path_key(rel), rel)
-                   for directory, session in sessions.items() for rel in session['paths'])
+    locks = _rust_bridge.call('wt_order_admission_locks', {'sessions': sessions})
     held = {}
     for directory, _key, rel in locks:
         targets = sessions[directory]['paths'][rel]
@@ -1693,48 +1329,22 @@ def tool_edit_file(base_path, edits, conv_id=None, task_id=None,
 
     from collections import OrderedDict
 
-    strings = {}
+    pre = _rust_bridge.call('wt_prepare_edit_file', {
+        'edits': edits, 'batch_path': batch_path if isinstance(batch_path, str) else None,
+    }, sanitize=True)
+    strings = {int(k): v for k, v in pre['strings'].items()}
     prepared = []
-
-    for i, edit in enumerate(edits, 1):
-        if not isinstance(edit, dict):
-            strings[i] = _invalid_edit_entry_msg(
-                i, edit, '{anchor, content}')
-            continue
-
-        own_path = edit.get('path')
-        rp = own_path if isinstance(own_path, str) and own_path.strip() \
-            else (batch_path or '')
-        anchor = edit.get('anchor', '')
-        content = edit.get('content')
-        desc = edit.get('description', '')
-
-        if (not isinstance(rp, str) or not rp
-                or not isinstance(anchor, str) or not anchor
-                or not isinstance(content, str)):
-            strings[i] = (
-                f'[{i}] FAIL [{EK_INVALID_EDIT}] '
-                'Missing required field (path, anchor, or content) — name the '
-                'file once in the batch `path`, or on this edit')
-            continue
-        # Input repair refuses these before dispatch; a caller that bypasses it
-        # must not have an insert executed as a replace that drops its anchor.
-        retired = retired_edit_operation_error(edit.get('operation'))
-        if retired:
-            strings[i] = f'[{i}] FAIL [{EK_INVALID_EDIT}] {retired}'
-            continue
-        replace_all = bool(edit.get('replace_all'))
+    for item in pre['prepared']:
+        orig = edits[item['i'] - 1]
         try:
-            bp, resolved_rp = _resolve_base(base_path, rp, conv_id=conv_id)
+            bp, resolved_rp = _resolve_base(base_path, item['rp'], conv_id=conv_id)
         except ValueError as exc:
             logger.debug('[write_tools] tool_edit_file path rejected: %s', exc)
-            strings[i] = f'[{i}] FAIL {rp} [{EK_PATH_INVALID}]: {exc}'
+            strings[item['i']] = f'[{item["i"]}] FAIL {item["rp"]} [{EK_PATH_INVALID}]: {exc}'
             continue
-
         prepared.append({
-            'i': i, 'rp': rp, 'resolved_rp': resolved_rp, 'bp': bp,
-            'anchor': anchor, 'content': content,
-            'desc': desc, 'replace_all': replace_all,
+            **item, 'anchor': orig['anchor'], 'content': orig['content'],
+            'resolved_rp': resolved_rp, 'bp': bp,
         })
 
     # Resolve canonical targets and group edits by file.
@@ -1817,11 +1427,12 @@ def _plan_edit_groups(groups, strings):
         if not os.path.isfile(target):
             for p in ops:
                 _log_edit_efficiency(p['anchor'], p['content'], ok=False)
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]} [replace] '
-                    f'[{EK_FILE_NOT_FOUND}]: '
-                    f'File not found: {p["resolved_rp"]}')
-                fail_count += 1
+            errs = _rust_bridge.call('wt_batch_file_error_lines', {
+                'ops': [{'i': p['i'], 'rp': p['rp'], 'resolved_rp': p['resolved_rp']} for p in ops],
+                'mode': 'edit_file', 'error_kind': EK_FILE_NOT_FOUND,
+            })
+            strings.update({int(k): v for k, v in errs.items()})
+            fail_count += len(ops)
             continue
         try:
             current = _read_original_text(target)
@@ -1829,31 +1440,17 @@ def _plan_edit_groups(groups, strings):
             logger.warning('[Tools] edit_file read failed for %s: %s', target, e, exc_info=True)
             for p in ops:
                 _log_edit_efficiency(p['anchor'], p['content'], ok=False)
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]} [replace] '
-                    f'[{EK_READ_FAILED}]: '
-                    f'Cannot read file: {e}')
-                fail_count += 1
+            errs = _rust_bridge.call('wt_batch_file_error_lines', {
+                'ops': [{'i': p['i'], 'rp': p['rp'], 'resolved_rp': p['resolved_rp']} for p in ops],
+                'mode': 'edit_file', 'error_kind': EK_READ_FAILED, 'detail': str(e),
+            })
+            strings.update({int(k): v for k, v in errs.items()})
+            fail_count += len(ops)
             continue
 
         before_batch = current
-        comps = []
-        recs = []
-        for p in ops:
-            comp = _compute_diff(current, p['resolved_rp'], p['anchor'],
-                                 p['content'], replace_all=p['replace_all'])
-            if comp['ok']:
-                current = comp['new_content']
-                recs.append({
-                    'new_content': comp['new_content'],
-                    'original_content': comp['original_content'],
-                    'reverse_patch': comp['reverse_patch'],
-                    'attribution_base': p['bp'],
-                    'attribution_rel': p['resolved_rp'],
-                })
-                comps.append((p, comp, None))
-            else:
-                comps.append((p, None, comp))
+        current, comps, recs, _failures = _run_diff_group(
+            current, ops, search_key='anchor', replace_key='content')
 
         if recs:
             try:
@@ -1871,66 +1468,35 @@ def _plan_edit_groups(groups, strings):
 
 
 def _report_edit_plans(plans, strings, total, fail_count, write_errors, *, rejected):
-    """Per-edit receipts in request order, after journal admission is released."""
-    ok_count = partial_count = skipped_count = 0
+    """Per-edit receipts in request order, after journal admission is released (Rust)."""
+    outcomes = []
+    warnings = {}
     for target, ops, before_batch, current, comps, recs in plans:
         write_err = write_errors.get(target)
         for p, comp, err_dict in comps:
+            if comp is not None and rejected:
+                _log_edit_efficiency(p['anchor'], p['content'], ok=False)
+                outcomes.append({'i': p['i'], 'rp': p['rp'], 'desc': p['desc'], 'skipped': True})
+                continue
             if comp is not None:
-                if rejected:
-                    strings[p['i']] = (
-                        f'[{p["i"]}] SKIP {p["rp"]} [replace]: '
-                        'Not applied because atomic preflight failed.')
-                    skipped_count += 1
-                    _log_edit_efficiency(p['anchor'], p['content'], ok=False)
-                    continue
-                if write_err is None:
-                    result = _diff_result_from_comp(
-                        p['resolved_rp'], comp, p['desc'], syntax_guard=False)
-                else:
-                    result = _edit_group_failure(p['resolved_rp'], write_err)
+                result = (_diff_result_from_comp(p['resolved_rp'], comp, p['desc'], syntax_guard=False)
+                          if write_err is None else _edit_group_failure(p['resolved_rp'], write_err))
             else:
                 result = err_dict
             _log_edit_efficiency(p['anchor'], p['content'], ok=result['ok'])
+            outcomes.append({'i': p['i'], 'rp': p['rp'], 'desc': p['desc'], 'result': result})
 
-            partial_count += int(bool(result.get('mutationApplied')))
-            if result['ok']:
-                ok_count += 1
-                detail = f'{result["linesChanged"]} lines changed'
-                if result.get('replacedCount'):
-                    detail += f' [{result["replacedCount"]} occurrences]'
-                extra = ''
-                if result.get('syntaxWarning'):
-                    extra = ' ' + result['syntaxWarning']
-                strings[p['i']] = (
-                    f'[{p["i"]}] OK {result["path"]} [replace]: {detail} '
-                    f'({result["oldLines"]}L → {result["newLines"]}L){extra}'
-                    + (f' — {p["desc"]}' if p['desc'] else ''))
-            else:
-                fail_count += 1
-                strings[p['i']] = (
-                    f'[{p["i"]}] FAIL {p["rp"]} [replace]'
-                    f'{_fail_tag(result)}: {result["error"]}')
-
-        # Only committed final bytes can justify follow-up work. Checking
-        # intermediate replacements would warn about syntax already repaired
-        # by a later edit and spend another model round on a non-problem.
         if recs and write_err is None and not rejected:
             warning = _post_edit_guard(ops[0]['resolved_rp'], before_batch,
                                        current, abs_path=target)
             if warning:
                 last_ok = next(p['i'] for p, comp, _err in reversed(comps)
                                if comp is not None)
-                strings[last_ok] += ' ' + warning
+                warnings[str(last_ok)] = warning
                 logger.warning('[SyntaxGuard] %s', warning)
 
-    results = [strings[i] for i in range(1, total + 1)]
-    header = f'Applied {ok_count}/{total} edits'
-    if fail_count:
-        header += f' ({fail_count} failed)'
-    if rejected:
-        header += f'; atomic preflight failed; no files written; {skipped_count} skipped'
-    if partial_count:
-        header = header.replace('Applied ', 'Completed ', 1)
-        header += f'; {partial_count} edits were applied without confirmed undo'
-    return header + '\n' + '\n'.join(results)
+    return _rust_bridge.call('wt_format_edit_file_report', {
+        'total': int(total), 'rejected': bool(rejected),
+        'pre_strings': {str(k): v for k, v in strings.items()},
+        'outcomes': outcomes, 'warnings': warnings,
+    }, sanitize=True)

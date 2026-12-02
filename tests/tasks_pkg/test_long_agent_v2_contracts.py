@@ -1154,60 +1154,51 @@ def test_tool_result_v2_round_aggregate_keeps_honest_preview_on_store_failure(
     assert any("distinct-" in value["summary"] for value in unavailable)
 
 
-def test_tool_artifact_cas_is_owner_scoped_expiring_and_utf8_safe():
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.operations_pkg._artifacts import (
-        _tool_result_artifact_prune,
-        _tool_result_artifact_put,
-        _tool_result_artifact_read,
-        _tool_result_artifact_search,
-    )
-    from lib.storage_authority_sql.schema import initialize_schema
+def test_tool_artifact_cas_is_owner_scoped_expiring_and_utf8_safe(tmp_path):
+    from tests.support.rust_sql_authority import rust_sql_authority
 
-    connection = sqlite3.connect(":memory:")
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    initialize_schema(session)
-    content = "甲乙丙 evidence 丁戊己"
-    put = _tool_result_artifact_put(session, {
-        "user_id": 11, "content": content, "media_type": "text/plain",
-        "created_at_ms": 100, "expires_at_ms": 1_000,
-    })
-    repeated = _tool_result_artifact_put(session, {
-        "user_id": 11, "content": content, "media_type": "text/plain",
-        "created_at_ms": 200, "expires_at_ms": 900,
-    })
-    assert repeated["expiresAtMs"] == 1_000
-    assert _tool_result_artifact_read(session, {
-        "user_id": 12, "artifact_ref": put["artifactRef"], "now_ms": 200,
-    }) is None
+    with rust_sql_authority(tmp_path / "artifact-cas") as supervisor:
+        client = supervisor.client
+        content = "甲乙丙 evidence 丁戊己"
+        put = client.command("tool_result_artifact.put", {
+            "user_id": 11, "content": content, "media_type": "text/plain",
+            "created_at_ms": 100, "expires_at_ms": 1_000,
+        }, "cas-put-1")
+        repeated = client.command("tool_result_artifact.put", {
+            "user_id": 11, "content": content, "media_type": "text/plain",
+            "created_at_ms": 200, "expires_at_ms": 900,
+        }, "cas-put-2")
+        assert repeated["expiresAtMs"] == 1_000
+        assert client.query("tool_result_artifact.read", {
+            "user_id": 12, "artifact_ref": put["artifactRef"], "now_ms": 200,
+        }) is None
 
-    chunks: list[str] = []
-    cursor = "0"
-    while cursor is not None:
-        row = _tool_result_artifact_read(session, {
+        chunks: list[str] = []
+        cursor = "0"
+        while cursor is not None:
+            row = client.query("tool_result_artifact.read", {
+                "user_id": 11, "artifact_ref": put["artifactRef"],
+                "now_ms": 200, "offset": cursor, "limit": 5,
+            })
+            chunks.append(row["content"])
+            cursor = row["nextCursor"]
+            # Dead weight removed: the model only needs content/cursor identity.
+            assert "expiresAtMs" not in row
+            assert "mediaType" not in row
+            assert "visibleBytes" not in row
+        assert "".join(chunks) == content
+        found = client.query("tool_result_artifact.search", {
             "user_id": 11, "artifact_ref": put["artifactRef"],
-            "now_ms": 200, "offset": cursor, "limit": 5,
+            "now_ms": 200, "query": "evidence", "limit": 2,
         })
-        chunks.append(row["content"])
-        cursor = row["nextCursor"]
-        # Dead weight removed: the model only needs content/cursor identity.
-        assert "expiresAtMs" not in row
-        assert "mediaType" not in row
-        assert "visibleBytes" not in row
-    assert "".join(chunks) == content
-    found = _tool_result_artifact_search(session, {
-        "user_id": 11, "artifact_ref": put["artifactRef"],
-        "now_ms": 200, "query": "evidence", "limit": 2,
-    })
-    assert found["items"] and "evidence" in found["items"][0]["text"]
-    assert "expiresAtMs" not in found
-    assert _tool_result_artifact_read(session, {
-        "user_id": 11, "artifact_ref": put["artifactRef"], "now_ms": 1_001,
-    }) is None
-    assert _tool_result_artifact_prune(
-        session, {"now_ms": 1_001, "limit": 10})["deleted"] == 1
-    connection.close()
+        assert found["items"] and "evidence" in found["items"][0]["text"]
+        assert "expiresAtMs" not in found
+        assert client.query("tool_result_artifact.read", {
+            "user_id": 11, "artifact_ref": put["artifactRef"], "now_ms": 1_001,
+        }) is None
+        assert client.maintenance(
+            "tool_result_artifact.prune", {"now_ms": 1_001, "limit": 10}
+        )["deleted"] == 1
 
 
 def test_expired_tool_artifact_maintenance_is_bounded(monkeypatch):

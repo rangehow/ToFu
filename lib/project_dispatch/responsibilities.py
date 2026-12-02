@@ -8,7 +8,6 @@ The original authenticated principal is private evidence captured only by create
 from __future__ import annotations
 from copy import deepcopy
 from functools import lru_cache
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -18,6 +17,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 from lib.identity import PrincipalContext, require_user_id
 from lib.storage.errors import StorageError
+from . import _rust_bridge
 from .repository import ProjectDispatchError, ProjectDispatchRepository, _identifier, stopped_after
 from .service import ProjectDispatchService
 
@@ -53,7 +53,8 @@ def validate(value, definition):
 
 
 def _digest(value):
-    return hashlib.sha256(_json(value).encode()).hexdigest()
+    _json(value)
+    return _rust_bridge.call('pd_resp_digest', {'value': value})
 
 
 class ProjectResponsibilities:
@@ -97,43 +98,20 @@ class ProjectResponsibilities:
         return now
 
     def _check(self, value):
-        if (not isinstance(value, dict) or set(value) != {'owner', 'projectPath', 'responsibilities'}
-                or type(value['owner']) is not int or value['owner'] != self.owner
-                or value['projectPath'] != self.project or not isinstance(value['responsibilities'], list)
-                or len(value['responsibilities']) > LIMITS['responsibilitiesPerProject']
-                or len(_json(value).encode()) > LIMITS['maxRecordBytes']):
-            raise ProjectDispatchError('Responsibility record binding/capacity mismatch')
-        seen = set()
+        _json(value)
+        _rust_bridge.call(
+            'pd_resp_check_record',
+            {
+                'value': value,
+                'owner': self.owner,
+                'project': self.project,
+                'max_rows': LIMITS['responsibilitiesPerProject'],
+                'max_bytes': LIMITS['maxRecordBytes'],
+            },
+        )
         for row in value['responsibilities']:
-            if (set(row) != {'view', 'principal', 'commandId', 'createdAt', 'bindingRevision'}
-                    or type(row['bindingRevision']) is not int or row['bindingRevision'] < 1):
-                raise ProjectDispatchError('Invalid private responsibility envelope')
-            view = row['view']
-            validate(view, 'view')
+            validate(row['view'], 'view')
             self._original(row)
-            _identifier(row['commandId'])
-            if (type(row['createdAt']) not in (int, float) or not math.isfinite(row['createdAt'])
-                    or row['createdAt'] <= 0 or type(view['owner']) is not int or view['owner'] != self.owner
-                    or view['projectPath'] != self.project or view['request']['projectPath'] != self.project
-                    or view['request']['assignment']['projectPath'] != self.project):
-                raise ProjectDispatchError('Responsibility identity changed')
-            identity = 'pr_' + _digest([self.owner, view['tenant'], self.project, row['commandId']])
-            if view['responsibilityId'] != identity or view['automationId'] != identity or identity in seen:
-                raise ProjectDispatchError('Responsibility command binding changed')
-            seen.add(identity)
-            occurrences, request = view['occurrences'], view['request']
-            allowance = request['allowance']
-            if (len({o['occurrenceId'] for o in occurrences}) != len(occurrences)
-                    or view['runsReserved'] != len(occurrences)
-                    or view['tokensReserved'] != sum(o['reservedTokens'] for o in occurrences)
-                    or view['runsReserved'] > allowance['maxRuns']
-                    or view['tokensReserved'] > allowance['maxTotalTokens']
-                    or request['assignment']['budget']['deadline'] != allowance['deadline']
-                    or any(o['reservedTokens'] != request['assignment']['budget']['maxTokens']
-                           or o['deadline'] > allowance['deadline']
-                           or o['commandId'] != 'responsibility-child:' + _digest([identity, o['occurrenceId']])
-                           for o in occurrences)):
-                raise ProjectDispatchError('Responsibility allowance evidence changed')
 
     def _load(self):
         record = self.client().query('record.get', {'namespace': NAMESPACE, 'key': self.key})
@@ -173,12 +151,10 @@ class ProjectResponsibilities:
 
     def _project_stopped(self, row):
         """Existing project withdrawal evidence fences prior standing authority."""
-        coordinator = row['view']['request']['assignment']['coordinatorId']
-        return any(change['request']['kind'] == 'stop_project'
-                   and change['request']['coordinatorId'] == coordinator
-                   and change['tenant'] == row['view']['tenant']
-                   and change['createdAt'] >= row['createdAt']
-                   for change in self.dispatch_repository.scope_changes())
+        return _rust_bridge.call(
+            'pd_resp_project_stopped',
+            {'row': row, 'scope_changes': self.dispatch_repository.scope_changes()},
+        )
 
     def _live(self, row, occurrence=None):
         principal = self._original(row)
@@ -206,14 +182,18 @@ class ProjectResponsibilities:
         _identifier(command_id)
         self._actor(principal)
         assignment = request['assignment']
-        if (request['projectPath'] != self.project or assignment['projectPath'] != self.project
-                or assignment['budget']['deadline'] != request['allowance']['deadline']
-                or assignment['budget']['maxTokens'] > request['allowance']['maxTotalTokens']
-                or 'profile' not in assignment or 'reworkOf' in assignment):
-            raise ProjectDispatchError('Explicit canonical scope and finite consistent budgets required')
+        identity = _rust_bridge.call(
+            'pd_resp_validate_create',
+            {
+                'request': request,
+                'owner': self.owner,
+                'tenant': principal.tenant_id,
+                'project': self.project,
+                'command_id': command_id,
+            },
+        )
         for scope in ('automations:manage', 'automations:execute', 'automations:read'):
             principal.require_scope(scope)
-        identity = 'pr_' + _digest([self.owner, principal.tenant_id, self.project, command_id])
         envelope = {'principal': principal.to_payload(), 'commandId': command_id, 'createdAt': self._now(),
             'bindingRevision': self.dispatch_repository.validate_binding(assignment['coordinatorId']),
             'view': {'responsibilityId': identity, 'revision': 1, 'owner': self.owner, 'tenant': principal.tenant_id,
@@ -239,13 +219,10 @@ class ProjectResponsibilities:
     def _publish(self, row):
         from lib.automations.definitions import prepare_definition
         principal = self._live(row)
-        view, request = row['view'], row['view']['request']
-        definition = {'schemaVersion': 1, 'id': view['automationId'], 'name': request['name'], 'enabled': True,
-            'trigger': request['trigger'], 'steps': [{'id': 'responsibility', 'action': 'project.responsibility.run',
-                'after': [], 'arguments': {'projectPath': self.project, 'responsibilityId': view['responsibilityId']}}],
-            'policy': {'maxRuntimeSeconds': request['perRunSeconds'],
-                'maxModelTokens': request['assignment']['budget']['maxTokens'],
-                'overlap': 'serialize', 'permissionMode': 'auto', 'maxStepAttempts': 1}}
+        view = row['view']
+        definition = _rust_bridge.call(
+            'pd_resp_build_definition', {'view': view, 'project': self.project}
+        )
         repo = self.automation_factory(principal)
         existing = repo.get('definition', view['automationId'])
         if existing is not None:
@@ -282,19 +259,12 @@ class ProjectResponsibilities:
     def _control(self, body, principal, command_id, state):
         validate(body, 'command')
         _identifier(command_id)
-        if body['projectPath'] != self.project:
-            raise ProjectDispatchError('Responsibility command project mismatch')
         def update(value):
             row = self._find(value, body['responsibilityId'])
-            view = row['view']
-            self._actor(principal, view['tenant'], check_tenant=True)
-            if view['state'] != state:
-                if view['revision'] != body['expectedRevision']:
-                    raise ProjectDispatchError('Responsibility revision changed')
-                if state == 'paused' and view['state'] in {'cancelled', 'expired', 'exhausted'}:
-                    raise ProjectDispatchError('Terminal responsibility cannot resume')
-                view['state'] = state
-                view['revision'] += 1
+            self._actor(principal, row['view']['tenant'], check_tenant=True)
+            row['view'] = _rust_bridge.call('pd_resp_control_apply', {
+                'body': body, 'project': self.project, 'view': row['view'], 'state': state,
+            })
             return row
         row = self._change(update)
         self._disable(row)
@@ -312,33 +282,19 @@ class ProjectResponsibilities:
     def _child(self, row, occurrence):
         child = self.dispatch_repository.find_command(occurrence['commandId'])
         if child is not None:
-            expected = deepcopy(row['view']['request']['assignment'])
-            expected['budget']['deadline'] = occurrence['deadline']
             principal = self._original(row)
-            grant = child['grant']
-            if (child['request'] != expected or type(grant['owner']) is not int
-                    or grant['owner'] != self.owner or grant['tenant'] != principal.tenant_id
-                    or grant['subject'] != principal.subject_id
-                    or type(grant.get('bindingRevision')) is not int
-                    or grant['bindingRevision'] != row['bindingRevision']):
-                raise ProjectDispatchError('Deterministic child differs from frozen human authorization')
+            _rust_bridge.call('pd_resp_check_child', {
+                'row': row, 'occurrence': occurrence, 'child': child,
+                'owner': self.owner, 'tenant': principal.tenant_id, 'subject': principal.subject_id,
+            })
         return child
 
     @staticmethod
     def _settlement(child, execution, *, cancelling=False):
-        if execution is None or execution.get('status') == 'unknown':
-            return 'unknown'
-        if execution['status'] not in {'completed', 'failed', 'cancelled', 'aborted'}:
-            return 'unknown' if cancelling else 'active'
-        attempts = child['modelAttempts']
-        uncertain = (any(a['phase'] == 'dispatch_intent'
-            or a['phase'] == 'settled' and not a['usage_complete'] for a in attempts)
-            or any(t['phase'] not in {'not_entered', 'executor_returned'} for t in child.get('toolAttempts', [])))
-        if uncertain or not attempts and execution['status'] == 'completed':
-            return 'unknown'
-        if cancelling or execution['status'] in {'cancelled', 'aborted'}:
-            return 'cancelled'
-        return 'completed' if execution['status'] == 'completed' else 'failed'
+        return _rust_bridge.call(
+            'pd_resp_settlement',
+            {'child': child, 'execution': execution, 'cancelling': bool(cancelling)},
+        )
 
     def _withdraw(self, row, occurrence, child, principal):
         revision = child['grant']['revision'] - int(child['grant']['revoked'])
@@ -355,8 +311,10 @@ class ProjectResponsibilities:
             child = self._child(row, occurrence)
             if child is not None:
                 self._withdraw(row, occurrence, child, principal)
-            run_id, separator, step_id = occurrence['occurrenceId'].rpartition(':')
-            if separator and step_id == 'responsibility' and run_id.startswith('ar_'):
+            run_id = _rust_bridge.call('pd_resp_parse_run_id', {
+                'occurrence_id': occurrence['occurrenceId'],
+            })
+            if run_id:
                 repo = self.automation_factory(principal)
                 run = repo.get('run', run_id)
                 if run is not None and run.value['definitionId'] == row['view']['automationId']:
@@ -381,18 +339,13 @@ class ProjectResponsibilities:
 
     def _occurrence_update(self, identity, occurrence_id, status, assignment_id=None):
         def update(value):
-            view = self._find(value, identity)['view']
-            occurrence = next(o for o in view['occurrences'] if o['occurrenceId'] == occurrence_id)
-            if occurrence['status'] in {'completed', 'failed', 'cancelled'}:
-                return occurrence
-            if occurrence['status'] != status or assignment_id is not None and occurrence['assignmentId'] != assignment_id:
-                view['revision'] += 1
-            occurrence['status'] = status
-            if assignment_id is not None:
-                if occurrence['assignmentId'] not in {None, assignment_id}:
-                    raise ProjectDispatchError('Child assignment association changed')
-                occurrence['assignmentId'] = assignment_id
-            return occurrence
+            row = self._find(value, identity)
+            res = _rust_bridge.call('pd_resp_occurrence_update', {
+                'view': row['view'], 'occurrence_id': occurrence_id,
+                'status': status, 'assignment_id': assignment_id,
+            })
+            row['view'] = res['view']
+            return res['occurrence']
         return self._change(update)
 
     def _reserve(self, identity, occurrence_id):
@@ -400,34 +353,32 @@ class ProjectResponsibilities:
         now = self._now()
         def reserve(value):
             row = self._find(value, identity)
-            view, request = row['view'], row['view']['request']
-            old = next((o for o in view['occurrences'] if o['occurrenceId'] == occurrence_id), None)
-            if old is not None:
-                return old
-            if view['state'] != 'active':
+            view = row['view']
+            stopped = self._project_stopped(row) if view['state'] == 'active' else False
+            plan = _rust_bridge.call(
+                'pd_resp_reserve_plan',
+                {
+                    'view': view,
+                    'identity': identity,
+                    'occurrence_id': occurrence_id,
+                    'stopped': bool(stopped),
+                    'now': float(now),
+                },
+            )
+            action = plan['action']
+            if action == 'existing':
+                return plan['occurrence']
+            if action == 'inactive':
                 return None
-            allowance = request['allowance']
-            state = None
-            tokens = request['assignment']['budget']['maxTokens']
-            if self._project_stopped(row):
-                state = 'cancelled'
-            elif now >= allowance['deadline']:
-                state = 'expired'
-            elif view['runsReserved'] >= allowance['maxRuns'] or view['tokensReserved'] + tokens > allowance['maxTotalTokens']:
-                state = 'exhausted'
-            if state:
-                view['state'] = state
+            if action == 'terminate':
+                view['state'] = plan['state']
                 view['revision'] += 1
                 return None
             self._live(row)
-            occurrence = {'occurrenceId': occurrence_id,
-                'commandId': 'responsibility-child:' + _digest([identity, occurrence_id]),
-                'reservedTokens': tokens, 'deadline': min(allowance['deadline'], now + request['perRunSeconds']),
-                'status': 'reserved', 'assignmentId': None}
+            occurrence = plan['occurrence']
             view['occurrences'].append(occurrence)
             view['runsReserved'] += 1
-            view['tokensReserved'] += tokens
-
+            view['tokensReserved'] += plan['tokens']
             view['revision'] += 1
             return occurrence
         return self._change(reserve)

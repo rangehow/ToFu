@@ -1,14 +1,4 @@
-"""Durable swarm transcript access and empty-output-directory maintenance.
-
-The per-agent ``<base>/<task_id>/<agent_id>.log`` files OUTLIVE the in-memory
-``MasterOrchestrator`` session. They preserve partial streamed evidence, not
-terminal-success proof or canonical final answers. Recovery must authorize the
-spawning task through the durable checkpoint before reading across turns.
-
-Also owns output-dir resolution (``_resolve_output_dir`` / ``_swarm_base_dir``)
-since that's rooted in the same on-disk layout. Depends only on ``_config`` for
-the ``SWARM_OUTPUT_DIR`` override and launch-probed session capacity.
-"""
+"""Durable swarm transcript access and empty-output-directory maintenance."""
 
 from __future__ import annotations
 
@@ -42,14 +32,7 @@ def _resolve_output_dir(task_id: str) -> str:
 
 
 def _swarm_base_dir() -> str:
-    """Root dir holding all ``<task_id>/`` sub-agent log folders.
-
-    Honours the ``TOFU_SWARM_OUTPUT_DIR`` override, else ``<data_root>/swarm``.
-    Uses ``lib.runtime.runtime_paths.data_root()`` — the single source of truth — so
-    these sub-agent logs co-locate with the DB under the resolved writable root,
-    not the code tree (which a fresh source checkout may place on a different
-    mount).
-    """
+    """Root dir holding all ``<task_id>/`` sub-agent log folders."""
     if SWARM_OUTPUT_DIR:
         return SWARM_OUTPUT_DIR
     try:
@@ -71,13 +54,7 @@ def _prune_empty_output_dirs(
     entry_limit: int | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, int | bool]:
-    """Remove only empty immediate child directories under the swarm root.
-
-    ``os.rmdir`` is the authority check: a concurrent log creation makes it
-    fail with ``ENOTEMPTY`` and the directory is preserved. Files, nested
-    content, and symlinks are never removed. Work is bounded by directory
-    entries inspected, not merely successful removals.
-    """
+    """Remove only empty immediate child directories under the swarm root."""
     root = base_dir or _swarm_base_dir()
     try:
         requested_limit = int(
@@ -214,16 +191,14 @@ def _read_log_file(path: str, task_id: str) -> str | None:
 
 
 def _read_agent_log(task_id: str, agent_id: str) -> tuple[str, str] | None:
-    """Read evidence only from an explicitly authorized task's exact log.
-
-    Never glob another task's files or follow a task/log symlink. Callers must
-    resolve cross-turn ownership before supplying the spawning task id.
-    """
-    for component in (task_id, agent_id):
-        if (not isinstance(component, str) or not component
-                or component in ('.', '..')
-                or any(c in component for c in ('/', '\\', '\x00'))):
-            return None
+    """Read evidence only from an explicitly authorized task's exact log."""
+    from lib.swarm._rust_bridge import op as _rust_op
+    if not _rust_op("execution")(
+        "validate_log_components",
+        task_id=task_id if isinstance(task_id, str) else None,
+        agent_id=agent_id if isinstance(agent_id, str) else None,
+    ):
+        return None
     directory = _resolve_output_dir(task_id)
     path = os.path.join(directory, f'{agent_id}.log')
     if os.path.islink(directory) or os.path.islink(path):

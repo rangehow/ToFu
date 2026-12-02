@@ -169,93 +169,42 @@ def register_image_gen_handler(tool_registry, IMAGE_GEN_TOOL_NAMES, _finalize_to
                 # Requested SVG but nothing came back → surface it, don't hide it.
                 svg_failed = not (svg_saved_url or svg_project_path)
 
-            _429_retries = result.get('_429_count', 0)
-            _badge_suffix = ' (429×%d)' % _429_retries if _429_retries else ''
-            if svg_failed:
-                _badge_suffix += ' ⚠ svg failed'
-            meta = {
-                'toolName': 'generate_image',
-                'imageDataUri': data_uri,
-                'imagePrompt': prompt,
-                'imageAspectRatio': aspect_ratio,
-                'imageResolution': resolution,
-                'imageModel': model_used,
-                'imageText': text_response,
-                'imageMode': image_mode,
-                'badge': f'✓ {model_used}{_badge_suffix}',
-            }
-            if source_display_url:
-                meta['imageSourceUrl'] = source_display_url
-            if saved_url:
-                meta['imageSavedUrl'] = saved_url
-            if project_save_path:
-                meta['imageProjectPath'] = project_save_path
-            if svg_saved_url:
-                meta['svgSavedUrl'] = svg_saved_url
-            if svg_project_path:
-                meta['svgProjectPath'] = svg_project_path
-            _finalize_tool_round(task, rn, round_entry, [meta])
-
-            fallback_parts = [f'Image generated successfully using {model_used}.']
-            if text_response:
-                fallback_parts.append(f'Model response: {text_response}')
-            fallback_parts.append(f'Prompt: {prompt[:200]}')
-            fallback_parts.append(f'Aspect ratio: {aspect_ratio}, Resolution: {resolution}')
-            # Surface a reusable reference so the model can EDIT this image on a
-            # later turn by passing it back as `source_image`. Without this the
-            # model has no URL/path to reference and always re-generates from
-            # scratch. Prefer the project path; fall back to the uploads URL.
-            _edit_ref = project_save_path or saved_url
-            if _edit_ref:
-                fallback_parts.append(
-                    f'To EDIT this image later (recolor, change background, add/remove '
-                    f'objects, restyle, etc.), call generate_image again with '
-                    f'source_image="{_edit_ref}" and describe the change in the prompt.'
-                )
-            if project_save_path:
-                fallback_parts.append(f'Image saved to project path: {project_save_path}')
-            elif output_path and not project_save_path:
-                if not project_enabled:
-                    fallback_parts.append(
-                        f'Note: output_path="{output_path}" was specified but no project is active. '
-                        'Image was saved to the server uploads folder only.'
-                    )
-                else:
-                    fallback_parts.append(
-                        f'Note: Failed to save image to project path "{output_path}". '
-                        'Image was saved to the server uploads folder instead.'
-                    )
-            if svg_project_path:
-                fallback_parts.append(f'SVG version saved to project path: {svg_project_path}')
-            elif svg_saved_url:
-                fallback_parts.append(f'SVG version saved to: {svg_saved_url}')
-            elif svg_failed:
-                fallback_parts.append(
-                    'Note: SVG conversion was requested (svg=true) but failed — only the '
-                    'PNG was saved. See server logs ([Tool:generate_image] SVG …) for details.'
-                )
-
             # ── Build downsized copy for the chat LLM wire ──
-            # The full-res data_uri stays in meta.imageDataUri (frontend render +
-            # intra-turn history) and on disk / in the project. Only the chat-LLM
-            # tool_content gets the thumbnail, keeping wire bytes under the
-            # gateway's ~4 MB cap regardless of requested resolution.
             thumb_b64, thumb_mime = _downsize_for_llm(image_b64, mime_type) if image_b64 else (image_b64, mime_type)
             thumb_data_uri = f'data:{thumb_mime};base64,{thumb_b64}' if thumb_b64 else data_uri
             _orig_bytes = len(image_b64) * 3 // 4
             _thumb_bytes = len(thumb_b64) * 3 // 4 if thumb_b64 else _orig_bytes
             _compression_applied = (thumb_b64 != image_b64) if thumb_b64 else False
 
-            tool_content = {
-                '__screenshot__': True,
-                'dataUrl': thumb_data_uri,
-                'format': thumb_mime.split('/')[-1],
-                'originalSize': _orig_bytes,
-                'compressedSize': _thumb_bytes,
-                'compressionApplied': _compression_applied,
-                '_text_fallback': '\n'.join(fallback_parts),
-            }
-            return tc_id, tool_content, False
+            from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+            payload = _core_bridge.call(
+                'runtime_and_workspace.build_generate_image_success_payload',
+                {
+                    'prompt': prompt,
+                    'aspect_ratio': aspect_ratio,
+                    'resolution': resolution,
+                    'model_used': model_used,
+                    'image_mode': image_mode,
+                    'source_display_url': source_display_url,
+                    'data_uri': data_uri,
+                    'text_response': text_response,
+                    'saved_url': saved_url,
+                    'project_save_path': project_save_path,
+                    'output_path': output_path,
+                    'project_enabled': bool(project_enabled),
+                    'svg_saved_url': svg_saved_url,
+                    'svg_project_path': svg_project_path,
+                    'svg_failed': bool(svg_failed),
+                    'retries_429': int(result.get('_429_count', 0) or 0),
+                    'thumb_data_uri': thumb_data_uri,
+                    'thumb_mime': thumb_mime,
+                    'orig_bytes': _orig_bytes,
+                    'thumb_bytes': _thumb_bytes,
+                    'compression_applied': bool(_compression_applied),
+                },
+            )
+            _finalize_tool_round(task, rn, round_entry, [payload['meta']])
+            return tc_id, payload['tool_content'], False
         else:
             error_msg = result.get('error', 'Unknown error')
             logger.warning('[Tool:generate_image] ✗ model=%s error=%s %.1fs rn=%d',

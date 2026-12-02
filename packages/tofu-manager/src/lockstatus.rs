@@ -19,7 +19,7 @@ pub fn pid_is_server(pid: i64) -> bool {
         .unwrap_or(true)
 }
 
-/// `read_lock_status` for the worker data directory the bridge resolved.
+/// `read_lock_status` for the worker data directory resolved by [`crate::datapaths`].
 pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object {
     let lock_path = worker_data_directory.join(".server.lock");
     let mut result = json!({
@@ -138,6 +138,11 @@ pub fn legacy_storage_lease_owner(cmdline: &str) -> (&'static str, String) {
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         if (base == "tofu-db" || base == "tofu-db.exe") && tokens[1] == "serve" {
+            return ("storage_authority_sql", "Storage sidecar".to_owned());
+        }
+        if (base == "tofu-sql-authority" || base == "tofu-sql-authority.exe")
+            && (tokens[1] == "serve" || tokens[1] == "--root" || tokens[1].starts_with("--root="))
+        {
             return ("storage_authority_sql", "Storage sidecar".to_owned());
         }
     }

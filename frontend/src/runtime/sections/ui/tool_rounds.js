@@ -54,6 +54,21 @@ function _renderNativeAgentPill(round, noColon) {
   return `<span class="ptool-root" title="Native multi-agent worker: ${escapeHtml(full)}">agent ${escapeHtml(label)}${sep}</span>`;
 }
 
+/* Resource Fabric execution-location pill: surfaces which node and access path
+ * (e.g. "Server B · ssh") actually executed a distributed-workspace tool call. */
+function _renderExecutionLocationPill(round, noColon) {
+  const results = round && Array.isArray(round.results) ? round.results : [];
+  const meta = results[0] || {};
+  const loc = meta && meta.executionLocation;
+  if (!loc || typeof loc !== "object") return "";
+  const node = String(loc.nodeName || loc.nodeId || "").trim();
+  if (!node) return "";
+  const access = String(loc.accessKind || "").trim();
+  const label = access ? `${node} · ${access}` : node;
+  const sep = noColon ? "" : ":";
+  return `<span class="ptool-root ptool-exec-loc" title="Execution node: ${escapeHtml(label)}">${escapeHtml(label)}${sep}</span>`;
+}
+
 
 /**
  * Render the "auto-fixed" badge shown when the harness repaired a tool
@@ -310,11 +325,14 @@ function _renderUnifiedToolLine(round, isSearching) {
       : _recoveryRoundFallbackTitle(round, td));
   const results = round.results || [];
   const meta = results[0] || {};
-  const rootPill = _renderNativeAgentPill(round) + _renderToolRootPill(round);
+  const rootPill = _renderNativeAgentPill(round)
+    + _renderExecutionLocationPill(round)
+    + _renderToolRootPill(round);
   /* run_command / code_exec render the root prefix inline on the title
    * line (alongside the description), where a trailing colon reads as if
    * it introduces the description — so the command-header variant drops it. */
   const cmdRootPill = _renderNativeAgentPill(round, true)
+    + _renderExecutionLocationPill(round, true)
     + _renderToolRootPill(round, true);
   /* Harness self-repair badge — the backend auto-corrected this call's
    *   malformed arguments (truncated/invalid JSON, or schema-shape coercion).
@@ -932,10 +950,20 @@ function _renderBatchProgress(round) {
   if (total <= 1) return "";           // a 1-item "batch" adds no information
   const done = Number(round._batchDone) || 0;
   const failed = Number(round._batchFailed) || 0;
+  // Paper folds only observed unsuccessful receipts: push/replay can omit an
+  // earlier frame, and an unsuccessful occurrence may be invalid or cancelled.
+  // Other surfaces keep their existing failure copy.
+  const lowerBound = round._batchFailureLowerBound === true;
+  const count = lowerBound ? `≥${failed}` : String(failed);
+  const failureLabel = lowerBound
+    ? (typeof t === "function"
+      ? t("ptc.calls.unsuccessful", { n: count })
+      : `${count} did not complete successfully`)
+    : `${count} failed`;
   const failHtml = failed
-    ? `<span class="ptool-batch-failed" title="${escapeHtml(String(failed))} failed">${escapeHtml(String(failed))} failed</span>`
+    ? `<span class="ptool-batch-failed" title="${escapeHtml(failureLabel)}">${escapeHtml(failureLabel)}</span>`
     : "";
-  return `<span class="ptool-batch-progress" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
+  return `<span class="ptool-batch-progress" role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
 }
 
 /* Command interaction state remains lifecycle-owned. The typed presenter
@@ -1132,6 +1160,7 @@ const _SEG_NOTE_REASON_CHIP = {
   branch_context: { labelKey: 'systemNote.reasonBranch', tone: 'info' },
   credential_vault: { labelKey: 'systemNote.reasonCredentialVault', tone: 'info' },
   current_date: { labelKey: 'systemNote.reasonCurrentDate', tone: 'info' },
+  deferred_capabilities: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   delegate_mode: { labelKey: 'systemNote.reasonDelegateMode', tone: 'info' },
   disclosed_tools: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
   environment: { labelKey: 'systemNote.reasonEnvironment', tone: 'info' },
@@ -1173,6 +1202,7 @@ const _SEG_NOTE_REASON_CHIP = {
   task_state_v1: { labelKey: 'systemNote.reasonTaskState', tone: 'info' },
   terminal_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
   todo_incomplete: { labelKey: 'systemNote.reasonTodoIncomplete', tone: 'ok' },
+  tool_catalog_delta: { labelKey: 'systemNote.reasonToolCatalogDelta', tone: 'info' },
   tool_progress: { labelKey: 'systemNote.reasonToolProgress', tone: 'warn' },
   tool_repeat_reminder: { labelKey: 'systemNote.reasonToolRepeat', tone: 'warn' },
   tool_stagnation: { labelKey: 'systemNote.reasonToolStagnation', tone: 'err' },

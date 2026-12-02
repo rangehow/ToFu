@@ -24,6 +24,7 @@ from lib.tasks_pkg.cache_tracking._state import (
     _state_key,
     get_prev_turn_cache_read,
 )
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -192,74 +193,23 @@ def _emit_l2_roi(conv_id: str, roi: dict, *, user_id: int,
                  turn_boundary: bool = False,
                  model: str = '',
                  now: float | None = None) -> None:
-    """Emit ONE ``l2_cache_roi`` audit metric for a stashed L2 event.
-
-    Two outcomes, BOTH signal (only a silent drop is bias):
-      * OUTCOME 'paired': the following round returned. If it reported a
-        write count, ``net_tokens`` = dropped − re-billed. If the exact
-        Responses write is unknown, both the write and net are null.
-      * OUTCOME 'no_following_round': the
-        session ended (cleanup / task teardown) OR a second L2 event superseded
-        this one before a round paired it. The re-billed half is UNOBSERVED;
-        ``net_tokens`` is None so the retune analysis can exclude it from the
-        net distribution while still counting the fire. This is what keeps the
-        dataset unbiased against late/last-round L2 events.
-
-    Metering-blind-spot fields (measured on live kimi-k3 / deepseek traffic,
-    2026-09): on OpenAI-compat routes the provider never reports a cache_write
-    (570/570 observed rounds), so ``cache_write_rebilled`` is structurally 0
-    and ``net_tokens`` overstates the saving — the rebuild is billed as
-    ordinary UNCACHED input instead. ``cache_uncached_next`` / ``input_next``
-    (from ``split_input_tokens``) record what the paired round actually paid
-    at the base rate, the honest rebuild-cost proxy on those routes. And when
-    the paired round is a new task thread's first round (``turn_boundary``),
-    its cold read conflates the L2 rewrite with the per-turn recomposition
-    break — flag it so the analysis can separate the two causes instead of
-    charging the whole miss to L2.
-
-    Pure emit — the caller owns clearing ``pending_l2_roi``. Best-effort:
-    instrumentation must never raise into a cache/cleanup path.
-    """
+    """Emit ONE ``l2_cache_roi`` audit metric for a stashed L2 event (Rust-backed)."""
     try:
-        _t = now if now is not None else time.time()
-        _dropped = int(roi.get('tokens_dropped', 0))
-        _read_lost = int(roi.get('cache_read_at_event', 0))
-        _observed = cache_write_rebilled is not None
-        _net = (_dropped - int(cache_write_rebilled)) if _observed else None
-        outcome = 'paired' if following_round or _observed else 'no_following_round'
-        details = dict(
-            user_id=user_id,
-            conv_id=conv_id,
-            outcome=outcome,
-            tokens_dropped=_dropped,
-            tokens_before=int(roi.get('tokens_before', 0)),
-            tokens_after=int(roi.get('tokens_after', 0)),
-            msgs_before=int(roi.get('msgs_before', 0)),
-            msgs_after=int(roi.get('msgs_after', 0)),
-            cache_read_busted=_read_lost,
-            cache_write_rebilled=(int(cache_write_rebilled) if _observed else None),
-            cache_read_next=(int(cache_read_next) if cache_read_next is not None else None),
-            cache_uncached_next=(int(cache_uncached_next)
-                                 if cache_uncached_next is not None else None),
-            input_next=(int(input_next) if input_next is not None else None),
-            turn_boundary=bool(turn_boundary),
-            net_tokens=_net,
-            gap_s=round(_t - float(roi.get('event_time', _t)), 2),
-        )
-        # Recorded raw, same convention as [CacheRoundRecord].model: the
-        # wire/logical id, not alias-normalised; historical rows predate the
-        # field, so consumers must tolerate its absence.
-        if model:
-            details['model'] = str(model)
-        audit_log('l2_cache_roi', **details)
-        logger.info(
-            '[CacheTrack] conv=%s L2 ROI (%s): dropped=%d tokens, '
-            're-billed=%s + busted read=%d → net=%s%s',
-            conv_id, outcome,
-            _dropped,
-            (str(int(cache_write_rebilled)) if _observed else 'UNOBSERVED'),
-            _read_lost, (str(_net) if _net is not None else 'n/a'),
-            (' turn-boundary' if turn_boundary else ''))
+        res = _rust_call('cache.build_l2_roi_event', {
+            'conv_id': conv_id,
+            'roi': roi,
+            'user_id': int(user_id),
+            'cache_write_rebilled': int(cache_write_rebilled) if cache_write_rebilled is not None else None,
+            'following_round': bool(following_round),
+            'cache_read_next': int(cache_read_next) if cache_read_next is not None else None,
+            'cache_uncached_next': int(cache_uncached_next) if cache_uncached_next is not None else None,
+            'input_next': int(input_next) if input_next is not None else None,
+            'turn_boundary': bool(turn_boundary),
+            'model': str(model or ''),
+            'now': float(now if now is not None else time.time()),
+        })
+        audit_log('l2_cache_roi', **res['details'])
+        logger.info('%s', res['log_message'])
     except Exception as _roi_e:
         logger.debug('[CacheTrack] L2 ROI emit failed: %s', _roi_e)
 
@@ -326,84 +276,32 @@ def log_round_cache_stats(
     model: str,
     tid: str = '',
 ) -> None:
-    """Log per-round cache stats at INFO level for visibility.
-
-    Previously cache stats were only logged at DEBUG in stream_chat.
-    This gives us production-visible per-round data for diagnosing
-    cache behavior without enabling DEBUG logging.
-
-    Args:
-        conv_id: Conversation ID.
-        round_num: Current round number (0-based).
-        usage: API usage dict from the LLM response.
-        model: Model name.
-        tid: Task ID for log correlation.
-    """
+    """Log per-round cache stats at INFO level for visibility (Rust-backed)."""
     if not usage:
         return
-
-    # A round with NO cache activity used to return here — which silenced
-    #   exactly the most expensive rounds in the system (a full miss on a
-    #   200k-token prompt logged nothing at all, while a healthy 99% hit
-    #   logged happily). Two 20+ round Opus-5 sessions each burned a whole
-    #   context with ZERO per-round evidence because of this gate. Now only
-    #   TRIVIALLY SMALL prompts stay quiet: below the largest documented
-    #   minimum-cacheable length no Claude tier can cache at all, so their
-    #   miss is not actionable signal — everything else is logged, and a
-    #   total miss is tagged COLD so it can be grepped directly.
     if is_responses_usage(usage):
         exact = reported_responses_input_usage(usage) or {}
         cache_read = exact.get('cache_read')
         if cache_read is None:
-            return  # the structured round record carries the unknown read
+            return
         total_input = exact['input_tokens']
         cache_write = exact['cache_write']
     else:
         normalized = normalize_usage(usage)
         cache_read, cache_write = normalized['cache_read'], normalized['cache_write']
         _, total_input = split_input_tokens(usage)
-    if not cache_write and not cache_read:
-        if total_input < MIN_CACHEABLE_PROMPT_TOKENS:
-            return
-
-    # The hit ratio's denominator is the TOTAL prompt the provider
-    #   processed, which is convention-dependent: on the OpenAI-compat wire
-    #   prompt_tokens ALREADY INCLUDES the cached tokens, so the old
-    #   `prompt_tokens + cache_write + cache_read` counted them TWICE and
-    #   halved every reported rate — the reason the live logs cluster on a
-    #   physically impossible hit=50% (a 99.998% hit reported as 50%).
-    #   split_input_tokens is the SAME helper the cost engine uses, so the
-    #   reported hit rate and the price charged for a round can never
-    #   disagree about how big the prompt was.
-    hit_pct = round(cache_read / max(total_input, 1) * 100)
-    _cold = ' COLD' if cache_read == 0 and cache_write == 0 else ''
-
-    # Surface the SERVING KEY + retry count so a clean-round full-floor miss
-    # (cache_r=0 with no compaction) can be attributed to per-round dispatch
-    # ROUTING — a conv whose soft key-affinity broke and landed on a DIFFERENT
-    # gateway key hits a different backend cache pool → guaranteed floor miss,
-    # then rebounds when routed back to the warm key (the mrne3bqe R4 pattern:
-    # R3 hit 96% on one key, R4 floor-missed, R6 read back the full floor).
-    # Without the key on this line that hypothesis can't be confirmed
-    # retrospectively. _dispatch is injected by dispatch_stream (see
-    # lib/llm_dispatch/api.py); absent on non-dispatched paths.
     _disp = usage.get('_dispatch') if isinstance(usage, dict) else None
-    _key = (_disp or {}).get('key', '?')
-    _retries = (_disp or {}).get('429_retries', 0)
-    # trace_id joins this ground-truth cache_r/key line to the TOFU_CACHE_BYTE_PROBE
-    # dump (routing.trace_id) so the analyzer can identify which dumped round was
-    # the actual miss (cache_r=0) and read its key_hash + affinity_fell_back —
-    # binary-adjudicating affinity namespace-flip (key differs) vs same-key LRU
-    # eviction (key same). Set in SSEAccumulator.finalize (usage['trace_id']).
-    _trace = usage.get('trace_id', '') if isinstance(usage, dict) else ''
-
-    logger.info(
-        '[CacheStats] %s conv=%s R%d model=%s '
-        'input=%d cache_w=%s cache_r=%d hit=%d%% key=%s retries=%d trace=%s%s',
-        task_log_tag(tid) if tid else '???',
-        conv_id if conv_id else '???',
-        round_num + 1, model,
-        total_input, cache_write if cache_write is not None else 'unknown',
-        cache_read, hit_pct, _key, _retries,
-        _trace or '-', _cold,
-    )
+    msg = _rust_call('cache.format_round_cache_stats', {
+        'conv_id': conv_id or '',
+        'round_num': int(round_num),
+        'model': model or '',
+        'tid_tag': task_log_tag(tid) if tid else '',
+        'total_input': int(total_input),
+        'cache_read': int(cache_read),
+        'cache_write': int(cache_write) if cache_write is not None else None,
+        'dispatch_key': (_disp or {}).get('key', '?'),
+        'retries': int((_disp or {}).get('429_retries', 0)),
+        'trace_id': usage.get('trace_id', '') if isinstance(usage, dict) else '',
+    })
+    if msg:
+        logger.info('%s', msg)

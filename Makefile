@@ -28,7 +28,7 @@
 #
 # ═══════════════════════════════════════════════════════════════
 
-.PHONY: lint static-check architecture-check contracts contracts-check rust-gate monorepo-check test test-plan test-deps test-affected test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage healthcheck ci smoke help desktop desktop-icons stop vendor-mcp audit-tests suite-health
+.PHONY: lint static-check architecture-check contracts contracts-check rust-gate fabric-test monorepo-check test test-plan test-deps test-affected test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage healthcheck ci smoke help desktop desktop-icons stop vendor-mcp audit-tests suite-health
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -42,17 +42,24 @@ lint: ## Run ruff linter (errors only — blocks CI)
 	# gate even though a lib/-routes/-tests-only scan cannot see it.
 	python -m ruff check .
 
+PYTHON ?= $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3)
+
 static-check: ## Lint gates for changes since BASE=<ref>: ruff, Tofu-DB rustfmt + clippy
 	$(if $(BASE),,$(error BASE=<ref> is required, e.g. make static-check BASE=main))
-	python3 scripts/check_static_gates.py --base $(BASE)
+	$(PYTHON) scripts/check_static_gates.py --base $(BASE)
 
 architecture-check: ## Reject retired surfaces and incident-only source notation
-	python3 scripts/check_architecture.py
+	$(PYTHON) scripts/check_architecture.py
 
 # Contract generators ported to Rust (docs/RUST_REWRITE_EVIDENCE.md, Phase 7):
-# packages/tofu-xtask renders what contracts/api_v1.yaml, events_v1.json and
-# storage_operations_v1.json derive. The gen_* scripts named after them only
-# check the Python owners that still implement those contracts.
+# packages/tofu-xtask renders all 81 artefacts derived from
+# contracts/api_v1.yaml, events_v1.json, storage_operations_v1.json,
+# storage_v2.json, api_v4.yaml, api_v1_model_routing.yaml,
+# conversation_sync_v3.yaml, tofudb_ir_v1.json, and the 27 standalone
+# JSON/JSON-Schema contract families (see packages/tofu-xtask/src/main.rs).
+# The gen_* scripts named after the first three only check the Python owners
+# that still implement those contracts; the remaining gen_*/generate_* scripts
+# delegate rendering to `tofu-xtask`.
 CARGO ?= cargo
 XTASK = $(CARGO) run --quiet --release --locked --manifest-path packages/tofu-xtask/Cargo.toml --
 
@@ -61,26 +68,31 @@ contracts: ## Regenerate the artefacts tofu-xtask derives from the contracts
 
 contracts-check: ## Reject generated API client and server drift
 	$(XTASK) contracts --check
-	python3 scripts/gen_conversation_sync_contract.py --check
-	python3 scripts/gen_api_v4_contract.py --check
-	python3 scripts/gen_api_v1_model_routing_contract.py --check
-	python3 scripts/gen_api_v1_contract.py
-	python3 scripts/gen_api_endpoint_index.py
-	python3 scripts/gen_event_contract.py
-	python3 scripts/gen_storage_operation_catalog.py
-	python3 scripts/gen_test_classification.py --check
-	python3 scripts/gen_wire_fixtures.py --check
-	python3 scripts/gen_tool_inventory.py --check
-	python3 scripts/check_config_knobs.py
+	$(PYTHON) scripts/gen_conversation_sync_contract.py --check
+	$(PYTHON) scripts/gen_api_v4_contract.py --check
+	$(PYTHON) scripts/gen_api_v1_model_routing_contract.py --check
+	$(PYTHON) scripts/gen_api_v1_contract.py
+	$(PYTHON) scripts/gen_api_endpoint_index.py
+	$(PYTHON) scripts/gen_event_contract.py
+	$(PYTHON) scripts/gen_storage_operation_catalog.py
+	$(PYTHON) scripts/gen_test_classification.py --check
+	$(PYTHON) scripts/gen_wire_fixtures.py --check
+	$(PYTHON) scripts/gen_tool_inventory.py --check
+	$(PYTHON) scripts/check_config_knobs.py
 
 rust-gate: ## Measure the Rust rewrite phase gates the evidence document declares
-	python3 scripts/rust_phase_gate.py --check
+	$(PYTHON) scripts/rust_phase_gate.py --check
+
+fabric-test: ## Test the resource-fabric authority, its contracts and acceptance checklist
+	cd packages/tofu-resource-fabric && $(CARGO) test --locked --offline
+	cd packages/tofu-resource-fabric && $(CARGO) clippy --locked --offline --all-targets -- -D warnings
+	cd packages/tofu-resource-fabric && $(CARGO) fmt --check
 
 monorepo-check: ## Validate first-party package, version and dependency boundaries
-	python3 scripts/check_monorepo.py
+	$(PYTHON) scripts/check_monorepo.py
 
 typing-check: ## Gate: pyright diagnostics per scope must not regress (ratchet)
-	python3 scripts/check_typing_baseline.py
+	$(PYTHON) scripts/check_typing_baseline.py
 
 .PHONY: lint-format
 lint-format: ## Check formatting (non-blocking, for gradual adoption)
@@ -104,7 +116,7 @@ frontend-build: ## Build content-hashed Vite/TypeScript modules
 	npm run build:frontend
 
 frontend-budget: frontend-build ## Enforce compressed frontend resource budgets
-	python3 scripts/frontend_budget.py
+	$(PYTHON) scripts/frontend_budget.py
 
 # ── Test-suite health ────────────────────────────────────────
 #
@@ -118,7 +130,7 @@ frontend-budget: frontend-build ## Enforce compressed frontend resource budgets
 
 .PHONY: audit-tests suite-health
 audit-tests: ## Census the test suite's own health (human-readable report)
-	python3 scripts/audit_tests.py
+	$(PYTHON) scripts/audit_tests.py
 
 suite-health: ## Gate: test-suite health must not regress (one-way ratchet)
 	$(PYTEST) $(PYTEST_BASE) tests/meta/test_suite_health_ratchet.py --timeout=600 --tb=short -q
@@ -126,7 +138,7 @@ suite-health: ## Gate: test-suite health must not regress (one-way ratchet)
 # ── Tests ──────────────────────────────────────────────────────
 # The development loop shares the landing engine. Test scope is explicit work,
 # not a worker/quality tuning parameter; release and coverage recipes stay below.
-VERIFY = $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3) scripts/verify.py
+VERIFY = $(PYTHON) scripts/verify.py
 VERIFY_SCOPE = $(if $(strip $(TESTS)),$(TESTS),--changed)
 
 test: ## Default development verification (current changes, or TESTS="test files/directories")
@@ -136,7 +148,7 @@ test-plan: ## Explain the default verification scope without running tests
 	$(VERIFY) plan $(VERIFY_SCOPE)
 
 test-deps: ## Install missing pyproject `test` extra requirements into the project interpreter's environment
-	$(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3) -m lib.project_mod.suite_dependencies install
+	$(PYTHON) -m lib.project_mod.suite_dependencies install
 
 #
 # JOBS controls test parallelism (pytest-xdist). ``auto`` is NOT raw host CPU
@@ -269,7 +281,7 @@ test-collect: ## Collect the CI-visible unit surface without running it (fast co
 test-api: frontend-build test-api-core ## Build the shipped graph, then run API integration tests
 
 coverage-gate: ## Gate: combined unit+api coverage must meet the ratchet floor
-	python3 scripts/check_coverage.py
+	$(PYTHON) scripts/check_coverage.py
 
 test-api-core: ## Run API integration tests against the available shipped graph
 	$(PYTEST) $(PYTEST_BASE) -m "api and not serial" $(PYTEST_PARALLEL) --timeout=300 --tb=short -q $(COV)
@@ -311,8 +323,10 @@ test-affected: test ## Alias of the default incremental verification entrypoint
 
 # ── Diagnostics ────────────────────────────────────────────────
 
+TOFU_CLI ?= $(shell if [ -x ./target/release/tofu ]; then echo ./target/release/tofu; elif [ -x ./target/debug/tofu ]; then echo ./target/debug/tofu; elif command -v tofu >/dev/null 2>&1; then command -v tofu; fi)
+
 healthcheck: ## Run project health diagnostics
-	python healthcheck.py
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) healthcheck; else python healthcheck.py; fi
 
 # ── CI Pipeline ────────────────────────────────────────────────
 
@@ -340,19 +354,19 @@ desktop: desktop-icons ## Build desktop installer (PyInstaller)
 .PHONY: start stop restart status logs doctor
 
 start: ## Start Tofu through the project-local manager
-	python serverctl.py start
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl start --ensure; else python serverctl.py start; fi
 
 stop: ## Stop Tofu and keep it stopped
-	python serverctl.py stop
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl stop --ensure --require-approval; else python serverctl.py stop; fi
 
 restart: ## Restart Tofu through the project-local manager
-	python serverctl.py restart
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl restart --ensure --require-approval; else python serverctl.py restart; fi
 
 status: ## Show manager + server ownership and health state
-	python serverctl.py status
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl status; else python serverctl.py status; fi
 
 logs: ## Follow the managed server console
-	python serverctl.py logs -f
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl logs -f; else python serverctl.py logs -f; fi
 
 doctor: ## Diagnose locks, ports, manager and legacy lifecycle owners
-	python serverctl.py doctor
+	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) doctor; else python serverctl.py doctor; fi

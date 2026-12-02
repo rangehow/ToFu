@@ -1,0 +1,810 @@
+//! Core production built-in Rust tool adapters implementing [`ToolPort`].
+//!
+//! Surface:
+//! - Read-only (`EffectClass::ReadOnly`, zero `tool_effect` intent overhead):
+//!   `read_file` / `read_files`, `list_dir` / `list_files`, `glob`,
+//!   `grep_search` / `search_files`, `web_search`, `web_fetch` / `fetch_url`,
+//!   `search_memories` / `recall_memory`, `schedule_list`,
+//!   `get_agent_result` / `list_agents` / `subagent_status`,
+//!   `read_artifact` / `list_artifacts`, plus explicitly verified read-only MCP tools.
+//! - Mutating (`EffectClass::Mutating`, durable `tool_effect` intent barrier
+//!   committed before entry):
+//!   `write_file`, `edit_file`, `run_command`, `mcp_call` (and namespaced
+//!   `mcp__*` calls unless explicitly verified read-only),
+//!   `create_memory` / `save_memory`, `update_memory`, `delete_memory`,
+//!   `merge_memories`, `schedule_create`, `schedule_manage`,
+//!   `spawn_agents` / `spawn_subagent`, `manage_agents` / `terminate_subagent`,
+//!   and `store_artifact`.
+
+pub mod command;
+pub mod fs_ops;
+pub mod mcp;
+pub mod search;
+pub mod storage_tools;
+pub mod web;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tofu_storage_client::StorageV2Client;
+
+use super::cancel::CancelToken;
+use super::ports::ToolPort;
+use super::resident::ActiveTurnRegistry;
+use super::types::{EffectClass, ToolCall, ToolRun};
+
+pub use command::{
+    execute_command, is_sensitive_env_name, scrub_environment, scrubbed_child_environment,
+    CommandOutcome, CommandSpec,
+};
+pub use fs_ops::{
+    atomic_write_file, looks_binary, resolve_confined_path, FileEditGuard, FileEditMutex,
+};
+pub use mcp::{McpCallError, McpHostClient};
+pub use search::glob_matches;
+pub use storage_tools::{
+    format_utc_iso8601, StorageToolContext, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE,
+};
+pub use web::{
+    extract_html_fallback, http_fetch, is_forbidden_ip, HttpFetchError, HttpResponse,
+    SearchCliClient, SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
+};
+
+/// Production `ToolPort` wired into `tofu-engine serve`.
+pub struct ProductionToolPort {
+    pub workspace: PathBuf,
+    pub owner_user_id: u64,
+    pub task_id: String,
+    pub conversation_id: String,
+    pub registry: Option<Arc<ActiveTurnRegistry>>,
+    pub file_mutex: Arc<FileEditMutex>,
+    pub mcp_client: Option<Arc<McpHostClient>>,
+    pub storage_client: Option<Arc<StorageV2Client>>,
+    pub web_config: WebToolConfig,
+    pub search_cli: Option<Arc<SearchCliClient>>,
+    pub default_command_timeout: Option<Duration>,
+}
+
+impl ProductionToolPort {
+    pub fn new(
+        workspace: PathBuf,
+        owner_user_id: u64,
+        task_id: impl Into<String>,
+        registry: Option<Arc<ActiveTurnRegistry>>,
+        mcp_client: Option<Arc<McpHostClient>>,
+    ) -> Self {
+        Self {
+            workspace,
+            owner_user_id,
+            task_id: task_id.into(),
+            conversation_id: String::new(),
+            registry,
+            file_mutex: Arc::clone(FileEditMutex::global()),
+            mcp_client,
+            storage_client: None,
+            web_config: WebToolConfig::default(),
+            search_cli: None,
+            default_command_timeout: None,
+        }
+    }
+
+    pub fn with_storage(
+        mut self,
+        client: Arc<StorageV2Client>,
+        conversation_id: impl Into<String>,
+    ) -> Self {
+        self.storage_client = Some(client);
+        self.conversation_id = conversation_id.into();
+        self
+    }
+
+    pub fn with_web(
+        mut self,
+        web_config: WebToolConfig,
+        search_cli: Option<Arc<SearchCliClient>>,
+    ) -> Self {
+        self.web_config = web_config;
+        self.search_cli = search_cli;
+        self
+    }
+
+    fn run_storage_tool(
+        &self,
+        call: &ToolCall,
+        f: impl FnOnce(&StorageToolContext<'_>) -> ToolRun,
+    ) -> ToolRun {
+        let Some(ref client) = self.storage_client else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!("tool {:?} requires a configured storage client", call.name),
+            };
+        };
+        let ctx = StorageToolContext {
+            client,
+            owner_user_id: self.owner_user_id,
+            conversation_id: &self.conversation_id,
+            task_id: &self.task_id,
+            call_id: &call.id,
+        };
+        f(&ctx)
+    }
+}
+
+impl ToolPort for ProductionToolPort {
+    fn effect_class(&self, name: &str) -> EffectClass {
+        match name {
+            "read_file" | "read_files" | "list_dir" | "list_files" | "glob" | "grep_search"
+            | "search_files" | "web_search" | "web_fetch" | "fetch_url" | "search_memories"
+            | "recall_memory" | "schedule_list" | "get_agent_result" | "list_agents"
+            | "subagent_status" | "read_artifact" | "list_artifacts" => EffectClass::ReadOnly,
+            mcp_name if mcp_name.starts_with("mcp__") => {
+                if self
+                    .mcp_client
+                    .as_ref()
+                    .is_some_and(|c| c.is_tool_read_only(self.owner_user_id, mcp_name))
+                {
+                    EffectClass::ReadOnly
+                } else {
+                    EffectClass::Mutating
+                }
+            }
+            _ => EffectClass::Mutating,
+        }
+    }
+
+    fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: false };
+        }
+        let args: Value = match serde_json::from_str(&call.arguments) {
+            Ok(v) => v,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error: invalid tool arguments JSON: {err}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        match call.name.as_str() {
+            "read_file" | "read_files" => {
+                let (output, is_error) = fs_ops::tool_read_file(&self.workspace, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "write_file" => {
+                let (output, is_error) =
+                    fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "edit_file" => {
+                let (output, is_error) =
+                    fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "list_dir" | "list_files" => {
+                let (output, is_error) = search::tool_list_dir(&self.workspace, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "glob" => {
+                let (output, is_error) = search::tool_glob(&self.workspace, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "grep_search" | "search_files" => {
+                let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
+                ToolRun::Finished { output, is_error }
+            }
+            "web_fetch" | "fetch_url" => {
+                web::tool_web_fetch(&self.web_config, self.search_cli.as_ref(), &args, cancel)
+            }
+            "web_search" => {
+                web::tool_web_search(&self.web_config, self.search_cli.as_ref(), &args, cancel)
+            }
+            "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_search_memories(ctx, &args, cancel)
+            }),
+            "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_create_memory(ctx, &args, cancel)
+            }),
+            "update_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_update_memory(ctx, &args, cancel)
+            }),
+            "delete_memory" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_delete_memory(ctx, &args, cancel)
+            }),
+            "merge_memories" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_merge_memories(ctx, &args, cancel)
+            }),
+            "schedule_create" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_create(ctx, &args, cancel)
+            }),
+            "schedule_list" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_list(ctx, &args, cancel)
+            }),
+            "schedule_manage" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_schedule_manage(ctx, &args, cancel)
+            }),
+            "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_spawn_agents(ctx, &args, cancel)
+            }),
+            "get_agent_result" | "list_agents" | "subagent_status" => self
+                .run_storage_tool(call, |ctx| {
+                    storage_tools::tool_get_agent_result(ctx, &args, cancel)
+                }),
+            "manage_agents" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_manage_agents(ctx, &args, cancel)
+            }),
+            "terminate_subagent" => {
+                let mut normalized = args.clone();
+                if let Some(obj) = normalized.as_object_mut() {
+                    obj.entry("action".to_owned())
+                        .or_insert_with(|| Value::String("terminate".into()));
+                }
+                self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_manage_agents(ctx, &normalized, cancel)
+                })
+            }
+            "store_artifact" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_store_artifact(ctx, &args, cancel)
+            }),
+            "read_artifact" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_read_artifact(ctx, &args, cancel)
+            }),
+            "list_artifacts" => self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_list_artifacts(ctx, &args, cancel)
+            }),
+            "run_command" => command::tool_run_command(
+                &self.workspace,
+                self.owner_user_id,
+                &self.task_id,
+                &call.id,
+                self.registry.clone(),
+                self.default_command_timeout,
+                &args,
+                cancel,
+            ),
+            "mcp_call" => mcp::tool_mcp_call(
+                self.mcp_client.as_ref(),
+                self.owner_user_id,
+                "mcp_call",
+                &args,
+                cancel,
+            ),
+            mcp_name if mcp_name.starts_with("mcp__") => mcp::tool_mcp_call(
+                self.mcp_client.as_ref(),
+                self.owner_user_id,
+                mcp_name,
+                &args,
+                cancel,
+            ),
+            other => ToolRun::RefusedBeforeEntry {
+                reason: format!("unknown tool {other:?}"),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-tools-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn effect_classes_separate_readonly_from_mutating() {
+        let ws = temp_workspace("effects");
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-1", None, None);
+        for ro in [
+            "read_file",
+            "read_files",
+            "list_dir",
+            "list_files",
+            "glob",
+            "grep_search",
+            "search_files",
+        ] {
+            assert_eq!(port.effect_class(ro), EffectClass::ReadOnly, "{ro}");
+        }
+        for mutating in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "mcp_call",
+            "mcp__git__push",
+        ] {
+            assert_eq!(
+                port.effect_class(mutating),
+                EffectClass::Mutating,
+                "{mutating}"
+            );
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn path_escape_and_symlink_escape_are_refused_fail_closed() {
+        let ws = temp_workspace("confinement");
+        let outside = temp_workspace("outside");
+        fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_file")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("new_dangling.txt"), ws.join("dangling"))
+                .unwrap();
+        }
+
+        let port = ProductionToolPort::new(ws.clone(), 7, "t1", None, None);
+        let cancel = CancelToken::new();
+
+        for bad in [
+            "../outside/secret.txt",
+            "/etc/passwd",
+            "escape_file",
+            "escape_dir/secret.txt",
+            "escape_dir/new.txt",
+            "dangling",
+        ] {
+            let read_res = port.run(
+                &ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": bad}).to_string(),
+                },
+                &cancel,
+            );
+            assert!(
+                matches!(read_res, ToolRun::Finished { is_error: true, .. }),
+                "read_file must refuse escape {bad}: {read_res:?}"
+            );
+
+            let write_res = port.run(
+                &ToolCall {
+                    id: "c2".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": bad, "content": "pwn"}).to_string(),
+                },
+                &cancel,
+            );
+            assert!(
+                matches!(write_res, ToolRun::Finished { is_error: true, .. }),
+                "write_file must refuse escape {bad}: {write_res:?}"
+            );
+        }
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("new_dangling.txt").exists());
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn read_file_handles_bounded_ranges_and_refuses_binary() {
+        let ws = temp_workspace("read");
+        fs::write(ws.join("lines.txt"), "L1\nL2\nL3\nL4\nL5\n").unwrap();
+        fs::write(ws.join("bin.dat"), b"\x7fELF\x00\x01\x02\x03").unwrap();
+
+        let port = ProductionToolPort::new(ws.clone(), 7, "t1", None, None);
+        let cancel = CancelToken::new();
+
+        let range = port.run(
+            &ToolCall {
+                id: "r1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "lines.txt", "start_line": 2, "end_line": 4}).to_string(),
+            },
+            &cancel,
+        );
+        match range {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error);
+                assert!(output.contains("2\tL2"));
+                assert!(output.contains("3\tL3"));
+                assert!(output.contains("4\tL4"));
+                assert!(!output.contains("L1"));
+                assert!(!output.contains("L5"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let bin = port.run(
+            &ToolCall {
+                id: "r2".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "bin.dat"}).to_string(),
+            },
+            &cancel,
+        );
+        match bin {
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error);
+                assert!(output.contains("binary"), "{output}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn per_path_mutex_serializes_concurrent_edits_reentrantly_without_workspace_lease() {
+        let ws = temp_workspace("edit-mutex");
+        let shared_file = ws.join("counter.txt");
+        fs::write(&shared_file, "a:0\nb:0\nc:0\nd:0\n").unwrap();
+        fs::write(ws.join("other.txt"), "hello\n").unwrap();
+
+        let mutex = Arc::new(FileEditMutex::new());
+
+        // 1. Reentrant lock on the same thread succeeds without deadlock and cleans table on drop.
+        {
+            let _g1 = mutex.lock_paths(&[shared_file.clone(), ws.join("other.txt")]);
+            let _g2 = mutex.lock_paths(&[ws.join("other.txt"), shared_file.clone()]);
+            assert_eq!(mutex.active_entry_count(), 2);
+        }
+        assert_eq!(mutex.active_entry_count(), 0);
+
+        // 2. Concurrent edits to the SAME file lose zero updates!
+        let barrier = Arc::new(Barrier::new(4));
+        let keys = ["a", "b", "c", "d"];
+        let handles: Vec<_> = keys
+            .into_iter()
+            .map(|k| {
+                let ws_c = ws.clone();
+                let m_c = Arc::clone(&mutex);
+                let b_c = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    b_c.wait();
+                    let args = json!({
+                        "path": "counter.txt",
+                        "target": format!("{k}:0"),
+                        "replacement": format!("{k}:1"),
+                    });
+                    let (msg, is_err) = fs_ops::tool_edit_file(&ws_c, &m_c, &args);
+                    assert!(!is_err, "edit {k} failed: {msg}");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&shared_file).unwrap();
+        assert_eq!(final_text, "a:1\nb:1\nc:1\nd:1\n");
+        assert_eq!(mutex.active_entry_count(), 0);
+
+        // 3. Disjoint files run concurrently (NO workspace lease blocking other paths!).
+        let p1 = ws.join("file1.txt");
+        let p2 = ws.join("file2.txt");
+        let disjoint_barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mutex);
+        let m2 = Arc::clone(&mutex);
+        let b1 = Arc::clone(&disjoint_barrier);
+        let b2 = Arc::clone(&disjoint_barrier);
+        let t1 = thread::spawn(move || {
+            let _g = m1.lock_paths(std::slice::from_ref(&p1));
+            b1.wait();
+        });
+        let t2 = thread::spawn(move || {
+            let _g = m2.lock_paths(std::slice::from_ref(&p2));
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(mutex.active_entry_count(), 0);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn list_dir_glob_and_grep_search_ignore_vcs_and_build_dirs() {
+        let ws = temp_workspace("search");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::create_dir_all(ws.join("target")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+
+        fs::write(
+            ws.join("src/main.rs"),
+            "fn main() { println!(\"NEEDLE\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn helper() -> &'static str { \"needle\" }\n",
+        )
+        .unwrap();
+        fs::write(ws.join(".git/config"), "NEEDLE in git\n").unwrap();
+        fs::write(ws.join("target/out.rs"), "NEEDLE in target\n").unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "NEEDLE in nm\n").unwrap();
+
+        let port = ProductionToolPort::new(ws.clone(), 7, "t1", None, None);
+        let cancel = CancelToken::new();
+
+        let glob_res = port.run(
+            &ToolCall {
+                id: "g1".into(),
+                name: "glob".into(),
+                arguments: json!({"pattern": "**/*.rs"}).to_string(),
+            },
+            &cancel,
+        );
+        match glob_res {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error);
+                assert!(output.contains("src/main.rs"), "{output}");
+                assert!(output.contains("src/lib.rs"), "{output}");
+                assert!(!output.contains("target/out.rs"), "{output}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let grep_res = port.run(
+            &ToolCall {
+                id: "s1".into(),
+                name: "grep_search".into(),
+                arguments: json!({"query": "NEEDLE", "case_insensitive": true}).to_string(),
+            },
+            &cancel,
+        );
+        match grep_res {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error);
+                assert!(output.contains("src/main.rs:1:"), "{output}");
+                assert!(output.contains("src/lib.rs:1:"), "{output}");
+                assert!(!output.contains(".git"), "{output}");
+                assert!(!output.contains("target"), "{output}");
+                assert!(!output.contains("node_modules"), "{output}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_sets_child_oom_score_adj_1000_scrubs_env_and_preserves_parent() {
+        let ws = temp_workspace("cmd-oom");
+        let parent_oom = fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let outcome = execute_command(
+            &CommandSpec {
+                command: "cat /proc/self/oom_score_adj".into(),
+                cwd: ws.clone(),
+                timeout: Some(Duration::from_secs(5)),
+                extra_env: Default::default(),
+                owner_user_id: 7,
+                task_id: "t-oom".into(),
+                tool_call_id: "call-oom".into(),
+                registry: None,
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome.exit_code, Some(0), "stderr: {}", outcome.stderr);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.error_kind, None);
+        // If kernel permits unprivileged writes to oom_score_adj, child MUST be 1000.
+        if fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/self/oom_score_adj")
+            .is_ok()
+        {
+            assert_eq!(outcome.stdout.trim(), "1000");
+        }
+        // Parent's own OOM score MUST remain completely untouched!
+        let parent_oom_after = fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(parent_oom_after, parent_oom);
+
+        // Verify sensitive environment scrubbing catches credentials and storage handles.
+        let scrubbed = scrub_environment([
+            ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/home/test".into()),
+            ("OPENAI_API_KEY".into(), "sk-secret".into()),
+            ("GITHUB_TOKEN".into(), "ghp_secret".into()),
+            ("MY_SECRET".into(), "xyz".into()),
+            ("TOFU_STORAGE_TOKEN".into(), "priv".into()),
+            (
+                "TOFU_STORAGE_CONNECTION_FILE".into(),
+                "/data/conn.json".into(),
+            ),
+            ("AWS_ACCESS_KEY_ID".into(), "AKIA".into()),
+        ]);
+        assert!(scrubbed.contains_key("PATH"));
+        assert!(scrubbed.contains_key("HOME"));
+        assert!(!scrubbed.contains_key("OPENAI_API_KEY"));
+        assert!(!scrubbed.contains_key("GITHUB_TOKEN"));
+        assert!(!scrubbed.contains_key("MY_SECRET"));
+        assert!(!scrubbed.contains_key("TOFU_STORAGE_TOKEN"));
+        assert!(!scrubbed.contains_key("TOFU_STORAGE_CONNECTION_FILE"));
+        assert!(!scrubbed.contains_key("AWS_ACCESS_KEY_ID"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_timeout_and_cancel_reap_entire_process_group_independently() {
+        let ws = temp_workspace("cmd-reap");
+        let pid_file = ws.join("grandchild.pid");
+
+        // 1. Timeout spawns grandchild in same process group, verifies orthogonal
+        //    timed_out=true, cancelled=false, error_kind="timeout", AND grandchild reaped!
+        let cmd = format!("sleep 30 & echo $! > {} ; wait", pid_file.display());
+        let outcome = execute_command(
+            &CommandSpec {
+                command: cmd,
+                cwd: ws.clone(),
+                timeout: Some(Duration::from_millis(250)),
+                extra_env: Default::default(),
+                owner_user_id: 7,
+                task_id: "t-to".into(),
+                tool_call_id: "c-to".into(),
+                registry: None,
+            },
+            &CancelToken::new(),
+        );
+        assert!(outcome.timed_out);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.error_kind.as_deref(), Some("timeout"));
+
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+            if let Ok(grandchild_pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                // Allow kernel brief scheduling moment to clear process table entry.
+                thread::sleep(Duration::from_millis(50));
+                let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild pid {grandchild_pid} must be reaped with process group on timeout"
+                );
+            }
+        }
+
+        // 2. Cancel reaps process group and reports cancelled=true, timed_out=false!
+        let pid_file2 = ws.join("grandchild2.pid");
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            cancel_trigger.cancel("user_abort");
+        });
+        let outcome2 = execute_command(
+            &CommandSpec {
+                command: format!("sleep 30 & echo $! > {} ; wait", pid_file2.display()),
+                cwd: ws.clone(),
+                timeout: Some(Duration::from_secs(10)),
+                extra_env: Default::default(),
+                owner_user_id: 7,
+                task_id: "t-cancel".into(),
+                tool_call_id: "c-cancel".into(),
+                registry: None,
+            },
+            &cancel,
+        );
+        trigger_thread.join().unwrap();
+        assert!(outcome2.cancelled);
+        assert!(!outcome2.timed_out);
+        assert_eq!(outcome2.error_kind.as_deref(), Some("cancelled"));
+
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file2) {
+            if let Ok(grandchild_pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                thread::sleep(Duration::from_millis(50));
+                let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "grandchild pid {grandchild_pid} must be reaped with process group on cancel"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_host_client_speaks_json_lines_protocol_with_cancel_and_tool_safety() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = temp_workspace("mcp");
+        let fake_host = ws.join("fake-tofu-mcp-host.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"tool_safety"'*)
+      printf '{"method":"log","params":{"level":"info","message":"safety"}}\n'
+      printf '{"id":%s,"result":{"mcp__docs__read":{"readOnly":true},"mcp__git__push":{"readOnly":false}}}\n' "$id"
+      ;;
+    *'"method":"call_tool"'*)
+      printf '{"id":%s,"result":{"text":"mcp-ok","is_error":false}}\n' "$id"
+      ;;
+    *'"method":"reconnect_server"'*)
+      printf '{"id":%s,"result":null}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"error":{"kind":"invalid","message":"unknown"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        fs::write(&fake_host, script).unwrap();
+        fs::set_permissions(&fake_host, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = McpHostClient::new(fake_host);
+        client.refresh_tool_safety(7).unwrap();
+        assert!(client.is_tool_read_only(7, "mcp__docs__read"));
+        assert!(!client.is_tool_read_only(7, "mcp__git__push"));
+        assert!(!client.is_tool_read_only(7, "mcp__unknown__op"));
+
+        let port = ProductionToolPort::new(ws.clone(), 7, "t-mcp", None, Some(Arc::clone(&client)));
+        assert_eq!(port.effect_class("mcp__docs__read"), EffectClass::ReadOnly);
+        assert_eq!(port.effect_class("mcp__git__push"), EffectClass::Mutating);
+        assert_eq!(port.effect_class("mcp_call"), EffectClass::Mutating);
+
+        let res = port.run(
+            &ToolCall {
+                id: "mc1".into(),
+                name: "mcp_call".into(),
+                arguments: json!({"name": "mcp__docs__read", "arguments": {"q": "hi"}}).to_string(),
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            res,
+            ToolRun::Finished {
+                output: "mcp-ok".into(),
+                is_error: false
+            }
+        );
+
+        let rec = client.reconcile_server(7, "docs", "connect").unwrap();
+        assert_eq!(rec, Value::Null);
+        client.close();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn atomic_write_replaces_cleanly_with_no_leftover_temp_files() {
+        let ws = temp_workspace("atomic");
+        let target = ws.join("state.json");
+        let seen_partial = Arc::new(AtomicUsize::new(0));
+        atomic_write_file(&target, b"{\"v\":0}").unwrap();
+
+        for i in 1..=20 {
+            let payload = format!("{{\"v\":{i}}}");
+            atomic_write_file(&target, payload.as_bytes()).unwrap();
+            let read_back = fs::read_to_string(&target).unwrap();
+            if read_back != payload {
+                seen_partial.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(seen_partial.load(Ordering::SeqCst), 0);
+        let entries: Vec<String> = fs::read_dir(&ws)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_owned()]);
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

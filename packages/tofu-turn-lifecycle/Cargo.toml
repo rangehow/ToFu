@@ -1,0 +1,44 @@
+[package]
+name = "tofu-turn-lifecycle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust Turn lifecycle, projection, batch state machine, and conversation domain engine for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_turn_lifecycle"
+crate-type = ["cdylib", "rlib"]
+
+# Standalone pure-Rust CLI & persistent JSON-lines RPC daemon (zero CPython link).
+[[bin]]
+name = "tofu-turn-lifecycle-cli"
+path = "src/bin/tofu_turn_lifecycle_cli.rs"
+
+[features]
+# Pure-Rust library & CLI build by default (`--no-default-features` links zero
+# CPython symbols so `tofu-front-host` / `tofu-engine` can embed the rlib
+# directly). Enable `python` to build the `tofu_turn_lifecycle` PyO3 cdylib.
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+sha2 = "0.10"
+sha1 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

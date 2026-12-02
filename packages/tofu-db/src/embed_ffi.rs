@@ -808,6 +808,30 @@ unsafe fn execute_mode(
         );
     }
     let source_payload = payload.as_bytes();
+    let command_id = parsed
+        .command_id
+        .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
+    drop(_decode);
+    if !checkpoint_mode && command_id.is_none() {
+        if let Some(result) = handle.runtime.try_cached_json(
+            &operation,
+            source_payload,
+            None,
+            deadline_unix_ms,
+            || {
+                handle
+                    .jobs
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|jobs| jobs.as_ref().is_some_and(JobSender::try_healthy))
+            },
+        ) {
+            return match result {
+                Ok(response) => write_c_buffer(out, out_cap, &response),
+                Err(error) => fail(out, out_cap, &error.to_string()),
+            };
+        }
+    }
     let mut payload = Vec::new();
     let allocation_bytes = source_payload.len();
     #[cfg(test)]
@@ -828,10 +852,6 @@ unsafe fn execute_mode(
         Ok(memory) => memory,
         Err(error) => return fail(out, out_cap, &error.to_string()),
     };
-    let command_id = parsed
-        .command_id
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
-    drop(_decode);
     #[cfg(not(feature = "native-runtime-checkpoints"))]
     if checkpoint_mode {
         return fail(out, out_cap, "native checkpoints are not enabled");
@@ -860,11 +880,10 @@ unsafe fn execute_mode(
     } else {
         None
     };
-    if !checkpoint_mode && command_id.is_none() {
-        if let Some(result) = handle.runtime.try_cached_json(
-            &operation,
-            &payload,
-            command_id.as_deref(),
+    let (operation, payload) = if !checkpoint_mode && command_id.is_none() {
+        match handle.runtime.try_inline_query_json(
+            operation,
+            payload,
             deadline_unix_ms,
             || {
                 handle
@@ -874,12 +893,13 @@ unsafe fn execute_mode(
                     .is_some_and(|jobs| jobs.as_ref().is_some_and(JobSender::try_healthy))
             },
         ) {
-            return match result {
-                Ok(response) => write_c_buffer(out, out_cap, &response),
-                Err(error) => fail(out, out_cap, &error.to_string()),
-            };
+            Ok(Ok(response)) => return write_c_buffer(out, out_cap, &response),
+            Ok(Err(error)) => return fail(out, out_cap, &error.to_string()),
+            Err(passthrough) => passthrough,
         }
-    }
+    } else {
+        (operation, payload)
+    };
     let budget = watchdog_budget(deadline_unix_ms);
     let (respond, outcome_rx) = reply::fresh::<JobOutcome>();
     let job = Job::Raw(RawJob {

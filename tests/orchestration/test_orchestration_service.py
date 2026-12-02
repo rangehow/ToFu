@@ -551,8 +551,12 @@ def test_routes_and_chat_depend_on_definition_service_not_store():
     assert definition_request_http.count('resolve_definition(body)') == 1
     assert definition_request_http.count(
         'definition_selection_contract()') == 1
-    assert "'inlineField': 'definition'" in definition_selection
-    assert "'storedIdField': 'id'" in definition_selection
+    rust_contracts = open(
+        'packages/tofu-orchestration/src/contracts.rs', encoding='utf-8',
+    ).read()
+    assert "'contracts.definition_selection_contract'" in definition_selection
+    assert '"inlineField": "definition"' in rust_contracts
+    assert '"storedIdField": "id"' in rust_contracts
     assert authoring_routes.count('resolve_definition_request(') == 1
     assert runtime_routes.count('resolve_definition_request(') == 1
     assert run_http.count('resolve_definition_request(') == 1
@@ -846,10 +850,16 @@ def test_graph_build_responsibilities_are_physically_split():
     assert 'def expand_subflows(' in expansion
     assert 'from lib.orchestration._builtin_definitions import (' \
         in builtin_registry
-    assert 'from lib.orchestration._chat_projection import ' \
-        'chat_projection_for_flow' in inspection
-    assert 'from lib.orchestration._subflow_expansion import expand_subflows' \
-        in plan
+    rust_validation = open(
+        'packages/tofu-orchestration/src/validation.rs', encoding='utf-8',
+    ).read()
+    rust_graph = open(
+        'packages/tofu-orchestration/src/graph.rs', encoding='utf-8',
+    ).read()
+    assert "'validate.inspect_definition'" in inspection
+    assert 'chat_projection_for_flow(definition)' in rust_validation
+    assert "'graph.compile_plan'" in plan
+    assert 'expand_subflows(' in rust_graph
     assert builtins.count('\n') < 230
     assert projection.count('\n') < 50
     assert expansion.count('\n') < 150

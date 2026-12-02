@@ -11,18 +11,22 @@ answered kind ``unavailable``. ``RustMCPBridge`` presents the bridge surface Tur
 ``call_tool_document``, catalog reads) over it, decoding results and failure
 categories exactly like the execution-shard relay (``lib/mcp/bridge_relay``).
 
-This is the parity seam of the Rust rewrite (docs/RUST_REWRITE_EVIDENCE.md,
-Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` selects it when
-``TOFU_MCP_HOST_BIN`` names an exact executable; otherwise a packaged
-``tofu-mcp-host`` on ``PATH`` is selected, and with neither the retained
-Python bridge is unchanged. Entry points: ``RustMCPHost``, ``RustMCPBridge``,
-``host_binary``. Dependencies: ``lib.mcp.bridge_relay`` (result/error codec).
+This is the sole MCP client implementation (docs/RUST_REWRITE_EVIDENCE.md,
+Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` requires
+``host_binary()`` to resolve ``tofu-mcp-host`` (in priority order:
+``TOFU_MCP_HOST_BIN`` fail-closed when set, a packaged ``tofu-mcp-host`` on
+``PATH``, or the repository's compiled release binary
+``packages/tofu-mcp/target/release/tofu-mcp-host``) and fails closed with
+``RustHostError`` if no binary is installed. Entry points:
+``RustMCPHost``, ``RustMCPBridge``, ``host_binary``, ``default_host_settings``,
+``launcher_callbacks``. Dependencies: ``lib.mcp.bridge_relay`` (result/error codec).
 """
 from __future__ import annotations
 
 import itertools
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import threading
@@ -31,6 +35,15 @@ from collections.abc import Callable
 from typing import Any
 
 BINARY_ENV = 'TOFU_MCP_HOST_BIN'
+_BINARY_NAME = 'tofu-mcp-host'
+_RELEASE_BINARY = (
+    Path(__file__).resolve().parents[2]
+    / 'packages'
+    / 'tofu-mcp'
+    / 'target'
+    / 'release'
+    / _BINARY_NAME
+)
 
 
 class RustHostError(RuntimeError):
@@ -41,17 +54,34 @@ class RustHostError(RuntimeError):
         self.kind = kind
 
 
+def _is_executable_file(path: str | os.PathLike[str]) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def host_binary() -> str | None:
     """The selected ``tofu-mcp-host`` executable, or None.
 
-    ``TOFU_MCP_HOST_BIN`` names an exact binary. Otherwise a packaged
-    ``tofu-mcp-host`` on ``PATH`` is the default; a source checkout with
-    neither keeps the Python bridge.
+    Resolution order:
+    1. ``TOFU_MCP_HOST_BIN`` when set and non-empty (fails closed with
+       ``RustHostError`` if it does not name an executable file).
+    2. ``tofu-mcp-host`` on ``PATH``.
+    3. The repository's compiled release binary
+       ``packages/tofu-mcp/target/release/tofu-mcp-host``.
     """
-    path = os.environ.get(BINARY_ENV, '')
-    if path and os.access(path, os.X_OK):
-        return path
-    return shutil.which('tofu-mcp-host')
+    configured = os.environ.get(BINARY_ENV, '')
+    if configured:
+        if _is_executable_file(configured):
+            return configured
+        raise RustHostError(
+            'invalid',
+            f'{BINARY_ENV} does not name an executable {_BINARY_NAME} binary: {configured!r}',
+        )
+    packaged = shutil.which(_BINARY_NAME)
+    if packaged and _is_executable_file(packaged):
+        return packaged
+    if _is_executable_file(_RELEASE_BINARY):
+        return str(_RELEASE_BINARY)
+    return None
 
 
 def _network_route_candidates(params: dict) -> list[dict]:
@@ -283,25 +313,29 @@ class RustMCPHost:
 
 
 class RustMCPBridge:
-    """One owner's bridge in a ``tofu-mcp-host``, with ``MCPBridge``'s call surface."""
+    """One owner's bridge in a ``tofu-mcp-host``."""
 
     def __init__(self, host: RustMCPHost, owner_user_id: int | None = None):
         self._host = host
         self._owner = owner_user_id
-        # The owner registry (lib.mcp.client._state) owns retirement; these
-        # names mirror MCPBridge so local_bridge/shutdown can treat both
-        # implementations uniformly.
+        # The owner registry (lib.mcp.client._state) owns retirement.
         self._owner_user_id = owner_user_id
         self._retired = False
         self._registry_in_use = False
+
+    def _require_active(self) -> None:
+        if self._retired:
+            raise RuntimeError('MCP owner bridge has been retired')
 
     def _params(self, **params) -> dict[str, Any]:
         return {'owner_user_id': self._owner, **params}
 
     def connect_server(self, name: str, config: dict) -> list[str]:
+        self._require_active()
         return self._host.call('connect_server', self._params(name=name, config=config))
 
     def set_disabled_tools(self, name: str, tools) -> None:
+        self._require_active()
         self._host.call('set_disabled_tools', self._params(name=name, tools=list(tools)))
 
     def call_tool(self, namespaced_name: str, arguments: dict[str, Any], *,
@@ -309,16 +343,30 @@ class RustMCPBridge:
                   retry_on_disconnect: bool | None = None, meta: dict[str, Any] | None = None):
         from concurrent.futures import CancelledError
         from lib.mcp.bridge_relay import CANCEL_OBSERVATION_SECONDS, _decode_result, _raise_error
+        self._require_active()
         if cancel is not None and cancel.is_set():
             raise CancelledError('MCP call cancelled')
         request_id, future = self._host.submit('call_tool', self._params(
             name=namespaced_name, arguments=arguments, timeout_override=timeout_override,
             retry_on_disconnect=retry_on_disconnect, meta=meta))
         if cancel is not None:
+            done = threading.Event()
+            future.add_done_callback(lambda _: done.set())
+
             def _watch():
+                wait = getattr(cancel, 'wait', None)
                 while not future.done():
-                    if cancel.wait(CANCEL_OBSERVATION_SECONDS):
-                        self._host.submit('cancel', {'id': request_id})
+                    if callable(wait):
+                        triggered = bool(wait(CANCEL_OBSERVATION_SECONDS))
+                    else:
+                        triggered = bool(cancel.is_set()) or (
+                            not done.wait(CANCEL_OBSERVATION_SECONDS) and bool(cancel.is_set())
+                        )
+                    if triggered:
+                        try:
+                            self._host.submit('cancel', {'id': request_id})
+                        except (OSError, ValueError):
+                            pass  # the host already exited
                         return
             threading.Thread(target=_watch, name='tofu-mcp-host-cancel', daemon=True).start()
         try:
@@ -356,7 +404,7 @@ class RustMCPBridge:
     def is_mcp_tool(self, fn_name: str) -> bool:
         return self.get_tool_info(fn_name) is not None
 
-    # Catalog projections (``tofu_mcp::bridge::catalog``). Like ``MCPBridge``,
+    # Catalog projections (``tofu_mcp::bridge::catalog``):
     # each generation's objects are built once and shared until it advances.
     def _generation_view(self, method: str, key: str, build: Callable[[dict], Any]):
         cached = getattr(self, key, None)
@@ -408,6 +456,7 @@ class RustMCPBridge:
         return self._host.call('list_servers', self._params())
 
     def connect_all(self) -> dict[str, list[str]]:
+        self._require_active()
         answer = self._host.call('connect_all', self._params()) or {}
         return {name: list(tools) for name, tools in answer.items()}
 
@@ -420,6 +469,7 @@ class RustMCPBridge:
         return None if state is None else state
 
     def _retry_failed_first_connect(self, name: str, srv_cfg: dict) -> None:
+        self._require_active()
         self._host.call(
             'retry_failed_first_connect',
             self._params(name=name, config=srv_cfg),
@@ -438,6 +488,25 @@ class RustMCPBridge:
 
     def disconnect_all(self) -> None:
         self._host.call('disconnect_all', self._params())
+
+
+def default_host_settings() -> dict[str, Any]:
+    """Runtime paths and interpreter pin for a production ``tofu-mcp-host``."""
+    import sys
+
+    import lib.mcp.vendored as vendored
+    import lib.tools.process_environment as process_environment
+    from lib.router.home import router_home_root
+    from lib.tools.hope_queue_policy import POLICY_FILENAME
+
+    return {
+        'runtime_base': process_environment.get_runtime_base(),
+        'repo_root': vendored.repo_root(),
+        'python_minor': f'{sys.version_info.major}.{sys.version_info.minor}',
+        'policy_path_template': os.path.join(
+            os.path.realpath(router_home_root()), '{owner}', POLICY_FILENAME
+        ),
+    }
 
 
 def launcher_callbacks() -> dict[str, Callable[[dict], Any]]:
@@ -480,5 +549,5 @@ def launcher_callbacks() -> dict[str, Callable[[dict], Any]]:
             'reachable_global_proxy_url': proxy_url(True)}
 
 
-__all__ = ['BINARY_ENV', 'RustHostError', 'RustMCPBridge', 'RustMCPHost', 'host_binary',
-           'launcher_callbacks']
+__all__ = ['BINARY_ENV', 'RustHostError', 'RustMCPBridge', 'RustMCPHost',
+           'default_host_settings', 'host_binary', 'launcher_callbacks']

@@ -10,15 +10,18 @@
 //! The state file `data/server-manager-state.json` keeps the Python schema
 //! (version 1) so either manager can take over the other's record.
 
-use crate::bridge::{Bridge, Composition};
+use crate::bytecode_cache;
 use crate::datapaths;
 use crate::envpolicy::{self, Env};
+use crate::front_door::{self, FrontDoorChild, FrontDoorSpec};
 use crate::json::{self, read_object, Object, ObjectExt};
 use crate::lockstatus::{self, port_accepts};
+use crate::native_engine;
 use crate::preparation::{self, Parts};
 use crate::probe;
 use crate::procfs::{self, hostname};
 use crate::resident::{self, Kind, ResidentService, ServiceError, NATIVE_SERVICE_STOP_SECONDS};
+use crate::resource_policy::{self, Composition};
 use crate::timing::{now, sleep, Deadline};
 use crate::{certification, mlog};
 use serde_json::{json, Value};
@@ -26,7 +29,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const STATE_VERSION: i64 = 1;
@@ -196,6 +199,7 @@ pub struct Inner {
     state_needs_save: bool,
     project_env: Env,
     worker_process: Option<Child>,
+    front_door: Option<FrontDoorChild>,
     replacement_inputs: Option<Prepared>,
     trace_requested_at: Option<f64>,
     last_monitor_error: String,
@@ -204,7 +208,7 @@ pub struct Inner {
     head_reflog: Option<PathBuf>,
     head_reflog_seen: Option<(u64, i64)>,
     /// Replica generation and bytecode namespace leases of the current worker.
-    worker_leases: Vec<std::os::fd::OwnedFd>,
+    worker_leases: Vec<crate::runtime::FlockLease>,
     /// `(root, pythons)` to build once the worker is ready.
     pending_runtime_build: Option<(String, Vec<String>)>,
     last_bytecode_sweep_request: Option<Instant>,
@@ -213,11 +217,12 @@ pub struct Inner {
 pub struct LifecycleManager {
     pub project: PathBuf,
     pub python: String,
+    pub source_root: PathBuf,
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub state_path: PathBuf,
     pub worker_log: PathBuf,
-    pub bridge: Arc<Bridge>,
+    pub front_door_log: PathBuf,
     pub storage: ResidentService,
     pub execution: ResidentService,
     server_env_keys: BTreeSet<String>,
@@ -230,28 +235,19 @@ pub struct LifecycleManager {
     pub max_failures: i64,
     inner: Mutex<Inner>,
     closed: AtomicBool,
+    /// `(closed, monitor_running)` synchronized with `close()` so the monitor
+    /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
+    /// before the manager exits (matching Python `server_manager.LifecycleManager.close`).
+    monitor_sync: (Mutex<(bool, bool)>, Condvar),
     precertifying: Arc<AtomicBool>,
 }
 
 impl LifecycleManager {
-    pub fn new(project: &Path, python: &str, bridge: Arc<Bridge>) -> Result<Arc<Self>, String> {
+    pub fn new(project: &Path, python: &str, source_root: PathBuf) -> Result<Arc<Self>, String> {
         let project =
             std::fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
         let python = crate::runtime::authoritative_interpreter(python);
         let python = python.as_str();
-        let described = bridge.call(json!({"operation": "describe"}))?;
-        let keys = |name: &str| -> BTreeSet<String> {
-            described
-                .get(name)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         let monitor_interval = env_float("TOFU_MANAGER_INTERVAL")
             .unwrap_or(DEFAULT_MONITOR_INTERVAL)
             .max(0.2);
@@ -268,20 +264,18 @@ impl LifecycleManager {
             logs_dir: project.join("logs"),
             state_path: project.join("data").join(MANAGER_STATE_FILE),
             worker_log: project.join("logs/server-console.log"),
+            front_door_log: project.join("logs/front-door.log"),
             storage: ResidentService::new(Kind::Storage, &project, python),
-            execution: ResidentService::new(Kind::Execution, &project, python),
+            execution: ResidentService::new(Kind::Execution, &project, python)
+                .with_source_root(source_root.clone()),
             python: python.to_owned(),
-            bridge,
-            server_env_keys: keys("serverEnvKeys"),
-            resource_budget_keys: keys("resourceBudgetKeys"),
-            resource_budget_policy_version: described
-                .str_of("resourceBudgetPolicyVersion")
+            source_root,
+            server_env_keys: resource_policy::server_env_keys(),
+            resource_budget_keys: resource_policy::resource_budget_keys(),
+            resource_budget_policy_version: resource_policy::RESOURCE_BUDGET_POLICY_VERSION
                 .to_owned(),
-            bytecode_sweep_interval: described
-                .get("bytecodeSweepIntervalSeconds")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            bytecode_sweep_marker: described.str_of("bytecodeSweepMarkerName").to_owned(),
+            bytecode_sweep_interval: bytecode_cache::SWEEP_INTERVAL_SECONDS,
+            bytecode_sweep_marker: bytecode_cache::SWEEP_MARKER_NAME.to_owned(),
             monitor_interval,
             failure_window,
             max_failures,
@@ -291,6 +285,7 @@ impl LifecycleManager {
                 state_needs_save: false,
                 project_env: Env::new(),
                 worker_process: None,
+                front_door: None,
                 replacement_inputs: None,
                 trace_requested_at: None,
                 last_monitor_error: String::new(),
@@ -303,6 +298,7 @@ impl LifecycleManager {
                 last_bytecode_sweep_request: None,
             }),
             closed: AtomicBool::new(false),
+            monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             precertifying: Arc::new(AtomicBool::new(false)),
             project,
         };
@@ -543,8 +539,11 @@ impl LifecycleManager {
     }
 
     fn composition(&self, server_env: &Env, port: u16) -> Result<Composition, String> {
-        self.bridge
-            .compose(&self.project, server_env, &self.manager_values(port))
+        Ok(resource_policy::compose(
+            &self.project,
+            server_env,
+            &self.manager_values(port),
+        ))
     }
 
     /// `_worker_environment`: the same launch environment for preparation and spawning.
@@ -633,10 +632,7 @@ impl LifecycleManager {
     }
 
     fn record_lead_audit(&self, kind: &str, fields: &Object) {
-        let _ = self.bridge.call(json!({
-            "operation": "lead-audit", "kind": kind, "fields": fields,
-            "logsDir": self.logs_dir.to_string_lossy(),
-        }));
+        let _ = crate::lead_audit::record(kind, fields, &self.logs_dir);
     }
 
     /// Record the outcome of the restart in progress; other spawns leave it alone.
@@ -791,18 +787,8 @@ impl LifecycleManager {
             return;
         }
         s.last_log_maintenance = Some(Instant::now());
-        if let Ok(reply) = self
-            .bridge
-            .call(json!({"operation": "maintain-logs", "logsDir": self.logs_dir.to_string_lossy()}))
-        {
-            for failure in reply
-                .get("failures")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                mlog!(Warning, "{}", failure.as_str().unwrap_or(""));
-            }
+        for failure in crate::log_retention::maintain_manager_logs(&self.logs_dir) {
+            mlog!(Warning, "{failure}");
         }
     }
 
@@ -1712,10 +1698,7 @@ impl LifecycleManager {
     }
 
     fn retained_engine_refusal(&self, plan: &Value) -> String {
-        match self.bridge.retention_refusal(&self.project, plan) {
-            Ok(refusal) => refusal,
-            Err(error) => format!("the storage contract of this source could not be read: {error}"),
-        }
+        native_engine::retention_refusal(&self.project, plan)
     }
 
     /// Prepare every generation before replacing any serving process.
@@ -1786,7 +1769,7 @@ impl LifecycleManager {
         if storage_changes || execution_changes {
             let retired = self
                 .execution
-                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed, &self.bridge)
+                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed)
                 .map_err(|error| {
                     SpawnError::Failed(format!("execution shutdown failed: {error}"))
                 })?;
@@ -1798,7 +1781,7 @@ impl LifecycleManager {
         if storage_changes {
             let retired = self
                 .storage
-                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed, &self.bridge)
+                .stop(NATIVE_SERVICE_STOP_SECONDS, reset_failed)
                 .map_err(failed)?;
             if !retired.is_empty() {
                 mlog!(
@@ -1825,10 +1808,10 @@ impl LifecycleManager {
 
     fn stop_resident_services(&self, s: &mut Inner) -> Result<(), String> {
         self.execution
-            .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)
+            .stop(NATIVE_SERVICE_STOP_SECONDS, false)
             .map_err(|e| e.to_string())?;
         self.storage
-            .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)
+            .stop(NATIVE_SERVICE_STOP_SECONDS, false)
             .map_err(|e| e.to_string())?;
         s.state.insert("storageRetention".into(), json!({}));
         Ok(())
@@ -1850,6 +1833,95 @@ impl LifecycleManager {
         }
         self.storage
             .replacement_refusal(prepared.storage_plan.as_ref(), storage_changes)
+    }
+
+    // ── optional front-door child lifecycle (TOFU_FRONT_LISTEN) ───────
+
+    fn current_front_door_env(&self, s: &Inner) -> Env {
+        let mut env = envpolicy::process_environment();
+        env.extend(self.read_project_dotenv());
+        env.extend(Self::server_env(s));
+        let storage_conn = self.storage.record().str_of("connectionFile").to_owned();
+        if !storage_conn.is_empty()
+            && !env
+                .get("TOFU_STORAGE_CONNECTION_FILE")
+                .is_some_and(|value| !value.trim().is_empty())
+        {
+            env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), storage_conn);
+        }
+        env
+    }
+
+    fn front_door_configured(&self, s: &Inner) -> bool {
+        let env = self.current_front_door_env(s);
+        env.get("TOFU_FRONT_LISTEN")
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+
+    fn stop_front_door(&self, s: &mut Inner) {
+        if let Some(mut child) = s.front_door.take() {
+            let pid = child.pid;
+            let listen = child.spec.listen;
+            if let Err(error) = child.stop(front_door::FRONT_DOOR_STOP_GRACE_SECS) {
+                mlog!(Warning, "front door pid={pid} stop warning: {error}");
+            } else {
+                mlog!(Info, "front door pid={pid} on {listen} stopped cleanly");
+            }
+        }
+        let remembered = s.state.obj_of("frontDoor");
+        if !remembered.is_empty() {
+            front_door::stop_remembered(&remembered, front_door::FRONT_DOOR_STOP_GRACE_SECS);
+            s.state.remove("frontDoor");
+        }
+    }
+
+    fn reconcile_front_door(&self, s: &mut Inner) -> String {
+        let env = self.current_front_door_env(s);
+        let port = self.port(s);
+        match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
+            None => {
+                self.stop_front_door(s);
+                String::new()
+            }
+            Some(Err(error)) => error,
+            Some(Ok(spec)) => {
+                if let Some(child) = s.front_door.as_mut() {
+                    if child.is_alive() && child.spec == spec {
+                        return match child.probe() {
+                            Ok(_) => String::new(),
+                            Err(error) => format!("front door health probe failed: {error}"),
+                        };
+                    }
+                    mlog!(
+                        Warning,
+                        "front door pid={} exited or changed configuration; replacing on {}",
+                        child.pid,
+                        spec.listen
+                    );
+                }
+                self.stop_front_door(s);
+                match FrontDoorChild::spawn(
+                    spec,
+                    &self.project,
+                    &self.front_door_log,
+                    front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
+                ) {
+                    Ok(child) => {
+                        mlog!(
+                            Info,
+                            "front door spawned pid={} listen={} upstream={}",
+                            child.pid,
+                            child.spec.listen,
+                            child.spec.upstream
+                        );
+                        s.state.insert("frontDoor".into(), child.state_record());
+                        s.front_door = Some(child);
+                        String::new()
+                    }
+                    Err(error) => format!("front door recovery failed: {error}"),
+                }
+            }
+        }
     }
 
     // ── spawn ──────────────────────────────────────────────────────────
@@ -1987,6 +2059,23 @@ impl LifecycleManager {
             }
         };
         let mut env = env;
+        let front_door_spec =
+            match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
+                None => None,
+                Some(Ok(spec)) => {
+                    front_door::configure_worker_env(&spec, &mut env);
+                    Some(spec)
+                }
+                Some(Err(error)) => {
+                    return self.replacement_failed(
+                        s,
+                        source,
+                        &format!("front door configuration invalid: {error}"),
+                        retry_inputs,
+                        reset_failed_storage,
+                    );
+                }
+            };
         let worker_python = self.select_worker_runtime(s, &mut env);
         let args: Vec<String> = s
             .state
@@ -2069,6 +2158,46 @@ impl LifecycleManager {
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now()}),
         );
+        self.stop_front_door(s);
+        if let Some(spec) = front_door_spec {
+            match FrontDoorChild::spawn(
+                spec,
+                &self.project,
+                &self.front_door_log,
+                front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
+            ) {
+                Ok(front_door) => {
+                    mlog!(
+                        Info,
+                        "front door spawned pid={} listen={} upstream={} source={source}",
+                        front_door.pid,
+                        front_door.spec.listen,
+                        front_door.spec.upstream
+                    );
+                    s.state
+                        .insert("frontDoor".into(), front_door.state_record());
+                    s.front_door = Some(front_door);
+                }
+                Err(error) => {
+                    if let Some(mut child) = s.worker_process.take() {
+                        let wpid = child.id() as libc::pid_t;
+                        unsafe {
+                            libc::killpg(wpid, libc::SIGTERM);
+                            libc::kill(wpid, libc::SIGTERM);
+                        }
+                        let _ = child.wait();
+                    }
+                    s.state.remove("frontDoor");
+                    return self.replacement_failed(
+                        s,
+                        source,
+                        &format!("front door failed to start: {error}"),
+                        retry_inputs,
+                        reset_failed_storage,
+                    );
+                }
+            }
+        }
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
         s.state.insert("launchSource".into(), json!(source));
         s.state.insert("lastError".into(), json!(""));
@@ -2498,6 +2627,9 @@ impl LifecycleManager {
             );
         }
         let (mut ok, killed, mut message) = self.terminate(s, &status);
+        if ok {
+            self.stop_front_door(s);
+        }
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
                 ok = false;
@@ -2657,6 +2789,20 @@ impl LifecycleManager {
                 );
             }
         };
+        if let Some(Err(error)) = FrontDoorSpec::from_env(
+            &self.project,
+            &self.source_root,
+            launch_port,
+            &composition.environment,
+        ) {
+            let mut s = self.lock();
+            return self.refuse_restart(
+                &mut s,
+                "validation",
+                &format!("front door configuration invalid: {error}"),
+                Object::new(),
+            );
+        }
         let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
         let mut retention_reason = String::new();
@@ -3026,6 +3172,99 @@ impl LifecycleManager {
                 observed = "degraded".into();
             }
         }
+        let mut front_door_status: Option<Value> = None;
+        let mut front_door_error = String::new();
+        if s.front_door.is_some() || self.front_door_configured(s) {
+            let (fd_running, fd_pid, fd_listen, fd_upstream, fd_ready, fd_err) =
+                if let Some(child) = s.front_door.as_mut() {
+                    let alive = child.is_alive();
+                    let listen = child.spec.listen.to_string();
+                    let upstream = child.spec.upstream.clone();
+                    let pid = child.pid;
+                    if !alive {
+                        (
+                            false,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            json!(false),
+                            format!("front door pid={pid} is not running"),
+                        )
+                    } else if probe_health {
+                        match child.probe() {
+                            Ok(_) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(true),
+                                String::new(),
+                            ),
+                            Err(err) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(false),
+                                format!("front door health probe failed: {err}"),
+                            ),
+                        }
+                    } else {
+                        (
+                            true,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            Value::Null,
+                            String::new(),
+                        )
+                    }
+                } else {
+                    let env = self.current_front_door_env(s);
+                    let listen = env.get("TOFU_FRONT_LISTEN").cloned().unwrap_or_default();
+                    let upstream = env
+                        .get("TOFU_FRONT_UPSTREAM")
+                        .cloned()
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port(s)));
+                    let err = if desired == "running" {
+                        "front door is not running".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (
+                        false,
+                        None,
+                        listen,
+                        upstream,
+                        if probe_health {
+                            json!(false)
+                        } else {
+                            Value::Null
+                        },
+                        err,
+                    )
+                };
+            if probe_health && desired == "running" && !fd_err.is_empty() {
+                front_door_error = fd_err.clone();
+                ready = json!(false);
+                if last_error.is_empty() {
+                    last_error = fd_err.clone();
+                }
+                if !matches!(observed.as_str(), "conflict" | "stopping" | "crashloop") {
+                    observed = "degraded".into();
+                }
+            }
+            front_door_status = Some(json!({
+                "enabled": true,
+                "running": fd_running,
+                "pid": fd_pid,
+                "listen": fd_listen,
+                "upstream": fd_upstream,
+                "ready": fd_ready,
+                "error": fd_err,
+                "log": self.front_door_log.to_string_lossy(),
+            }));
+        }
         let pick = |record: &Object, keys: &[&str]| -> Value {
             let picked: Object = record
                 .iter()
@@ -3048,7 +3287,7 @@ impl LifecycleManager {
             "readinessState": probe.get("readinessState"), "storageState": probe.get("storageState"),
             "storageLease": if storage_lease.is_empty() { Value::Null } else { Value::Object(storage_lease) },
             "nativeStorageService": pick(&storage_record, &["state", "pid", "nativePid", "serviceId", "error"]),
-            "executionService": pick(&execution_record, &["state", "pid", "serviceId", "error"]),
+            "executionService": pick(&execution_record, &["state", "pid", "serviceId", "implementation", "error"]),
             "owner": "tofu-manager", "managerPid": std::process::id(),
             "managerImplementation": "rust",
             "resourceBudgetPolicyVersion": self.resource_budget_policy_version,
@@ -3078,7 +3317,14 @@ impl LifecycleManager {
             "managerLog": self.logs_dir.join("server-manager.log").to_string_lossy(),
             "stateFile": self.state_path.to_string_lossy(),
         });
-        merge(low, obj(fields))
+        let mut out = merge(low, obj(fields));
+        if let Some(fd) = front_door_status {
+            out.insert("frontDoor".into(), fd);
+        }
+        if !front_door_error.is_empty() && out.str_of("readinessError").is_empty() {
+            out.insert("readinessError".into(), json!(front_door_error));
+        }
+        out
     }
 
     // ── worker runtime replica and bytecode cache ──────────────────────
@@ -3095,29 +3341,17 @@ impl LifecycleManager {
         }
         let cache = s.state.obj_of("workerBytecodeCache");
         if cache.truthy("managed") {
-            let valid = self
-                .bridge
-                .call(json!({"operation": "validate-bytecode-namespace",
-                             "project": self.project.to_string_lossy(), "python": self.python,
-                             "cacheRoot": cache.str_of("cacheRoot"), "namespace": cache.str_of("namespace")}))
-                .map(|reply| reply.truthy("valid"));
-            match valid.as_ref().map(|valid| {
-                *valid
-                    && crate::runtime::lease_bytecode_namespace(
-                        cache.str_of("cacheRoot"),
-                        cache.str_of("namespace"),
-                    )
-                    .map(|lease| s.worker_leases.push(lease))
-                    .is_some()
-            }) {
-                Ok(true) => {}
-                Ok(false) => mlog!(
+            match bytecode_cache::reacquire_server_python_cache_lease(
+                &self.project,
+                &self.python,
+                cache.str_of("cacheRoot"),
+                cache.str_of("namespace"),
+                None,
+            ) {
+                Some(lease) => s.worker_leases.push(lease),
+                None => mlog!(
                     Warning,
                     "server bytecode cache lease restore could not validate namespace"
-                ),
-                Err(error) => mlog!(
-                    Warning,
-                    "server bytecode cache lease restore skipped: {error}"
                 ),
             }
         }
@@ -3149,93 +3383,41 @@ impl LifecycleManager {
             .obj_of("runtimeSuspect")
             .str_of("generationPath")
             .to_owned();
-        let reply = self.bridge.call(json!({
-            "operation": "prepare-worker-runtime", "project": self.project.to_string_lossy(),
-            "python": self.python, "environment": env, "avoid": suspect,
-        }));
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                mlog!(Warning, "worker runtime replica selection skipped: {error}");
-                s.state.insert(
-                    "workerRuntime".into(),
-                    json!({"replica": false, "reason": "runtime-helper-unavailable", "python": self.python}),
-                );
-                s.state.insert(
-                    "workerBytecodeCache".into(),
-                    json!({"selected": false, "managed": false, "reason": "cache-helper-unavailable"}),
-                );
-                return self.python.clone();
-            }
+        let runtime = crate::runtime::select_worker_runtime(&self.python, env, &suspect);
+        let worker_python = if runtime.python.is_empty() {
+            self.python.clone()
+        } else {
+            runtime.python.clone()
         };
-        let mut runtime = reply.obj_of("runtime");
-        let mut worker_python = reply.str_of("workerPython").to_owned();
-        if let Some(error) = runtime.remove("error") {
-            mlog!(Warning, "{}", value_text(&error));
-        }
-        let builds: Vec<String> = reply
-            .get("buildPythons")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
-        s.pending_runtime_build =
-            (!builds.is_empty()).then(|| (reply.str_of("buildRoot").to_owned(), builds));
-        if runtime.truthy("replica") {
-            let generations: Vec<String> = runtime
-                .get("generationPaths")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().map(value_text).collect())
-                .unwrap_or_default();
-            let leases: Option<Vec<_>> = generations
-                .iter()
-                .map(|generation| crate::runtime::lease_generation(Path::new(generation)))
-                .collect();
-            match leases {
-                Some(leases) if !leases.is_empty() => {
-                    s.worker_leases.extend(leases);
-                    if !suspect.is_empty() {
-                        // A newer generation superseded the suspect one.
-                        s.state.insert("runtimeSuspect".into(), json!({}));
-                    }
-                }
-                _ => {
-                    worker_python = self.python.clone();
-                    runtime.insert("replica".into(), json!(false));
-                    runtime.insert("reason".into(), json!("replica-lease-unavailable"));
-                    runtime.insert("python".into(), json!(self.python));
-                    runtime.insert("generationPaths".into(), json!([]));
-                }
-            }
-        }
-        if worker_python.is_empty() {
-            worker_python = self.python.clone();
-        }
-        s.state
-            .insert("workerRuntime".into(), Value::Object(runtime));
-        let mut bytecode = reply.obj_of("bytecode");
-        if let Some(error) = bytecode.remove("error") {
-            mlog!(Warning, "{}", value_text(&error));
-        }
-        if bytecode.truthy("managed") {
-            match crate::runtime::lease_bytecode_namespace(
-                bytecode.str_of("cacheRoot"),
-                bytecode.str_of("namespace"),
-            ) {
-                Some(lease) => {
-                    s.worker_leases.push(lease);
-                    env.insert(
-                        "PYTHONPYCACHEPREFIX".into(),
-                        reply.str_of("pycachePrefix").to_owned(),
-                    );
-                }
-                None => {
-                    bytecode.insert("managed".into(), json!(false));
-                    bytecode.insert("reason".into(), json!("namespace-busy"));
-                }
+        let runtime_status = runtime.status_object();
+        s.pending_runtime_build = (!runtime.build_pythons.is_empty())
+            .then(|| (runtime.build_root.clone(), runtime.build_pythons.clone()));
+        if runtime.replica {
+            s.worker_leases.extend(runtime.lease_fds);
+            if !suspect.is_empty() {
+                // A newer generation superseded the suspect one.
+                s.state.insert("runtimeSuspect".into(), json!({}));
             }
         }
         s.state
-            .insert("workerBytecodeCache".into(), Value::Object(bytecode));
+            .insert("workerRuntime".into(), Value::Object(runtime_status));
+
+        let activation = bytecode_cache::prepare_server_python_cache(
+            &self.project,
+            &self.python,
+            env,
+            None,
+            None,
+        );
+        let bytecode_status = activation.as_status();
+        if activation.managed {
+            if let Some(lease) = activation.lock_fd {
+                s.worker_leases.push(lease);
+            }
+            env.insert("PYTHONPYCACHEPREFIX".into(), activation.pycache_prefix);
+        }
+        s.state
+            .insert("workerBytecodeCache".into(), Value::Object(bytecode_status));
         worker_python
     }
 
@@ -3275,11 +3457,11 @@ impl LifecycleManager {
             return;
         }
         s.state.insert("runtimeSuspect".into(), json!({}));
-        match self.bridge.call(json!({"operation": "reject-runtime-generation",
-                                      "generation": generation, "reason": suspect.str_of("reason")})) {
-            Ok(_) => mlog!(Warning, "worker runtime replica {generation} rejected: it failed before readiness and the source interpreter did not"),
-            Err(error) => mlog!(Warning, "worker runtime replica rejection failed: {error}"),
-        }
+        crate::runtime::reject_generation(Path::new(&generation), suspect.str_of("reason"));
+        mlog!(
+            Warning,
+            "worker runtime replica {generation} rejected: it failed before readiness and the source interpreter did not"
+        );
     }
 
     /// `_request_pending_runtime_build`: copy replicas once the worker no longer needs the volume.
@@ -3287,21 +3469,17 @@ impl LifecycleManager {
         let Some((root, pythons)) = s.pending_runtime_build.take() else {
             return;
         };
-        match self
-            .bridge
-            .call(json!({"operation": "request-runtime-build", "root": root,
-                                      "pythons": pythons, "python": self.python}))
-        {
-            Ok(reply) if reply.truthy("started") => mlog!(
+        if crate::runtime::request_build(
+            &pythons,
+            Path::new(&root),
+            &self.python,
+            &self.source_root,
+        ) {
+            mlog!(
                 Info,
                 "worker runtime replica build started for {} in {root}",
                 pythons.join(", ")
-            ),
-            Ok(_) => {}
-            Err(error) => mlog!(
-                Warning,
-                "worker runtime replica build request failed: {error}"
-            ),
+            );
         }
     }
 
@@ -3327,31 +3505,29 @@ impl LifecycleManager {
             }
         }
         s.last_bytecode_sweep_request = Some(Instant::now());
-        match self.bridge.call(json!({"operation": "request-bytecode-sweep",
-                                      "cacheRoot": cache.str_of("cacheRoot"),
-                                      "namespace": cache.str_of("namespace"), "python": self.python})) {
-            Ok(reply) if reply.truthy("started") => mlog!(
+        if bytecode_cache::request_bytecode_sweep(
+            cache.str_of("cacheRoot"),
+            cache.str_of("namespace"),
+            self.bytecode_sweep_interval,
+            &self.python,
+            &self.source_root,
+        ) {
+            mlog!(
                 Info,
                 "server bytecode sweep started for {}",
                 cache.str_of("namespace")
-            ),
-            Ok(_) => {}
-            Err(error) => mlog!(Warning, "server bytecode sweep request failed: {error}"),
+            );
         }
     }
 
     // ── recovery ───────────────────────────────────────────────────────
 
     fn remember_known_good(&self, s: &mut Inner) {
-        match self.bridge.call(
-            json!({"operation": "retain-known-good", "project": self.project.to_string_lossy()}),
-        ) {
-            Ok(reply) => {
-                if let Some(Value::Object(mut known)) = reply.get("knownGood").cloned() {
-                    if !known.is_empty() {
-                        known.insert("at".into(), json!(now()));
-                        s.state.insert("knownGood".into(), Value::Object(known));
-                    }
+        match native_engine::retain_known_good(&self.project, &self.storage.record()) {
+            Ok(mut known) => {
+                if !known.is_empty() {
+                    known.insert("at".into(), json!(now()));
+                    s.state.insert("knownGood".into(), Value::Object(known));
                 }
             }
             Err(error) => mlog!(
@@ -3423,8 +3599,8 @@ impl LifecycleManager {
         }
         let at = now();
         let known = s.state.obj_of("knownGood");
-        let action = match self.bridge.call(json!({"operation": "restore-known-good", "project": self.project.to_string_lossy(), "knownGood": known})) {
-            Ok(reply) => reply.str_of("action").to_owned(),
+        let action = match native_engine::restore_known_good(&self.project, &record, &known) {
+            Ok(action) => action,
             Err(error) => {
                 let engine: String = known.str_of("binarySha256").chars().take(12).collect();
                 mlog!(
@@ -3624,11 +3800,7 @@ impl LifecycleManager {
             let original = record.get("plan").cloned().unwrap_or(json!({}));
             let unentered_source_change = record.str_of("state") == "failed"
                 && record.str_of("failureKind") == SOURCE_CHANGED_BEFORE_BOOT
-                && self
-                    .bridge
-                    .call(json!({"operation": "source-only-change", "expected": original, "actual": plan}))
-                    .map(|reply| reply.truthy("sourceOnly"))
-                    .unwrap_or(false);
+                && crate::execution_plan::source_only_change(&original, &plan);
             if original != plan && !unentered_source_change {
                 let (a, b) = (
                     original.as_object().cloned().unwrap_or_default(),
@@ -3656,8 +3828,7 @@ impl LifecycleManager {
                     ));
                 }
             }
-            self.execution
-                .stop(NATIVE_SERVICE_STOP_SECONDS, false, &self.bridge)?;
+            self.execution.stop(NATIVE_SERVICE_STOP_SECONDS, false)?;
             self.execution.ensure(&plan, &environment)?;
             Ok(())
         })();
@@ -3809,6 +3980,7 @@ impl LifecycleManager {
                 }
             }
             self.settle_departed_worker(s);
+            self.stop_front_door(s);
             if let Err(error) = self.stop_resident_services(s) {
                 Self::set_observed(
                     s,
@@ -3848,6 +4020,7 @@ impl LifecycleManager {
             }
             Self::remember_worker(s, &status, "");
             let execution_ready = self.recover_execution_service(s);
+            let front_door_error = self.reconcile_front_door(s);
             let probe = self.http_probe(s, pid);
             if probe.truthy("liveness") && probe.truthy("ready") {
                 let unready_since = s.state.f64_of("unreadySince");
@@ -3860,6 +4033,11 @@ impl LifecycleManager {
                     );
                 }
                 if !execution_ready {
+                    self.save_logged(s);
+                    return;
+                }
+                if !front_door_error.is_empty() {
+                    Self::set_observed(s, "degraded", &front_door_error);
                     self.save_logged(s);
                     return;
                 }
@@ -4140,22 +4318,19 @@ impl LifecycleManager {
         let _ = reflog;
         self.precertifying.store(true, Ordering::SeqCst);
         let flag = self.precertifying.clone();
-        let bridge = self.bridge.clone();
         let (project, python) = (self.project.clone(), self.python.clone());
         std::thread::Builder::new()
             .name("tofu-engine-precertify".into())
             .spawn(move || {
-                if let Ok(reply) = bridge.call(json!({"operation": "precertify", "project": project.to_string_lossy(), "python": python})) {
-                    let result = reply.obj_of("result");
-                    if result.truthy("started") {
-                        mlog!(
-                            Info,
-                            "background storage engine certification started pid={}: {}; log {}",
-                            value_text(result.get("pid").unwrap_or(&Value::Null)),
-                            value_text(result.get("reason").unwrap_or(&Value::Null)),
-                            value_text(result.get("log").unwrap_or(&Value::Null))
-                        );
-                    }
+                let result = native_engine::start_background_precertify(&project, &python);
+                if result.truthy("started") {
+                    mlog!(
+                        Info,
+                        "background storage engine certification started pid={}: {}; log {}",
+                        value_text(result.get("pid").unwrap_or(&Value::Null)),
+                        value_text(result.get("reason").unwrap_or(&Value::Null)),
+                        value_text(result.get("log").unwrap_or(&Value::Null))
+                    );
                 }
                 flag.store(false, Ordering::SeqCst);
             })
@@ -4164,12 +4339,40 @@ impl LifecycleManager {
 
     /// One monitor thread per project; it reconciles every interval.
     pub fn monitor_loop(self: Arc<Self>) {
+        struct RunningGuard<'a>(&'a LifecycleManager);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = &self.0.monitor_sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.1 = false;
+                cv.notify_all();
+            }
+        }
+        {
+            let (lock, _) = &self.monitor_sync;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0 {
+                return;
+            }
+            state.1 = true;
+        }
+        let _guard = RunningGuard(&self);
         {
             let mut s = self.lock();
             self.maintain_process_logs(&mut s, true);
         }
+        let interval = Duration::from_secs_f64(self.monitor_interval);
         while !self.closed.load(Ordering::SeqCst) {
-            sleep(self.monitor_interval);
+            {
+                let (lock, cv) = &self.monitor_sync;
+                let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (state, _) = cv
+                    .wait_timeout_while(state, interval, |st| !st.0)
+                    .unwrap_or_else(|e| e.into_inner());
+                if state.0 {
+                    break;
+                }
+            }
             if self.closed.load(Ordering::SeqCst) {
                 break;
             }
@@ -4219,6 +4422,24 @@ impl LifecycleManager {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let (lock, cv) = &self.monitor_sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        cv.notify_all();
+        let timeout = Duration::from_secs_f64((self.monitor_interval + 1.0).max(1.0));
+        let deadline = Instant::now() + timeout;
+        while state.1 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, result) = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if result.timed_out() {
+                break;
+            }
+        }
     }
 
     /// Writer descriptors of this manager's hosts that must survive `/reload`.
@@ -4236,6 +4457,12 @@ impl LifecycleManager {
     pub fn worker_running(&self) -> bool {
         let s = self.lock();
         self.lock_status(&s).truthy("running")
+    }
+
+    /// Whether an optional front-door child is alive (used by ownership loss retirement).
+    pub fn front_door_running(&self) -> bool {
+        let mut s = self.lock();
+        s.front_door.as_mut().is_some_and(FrontDoorChild::is_alive)
     }
 
     /// Exposed for tests.

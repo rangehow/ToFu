@@ -214,6 +214,7 @@ impl EmbeddedRuntime {
 
         let authority_uuid = authority.authority_uuid();
         let foreground_admissions = authority.foreground_admissions();
+        let authority_admission = authority.authority_admission();
         let canonical_json_cache = Some(authority.canonical_json_cache_observer());
         let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
         authority.configure_blob_codecs(config.resource_budget.snapshot)?;
@@ -368,6 +369,17 @@ impl EmbeddedRuntime {
             .map_err(|_| io_other("embedded authority poisoned"))?
             .worker_control
             .clone();
+        let published_search = search_projection
+            .as_ref()
+            .map(|projection| {
+                let guard = projection
+                    .lock()
+                    .map_err(|_| io_other("search projection mutex poisoned"))?;
+                let view = guard.published_view();
+                view.configure_cache_capacity(published_queries.query_cache_capacity());
+                Ok::<_, io::Error>(view)
+            })
+            .transpose()?;
         Ok(Self {
             database,
             search_projection,
@@ -386,8 +398,9 @@ impl EmbeddedRuntime {
             dispatch_bindings: crate::server::StorageV2Bindings {
                 checkpoint_control: None,
                 worker_control: Some((worker_control, config.scope)),
-                authority_admission: Arc::default(),
+                authority_admission,
                 published_queries: Some(published_queries),
+                published_search,
                 authority_gc_budget: AuthorityGarbageCollectionBudget::from_resource_budget(
                     config.resource_budget,
                 ),
@@ -482,14 +495,31 @@ impl EmbeddedRuntime {
             return None;
         }
         let started = crate::request_profile::enabled().then(std::time::Instant::now);
-        let view = self.dispatch_bindings.published_queries.as_ref()?;
-        let cached = view.try_cached(crate::query_result_cache::Lookup {
+        let lookup = crate::query_result_cache::Lookup {
             owner_id: self.scope.owner_id,
             tenant_id: self.scope.tenant_id,
             schema_id: STORAGE_SCHEMA_VERSION,
             operation,
             payload,
-        })?;
+        };
+        let cached = if operation == "conversation.search" {
+            if self
+                .search_projection
+                .as_ref()
+                .is_none_or(|projection| projection.is_poisoned())
+            {
+                return None;
+            }
+            self.dispatch_bindings
+                .published_search
+                .as_ref()?
+                .try_cached(lookup)?
+        } else {
+            self.dispatch_bindings
+                .published_queries
+                .as_ref()?
+                .try_cached(lookup)?
+        };
         // Empty/cold keys pay only the optional cache lookup. Health is still
         // mandatory before admission and before any cached bytes can escape.
         if self.database.is_poisoned()
@@ -499,8 +529,138 @@ impl EmbeddedRuntime {
         {
             return None;
         }
-        // Correlation is not exposed by the C ABI JSON envelope. This local
-        // nonzero ID still passes the identical protocol admission validator.
+        self.session.admit_borrowed_query(
+            self.scope.owner_id,
+            self.scope.tenant_id,
+            STORAGE_SCHEMA_VERSION,
+            operation,
+            payload.len(),
+            deadline_unix_ms,
+            now_unix_ms(),
+        )?;
+        crate::fsync_stats::note_foreground_request();
+        let _queue = crate::request_profile::QueueContext::completed_inline();
+        let mut profile = started
+            .and_then(|start| crate::request_profile::RequestGuard::start_at(operation, start));
+        let encoded = encode_ok_envelope(cached.payload_bytes());
+        if let Some(profile) = profile.as_mut() {
+            profile.finish("ok");
+        }
+        drop(profile);
+        Some(Ok(encoded))
+    }
+
+    /// Non-blocking, zero-pin, cache-only inline execution for hot read-only
+    /// queries. Every lock on this path is `try_lock`/`try_read` and any cold
+    /// page, external blob, contention, or non-ok result hands `(operation,
+    /// payload)` back intact to fall through to the watchdog worker thread.
+    pub(crate) fn try_inline_query_json(
+        &self,
+        operation: String,
+        payload: Vec<u8>,
+        deadline_unix_ms: u64,
+        transport_is_healthy: impl FnOnce() -> bool,
+    ) -> Result<io::Result<Vec<u8>>, (String, Vec<u8>)> {
+        let eligible = matches!(
+            operation.as_str(),
+            "record.get"
+                | "record.list"
+                | "conversation.get"
+                | "conversation.list"
+                | "conversation.count"
+                | "conversation.search"
+                | "turn.get"
+                | "turn.list"
+                | "turn.sync.snapshot"
+        );
+        if !eligible || payload.len() > crate::protocol::MAX_PAYLOAD_BYTES {
+            return Err((operation, payload));
+        }
+        if operation == "conversation.search" {
+            let Some(published_search) = self.dispatch_bindings.published_search.as_ref() else {
+                return Err((operation, payload));
+            };
+            let Some(tenant_id) = self.scope.tenant_id else {
+                return Err((operation, payload));
+            };
+            if self.database.is_poisoned()
+                || self
+                    .search_projection
+                    .as_ref()
+                    .is_none_or(|projection| projection.is_poisoned())
+                || self.closed.try_lock().ok().is_none_or(|closed| *closed)
+                || self.dispatch_bindings.wal_barrier.is_none()
+                || !transport_is_healthy()
+            {
+                return Err((operation, payload));
+            }
+            let now_ms = now_unix_ms();
+            let started = crate::request_profile::enabled().then(std::time::Instant::now);
+            let request = Request {
+                correlation_id: [1; 16],
+                deadline_unix_ms,
+                owner_id: self.scope.owner_id,
+                tenant_id: self.scope.tenant_id,
+                command_id: None,
+                schema_id: STORAGE_SCHEMA_VERSION,
+                operation,
+                payload,
+            };
+            let Some((admitted_op, remaining_millis)) = self.session.admit_borrowed_query(
+                self.scope.owner_id,
+                self.scope.tenant_id,
+                STORAGE_SCHEMA_VERSION,
+                &request.operation,
+                request.payload.len(),
+                deadline_unix_ms,
+                now_ms,
+            ) else {
+                return Err((request.operation, request.payload));
+            };
+            let executed = published_search.try_with_cache_only(
+                tenant_id,
+                self.scope.owner_id,
+                |snapshot, replica, pending| {
+                    let admitted = crate::semantic::AdmittedRequest {
+                        request: &request,
+                        operation: admitted_op,
+                        remaining_millis,
+                    };
+                    let payload_bytes =
+                        crate::semantic_executor::execute_search_admitted_on_database(
+                            &replica, true, pending, admitted, now_ms,
+                        )
+                        .ok()?;
+                    published_search.remember(&request, snapshot, &payload_bytes, pending);
+                    Some(encode_ok_envelope(&payload_bytes))
+                },
+            );
+            let Some(encoded) = executed else {
+                return Err((request.operation, request.payload));
+            };
+            crate::fsync_stats::note_foreground_request();
+            let _queue = crate::request_profile::QueueContext::completed_inline();
+            let mut profile = started.and_then(|start| {
+                crate::request_profile::RequestGuard::start_at(&request.operation, start)
+            });
+            if let Some(profile) = profile.as_mut() {
+                profile.finish("ok");
+            }
+            drop(profile);
+            return Ok(Ok(encoded));
+        }
+        let Some(view) = self.dispatch_bindings.published_queries.as_ref() else {
+            return Err((operation, payload));
+        };
+        if self.database.is_poisoned()
+            || self.closed.try_lock().ok().is_none_or(|closed| *closed)
+            || self.dispatch_bindings.wal_barrier.is_none()
+            || !transport_is_healthy()
+        {
+            return Err((operation, payload));
+        }
+        let now_ms = now_unix_ms();
+        let started = crate::request_profile::enabled().then(std::time::Instant::now);
         let request = Request {
             correlation_id: [1; 16],
             deadline_unix_ms,
@@ -508,28 +668,52 @@ impl EmbeddedRuntime {
             tenant_id: self.scope.tenant_id,
             command_id: None,
             schema_id: STORAGE_SCHEMA_VERSION,
-            operation: operation.to_owned(),
-            payload: payload.to_vec(),
+            operation,
+            payload,
         };
-        let admitted = self.session.admit(&request, now_unix_ms()).ok()?;
-        if admitted.operation.kind
-            != crate::generated_storage_operations::StorageOperationKind::Query
-        {
-            return None;
-        }
+        let Some((admitted_op, remaining_millis)) = self.session.admit_borrowed_query(
+            self.scope.owner_id,
+            self.scope.tenant_id,
+            STORAGE_SCHEMA_VERSION,
+            &request.operation,
+            request.payload.len(),
+            deadline_unix_ms,
+            now_ms,
+        ) else {
+            return Err((request.operation, request.payload));
+        };
+        let executed = view.try_with_cache_only(|snapshot, mut replica| {
+            let admitted = crate::semantic::AdmittedRequest {
+                request: &request,
+                operation: admitted_op,
+                remaining_millis,
+            };
+            let response = self.session.dispatch_admitted(
+                &mut replica,
+                admitted,
+                now_ms,
+                crate::authority_gc::AuthorityGarbageCollectionBudget::conservative(),
+            );
+            if response.status != 0 {
+                return None;
+            }
+            view.remember(&request, snapshot, &response);
+            Some(response)
+        });
+        let Some(response) = executed else {
+            return Err((request.operation, request.payload));
+        };
         crate::fsync_stats::note_foreground_request();
         let _queue = crate::request_profile::QueueContext::completed_inline();
-        let mut profile = started
-            .and_then(|start| crate::request_profile::RequestGuard::start_at(operation, start));
-        let response = crate::server::response::DispatchedResponse::successful(
-            &request,
-            cached.into_response(),
-        );
+        let mut profile = started.and_then(|start| {
+            crate::request_profile::RequestGuard::start_at(&request.operation, start)
+        });
+        let encoded = dispatched_response_to_encoded_json(&response);
         if let Some(profile) = profile.as_mut() {
             profile.finish("ok");
         }
         drop(profile);
-        Some(dispatched_response_to_encoded_json(&response))
+        Ok(encoded)
     }
 
     pub(crate) fn execute_encoded_json_with_alive(
@@ -714,6 +898,29 @@ impl EmbeddedRuntime {
             .checkpoint_calls
             .write()
             .map_err(|_| io_other("embedded checkpoint lifecycle poisoned"))?;
+        // Signal every background driver to stop in parallel first so they all
+        // wake and exit concurrently before we collect their join results.
+        if let Some(driver) = self.maintenance.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.background_packer.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.online_gc_driver.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.search_gc_driver.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.online_backup_driver.as_ref() {
+            driver.signal_stop();
+        }
+        self.authority_watch.signal_stop();
+        if let Some(driver) = self.archive_seal_driver.as_ref() {
+            driver.signal_stop();
+        }
+        self.adoption_driver.signal_stop();
+        self.rotation_driver.signal_stop();
         let maintenance_result =
             embedded_stop_phase(crate::fsync_stats::STAGE_EMBEDDED_STOP_MAINTENANCE, || {
                 self.maintenance
@@ -1082,12 +1289,31 @@ fn response_to_encoded_json(response: &Response) -> io::Result<Vec<u8>> {
     encode_response_envelope(response, payload)
 }
 
+const OK_ENVELOPE_PREFIX: &[u8] = br#"{"error_code":null,"error_message":null,"payload":"#;
+const OK_ENVELOPE_SUFFIX: &[u8] = br#","retryable":false,"status":0}"#;
+
+fn encode_ok_envelope(payload: &[u8]) -> Vec<u8> {
+    let mut encoded =
+        Vec::with_capacity(OK_ENVELOPE_PREFIX.len() + payload.len() + OK_ENVELOPE_SUFFIX.len());
+    encoded.extend_from_slice(OK_ENVELOPE_PREFIX);
+    encoded.extend_from_slice(payload);
+    encoded.extend_from_slice(OK_ENVELOPE_SUFFIX);
+    encoded
+}
+
 // Raw payload insertion has exactly two callers: immutable canonical evidence,
 // or the original complete PayloadShape/numeric compatibility validation.
 fn encode_response_envelope(response: &Response, payload: &[u8]) -> io::Result<Vec<u8>> {
     let _envelope = crate::fsync_stats::StageTimer::diagnostic(
         crate::fsync_stats::STAGE_EMBEDDED_ENVELOPE_BUILD,
     );
+    if response.status == 0
+        && response.error_code.is_none()
+        && response.error_message.is_none()
+        && !response.retryable
+    {
+        return Ok(encode_ok_envelope(payload));
+    }
     #[derive(serde::Serialize)]
     struct Header<'a> {
         error_code: &'a Option<String>,
@@ -1368,6 +1594,24 @@ mod tests {
             )
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn ungraceful_close_wakes_background_drivers_without_poll_sleep_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("authority");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
+        let mut secret = *b"embedded-transport-test-secret-0001";
+        let runtime =
+            EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
+        let started = std::time::Instant::now();
+        runtime.close_ungraceful().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "ungraceful close stalled for {:?} waiting on idle driver polls",
+            started.elapsed()
+        );
     }
 }
 

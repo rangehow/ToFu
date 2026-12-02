@@ -81,7 +81,9 @@ function _mcpReadPorts() {
     tools: function(server, options) { return Api.mcp.toolsListForServer(server, options); },
     loading: function() {
       var grid = document.getElementById('mcpCatalogGrid');
-      if (grid) grid.innerHTML = '<p class="stg-loading">' + escapeHtml(t('mcp.loading')) + '</p>';
+      if (grid && !_mcpCatalog.length) {
+        grid.innerHTML = '<p class="stg-loading">' + escapeHtml(t('mcp.loading')) + '</p>';
+      }
     },
     catalogSummary: function(data) {
       if (data.mcp_tool_summary && typeof runtimeScope.applyMcpToolSummary === 'function') {
@@ -349,7 +351,10 @@ function _renderMcpCatalog() {
     var toolsOpen = connected && !pending && !!_mcpToolsOpen[e.id];
     if (toolsOpen) stateClass += ' tools-open';
     html += '<div class="mcp-app-card' + stateClass + '">';
-    html += '<div class="mcp-app-icon">' + (e.icon || Icon('plug', 26)) + '</div>';
+    var iconHtml = e.icon
+      ? String(e.icon).replace(/<img\s/gi, '<img loading="lazy" decoding="async" ')
+      : Icon('plug', 26);
+    html += '<div class="mcp-app-icon">' + iconHtml + '</div>';
     html += '<div class="mcp-app-name"><span class="mcp-app-name-text">' + escapeHtml(e.name) + '</span>';
     if (pending) {
       html += '<span class="mcp-app-status pending">' + escapeHtml(

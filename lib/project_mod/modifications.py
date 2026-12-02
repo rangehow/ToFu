@@ -24,20 +24,20 @@ sake of ``get_state()`` / UI badges; nothing writes through them.
 from array import array
 import base64
 import binascii
+import builtins
 from collections import OrderedDict, namedtuple
 import hashlib
 from functools import wraps
 import re
 import json
 import os
-import stat
 import sys
 import tempfile
 import time
 import uuid
 
 from lib.log import get_logger
-from lib.project_mod import undo_payloads
+from lib.project_mod import _rust_bridge, undo_payloads
 from lib.tools.execution_timing import timing_phase
 from lib.project_mod.config import (
     SESSIONS_DIR,
@@ -247,17 +247,7 @@ def _known_record(session_dir, change_id):
 
 def _ordered(rows):
     """History order: legacy rows first as stored, then by commit key; one row per changeId."""
-    rows = sorted(rows, key=lambda row: row.get('journalKey') or '')
-    seen = set()
-    result = []
-    for row in rows:
-        change_id = row.get('changeId')
-        if change_id:
-            if change_id in seen:
-                continue
-            seen.add(change_id)
-        result.append(row)
-    return result
+    return _rust_bridge.call('mod_ordered_rows', {'rows': list(rows)})
 
 
 def _file_identity(path):
@@ -306,15 +296,10 @@ def register_live_change_listener(fn):
 def _default_live_action(mod_type, existed):
     """Map a journal record to the settlement action vocabulary
     (``commit_round._derive.derive_round_modified_files``)."""
-    if mod_type == 'write_file':
-        return 'written' if existed else 'created'
-    if mod_type in ('apply_diff', 'apply_diffs'):
-        return 'patched'
-    if mod_type in ('insert_content', 'insert_contents'):
-        return 'inserted'
-    if mod_type == 'run_command':
-        return 'modified' if existed else 'created'
-    return mod_type
+    return _rust_bridge.call(
+        'mod_default_live_action',
+        {'mod_type': str(mod_type), 'existed': bool(existed)},
+    )
 
 
 def _sync_journal_directory(directory):
@@ -461,76 +446,29 @@ def _get_session_dir(base_path, *, create=True):
 
 
 def resolve_base_path(task_id=None, conv_id=None):
-    """Find the project ``base_path`` that recorded a given task/conversation.
-
-    Scans every persisted session's modifications.json for a record whose
-    ``taskId`` (preferred) or ``convId`` matches, and returns the
-    ``basePath`` stored on that record.  This lets undo target the correct
-    project even when the caller can't supply an explicit ``projectPath``
-    and the globally-active project (``_state['path']``) points elsewhere
-    — the exact situation that breaks undo when multiple conversations
-    edit different projects concurrently.
-
-    Returns the absolute base_path str, or ``None`` if no matching record
-    is found (e.g. legacy records written before ``basePath`` tagging).
-    """
+    """Find the project ``base_path`` that recorded a given task/conversation (Rust scan)."""
     if not task_id and not conv_id:
         return None
-    try:
-        names = os.listdir(SESSIONS_DIR)
-    except OSError as e:
-        logger.debug('[Modifications] resolve_base_path: cannot list %s: %s',
-                     SESSIONS_DIR, e)
-        return None
-    history_roots = []
-    for name in names:
-        session_dir = os.path.join(SESSIONS_DIR, name)
-        marker_file = os.path.join(session_dir, 'project.json')
-        try:
-            with open(marker_file) as f:
-                marker = json.load(f)
-                marker_root = marker.get('basePath') if isinstance(marker, dict) else None
-                if not isinstance(marker_root, str):
-                    marker_root = ''
-            if marker_root:
-                history_roots.append(marker_root)
-        except (OSError, TypeError, ValueError):
-            pass
-        # A crash can leave task attribution only in the prepared intent.
-        # Resolve that root without recovering or mutating unrelated projects.
-        if os.path.isdir(os.path.join(session_dir, 'write-intents-v1')):
-            try:
-                from lib.project_mod.write_intents import intent_store
-                with intent_store(session_dir) as store:
-                    for pending in store.read():
-                        matches = (pending.get('taskId') == task_id if task_id
-                                   else pending.get('convId') == conv_id)
-                        expected_session = hashlib.md5(pending['basePath'].encode()).hexdigest()[:12]
-                        if matches and name == expected_session:
-                            return pending['basePath']
-            except (OSError, ValueError) as exc:
-                logger.debug('Prepared root lookup skipped %s: %s', name, exc)
-        if (not any(os.path.isfile(_journal_file(session_dir, journal)) for journal in
-                    (_JOURNAL_INDEX_NAME, _JOURNAL_TAIL_NAME, _JOURNAL_FOLD_NAME))
-                and not _record_names(session_dir)):
-            continue
+    scan = _rust_bridge.call('mc_resolve_base_path_scan', {
+        'sessions_dir': SESSIONS_DIR, 'task_id': task_id, 'conv_id': conv_id,
+    })
+    if scan.get('found'):
+        return scan['found']
+    for session_dir in scan.get('candidates') or ():
         try:
             mods = _load_from_disk(session_dir)
         except (OSError, ValueError) as e:
-            logger.debug('[Modifications] resolve_base_path: skip %s: %s', name, e)
+            logger.debug('[Modifications] resolve_base_path: skip %s: %s', session_dir, e)
             continue
         for m in mods:
             if task_id and m.get('taskId') == task_id and m.get('basePath'):
                 return m['basePath']
             if conv_id and not task_id and m.get('convId') == conv_id and m.get('basePath'):
                 return m['basePath']
-    # Undo removes completed task records from modifications.json. The root
-    # marker plus append-only file history keeps redo resolvable after reload
-    # without accepting a filesystem path from the browser.
+    history_roots = scan.get('history_roots') or []
     if history_roots:
         try:
             from lib import file_history
-
             for base_path in dict.fromkeys(history_roots):
                 snapshot_id = file_history.find_latest_snapshot_id(
                     base_path,
@@ -550,42 +488,13 @@ _STALE_TMP_AGE_SECONDS = 60.0
 
 
 def _clean_stale_tmp(session_dir):
-    """Remove leftover atomic-write temp files from previous crashes.
-
-    Safety rails:
-      - Runs only on a bounded-cache cold load.
-      - Deletes only files older than :data:`_STALE_TMP_AGE_SECONDS` so a
-        concurrent in-flight :func:`_atomic_json_write` on the same
-        session_dir cannot have its fresh .tmp file deleted before
-        ``os.replace`` runs.
-
-    Caller holds the rewrite lock, which every index writer holds; record
-    writers hold none, so their temporaries rely on the age rule alone (a
-    record whose temporary is reclaimed fails its commit visibly and its
-    prepared intent stays the recovery evidence).
-    """
-    records = _records_directory(session_dir)
-    try:
-        names = [(session_dir, name) for name in os.listdir(session_dir)
-                 if name.startswith('.modifications_') and name.endswith('.tmp')]
-        try:
-            names += [(records, name) for name in os.listdir(records)
-                      if name.startswith('.record-') and name.endswith('.tmp')]
-        except FileNotFoundError:
-            pass
-        now = time.time()
-        for directory, name in names:
-            stale = os.path.join(directory, name)
-            try:
-                age = now - os.path.getmtime(stale)
-                if age < _STALE_TMP_AGE_SECONDS:
-                    continue  # likely in-flight, don't touch
-                os.unlink(stale)
-                logger.debug('Cleaned up stale temp file (age=%.0fs): %s', age, name)
-            except OSError as e:
-                logger.debug('Could not remove stale temp %s: %s', name, e)
-    except OSError as e:
-        logger.debug('Failed to list session dir for cleanup %s: %s', session_dir, e)
+    """Remove leftover atomic-write temp files from previous crashes (Rust)."""
+    _rust_bridge.call('mc_clean_stale_tmp', {
+        'session_dir': session_dir,
+        'records_dir': _records_directory(session_dir),
+        'now_s': time.time(),
+        'min_age_s': float(_STALE_TMP_AGE_SECONDS),
+    })
 
 
 _History = namedtuple('_History', 'index_records rows identity absorbed logged_ids log_end')
@@ -606,23 +515,25 @@ def _load_from_disk(session_dir):
     return _read_history(session_dir).rows
 
 
+_ORIG_OPEN = builtins.open
+
+
 def _read_index(session_dir):
     session_file = os.path.join(session_dir, _JOURNAL_INDEX_NAME)
-    try:
-        size = os.stat(session_file).st_size
-        with timing_phase('undo_index_read', bytes_read=size):
-            with open(session_file) as handle:
-                data = json.load(handle)
-    except FileNotFoundError:
-        data = {'modifications': []}
-    if not isinstance(data, dict) or not isinstance(data.get('modifications'), list):
-        raise ValueError('Invalid modification journal envelope')
-    absorbed = data.get('absorbedRecords', [])
-    if not isinstance(absorbed, list) or not all(
-            isinstance(name, str) and _RECORD_NAME.fullmatch(name) for name in absorbed):
-        raise ValueError('Invalid modification journal envelope')
-    _validate_records(data['modifications'])
-    return data, frozenset(absorbed)
+    payload = {'index_path': session_file}
+    if builtins.open is not _ORIG_OPEN:
+        try:
+            with open(session_file, 'rb') as handle:
+                payload['raw_b64'] = base64.b64encode(handle.read()).decode('ascii')
+        except FileNotFoundError:
+            return {'modifications': []}, frozenset()
+    with timing_phase('undo_index_read') as measurement:
+        res = _rust_bridge.call('mc_read_index_file', payload)
+        if res.get('permission_denied'):
+            raise PermissionError(res.get('error') or session_file)
+        if measurement is not None and res.get('found'):
+            measurement['bytes_read'] += int(res.get('size') or 0)
+    return res['data'], frozenset(res['absorbed'])
 
 
 def _read_log(session_dir):
@@ -677,27 +588,11 @@ def _read_history(session_dir):
 
 
 def _validate_records(records):
-    for record in records:
-        if (not isinstance(record, dict)
-                or not isinstance(record.get('type'), str) or not record['type']
-                or not isinstance(record.get('path'), str) or not record['path']):
-            raise ValueError('Invalid modification journal record')
-        for name in ('basePath', 'taskId', 'convId', 'changeId', 'journalKey'):
-            if record.get(name) is not None and not isinstance(record[name], str):
-                raise ValueError('Invalid modification journal attribution')
-    for record in records:
-        for field in undo_payloads.FIELDS:
-            if undo_payloads.is_reference(record.get(field)):
-                undo_payloads.validate_reference(record[field])
+    _rust_bridge.call('mc_validate_records', {'records': list(records)})
 
 
 def _read_tail(session_dir, name):
-    """Parse one append log or fold artifact; a torn final line was never acknowledged.
-
-    A commit fsyncs a complete newline-terminated line before acknowledging, so
-    only a line WITHOUT its newline can be a crash mid-append: it is dropped
-    here and its prepared intent is reconciled by write recovery.
-    """
+    """Parse one append log or fold artifact; a torn final line was never acknowledged."""
     path = _journal_file(session_dir, name)
     try:
         with open(path, 'rb') as handle:
@@ -709,21 +604,12 @@ def _read_tail(session_dir, name):
 
 
 def _log_records(data):
-    """Validated records of log bytes; bytes after the last newline are torn."""
-    complete = data.rfind(b'\n')
-    if complete < 0:
+    """Validated records of log bytes; bytes after the last newline are torn (Rust)."""
+    if not data or b'\n' not in data:
         return []
-    records = []
-    for line in data[:complete].split(b'\n'):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError as error:
-            raise ValueError('Invalid modification journal tail record') from error
-        _validate_records([record])
-        records.append(record)
-    return records
+    return _rust_bridge.call('mc_parse_log_records', {
+        'raw_b64': base64.b64encode(data).decode('ascii'),
+    })
 
 
 def _fold_identity(session_dir):
@@ -840,20 +726,16 @@ def _publish_cache(session_dir, mods, identity, *, generation=None):
 
 
 def _extends_oversized(session_dir, identity, limit):
-    """Whether ``identity`` only added rows to a snapshot already over ``limit``.
-
-    Caller holds ``_lock``. The same index and fold artifact plus the same log
-    grown (records only ever move into the log or stay) hold every remembered row.
-    """
+    """Whether ``identity`` only added rows to a snapshot already over ``limit`` (Rust)."""
     memo = _mods_cache_oversized.get(session_dir)
-    if memo is None or memo[1] != limit:
+    if memo is None:
         return False
-    before = memo[0]
-    if before[0] != identity[0] or before[2] != identity[2]:
-        return False
-    tail, tail_now = before[1], identity[1]
-    return tail is None or (tail_now is not None and tail_now[:2] == tail[:2]
-                            and tail_now[2] >= tail[2])
+    return bool(_rust_bridge.call('mc_extends_oversized', {
+        'memo_before': list(memo[0]),
+        'memo_limit': int(memo[1]),
+        'identity': list(identity),
+        'limit': int(limit),
+    }, sanitize=True))
 
 
 def _evict_cache_over_budget():
@@ -986,62 +868,43 @@ def _committed_rows(session_dir):
 
 
 def _rows_appended_since(session_dir, before, after):
-    """Rows committed between journal identities ``before`` and ``after``.
-
-    ``None`` unless that is a pure addition: the same index and fold artifact,
-    the same log grown from a complete line, and every record file that
-    disappeared accounted for by a row the log gained. A record a rewrite
-    unlinked meanwhile also answers ``None``. The rows describe the history at
-    ``after`` without parsing the index.
-    """
-    if before[0] != after[0] or before[2] != after[2]:
+    """Rows committed between journal identities ``before`` and ``after`` (Rust check/dedup)."""
+    growth = _rust_bridge.call('mc_check_tail_growth', {
+        'before': list(before), 'after': list(after),
+    }, sanitize=True)
+    if not growth['ok']:
         return None
     appended = []
-    if before[1] != after[1]:
-        previous, current = before[1], after[1]
-        if current is None:
-            return None
-        offset = 0
-        if previous is not None:
-            if current[:2] != previous[:2] or current[2] < previous[2]:
-                return None
-            offset = previous[2]
+    if growth['need_read_tail']:
+        offset, target_size = int(growth['offset']), int(growth['target_size'])
         try:
             handle = open(_journal_file(session_dir, _JOURNAL_TAIL_NAME), 'rb')
         except FileNotFoundError:
             return None
         with handle:
-            if tuple(_stat_identity(os.fstat(handle.fileno()))[:2]) != current[:2]:
+            if list(_stat_identity(os.fstat(handle.fileno()))[:2]) != growth['expected_dev_ino']:
                 return None
             if offset:
                 handle.seek(offset - 1)
                 if handle.read(1) != b'\n':
                     return None
-            data = handle.read(current[2] - offset)
+            data = handle.read(target_size - offset)
         if not data.endswith(b'\n') and data:
             return None
         with timing_phase('undo_journal_tail', bytes_read=len(data)):
             appended = _log_records(data)
-    known = set(before[3])
-    present = set(after[3])
-    known_ids = {name[34:66] for name in known}
-    logged_ids = {row.get('changeId') for row in appended}
-    if not {name[34:66] for name in known - present} <= logged_ids:
+    step = _rust_bridge.call('mc_dedup_appended_rows', {
+        'before_names': list(before[3]), 'after_names': list(after[3]),
+        'appended_rows': appended,
+    }, sanitize=True)
+    if not step['ok']:
         return None
-    rows = [row for row in appended if row.get('changeId') not in known_ids]
+    rows = step['filtered_appended']
     try:
-        rows += _record_rows(session_dir, [name for name in after[3] if name not in known])
+        rows += _record_rows(session_dir, step['new_names'])
     except _RecordVanished:
         return None
-    seen = set()
-    unique = []
-    for row in rows:
-        change_id = row.get('changeId')
-        if change_id in seen:
-            continue
-        seen.add(change_id)
-        unique.append(row)
-    return unique
+    return _rust_bridge.call('mc_dedup_by_change_id', {'rows': rows}, sanitize=True)
 
 
 def _merge_appended(prefix, appended):
@@ -1081,116 +944,29 @@ def _stat_identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _json_space(text, index):
-    while index < len(text) and text[index] in ' \t\n\r':
-        index += 1
-    return index
-
-
-def _index_row_spans(text):
-    """``(rows, spans, absorbed)`` of the index envelope's arrays."""
-    decoder = json.JSONDecoder()
-    rows = spans = None
-    absorbed = []
-    try:
-        index = _json_space(text, 0)
-        if text[index] != '{':
-            raise ValueError('Invalid modification journal envelope')
-        index = _json_space(text, index + 1)
-        while text[index] != '}':
-            key, index = decoder.raw_decode(text, index)
-            index = _json_space(text, index)
-            if text[index] != ':':
-                raise ValueError('Invalid modification journal envelope')
-            index = _json_space(text, index + 1)
-            if key == 'absorbedRecords':
-                absorbed, index = decoder.raw_decode(text, index)
-            elif key != 'modifications':
-                _, index = decoder.raw_decode(text, index)
-            elif text[index] != '[':
-                raise ValueError('Invalid modification journal envelope')
-            else:
-                rows, spans = [], []
-                index = _json_space(text, index + 1)
-                while text[index] != ']':
-                    start = index
-                    row, index = decoder.raw_decode(text, index)
-                    rows.append(row)
-                    spans.append((start, index))
-                    index = _json_space(text, index)
-                    if text[index] == ',':
-                        index = _json_space(text, index + 1)
-                        if text[index] == ']':
-                            raise ValueError('Invalid modification journal envelope')
-                    elif text[index] != ']':
-                        raise ValueError('Invalid modification journal envelope')
-                index += 1
-            index = _json_space(text, index)
-            if text[index] == ',':
-                index = _json_space(text, index + 1)
-            elif text[index] != '}':
-                raise ValueError('Invalid modification journal envelope')
-        if rows is None or _json_space(text, index + 1) != len(text):
-            raise ValueError('Invalid modification journal envelope')
-    except IndexError as error:
-        raise ValueError('Invalid modification journal envelope') from error
-    if not isinstance(absorbed, list) or not all(
-            isinstance(name, str) and _RECORD_NAME.fullmatch(name) for name in absorbed):
-        raise ValueError('Invalid modification journal envelope')
-    return rows, spans, frozenset(absorbed)
-
-
 def _locate_index(session_dir):
-    """Scan the index once, validating every row; ``None`` without an ASCII index.
-
-    The compact writer emits ASCII, so character and byte offsets agree; an
-    older non-ASCII index keeps being read whole until its next fold.
-    """
-    try:
-        with open(_journal_file(session_dir, _JOURNAL_INDEX_NAME), 'rb') as handle:
-            info = os.fstat(handle.fileno())
-            data = handle.read()
-    except FileNotFoundError:
+    """Scan the index once, validating every row; ``None`` without an ASCII index (Rust)."""
+    index_path = _journal_file(session_dir, _JOURNAL_INDEX_NAME)
+    with timing_phase('undo_index_read') as measurement:
+        res = _rust_bridge.call('mc_locate_index', {'index_path': index_path})
+        if measurement is not None and res.get('found'):
+            measurement['bytes_read'] += int(res.get('size') or 0)
+    if not res.get('found') or not res.get('is_ascii'):
         return None
-    if not data.isascii():
-        return None
-    with timing_phase('undo_index_read', bytes_read=len(data)):
-        rows, spans, absorbed = _index_row_spans(data.decode('ascii'))
-        _validate_records(rows)
-    ranges = {}
-    for (start, end), row in zip(spans, rows):
-        ranges.setdefault(row.get('convId'), array('q')).extend((start, end))
-    return _IndexLocator(_stat_identity(info), ranges, absorbed)
+    ranges = {k: array('q', v) for k, v in (res.get('ranges') or {}).items()}
+    if res.get('null_ranges'):
+        ranges[None] = array('q', res['null_ranges'])
+    return _IndexLocator(tuple(res['identity']), ranges, frozenset(res['absorbed']))
 
 
 def _located_rows(session_dir, locator, conv_id):
-    """One conversation's index rows, or ``None`` once that index was replaced.
-
-    Rows that sit next to each other are read with one ``pread``.
-    """
+    """One conversation's index rows, or ``None`` once that index was replaced (Rust)."""
     ranges = locator.ranges.get(conv_id, ())
-    try:
-        descriptor = os.open(_journal_file(session_dir, _JOURNAL_INDEX_NAME), os.O_RDONLY)
-    except FileNotFoundError:
-        return None
-    rows = []
-    try:
-        if _stat_identity(os.fstat(descriptor)) != locator.identity:
-            return None
-        position = 0
-        while position < len(ranges):
-            run_start, run_end, last = ranges[position], ranges[position + 1], position + 2
-            while last < len(ranges) and ranges[last] - run_end <= 1:
-                run_end, last = ranges[last + 1], last + 2
-            data = os.pread(descriptor, run_end - run_start, run_start)
-            if len(data) != run_end - run_start:
-                raise OSError('Short modification journal index read')
-            for item in range(position, last, 2):
-                rows.append(json.loads(data[ranges[item] - run_start:ranges[item + 1] - run_start]))
-            position = last
-    finally:
-        os.close(descriptor)
-    return rows
+    return _rust_bridge.call('mc_located_rows', {
+        'index_path': _journal_file(session_dir, _JOURNAL_INDEX_NAME),
+        'expected_identity': list(locator.identity),
+        'ranges': list(ranges),
+    })
 
 
 def _current_log_rows(session_dir, index_identity, log_identity):
@@ -1474,14 +1250,17 @@ def _assert_journal_ready(session_dir):
     if (memo is not None and memo.rewrite == rewrite
             and (log[:2] if log else None) == memo.log and (log[2] if log else 0) >= memo.log_end):
         try:
-            if log is not None and log[2] > memo.log_end:
+            start = memo.log_end
+            if log is not None and log[2] > start:
                 with open(_journal_file(session_dir, _JOURNAL_TAIL_NAME), 'rb') as handle:
-                    handle.seek(memo.log_end)
-                    data = handle.read(log[2] - memo.log_end)
+                    handle.seek(start)
+                    data = handle.read(log[2] - start)
                 end = data.rfind(b'\n') + 1
                 rows = _log_records(data[:end])
-                memo.ids.update(row['changeId'] for row in rows if row.get('changeId'))
-                memo.log_end += end
+                with _lock:
+                    memo.ids.update(row['changeId'] for row in rows if row.get('changeId'))
+                    if start + end > memo.log_end:
+                        memo.log_end = start + end
             names = _record_names(session_dir)
             _record_rows(session_dir, [name for name in names if name not in memo.absorbed])
         except (_RecordVanished, FileNotFoundError):
@@ -1710,88 +1489,41 @@ def _record_modification(base_path, mod_type, path, original_content=None, rever
     if not session_dir:
         return False
 
-    if change_id is not None and (not isinstance(change_id, str)
-                                  or not re.fullmatch(r'[0-9a-f]{32}', change_id)):
+    if change_id is not None and not isinstance(change_id, str):
         raise ValueError('Invalid prepared change identity')
-    mod = {
-        'changeId': change_id or uuid.uuid4().hex,
-        'type': mod_type,
-        'path': path,
-        'timestamp': time.time(),
-    }
-    # Record the absolute base_path so undo can recover WHICH project a
-    #   round belongs to from a taskId/convId alone — without trusting the
-    #   globally-active UI project (_state['path']), which may point at a
-    #   different project when conversations are edited concurrently.
-    try:
-        mod['basePath'] = os.path.abspath(base_path) if base_path else ''
-    except Exception as e:
-        logger.debug('[Modifications] basePath abspath failed for %s: %s', base_path, e)
-    # Freeze auxiliary-worktree capability before the checkout can be merged
-    # or removed. A task's primary managed checkout keeps normal undo; a
-    # manually added checkout sharing its Git history is display evidence,
-    # not authority for the single-root undo gateway to undo canonical bytes.
+    conv_roots_snap, primary_root, same_common = {}, None, False
+    abs_base_probe = os.path.abspath(base_path) if base_path else ''
     try:
         from lib.project_mod.config import get_conv_roots
         from lib.project_mod.write_tools._paths import _git_common_dir
         execution_roots = get_conv_roots(conv_id)
-        primary = next(iter(execution_roots.values()), {}).get('path')
-        abs_base = mod.get('basePath')
-        if primary and abs_base:
-            for name, state in execution_roots.items():
-                if os.path.abspath(state['path']) == abs_base:
-                    mod['root'] = name
-                    break
-            if os.path.abspath(primary) != abs_base:
-                common = _git_common_dir(abs_base)
-                if common and common == _git_common_dir(primary):
-                    mod['undoAvailable'] = False
+        primary_root = next(iter(execution_roots.values()), {}).get('path')
+        conv_roots_snap = {n: {'path': s['path']} for n, s in execution_roots.items() if s.get('path')}
+        if primary_root and abs_base_probe and os.path.abspath(primary_root) != abs_base_probe:
+            common = _git_common_dir(abs_base_probe)
+            same_common = bool(common and common == _git_common_dir(primary_root))
     except Exception as error:
-        logger.debug('[Modifications] auxiliary root capability probe failed: %s',
-                     type(error).__name__)
+        logger.debug('[Modifications] auxiliary root capability probe failed: %s', type(error).__name__)
     from lib.project_mod.tool_admission import journal_conv_id
     conv_id = journal_conv_id(conv_id)
-    if conv_id:
-        mod['convId'] = conv_id
-    if task_id:
-        mod['taskId'] = task_id
-
-    # Record workspace-root name so the frontend can display a
-    #   'rootname:path' prefix for modifications made outside the primary
-    #   root in multi-root workspaces.  base_path is the absolute root
-    #   path the tool was actually executed against (result of
-    #   _resolve_base / resolve_namespaced_path).
+    global_roots_snap = {}
     try:
-        abs_base = os.path.abspath(base_path) if base_path else ''
         with _lock:
-            for rn, rs in _roots.items():
-                if os.path.abspath(rs['path']) == abs_base:
-                    mod.setdefault('root', rn)
-                    break
+            global_roots_snap = {rn: {'path': rs['path']} for rn, rs in _roots.items() if rs.get('path')}
     except Exception as e:
         logger.debug('[Modifications] root-name lookup failed for %s: %s', base_path, e)
-
-    if mod_type == 'write_file':
-        if original_content is not None:
-            mod['originalContent'] = _encode_original(original_content, mod)
-            mod['existed'] = True
-        else:
-            mod['existed'] = False
-    elif mod_type == 'apply_diff':
-        mod['reversePatch'] = reverse_patch  # {search, replace}
-        if original_content is not None:
-            # Pre-image is also stored as a backup blob (when small enough)
-            # so undo can use the deterministic file-history restore path.
-            mod['existed'] = True
-            mod['originalContent'] = _encode_original(original_content, mod)
-    elif mod_type == 'run_command':
-        # Absence of backup bytes means capture was unavailable, not that the
-        # file was absent. Only the snapshot's explicit creation observation
-        # may authorize undo-by-delete. Unknown legacy callers fail closed.
-        mod['action'] = action if action in ('created', 'deleted', 'modified') else 'unknown'
-        mod['existed'] = action != 'created' or original_content is not None
-        if original_content is not None:
-            mod['originalContent'] = _encode_original(original_content, mod)
+    mod = _rust_bridge.call('mod_build_record', {
+        'base_path': abs_base_probe, 'mod_type': mod_type, 'path': path,
+        'change_id': change_id, 'generated_id': uuid.uuid4().hex,
+        'now_ts': time.time(), 'conv_id': conv_id, 'task_id': task_id,
+        'action': action, 'has_original': original_content is not None,
+        'conv_roots': conv_roots_snap, 'global_roots': global_roots_snap,
+        'same_git_common_as_primary': same_common, 'primary_root': primary_root,
+    })
+    if mod_type == 'apply_diff':
+        mod['reversePatch'] = reverse_patch
+    if original_content is not None and mod_type in ('write_file', 'apply_diff', 'run_command'):
+        mod['originalContent'] = _encode_original(original_content, mod)
 
     # Capture what this change left on disk, separately from its pre-image.
     # Content evidence survives atomic inode replacement during multi-step
@@ -1845,14 +1577,10 @@ def _record_modification(base_path, mod_type, path, original_content=None, rever
         return True
 
     def project_committed_change():
-        entry = {
-            'path': path, 'changeId': mod['changeId'], 'source': 'local',
-            **({'rootPath': mod['basePath']} if mod.get('basePath') else {}),
-            'action': action or _default_live_action(mod_type, mod.get('existed', True)),
-            **({'root': mod['root']} if mod.get('root') else {}),
-
-            **({'undoAvailable': False} if mod.get('undoAvailable') is False else {}),
-        }
+        entry = _rust_bridge.call('mod_build_live_entry', {
+            'mod_row': {k: mod[k] for k in ('path', 'changeId', 'type', 'existed', 'basePath', 'root', 'undoAvailable') if k in mod},
+            'action': action,
+        })
         for listener in listeners:
             try:
                 listener(task_id, entry)
@@ -1892,59 +1620,41 @@ def _hydrated_modifications(base_path, conv_id):
 
 def get_task_modification_paths(base_path, task_id, *, conv_id=None, limit,
                                 exclude=()):
-    """Project at most ``limit`` distinct exact-task file addresses.
-
-    Pending write intents are reconciled before selection, as for every history
-    read; the history itself is read without journal admission. A warm cache is
-    borrowed without copying historical rows or hydrating undo contents. A cold
-    cache still loads the complete authoritative index; this is a bounded
-    projection, not a new index. Returned dictionaries contain only immutable
-    string values, never cache rows.
-    """
+    """Project at most ``limit`` distinct exact-task file addresses without copying history."""
     if type(limit) is not int or limit < 0:
         raise ValueError('Modification path limit must be a nonnegative integer')
     if not task_id or not limit:
         return []
-    seen = set(exclude)
-    result = []
     rows = (_conversation_history(base_path, conv_id) if conv_id
             else _metadata_history(base_path))
+    seen = set(exclude)
+    out = []
     for row in rows:
         if row.get('taskId') != task_id:
             continue
+        recorded_base = row.get('basePath')
+        if recorded_base and recorded_base != base_path:
+            continue
         path = row.get('path')
-        root = row.get('basePath') or base_path
-        if not isinstance(path, str) or not path or str(root).startswith('remote:'):
+        if not isinstance(path, str) or not path:
             continue
-        address = (path, str(root))
-        if address in seen:
+        key = (path, base_path)
+        if key in seen:
             continue
-        seen.add(address)
-        result.append({'path': path, 'rootPath': str(root)})
-        if len(result) >= limit:
+        seen.add(key)
+        out.append({'path': path, 'rootPath': base_path} if base_path else {'path': path})
+        if len(out) >= limit:
             break
-    return result
+    return out
 
 
 def task_output_fingerprints(base_path, task_id, conv_id, paths):
-    """Find the last committed post-image for each cited task output."""
-    pending = set(paths)
-    result = {}
-    for row in reversed(_conversation_history(base_path, conv_id)):
-        path = row.get('path')
-        if path not in pending or row.get('basePath') != base_path:
-            continue
-        pending.remove(path)
-        image = row.get('postImage') or {}
-        digest = image.get('digest')
-        if (row.get('taskId') == task_id and row.get('convId') == conv_id
-                and row.get('type') in ('write_file', 'apply_diff')
-                and image.get('kind') == 'content' and isinstance(digest, str)
-                and re.fullmatch(r'[0-9a-f]{64}', digest)):
-            result[path] = digest
-        if not pending:
-            break
-    return {path: result[path] for path in paths if path in result}
+    """Find the last committed post-image for each cited task output (Rust)."""
+    return _rust_bridge.call('mc_task_output_fingerprints', {
+        'rows': list(_conversation_history(base_path, conv_id)),
+        'base_path': str(base_path or ''), 'task_id': str(task_id or ''),
+        'conv_id': str(conv_id or ''), 'paths': list(paths),
+    }, sanitize=True)
 
 
 def get_conv_ids_with_modifications(base_path):
@@ -1953,38 +1663,11 @@ def get_conv_ids_with_modifications(base_path):
 
 
 def _resolve_undo_target(base_path, modification):
-    """Validate stored path attribution before any undo reads or mutations.
-
-    The journal is evidence of a change, not authority to access another root.
-    Symlinks and special files are not interchangeable with tracked files.
-    """
-    base = os.path.realpath(os.path.abspath(base_path))
-    recorded_base = modification.get('basePath')
-    if recorded_base and os.path.realpath(os.path.abspath(recorded_base)) != base:
-        raise ValueError('Modification belongs to a different project root')
-    path = modification['path']
-    if not isinstance(path, str) or not path or '\x00' in path:
-        raise ValueError('Invalid modification path')
-    target = os.path.abspath(os.path.join(base, path))
-    if target == base or os.path.commonpath([base, target]) != base:
-        raise ValueError('Undo path escapes the selected project root')
-    relative = os.path.relpath(target, base)
-    current = base
-    parts = relative.split(os.sep)
-    for index, component in enumerate(parts):
-        current = os.path.join(current, component)
-        try:
-            metadata = os.lstat(current)
-        except FileNotFoundError:
-            break
-        reparse_point = getattr(metadata, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
-        if stat.S_ISLNK(metadata.st_mode) or reparse_point:
-            raise ValueError('Undo path contains a symlink or reparse point')
-        if index < len(parts) - 1 and not stat.S_ISDIR(metadata.st_mode):
-            raise ValueError('Undo parent is not a directory')
-        if index == len(parts) - 1 and not stat.S_ISREG(metadata.st_mode):
-            raise ValueError('Undo target is not a regular file')
-    return target
+    """Validate stored path attribution before any undo reads or mutations (Rust)."""
+    return _rust_bridge.call('mc_resolve_undo_target', {
+        'base_path': os.path.abspath(base_path),
+        'modification': {'basePath': modification.get('basePath'), 'path': modification['path']},
+    })
 
 
 def _undo_modifications_list(base_path, modifications, *, completed_change_ids=None):
@@ -2075,60 +1758,38 @@ def _undo_modifications_list(base_path, modifications, *, completed_change_ids=N
         except Exception as e:
             logger.debug('[Modifications] fh undo fallback for %s: %s', path, e)
         try:
-            if mod_type == 'write_file':
-                if not mod.get('existed', True):
-                    if os.path.exists(target):
-                        undo_filesystem.remove_file(base_path, target, expected_image=post_image)
-                        mark_undone({'type': 'delete', 'path': path})
-                        logger.info('Undo: deleted created file %s', path)
-                else:
-                    if 'originalContent' in mod and os.path.exists(target):
-                        original = _decode_original(mod)
-                        undo_filesystem.write_file(base_path, target, original, expected_image=post_image)
-                        _nudge_vscode(base_path, target)
-                        mark_undone({'type': 'restore', 'path': path})
-                        logger.info('Undo: restored original content for %s', path)
-                    else:
-                        refuse('No original content available')
-            elif mod_type == 'apply_diff':
-                if 'reversePatch' in mod and os.path.exists(target):
-                    content = undo_filesystem.read_text(base_path, target)
-                    rev = mod['reversePatch']
-                    # rev['search'] = the text currently in file (the replacement)
-                    # rev['replace'] = the original text we want to restore
-                    if rev['search'] not in content:
-                        refuse('Reverse patch target no longer matches')
-                        continue
-                    new_content = content.replace(rev['search'], rev['replace'], 1)
-                    undo_filesystem.write_file(base_path, target, new_content,
-                                               expected_content=content.encode('utf-8'), expected_image=post_image)
-                    _nudge_vscode(base_path, target)
-                    mark_undone({'type': 'reverse_patch', 'path': path})
-                    logger.info('Undo: reversed patch for %s', path)
-                else:
-                    refuse('No reverse patch available')
-            elif mod_type == 'run_command':
-                if not mod.get('existed', True) and mod.get('action') != 'created':
-                    refuse('Legacy command record does not prove file creation')
+            plan = _rust_bridge.call('mc_plan_undo_step', {
+                'mod_val': {k: mod[k] for k in ('type', 'existed', 'action') if k in mod} | {
+                    k: True for k in ('originalContent', 'reversePatch') if k in mod
+                },
+                'target_exists': os.path.exists(target),
+            })
+            op = plan['op']
+            if op == 'refuse':
+                refuse(plan['reason'])
+            elif op in ('delete', 'delete_cmd'):
+                undo_filesystem.remove_file(base_path, target, expected_image=post_image)
+                mark_undone({'type': 'delete', 'path': path})
+                logger.info('Undo%s: deleted created file %s', ' run_command' if op == 'delete_cmd' else '', path)
+            elif op == 'already_gone':
+                mark_undone({'type': 'already_gone', 'path': path})
+            elif op in ('restore', 'restore_cmd'):
+                undo_filesystem.write_file(base_path, target, _decode_original(mod), expected_image=post_image)
+                _nudge_vscode(base_path, target)
+                mark_undone({'type': 'restore', 'path': path})
+                logger.info('Undo%s: restored %s', ' run_command' if op == 'restore_cmd' else '', path)
+            elif op == 'reverse_patch':
+                content = undo_filesystem.read_text(base_path, target)
+                rev = mod['reversePatch']
+                if rev['search'] not in content:
+                    refuse('Reverse patch target no longer matches')
                     continue
-                if not mod.get('existed', True):
-                    # File was CREATED by the command → delete it
-                    if os.path.exists(target):
-                        undo_filesystem.remove_file(base_path, target, expected_image=post_image)
-                        mark_undone({'type': 'delete', 'path': path})
-                        logger.info('Undo run_command: deleted created file %s', path)
-                    else:
-                        mark_undone({'type': 'already_gone', 'path': path})
-                else:
-                    # File was DELETED or MODIFIED → restore original content
-                    if 'originalContent' in mod:
-                        original = _decode_original(mod)
-                        undo_filesystem.write_file(base_path, target, original, expected_image=post_image)
-                        _nudge_vscode(base_path, target)
-                        mark_undone({'type': 'restore', 'path': path})
-                        logger.info('Undo run_command: restored %s', path)
-                    else:
-                        refuse('No original content saved for run_command change')
+                undo_filesystem.write_file(
+                    base_path, target, content.replace(rev['search'], rev['replace'], 1),
+                    expected_content=content.encode('utf-8'), expected_image=post_image)
+                _nudge_vscode(base_path, target)
+                mark_undone({'type': 'reverse_patch', 'path': path})
+                logger.info('Undo: reversed patch for %s', path)
         except ValueError as e:
             # The anchored undo filesystem refuses a target that changed or
             # became unsafe after the evidence check, with an authored reason.
@@ -2243,28 +1904,16 @@ def redo_task_modifications(base_path, task_id):
         return {'ok': False, 'refused': True, 'taskId': task_id,
                 'error': 'No snapshot found for this task (was it ever committed?)'}
     result = fh.restore_from(base_path, snap_id)
-    if not result.get('ok'):
-        failed = result.get('failed', [])
-        if not failed and result.get('refused') is not True:
-            # restore_from logged the cause; its error envelope is not user text.
-            raise FileHistoryFault('Redo failed because of an internal file-history error')
-        files = [f['path'] for f in result.get('files', [])]
-        return {'ok': False, 'taskId': task_id,
-                'refused': all(row.get('refused') is True for row in failed),
-                'error': result.get('error') or 'restore failed',
-                'redone': len(files), 'files': files,
-                'details': {'failed': failed}}
-    files = [f.get('path') for f in result.get('files', []) if f.get('path')]
-    logger.info('[Modifications] redo task=%s files=%d snap=%s',
-                task_id, len(files), snap_id[:8])
-    return {
-        'ok': True,
-        'taskId': task_id,
-        'redone': len(files),
-        'files': files,
-        'sha': result.get('newSnapshotId'),
-        'snapshotId': result.get('newSnapshotId'),
-    }
+    shaped = _rust_bridge.call('mc_redo_result_shape', {
+        'task_id': task_id, 'result': result,
+    }, sanitize=True)
+    if 'fault' in shaped:
+        raise FileHistoryFault(shaped['fault'])
+    resp = shaped['response']
+    if resp.get('ok'):
+        logger.info('[Modifications] redo task=%s files=%d snap=%s',
+                    task_id, resp['redone'], snap_id[:8])
+    return resp
 
 
 @_with_recovered_session

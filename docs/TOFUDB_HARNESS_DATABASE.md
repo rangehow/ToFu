@@ -386,3 +386,49 @@ N=1k/100k、B=32、D=32 的 16 个正式进程全部正常退出，24 组 exact 
 
 这些是已存在的思想。TofuDB 的研究命题是将它们与 Agent 的执行、上下文和恢复语义
 共同设计，交付可复现的组合优势；不主张发明了事件溯源、Merkle 图或批量事务。
+
+## 2026-12-02 架构演进与独立栈验证（Route B）
+
+上述实验确立了核心增长曲线后，Route B 在两条并行轨道上完成了落地：**一是加固 Tofu 主应用内置的 `packages/tofu-db`（个人默认 authority，392/392 原生操作）；二是沉淀零耦合、可独立嵌入的三层纯 Rust Agent Harness Database 栈及多语言 SDK**，并在同耐久档位下完成了可复现的端到端对照实测。
+
+### 1. P0 生产加固（`packages/tofu-db` 与认证链）
+
+| 加固项 | 实现位置 | 解决的问题与保持的契约 |
+|---|---|---|
+| O(1) 冷开格式水位 | `packages/tofu-db/src/store_format.rs` | 新增双槽 BLAKE3 校验的 `store-format.v1` 水位（`BlockStore` 与 `PayloadSegmentStore` 共享），恢复 O(1) 冷开路径，同时对未来高版本格式保持 fail-closed 拒读（`UnsupportedBlockFormat`），兼容旧无水位目录回退扫描与读时校验。 |
+| `TDBENC02` 静态加密 v2 | `packages/tofu-db/src/at_rest.rs` | 自描述 `TDBENC02` 文件头携带 CSPRNG `file_uuid` 并绑定 AAD，每次写入使用独立随机 96-bit Nonce，WAL 切换为追加帧 AEAD 记录；彻底消除确定性 nonce 复用、同 4 KiB 块原地 RMW 撕裂与 rename 2× 重加密，同时完整兼容读取既有 v1 加密文件。 |
+| `RealVfs` 单次 `fsync` 屏障 | `packages/tofu-db/src/vfs.rs` | 通过 `requires_double_sync_barrier()` 区分真实文件系统（单次同步屏障）与 `DeterministicVfs`（保留双屏障故障注入模型），`EncryptingVfs` 透传底层能力；所有 `DropSync` 断电认证回归继续全绿。 |
+| `Condvar` 准入唤醒 | `packages/tofu-db/src/server.rs`、`authority_admission.rs` | 以 generation-checked `Condvar::wait_timeout` 替换 1 ms 轮询睡眠，在释放 authority 互斥锁后立即唤醒等待中的前台与后台请求。 |
+| 生产级 O(1) 可写 COW 分支 | `packages/tofu-db/src/entity_branch.rs` | 在现有不可变内容寻址 B+Tree 页上零破坏性格式变更实现 `BranchScope` 多租户 O(1) 可写 COW 分支（保留命名空间 `__tofu_branches_v1__` 存储元数据），提供 CAS generation 防 ABA 提交、跳过相同 `BlockId` 子树的结构 Diff、三路结构 Merge（`AbortOnConflict` / `SourceWins` / `DestinationWins`），并将 `base_root` / `head_root` 接入离线/在线 GC、备份与校验可达性图。 |
+| 认证链伴随产物补齐 | `scripts/engine_certification/checkout_tasks.py`、`gate.py` | 补齐 `tofu-sql-authority` 与 `tofu-agent-core-cli` 的自动构建、指纹缓存与发布打包，并由 `tests/deploy/test_engine_certification_checkout_tasks.py` 锁定回归。 |
+
+### 2. 三层独立纯 Rust 栈与生态 SDK
+
+面向独立 Agent 框架与外部嵌入式接入，Route B 抽离出双许可（`MIT OR Apache-2.0`）、零 C-SQLite 依赖的独立架构栈：
+
+- **存储内核 — [`packages/tofu-engine`](../packages/tofu-engine/README.md)**：`#![forbid(unsafe_code)]` 纯 Rust 嵌入式事务存储引擎。提供显式多租户 `Scope { tenant_id, owner_id }`、内容寻址 COW B+Tree（`B = 32`、无墓碑 COW 删除与重平衡、子树跳过结构 Diff 与三路 Merge）、双槽 `CONTROL` + 哈希链 WAL、WAL 内联 COW 块束 `TWB1`（将多层 B+Tree 提交收敛为单次 `fdatasync`）、锁驱动 Leader-Follower WAL Group Commit、每块/每帧随机 96-bit Nonce AES-256-GCM 静态加密、只读零修改 `ReadOnlyShadowVfs` 离线校验/抢救，以及 12 种子 × 6 次 = 72 次模拟断电崩溃（明文与加密交替，1,320 步逐状态核对）的确定性模拟测试（DST）。
+- **事务混合索引 — [`packages/tofu-harness-index`](../packages/tofu-harness-index/README.md)**：完全构建在有序 COW-KV 之上的 Unicode NFKC / 零词典 CJK / 代码符号感知 Okapi BM25（8 字节 posting 内联 `doc_token_len` 并延迟解码最终 top-k `DocMeta` JSON，兼容旧 4 字节 posting）+ 纯 Rust HNSW 稠密向量 ANN（确定性 `BLAKE3(doc_id)` 层级选择，`<= 256` 向量精确扫描快路径）+ RRF 融合索引。因所有索引与图邻接表均驻留于同一 COW B+Tree，分支分叉即 O(1) 隔离记忆索引，并与执行状态同事务原子提交或三路合并。
+- **独立 Harness 数据库 — [`packages/tofu-harness-db`](../packages/tofu-harness-db/README.md)**：面向 Agent 执行生命周期的一体化数据库，提供不可变 BLAKE3 链式执行 DAG、O(1) 可写分支与结构 Diff / 三路语义 Merge、认证 O(delta) 上下文续读（`ContextCursor` 校验失败或历史压缩/编辑时 fail-closed 自动完整重建）、原子 `ExecutionFrame` 提交与 `command_id` 幂等工具副作用账本（`Intent → Completed / Failed`）、零返工崩溃前沿恢复（`recover_frontier` 复用已完成步与工具结果并标记未决调用为 `OutcomeUnknown`）、Checkpoint O(1) 时间旅行分叉、内容寻址制品库，以及纯 Rust `tokio + hyper` HTTP/JSON/SSE 服务、CLI 与 C-ABI（`include/tofu_harness_db.h`）。
+- **多语言 SDK**：
+  - [`packages/tofu-harness-py`](../packages/tofu-harness-py/README.md)：纯 Rust PyO3 `abi3-py310` 原生扩展（全阻塞路径通过 `py.detach` 释放 GIL）、`AsyncHarnessDB` 并发异步封装，以及开箱即用的 LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` 适配器。
+  - [`packages/tofu-harness-ts`](../packages/tofu-harness-ts/README.md)：零运行时依赖 `@tofu/harness-db` TypeScript/Node.js（20+/22+）SDK，提供完整类型契约、托管子进程启动、作用域隔离 SSE 事件订阅与真实 Rust 服务集成测试。
+
+### 3. 严格实测摘要与诚实负例
+
+完整基准源码与原始 JSON/Markdown 证据位于 [`benchmarks/harness_db_bench/RESULTS.md`](../benchmarks/harness_db_bench/RESULTS.md)（2026-12-02 UTC，`--release`，`rustc 1.100.0`，Linux 6.8.0-149，AMD EPYC 7402，ext4 **`HDD (ROTA=1, ST16000NM001G-2K)`**）。对照基线为同耐久档位的调优 SQLite `3.46.0`（`WAL + synchronous=FULL + 64 MiB cache + FTS5 + raw f32 BLOB` 余弦扫描）与每步 `sync_data()` 的 JSONL 文件 Harness。
+
+| 基准项（`Durability::Strict`） | `tofu-harness-db` 实测 | 对照基线 | 结果与物理归因 |
+|---|---|---|---|
+| **长任务认证上下文续读**（`N=50,000`，`delta=2`） | P50 **`0.020 ms`** / P99 `0.151 ms`（扫描 **2** 步） | SQLite `70.578 ms`（50,002 步）；JSONL `147.542 ms`（50,002 步） | **3,558.8×** vs SQLite / **7,439.6×** vs JSONL（O(delta) 认证锚点跳过全前缀校验） |
+| **256 分支探索磁盘与 Diff**（5,000 共享步） | 分叉后 **`1.17 MB`**（`0.45 KB/fork`）；8 线程组提交 `4,590.6 ms`；Diff P50 **`0.121 ms`**（跳过 `90.0` 子树）；3-way Merge P50 **`59.35 ms`** | SQLite Copy `550.17 MB` / Diff `6.070 ms`；SQLite Shared `6.11 MB` / Diff `4.345 ms` / Merge `89.05 ms`；JSONL `722.13 MB` / Diff `22.891 ms` | 空间优势 **~470×**（vs SQLite Copy）/ **~617×**（vs JSONL）；结构 Diff 快 **50×**（vs SQLite Copy）与 **35.9×**（vs SQLite Shared） |
+| **8 线程并发严格写入**（200 次 `fdatasync` 提交） | **`67.6 commits/s`**，P50/P99 `125.71 / 167.68 ms` | SQLite WAL/FULL `13.5 commits/s`，P50/P99 `67.12 / 9,436.79 ms` | 吞吐 **5.02×**、P99 延迟低 **56.3×**（Leader-Follower WAL Group Commit 合并同步屏障） |
+| **真实子进程 `SIGKILL` 前沿恢复**（5 轮 `kill -9`） | **0** 丢帧，**100.0%（20/20）** 工具收据复用，**100.0%（1/1）** 未决 `Intent` 标为 `OutcomeUnknown`，重开+恢复 P50 **`2.92 ms`**（P99 `4.17 ms`） | 离线 `ReadOnlyShadowVfs` 校验通过，保留全部 `100,000` tokens 前缀 | 原子执行帧 + 持久化工具意图账本消除崩溃后重复推理与副作用重放 |
+| **32 分支混合记忆**（2,000 双语文档 × 128 维） | 32 分支 fork `2,244.5 ms`，磁盘 **`9.00 MB`**，Recall@10 **`1.000`**，分支隔离 `true`，查询 P99 `8.942 ms` | SQLite Copy `5,349.7 ms` / `97.61 MB` / P99 `12.522 ms`；JSONL `9,367.7 ms` / `114.01 MB` / P99 `31.307 ms` | 单事务同时维护文档、BM25 与 HNSW，无需外挂向量库 |
+
+**诚实负例与明确取舍（保留全部反例，不夸大适用范围）：**
+
+- **单写线程无争用 HDD 严格提交（1 worker，Benchmark 5）**：`tofu-harness-db` 为 `12.1 commits/s`（P50/P99 `66.64 / 261.65 ms`），为 SQLite WAL/FULL（`15.0 commits/s`，`58.77 / 122.94 ms`）的 **0.81×**；单线程下无法通过 group commit 摊销 `fdatasync`，且额外承担 Merkle 链、三套索引与 COW 页压缩开销。
+- **冷开 P99 尾延迟（1,000 步，Benchmark 6）**：未 checkpoint WAL 时 `tofu-harness-db` 为 P50 `0.52 ms` / P99 `0.84 ms`（`pack_segments()` 后 P50 降至 `0.20 ms`，P99 `1.05 ms`），尾延迟高于 SQLite 的 P50 `0.56 ms` / P99 `0.65 ms`（启动需校验双槽 `CONTROL`、segment footer 与 manifest）。
+- **2,000 文档小语料混合查询 P50（Benchmark 3）**：`tofu-harness-db` HNSW+BM25 over COW B+Tree 的 P50 为 `3.385 ms`（P95/P99 `7.447 / 8.942 ms`），慢于 SQLite FTS5 + 线性 `f32` BLOB 余弦扫描的 P50 `2.502 ms`（但 `tofu` 的 P99 `8.942 ms` 更优，且在更大语料下避免 O(N) 全表扫描）。
+- **50,000 步无哈希初始批量写入（5,000/tx，Benchmark 6）**：`tofu-harness-db` 为 `1,778.4 ms`（`28,116 steps/s`，快于 SQLite `2,282.4 ms` / `21,906 steps/s`），但慢于无 Merkle 哈希、无压缩、无二级索引的裸 JSONL（`1,037.9 ms` / `48,176 steps/s`）。
+- **通用多表即席 SQL 与微粒度点查**：Harness 层单行 KV 点查 P50 为 `5.01 µs`（底层 raw `tofu-engine` 快照为 `1.59 µs`，SQLite `5.52 µs`）；复杂即席关系分析仍应交由 SQLite 或 PostgreSQL。上述基准衡量的是独立三层栈的系统原语成本，仍不能替代“同模型、同工具真实长任务完成率”评测。

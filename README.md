@@ -28,6 +28,7 @@ Most AI tools stop at a chat box that invents citations, hallucinates numbers, a
 | **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
 | **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
 | **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
+| **TofuDB & Standalone `tofu-harness-db` (Pure-Rust Agent Harness Database)** | Personal default Rust authority (`packages/tofu-db`, 392/392 ops) plus standalone 3-layer pure-Rust stack (`tofu-engine` + `tofu-harness-index` + `tofu-harness-db`, Python/TS SDKs) | O(1) COW writable branches, BLAKE3-certified O(delta) context continuations, zero-rework crash frontier recovery, and branch-isolated BM25+HNSW memory — zero C-SQLite |
 
 ## Editions (Open Core + Commercial)
 
@@ -55,7 +56,7 @@ Choose the boundary that matches your product:
 | An embedded Python runtime | `pip install tofu-agent` | Provider once, then messages | Process memory |
 | A language-neutral sidecar | `tofu-agent serve` or the OCI image | Tofu URL/token only | Runs in memory; encrypted Provider file |
 | A remote Python/TypeScript service | `tofu-sdk` / `@rangehow/tofu-sdk` | Tofu URL/token only | Chosen by the server |
-| The full AI workspace | Installer or source checkout | Provider in Settings or env | SQLite/PostgreSQL + UI |
+| The full AI workspace | Installer or source checkout | Provider in Settings or env | TofuDB (default) / SQLite / PostgreSQL + UI |
 
 The first three options do not start the full Tofu application frontend and
 require no database. They execute the same `lib.tasks_pkg` orchestrator as the
@@ -322,6 +323,20 @@ Inspect the exact installed contract at `GET /api/v1/capabilities`. See the
 [developer runtime guide](https://github.com/rangehow/ToFu/blob/main/docs/DEVELOPER_RUNTIME.md)
 and [headless API reference](https://github.com/rangehow/ToFu/blob/main/docs/contracts/HEADLESS_API.md)
 for request/event details.
+
+## Standalone Agent Harness Database (`tofu-harness-db`)
+
+Need durable, branchable, crash-safe agent execution state outside the full Tofu workspace (for LangGraph, Claude Agent SDK, Vercel AI SDK, or custom harnesses)? Tofu ships a standalone, dual-licensed (`MIT OR Apache-2.0`), **100% pure-Rust** three-layer Agent Harness Database stack with zero C-SQLite or sidecar vector-DB dependencies:
+
+| Layer / SDK | Package | Responsibility |
+|---|---|---|
+| Storage kernel | [`packages/tofu-engine`](packages/tofu-engine/README.md) | `#![forbid(unsafe_code)]` COW B+Tree, `TWB1` single-`fdatasync` WAL, Leader-Follower Group Commit, per-block/frame random-nonce AES-256-GCM, `ReadOnlyShadowVfs`, and 12-seed / 72-crash DST |
+| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + RRF — forks and merges in O(1) with branches |
+| Agent Harness DB | [`packages/tofu-harness-db`](packages/tofu-harness-db/README.md) | Execution DAG, O(1) writable COW branches, structural diff & 3-way semantic merge, certified O(delta) context cursors, idempotent tool ledgers, `recover_frontier()`, time-travel checkpoints, HTTP/JSON/SSE server, CLI, and C-ABI |
+| Python SDK | [`packages/tofu-harness-py`](packages/tofu-harness-py/README.md) | GIL-releasing PyO3 (`abi3-py310`) native extension, `AsyncHarnessDB`, LangGraph `TofuHarnessSaver`, and Agent SDK `TofuAgentSession` |
+| TypeScript / Node SDK | [`packages/tofu-harness-ts`](packages/tofu-harness-ts/README.md) | Zero-dependency `@tofu/harness-db` client (Node 20+/22+), managed Rust server launcher, and scoped SSE streaming |
+
+Matched-durability (`Durability::Strict`) `--release` benchmarks on `ext4` HDD against tuned SQLite `3.46.0` (`WAL + synchronous=FULL + 64 MiB cache + FTS5`) and `sync_data` JSONL — including explicit negative controls (1-worker HDD commit `0.81×`, cold open P99, 2k small-corpus hybrid query P50, and raw unhashed 50k bulk load) — are published in [`benchmarks/harness_db_bench/RESULTS.md`](benchmarks/harness_db_bench/RESULTS.md) (50k-step certified continuation `0.020 ms` / **3,559×** vs SQLite & **7,440×** vs JSONL; 256 branches `1.17 MB` / **470×–617×** smaller & `0.121 ms` structural diff; 8-worker Strict writes **5.02×** throughput / **56.3×** lower P99; real `SIGKILL` zero-loss recovery in `2.92 ms` with 100% tool-receipt reuse). See [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md) for the full architecture and evidence ledger.
 
 ## Run the full workspace
 

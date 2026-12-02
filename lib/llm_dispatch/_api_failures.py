@@ -809,21 +809,27 @@ class DispatchFailurePolicy:
         raise error
 
 
+def _safe_opt_float(value):
+    if value is None:
+        return None
+    try:
+        f = float(value)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _provider_hold_seconds(error):
-    """Wait for the latest finite positive deadline the provider supplied."""
+    """Wait for the latest finite positive deadline the provider supplied (Rust-backed)."""
+    from lib.llm_dispatch import _rust_bridge as _bridge
     signals = getattr(error, 'provider_rate_signals', None)
-    stated = [getattr(error, 'retry_after_s', None), getattr(signals, 'retry_after_s', None)]
-    if getattr(signals, 'remaining', None) == 0:
-        stated.append(getattr(signals, 'reset_s', None))
-    seconds = 0.0
-    for value in stated:
-        try:
-            value = float(value or 0.0)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(value) and value > seconds:
-            seconds = value
-    return seconds
+    remaining = getattr(signals, 'remaining', None)
+    return float(_bridge.call('budget_provider_hold_seconds', {
+        'error_retry_after': _safe_opt_float(getattr(error, 'retry_after_s', None)),
+        'signal_retry_after': _safe_opt_float(getattr(signals, 'retry_after_s', None)),
+        'signal_remaining': int(remaining) if isinstance(remaining, int) and not isinstance(remaining, bool) else None,
+        'signal_reset_s': _safe_opt_float(getattr(signals, 'reset_s', None)),
+    }))
 
 
 class ChatFailurePolicy(DispatchFailurePolicy):

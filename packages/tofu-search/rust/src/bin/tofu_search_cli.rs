@@ -1,78 +1,35 @@
-//! Pure-Rust CLI, JSON-lines RPC daemon, async HTTP search/fetch engine, and
-//! native stdio MCP server for `tofu-search` (zero CPython linkage).
+//! Lightweight pure-Rust CLI & JSON-lines pipeline entry point for `tofu-search`.
+//!
+//! Zero external crate dependencies and zero CPython linkage (`--no-default-features`).
+//! Exposes query planning, lexical quality & pre-fetch gating, multi-engine fusion
+//! & BM25/RRF ranking, result formatting, vertical/provider parsers, HTML extraction,
+//! and citation verification over single-shot JSON stdin/stdout or streaming `jsonl`.
 
 use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::process;
 
-use tofu_search_native::core::{dispatch_async_op, dispatch_op, is_async_op};
-use tofu_search_native::http_fetch::{RuntimeConfig, SearchRuntime};
+use tofu_search_native::core::dispatch_op;
 use tofu_search_native::json_lite::{self, JsonValue};
-use tofu_search_native::mcp_server::run_stdio_mcp;
 
 const USAGE: &str = "\
-tofu-search-cli — pure-Rust async search/fetch/readability/MCP/ranking pipeline (no CPython)
+tofu-search-cli — pure-Rust search/ranking/fusion/parser pipeline (no CPython)
 
 USAGE:
   tofu-search-cli <OPERATION> [--json <PAYLOAD>]
   tofu-search-cli jsonl
-  tofu-search-cli mcp
 
 OPERATIONS:
-  search           Async multi-engine web search (SearXNG/DDG/Bing/Brave/Marginalia/BYOK/Gateway)
-  fetch            Async HTTP fetch with per-hop SSRF/blocklist guard & pure-Rust readability
-  vertical         Async vertical lookup (arXiv, GitHub, Wikipedia, HN, PubMed, PyPI, npm, CVE, ...)
-  verify           Async citation verifier (CrossRef, arXiv, Semantic Scholar)
-  mcp              Native JSON-RPC 2.0 stdio MCP server (web_search, fetch_page/web_fetch, ...)
-  extract          HTML readability, Markdown, publish date, fragment focusing, stream restore
-  extract-html     Alias for extract (plus golden DOM extract_document & passages)
-  plan             Intent detection, site constraints, Bing market, arXiv query builder
-  query-plan       Alias for plan
+  query-plan       Intent detection, site constraints, Bing market, arXiv query builder
   quality          Relevance classification, unrelated-SERP check, pre-fetch gate, deepen scoring
-  fuse             Multi-engine CandidateAccumulator, dedup, BM25+RRF+authority+diversity ranking
-  fuse-rank        Alias for fuse
-  format           Model/MCP tool response formatting with query-focused excerpt budgeting
-  format-results   Alias for format
-  safety           URL blocklist policy, SSRF/private-IP guard, bot/login/SPA detection
-  lexical          Unicode/CJK tokenization, matching text, query subject extraction
-  authority        URL authority hint & brand token classification
-  dedup            Canonical URL keys, content shingling, near-duplicate grouping
-  rerank           BM25 scoring, scoring text assembly, domain/entity diversification
-  parse-vertical   arXiv Atom XML, S2, OpenAlex, GitHub, crates, SO, HF, CrossRef, PyPI, npm, CVE, IP, RSS, Wiki, HN
-  parse-provider   Tavily, Brave API, Exa, Serper, Bocha, SearXNG, Marginalia, DDG, Bing/DDG/Brave HTML, Gateway
-  citations        BibTeX/reference parsing, identifier extraction, title similarity, Tier-1/2 verdicts
+  fuse-rank        Multi-engine CandidateAccumulator, dedup, BM25+RRF+authority+diversity ranking
+  format-results   Model/MCP tool response formatting with query-focused excerpt budgeting
+  parse-vertical   arXiv Atom XML, Semantic Scholar, OpenAlex, GitHub, crates, SO, HF, CrossRef, PyPI, npm, CVE, IP, RSS, Wiki, HN
+  parse-provider   Tavily, Brave API, Exa, Serper, Bocha, SearXNG, Marginalia, DDG API, Gateway, URL unwrappers
+  extract-html     Document extraction + rendering signals, HTML fragments, query passages
+  citations        BibTeX/reference parsing, identifier extraction, title similarity, Tier-1/2 verification & summary
   jsonl            Streaming JSON-lines RPC: reads {\"op\":\"...\",\"payload\":{...}} per line
 ";
-
-struct LazyAsync {
-    rt: Option<tokio::runtime::Runtime>,
-    search_rt: Option<SearchRuntime>,
-}
-
-impl LazyAsync {
-    fn new() -> Self {
-        Self {
-            rt: None,
-            search_rt: None,
-        }
-    }
-
-    fn execute(&mut self, op: &str, payload: &JsonValue) -> Result<JsonValue, String> {
-        if self.rt.is_none() {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-            self.rt = Some(rt);
-        }
-        if self.search_rt.is_none() {
-            self.search_rt = Some(SearchRuntime::new(RuntimeConfig::from_env())?);
-        }
-        let rt = self.rt.as_ref().unwrap();
-        let search_rt = self.search_rt.as_ref().unwrap();
-        rt.block_on(dispatch_async_op(op, payload, search_rt))
-    }
-}
 
 fn run_single(op: &str, inline_json: Option<&str>) -> Result<(), String> {
     let raw = match inline_json {
@@ -91,12 +48,7 @@ fn run_single(op: &str, inline_json: Option<&str>) -> Result<(), String> {
     } else {
         json_lite::parse(trimmed)?
     };
-    let result = if is_async_op(op) {
-        let mut lazy = LazyAsync::new();
-        lazy.execute(op, &payload)?
-    } else {
-        dispatch_op(op, &payload)?
-    };
+    let result = dispatch_op(op, &payload)?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", result.to_json_string())
         .map_err(|e| format!("failed to write stdout: {e}"))?;
@@ -106,7 +58,6 @@ fn run_single(op: &str, inline_json: Option<&str>) -> Result<(), String> {
 fn run_jsonl() -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
-    let mut lazy = LazyAsync::new();
     for line_res in stdin.lock().lines() {
         let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
         let trimmed = line.trim();
@@ -123,12 +74,7 @@ fn run_jsonl() -> Result<(), String> {
                 let op = req.get_str("op").unwrap_or("");
                 let default_payload = JsonValue::Object(Vec::new());
                 let payload = req.get("payload").unwrap_or(&default_payload);
-                let outcome = if is_async_op(op) {
-                    lazy.execute(op, payload)
-                } else {
-                    dispatch_op(op, payload)
-                };
-                match outcome {
+                match dispatch_op(op, payload) {
                     Ok(res) => {
                         let mut fields =
                             vec![("ok".into(), JsonValue::Bool(true)), ("result".into(), res)];
@@ -159,14 +105,6 @@ fn run_jsonl() -> Result<(), String> {
     Ok(())
 }
 
-fn run_mcp() -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-    rt.block_on(run_stdio_mcp(RuntimeConfig::from_env()))
-}
-
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -181,8 +119,6 @@ fn main() {
     let op = args[0].as_str();
     let res = if op == "jsonl" {
         run_jsonl()
-    } else if op == "mcp" {
-        run_mcp()
     } else {
         let mut inline: Option<&str> = None;
         let mut i = 1;

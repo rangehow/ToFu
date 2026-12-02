@@ -1,13 +1,11 @@
-"""IP vertical — IP geolocation / org lookup via ipinfo.io (Rust formatter)."""
+"""IP vertical — IP geolocation / org lookup via ipinfo.io."""
 
 import ipaddress
-import json
 from importlib import import_module
 
-from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.search.vertical.base import _FETCH_FAILED, logger
 
-base = import_module('tofu_search.search.vertical.base')
+base = import_module('tofu_search.search.vertical.base')  # leaf, not via package: base.py
 
 TYPE = 'ip'
 DOMAIN = 'network'
@@ -28,14 +26,22 @@ def search(identifier, params):
         d = base._fetch_json(f'https://ipinfo.io/{identifier}/json', label='IP')
         if d is _FETCH_FAILED:
             return None
-        return _rb.call(
-            'parse-vertical',
-            {
-                'kind': 'ipinfo',
-                'identifier': str(identifier),
-                'body': json.dumps(d, ensure_ascii=False),
-            },
-        )
+
+        parts = [f'## IP: {identifier}']
+        if d.get('hostname'):
+            parts.append(f'**Hostname**: {d["hostname"]}')
+        loc = [p for p in [d.get('city'), d.get('region'), d.get('country')] if p]
+        if loc:
+            parts.append(f'**Location**: {", ".join(loc)}')
+        if d.get('loc'):
+            parts.append(f'**Coordinates**: {d["loc"]}')
+        if d.get('org'):
+            parts.append(f'**Organization**: {d["org"]}')
+        if d.get('timezone'):
+            parts.append(f'**Timezone**: {d["timezone"]}')
+
+        return {'domain': DOMAIN, 'type': TYPE, 'identifier': identifier,
+                'content': '\n'.join(parts), 'source': 'ipinfo.io'}
     except Exception as e:
         logger.warning('[Vertical] IP lookup failed for %s: %s', identifier, e)
         return None

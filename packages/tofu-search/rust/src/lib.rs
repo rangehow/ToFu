@@ -22,10 +22,8 @@ pub mod dedup;
 pub mod formatting;
 pub mod fusion;
 pub mod html;
-pub mod http_fetch;
 pub mod json_lite;
 pub mod lexical;
-pub mod mcp_server;
 pub mod passages;
 pub mod providers_api;
 #[rustfmt::skip]
@@ -34,9 +32,7 @@ pub mod pyre;
 pub mod pyurl;
 pub mod quality;
 pub mod query_plan;
-pub mod readability;
 pub mod rerank;
-pub mod safety;
 pub mod structured;
 #[rustfmt::skip]
 pub mod unicode_tables;

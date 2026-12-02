@@ -1,16 +1,27 @@
 """tofu_search.search.deepen — One-hop link-following to deepen search coverage.
 
-Link harvesting and lexical scoring run in Rust (``rust/src/quality.rs``).
+After the main pipeline fetches the top pages, those pages already carry an
+extracted ``--- Page Links ---`` section (built by
+``tofu_search.fetch.html_extract.extract_links_from_soup``). This module
+harvests those outbound links, scores them against the query with the same
+BM25 tokenizer used for reranking, and fetches the best few ONE hop deeper.
+
+Design constraints (mirror crawl4ai's budget caps):
+  * Depth is fixed at exactly 1 hop — no recursion, no frontier explosion.
+  * ``max_links`` hard-caps how many deeper pages we fetch.
+  * A visited set prevents re-fetching pages already in the result set.
+  * ``skip_domains`` and same-as-source URLs are filtered out.
+
+OFF by default. Enable per-call via ``perform_web_search(..., deepen=True)``
+or globally via env ``SEARCH_DEEPEN_HOPS=1``.
 """
 
-from __future__ import annotations
-
-from concurrent.futures import as_completed
 import os
+import re
 import time
+from concurrent.futures import as_completed
 from urllib.parse import urlparse
 
-from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import get_config
 from tofu_search.fetch import fetch_page_content
@@ -21,10 +32,16 @@ from tofu_search.providers import submit_with_provider_context
 from tofu_search.search.dedup import canonical_url_key
 from tofu_search.search.prefetch_gate import query_terms
 from tofu_search.search.quality import annotate_relevance, matches_site_constraints, site_scopes
+from tofu_search.search.rerank import _tokenize
 
 logger = get_logger(__name__)
 
 __all__ = ['deepen_results', 'is_deepen_enabled']
+
+# "- [anchor text](https://url)" lines inside the --- Page Links --- section.
+_LINK_RE = re.compile(r'^\s*-\s*\[(.*?)\]\((https?://[^)]+)\)\s*$', re.MULTILINE)
+
+# Marker that fetch appends before the link list.
 _LINKS_HEADER = '--- Page Links ---'
 
 
@@ -41,23 +58,25 @@ def is_deepen_enabled() -> bool:
 
 
 def _harvest_links(results):
-    """Pull (anchor, url) candidates from the link sections of fetched pages via Rust."""
-    rows = _rb.call('quality', {
-        'action': 'harvest_and_score_deepen',
-        'query': '',
-        'results': [
-            {
-                'url': str(r.get('url') or ''),
-                'relevance': str(r.get('relevance') or ''),
-                'full_content': str(r.get('full_content') or ''),
-            }
-            for r in (results or ())
-        ],
-    })
-    return [{'url': r['url'], 'anchor': r['anchor'], 'parent': r['parent']} for r in rows]
+    """Pull (anchor, url) candidates from the link sections of fetched pages."""
+    candidates = []
+    for r in results:
+
+        if r.get('relevance') in ('weak_match', 'unverified'):
+            continue
+        content = r.get('full_content') or ''
+        idx = content.find(_LINKS_HEADER)
+        if idx < 0:
+            continue
+        link_blob = content[idx:]
+        for m in _LINK_RE.finditer(link_blob):
+            anchor, url = m.group(1).strip(), m.group(2).strip()
+            candidates.append({'url': url, 'anchor': anchor, 'parent': r.get('url', '')})
+    return candidates
 
 
 def _dedup_key(url: str) -> str:
+    """Shared canonical key for main results and deeper links."""
     return canonical_url_key(url)
 
 
@@ -69,21 +88,27 @@ def _domain(url: str) -> str:
         return ''
 
 
-def _score_candidate(q_terms: set, anchor: str, url: str) -> float:
-    """Token overlap of query vs anchor text + URL slug via Rust."""
-    if not q_terms:
+def _score_candidate(query_terms: set, anchor: str, url: str) -> float:
+    """Token overlap of query vs anchor text + URL slug. Pure lexical."""
+    if not query_terms:
         return 0.0
-    return float(_rb.call('quality', {
-        'action': 'score_deepen_candidate',
-        'query_terms': sorted(q_terms),
-        'anchor': anchor or '',
-        'url': url or '',
-    }))
+    anchor_tokens = set(_tokenize(anchor))
+    slug = url.rsplit('/', 1)[-1].replace('-', ' ').replace('_', ' ')
+    slug_tokens = set(_tokenize(slug))
+    anchor_hits = len(query_terms & anchor_tokens)
+    slug_hits = len(query_terms & slug_tokens)
+    return anchor_hits * 2.0 + slug_hits * 1.0
 
 
 def deepen_results(query, results, *, max_links=4, max_chars=None,
                    pdf_max_chars=None, fetch_workers=8, deadline_ts=None):
-    """Fetch the most query-relevant outbound links one hop deeper."""
+    """Fetch the most query-relevant outbound links one hop deeper.
+
+    Returns a list of NEW result dicts (source='DeepCrawl') with
+    ``full_content`` populated. Empty list when nothing worth fetching.
+    ``deadline_ts`` is an optional absolute ``time.monotonic()`` deadline;
+    pending results are not awaited past it and never mutate published results.
+    """
     t0 = time.monotonic()
     if not results or max_links <= 0 or (deadline_ts is not None and t0 >= deadline_ts):
         return []
@@ -96,6 +121,7 @@ def deepen_results(query, results, *, max_links=4, max_chars=None,
     subject_terms = query_terms(query)
     scopes = site_scopes(query)
     skip_domains = cfg.skip_domains
+
     visited = {_dedup_key(r['url']) for r in results if r.get('url')}
 
     scored = []
@@ -103,6 +129,7 @@ def deepen_results(query, results, *, max_links=4, max_chars=None,
     for cand in _harvest_links(results):
         url = cand['url']
         key = _dedup_key(url)
+
         if not matches_site_constraints(url, scopes):
             continue
         if key in visited or key in seen_cand:
@@ -135,7 +162,8 @@ def deepen_results(query, results, *, max_links=4, max_chars=None,
                 return cand, None
             per_url = cfg.fetch_url_deadline_secs
             kwargs['deadline_secs'] = min(per_url, remaining) if per_url > 0 else remaining
-        return cand, fetch_page_content(cand['url'], **kwargs)
+        content = fetch_page_content(cand['url'], **kwargs)
+        return cand, content
 
     pool = ThreadPoolExecutor(max_workers=max(1, min(fetch_workers, len(chosen))))
     futs = []

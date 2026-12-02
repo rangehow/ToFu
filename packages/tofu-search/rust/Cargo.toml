@@ -3,7 +3,7 @@ name = "tofu-search-native"
 version = "0.12.28"
 edition = "2021"
 license = "MIT"
-description = "Async Rust search, HTTP fetch, readability extraction, safety guard, and stdio MCP runtime for tofu-search"
+description = "Native text kernels of tofu-search: lexical tokens, query passages, URL/content dedup and BM25"
 publish = false
 
 # Standalone like packages/tofu-db: the search distribution builds from its own
@@ -14,15 +14,10 @@ publish = false
 name = "tofu_search_native"
 crate-type = ["cdylib", "rlib"]
 
-# Standalone pure-Rust CLI / JSON-lines / MCP pipeline binary (zero CPython link).
+# Standalone pure-Rust CLI / JSON-lines pipeline binary (zero CPython link).
 [[bin]]
 name = "tofu-search-cli"
 path = "src/bin/tofu_search_cli.rs"
-
-# Dedicated standalone stdio MCP server binary (zero CPython link).
-[[bin]]
-name = "tofu-search-mcp"
-path = "src/bin/tofu_search_mcp.rs"
 
 [features]
 # Pure-Rust library & CLI build by default (`--no-default-features` links zero
@@ -35,15 +30,6 @@ python = ["dep:pyo3"]
 pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 unicode-normalization = "0.1"
 rustc-hash = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-idna = "1"
-encoding_rs = "0.8"
-futures-util = "0.3"
-percent-encoding = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [profile.release]
 codegen-units = 1

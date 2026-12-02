@@ -1,15 +1,10 @@
-"""URL and content deduplication for search results.
-
-Authoritative URL canonicalization, shingling, and similarity grouping live in
-``rust/src/urlkey.rs`` and ``rust/src/dedup.rs``.
-"""
-
-from __future__ import annotations
+"""URL and content deduplication for search results."""
 
 import functools
 import importlib
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
@@ -18,48 +13,133 @@ _native = importlib.import_module('tofu_search._native_kernels').native
 __all__ = ['canonical_url_key', 'group_by_content', 'attach_similar_snippets',
            'dedup_by_content', 'dedup_by_full_content']
 
+_CJK_RE = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\u3040-\u30ff]')
+_PERCENT_ESCAPE_RE = re.compile(r'%([0-9a-fA-F]{2})')
+_UNRESERVED = frozenset(
+    'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~')
+_TRACKING_QUERY_KEYS = frozenset({
+    'dclid', 'fbclid', 'gclid', 'gbraid', 'msclkid', 'mc_cid', 'mc_eid',
+    's_cid', 'vero_conv', 'vero_id', 'wbraid', 'yclid', '_hsenc', '_hsmi',
+})
+
+
+def _decode_unreserved(match: re.Match) -> str:
+    char = chr(int(match.group(1), 16))
+    return char if char in _UNRESERVED else match.group(0).upper()
+
 
 def canonical_url_key(url: str) -> str:
-    """Return a conservative canonical key for cross-engine URL deduplication."""
-    if not url:
+    """Return a conservative canonical key for cross-engine URL deduplication.
+
+    Fragments and well-known analytics parameters never identify different page
+    content, while scheme, default ports, parameter order and percent-encoding
+    routinely differ across engines. Meaningful query parameters are preserved.
+    Unlike the old 150-character truncation, this never conflates two long URLs
+    that only diverge near the end.
+    """
+    raw = (url or '').strip()
+    if not raw:
         return ''
-    return _rb.call('dedup', {'action': 'canonical_url_key', 'url': str(url)})
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or '').lower().rstrip('.')
+        if not host:
+            return raw.lower().rstrip('/')
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        if port and not ((parts.scheme.lower() == 'http' and port == 80)
+                         or (parts.scheme.lower() == 'https' and port == 443)):
+            host = f'{host}:{port}'
+
+        path = _PERCENT_ESCAPE_RE.sub(_decode_unreserved, parts.path or '/')
+        if path != '/':
+            path = path.rstrip('/')
+
+        query = []
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            lowered = key.lower()
+            if lowered.startswith('utm_') or lowered in _TRACKING_QUERY_KEYS:
+                continue
+            query.append((key, value))
+        query.sort(key=lambda pair: (pair[0], pair[1]))
+        suffix = f'?{urlencode(query, doseq=True)}' if query else ''
+        return f'{host}{path}{suffix}'
+    except Exception:
+        return raw.lower().split('#', 1)[0].rstrip('/')
 
 
 def _text_to_shingles(text: str) -> set[str]:
-    return set(_rb.call('dedup', {'action': 'text_shingles', 'text': text or ''}))
+    """Convert text into a set of shingles (word tokens + CJK char bigrams).
+
+    For Latin text, splits on whitespace after lowering + stripping punctuation.
+    For CJK text (Chinese/Japanese/Korean), uses overlapping 2-char bigrams
+    since CJK has no word-boundary spaces.
+    """
+    text = text.lower()
+    tokens = set()
+
+    # Extract CJK character bigrams
+    cjk_chars = _CJK_RE.findall(text)
+    if cjk_chars:
+        for i in range(len(cjk_chars) - 1):
+            tokens.add(cjk_chars[i] + cjk_chars[i + 1])
+        # Also add individual CJK chars for short texts
+        if len(cjk_chars) < 6:
+            tokens.update(cjk_chars)
+
+    # Extract Latin words
+    latin = _CJK_RE.sub(' ', text)
+    latin = re.sub(r'[^\w\s]', ' ', latin)
+    for w in latin.split():
+        if len(w) > 1:  # skip single letters
+            tokens.add(w)
+
+    return tokens
 
 
-def _full_text_shingles(text: str) -> set[str]:
-    return set(_rb.call('dedup', {'action': 'full_text_shingles', 'text': text or ''}))
-
-
-def _group_indices(texts: list[str], threshold: float) -> list[list[int]]:
-    return _rb.call('dedup', {
-        'action': 'group_indices',
-        'texts': [t or '' for t in texts],
-        'threshold': float(threshold),
-    })
-
-
-def _full_content_duplicates(texts: list[str], threshold: float) -> list[int | None]:
-    return _rb.call('dedup', {
-        'action': 'full_content_duplicates',
-        'texts': [t or '' for t in texts],
-        'threshold': float(threshold),
-    })
+def _jaccard(a: set, b: set) -> float:
+    """Jaccard similarity between two sets."""
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 def group_by_content(results: list[dict], threshold: float = 0.45) -> list[list[dict]]:
-    """Group title/snippet overlap, preserving every original candidate."""
+    """Group title/snippet overlap, preserving every original candidate.
+
+    The first listing represents a group for snippet-only ranking. Similarity
+    is a presentation hint, not page equivalence or independent corroboration.
+    Rows remain request-owned references so completed fetch evidence survives.
+    """
     texts = [f"{(r.get('title') or '').strip()} {(r.get('snippet') or '').strip()}"
              for r in results]
     return [[results[index] for index in group]
             for group in _group_indices(texts, threshold)]
 
 
+def _group_indices(texts: list[str], threshold: float) -> list[list[int]]:
+    """Each text joins the first group whose representative reaches threshold."""
+    shingle_sets = [_text_to_shingles(text) for text in texts]
+    groups: list[list[int]] = []
+    for i, shingles in enumerate(shingle_sets):
+        for group in groups:
+            if _jaccard(shingles, shingle_sets[group[0]]) >= threshold:
+                group.append(i)
+                break
+        else:
+            groups.append([i])
+    return groups
+
+
 def dedup_by_content(results: list[dict], threshold: float = 0.45) -> list[dict]:
-    """Keep each snippet group's first listing (legacy lossy helper)."""
+    """Keep each snippet group's first listing (legacy lossy helper).
+
+    The search pipeline uses the groups directly to retain discovery URLs and
+    fetched evidence. This explicit helper preserves its existing ordering and
+    return shape for callers choosing to discard similar listings.
+    """
     if len(results) <= 1:
         return results
     keep = [group[0] for group in group_by_content(results, threshold)]
@@ -72,7 +152,13 @@ def dedup_by_content(results: list[dict], threshold: float = 0.45) -> list[dict]
 
 def attach_similar_snippets(results: list[dict], groups: list[list[dict]],
                             max_candidates: int, excluded_urls=()) -> None:
-    """Attach observed discovery listings within one shared identity allowance."""
+    """Attach observed discovery listings within one shared identity allowance.
+
+    Use one candidate per visible group per round, preserving provider arrival
+    order within groups. Do not merge rank votes or call these page duplicates.
+    Only pipeline-observed rows may supply these fields, never provider-supplied
+    nested metadata. Existing primary/mirror identities are not repeated.
+    """
     by_url = {row['url']: group for group in groups for row in group}
     seen = {row['url'] for row in results} | set(excluded_urls)
     for result in results:
@@ -107,6 +193,31 @@ def attach_similar_snippets(results: list[dict], groups: list[list[dict]],
             result['similar_snippets_omitted'] = omitted
 
 
+def _full_text_shingles(text: str) -> set[str]:
+    """Word/CJK trigrams for near-copy detection, bounded for predictable cost."""
+    if not text:
+        return set()
+    # The head contains the article identity; the tail helps distinguish pages
+    # with a shared site template. The extractor's link inventory is excluded.
+    marker = text.find('--- Page Links ---')
+    if marker >= 0:
+        text = text[:marker]
+    if len(text) > 28_000:
+        text = text[:24_000] + '\n' + text[-4_000:]
+    lowered = text.lower()
+    latin = re.findall(r'[a-z0-9_]{2,}', _CJK_RE.sub(' ', lowered))
+    cjk = _CJK_RE.findall(lowered)
+    shingles = {
+        'w:' + '\x1f'.join(latin[i:i + 3])
+        for i in range(max(0, len(latin) - 2))
+    }
+    shingles.update(
+        'c:' + ''.join(cjk[i:i + 3])
+        for i in range(max(0, len(cjk) - 2))
+    )
+    return shingles
+
+
 def _merge_duplicate_evidence(kept: dict, duplicate: dict) -> None:
     sources = []
     for result in (kept, duplicate):
@@ -125,7 +236,12 @@ def _merge_duplicate_evidence(kept: dict, duplicate: dict) -> None:
 
 
 def dedup_by_full_content(results: list[dict], threshold: float = 0.78) -> list[dict]:
-    """Remove fetched mirrors/syndicated copies before LLM filtering and output."""
+    """Remove fetched mirrors/syndicated copies before LLM filtering and output.
+
+    Snippet dedup runs before fetching; this second pass catches different URLs
+    whose extracted articles are actual near-copies. Snippet-only candidates are
+    retained because there is no content evidence on which to collapse them.
+    """
     if len(results) <= 1:
         return results
     decisions = _full_content_duplicates(
@@ -144,13 +260,32 @@ def dedup_by_full_content(results: list[dict], threshold: float = 0.78) -> list[
     return kept
 
 
-PYTHON_KERNELS = {
-    '_group_indices': _group_indices,
-    '_full_content_duplicates': _full_content_duplicates,
-    '_text_to_shingles': _text_to_shingles,
-    '_full_text_shingles': _full_text_shingles,
-    'canonical_url_key': canonical_url_key,
-}
+def _full_content_duplicates(texts: list[str], threshold: float) -> list[int | None]:
+    """Per text: None keeps it, k names the kept position it near-copies."""
+    fingerprints = [_full_text_shingles(text) for text in texts]
+    kept_indices: list[int] = []
+    decisions: list[int | None] = []
+    for idx, fp in enumerate(fingerprints):
+        duplicate_of = None
+        if fp:
+            for kept_pos, kept_idx in enumerate(kept_indices):
+                other = fingerprints[kept_idx]
+                if other and _jaccard(fp, other) >= threshold:
+                    duplicate_of = kept_pos
+                    break
+        if duplicate_of is None:
+            kept_indices.append(idx)
+        decisions.append(duplicate_of)
+    return decisions
+
+
+# The Python bodies above are the parity oracle; the native kernels replace the
+# membership decisions when the extension is installed. Row handling stays here.
+PYTHON_KERNELS = {'_group_indices': _group_indices,
+                  '_full_content_duplicates': _full_content_duplicates,
+                  '_text_to_shingles': _text_to_shingles,
+                  '_full_text_shingles': _full_text_shingles,
+                  'canonical_url_key': canonical_url_key}
 if _native is not None:
     _group_indices = _native.group_indices
     _full_content_duplicates = _native.full_content_duplicates
@@ -160,6 +295,6 @@ if _native is not None:
         if type(url) is str or url is None:
             try:
                 return _native.canonical_url_key(url)
-            except UnicodeEncodeError:
+            except UnicodeEncodeError:  # lone surrogates cannot cross into Rust
                 pass
         return PYTHON_KERNELS['canonical_url_key'](url)

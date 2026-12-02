@@ -6,6 +6,7 @@ of absence. Public SearchResultList identity remains with the orchestrator.
 """
 import requests
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
@@ -35,76 +36,35 @@ def attach_search_diagnostics(final_results, *, query, engines_run, engine_count
                                deadline_secs,
                                constraint_scopes, constraint_rejected, unverified,
                                unverified_preview, irrelevant_urls, fallback_attempts):
-    if not final_results:
-        total_engines = len(engines_run)
-        errored = len(engine_errors)
-        empty = len(engine_empty)
-        if errored == total_engines:
-            reason = 'network_error'
-            reason_detail = ('All %d search engines reported errors; this does not establish '
-                             'a general Internet connectivity failure.' % total_engines)
-        elif errored > 0 and errored >= empty:
-            reason = 'partial_network_error'
-            failed_names = ', '.join(sorted(engine_errors.keys()))
-            reason_detail = (
-                '%d/%d engines reported errors (%s); other engines did not provide '
-                'usable evidence.' % (errored, total_engines, failed_names)
-            )
-        else:
-            reason = 'no_matches'
-            reason_detail = (
-                'The available engines supplied no matching results; coverage is not exhaustive.'
-            )
-        if engine_unavailable and not engine_counts:
-            reason = 'partial_network_error'
-            reason_detail = 'Some engines were unavailable; available engines supplied no usable evidence.'
-        if engine_unrelated and not engine_counts:
-            reason = 'unrelated_serp'
-            reason_detail = (
-                'The answering engine(s) returned only unrelated locale/trending '
-                'results under this query; no distinctive query identifier was present. '
-                'This is not proof of absence.'
-            )
-        if constraint_rejected or unverified or irrelevant_urls:
-            reason = 'no_usable_evidence'
-            reason_detail = 'Returned candidates did not establish query-relevant evidence; this is not proof of absence.'
-        if deadline_hit:
-            reason = 'deadline'
-            reason_detail = (
-                'The search wall-clock budget (%ds) expired before any page '
-                'could be fetched and cleaned (slow/unreachable hosts).' % deadline_secs
-            )
-        diag = {
-            'reason': reason,
-            'reason_detail': reason_detail,
-            'engine_errors': engine_errors,
-            'engine_empty': engine_empty,
-            'engine_ok': list(engine_counts.keys()),
-            'deadline_hit': deadline_hit,
-        }
-        final_results._search_diag = diag
-        logger.warning('[Search] 0 final results — diag: reason=%s errors=%s empty=%s query=%r',
-                       reason, list(engine_errors.keys()), engine_empty, query[:80])
-
-    diag = dict(getattr(final_results, '_search_diag', None) or {})
-    diag.update({
-        'engine_ok': list(engine_counts), 'engine_empty': engine_empty,
-        'engine_errors': engine_errors, 'engine_error_facts': engine_error_facts,
-        'engine_unavailable': engine_unavailable,
-        'engine_warnings': engine_warnings,
-        'unrelated_serps': engine_unrelated,
-        'deadline_hit': deadline_hit,
+    existing_diag = dict(getattr(final_results, '_search_diag', None) or {})
+    unverified_candidates = [
+        {'url': r['url'], 'title': str(r.get('title') or '')[:160],
+         **{key: r[key] for key in ('similar_snippets', 'similar_snippets_omitted') if key in r}}
+        for r in unverified_preview
+    ]
+    diag = _rb.call('engine_ops', {
+        'action': 'build_search_diagnostics',
+        'usable_count': len(final_results),
+        'engines_run_count': len(engines_run),
+        'engine_ok': list(engine_counts),
+        'engine_empty': list(engine_empty),
+        'engine_errors': dict(engine_errors),
+        'engine_error_facts': dict(engine_error_facts),
+        'engine_unavailable': dict(engine_unavailable),
+        'engine_warnings': dict(engine_warnings) if isinstance(engine_warnings, dict) else engine_warnings,
+        'engine_unrelated': dict(engine_unrelated),
+        'deadline_hit': bool(deadline_hit),
+        'deadline_secs': int(deadline_secs),
         'site_constraints': [scope for _, scope in constraint_scopes],
-        'constraint_rejected': constraint_rejected,
-
-        'fallback_attempts': fallback_attempts,
+        'constraint_rejected': int(constraint_rejected),
+        'fallback_attempts': list(fallback_attempts),
         'weak_match_count': sum(r.get('relevance') == 'weak_match' for r in unverified),
         'unverified_count': len(unverified),
-        'unverified_candidates': [
-            {'url': r['url'], 'title': str(r.get('title') or '')[:160],
-             **{key: r[key] for key in ('similar_snippets', 'similar_snippets_omitted') if key in r}}
-            for r in unverified_preview],
-        'usable_count': len(final_results),
-        'source_coverage': 'unknown',
-    })
+        'unverified_candidates': unverified_candidates,
+        'irrelevant_count': len(irrelevant_urls),
+        'existing_diag': existing_diag,
+    }, sanitize=True, strict=False)
+    if not final_results:
+        logger.warning('[Search] 0 final results — diag: reason=%s errors=%s empty=%s query=%r',
+                       diag.get('reason'), list(engine_errors.keys()), engine_empty, query[:80])
     final_results._search_diag = diag

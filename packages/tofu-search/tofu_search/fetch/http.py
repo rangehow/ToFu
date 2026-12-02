@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import requests as _requests_mod
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.fetch.http_response import read_response_body
 from tofu_search.fetch.request_budget import (
@@ -78,26 +79,6 @@ def normalize_browser_result(value) -> BrowserFetchResult:
 
 # ── Browser fallback timeout ──
 _BROWSER_TIMEOUT = 15
-
-# ── Domains where browser fallback consistently fails (paywalls, login walls) ──
-_BROWSER_SKIP_DOMAINS = frozenset({
-    'medium.com',
-    'stackademic.com',
-    'towardsdatascience.com',
-    'betterprogramming.pub',
-    'levelup.gitconnected.com',
-    'tandfonline.com',
-    'preprints.org',
-    'ouci.dntb.gov.ua',
-    'ieeexplore.ieee.org',
-    'dl.acm.org',
-    'link.springer.com',
-    'wiley.com',
-    'onlinelibrary.wiley.com',
-    'jstor.org',
-    'nature.com',
-    'science.org',
-})
 
 __all__ = [
     'HttpError',
@@ -324,14 +305,15 @@ def try_browser_fetch_outcome(url, max_chars, reason='unknown'):
         return BrowserFetchResult()
     try:
         # ── Skip known-paywall domains that never succeed via browser ──
-        domain = urlparse(url).netloc.lower()
-        bare_domain = domain[4:] if domain.startswith('www.') else domain
-        if bare_domain in _BROWSER_SKIP_DOMAINS or any(
-                bare_domain.endswith('.' + d) for d in _BROWSER_SKIP_DOMAINS):
+        skip_domain = _rb.call('readers', {
+            'action': 'is_browser_skip_domain',
+            'url': url or '',
+        })
+        if skip_domain:
             with _browser_fallback_lock:
                 _browser_fallback_stats['skipped'] += 1
             logger.debug('[Fetch] Browser fallback skipped (paywall domain %s) — %s',
-                         bare_domain, url[:80])
+                         skip_domain, url[:80])
             return None
 
         if not provider.is_connected():

@@ -103,7 +103,7 @@ pub fn format_commas(n: usize) -> String {
     let bytes = digits.as_bytes();
     let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
     for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
+        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
             out.push(',');
         }
         out.push(b as char);
@@ -701,7 +701,7 @@ pub fn author_surnames(authors: &[String]) -> BTreeSet<String> {
 }
 
 /// Three-state verification verdict (`verified` | `suspicious` | `unverifiable`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VerificationVerdict {
     pub state: String,
     pub tier: Option<u8>,

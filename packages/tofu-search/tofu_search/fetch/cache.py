@@ -12,7 +12,6 @@ through the existing per-hop URL and SSRF checks in fetch.utils.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
-from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import json
@@ -25,6 +24,7 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 import requests
 from urllib3.response import HTTPResponse
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.generated_url_blocklist import blocked_url
 from tofu_search.log import get_logger
@@ -123,22 +123,22 @@ def _wire_url(url):
 
 
 def _directives(response):
-    """Parse HTTP quoted directive values without treating them as flags."""
-    return {key.lower(): value for key, value in requests.utils.parse_dict_header(
-        response.headers.get('Cache-Control', '')).items()}
+    """Parse HTTP quoted directive values via pure Rust."""
+    return _rb.call('readers', {
+        'action': 'parse_cache_control',
+        'header': response.headers.get('Cache-Control', '') or '',
+    })
 
 
 def _valid_head_range(response, request, wire_bytes):
-    """Accept only an explicit, coherent zero-based head byte range."""
-    requested = re.fullmatch(r'bytes=0-(\d+)', request.headers.get('Range', ''), re.I)
-    returned = re.fullmatch(r'bytes 0-(\d+)/(\d+)',
-                            response.headers.get('Content-Range', ''), re.I)
-    length = response.headers.get('Content-Length', '')
-    if not requested or not returned or not length.isdigit():
-        return False
-    last, total = int(returned.group(1)), int(returned.group(2))
-    return (last <= int(requested.group(1)) and total > last
-            and int(length) == last + 1 and wire_bytes == int(length))
+    """Accept only an explicit, coherent zero-based head byte range via pure Rust."""
+    return bool(_rb.call('readers', {
+        'action': 'valid_head_range',
+        'range': request.headers.get('Range', '') or '',
+        'content_range': response.headers.get('Content-Range', '') or '',
+        'content_length': response.headers.get('Content-Length', '') or '',
+        'wire_bytes': int(wire_bytes) if isinstance(wire_bytes, int) else -1,
+    }))
 
 
 def _complete_body(response, observed_bytes, *, raw_position, consumed_at_send):
@@ -194,35 +194,22 @@ def _complete_body(response, observed_bytes, *, raw_position, consumed_at_send):
 
 
 def _freshness(response, received_at):
-    """Return (admitted, expiry) under the origin's stated HTTP freshness."""
-    directives = _directives(response)
-    if set(directives) & {'private', 'no-store', 'no-cache'}:
-        return False, None
-    if 'Set-Cookie' in response.headers or 'Vary' in response.headers:
-        return False, None
-    try:
-        age = response.headers.get('Age', '0')
-        if not age.isdigit():
-            return False, None
-        age = int(age)
-        date = response.headers.get('Date')
-        date = parsedate_to_datetime(date).timestamp() if date else received_at
-        age = max(age, received_at - date, 0)
-        max_age = directives.get('s-maxage', directives.get('max-age'))
-        if 's-maxage' in directives or 'max-age' in directives:
-            if not isinstance(max_age, str) or not max_age.isdigit():
-                return False, None
-            expiry = received_at + int(max_age) - age
-        elif response.headers.get('Expires'):
-            expiry = received_at + parsedate_to_datetime(
-                response.headers['Expires']).timestamp() - date - age
-        elif 'must-revalidate' in directives or 'proxy-revalidate' in directives:
-            return False, None
-        else:
-            expiry = None
-        return expiry is None or expiry > received_at, expiry
-    except (OverflowError, TypeError, ValueError):
-        return False, None
+    """Return (admitted, expiry) under the origin's stated HTTP freshness via pure Rust."""
+    payload = {
+        'action': 'evaluate_http_freshness',
+        'cache_control': response.headers.get('Cache-Control', '') or '',
+        'has_set_cookie': 'Set-Cookie' in response.headers,
+        'has_vary': 'Vary' in response.headers,
+        'received_at': float(received_at),
+    }
+    if 'Age' in response.headers:
+        payload['age'] = str(response.headers.get('Age'))
+    if response.headers.get('Date'):
+        payload['date'] = str(response.headers.get('Date'))
+    if response.headers.get('Expires'):
+        payload['expires'] = str(response.headers.get('Expires'))
+    res = _rb.call('readers', payload)
+    return bool(res.get('admitted')), res.get('expiry')
 
 
 @dataclass(frozen=True)

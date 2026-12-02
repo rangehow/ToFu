@@ -15,9 +15,9 @@ of them a partially initialized module. ``tests/test_import_graph.py`` checks
 the whole package.
 """
 
-import json
 import time
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.http_client import http_get, http_post
 from tofu_search.log import get_logger
 
@@ -69,36 +69,8 @@ def _fetch_json(url, *, params=None, headers=None, timeout=_TIMEOUT,
 
 
 def _parse_sse_frames(text):
-    """Return the LAST JSON object carried by an SSE body, or None.
-
-    MCP's ``streamable-http`` transport is defined as returning *either*
-    ``application/json`` or ``text/event-stream``; a server may answer a single
-    ``tools/call`` with a one-frame event stream. Frames look like::
-
-        event: message
-        data: {"jsonrpc":"2.0","id":1,"result":{...}}
-
-    Multi-line ``data:`` continuations are joined, and the last parseable frame
-    wins (progress notifications may precede the real result).
-    """
-    payloads = []
-    buf = []
-    for raw in text.splitlines():
-        line = raw.rstrip('\r')
-        if line.startswith('data:'):
-            buf.append(line[5:].lstrip())
-        elif not line.strip():
-            if buf:
-                payloads.append('\n'.join(buf))
-                buf = []
-    if buf:
-        payloads.append('\n'.join(buf))
-    for chunk in reversed(payloads):
-        try:
-            return json.loads(chunk)
-        except Exception:
-            continue
-    return None
+    """Return the LAST JSON object carried by an SSE body, or None."""
+    return _rb.call('travel', {'action': 'parse_sse_frames', 'text': text or ''})
 
 
 def _decode_body(resp, label=''):

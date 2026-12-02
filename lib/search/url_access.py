@@ -14,14 +14,7 @@ refusal display lazily uses the browser URL/credential projection.
 
 from __future__ import annotations
 
-import re
-
-from lib.search.url_blocklist import blocked_url
-
-# Absolute http(s) URLs inside a shell command or a tool argument. Stops at
-# shell whitespace, quotes and the common closing delimiters, so a URL written
-# in a Python string or a JSON array is still found without swallowing syntax.
-_URL_TOKEN = re.compile(r'https?://[^\s"\'<>`)\]},;]+')
+from lib.search import _rust_cli as _rc
 
 
 def _entries():
@@ -30,8 +23,14 @@ def _entries():
 
 
 def blocked_url_message(url: str, *, owner_user_id=None) -> str | None:
-    """Match the original URL; project only the returned refusal text."""
-    entry = blocked_url(url, _entries())
+    """Match the original URL via Rust; project only the returned refusal text."""
+    if not isinstance(url, str):
+        return None
+    entry = _rc.call('safety', {
+        'action': 'blocked_url',
+        'url': url,
+        'entries': [str(e) for e in _entries()],
+    })
     if entry is None:
         return None
     return _format_blocked_url(url, entry, owner_user_id=owner_user_id)
@@ -58,12 +57,12 @@ def _format_blocked_url(url, entry, *, owner_user_id=None):
 
 
 def _first_blocked_url(text):
-    for match in _URL_TOKEN.finditer(text or ''):
-        original_url = match.group(0)
-        entry = blocked_url(original_url, _entries())
-        if entry is not None:
-            return original_url, entry
-    return None
+    hit = _rc.call('host_search', {
+        'action': 'find_first_blocked_url',
+        'text': text or '',
+        'entries': [str(e) for e in _entries()],
+    })
+    return (hit[0], hit[1]) if hit else None
 
 
 def blocked_text_message(text: str, *, owner_user_id=None) -> str | None:

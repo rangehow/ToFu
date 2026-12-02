@@ -28,8 +28,8 @@ import lib as _lib
 from lib.config_dir import config_path as _config_path
 from lib.json_store import JsonStoreReadError, update_json_atomic
 from lib.log import audit_log, get_logger
+from lib.search import _rust_cli as _rc
 from lib.search.saved_domain_lists import saved_skip_domains, store_skip_domains
-from lib.search.url_blocklist import same_blocklist_entry, valid_blocklist_entry
 
 logger = get_logger(__name__)
 
@@ -40,32 +40,11 @@ ADJUSTABLE_KEYS = ('block_domain', 'unblock_domain')
 
 
 def normalise_domain(domain: str) -> str:
-    """Legacy fetch-quality domain normaliser (scheme/www/port stripped).
-
-    The optimizer uses this for its separate fetch-quality skips. Operator
-    bans must NOT use it: stripping www or a port changes their scope.
-
-    An entry is either a bare host (``example.com`` — port stripped, since
-    host rules are port-independent) or a host plus URL path
-    (``example.com/private``). The path is PRESERVED: stripping it would
-    silently widen a request to block one repository or directory into
-    blocking the whole host. ``*`` stays intact as a one-segment wildcard
-    (``github.com/*/terminal-bench``). Matching semantics live in
-    :mod:`lib.search.url_blocklist`.
-    """
-    dom = (domain or '').strip().lower()
-    if dom.startswith('http://') or dom.startswith('https://'):
-        dom = dom.split('://', 1)[1]
-    if dom.startswith('www.'):
-        dom = dom[4:]
-    dom = dom.split('?', 1)[0].split('#', 1)[0]
-    if '/' in dom:
-        host, _, path = dom.partition('/')
-        host = host.split(':', 1)[0]
-        return host + '/' + path.strip('/')
-    if ':' in dom:
-        dom = dom.split(':', 1)[0]
-    return dom
+    """Legacy fetch-quality domain normaliser (scheme/www/port stripped, Rust-backed)."""
+    return _rc.call('host_search', {
+        'action': 'normalise_domain',
+        'domain': str(domain or ''),
+    })
 
 
 def read_effective() -> dict:
@@ -92,30 +71,18 @@ def apply_updates(changes: dict) -> dict:
 
 
 def _apply_updates_locked(changes: dict) -> dict:
-    """Persist and hot-apply one blocklist update in commit order."""
+    """Persist and hot-apply one blocklist update in commit order (Rust-backed)."""
     changes = dict(changes or {})
     result = {'ok': True, 'applied': {}, 'errors': {},
               'effective': read_effective()}
 
-    domains_to_block: list[str] = []
-    domains_to_unblock: list[str] = []
-    for alias, bucket in (('block_domain', domains_to_block),
-                          ('unblock_domain', domains_to_unblock)):
-        raw = changes.pop(alias, None)
-        if raw is None:
-            continue
-        items = raw if isinstance(raw, list) else [raw]
-        for item in items:
-            dom = str(item or '').strip()
-            if valid_blocklist_entry(dom):
-                bucket.append(dom)
-            else:
-                result['errors'][alias] = f'invalid domain: {item!r}'
-
-    for key in changes:
-        result['errors'][key] = (
-            f'{key!r} is not adjustable: search limits are fixed defaults '
-            f'(allowed: {", ".join(ADJUSTABLE_KEYS)})')
+    plan = _rc.call('host_search', {
+        'action': 'plan_settings_updates',
+        'changes': changes,
+    }, sanitize=True, strict=False)
+    domains_to_block: list[str] = list(plan.get('domains_to_block') or ())
+    domains_to_unblock: list[str] = list(plan.get('domains_to_unblock') or ())
+    result['errors'].update(plan.get('errors') or {})
 
     if not domains_to_block and not domains_to_unblock:
         if result['errors']:
@@ -132,11 +99,12 @@ def _apply_updates_locked(changes: dict) -> dict:
         if not isinstance(search_cfg, dict):
             search_cfg = {}
             data['search'] = search_cfg
-        current = saved_skip_domains(search_cfg)
-        current |= set(domains_to_block)
-        current = {entry for entry in current
-                   if not any(same_blocklist_entry(entry, requested)
-                              for requested in domains_to_unblock)}
+        current = _rc.call('host_search', {
+            'action': 'mutate_skip_domains',
+            'current': sorted(saved_skip_domains(search_cfg)),
+            'to_block': domains_to_block,
+            'to_unblock': domains_to_unblock,
+        })
         store_skip_domains(search_cfg, current)
         if domains_to_block:
             result['applied']['block_domain'] = sorted(set(domains_to_block))

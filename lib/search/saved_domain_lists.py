@@ -32,29 +32,20 @@ import time.
 
 from __future__ import annotations
 
+from lib.search import _rust_cli as _rc
+
 SKIP_DOMAINS_SCHEMA_KEY = 'skip_domains_schema'
 SKIP_DOMAINS_SCHEMA = 2
 
-# The fetcher's built-in skip hosts exactly as schema-1 writers seeded them.
-# Frozen history: changing tofu-search's NO_TEXT_DOMAINS must not change it.
-_SCHEMA_1_SEEDED_HOSTS = frozenset({
-    'youtube.com', 'youtu.be', 'twitter.com', 'x.com',
-    'facebook.com', 'instagram.com', 'tiktok.com',
-    'linkedin.com', 'discord.com',
-})
-
-
-def _saved_list(search_section, key) -> set:
-    entries = search_section.get(key) if isinstance(search_section, dict) else None
-    return set(entries) if isinstance(entries, list) else set()
-
 
 def saved_skip_domains(search_section) -> set:
-    """Operator bans saved in a ``search`` section (empty when none are saved)."""
-    entries = _saved_list(search_section, 'skip_domains')
-    if entries and search_section.get(SKIP_DOMAINS_SCHEMA_KEY) != SKIP_DOMAINS_SCHEMA:
-        entries -= _SCHEMA_1_SEEDED_HOSTS
-    return entries
+    """Operator bans saved in a ``search`` section (Rust-backed)."""
+    if not isinstance(search_section, dict) or not search_section.get('skip_domains'):
+        return set()
+    return set(_rc.call('host_search', {
+        'action': 'saved_skip_domains',
+        'search_section': search_section,
+    }, sanitize=True, strict=False))
 
 
 class SavedDomainListError(ValueError):
@@ -62,43 +53,19 @@ class SavedDomainListError(ValueError):
 
 
 def strict_saved_skip_domains(settings) -> set:
-    """Read operator bans only when the saved shape is unambiguous.
-
-    ``saved_skip_domains`` intentionally maps malformed lists to an empty set
-    for display and non-security consumers. Security boundaries (the browser
-    queue and page preview) must not treat that as permission, so this function
-    applies the saved-data contract instead:
-
-    * an absent ``search`` section, absent ``skip_domains`` and explicit ``[]``
-      are legal empty policies;
-    * a list without ``skip_domains_schema`` is the documented schema-1 form and
-      drops exactly the historical seeded hosts;
-    * an unsupported/unknown schema, a present schema with no list, a non-list,
-      or a non-string entry raises ``SavedDomainListError``. A schema field is
-      checked even when the list is absent so corruption is never read as an
-      empty rule set.
-
-    ``settings`` is the top-level saved document. Values are never included in
-    the exception message.
-    """
-    if not isinstance(settings, dict):
-        raise SavedDomainListError('settings store must be an object')
-    if 'search' not in settings or settings['search'] is None:
-        return set()
-    search = settings['search']
-    if not isinstance(search, dict):
-        raise SavedDomainListError('search settings must be an object')
-    if SKIP_DOMAINS_SCHEMA_KEY in search:
-        schema = search[SKIP_DOMAINS_SCHEMA_KEY]
-        if (isinstance(schema, bool) or not isinstance(schema, int)
-                or schema != SKIP_DOMAINS_SCHEMA):
-            raise SavedDomainListError('unsupported search.skip_domains_schema')
-    if 'skip_domains' not in search:
-        return set()
-    entries = search['skip_domains']
-    if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+    """Read operator bans only when the saved shape is unambiguous (Rust-backed)."""
+    if (isinstance(settings, dict)
+            and isinstance(settings.get('search'), dict)
+            and 'skip_domains' in settings['search']
+            and not isinstance(settings['search']['skip_domains'], list)):
         raise SavedDomainListError('search.skip_domains must be a list of strings')
-    return saved_skip_domains(search)
+    res = _rc.call('host_search', {
+        'action': 'strict_saved_skip_domains',
+        'settings': settings,
+    }, sanitize=True, strict=False)
+    if not res.get('ok'):
+        raise SavedDomainListError(res.get('error') or 'invalid saved skip_domains')
+    return set(res['entries'])
 
 
 def store_skip_domains(search_section: dict, entries) -> list:
@@ -110,8 +77,13 @@ def store_skip_domains(search_section: dict, entries) -> list:
 
 
 def saved_fetch_skip_domains(search_section) -> set:
-    """Fetch-quality skips saved in a ``search`` section (empty when none are saved)."""
-    return _saved_list(search_section, 'fetch_skip_domains')
+    """Fetch-quality skips saved in a ``search`` section (Rust-backed)."""
+    if not isinstance(search_section, dict) or not search_section.get('fetch_skip_domains'):
+        return set()
+    return set(_rc.call('host_search', {
+        'action': 'saved_fetch_skip_domains',
+        'search_section': search_section,
+    }, sanitize=True, strict=False))
 
 
 __all__ = [

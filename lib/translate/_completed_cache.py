@@ -1,28 +1,61 @@
-"""File-backed completed translations for one task's preview lifetime.
+"""File-backed completed translations for one task's preview lifetime."""
 
-One lazy anonymous file stores source/translation pairs; views retain only keys
-and byte ranges. Pair publication follows complete writes, so failed replacement
-preserves the prior paid result. Empty views release the file. Callers serialize
-snapshot/commit/cancel through their task cache lock; no durable authority lives
-here and no worker or admission quota is introduced.
-"""
 from collections.abc import Mapping, MutableMapping
 from contextlib import nullcontext
 import os
 import tempfile
 
+from lib.knowledge import _rust_bridge
+
+_call = _rust_bridge.call
+
+
+def _tag(key):
+    return ['i', key] if isinstance(key, int) and not isinstance(key, bool) else ['s', str(key)]
+
+
+def _write_all(stream, raw, progress_err):
+    view = memoryview(raw)
+    while view:
+        written = stream.write(view)
+        if not written:
+            raise OSError(progress_err)
+        view = view[written:]
+
+
+def _copy_ranges(src, entries, opener, incomplete_err, progress_err):
+    replacement = opener(mode='w+b', buffering=0)
+    offsets = []
+    try:
+        for offset, length in entries:
+            offsets.append(replacement.tell())
+            src.seek(offset)
+            remaining = length
+            while remaining:
+                chunk = src.read(min(remaining, 65536))
+                if not chunk:
+                    raise OSError(incomplete_err)
+                _write_all(replacement, chunk, progress_err)
+                remaining -= len(chunk)
+    except BaseException:
+        replacement.close()
+        raise
+    return replacement, offsets
+
 
 class CompletedTranslationCache:
     def __init__(self):
         self._file = None
-        self._ranges = {}
-        self._counts = {'originals': 0, 'translations': 0}
-        self._live_bytes = 0
-        self._stored_bytes = 0
+        self._handle = _call('translate_completed_cache_new', {})['handle']
+        self._gen = _rust_bridge.daemon_generation()
+
+    def __del__(self):
+        h = getattr(self, '_handle', None)
+        if h is not None:
+            _rust_bridge.queue_drop('translate_completed_cache_drop', {'handle': h}, getattr(self, '_gen', None))
 
     def view(self, field):
-        if field not in self._counts:
-            raise ValueError('unknown translation cache field')
+        _call('translate_completed_cache_validate_field', {'field': field})
         return _TextView(self, field)
 
     def _append(self, raw):
@@ -30,39 +63,30 @@ class CompletedTranslationCache:
             self._file = tempfile.TemporaryFile(mode='w+b', buffering=0)
         offset = self._file.seek(0, 2)
         try:
-            remaining = memoryview(raw)
-            while remaining:
-                written = self._file.write(remaining)
-                if not written:
-                    raise OSError('translation cache write made no progress')
-                remaining = remaining[written:]
-        finally:
-            self._stored_bytes = self._file.seek(0, 2)
-        return offset
-
-    def _publish(self, field, key, offset, length):
-        identity = (field, key)
-        previous = self._ranges.get(identity)
-        if previous is None:
-            self._counts[field] += 1
-        self._live_bytes += length - (previous[1] if previous else 0)
-        self._ranges[identity] = (offset, length)
+            _write_all(self._file, raw, 'translation cache write made no progress')
+        except BaseException:
+            _call('translate_completed_cache_set_stored_bytes', {'handle': self._handle, 'stored_bytes': self._file.seek(0, 2)})
+            raise
+        return offset, self._file.seek(0, 2)
 
     def put_pair(self, key, original, translation):
-        source, result = original.encode('utf-8'), translation.encode('utf-8')
-        offset = self._append(source + result)
-        self._publish('originals', key, offset, len(source))
-        self._publish('translations', key, offset + len(source), len(result))
-        self._try_reclaim()
+        src, dst = original.encode('utf-8'), translation.encode('utf-8')
+        offset, stored = self._append(src + dst)
+        self._try_reclaim(_call('translate_completed_cache_put_pair', {
+            'handle': self._handle, 'key': _tag(key), 'orig_offset': offset, 'orig_len': len(src),
+            'trans_offset': offset + len(src), 'trans_len': len(dst), 'stored_bytes': stored,
+        }))
 
     def _set(self, field, key, text):
         raw = text.encode('utf-8')
-        offset = self._append(raw)
-        self._publish(field, key, offset, len(raw))
-        self._try_reclaim()
+        offset, stored = self._append(raw)
+        self._try_reclaim(_call('translate_completed_cache_set', {
+            'handle': self._handle, 'field': field, 'key': _tag(key),
+            'offset': offset, 'length': len(raw), 'stored_bytes': stored,
+        }))
 
     def _read(self, field, key):
-        offset, length = self._ranges[(field, key)]
+        offset, length = _call('translate_completed_cache_get_range', {'handle': self._handle, 'field': field, 'key': _tag(key)})
         self._file.seek(offset)
         raw = self._file.read(length)
         if len(raw) != length:
@@ -70,135 +94,117 @@ class CompletedTranslationCache:
         return raw.decode('utf-8')
 
     def _delete(self, field, key):
-        _, length = self._ranges.pop((field, key))
-        self._counts[field] -= 1
-        self._live_bytes -= length
-        self._try_reclaim()
+        self._try_reclaim(_call('translate_completed_cache_delete', {'handle': self._handle, 'field': field, 'key': _tag(key)}))
 
-    def _try_reclaim(self):
+    def _clear_field(self, field):
+        self._try_reclaim(_call('translate_completed_cache_clear_field', {'handle': self._handle, 'field': field}))
+
+    def _try_reclaim(self, plan):
         try:
-            self._reclaim()
+            self._reclaim(plan)
         except OSError:
-            # Housekeeping cannot revoke accepted ranges. A failed copy keeps
-            # the original file; the next mutation may retry reclamation.
             from lib.log import get_logger
             get_logger(__name__).warning('[IncTranslate] completed cache reclamation deferred')
 
-    def _reclaim(self):
-        if self._file is None:
+    def _reclaim(self, plan):
+        action = plan['action']
+        if action == 'none' or self._file is None:
             return
-        if not self._ranges:
+        if action == 'close':
             self._file.close()
             self._file = None
-            self._stored_bytes = 0
             return
-        if self._stored_bytes <= self._live_bytes * 2:
-            return
-        replacement = tempfile.TemporaryFile(mode='w+b', buffering=0)
-        ranges = {}
-        try:
-            for identity, (offset, length) in self._ranges.items():
-                start = replacement.tell()
-                self._file.seek(offset)
-                remaining = length
-                while remaining:
-                    raw = self._file.read(min(remaining, 64 * 1024))
-                    if not raw:
-                        raise OSError('translation cache reclamation found an incomplete range')
-                    view = memoryview(raw)
-                    while view:
-                        written = replacement.write(view)
-                        if not written:
-                            raise OSError('translation cache reclamation made no progress')
-                        view = view[written:]
-                    remaining -= len(raw)
-                ranges[identity] = (start, length)
-        except BaseException:
-            replacement.close()
-            raise
-        previous = self._file
-        self._file, self._ranges = replacement, ranges
-        self._stored_bytes = self._live_bytes
-        previous.close()
+        replacement, offsets = _copy_ranges(
+            self._file, plan['entries'], tempfile.TemporaryFile,
+            'translation cache reclamation found an incomplete range',
+            'translation cache reclamation made no progress',
+        )
+        _call('translate_completed_cache_commit_reclaim', {'handle': self._handle, 'offsets': offsets})
+        prev = self._file
+        self._file = replacement
+        prev.close()
 
     def freeze(self, *, read_lock=None):
         """Pin immutable ranges and their file until a borrowed commit returns."""
-        ranges = dict(self._ranges)
-        file = None
-        if ranges:
-            descriptor = os.dup(self._file.fileno())
+        res = _call('translate_completed_cache_freeze', {'handle': self._handle})
+        gen, file = _rust_bridge.daemon_generation(), None
+        if res['has_entries']:
+            fd = os.dup(self._file.fileno())
             try:
-                file = os.fdopen(descriptor, 'rb', buffering=0)
+                file = os.fdopen(fd, 'rb', buffering=0)
             except BaseException:
-                os.close(descriptor)
+                os.close(fd)
+                _rust_bridge.queue_drop('translate_completed_cache_drop_frozen', {'handle': res['handle']}, gen)
                 raise
-        return _FrozenCache(file, ranges, dict(self._counts), read_lock)
+        return _FrozenCache(file, res['handle'], gen, read_lock)
 
     def clear(self):
-        self._ranges.clear()
-        self._counts = {'originals': 0, 'translations': 0}
-        self._live_bytes = 0
-        self._reclaim()
+        self._reclaim(_call('translate_completed_cache_clear', {'handle': self._handle}))
 
     def snapshot(self):
-        return {'originals': self._counts['originals'], 'translations': self._counts['translations'],
-                'liveBytes': self._live_bytes, 'fileBytes': self._stored_bytes,
-                'fileOpen': self._file is not None}
+        return _call('translate_completed_cache_snapshot', {'handle': self._handle})
 
 
-class _TextView(MutableMapping):
-    def __init__(self, cache, field):
-        self._cache, self._field = cache, field
+class _BaseTextView:
+    _prefix: str = ''
+
+    def __init__(self, owner, field):
+        self._owner, self._field = owner, field
 
     def __getitem__(self, key):
-        return self._cache._read(self._field, key)
-
-    def __setitem__(self, key, value):
-        self._cache._set(self._field, key, value)
-
-    def __delitem__(self, key):
-        self._cache._delete(self._field, key)
-
-    def __iter__(self):
-        return (key for field, key in self._cache._ranges if field == self._field)
+        return self._owner._read(self._field, key)
 
     def __contains__(self, key):
-        return (self._field, key) in self._cache._ranges
+        return bool(_call(f'{self._prefix}contains', {'handle': self._owner._handle, 'field': self._field, 'key': _tag(key)}))
+
+    def __iter__(self):
+        return (pair[1] for pair in _call(f'{self._prefix}keys', {'handle': self._owner._handle, 'field': self._field}))
 
     def __len__(self):
-        return self._cache._counts[self._field]
+        return int(_call(f'{self._prefix}len', {'handle': self._owner._handle, 'field': self._field}))
+
+
+class _TextView(_BaseTextView, MutableMapping):
+    _prefix = 'translate_completed_cache_'
+
+    def __setitem__(self, key, value):
+        self._owner._set(self._field, key, value)
+
+    def __delitem__(self, key):
+        self._owner._delete(self._field, key)
 
     def clear(self):
-        cache = self._cache
-        for identity in tuple(cache._ranges):
-            if identity[0] == self._field:
-                _, length = cache._ranges.pop(identity)
-                cache._live_bytes -= length
-        cache._counts[self._field] = 0
-        cache._try_reclaim()
+        self._owner._clear_field(self._field)
+
+
+class _FrozenTextView(_BaseTextView, Mapping):
+    _prefix = 'translate_completed_cache_frozen_'
 
 
 class _FrozenCache:
     """Immutable metadata plus one pinned file; contains no decoded body cache."""
-    def __init__(self, file, ranges, counts, read_lock):
-        self._file, self._ranges, self._counts = file, ranges, counts
-        self._read_lock = read_lock
+
+    def __init__(self, file, handle, gen, read_lock):
+        self._file, self._handle, self._gen, self._read_lock = file, handle, gen, read_lock
         self.originals = _FrozenTextView(self, 'originals')
         self.translations = _FrozenTextView(self, 'translations')
+
+    def __del__(self):
+        h = getattr(self, '_handle', None)
+        if h is not None:
+            _rust_bridge.queue_drop('translate_completed_cache_drop_frozen', {'handle': h}, getattr(self, '_gen', None))
 
     def close(self):
         if self._file is not None:
             self._file.close()
             self._file = None
-        self._ranges.clear()
-        self._counts = {'originals': 0, 'translations': 0}
+        _call('translate_completed_cache_frozen_clear', {'handle': self._handle})
 
     def _read(self, field, key):
-        offset, length = self._ranges[(field, key)]
+        offset, length = _call('translate_completed_cache_frozen_get_range', {'handle': self._handle, 'field': field, 'key': _tag(key)})
         pread = getattr(os, 'pread', None)
         if pread is not None:
-            pieces = []
-            remaining = length
+            pieces, remaining = [], length
             while remaining:
                 raw = pread(self._file.fileno(), remaining, offset)
                 if not raw:
@@ -207,28 +213,9 @@ class _FrozenCache:
                 offset += len(raw)
                 remaining -= len(raw)
             return b''.join(pieces).decode('utf-8')
-        # Duplicate descriptors share a seek cursor. The task cache lock keeps
-        # fallback reads independent of concurrent append/reclamation seeks.
         with self._read_lock if self._read_lock is not None else nullcontext():
             self._file.seek(offset)
             raw = self._file.read(length)
         if len(raw) != length:
             raise OSError('translation snapshot ended before its pinned range')
         return raw.decode('utf-8')
-
-
-class _FrozenTextView(Mapping):
-    def __init__(self, snapshot, field):
-        self._snapshot, self._field = snapshot, field
-
-    def __getitem__(self, key):
-        return self._snapshot._read(self._field, key)
-
-    def __contains__(self, key):
-        return (self._field, key) in self._snapshot._ranges
-
-    def __iter__(self):
-        return (key for field, key in self._snapshot._ranges if field == self._field)
-
-    def __len__(self):
-        return self._snapshot._counts[self._field]

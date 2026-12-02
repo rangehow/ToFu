@@ -1,10 +1,4 @@
-"""Background worker for one asynchronous translation task.
-
-The worker owns one ordering guarantee: for a conversation-bound translation,
-the authoritative turn projection commits before the task becomes ``done`` or
-a terminal push is emitted.  A closed tab therefore cannot turn a successful
-translation into an unpersisted result.
-"""
+"""Background worker for one asynchronous translation task."""
 
 from __future__ import annotations
 
@@ -12,281 +6,126 @@ import threading
 import time
 from typing import Any
 
+from lib.knowledge import _rust_bridge
 from lib.log import get_logger, task_log_tag
 
-from ..commit import commit_translation_to_turn, _is_retryable_storage_error
+from ..commit import _is_retryable_storage_error, commit_translation_to_turn
 from ..engine import _translate_freetext, translation_total_deadline_seconds
-from ..notranslate import (
-    _extract_notranslate_blocks,
-    _has_translatable_text,
-    _reattach_notranslate_blocks,
-    _reattach_notranslate_blocks_partial,
-)
-from ..prompt import _build_translate_prompt, _strip_notranslate_tags
+from ..prompt import _build_translate_prompt
 from ..status import _format_status_message
 from ._segments import _build_segment_translation_map
 from ._state import _translate_runtime
 
-
 logger = get_logger(__name__)
-
-# When writer contention outlasts the inline backoff in
-# commit_translation_to_turn, the already-translated text is retried
-# out-of-band instead of being lost. The task stays running until a retry
-# settles it; a timer delays each attempt without occupying a lane worker.
+_call = _rust_bridge.call
 _COMMIT_RETRY_DELAYS_S = (30.0, 120.0, 300.0)
-
-# Stable segment id of the terminal deliverable in a turn projection
-# (lib/tasks_pkg/segments/_assemble.py and lib/turn_projection_segments.py).
-# The pending-preview renderer addresses streamed text by this id, so the
-# worker publishes its streaming translation under it rather than only as a
-# whole-turn ``partial``.
 _TERMINAL_DELIVERABLE_BLOCK_ID = 'text:terminal'
 
 
 def _enrich_committed_turn_segments(
-    task_id: str,
-    conversation_id: str,
-    turn_id: str,
-    system_prompt: str,
-    source: str,
-    target: str,
-    *,
-    user_id: Any,
+    task_id: str, conversation_id: str, turn_id: str,
+    system_prompt: str, source: str, target: str, *, user_id: Any,
 ) -> None:
-    """Best-effort segment overlay after whole-turn terminal settlement."""
     try:
         segment_sources: dict[Any, str] = {}
         segment_translations = _build_segment_translation_map(
-            conversation_id,
-            turn_id,
-            system_prompt,
-            source,
-            target,
-            user_id=user_id,
-            segment_sources=segment_sources,
+            conversation_id, turn_id, system_prompt, source, target,
+            user_id=user_id, segment_sources=segment_sources,
         )
         if not segment_translations:
             return
         commit_translation_to_turn(
-            conversation_id,
-            turn_id,
-            None,
-            "",
-            user_id=user_id,
-            segment_translations=segment_translations,
-            segment_sources=segment_sources,
+            conversation_id, turn_id, None, '', user_id=user_id,
+            segment_translations=segment_translations, segment_sources=segment_sources,
         )
-        logger.info(
-            '[Translate] optional segment enrichment complete task=%s '
-            'conv=%s turn=%s segments=%d',
-            task_log_tag(task_id),
-            conversation_id,
-            turn_id[:8],
-            len(segment_translations),
-        )
+        logger.info('[Translate] optional segment enrichment complete task=%s conv=%s turn=%s segments=%d',
+                    task_log_tag(task_id), conversation_id, turn_id[:8], len(segment_translations))
     except Exception as segment_error:
-        logger.warning(
-            '[Translate] optional segment enrichment failed after whole-turn '
-            'terminal settlement task=%s conv=%s turn=%s: %s',
-            task_log_tag(task_id),
-            conversation_id,
-            turn_id[:8],
-            segment_error,
-        )
+        logger.warning('[Translate] optional segment enrichment failed after whole-turn terminal settlement task=%s conv=%s turn=%s: %s',
+                       task_log_tag(task_id), conversation_id, turn_id[:8], segment_error)
 
 
 def _schedule_segment_enrichment(
-    task_id: str,
-    conversation_id: str,
-    turn_id: str,
-    system_prompt: str,
-    source: str,
-    target: str,
-    *,
-    user_id: Any,
+    task_id: str, conversation_id: str, turn_id: str,
+    system_prompt: str, source: str, target: str, *, user_id: Any,
 ) -> None:
-    """Queue reconstructible enrichment without extending task lifetime."""
     from ..execution import submit_reconstructible_translation
-
     try:
         submit_reconstructible_translation(
-            f'segments:{task_id}',
-            owner_user_id=int(user_id),
+            f'segments:{task_id}', owner_user_id=int(user_id),
             function=lambda: _enrich_committed_turn_segments(
-                task_id,
-                conversation_id,
-                turn_id,
-                system_prompt,
-                source,
-                target,
-                user_id=user_id,
+                task_id, conversation_id, turn_id, system_prompt, source, target, user_id=user_id,
             ),
         )
-    except Exception as admission_error:
-        logger.warning(
-            '[Translate] optional segment enrichment not admitted task=%s '
-            'conv=%s turn=%s: %s',
-            task_log_tag(task_id),
-            conversation_id,
-            turn_id[:8],
-            admission_error,
-        )
+    except Exception as err:
+        logger.warning('[Translate] optional segment enrichment not admitted task=%s conv=%s turn=%s: %s',
+                       task_log_tag(task_id), conversation_id, turn_id[:8], err)
 
 
 def _finish_done(
-    task_id: str,
-    conversation_id: str,
-    turn_id: str,
-    message_id: str,
-    field: str,
-    translated: str,
-    model: str | None,
-    input_length: int,
-    *,
-    user_id: Any,
-    system_prompt: str,
-    source: str,
-    target: str,
+    task_id: str, conversation_id: str, turn_id: str, message_id: str, field: str,
+    translated: str, model: str | None, input_length: int, *,
+    user_id: Any, system_prompt: str, source: str, target: str,
 ) -> None:
-    frame = _frame_identity(
-        conversation_id,
-        turn_id,
-        message_id,
-        field,
-        type="done",
-        status="done",
-        translated=translated,
-        model=model,
-    )
+    frame = _frame_identity(conversation_id, turn_id, message_id, field,
+                            type='done', status='done', translated=translated, model=model)
     _translate_runtime.update_fields(
-        task_id,
-        fields={"model": model},
-        remove_fields=(
-            "statusMessage", "statusKind", "statusUpdatedAt",
-            "partial", "partialUpdatedAt",
-        ),
-        only_if_status="running",
+        task_id, fields={'model': model},
+        remove_fields=('statusMessage', 'statusKind', 'statusUpdatedAt', 'partial', 'partialUpdatedAt'),
+        only_if_status='running',
     )
+    _translate_runtime.finish(task_id, result=translated, terminal_event_fields=frame)
+    logger.info('[Translate] task=%s complete %d→%d chars conv=%s turn=%s model=%s',
+                task_log_tag(task_id), input_length, len(translated),
+                conversation_id or '-', turn_id[:8] if turn_id else '-', model)
+    if conversation_id and turn_id and field == 'translatedContent':
+        _schedule_segment_enrichment(task_id, conversation_id, turn_id, system_prompt, source, target, user_id=user_id)
+
+
+def _finish_aborted(task_id: str, conversation_id: str, turn_id: str, message_id: str, field: str) -> None:
     _translate_runtime.finish(
-        task_id,
-        result=translated,
-        terminal_event_fields=frame,
-    )
-    logger.info(
-        "[Translate] task=%s complete %d→%d chars conv=%s turn=%s model=%s",
-        task_log_tag(task_id),
-        input_length,
-        len(translated),
-        conversation_id if conversation_id else "-",
-        turn_id[:8] if turn_id else "-",
-        model,
-    )
-    if conversation_id and turn_id and field == "translatedContent":
-        _schedule_segment_enrichment(
-            task_id,
-            conversation_id,
-            turn_id,
-            system_prompt,
-            source,
-            target,
-            user_id=user_id,
-        )
-
-
-def _finish_aborted(
-    task_id: str,
-    conversation_id: str,
-    turn_id: str,
-    message_id: str,
-    field: str,
-) -> None:
-    _translate_runtime.finish(
-        task_id,
-        terminal_event_fields=_frame_identity(
-            conversation_id,
-            turn_id,
-            message_id,
-            field,
-            type="aborted",
-            status="aborted",
-        ),
+        task_id, terminal_event_fields=_frame_identity(conversation_id, turn_id, message_id, field, type='aborted', status='aborted'),
     )
 
 
-def _schedule_commit_retry(
-    task_id: str,
-    conversation_id: str,
-    turn_id: str,
-    field: str,
-    translated: str,
-    model: str | None,
-    *,
-    message_id: str,
-    user_id: Any,
-    system_prompt: str,
-    source: str,
-    target: str,
-    input_length: int,
-    attempt: int,
-) -> bool:
-    if attempt > len(_COMMIT_RETRY_DELAYS_S):
+def _settle_ctx_error(task: dict[str, Any], ctx: dict[str, Any], exc: Exception) -> None:
+    _settle_error(
+        task, ctx['task_id'], exc, ctx['conv_id'], ctx['turn_id'], ctx['msg_id'], ctx['field'],
+        user_id=ctx['user_id'], system_prompt=ctx['system_prompt'], source=ctx['source'], target=ctx['target'],
+    )
+
+
+def _schedule_commit_retry(ctx: dict[str, Any], attempt: int) -> bool:
+    plan = _call('translate_worker_commit_retry_delay', {'attempt': attempt, 'delays': list(_COMMIT_RETRY_DELAYS_S)})
+    if not plan['should_retry']:
         return False
-    delay = _COMMIT_RETRY_DELAYS_S[attempt - 1]
+    delay = float(plan['delay'])
 
     def _submit() -> None:
         from ..execution import submit_reconstructible_translation
-
         try:
             submit_reconstructible_translation(
-                f'commit-retry:{task_id}:{attempt}',
-                owner_user_id=int(user_id),
+                f"commit-retry:{ctx['task_id']}:{attempt}", owner_user_id=int(ctx['user_id']),
                 function=lambda: _run_commit_retry(
-                    task_id,
-                    conversation_id,
-                    turn_id,
-                    field,
-                    translated,
-                    model,
-                    message_id=message_id,
-                    user_id=user_id,
-                    system_prompt=system_prompt,
-                    source=source,
-                    target=target,
-                    input_length=input_length,
+                    ctx['task_id'], ctx['conv_id'], ctx['turn_id'], ctx['field'],
+                    ctx['translated'], ctx['model'],
+                    message_id=ctx['msg_id'], user_id=ctx['user_id'],
+                    system_prompt=ctx['system_prompt'], source=ctx['source'],
+                    target=ctx['target'], input_length=ctx['input_length'],
                     attempt=attempt,
                 ),
             )
-        except Exception as admission_error:
-            task = _translate_runtime.get(task_id)
-            if task is None:
-                return
-            logger.warning(
-                '[Translate] commit retry %d not admitted task=%s conv=%s '
-                'turn=%s: %s',
-                attempt, task_log_tag(task_id), conversation_id, turn_id[:8],
-                admission_error,
-            )
-            _settle_error(
-                task, task_id, admission_error,
-                conversation_id, turn_id, message_id, field,
-                user_id=user_id, system_prompt=system_prompt,
-                source=source, target=target,
-            )
+        except Exception as err:
+            if (task := _translate_runtime.get(ctx['task_id'])) is not None:
+                logger.warning('[Translate] commit retry %d not admitted task=%s conv=%s turn=%s: %s',
+                               attempt, task_log_tag(ctx['task_id']), ctx['conv_id'], ctx['turn_id'][:8], err)
+                _settle_ctx_error(task, ctx, err)
 
     timer = threading.Timer(delay, _submit)
     timer.daemon = True
     timer.start()
-    logger.warning(
-        '[Translate] commit retry %d/%d scheduled in %.0fs task=%s conv=%s '
-        'turn=%s',
-        attempt,
-        len(_COMMIT_RETRY_DELAYS_S),
-        delay,
-        task_log_tag(task_id),
-        conversation_id,
-        turn_id[:8],
-    )
+    logger.warning('[Translate] commit retry %d/%d scheduled in %.0fs task=%s conv=%s turn=%s',
+                   attempt, plan['total'], delay, task_log_tag(ctx['task_id']), ctx['conv_id'], ctx['turn_id'][:8])
     return True
 
 
@@ -306,6 +145,12 @@ def _run_commit_retry(
     input_length: int,
     attempt: int,
 ) -> None:
+    ctx = {
+        'task_id': task_id, 'conv_id': conversation_id, 'turn_id': turn_id,
+        'msg_id': message_id, 'field': field, 'translated': translated,
+        'model': model, 'user_id': user_id, 'system_prompt': system_prompt,
+        'source': source, 'target': target, 'input_length': input_length,
+    }
     task = _translate_runtime.get(task_id)
     if task is None:
         return
@@ -314,371 +159,157 @@ def _run_commit_retry(
         logger.info('[Translate] task=%s aborted before commit retry', task_log_tag(task_id))
         return
     try:
-        commit_translation_to_turn(
-            conversation_id,
-            turn_id,
-            field,
-            translated,
-            user_id=user_id,
-            model=model,
-        )
+        commit_translation_to_turn(conversation_id, turn_id, field, translated, user_id=user_id, model=model)
     except Exception as exc:
         if task['abort_event'].is_set():
             _finish_aborted(task_id, conversation_id, turn_id, message_id, field)
             logger.info('[Translate] task=%s aborted', task_log_tag(task_id))
             return
-        if (_is_retryable_storage_error(exc)
-                and _schedule_commit_retry(
-                    task_id,
-                    conversation_id,
-                    turn_id,
-                    field,
-                    translated,
-                    model,
-                    message_id=message_id,
-                    user_id=user_id,
-                    system_prompt=system_prompt,
-                    source=source,
-                    target=target,
-                    input_length=input_length,
-                    attempt=attempt + 1,
-                )):
+        if _is_retryable_storage_error(exc) and _schedule_commit_retry(ctx, attempt + 1):
             return
-        _settle_error(
-            task, task_id, exc, conversation_id, turn_id, message_id, field,
-            user_id=user_id, system_prompt=system_prompt,
-            source=source, target=target,
-        )
+        _settle_ctx_error(task, ctx, exc)
         return
     _finish_done(
-        task_id,
-        conversation_id,
-        turn_id,
-        message_id,
-        field,
-        translated,
-        model,
-        input_length,
-        user_id=user_id,
-        system_prompt=system_prompt,
-        source=source,
-        target=target,
+        task_id, conversation_id, turn_id, message_id, field,
+        translated, model, input_length,
+        user_id=user_id, system_prompt=system_prompt, source=source, target=target,
     )
 
+
 def _do_translate(
-    task_id: str,
-    text: str,
-    target: str,
-    source: str,
-    conversation_id: str,
-    turn_id: str,
-    field: str,
-    *,
-    user_id: Any,
-    message_id: str = "",
+    task_id: str, text: str, target: str, source: str,
+    conversation_id: str, turn_id: str, field: str, *, user_id: Any, message_id: str = '',
 ) -> None:
     """Translate text and, when bound, commit it to ``turn_id``."""
     task = _translate_runtime.get(task_id)
     if not task:
         return
-
-    bound_to_turn = bool(conversation_id or turn_id)
-    if bound_to_turn and not (conversation_id and turn_id and user_id not in (None, "")):
-        _settle_error(
-            task,
-            task_id,
-            ValueError("conversation-bound translation requires conversationId, turnId, and userId"),
-            conversation_id,
-            turn_id,
-            message_id,
-            field,
-        )
+    binding = _call('translate_worker_validate_binding', {
+        'conversation_id': conversation_id or '', 'turn_id': turn_id or '', 'user_id_present': user_id not in (None, ''),
+    })
+    bound_to_turn = bool(binding['bound_to_turn'])
+    if not binding['valid']:
+        _settle_error(task, task_id, ValueError(binding['error_message']), conversation_id, turn_id, message_id, field)
         return
 
-    system_prompt = _build_translate_prompt(target, source)
-    original_text = text
-    input_length = len(text)
+    system_prompt, input_length = _build_translate_prompt(target, source), len(text)
+    last_partial_at, protected_blocks = 0.0, []
 
-    def push_running(*, partial=None, partial_by_round=None,
-                     status_message=None, status_kind=None):
-        if not conversation_id:
-            return
-        frame = _frame_identity(
-            conversation_id, turn_id, message_id, field,
-            type="running", status="running",
-        )
-        if partial is not None:
-            frame["partial"] = partial
-        if partial_by_round:
-            frame["partialByRound"] = partial_by_round
-        if status_message:
-            frame["statusMessage"] = status_message
-            frame["statusKind"] = status_kind or ""
-        _translate_runtime.append_event(task_id, frame)
-
-    def on_status(event):
-        message = _format_status_message(event)
-        updated = _translate_runtime.update_fields(
-            task_id,
-            fields={
-                "statusMessage": message,
-                "statusKind": event.get("kind", ""),
-                "statusUpdatedAt": time.time(),
-            },
-            only_if_status="running",
-        )
-        if updated:
-            push_running(
-                status_message=message,
-                status_kind=event.get("kind", ""),
+    def push_running(**extra):
+        if conversation_id:
+            _translate_runtime.append_event(
+                task_id, _frame_identity(conversation_id, turn_id, message_id, field, type='running', status='running', **extra),
             )
 
-    last_partial_at = 0.0
-    protected_blocks = []
+    def on_status(event):
+        message, kind = _format_status_message(event), event.get('kind', '')
+        if _translate_runtime.update_fields(
+            task_id, fields={'statusMessage': message, 'statusKind': kind, 'statusUpdatedAt': time.time()}, only_if_status='running',
+        ):
+            push_running(statusMessage=message, statusKind=kind)
 
     def on_progress(partial):
         nonlocal last_partial_at
-        now = time.time()
-        if now - last_partial_at < 0.10:
+        plan = _call('translate_worker_progress_plan', {
+            'now': time.time(), 'last_partial_at': last_partial_at, 'partial': str(partial or ''),
+            'protected_blocks': protected_blocks, 'bound_to_turn': bound_to_turn,
+            'conversation_id': conversation_id or '', 'turn_id': turn_id or '', 'message_id': message_id or '', 'field': field,
+        })
+        if not plan['emit']:
             return
-        last_partial_at = now
-        visible_partial = _reattach_notranslate_blocks_partial(
-            partial, protected_blocks,
-        )
-        # The transcript's text/thinking blocks render a pending turn's streamed
-        # translation from ``partialByRound[blockId]`` — the same key the live
-        # incremental worker publishes — so the deliverable must appear under
-        # its stable segment id or the reader stares at an untranslated turn for
-        # the whole call. ``partial`` stays for the proposed-plan preview, which
-        # joins the whole body.
-        by_block = (
-            {_TERMINAL_DELIVERABLE_BLOCK_ID: visible_partial}
-            if bound_to_turn else None
-        )
-        updated = _translate_runtime.update_fields(
-            task_id,
-            fields={
-                "partial": visible_partial,
-                "partialUpdatedAt": now,
-                **({"partialByRound": by_block} if by_block else {}),
-            },
-            only_if_status="running",
-        )
-        if updated:
-            # Both shapes are load-bearing: the transcript block renderer reads
-            # the per-block index, while the proposed-plan preview reads the
-            # whole-turn ``partial``.
-            push_running(partial=visible_partial, partial_by_round=by_block)
+        last_partial_at = float(plan['last_partial_at'])
+        if _translate_runtime.update_fields(task_id, fields=plan['fields'], only_if_status='running') and plan['frame'] is not None:
+            _translate_runtime.append_event(task_id, plan['frame'])
 
-    push_running(status_kind="started")
-    translated = ""
-    model: str | None = None
+    push_running()
+    translated, model = '', None
     try:
-        translatable_text, protected_blocks = _extract_notranslate_blocks(text)
-        if protected_blocks and not _has_translatable_text(translatable_text):
-            translated = _strip_notranslate_tags(original_text)
-            model = "skipped"
+        prep = _call('translate_worker_prepare_text', {'text': text})
+        protected_blocks = prep['protected_blocks']
+        if prep['is_protected_only']:
+            translated, model = prep['stripped_original'], 'skipped'
         else:
-            translated, usage = _translate_freetext(
-                translatable_text,
-                system_prompt,
-                source=source,
-                target=target,
-                status_cb=on_status,
-                progress_cb=on_progress,
+            body = prep['translatable_text']
+            raw_translated, usage = _translate_freetext(
+                body, system_prompt, source=source, target=target, status_cb=on_status, progress_cb=on_progress,
                 abort_check=task['abort_event'].is_set,
-                overall_deadline=(
-                    translation_total_deadline_seconds(len(translatable_text))
-                    if bound_to_turn else None
-                ),
+                overall_deadline=translation_total_deadline_seconds(len(body)) if bound_to_turn else None,
             )
-            translated = (translated or "").strip()
-            if protected_blocks:
-                translated = _reattach_notranslate_blocks(
-                    translated, protected_blocks
-                ).strip()
-            dispatch = usage.get("_dispatch", {}) if isinstance(usage, dict) else {}
-            model = dispatch.get("model") or (
-                usage.get("model") if isinstance(usage, dict) else None
-            ) or "unknown"
-
+            fin = _call('translate_worker_finalize_translation', {
+                'translated': str(raw_translated or ''), 'usage': usage if isinstance(usage, dict) else None,
+                'protected_blocks': protected_blocks,
+            })
+            for warn in fin['warnings']:
+                logger.warning('%s', warn)
+            translated, model = fin['translated'], fin['model']
         if not translated:
-            raise RuntimeError("Translation produced empty content")
-
-        # The whole-turn translation is authoritative output. Commit it before
-        # reconstructible per-segment enrichment so an enrichment outage can
-        # neither erase a successful result nor delay its durability.
+            raise RuntimeError('Translation produced empty content')
         if bound_to_turn:
-            commit_translation_to_turn(
-                conversation_id,
-                turn_id,
-                field,
-                translated,
-                user_id=user_id,
-                model=model,
-            )
-
+            commit_translation_to_turn(conversation_id, turn_id, field, translated, user_id=user_id, model=model)
         _finish_done(
-            task_id,
-            conversation_id,
-            turn_id,
-            message_id,
-            field,
-            translated,
-            model,
-            input_length,
-            user_id=user_id,
-            system_prompt=system_prompt,
-            source=source,
-            target=target,
+            task_id, conversation_id, turn_id, message_id, field, translated, model, input_length,
+            user_id=user_id, system_prompt=system_prompt, source=source, target=target,
         )
     except Exception as exc:
         if task['abort_event'].is_set():
             _finish_aborted(task_id, conversation_id, turn_id, message_id, field)
             logger.info('[Translate] task=%s aborted', task_log_tag(task_id))
             return
-        if (translated and bound_to_turn
-                and _is_retryable_storage_error(exc)
-                and _schedule_commit_retry(
-                    task_id,
-                    conversation_id,
-                    turn_id,
-                    field,
-                    translated,
-                    model,
-                    message_id=message_id,
-                    user_id=user_id,
-                    system_prompt=system_prompt,
-                    source=source,
-                    target=target,
-                    input_length=input_length,
-                    attempt=1,
-                )):
+        retry_ctx = {
+            'task_id': task_id, 'conv_id': conversation_id, 'turn_id': turn_id, 'field': field,
+            'translated': translated, 'model': model, 'msg_id': message_id, 'user_id': user_id,
+            'system_prompt': system_prompt, 'source': source, 'target': target, 'input_length': input_length,
+        }
+        if translated and bound_to_turn and _is_retryable_storage_error(exc) and _schedule_commit_retry(retry_ctx, 1):
             return
         _settle_error(
-            task,
-            task_id,
-            exc,
-            conversation_id,
-            turn_id,
-            message_id,
-            field,
-            user_id=user_id, system_prompt=system_prompt,
-            source=source, target=target,
+            task, task_id, exc, conversation_id, turn_id, message_id, field,
+            user_id=user_id, system_prompt=system_prompt, source=source, target=target,
         )
 
 
-def _frame_identity(
-    conversation_id: str,
-    turn_id: str,
-    message_id: str,
-    field: str,
-    **payload,
-) -> dict[str, Any]:
-    return {
-        **payload,
-        "convId": conversation_id or "",
-        "turnId": turn_id or "",
-        # Renderer correlation only. Persistence never resolves by this value.
-        "msgId": message_id or "",
-        "field": field,
-    }
+def _frame_identity(conversation_id: str, turn_id: str, message_id: str, field: str, **payload) -> dict[str, Any]:
+    return _call('translate_worker_frame_identity', {
+        'conversation_id': conversation_id or '', 'turn_id': turn_id or '',
+        'message_id': message_id or '', 'field': field, 'extra': payload,
+    })
 
 
 def _settle_error(
-    task: dict[str, Any],
-    task_id: str,
-    exc: Exception,
-    conversation_id: str,
-    turn_id: str,
-    message_id: str,
-    field: str,
-    *,
-    user_id: Any = None,
-    system_prompt: str | None = None,
-    source: str = "",
-    target: str = "",
+    task: dict[str, Any], task_id: str, exc: Exception,
+    conversation_id: str, turn_id: str, message_id: str, field: str, *,
+    user_id: Any = None, system_prompt: str | None = None, source: str = '', target: str = '',
 ) -> None:
     from lib.error_envelope import from_exception
-    from lib.translate.errors import (
-        CONTENT_GUARD_REFUSAL_KIND,
-        TranslationContentRefused,
-        TranslationDeadlineExhausted,
-        TranslationNoAdmissibleProvider,
-    )
-    refused = isinstance(exc, TranslationContentRefused)
+    from lib.translate.errors import TranslationContentRefused, TranslationDeadlineExhausted, TranslationNoAdmissibleProvider
 
-    if refused:
-        kind = CONTENT_GUARD_REFUSAL_KIND
-    elif isinstance(exc, TranslationNoAdmissibleProvider):
-        kind = 'no_slot'
-    elif isinstance(exc, TranslationDeadlineExhausted):
-        kind = 'timeout'
-    else:
-        kind = None
-
-    envelope = from_exception(
-        exc,
-        model=task.get("model", "") or "",
-        context="translate",
-        source="lib.translate.runtime",
-        kind=kind,
+    err_class = (
+        'content_refused' if isinstance(exc, TranslationContentRefused)
+        else 'no_admissible_provider' if isinstance(exc, TranslationNoAdmissibleProvider)
+        else 'deadline_exhausted' if isinstance(exc, TranslationDeadlineExhausted)
+        else 'other'
     )
-    if refused:
-        # A content-quality verdict on the text, not a server fault: recorded
-        # once in the projection, replayed without re-dispatch, and never
-        # re-spawned by the sweep, so it stays out of the ERROR stream.
-        logger.warning("[Translate] task=%s refused by content guard: %s",
-                       task_log_tag(task_id), exc)
+    plan = _call('translate_worker_classify_error', {
+        'error_class': err_class, 'exc_str': str(exc),
+        'task_user_id': task.get('_userId'), 'meta_user_id': (task.get('meta') or {}).get('userId'), 'arg_user_id': user_id,
+        'conversation_id': conversation_id or '', 'turn_id': turn_id or '', 'message_id': message_id or '', 'field': field,
+        'has_system_prompt': system_prompt is not None, 'target': target or '',
+        'aborted': bool(task.get('abort_event') and task['abort_event'].is_set()),
+    })
+    envelope = from_exception(exc, model=task.get('model', '') or '', context='translate', source='lib.translate.runtime', kind=plan['kind'])
+    if plan['refused']:
+        logger.warning('[Translate] task=%s refused by content guard: %s', task_log_tag(task_id), exc)
     else:
-        logger.error("[Translate] task=%s failed: %s",
-                     task_log_tag(task_id), exc, exc_info=True)
-    # Persist the durable failure verdict for conversation-bound whole-turn
-    # translations so a terminal auto-translate that dies here (provider
-    # stream premature close, engine exhausted) leaves inspectable,
-    # re-sweepable state instead of a silently untranslated turn.
-    owner = (task.get("_userId")
-             or (task.get("meta") or {}).get("userId") or user_id)
-    if conversation_id and turn_id and field == "translatedContent" \
-            and owner not in (None, ""):
+        logger.error('[Translate] task=%s failed: %s', task_log_tag(task_id), exc, exc_info=True)
+    if plan['should_mark_failed']:
         try:
             from lib.translate.commit import mark_turn_translation_failed
-
-            mark_turn_translation_failed(
-                conversation_id,
-                turn_id,
-                user_id=owner,
-                reason=kind or 'worker_error',
-                error=str(exc)[:300],
-            )
-        except Exception as mark_exc:  # never mask the original failure
-            logger.debug("[Translate] failure verdict write failed: %s", mark_exc)
-    finished = _translate_runtime.finish(
-        task_id,
-        error=envelope,
-        error_context="translate",
-        terminal_event_fields=_frame_identity(
-            conversation_id,
-            turn_id,
-            message_id,
-            field,
-            type="error",
-            status="error",
-            errorMessage=str(exc)[:300],
-        ),
-    )
-
-    if (finished and conversation_id and turn_id
-            and field == "translatedContent" and owner not in (None, "")
-            and system_prompt is not None and target
-            and not task['abort_event'].is_set()):
-        # The durable failure verdict and terminal error stay authoritative.
-        # Narration/reasoning are independent optional overlays, not a retry
-        # of the failed deliverable, and use the same finite queue/budget.
-        _schedule_segment_enrichment(
-            task_id, conversation_id, turn_id, system_prompt, source, target,
-            user_id=owner,
-        )
+            mark_turn_translation_failed(conversation_id, turn_id, user_id=plan['owner'], reason=plan['mark_reason'], error=plan['error_message'])
+        except Exception as mark_exc:
+            logger.debug('[Translate] failure verdict write failed: %s', mark_exc)
+    finished = _translate_runtime.finish(task_id, error=envelope, error_context='translate', terminal_event_fields=plan['error_frame'])
+    if finished and plan['should_enrich_if_finished']:
+        _schedule_segment_enrichment(task_id, conversation_id, turn_id, system_prompt, source, target, user_id=plan['owner'])
 
 
-__all__ = ["_do_translate"]
+__all__ = ['_do_translate']

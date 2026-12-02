@@ -1,10 +1,4 @@
-"""Canonical process and extraction budgets for local knowledge.
-
-The launch-time resource manifest owns adaptive concurrency/page defaults.
-Per-image validation remains explicit. Asset counts and
-aggregate raw bytes never truncate a corpus; extraction owns a temporary spool.
-Paid vision and enrichment lifetimes keep their separate authority.
-"""
+"""Canonical process and extraction budgets for local knowledge."""
 
 from __future__ import annotations
 
@@ -12,12 +6,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from lib.log import get_logger
 from runtime_guards import resolve_resource_budget
 
-logger = get_logger(__name__)
-
-_MIB = 1024 * 1024
+from . import _rust_bridge
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,19 +20,14 @@ class KnowledgeVisualBudget:
 
 
 def _bounded_environment_int(
-    name: str,
-    default: int,
-    minimum: int,
-    maximum: int,
+    name: str, default: int, minimum: int, maximum: int,
     environment: Mapping[str, str],
 ) -> int:
-    raw = environment.get(name, str(default))
-    try:
-        return max(minimum, min(int(raw), maximum))
-    except (TypeError, ValueError, OverflowError) as exc:
-        logger.debug('[Knowledge] invalid %s=%r; using %d: %s',
-                     name, raw, default, exc)
-        return default
+    res = _rust_bridge.call('knowledge_bounded_env_int', {
+        'raw': environment.get(name),
+        'default': default, 'minimum': minimum, 'maximum': maximum,
+    })
+    return int(res['value'])
 
 
 def resolve_knowledge_visual_budget(
@@ -49,13 +35,13 @@ def resolve_knowledge_visual_budget(
 ) -> KnowledgeVisualBudget:
     """Resolve per-image encoded/decoded validation without traversal quotas."""
     env = os.environ if environment is None else environment
+    res = _rust_bridge.call('knowledge_resolve_visual_budget', {
+        'max_asset_bytes_raw': env.get('TOFU_KNOWLEDGE_MAX_ASSET_BYTES'),
+        'max_image_pixels_raw': env.get('TOFU_KNOWLEDGE_MAX_IMAGE_PIXELS'),
+    })
     return KnowledgeVisualBudget(
-        max_asset_bytes=_bounded_environment_int(
-            'TOFU_KNOWLEDGE_MAX_ASSET_BYTES', 25 * _MIB,
-            64 * 1024, 100 * _MIB, env),
-        max_image_pixels=_bounded_environment_int(
-            'TOFU_KNOWLEDGE_MAX_IMAGE_PIXELS', 40_000_000,
-            1_000_000, 100_000_000, env),
+        max_asset_bytes=int(res['max_asset_bytes']),
+        max_image_pixels=int(res['max_image_pixels']),
     )
 
 

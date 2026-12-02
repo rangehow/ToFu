@@ -1,9 +1,8 @@
 """Owner-scoped subscription account lifecycle; no provider I/O except key proof.
 
-Rows in ``subscription_accounts`` describe OAuth token generations and plan-key
-accounts. OAuth rows own their encrypted token; plan-key rows name the routing
-credential that carries the plan key, so both methods expose the same alias,
-default, status and removal semantics.
+Pure account inventory/directory projection, alias validation, issued-binding
+selection, and confirmed-model counting execute in pure Rust via
+``packages/tofu-oauth``. This module owns repository CAS & secret storage I/O.
 """
 from dataclasses import dataclass, field
 import copy
@@ -15,9 +14,9 @@ import time
 from lib.model_routing.domain import ModelRoutingError
 from lib.model_routing.subscription_accounts import (
     ACCOUNT_FIELD, account_default_scope, normalize_accounts)
+from lib.oauth._rust_bridge import call as call_rust
 from lib.oauth.subscriptions import (
-    account_provider_for_subscription, companion_api_preset,
-    companion_credit_provider_id, oauth_subscription, plan_subscription,
+    account_provider_for_subscription, oauth_subscription, plan_subscription,
     subscription_spec, subscription_specs)
 
 
@@ -91,247 +90,66 @@ class SubscriptionAccounts:
             try:
                 self.repository.delete_secret(current.boundary, reference)
             except Exception:
-                # The repository's orphan collector owns deferred cleanup.
                 pass
         return committed
 
     # ── Inventory ──────────────────────────────────────────────────────
 
     def inventory(self, boundary, provider):
-        from lib.oauth.plan_accounts import credit_account_rows, plan_account_rows
-
         current, rows = self._read(boundary, provider)
-        credits = credit_account_rows(current.document, provider, rows)
-        if plan_subscription(provider) is not None:
-            accounts = plan_account_rows(current.document, provider, rows)
-            return {
-                'provider': provider,
-                'revision': current.revision,
-                'default_account_id': next(
-                    (row['account_id'] for row in accounts if row['is_default']), None),
-                'accounts': [*accounts, *credits],
-            }
-        now = time.time()
-        selected, summaries = None, []
-        for row in rows:
-            if row.get('method') in {'api_key', 'api_credit'}:
-                continue
-            if row['is_default']:
-                selected = row['account_id']
-            local_cli = row.get('method') == 'local_cli'
-            summaries.append({
-                'account_id': row['account_id'],
-                'alias': row['alias'],
-                # A local-cli row's expires_at is its last possession proof,
-                # not a bearer expiry: any positive proof is authorized.
-                'status': ('authorized' if row['expires_at'] > 0 else 'needs_reauth')
-                if local_cli else
-                ('authorized' if row['expires_at'] > now else 'needs_reauth'),
-                'method': 'local_cli' if local_cli else 'oauth',
-                'credential_id': '',
-                'is_default': bool(row['is_default']),
-                'key_hint': '',
-                'expires_at': row['expires_at'],
-            })
-        summaries.sort(key=lambda row: (not row['is_default'], row['account_id']))
-        if provider == 'kimi':
-            kimi_plan_rows = [
-                dict(row) for row in current.document.get(ACCOUNT_FIELD, ())
-                if row.get('provider') == 'kimi_code'
-            ]
-            plan_accounts_list = plan_account_rows(
-                current.document, 'kimi_code', kimi_plan_rows)
-            if selected is None:
-                selected = next(
-                    (row['account_id'] for row in plan_accounts_list if row['is_default']),
-                    None)
-            summaries.extend(plan_accounts_list)
-        summaries.extend(credits)
-        return {'provider': provider, 'revision': current.revision,
-                'default_account_id': selected, 'accounts': summaries}
+        return call_rust('project_inventory', {
+            'document': current.document,
+            'revision': current.revision,
+            'provider': provider,
+            'rows': rows,
+            'is_plan': plan_subscription(provider) is not None,
+            'now': time.time(),
+        })
 
     def directory(self, boundary, *, authority=None):
         """One read of every subscription's connection and account summary."""
-        from lib.oauth.plan_accounts import (
-            credit_account_rows, plan_account_rows)
-        from lib.oauth.subscription_tiers import tier_selections
         from lib.oauth.token_store import token_snapshot
 
         current = authority if authority is not None else self.repository.get(boundary)
         document = current.document
-        accounts = document.get(ACCOUNT_FIELD, ())
-        selections = tier_selections(document)
-
-        # Single O(N) indexing pass across the aggregate so per-subscription
-        # lookups stay O(1) instead of rescanning accesses/offerings per spec.
-        accounts_by_provider: dict[str, list[dict]] = {}
-        for row in accounts:
-            provider_key = row.get('provider')
-            if provider_key:
-                accounts_by_provider.setdefault(provider_key, []).append(row)
-
-        first_access_by_provider: dict[str, str] = {}
-        access_ids_by_provider: dict[str, list[str]] = {}
-        for access in document.get('provider_accesses') or ():
-            pid = access.get('provider_id')
-            aid = access.get('provider_access_id')
-            if pid and aid:
-                if pid not in first_access_by_provider:
-                    first_access_by_provider[pid] = aid
-                access_ids_by_provider.setdefault(pid, []).append(aid)
-
-        creds_by_access: dict[str, list[dict]] = {}
-        for cred in document.get('credentials') or ():
-            aid = cred.get('provider_access_id')
-            if aid:
-                creds_by_access.setdefault(aid, []).append(cred)
-
-        base_url_by_access: dict[str, str] = {}
-        for conn in document.get('connections') or ():
-            aid = conn.get('provider_access_id')
-            url = conn.get('base_url')
-            if aid and url and aid not in base_url_by_access:
-                base_url_by_access[aid] = str(url)
-
-        confirmed_models_by_access: dict[str, set[tuple[str, str]]] = {}
-        for offering in document.get('offerings') or ():
-            if offering.get('identity_state') == 'confirmed' and offering.get('model'):
-                aid = offering.get('provider_access_id')
-                if aid:
-                    ref = offering['model']
-                    confirmed_models_by_access.setdefault(aid, set()).add(
-                        (ref.get('creator_id') or '', ref.get('model_id') or ''))
-
-        def _creds_for(provider_id: str) -> list[dict]:
-            aid = first_access_by_provider.get(provider_id)
-            return creds_by_access.get(aid, ()) if aid else ()
-
-        def _model_count(provider_ids) -> int:
-            models: set[tuple[str, str]] = set()
-            for pid in provider_ids:
-                if not pid:
-                    continue
-                for aid in access_ids_by_provider.get(pid, ()):
-                    models.update(confirmed_models_by_access.get(aid, ()))
-            return len(models)
-
-        subscriptions = []
-        now = time.time()
+        specs = subscription_specs()
+        spec_payloads = [
+            {
+                'provider_id': s.provider_id,
+                'name': s.name,
+                'brand': s.brand,
+                'method': s.method,
+                'multi_account': s.multi_account,
+                'account_provider': s.account_provider,
+                'access_methods': [a.as_dict() for a in s.accesses],
+                'key_console_url': s.key_console_url,
+                'terms_url': s.terms_url,
+            }
+            for s in specs
+        ]
         with token_snapshot():
-            for spec in subscription_specs():
-                namespace = spec.account_provider or spec.provider_id
-                provider_accounts = accounts_by_provider.get(namespace, ())
-                primary_accounts = [
-                    row for row in provider_accounts if row.get('method') != 'api_credit']
-                credit_pid = companion_credit_provider_id(spec.provider_id)
-                preset = companion_api_preset(spec.provider_id)
-                credit_creds = _creds_for(credit_pid) if credit_pid else ()
-                credit_projected = (
-                    credit_account_rows(document, spec.provider_id, provider_accounts)
-                    if credit_creds else [])
-                credit_ready = sum(1 for row in credit_projected if row['status'] == 'authorized')
-                credit_model_count = _model_count((credit_pid,)) if credit_pid else 0
-                credit_aid = first_access_by_provider.get(credit_pid) if credit_pid else None
-                configured_url = base_url_by_access.get(credit_aid, '') if credit_aid else ''
-                api_credit_summary = {
-                    'supported': True,
-                    'provider_id': credit_pid,
-                    'label': preset['label'],
-                    'default_base_url': preset['default_base_url'],
-                    'protocol': preset['protocol'],
-                    'key_console_url': preset['key_console_url'],
-                    'requires_custom_base_url': bool(preset['requires_custom_base_url']),
-                    'configured_base_url': configured_url or preset['default_base_url'],
-                    'connected': bool(credit_creds),
-                    'account_count': len(credit_projected),
-                    'ready_account_count': credit_ready,
-                    'model_count': credit_model_count,
-                }
-                if spec.is_local_cli:
-                    primary_connected = bool(primary_accounts)
-                    ready = sum(1 for row in primary_accounts
-                                if row['expires_at'] > 0)
-                    default = next(
-                        (row['account_id'] for row in primary_accounts
-                         if row['is_default']), None)
-                    provider_ids = [credit_pid] if credit_creds else []
-                    model_count = _model_count(provider_ids)
-                    if (spec.provider_id == 'antigravity' and ready > 0
-                            and boundary.tenant_id is None):
-                        from lib.oauth.antigravity import load_cached_antigravity_models
-                        model_count += len(load_cached_antigravity_models(boundary.owner_user_id))
-                    account_count = len(primary_accounts)
-                elif spec.is_plan_key:
-                    credentials = _creds_for(spec.provider_id)
-                    projected = (
-                        plan_account_rows(document, spec.provider_id, primary_accounts)
-                        if credentials else [])
-                    primary_connected = bool(credentials)
-                    ready = sum(1 for row in projected if row['status'] == 'authorized')
-                    default = next(
-                        (row['account_id'] for row in projected if row['is_default']), None)
-                    provider_ids = [spec.provider_id] + ([credit_pid] if credit_creds else [])
-                    model_count = _model_count(provider_ids)
-                    account_count = len(projected)
-                else:
-                    token = _oauth_token(spec.provider_id)
-                    token_ready = bool(token) and (
-                        not token.get('expire')
-                        or float(token.get('expire') or 0) > now)
-                    # A subscription may expose both Tofu-owned OAuth and a
-                    # vendor-CLI-owned access. The CLI row's expires_at is its
-                    # possession proof, not a bearer expiry.
-                    oauth_rows = [row for row in primary_accounts
-                                  if row.get('method') != 'local_cli']
-                    cli_rows = [row for row in primary_accounts
-                                if row.get('method') == 'local_cli']
-                    primary_connected = bool(token) or bool(primary_accounts)
-                    ready = (sum(1 for row in oauth_rows
-                                 if row['expires_at'] > now)
-                             + sum(1 for row in cli_rows if row['expires_at'] > 0))
-                    if not primary_accounts and token_ready:
-                        ready = 1
-                    default = next(
-                        (row['account_id'] for row in primary_accounts
-                         if row['is_default']), None)
-                    managed_id = _oauth_managed_provider(spec.provider_id)
-                    provider_ids = [pid for pid in (managed_id, credit_pid if credit_creds else '') if pid]
-                    account_count = len(primary_accounts) or (1 if primary_connected else 0)
-                    if spec.provider_id == 'kimi':
-                        kimi_plan_creds = _creds_for('kimi_code')
-                        if kimi_plan_creds:
-                            kimi_plan_rows = accounts_by_provider.get('kimi_code', ())
-                            kimi_plan_projected = plan_account_rows(
-                                document, 'kimi_code', kimi_plan_rows)
-                            primary_connected = True
-                            ready += sum(1 for row in kimi_plan_projected if row['status'] == 'authorized')
-                            account_count = (len(primary_accounts) + len(kimi_plan_projected)) or 1
-                            if default is None:
-                                default = next(
-                                    (row['account_id'] for row in kimi_plan_projected if row['is_default']),
-                                    None)
-                            provider_ids.append('kimi_code')
-                    model_count = _model_count(provider_ids)
-                connected = primary_connected or api_credit_summary['connected']
-                subscriptions.append({
-                    'provider': spec.provider_id,
-                    'name': spec.name,
-                    'brand': spec.brand,
-                    'method': spec.method,
-                    'multi_account': spec.multi_account,
-                    'access_methods': [row.as_dict() for row in spec.accesses],
-                    'api_credit': api_credit_summary,
-                    'connected': connected,
-                    'account_count': account_count,
-                    'ready_account_count': ready,
-                    'default_account_id': default,
-                    'model_count': model_count,
-                    'key_console_url': spec.key_console_url,
-                    'terms_url': spec.terms_url,
-                    'selectedTier': selections.get(spec.provider_id),
-                })
-        return {'revision': current.revision, 'subscriptions': subscriptions,
-                'tierSelections': selections}
+            oauth_tokens = {
+                s.provider_id: _oauth_token(s.provider_id)
+                for s in specs if not s.is_local_cli and not s.is_plan_key
+            }
+        antigravity_cached = 0
+        if boundary.tenant_id is None and any(
+            row.get('provider') == 'antigravity'
+            and row.get('method') != 'api_credit'
+            and float(row.get('expires_at') or 0) > 0
+            for row in document.get(ACCOUNT_FIELD, ())
+        ):
+            from lib.oauth.antigravity import load_cached_antigravity_models
+            antigravity_cached = len(load_cached_antigravity_models(boundary.owner_user_id))
+        return call_rust('project_directory', {
+            'document': document,
+            'revision': current.revision,
+            'specs': spec_payloads,
+            'oauth_tokens': oauth_tokens,
+            'antigravity_cached_model_count': antigravity_cached,
+            'is_personal_tenant': boundary.tenant_id is None,
+            'now': time.time(),
+        })
 
     # ── OAuth account flows ────────────────────────────────────────────
 
@@ -347,7 +165,7 @@ class SubscriptionAccounts:
                 raise _missing()
         return AccountIntent(
             boundary, provider,
-            account_id if account_id is not None else 'oa_' + secrets.token_hex(16),
+            account_id if account_id is not None else call_rust('generate_prefixed_id', {'prefix': 'oa_', 'num_bytes': 16}),
             expected_revision, account_id is not None, method)
 
     def complete(self, intent, *, verified_subject, token, expires_at):
@@ -355,7 +173,7 @@ class SubscriptionAccounts:
         if not isinstance(verified_subject, str) or not verified_subject or not isinstance(token, dict):
             raise _missing()
         current, rows = self._read(intent.boundary, intent.provider, intent.expected_revision)
-        subject = hashlib.sha256(verified_subject.encode()).hexdigest()
+        subject = call_rust('account_fingerprint', {'account_id': verified_subject})
         namespace = account_provider_for_subscription(intent.provider)
         if intent.reauth:
             row = self._find(rows, intent.provider, intent.account_id)
@@ -373,8 +191,6 @@ class SubscriptionAccounts:
         secret = self.repository.put_secret(intent.boundary, json.dumps(token, allow_nan=False),
                                             subscription_account=True)
         row['secret_reference'] = secret['secret_reference']
-        # On ambiguous success the existing orphan collector, not a caller retry,
-        # determines whether the freshly staged reference remains reachable.
         self._commit(current, rows,
                      namespace=account_provider_for_subscription(intent.provider))
         return intent.account_id
@@ -390,14 +206,14 @@ class SubscriptionAccounts:
             raise _missing()
         current, rows = self._read(boundary, provider)
         namespace = account_provider_for_subscription(provider)
-        subject = hashlib.sha256(verified_subject.encode()).hexdigest()
+        subject = call_rust('account_fingerprint', {'account_id': verified_subject})
         row = next((item for item in rows
                     if item['provider'] == namespace
                     and item.get('method') == 'local_cli'), None)
         if row is None:
             row = {
                 'provider': namespace,
-                'account_id': 'oa_' + secrets.token_hex(16),
+                'account_id': call_rust('generate_prefixed_id', {'prefix': 'oa_', 'num_bytes': 16}),
                 'subject_fingerprint': subject,
                 'secret_reference': '',
                 'alias': '',
@@ -461,14 +277,9 @@ class SubscriptionAccounts:
             boundary, provider, probed_models, str(listing.get('url') or ''))
         document = copy.deepcopy(current.document)
         if plan_accounts.plan_access(document, provider) is None:
-            # The plan's own listing decides membership; the authored template
-            # only supplies capability facts for these wire ids.
             plan_accounts.merge_plan_provider(
                 document, provider, probed_models=probed_models)
         else:
-            # An access installed earlier (a cold-start template install, or
-            # another key) converges to this key's listing. Same membership
-            # rule, and owner supply is never touched.
             plan_accounts.reconcile_plan_supply(
                 document, provider, probed_models)
         credential_id = plan_accounts.new_credential_id()
@@ -890,42 +701,26 @@ class SubscriptionAccounts:
     @staticmethod
     def issued_default(authority, provider):
         """Select once from the same snapshot as route admission."""
-        from lib.oauth.subscriptions import account_provider_for_subscription
-
         namespace = account_provider_for_subscription(provider)
-        if provider != 'codex':
-            return None
-        rows = [row for row in authority.document.get(ACCOUNT_FIELD, ())
-                if row['provider'] == namespace
-                and row.get('method') not in {'api_key', 'api_credit', 'local_cli'}]
-        # Plan-key and companion API-credit rows do not make Codex OAuth
-        # supply scoped; without Codex OAuth rows the legacy token path
-        # still owns the binding.
-        if not rows:
-            return None
-        row = next((row for row in rows if row['is_default']), None)
+        row = call_rust('issued_default_row', {
+            'document': authority.document,
+            'provider': provider,
+            'namespace': namespace,
+        })
         if row is None:
-            raise _missing()
+            return None
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])
 
     @staticmethod
     def issued_for_account(authority, provider, account_id):
-        """Bind the exact account the compiler selected, from the same snapshot.
-
-        The grant authorization was already proven against this snapshot's
-        account fingerprints; outbound re-proves the bearer at send time.
-        """
-        from lib.oauth.subscriptions import account_provider_for_subscription
-
+        """Bind the exact account the compiler selected, from the same snapshot."""
         namespace = account_provider_for_subscription(provider)
-        if provider != 'codex' or ACCOUNT_FIELD not in authority.document:
-            raise _missing()
-        row = next((row for row in authority.document[ACCOUNT_FIELD]
-                    if row['provider'] == namespace
-                    and row['account_id'] == account_id
-                    and row.get('method') not in {'api_key', 'api_credit', 'local_cli'}), None)
-        if row is None:
-            raise _missing()
+        row = call_rust('issued_for_account_row', {
+            'document': authority.document,
+            'provider': provider,
+            'namespace': namespace,
+            'account_id': account_id,
+        })
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])
 
     def bind(self, boundary, provider, account_id):
@@ -966,10 +761,7 @@ class SubscriptionAccounts:
 
 
 def _alias(value) -> str:
-    text = '' if value is None else str(value).strip()
-    if len(text) > 128 or (text and not text.isprintable()):
-        raise ModelRoutingError('Invalid account alias', kind='subscription_account_alias_invalid')
-    return text
+    return call_rust('validate_alias', {'value': value})
 
 
 def _resolve_credit_base_url(provider: str, base_url) -> str:
@@ -1023,23 +815,13 @@ def _confirmed_model_count(document, provider_id: str) -> int:
 
 
 def _confirmed_model_count_many(document, provider_ids) -> int:
-    wanted = {str(pid) for pid in (provider_ids or ()) if pid}
+    wanted = [str(pid) for pid in (provider_ids or ()) if pid]
     if not wanted:
         return 0
-    access_ids = {
-        row['provider_access_id'] for row in document.get('provider_accesses', ())
-        if row.get('provider_id') in wanted
-    }
-    if not access_ids:
-        return 0
-    models = set()
-    for row in document.get('offerings', ()):
-        if row.get('provider_access_id') not in access_ids:
-            continue
-        if row.get('identity_state') == 'confirmed' and row.get('model'):
-            ref = row['model']
-            models.add((ref.get('creator_id') or '', ref.get('model_id') or ''))
-    return len(models)
+    return int(call_rust('confirmed_model_count_many', {
+        'document': document,
+        'provider_ids': wanted,
+    }))
 
 
 __all__ = ['AccountBinding', 'AccountIntent', 'SubscriptionAccounts']

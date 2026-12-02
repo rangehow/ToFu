@@ -1,21 +1,16 @@
 """Plan-key subscription accounts over the existing model-routing aggregate.
 
-A plan-key account is one routing credential of one subscription provider. The
-credential owns the encrypted plan key and its model grants; the private
-subscription-account row only adds alias, default selection and the keyed
-subject fingerprint used to reject a duplicate key. Legacy providers connected
-before this model existed project their credentials as accounts without a row,
-so no migration pass is needed.
+Pure account-id/fingerprint derivation, credential projection, supply
+reconciliation, and bundle identity rekeying execute in pure Rust via
+``packages/tofu-oauth``. This module owns discovery probing & repository I/O.
 """
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
-import secrets
 
 from lib.log import get_logger
 from lib.model_routing.domain import ModelRoutingError
+from lib.oauth._rust_bridge import call as call_rust
 
 logger = get_logger(__name__)
 
@@ -25,87 +20,43 @@ CREDIT_ACCOUNT_METHOD = 'api_credit'
 
 def account_id_for_credential(provider: str, credential_id: str) -> str:
     """Stable opaque account id for one credential, without another registry."""
-    digest = hashlib.sha256(
-        f'subscription-account\0{provider}\0{credential_id}'.encode()).hexdigest()
-    return 'oa_' + digest[:32]
+    return call_rust('account_id_for_credential', {
+        'provider': provider,
+        'credential_id': credential_id,
+    })
 
 
 def subject_fingerprint(provider: str, api_key: str) -> str:
-    return hashlib.sha256(f'{provider}\0{api_key}'.encode()).hexdigest()
+    return call_rust('subject_fingerprint', {
+        'provider': provider,
+        'api_key': api_key,
+    })
 
 
 def secret_payload(api_key: str) -> str:
-    return json.dumps({
-        'format': 'tofu.credential-secret/v1',
-        'api_key': api_key,
-        'oauth': '',
-        'extra_headers': {},
-    }, allow_nan=False)
+    return call_rust('secret_payload', {'api_key': api_key})
 
 
 def plan_access(document, provider: str):
-    for access in document.get('provider_accesses') or ():
-        if access.get('provider_id') == provider:
-            return access
-    return None
+    return call_rust('plan_access', {'document': document, 'provider': provider})
 
 
 def plan_credentials(document, provider: str) -> list[dict]:
-    access = plan_access(document, provider)
-    if access is None:
-        return []
-    access_id = access['provider_access_id']
-    return [dict(row) for row in document.get('credentials') or ()
-            if row.get('provider_access_id') == access_id]
-
-
-def _credential_authorization(document, access_id: str) -> dict:
-    connection_ids = [
-        row['connection_id'] for row in document.get('connections') or ()
-        if row.get('provider_access_id') == access_id and row.get('enabled', True)
-    ]
-    models = {}
-    for offering in document.get('offerings') or ():
-        if offering.get('provider_access_id') != access_id:
-            continue
-        if offering.get('identity_state') != 'confirmed' or not offering.get('enabled', True):
-            continue
-        ref = offering.get('model') or {}
-        if ref.get('creator_id') and ref.get('model_id'):
-            models[(ref['creator_id'], ref['model_id'])] = {
-                'creator_id': ref['creator_id'], 'model_id': ref['model_id']}
-    return {'connection_ids': connection_ids,
-            'models': [models[key] for key in sorted(models)]}
+    return call_rust('plan_credentials', {'document': document, 'provider': provider})
 
 
 def build_credential(document, provider: str, credential_id: str, *,
                      secret_reference: str) -> dict:
-    access = plan_access(document, provider)
-    if access is None:
-        raise ModelRoutingError('Subscription account is unavailable',
-                                kind='subscription_account_unavailable')
-    return {
+    return call_rust('build_credential', {
+        'document': document,
+        'provider': provider,
         'credential_id': credential_id,
-        'provider_access_id': access['provider_access_id'],
-        'kind': 'api_key',
         'secret_reference': secret_reference,
-        'key_hint': '',
-        'enabled': True,
-        'authorization': _credential_authorization(
-            document, access['provider_access_id']),
-        'quota_policy': {},
-    }
+    })
 
 
 def merge_plan_provider(document: dict, provider: str, *, probed_models=None) -> str:
-    """Add one plan subscription to a caller-owned aggregate candidate.
-
-    Returns the created ProviderAccess id. ``probed_models`` is the plan's own
-    authenticated listing: it decides membership, so the authored template
-    contributes capability facts only for the wire ids that listing reported
-    and never adds a model on its own. Omitting it (offline tooling) compiles
-    the authored full roster, which is the cold-start fallback.
-    """
+    """Add one plan subscription to a caller-owned aggregate candidate."""
     from lib.model_routing.catalog_merge import merge_missing_catalog_entities
     from lib.provider.provider_template_recipes import (
         ProviderTemplateRecipeError, compile_provider_template_bundle)
@@ -126,19 +77,12 @@ def merge_plan_provider(document: dict, provider: str, *, probed_models=None) ->
     document['connections'].extend(copy.deepcopy(bundle.get('connections') or []))
     document['offerings'].extend(copy.deepcopy(bundle.get('offerings') or []))
     document['deployments'].extend(copy.deepcopy(bundle.get('deployments') or []))
-    # The template's placeholder credential is replaced by one real account.
     merge_missing_catalog_entities(document, bundle)
     return access_row['provider_access_id']
 
 
 def probe_plan_catalog(provider: str, api_key: str) -> dict:
-    """One authenticated plan listing, reduced to chat supply.
-
-    Uses the shared discovery tranche (which applies the use-time egress
-    guard) and the common ``catalog_supply`` admission, so embedding, decision
-    and out-of-plan rows never claim a chat member. An unusable listing raises
-    the existing typed rejection.
-    """
+    """One authenticated plan listing, reduced to chat supply."""
     from lib.llm_dispatch.discovery import discover_models
     from lib.model_info.catalog_supply import eligible_catalog_rows
     from lib.oauth.subscriptions import plan_subscription
@@ -146,8 +90,6 @@ def probe_plan_catalog(provider: str, api_key: str) -> dict:
     spec = plan_subscription(provider)
     if spec is None:
         raise ModelRoutingError('Unknown subscription', kind='subscription_account_unavailable')
-    # A public /models listing proves reachability, not key possession. The
-    # provider registry runs its own authenticated identity read first.
     from lib.provider.plan_key_verification import verify_plan_key_possession
 
     verify_plan_key_possession(provider, api_key)
@@ -163,32 +105,17 @@ def probe_plan_catalog(provider: str, api_key: str) -> dict:
 
 
 def verify_plan_key(provider: str, api_key: str) -> dict:
-    """Prove the plan key reaches the endpoint's listing and return that listing.
-
-    The listing is the membership evidence this connect carries; an empty one
-    stays a rejection, because a plan key that cannot name its own supply must
-    not acquire routing credentials.
-    """
+    """Prove the plan key reaches the endpoint's listing and return that listing."""
     listing = probe_plan_catalog(provider, api_key)
     return {'ok': True, 'model_count': len(listing['models']),
             'models': listing['models'], 'source': 'probe', 'url': listing['url']}
 
 
 def record_plan_catalog(boundary, provider: str, rows, source: str) -> bool:
-    """Persist one successful plan listing as this subscription's baseline.
-
-    Reuses the subscription catalog's cold-start snapshot: its ``source`` and
-    ``fetched_at`` are what make the probe (versus the authored template)
-    observable later.
-    """
+    """Persist one successful plan listing as this subscription's baseline."""
     from lib.provider.subscription_catalog import save_last_good
 
     return save_last_good(boundary, provider, rows, source=source)
-
-
-def _probed_wire_ids(probed_models) -> set[str]:
-    return {str(row.get('model_id') or '').strip() for row in probed_models or ()
-            if isinstance(row, dict)} - {''}
 
 
 def authored_plan_wires(provider: str) -> set[str]:
@@ -197,89 +124,20 @@ def authored_plan_wires(provider: str) -> set[str]:
 
     template = next((row for row in load_provider_templates()
                      if row.get('key') == provider), None)
-    if template is None:
-        return set()
-    authored: set[str] = set()
-    for recipe in template.get('offering_recipes') or ():
-        model_id = str(recipe.get('model_id') or '').strip()
-        if model_id:
-            authored.add(model_id)
-        authored.update(str(wire).strip()
-                        for wire in recipe.get('request_ids') or ()
-                        if str(wire).strip())
-    return authored
+    return set(call_rust('authored_plan_wires', {'template': template}))
 
 
 def reconcile_plan_supply(document: dict, provider: str, probed_models) -> list[str]:
-    """Withdraw plan supply the plan's own listing no longer serves.
-
-    A plan template is a cold-start baseline, so a listed roster is the only
-    evidence that makes its offline rows unavailable. Withdrawal is the same
-    structural rule the catalog sync applies to its own ``csync-offering-``
-    rows: only rows this template authored are candidates (its logical ids,
-    its wire ids, and their Deployments), a ``csync-`` row keeps its own
-    withdrawal rule, and an Offering no recipe authors is owner supply and is
-    never touched. Withdrawn identities keep their ``revocation_history``.
-    """
-    access = plan_access(document, provider)
-    if access is None:
-        return []
-    authored = authored_plan_wires(provider)
-    probed = _probed_wire_ids(probed_models)
-    if not authored or not probed:
-        return []
-    access_id = access['provider_access_id']
-    offerings = {row.get('offering_id'): row for row in document.get('offerings') or ()
-                 if isinstance(row, dict) and row.get('provider_access_id') == access_id}
-    deployments: dict[str, list[dict]] = {}
-    for row in document.get('deployments') or ():
-        if isinstance(row, dict):
-            deployments.setdefault(row.get('offering_id'), []).append(row)
-
-    withdrawn: list[str] = []
-    doomed_offerings: set[str] = set()
-    doomed_deployments: set[str] = set()
-    withdrawn_models: set[tuple[str, str]] = set()
-    for offering_id, offering in offerings.items():
-        if str(offering_id).startswith('csync-offering-'):
-            continue
-        model = offering.get('model') or {}
-        wires = [str(row.get('wire_model_id') or '').strip()
-                 for row in deployments.get(offering_id) or ()]
-        if not ((model.get('model_id') in authored)
-                or (str(offering.get('pending_model_id') or '') in authored)
-                or any(wire in authored for wire in wires)):
-            continue
-        if not any(wire in probed for wire in wires):
-            doomed_offerings.add(offering_id)
-            withdrawn.append(str(model.get('model_id')
-                                  or offering.get('pending_model_id') or offering_id))
-            if model.get('creator_id') and model.get('model_id'):
-                withdrawn_models.add((model['creator_id'], model['model_id']))
-            continue
-        for row in deployments.get(offering_id) or ():
-            wire = str(row.get('wire_model_id') or '').strip()
-            if wire in authored and wire not in probed:
-                doomed_deployments.add(str(row.get('deployment_id') or ''))
-    if not doomed_offerings and not doomed_deployments:
-        return []
-
-    document['offerings'] = [
-        row for row in document.get('offerings') or ()
-        if str(row.get('offering_id') or '') not in doomed_offerings]
-    document['deployments'] = [
-        row for row in document.get('deployments') or ()
-        if str(row.get('offering_id') or '') not in doomed_offerings
-        and str(row.get('deployment_id') or '') not in doomed_deployments]
-    if withdrawn_models:
-        for credential in document.get('credentials') or ():
-            if credential.get('provider_access_id') != access_id:
-                continue
-            authorization = credential.get('authorization') or {}
-            authorization['models'] = [
-                grant for grant in authorization.get('models') or ()
-                if (grant.get('creator_id'), grant.get('model_id')) not in withdrawn_models]
-    return sorted(withdrawn)
+    """Withdraw plan supply the plan's own listing no longer serves."""
+    res = call_rust('reconcile_plan_supply', {
+        'document': document,
+        'provider': provider,
+        'authored_wires': sorted(authored_plan_wires(provider)),
+        'probed_models': list(probed_models or ()),
+    })
+    document.clear()
+    document.update(res['document'])
+    return res['withdrawn']
 
 
 def _plan_api_key(document: dict, provider: str, repository, boundary) -> str:
@@ -307,15 +165,7 @@ def _plan_api_key(document: dict, provider: str, repository, boundary) -> str:
 
 def refresh_plan_supply(boundary, provider: str, *, repository=None,
                         probe=None, _authority=None) -> dict:
-    """Re-settle one connected plan's members from its own listing.
-
-    Probe first: a successful listing is the member set and the durable
-    baseline. Only when the endpoint is unusable do the last successful
-    listing and then the authored template describe supply, which
-    ``catalog_source`` reports. A plan with neither keeps its installed
-    roster untouched — the authored fallback — so an outage never withdraws
-    supply.
-    """
+    """Re-settle one connected plan's members from its own listing."""
     from lib.log import audit_log
     from lib.model_routing import ModelRoutingRepository
     from lib.model_routing.registration import prepare_registration_document
@@ -357,7 +207,6 @@ def refresh_plan_supply(boundary, provider: str, *, repository=None,
         committed = repo.compare_and_swap(
             boundary, candidate, expected_revision=current.revision)
     except ModelRoutingError as exc:
-        # A concurrent writer owns this revision; the next pass re-reads.
         logger.info('[PlanSupply] %s reconcile skipped (%s)', provider, exc.kind)
         return {'ok': False, 'catalog_source': source,
                 'withdrawn': withdrawn, 'error': exc.kind}
@@ -371,12 +220,7 @@ def refresh_plan_supply(boundary, provider: str, *, repository=None,
 
 
 def refresh_plan_supplies(boundary, *, repository=None, probe=None) -> dict:
-    """Re-settle every connected plan-key subscription from its own listing.
-
-    Best effort by contract: this rides a status read, so an unreadable
-    authority or one unreachable endpoint never fails the caller. Each
-    provider settles independently; a failure keeps its installed roster.
-    """
+    """Re-settle every connected plan-key subscription from its own listing."""
     from concurrent.futures import ThreadPoolExecutor
     from lib.model_routing import ModelRoutingRepository
     from lib.oauth.subscriptions import subscription_specs
@@ -460,46 +304,24 @@ def _base_url(provider: str) -> str:
 
 
 def new_credential_id() -> str:
-    return 'cred_' + secrets.token_hex(16)
+    return call_rust('generate_prefixed_id', {'prefix': 'cred_', 'num_bytes': 16})
 
 
 def plan_account_rows(document, provider: str, account_rows) -> list[dict]:
-    """Project every plan credential as an account, row metadata when present.
-
-    A connected plan created before subscription accounts existed still shows
-    one account per credential; its deterministic id is the same id a later
-    rename/default command persists.
-    """
-    rows_by_credential = {
-        row.get('credential_id'): row for row in account_rows
-        if row.get('provider') == provider and row.get('credential_id')
-    }
-    accounts = []
-    for credential in plan_credentials(document, provider):
-        credential_id = str(credential.get('credential_id') or '')
-        if not credential_id:
-            continue
-        metadata = rows_by_credential.get(credential_id) or {}
-        accounts.append({
-            'account_id': metadata.get('account_id')
-            or account_id_for_credential(provider, credential_id),
-            'alias': str(metadata.get('alias') or ''),
-            'status': 'authorized' if credential.get('enabled', True) else 'disabled',
-            'method': ACCOUNT_METHOD,
-            'credential_id': credential_id,
-            'is_default': bool(metadata.get('is_default')),
-            'key_hint': str(credential.get('key_hint') or ''),
-            'expires_at': 0,
-        })
-    accounts.sort(key=lambda row: (not row['is_default'], row['account_id']))
-    return accounts
+    """Project every plan credential as an account, row metadata when present."""
+    return call_rust('plan_account_rows', {
+        'document': document,
+        'provider': provider,
+        'account_rows': list(account_rows or ()),
+    })
 
 
 def credential_for_account(document, provider: str, account_id: str):
-    for credential in plan_credentials(document, provider):
-        if account_id_for_credential(provider, str(credential['credential_id'])) == account_id:
-            return credential
-    return None
+    return call_rust('credential_for_account', {
+        'document': document,
+        'provider': provider,
+        'account_id': account_id,
+    })
 
 
 # ── Companion API credit (API 增金) over the same routing aggregate ─────
@@ -515,12 +337,11 @@ def credit_account_id_for_credential(provider: str, credential_id: str) -> str:
 
 
 def credit_subject_fingerprint(provider: str, api_key: str, base_url: str = '') -> str:
-    from lib.oauth.subscriptions import canonical_subscription_id
-
-    canonical = canonical_subscription_id(provider)
-    normalized_url = str(base_url or '').strip().rstrip('/')
-    return hashlib.sha256(
-        f'api_credit\0{canonical}\0{normalized_url}\0{api_key}'.encode()).hexdigest()
+    return call_rust('credit_subject_fingerprint', {
+        'provider': provider,
+        'api_key': api_key,
+        'base_url': str(base_url or ''),
+    })
 
 
 def credit_access(document, provider: str):
@@ -534,32 +355,18 @@ def credit_credentials(document, provider: str) -> list[dict]:
 
 
 def credit_base_url(document, provider: str) -> str:
-    access = credit_access(document, provider)
-    if access is None:
-        return ''
-    access_id = access['provider_access_id']
-    for connection in document.get('connections') or ():
-        if connection.get('provider_access_id') == access_id and connection.get('base_url'):
-            return str(connection['base_url'])
-    return ''
+    return call_rust('credit_base_url', {'document': document, 'provider': provider})
 
 
 def credit_credential_for_account(document, provider: str, account_id: str):
     pid = credit_provider_id(provider)
     if not pid:
         return None
-    for credential in plan_credentials(document, pid):
-        if account_id_for_credential(pid, str(credential['credential_id'])) == account_id:
-            return credential
-    return None
+    return credential_for_account(document, pid, account_id)
 
 
 def verify_api_credit_key(provider: str, api_key: str, *, base_url: str | None = None) -> dict:
-    """Verify a companion API credit key against the preset or override endpoint.
-
-    Uses the shared discovery transport (which applies the use-time SSRF egress
-    guard) and ``eligible_catalog_rows`` admission.
-    """
+    """Verify a companion API credit key against the preset or override endpoint."""
     from lib.byo.byo_egress import EgressDenied, validate_egress_url
     from lib.llm_dispatch.discovery import discover_models
     from lib.model_info.catalog_supply import eligible_catalog_rows
@@ -611,60 +418,13 @@ def verify_api_credit_key(provider: str, api_key: str, *, base_url: str | None =
 def _rekey_bundle_identity(bundle: dict, *, provider_id: str, display_name: str,
                            brand: str, base_url: str) -> dict:
     """Retarget a compiled template bundle onto a linked ``sub_credit_*`` provider."""
-    rekeyed = copy.deepcopy(bundle)
-    old_access_id = str((rekeyed.get('provider_access') or {}).get('provider_access_id') or '')
-    new_access_id = f'access_{provider_id}'
-    rekeyed['provider'] = {
-        **(rekeyed.get('provider') or {}),
-        'provider_id': provider_id,
-        'name': display_name,
-        'scope': 'owner',
-        'brand': brand,
-    }
-    rekeyed['provider_access'] = {
-        **(rekeyed.get('provider_access') or {}),
-        'provider_access_id': new_access_id,
+    return call_rust('rekey_bundle_identity', {
+        'bundle': bundle,
         'provider_id': provider_id,
         'display_name': display_name,
-        'enabled': True,
-    }
-    conn_map: dict[str, str] = {}
-    new_connections = []
-    for index, conn in enumerate(rekeyed.get('connections') or ()):
-        old_id = str(conn.get('connection_id') or '')
-        new_id = f'conn_{provider_id}_{index}'
-        conn_map[old_id] = new_id
-        updated = dict(conn)
-        updated['connection_id'] = new_id
-        updated['provider_access_id'] = new_access_id
-        updated['priority'] = 100
-        if index == 0 and base_url:
-            updated['base_url'] = base_url
-        new_connections.append(updated)
-    rekeyed['connections'] = new_connections
-    offering_map: dict[str, str] = {}
-    new_offerings = []
-    for index, off in enumerate(rekeyed.get('offerings') or ()):
-        old_id = str(off.get('offering_id') or '')
-        new_id = f'off_{provider_id}_{index}'
-        offering_map[old_id] = new_id
-        updated = dict(off)
-        updated['offering_id'] = new_id
-        updated['provider_access_id'] = new_access_id
-        updated['priority'] = 100
-        new_offerings.append(updated)
-    rekeyed['offerings'] = new_offerings
-    new_deployments = []
-    for index, dep in enumerate(rekeyed.get('deployments') or ()):
-        updated = dict(dep)
-        updated['deployment_id'] = f'dep_{provider_id}_{index}'
-        updated['offering_id'] = offering_map.get(str(dep.get('offering_id') or ''), dep.get('offering_id'))
-        updated['connection_id'] = conn_map.get(str(dep.get('connection_id') or ''), dep.get('connection_id'))
-        updated['priority'] = 100
-        new_deployments.append(updated)
-    rekeyed['deployments'] = new_deployments
-    _ = old_access_id
-    return rekeyed
+        'brand': brand,
+        'base_url': base_url,
+    })
 
 
 def merge_api_credit_provider(document: dict, provider: str, *, base_url: str,
@@ -744,37 +504,11 @@ def build_credit_credential(document, provider: str, credential_id: str, *,
 
 def credit_account_rows(document, provider: str, account_rows) -> list[dict]:
     """Project companion API credit credentials for one subscription."""
-    from lib.oauth.subscriptions import canonical_subscription_id
-
-    canonical = canonical_subscription_id(provider)
-    credit_pid = credit_provider_id(provider)
-    rows_by_credential = {
-        row.get('credential_id'): row for row in account_rows
-        if canonical_subscription_id(row.get('provider') or '') == canonical
-        and row.get('method') == CREDIT_ACCOUNT_METHOD
-        and row.get('credential_id')
-    }
-    base_url = credit_base_url(document, provider)
-    accounts = []
-    for credential in plan_credentials(document, credit_pid):
-        credential_id = str(credential.get('credential_id') or '')
-        if not credential_id:
-            continue
-        metadata = rows_by_credential.get(credential_id) or {}
-        accounts.append({
-            'account_id': metadata.get('account_id')
-            or account_id_for_credential(credit_pid, credential_id),
-            'alias': str(metadata.get('alias') or ''),
-            'status': 'authorized' if credential.get('enabled', True) else 'disabled',
-            'method': CREDIT_ACCOUNT_METHOD,
-            'credential_id': credential_id,
-            'is_default': bool(metadata.get('is_default')),
-            'key_hint': str(credential.get('key_hint') or ''),
-            'expires_at': 0,
-            'base_url': base_url,
-        })
-    accounts.sort(key=lambda row: (not row['is_default'], row['account_id']))
-    return accounts
+    return call_rust('credit_account_rows', {
+        'document': document,
+        'provider': provider,
+        'account_rows': list(account_rows or ()),
+    })
 
 
 __all__ = [

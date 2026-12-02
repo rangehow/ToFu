@@ -1,0 +1,38 @@
+[package]
+name = "tofu-oauth"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust OAuth protocol, PKCE, JWT, provider cloaking, subscription, account, usage, catalog, and CLI daemon engine for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_oauth"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-oauth-cli"
+path = "src/bin/tofu_oauth_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.2"
+hex = "0.4"
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

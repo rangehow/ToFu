@@ -1,18 +1,14 @@
 """Effective Codex CLI client version resolution.
 
-The Codex backend gates its ``/models`` catalogue on ``client_version``.
-``CODEX_CLIENT_VERSION`` in ``lib.oauth.outbound`` is the floor; a local
-last-good npm version can raise it. Request preflight only reads that cache
-and schedules one finite refresh, never waiting for registry I/O. Like native
-Codex metadata revalidation, the demand-driven worker is owned and joined at
-reset/exit; there is no additional executor, queue, or polling service.
+Pure semver parsing, floor comparison, cache TTL evaluation, version regex
+validation, and User-Agent rewriting execute in pure Rust via
+``packages/tofu-oauth``. This module owns npm HTTP fetches, disk caching,
+and the demand-driven refresh worker thread.
 """
 
 from __future__ import annotations
 
 import atexit
-import math
-import re
 import threading
 import time
 from threading import Thread
@@ -20,6 +16,7 @@ from threading import Thread
 from lib.config_dir import config_path
 from lib.json_store import read_json, write_json_atomic
 from lib.log import get_logger
+from lib.oauth._rust_bridge import call as call_rust
 
 logger = get_logger(__name__)
 
@@ -27,12 +24,11 @@ _NPM_LATEST_URL = 'https://registry.npmjs.org/@openai%2Fcodex/latest'
 _FETCH_TIMEOUT_S = 2.5
 _CACHE_TTL_S = 24 * 3600
 _RETRY_INTERVAL_S = 60
-_VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
 
 _lock = threading.Lock()
-_refresh_lock = threading.Lock()  # One network flight, including its startup.
-_publish_lock = threading.Lock()  # Disk publication vs. reset, never preflight.
-_lifecycle_lock = threading.Lock()  # Serialize joined reset/exit operations.
+_refresh_lock = threading.Lock()
+_publish_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 _draining = threading.Event()
 _memo: dict = {}
 _worker: Thread | None = None
@@ -50,7 +46,7 @@ def _cache_path() -> str:
 
 
 def _parse(version: str) -> tuple:
-    return tuple(int(part) for part in str(version).split('.'))
+    return tuple(call_rust('parse_semver_tuple', {'version': str(version)}))
 
 
 def _fetch_latest_version(*, user_id: str = '') -> str:
@@ -69,7 +65,7 @@ def _fetch_latest_version(*, user_id: str = '') -> str:
             'npm latest-version request failed with HTTP '
             f'{response.status_code}')
     version = str((response.json() or {}).get('version') or '').strip()
-    if not _VERSION_RE.fullmatch(version):
+    if not call_rust('validate_codex_version_string', {'version': version}):
         raise RuntimeError(f'npm latest-version payload invalid: {version!r}')
     return version
 
@@ -79,22 +75,20 @@ def _load_cache(floor: str) -> None:
     path = _cache_path()
     cached = read_json(path, default={}, max_bytes=4096)
     cached = cached if isinstance(cached, dict) else {}
-    version = str(cached.get('version') or '')
-    valid = bool(_VERSION_RE.fullmatch(version))
-    try:
-        age = time.time() - float(cached.get('fetched_at_unix'))
-    except (TypeError, ValueError, OverflowError):
-        age = math.inf
-    remaining = (_CACHE_TTL_S - age
-                 if valid and math.isfinite(age) and 0 <= age < _CACHE_TTL_S
-                 else 0)
-    _memo.update(version=max(floor, version, key=_parse) if valid else floor,
-                 refresh_at=time.monotonic() + remaining, path=path)
+    evaluated = call_rust('evaluate_codex_version_cache', {
+        'cached': cached,
+        'floor': floor,
+        'now': time.time(),
+    }, sanitize=True)
+    _memo.update(
+        version=evaluated['version'],
+        refresh_at=time.monotonic() + float(evaluated['remaining']),
+        path=path,
+    )
 
 
 def _refresh_version(generation: int, path: str) -> None:
     try:
-        # A reset can fence a reserved worker before it enters the network.
         with _lock:
             if (generation != _generation or _closed or _draining.is_set()
                     or _worker is not threading.current_thread()):
@@ -111,14 +105,14 @@ def _refresh_version(generation: int, path: str) -> None:
                     'fetched_at_unix': fetched_at,
                 }, mode=0o600)
             except Exception as exc:
-                # A cache write failure must not discard a usable fetch or
-                # force another network call on every request.
                 logger.debug('[CodexVersion] cache write failed (%s)',
                              type(exc).__name__)
             with _lock:
-                _memo.update(version=max(_floor(), fetched, key=_parse),
-                             refresh_at=time.monotonic() + _CACHE_TTL_S,
-                             path=path)
+                _memo.update(
+                    version=call_rust('max_codex_version', {'a': _floor(), 'b': fetched}),
+                    refresh_at=time.monotonic() + _CACHE_TTL_S,
+                    path=path,
+                )
     except Exception as exc:
         with _lock:
             if generation == _generation and not _closed:
@@ -127,8 +121,6 @@ def _refresh_version(generation: int, path: str) -> None:
                      type(exc).__name__)
     finally:
         with _lock:
-            # A failed startup may have retired a not-yet-running thread.
-            # It must never release the lock belonging to a newer flight.
             if _worker is threading.current_thread():
                 _refresh_lock.release()
 
@@ -149,7 +141,6 @@ def _schedule_refresh(generation: int) -> None:
                             args=(generation, _memo['path']), daemon=True,
                             name='codex-version-refresh')
             _worker = worker
-        # Thread.start can wait for bootstrap; do not hold the reader lock.
         worker.start()
         handed_off = True
     except Exception as exc:
@@ -161,11 +152,6 @@ def _schedule_refresh(generation: int) -> None:
     finally:
         if not handed_off:
             with _lock:
-                # start() can raise after launching the OS thread. Once it
-                # has an identity, only that worker may release its flight;
-                # reset/shutdown must still see and join it. If it has not
-                # started yet, revoke its identity under the same lock as
-                # the worker's entry check, so a late start does no I/O.
                 if worker is None:
                     _refresh_lock.release()
                 elif worker.ident is None:
@@ -179,7 +165,10 @@ def codex_client_version() -> str:
     with _lock:
         if not _memo and not _closed and not _draining.is_set():
             _load_cache(floor)
-        resolved = max(floor, _memo.get('version', floor), key=_parse)
+        resolved = call_rust('max_codex_version', {
+            'a': floor,
+            'b': _memo.get('version', floor),
+        })
         refresh = (not _closed and not _draining.is_set()
                    and time.monotonic() >= _memo['refresh_at'])
         generation = _generation
@@ -189,18 +178,13 @@ def codex_client_version() -> str:
 
 
 def _reset_cache(*, shutdown: bool = False) -> None:
-    """Fence late publication, drain the exact worker, then forget local state.
-
-    Only lifecycle/test callers wait. Request readers continue using the prior
-    version/floor while a bounded fetch drains. Shutdown also closes admission.
-    """
+    """Fence late publication, drain the exact worker, then forget local state."""
     global _worker, _generation, _closed
     with _lifecycle_lock:
         with _publish_lock, _lock:
             _generation += 1
             _closed = shutdown
             _draining.set()
-        # Also covers a reserved Thread whose start has not returned yet.
         with _refresh_lock:
             with _lock:
                 worker = _worker
@@ -214,11 +198,7 @@ def _reset_cache(*, shutdown: bool = False) -> None:
 
 def codex_user_agent() -> str:
     """The cloaked User-Agent carrying the resolved (not pinned) version."""
-    from lib.oauth.outbound import _CODEX_USER_AGENT, CODEX_CLIENT_VERSION
-    resolved = codex_client_version()
-    if resolved == CODEX_CLIENT_VERSION:
-        return _CODEX_USER_AGENT
-    return _CODEX_USER_AGENT.replace(CODEX_CLIENT_VERSION, resolved)
+    return call_rust('codex_user_agent_for_version', {'version': codex_client_version()})
 
 
 atexit.register(_reset_cache, shutdown=True)

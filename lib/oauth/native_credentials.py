@@ -1,17 +1,17 @@
 """Owner/source-fenced production Codex credentials for issued native routes.
 
-Entry NativeCodexCredentialResolver: revalidate selected v2 grant, resolve through
-existing outbound/refresh authority, then revalidate grant/source before returning.
-No vault, cache, executor, route fallback or persistence implementation is added.
+Pure destination fencing and scoped native header verification run in pure Rust
+via ``packages/tofu-oauth``. This module owns route consumption & token-store
+revalidation.
 """
-from urllib.parse import urlsplit
-import json
 import hashlib
+import json
 
 from lib.identity import PrincipalContext
 from lib.llm.llm_errors import SubscriptionCredentialUnavailableError
 from lib.model_routing.native_route import NativeCredentialRequest, NativeRouteError
 from lib.model_routing.repository import OwnerBoundary
+from lib.oauth._rust_bridge import call as call_rust
 
 
 def _unavailable(reason):
@@ -20,21 +20,16 @@ def _unavailable(reason):
 
 def resolve_scoped_native_headers(resolver, account_fingerprints, request):
     """Verify the exact headers about to cross the joined native callback."""
-    from lib.oauth.codex import account_fingerprint, codex_access_token_account_id
     headers = resolver(request)
     if not isinstance(headers, dict):
         raise _unavailable('credential_source_binding')
     headers = dict(headers)
     if not all(isinstance(name, str) for name in headers):
         raise _unavailable('credential_source_binding')
-    bearer = [value for name, value in headers.items() if name.lower() == 'authorization']
-    account = [value for name, value in headers.items() if name.lower() == 'chatgpt-account-id']
-    if (len(bearer) != 1 or not isinstance(bearer[0], str)
-            or not bearer[0].startswith('Bearer ')):
-        raise _unavailable('credential_source_binding')
-    bearer_account = codex_access_token_account_id(bearer[0][7:])
-    if account != [bearer_account] or account_fingerprint(bearer_account) not in account_fingerprints:
-        raise _unavailable('account_changed')
+    call_rust('validate_scoped_native_headers', {
+        'headers': headers,
+        'account_fingerprints': list(account_fingerprints or ()),
+    }, sanitize=True)
     return headers
 
 
@@ -69,12 +64,8 @@ class NativeCodexCredentialResolver:
                         or private['headers']!=request.extra_headers):
                     raise NativeRouteError('native_route_credential_revoked')
                 endpoint=private['endpoint']
-                # The existing source only authorizes the first-party destination.
-                # Proxy egress stays in transport policy, never an arbitrary URL.
-                url=urlsplit(endpoint)
-                if (endpoint!=request.endpoint or url.scheme!='https' or url.hostname!='chatgpt.com'
-                        or url.port not in (None,443) or url.path!='/backend-api/codex/responses'
-                        or url.query or url.fragment or url.username or url.password):
+                if (endpoint != request.endpoint or not isinstance(endpoint, str)
+                        or not call_rust('validate_codex_destination', {'endpoint': endpoint})):
                     raise NativeRouteError('native_route_credential_destination')
                 return tuple(private.get('codex_account_fingerprints', ()))
             finally:
@@ -104,8 +95,6 @@ class NativeCodexCredentialResolver:
             account=stored.get('account_id')
             identity=('owned',owner,tenant,account)
             if owner is None:
-                # Reuse the declared personal legacy source boundary. Core code
-                # never infers that a provider-global store belongs to any owner.
                 from lib.oauth.codex_shared_login import local_owner
                 owner=local_owner(self.boundary.owner_user_id)
         if (type(owner) is not int or owner!=self.boundary.owner_user_id

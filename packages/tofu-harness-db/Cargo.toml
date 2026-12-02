@@ -1,0 +1,46 @@
+[package]
+name = "tofu-harness-db"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Standalone pure-Rust Agent Harness Database with O(1) COW writable branches, atomic execution frames, certified O(delta) context cursors, crash frontier recovery, and transactional BM25+HNSW hybrid memory"
+readme = "README.md"
+keywords = ["database", "agent", "harness", "hybrid-search", "cow-btree"]
+categories = ["database-implementations", "data-structures"]
+
+# Standalone workspace authority so cargo build/test/clippy work independently.
+[workspace]
+
+[lib]
+name = "tofu_harness_db"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "tofu-harness-db"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22.1"
+blake3 = "1.8.7"
+bytes = "1.12.1"
+constant_time_eq = "0.4.2"
+hex = "0.4.3"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "http1", "server"] }
+parking_lot = "0.12.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tofu-engine = { path = "../tofu-engine" }
+tofu-harness-index = { path = "../tofu-harness-index" }
+tokio = { version = "1.51.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+uuid = { version = "1.26.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

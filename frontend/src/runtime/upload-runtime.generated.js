@@ -3,10 +3,11 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
-import { Icon } from '../icons';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('upload runtime dependency is unavailable: Api');
+const Icon = runtimeScope.Icon;
+if (typeof Icon !== 'function') throw new Error('upload runtime dependency is unavailable: Icon');
 const apiUrl = runtimeScope.apiUrl;
 if (typeof apiUrl !== 'function') throw new Error('upload runtime dependency is unavailable: apiUrl');
 const config = runtimeScope.config;

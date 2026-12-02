@@ -2056,16 +2056,14 @@
      "bindings": [
       "escapeHtml"
      ]
-    },
-    {
-     "source": "frontend/src/icons.ts",
-     "bindings": [
-      "Icon"
-     ]
     }
    ],
    "registryImports": [],
    "runtimeServices": [
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
     {
      "name": "_featureFlags",
      "kind": "object"
@@ -2197,12 +2195,6 @@
      "bindings": [
       "escapeHtml"
      ]
-    },
-    {
-     "source": "frontend/src/icons.ts",
-     "bindings": [
-      "Icon"
-     ]
     }
    ],
    "registryImports": [],
@@ -2210,6 +2202,10 @@
     {
      "name": "Api",
      "kind": "object"
+    },
+    {
+     "name": "Icon",
+     "kind": "function"
     },
     {
      "name": "apiUrl",

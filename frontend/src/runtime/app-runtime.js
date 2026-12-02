@@ -5818,6 +5818,11 @@ function restorePendingConvRefs(refs) {
 function _renderConvRefChips() {
   let container = document.getElementById("conv-ref-container");
   if (!container) {
+    if (!_pendingConvRefs.length) {
+      const refBtn = document.getElementById("convRefBtn");
+      if (refBtn) refBtn.classList.remove("has-refs");
+      return;
+    }
     container = document.createElement("div");
     container.id = "conv-ref-container";
     container.className = "conv-ref-container";
@@ -5825,34 +5830,52 @@ function _renderConvRefChips() {
     const inputActions = document.querySelector(".input-box .input-actions");
     if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
   }
-  if (!_pendingConvRefs.length) {
-    container.innerHTML = "";
-    return;
-  }
-  container.innerHTML = _pendingConvRefs.map((ref, i) => {
-    const title = escapeHtml(ref.title.length > 45 ? ref.title.slice(0, 42) + "…" : ref.title);
-    // Show message count instead of raw ID
+  const items = _pendingConvRefs.map((ref) => {
     const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
     const msgCount = localConv
       ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
         || localConv._serverTurnCount || 0)
       : 0;
-    const subtitle = msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef');
-    return `<div class="conv-ref-chip" data-index="${i}">
-      <span class="conv-ref-chip-icon">@</span>
-      <span class="conv-ref-chip-info">
-        <span class="conv-ref-chip-title">${title}</span>
-        <span class="conv-ref-chip-id">${escapeHtml(subtitle)}</span>
-      </span>
-      <button class="conv-ref-chip-remove" data-index="${i}" title="${escapeHtml(t('convRef.removeRef'))}">×</button>
-    </div>`;
-  }).join("");
-  container.querySelectorAll(".conv-ref-chip-remove").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeConvRef(parseInt(btn.dataset.index));
-    });
+    return {
+      id: ref.id,
+      title: ref.title || "Untitled",
+      subtitle: msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef'),
+    };
   });
+  if (typeof runtimeScope.renderConvRefChipsSurface === "function") {
+    runtimeScope.renderConvRefChipsSurface(container, items, t('convRef.removeRef'), removeConvRef);
+  } else {
+    container.textContent = "";
+    items.forEach((item, i) => {
+      const chip = document.createElement("div");
+      chip.className = "conv-ref-chip";
+      chip.dataset.index = String(i);
+      const icon = document.createElement("span");
+      icon.className = "conv-ref-chip-icon";
+      icon.textContent = "@";
+      const info = document.createElement("span");
+      info.className = "conv-ref-chip-info";
+      const titleEl = document.createElement("span");
+      titleEl.className = "conv-ref-chip-title";
+      titleEl.textContent = item.title.length > 45 ? item.title.slice(0, 42) + "…" : item.title;
+      const subEl = document.createElement("span");
+      subEl.className = "conv-ref-chip-id";
+      subEl.textContent = item.subtitle;
+      info.append(titleEl, subEl);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "conv-ref-chip-remove";
+      btn.dataset.index = String(i);
+      btn.title = t('convRef.removeRef');
+      btn.textContent = "×";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeConvRef(i);
+      });
+      chip.append(icon, info, btn);
+      container.append(chip);
+    });
+  }
   // Update toolbar @ button active state
   const refBtn = document.getElementById("convRefBtn");
   if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);

@@ -3,8 +3,9 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
-import { Icon } from '../icons';
 
+const Icon = runtimeScope.Icon;
+if (typeof Icon !== 'function') throw new Error('cost-popover runtime dependency is unavailable: Icon');
 const _featureFlags = runtimeScope._featureFlags;
 if (!_featureFlags || typeof _featureFlags !== 'object') throw new Error('cost-popover runtime dependency is unavailable: _featureFlags');
 const _costCtxByTurnId = runtimeScope._costCtxByTurnId;

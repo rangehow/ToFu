@@ -261,11 +261,30 @@ try {
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
  * through the eager registry; every target entry point lazy-loads itself. */
 registerAction('jumpToPage', jumpToPage);
-/* Classic welcome Studio Launchpad cards lazy-load their owner on first click or new-chat mount. */
+/* Classic welcome Studio Launchpad cards lazy-load their declarative lit-html surface on new-chat mount. */
 const loadStudio = () => import('./application-shell/studio-launchpad');
+const loadStudioSurface = () => import('./surfaces/studio-launchpad');
 registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then(m => m.launchStudioCard(cardId)); });
 setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
-  if (host) void loadStudio().then(m => { if (host.isConnected) host.innerHTML = m.renderStudioLaunchpadHtml(t); });
+  if (host) void loadStudioSurface().then(m => { if (host.isConnected) m.mountStudioLaunchpadSurface(host); });
+});
+/* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
+let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
+const loadConvRefs = () => (convRefsPromise ??= import('./surfaces/conv-refs'));
+setRuntimeService('renderConvRefChipsSurface', (
+  host: HTMLElement | null,
+  items: ReadonlyArray<{ id: string; title: string; subtitle: string }>,
+  removeLabel: string,
+  onRemove: (index: number) => void,
+) => {
+  if (!host) return;
+  if (!items.length && !convRefsPromise) {
+    host.textContent = '';
+    return;
+  }
+  void loadConvRefs().then(m => {
+    if (host.isConnected) m.renderConvRefChipsInto(host, items, removeLabel, onRemove);
+  });
 });
 /* First-run onboarding wizard: synchronous dismissal gate keeps returning users
  * from fetching the lit-html surface chunk. */

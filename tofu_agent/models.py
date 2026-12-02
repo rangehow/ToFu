@@ -1,22 +1,15 @@
-"""Typed public values for the embeddable and headless Tofu runtime.
-
-The standalone runtime consumes the same ``tofu.model-routing/v2`` aggregate
-as the full Tofu application. Credential values live in a separate, redacting secret map and are
-never serialized by a result or public diagnostic projection.
-"""
+"""Typed public values for the embeddable and headless Tofu runtime (Rust-backed)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
-from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+from lib.billing import _rust_bridge
+
 CUSTOM_TOOLS_MODES = frozenset({'augment', 'exclusive'})
-
-
-def _contains_http_control(value: str) -> bool:
-    return any(ord(character) < 32 or ord(character) == 127
-               for character in value)
 
 
 class AgentRuntimeError(RuntimeError):
@@ -41,113 +34,51 @@ class AgentClosedError(AgentRuntimeError):
 
 def _env_first(environ: Mapping[str, str], *names: str) -> str:
     for name in names:
-        value = str(environ.get(name) or '').strip()
-        if value:
+        if value := str(environ.get(name) or '').strip():
             return value
     return ''
 
 
 @dataclass(frozen=True, slots=True)
 class ModelRoutingConfig:
-    """One complete v2 access aggregate plus independently supplied secrets."""
-
     document: Mapping[str, Any]
     model: Mapping[str, str]
     routing: Mapping[str, Any] = field(default_factory=dict)
-    credential_secrets: Mapping[str, str] = field(
-        default_factory=dict, repr=False)
+    credential_secrets: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        from lib.model_routing import (
-            ModelRoutingError, normalize_document, parse_native_model_selection,
-        )
+        from lib.model_routing import ModelRoutingError, normalize_document, parse_native_model_selection
         try:
-            document = normalize_document(self.document)
-            model = dict(self.model)
-            routing = dict(self.routing or {})
+            document, model, routing = normalize_document(self.document), dict(self.model), dict(self.routing or {})
             parse_native_model_selection({'model': model, 'routing': routing})
         except (ModelRoutingError, TypeError, ValueError) as exc:
             raise AgentConfigurationError(str(exc)) from exc
         if not isinstance(self.credential_secrets, Mapping):
-            raise AgentConfigurationError(
-                'credential_secrets must be an object keyed by secret_reference')
-        secrets: dict[str, str] = {}
-        for reference, raw_value in self.credential_secrets.items():
-            key = str(reference or '').strip()
-            value = str(raw_value or '').strip()
-            if not key or len(key) > 256:
-                raise AgentConfigurationError(
-                    'credential_secrets contains an invalid secret_reference')
-            if len(value.encode('utf-8')) > 8192 or _contains_http_control(value):
-                raise AgentConfigurationError(
-                    'credential secret is oversized or contains control characters')
-            secrets[key] = value
-        required = {
-            str(row.get('secret_reference') or '')
-            for row in document['credentials']
-            if row.get('enabled') and row.get('kind') != 'local_identity'
-        }
-        missing = sorted(reference for reference in required if reference not in secrets)
-        if missing:
-            raise AgentConfigurationError(
-                'credential_secrets is missing enabled references: '
-                + ', '.join(missing))
-        unknown = sorted(set(secrets) - {
-            str(row.get('secret_reference') or '')
-            for row in document['credentials']
-        })
-        if unknown:
-            raise AgentConfigurationError(
-                'credential_secrets contains unknown references: '
-                + ', '.join(unknown))
-        object.__setattr__(self, 'document', document)
-        object.__setattr__(self, 'model', model)
-        object.__setattr__(self, 'routing', routing)
-        object.__setattr__(self, 'credential_secrets', secrets)
+            raise AgentConfigurationError('credential_secrets must be an object keyed by secret_reference')
+        secrets = _rust_bridge.call('agent_validate_secrets', {'document': document, 'credential_secrets': {str(k or ''): ('' if v is None else str(v)) for k, v in self.credential_secrets.items()}}, strict=True)
+        for attr, val in (('document', document), ('model', model), ('routing', routing), ('credential_secrets', secrets)):
+            object.__setattr__(self, attr, val)
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> 'ModelRoutingConfig':
         if not isinstance(value, Mapping):
             raise AgentConfigurationError('model_routing must be an object')
-        document = value.get('model_routing', value.get('document'))
-        if document is None and value.get('contract_version'):
-            document = value
-        if not isinstance(document, Mapping):
-            raise AgentConfigurationError(
-                'model_routing must contain a full tofu.model-routing/v2 document')
-        model = value.get('model')
-        if not isinstance(model, Mapping):
-            raise AgentConfigurationError('model must be a structured object')
-        return cls(
-            document=document,
-            model=model,
-            routing=(value.get('routing') or {}),
-            credential_secrets=(value.get('credential_secrets') or {}),
-        )
+        env = _rust_bridge.call('agent_extract_routing_envelope', {'value': dict(value)}, sanitize=True)
+        return cls(document=env['document'], model=env['model'], routing=env['routing'], credential_secrets=env['credential_secrets'])
 
     @classmethod
-    def from_env(
-        cls,
-        environ: Mapping[str, str] | None = None,
-        *,
-        required: bool = False,
-    ) -> 'ModelRoutingConfig | None':
-        """Load the exact v2 access envelope from one JSON environment value."""
-        source = os.environ if environ is None else environ
-        raw = _env_first(source, 'TOFU_AGENT_MODEL_ROUTING')
+    def from_env(cls, environ: Mapping[str, str] | None = None, *, required: bool = False) -> 'ModelRoutingConfig | None':
+        raw = _env_first(os.environ if environ is None else environ, 'TOFU_AGENT_MODEL_ROUTING')
         if not raw:
             if required:
-                raise AgentConfigurationError(
-                    'TOFU_AGENT_MODEL_ROUTING is required')
+                raise AgentConfigurationError('TOFU_AGENT_MODEL_ROUTING is required')
             return None
         try:
             decoded = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise AgentConfigurationError(
-                'TOFU_AGENT_MODEL_ROUTING must be valid JSON') from exc
+            raise AgentConfigurationError('TOFU_AGENT_MODEL_ROUTING must be valid JSON') from exc
         if not isinstance(decoded, Mapping):
-            raise AgentConfigurationError(
-                'TOFU_AGENT_MODEL_ROUTING must be a JSON object')
+            raise AgentConfigurationError('TOFU_AGENT_MODEL_ROUTING must be a JSON object')
         return cls.from_mapping(decoded)
 
     @property
@@ -156,21 +87,11 @@ class ModelRoutingConfig:
 
     def public_dict(self) -> dict[str, Any]:
         from lib.model_routing import public_projection
-        return {
-            'model_routing': public_projection(self.document),
-            'model': dict(self.model),
-            'routing': dict(self.routing),
-            'credential_secret_hints': {
-                reference: ('configured' if value else 'empty')
-                for reference, value in self.credential_secrets.items()
-            },
-        }
+        return _rust_bridge.call('agent_model_routing_public_dict', {'public_projection': public_projection(self.document), 'model': dict(self.model), 'routing': dict(self.routing), 'credential_secrets': dict(self.credential_secrets)}, strict=True)
 
 
 @dataclass(slots=True)
 class AgentRequest:
-    """One transport-neutral agent invocation."""
-
     messages: list[dict]
     model: Mapping[str, str] | None = None
     routing: dict = field(default_factory=dict)
@@ -182,80 +103,48 @@ class AgentRequest:
     trajectory: str | None = None
     conversation_id: str = ''
     request_id: str = ''
-    # Positive seconds bound the run; None means no bound (docs/DEVELOPER_RUNTIME.md
-    # runtime convention: null = no bound, zero refuses).
     timeout_s: float | None = 600.0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.messages, list) or not self.messages:
-            raise AgentConfigurationError('messages must be a non-empty list')
-        for index, message in enumerate(self.messages):
-            if not isinstance(message, dict):
-                raise AgentConfigurationError(
-                    f'messages[{index}] must be an object')
-            if not str(message.get('role') or '').strip():
-                raise AgentConfigurationError(
-                    f'messages[{index}].role is required')
-        if self.model is not None and not isinstance(self.model, Mapping):
-            raise AgentConfigurationError('model must be a structured object')
+        if self.timeout_s is not None and not isinstance(self.timeout_s, (int, float, str)):
+            raise AgentConfigurationError('timeout_s must be numeric')
+        if isinstance(self.timeout_s, float) and self.timeout_s != self.timeout_s:
+            raise AgentConfigurationError('timeout_s must be positive')
+        v = _rust_bridge.call('agent_validate_request', {
+            'messages': ([{'role': m.get('role')} if isinstance(m, dict) else 0 for m in self.messages] if isinstance(self.messages, list) else 0),
+            'model': None if self.model is None else ({} if isinstance(self.model, Mapping) else 0),
+            'routing': {} if isinstance(self.routing, Mapping) else 0,
+            'config': {} if isinstance(self.config, Mapping) else 0,
+            'capabilities': {} if isinstance(self.capabilities, Mapping) else 0,
+            'custom_tools': ([{} if isinstance(t, Mapping) else 0 for t in self.custom_tools] if isinstance(self.custom_tools, list) else 0),
+            'custom_tools_mode': str(self.custom_tools_mode or ''),
+            'trajectory': self.trajectory if self.trajectory is None else str(self.trajectory),
+            'conversation_id': str(self.conversation_id or ''), 'request_id': str(self.request_id or ''),
+            'timeout_s': self.timeout_s,
+        }, sanitize=True)
         self.model = dict(self.model) if self.model is not None else None
-        if not isinstance(self.routing, Mapping):
-            raise AgentConfigurationError('routing must be an object')
-        self.routing = dict(self.routing)
-        if not isinstance(self.config, Mapping):
-            raise AgentConfigurationError('config must be an object')
-        if not isinstance(self.capabilities, Mapping):
-            raise AgentConfigurationError('capabilities must be an object')
-        if not isinstance(self.custom_tools, list):
-            raise AgentConfigurationError('tools must be a list')
-        if any(not isinstance(tool, Mapping) for tool in self.custom_tools):
-            raise AgentConfigurationError('every tool must be an object')
-        self.custom_tools_mode = str(
-            self.custom_tools_mode or 'augment').strip().lower()
-        if self.custom_tools_mode not in CUSTOM_TOOLS_MODES:
-            raise AgentConfigurationError(
-                'custom_tools_mode must be `augment` or `exclusive`')
-        if self.custom_tools_mode == 'exclusive' and not self.custom_tools:
-            raise AgentConfigurationError(
-                'custom_tools_mode=`exclusive` requires at least one tool')
-        self.config = dict(self.config)
-        self.capabilities = dict(self.capabilities)
+        self.routing, self.config, self.capabilities, self.custom_tools = dict(self.routing), dict(self.config), dict(self.capabilities), list(self.custom_tools)
+        self.custom_tools_mode, self.trajectory, self.conversation_id, self.request_id, self.timeout_s = v['custom_tools_mode'], v['trajectory'], v['conversation_id'], v['request_id'], v['timeout_s']
         from lib.agent_core.run_contract import ToolSelectionError, resolve_tool_selection
         for source in (self.config, self.capabilities):
-            selection = source.get('tools')
-            if selection is not None and not isinstance(selection, Mapping):
+            if (sel := source.get('tools')) is not None and not isinstance(sel, Mapping):
                 try:
-                    resolve_tool_selection(selection)
+                    resolve_tool_selection(sel)
                 except ToolSelectionError as exc:
                     raise AgentConfigurationError(str(exc)) from exc
-        self.custom_tools = list(self.custom_tools)
-        self.trajectory = str(self.trajectory or '').strip() or None
-        self.conversation_id = str(self.conversation_id or '').strip()
-        self.request_id = str(self.request_id or '').strip()
-        if self.timeout_s is not None:
-            try:
-                self.timeout_s = float(self.timeout_s)
-            except (TypeError, ValueError) as exc:
-                raise AgentConfigurationError('timeout_s must be numeric') from exc
-            if self.timeout_s <= 0:
-                raise AgentConfigurationError('timeout_s must be positive')
-        if self.model_routing is not None and not isinstance(
-                self.model_routing, (ModelRoutingConfig, Mapping)):
+        if self.model_routing is not None and not isinstance(self.model_routing, (ModelRoutingConfig, Mapping)):
             raise AgentConfigurationError('model_routing must be an object')
-        if self.model_routing is not None and not isinstance(
-                self.model_routing, ModelRoutingConfig):
-            envelope = dict(self.model_routing)
+        if self.model_routing is not None and not isinstance(self.model_routing, ModelRoutingConfig):
+            env = dict(self.model_routing)
             if self.model is not None:
-                envelope['model'] = self.model
+                env['model'] = self.model
             if self.routing:
-                envelope['routing'] = self.routing
-            self.model_routing = ModelRoutingConfig.from_mapping(envelope)
+                env['routing'] = self.routing
+            self.model_routing = ModelRoutingConfig.from_mapping(env)
 
 
 @dataclass(frozen=True, slots=True)
 class AgentResult:
-    """Stable typed view of an ``agent.run`` terminal payload."""
-
     id: str
     task_id: str
     model: str
@@ -274,54 +163,20 @@ class AgentResult:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> 'AgentResult':
-        return cls(
-            id=str(payload.get('id') or ''),
-            task_id=str(payload.get('task_id') or ''),
-            model=str(payload.get('model') or ''),
-            status=str(payload.get('status') or ''),
-            finish_reason=str(payload.get('finish_reason') or ''),
-            content=str(payload.get('content') or ''),
-            thinking=str(payload.get('thinking') or ''),
-            usage=dict(payload.get('usage') or {}),
-            n_tool_rounds=int(payload.get('n_tool_rounds') or 0),
-            error=(dict(payload['error'])
-                   if isinstance(payload.get('error'), Mapping)
-                   else {'kind': 'invalid_error', 'message': str(payload['error'])}
-                   if payload.get('error') else None),
-            tool_calls=tuple(payload.get('tool_calls') or ()),
-            provider_id=str(payload.get('provider_id') or ''),
-            trajectory_format=str(payload.get('trajectory_format') or ''),
-            trajectory=payload.get('trajectory'),
-            raw=dict(payload),
-        )
+        keys = ('id', 'task_id', 'model', 'status', 'finish_reason', 'content', 'thinking', 'usage', 'n_tool_rounds', 'error', 'provider_id', 'trajectory_format')
+        p = _rust_bridge.call('agent_project_result_payload', {'payload': {k: payload.get(k) for k in keys}}, sanitize=True)
+        return cls(p['id'], p['task_id'], p['model'], p['status'], p['finish_reason'], p['content'], p['thinking'], dict(payload.get('usage') or {}), p['n_tool_rounds'], p['error'], tuple(payload.get('tool_calls') or ()), p['provider_id'], p['trajectory_format'], payload.get('trajectory'), dict(payload))
 
     @property
     def ok(self) -> bool:
         from lib.turn_verdict import TurnStatus, derive_task_verdict
-
-        evidence = dict(self.raw)
-        evidence.update(status=self.status, finishReason=self.finish_reason,
-                        finish_reason=self.finish_reason, error=self.error)
-        # A tool handoff completes a provider round, not an autonomous run.
-        # Historical tool_calls may describe settled work, so only the finish
-        # marker (not the presence of that historical list) gates handoff.
-        if self.finish_reason in {'tool_calls', 'tool_use', 'function_call'}:
+        if _rust_bridge.call('agent_result_is_handoff', {'finish_reason': self.finish_reason}, strict=True):
             return False
-        return (self.status == 'done'
-                and derive_task_verdict(evidence).status is TurnStatus.COMPLETED)
+        evidence = {**self.raw, 'status': self.status, 'finishReason': self.finish_reason, 'finish_reason': self.finish_reason, 'error': self.error}
+        return self.status == 'done' and derive_task_verdict(evidence).status is TurnStatus.COMPLETED
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.raw)
 
 
-__all__ = [
-    'AgentClosedError',
-    'AgentConfigurationError',
-    'AgentOverloadedError',
-    'AgentRequest',
-    'AgentResult',
-    'AgentRuntimeError',
-    'AgentTimeoutError',
-    'CUSTOM_TOOLS_MODES',
-    'ModelRoutingConfig',
-]
+__all__ = ['AgentClosedError', 'AgentConfigurationError', 'AgentOverloadedError', 'AgentRequest', 'AgentResult', 'AgentRuntimeError', 'AgentTimeoutError', 'CUSTOM_TOOLS_MODES', 'ModelRoutingConfig']

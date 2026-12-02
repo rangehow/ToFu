@@ -1,80 +1,31 @@
-"""Evidence for goals mapped to a Coordinator request.
-
-Responsibility: project one Coordinator request's delegated Workers into goal
-evidence, and list the owner's recent requests a goal can map to. A request is
-identified by the Coordinator's original delegation attempt
-(``request.delegation.attemptId``) that all its Workers share.
-
-Cost (DB load measurement 2026-11-08): a linked goal costs one bounded dispatch
-source-cohort read (``ProjectDispatchRepository.request_rows``) plus one live
-task listing per view; no attempt, delivery or transcript is read. Workers are
-mapped from their dispatch rows alone:
-
-  grant revoked -> cancelled; reworked by a later Worker -> cancelled (superseded);
-  Coordinator review accept -> completed; review reject (final) -> cancelled
-  (rejected); no execution yet -> pending (queued); live task -> in_progress
-  (running); review rework -> in_progress (rework); otherwise in_progress
-  (awaiting_review).
-
-Entry points: worker_evidence, request_evidence, resolve_request, linkable_requests.
-Dependencies: lib.project_dispatch.repository (request_rows, history_page),
-lib.conversations.project_coordination (bindings), lib.tasks_pkg.manager
-(live tasks), lib.router.instructions.authored_text (request text).
-"""
+"""Evidence for goals mapped to a Coordinator request (pure-Rust projection)."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 
+from lib.billing import _rust_bridge
 from lib.log import get_logger
 from lib.storage.errors import StorageError
 
 logger = get_logger(__name__)
-
-# The storage protocol's largest record.list page (lib/storage_authority_sql _record_list).
 _LIST_PAGE = 1000
-_TITLE_CHARS = 200
 
 
 def _title(text: str) -> str:
     for line in (text or '').splitlines():
         line = ' '.join(line.split())
         if line:
-            return line[:_TITLE_CHARS]
+            return line[:200]
     return 'Worker'
-
-
-def _delegated(row: Mapping) -> bool:
-    return row['request'].get('profile', {}).get('mode') != 'coordinator'
 
 
 def worker_evidence(rows: Iterable[Mapping], *, busy: Iterable[str] = ()) -> list[dict]:
     """Workers of one request in admission order with their evidence state and reason."""
-    rows = [row for row in rows if _delegated(row)]
-    busy = set(busy)
-    superseded = {row['request']['reworkOf']['assignmentId'] for row in rows if row['request'].get('reworkOf')}
-    workers = []
-    for row in rows:
-        review = (row.get('review') or {}).get('decision')
-        if row['grant'].get('revoked'):
-            state, reason = 'cancelled', 'cancelled'
-        elif row['id'] in superseded:
-            state, reason = 'cancelled', 'superseded'
-        elif review == 'accept':
-            state, reason = 'completed', 'accepted'
-        elif review == 'reject':
-            state, reason = 'cancelled', 'rejected'
-        elif row.get('execution') is None:
-            state, reason = 'pending', 'queued'
-        elif row['request']['recipientId'] in busy:
-            state, reason = 'in_progress', 'running'
-        elif review == 'rework':
-            state, reason = 'in_progress', 'rework'
-        else:
-            state, reason = 'in_progress', 'awaiting_review'
-        workers.append({'assignmentId': row['id'], 'conversationId': row['request']['recipientId'],
-                        'title': _title(row['request'].get('brief', '')), 'review': review,
-                        'state': state, 'reason': reason})
-    return workers
+    return _rust_bridge.call(
+        'myday_evidence_worker_evidence',
+        {'rows': [dict(r) for r in rows], 'busy': list(busy)},
+        sanitize=True,
+    )
 
 
 def _request_cohort(owner: int, project_path: str, source_attempt_id: str) -> dict:
@@ -90,20 +41,19 @@ def _dispatch_rows(owner: int, link: Mapping) -> tuple[list[dict], bool]:
 
 def resolve_request(owner: int, project_path: str, source_attempt_id: str) -> dict:
     """Link fields of the owner's request whose Workers share ``source_attempt_id``."""
-    rows = [row for row in _request_cohort(owner, project_path, source_attempt_id)['rows'] if _delegated(row)]
-    if not rows:
-        raise ValueError('No Worker of this owner belongs to that request')
-    request = rows[0]['request']
-    turn_id = request['authorizationSource']['turnId']
-    label = _title(request.get('brief', ''))
-    # A steered request's Turn is the Coordinator reply the owner wrote into, not their words.
-    if 'steerId' not in request['authorizationSource']:
+    cohort = _request_cohort(owner, project_path, source_attempt_id)
+    res = _rust_bridge.call(
+        'myday_evidence_resolve_request',
+        {'rows': cohort['rows'], 'project_path': project_path, 'source_attempt_id': source_attempt_id},
+        sanitize=True,
+    )
+    link = res['link']
+    if res['needs_request_text']:
         try:
-            label = _title(_request_text(owner, request['coordinatorId'], turn_id))
+            link['label'] = _title(_request_text(owner, link['coordinatorId'], link['requestTurnId']))
         except (StorageError, ValueError, LookupError) as error:
             logger.debug('[MyDayGoals] request text unavailable: %s', error)
-    return {'projectPath': project_path, 'coordinatorId': request['coordinatorId'],
-            'sourceAttemptId': source_attempt_id, 'requestTurnId': turn_id, 'label': label}
+    return link
 
 
 def _live_conversations(owner: int) -> frozenset[str]:
@@ -130,7 +80,6 @@ def request_evidence(owner: int, link: Mapping, *,
     try:
         running = set((busy or _live_conversations)(owner))
     except Exception as error:
-        # Liveness only distinguishes running from awaiting review; rows stay the evidence.
         logger.debug('[MyDayGoals] live task projection skipped: %s', error)
         running = set()
     return {'available': True, 'settled': bool(settled), 'workers': worker_evidence(rows, busy=running),
@@ -148,23 +97,18 @@ def _bound_projects(owner: int) -> list[tuple[str, str]]:
     while True:
         rows = get_storage_client().query('record.list', {
             'namespace': NAMESPACE, 'prefix': prefix, 'after_key': after, 'limit': _LIST_PAGE})
-        if not isinstance(rows, list) or len(rows) > _LIST_PAGE:
-            raise StorageError('database_integrity', 'Invalid coordination binding page')
-        for row in rows:
-            key = row.get('key') if isinstance(row, Mapping) else None
-            value = row.get('value') if isinstance(row, Mapping) else None
-            if (not isinstance(key, str) or not key.startswith(prefix) or key <= after
-                    or not isinstance(value, Mapping) or value.get('user_id') != bindings.user_id
-                    or not isinstance(value.get('projectPath'), str)):
-                raise StorageError('database_integrity', 'Coordination binding page escaped its owner')
-            after = key
-            project = value['projectPath']
+        checked = _rust_bridge.call('myday_evidence_validate_coord_page', {
+            'rows': rows, 'prefix': prefix, 'after': after,
+            'user_id': bindings.user_id, 'limit': _LIST_PAGE,
+        }, sanitize=True)
+        after = checked['next_after']
+        for project in checked['projects']:
             if is_router_home(bindings.user_id, project) or is_watchdog_location(bindings.user_id, project):
                 continue
             binding = bindings.read(project)
             if binding['availability'] == 'available':
                 projects.append((project, binding['conversationId']))
-        if len(rows) < _LIST_PAGE:
+        if checked['done']:
             return projects
 
 
@@ -182,11 +126,7 @@ def _request_text(owner: int, coordinator_id: str, turn_id: str) -> str:
 def linkable_requests(owner: int, *, projects: Callable[[int], list] | None = None,
                       newest_rows: Callable[[int, str], list] | None = None,
                       request_text: Callable[[int, str, str], str] | None = None) -> list[dict]:
-    """Requests with Workers on each bound project's newest history page, newest first.
-
-    One history page per project bounds the read; older requests are not
-    offered. A project whose evidence cannot be read is skipped, never fatal.
-    """
+    """Requests with Workers on each bound project's newest history page, newest first."""
     from lib.project_dispatch.repository import ProjectDispatchError
     requests = []
     for project, coordinator_id in (projects or _bound_projects)(owner):
@@ -196,28 +136,19 @@ def linkable_requests(owner: int, *, projects: Callable[[int], list] | None = No
             logger.warning('[MyDayGoals] project history unavailable owner=%s project=%s: %s',
                            owner, project, error)
             continue
-        groups: dict[str, dict] = {}
-        for row in rows:
-            request = row['request']
-            source = (request.get('delegation') or {}).get('attemptId')
-            if not source or not _delegated(row) or request.get('coordinatorId') != coordinator_id:
-                continue
-            created = int(row['grant'].get('createdAt') or 0) * 1000
-            group = groups.setdefault(source, {
-                'projectPath': project, 'coordinatorId': coordinator_id, 'sourceAttemptId': source,
-                'requestTurnId': request['authorizationSource']['turnId'], 'createdAt': created,
-                'workers': 0, '_brief': request.get('brief', ''),
-                '_steered': bool({'steerId', 'ownerDelegation'} & set(request['authorizationSource']))})
-            group['workers'] += 1
-            group['createdAt'] = min(group['createdAt'], created)
-        for group in groups.values():
-            label = _title(group.pop('_brief'))
-            if not group.pop('_steered'):
+        groups = _rust_bridge.call('myday_evidence_group_linkable', {
+            'rows': rows, 'project_path': project, 'coordinator_id': coordinator_id,
+        }, sanitize=True)
+        for group in groups:
+            steered = group.pop('steered', False)
+            if not steered:
                 try:
-                    label = _title((request_text or _request_text)(owner, coordinator_id, group['requestTurnId']))
+                    group['label'] = _title(
+                        (request_text or _request_text)(owner, coordinator_id, group['requestTurnId'])
+                    )
                 except (StorageError, ValueError, LookupError) as error:
                     logger.debug('[MyDayGoals] request text unavailable: %s', error)
-            requests.append({**group, 'label': label})
+            requests.append(group)
     return sorted(requests, key=lambda item: -item['createdAt'])
 
 

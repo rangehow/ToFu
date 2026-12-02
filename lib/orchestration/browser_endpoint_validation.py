@@ -1,9 +1,10 @@
-"""Invariants for browser policies joined to orchestration HTTP endpoints."""
+"""Invariants for browser policies joined to orchestration HTTP endpoints (Rust-backed)."""
 
 from __future__ import annotations
 
 from typing import Mapping
 
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.http_endpoint_model import OrchestrationHttpEndpoint
 
 
@@ -13,31 +14,18 @@ def validate_orchestration_browser_endpoint_policy(
     client_methods: Mapping[str, tuple[str, str]],
     response_required_fields: Mapping[str, tuple[str, ...]] | None = None,
 ) -> None:
-    if set(client_methods) != set(endpoints):
-        raise ValueError(
-            'Orchestration HTTP/client method contract coverage mismatch')
-    response_names = {
-        endpoint.response_contract for endpoint in endpoints.values()
-    }
-    if set(response_options) != response_names:
-        raise ValueError(
-            'Orchestration HTTP/response policy coverage mismatch')
-    if any(
-        not result_method or not direct_method
-        for result_method, direct_method in client_methods.values()
-    ):
-        raise ValueError('Empty orchestration browser client method')
-    if any(not option for option in response_options.values()):
-        raise ValueError('Empty orchestration browser response option')
-    required = response_required_fields or {}
-    if not set(required) <= set(response_options):
-        raise ValueError('Unknown orchestration browser response field policy')
-    if any(
-        not fields or len(fields) != len(set(fields))
-        or any(not isinstance(field, str) or not field for field in fields)
-        for fields in required.values()
-    ):
-        raise ValueError('Invalid orchestration browser response fields')
+    _rust_call('contracts.validate_browser_endpoint_policy', {
+        'endpoints': {
+            k: {'response_contract': v.response_contract}
+            for k, v in endpoints.items()
+        },
+        'response_options': dict(response_options),
+        'client_methods': {k: list(v) for k, v in client_methods.items()},
+        'response_required_fields': (
+            {k: list(v) for k, v in response_required_fields.items()}
+            if response_required_fields is not None else None
+        ),
+    })
 
 
 __all__ = ['validate_orchestration_browser_endpoint_policy']

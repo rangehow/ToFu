@@ -1,8 +1,4 @@
-"""Bounded per-node trace recorder for orchestration runs.
-
-The recorder owns trace sequencing, truncation and durable ``step_trace``
-projection. It has no graph-walk, agent, verdict or Typed-I/O dependency.
-"""
+"""Bounded per-node trace recorder for orchestration runs (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -12,7 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from lib.log import get_logger
-from lib.orchestration.contract_schema import contract_snapshot_schema
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.wire_formats import TRACE_FORMAT as TRACE_CONTRACT_FORMAT
 
 logger = get_logger(__name__)
@@ -22,11 +18,8 @@ TRACE_OUTPUT_CHARS = 16000
 TRACE_ERROR_CHARS = 4000
 TRACE_HISTORY_ENTRIES = 12
 TRACE_STATUS_MAP = {
-    'running': 'running',
-    'completed': 'done',
-    'failed': 'error',
-    'done': 'done',
-    'error': 'error',
+    'running': 'running', 'completed': 'done', 'failed': 'error',
+    'done': 'done', 'error': 'error',
 }
 TRACE_ACTIVITY_FIELDS = {
     'stateChanging': 'state_changing',
@@ -41,51 +34,20 @@ def trace_activity_snapshot(
     exploratory: object = 0,
     state_changing_tools: object = None,
 ) -> dict:
-    """Return one normalized activity payload for trace and completion events."""
-    def count(value: object) -> int:
-        try:
-            return max(0, int(value))
-        except (TypeError, ValueError, OverflowError) as exc:
-            logger.debug('[Trace] invalid activity count %r: %s', value, exc)
-            return 0
-
-    tools = []
-    if isinstance(state_changing_tools, (list, tuple)):
-        for value in state_changing_tools:
-            name = str(value or '').strip()
-            if name:
-                tools.append(name)
-    return {
-        TRACE_ACTIVITY_FIELDS['stateChanging']: count(state_changing),
-        TRACE_ACTIVITY_FIELDS['exploratory']: count(exploratory),
-        TRACE_ACTIVITY_FIELDS['stateChangingTools']: tools,
-    }
+    return _rust_call('events.trace_activity_snapshot', {
+        'state_changing': state_changing,
+        'exploratory': exploratory,
+        'state_changing_tools': list(state_changing_tools)
+        if isinstance(state_changing_tools, (list, tuple)) else None,
+    })
 
 
 def trace_contract() -> dict:
-    """Describe the bounded trace text projected to every run surface."""
-    limits = {
-        'brief': TRACE_INPUT_CHARS,
-        'input': TRACE_INPUT_CHARS,
-        'output': TRACE_OUTPUT_CHARS,
-        'thinking': TRACE_OUTPUT_CHARS,
-        'error': TRACE_ERROR_CHARS,
-    }
-    return {
-        'format': TRACE_CONTRACT_FORMAT,
-        'historyLimit': TRACE_HISTORY_ENTRIES,
-        'statusMap': dict(TRACE_STATUS_MAP),
-        'activityFields': dict(TRACE_ACTIVITY_FIELDS),
-        'textLimits': limits,
-        'truncationFlags': {
-            field: f'{field}_truncated' for field in limits
-        },
-    }
+    return _rust_call('events.trace_contract', {})
 
 
 def trace_contract_schema() -> dict:
-    """Describe trace bounds and status projection from the live contract."""
-    return contract_snapshot_schema(trace_contract())
+    return _rust_call('events.trace_contract_schema', {})
 
 
 class OrchestrationTraceRecorder:
@@ -129,40 +91,28 @@ class OrchestrationTraceRecorder:
     ) -> None:
         """Capture and emit one self-contained trace entry; never raise."""
         try:
-            input_text = input_context or ''
-            output_text = output or ''
-            thinking_text = thinking or ''
-            brief_text = brief or ''
-            error_text = error or ''
-            entry = {
+            entry = _rust_call('events.build_trace_entry', {
                 'seq': 0,
-                'node_id': node.get('id'),
-                'role': node.get('role') or '',
-                'name': node.get('name') or '',
-                'kind': node.get('type') or '',
+                'node': node,
                 'iteration': iteration,
+                'brief': brief or '',
+                'input_context': input_context or '',
+                'output': output or '',
+                'status': status,
+                'error': error or '',
+                'elapsed': float(elapsed),
                 'emits': emits,
                 'isolation': isolation,
+                'state_changing': state_changing,
+                'exploratory': exploratory,
+                'state_changing_tools': state_changing_tools,
                 'subflow': bool(subflow),
-                'brief': brief_text[:self._input_chars],
-                'brief_truncated': len(brief_text) > self._input_chars,
-                'input': input_text[:self._input_chars],
-                'input_truncated': len(input_text) > self._input_chars,
-                'output': output_text[:self._output_chars],
-                'output_truncated': len(output_text) > self._output_chars,
-                'thinking': thinking_text[:self._output_chars],
-                'thinking_truncated': len(thinking_text) > self._output_chars,
-                'status': status,
-                'error': error_text[:self._error_chars],
-                'error_truncated': len(error_text) > self._error_chars,
-                'elapsed': round(elapsed, 2),
-                **trace_activity_snapshot(
-                    state_changing=state_changing,
-                    exploratory=exploratory,
-                    state_changing_tools=state_changing_tools,
-                ),
+                'thinking': thinking or '',
+                'input_chars': self._input_chars,
+                'output_chars': self._output_chars,
+                'error_chars': self._error_chars,
                 'ts': _now_iso(),
-            }
+            })
             with self._lock:
                 self._sequence += 1
                 entry['seq'] = self._sequence
@@ -170,13 +120,9 @@ class OrchestrationTraceRecorder:
             self._emit({'type': 'step_trace', **entry})
         except Exception as exc:
             logger.debug(
-                '[FlowTrace] capture failed for %s: %s',
-                node.get('id'),
-                exc,
-            )
+                '[FlowTrace] capture failed for %s: %s', node.get('id'), exc)
 
     def snapshot(self) -> list[dict]:
-        """Return the live trace list as a detached outer container."""
         with self._lock:
             return list(self._entries)
 
@@ -186,13 +132,8 @@ def _now_iso() -> str:
 
 
 __all__ = [
-    'TRACE_CONTRACT_FORMAT',
-    'TRACE_ERROR_CHARS',
-    'TRACE_HISTORY_ENTRIES',
-    'TRACE_INPUT_CHARS',
-    'TRACE_OUTPUT_CHARS',
-    'TRACE_ACTIVITY_FIELDS',
-    'TRACE_STATUS_MAP',
-    'OrchestrationTraceRecorder',
+    'TRACE_CONTRACT_FORMAT', 'TRACE_ERROR_CHARS', 'TRACE_HISTORY_ENTRIES',
+    'TRACE_INPUT_CHARS', 'TRACE_OUTPUT_CHARS', 'TRACE_ACTIVITY_FIELDS',
+    'TRACE_STATUS_MAP', 'OrchestrationTraceRecorder',
     'trace_activity_snapshot', 'trace_contract', 'trace_contract_schema',
 ]

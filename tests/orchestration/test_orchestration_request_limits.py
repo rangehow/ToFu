@@ -120,8 +120,14 @@ def test_definition_contract_has_one_physical_backend_owner():
     assert "SCHEMA_ID = 'tofu.orchestration/v1'" not in validator
     assert 'MAX_NAME_LEN =' not in validator
     assert 'MAX_NODES =' not in validator
-    assert 'from lib.orchestration._definition_contract import (' in validator
+    assert 'from lib.orchestration._rust_bridge import' in validator
     for source in consumers.values():
-        assert 'lib.orchestration._definition_contract import' in source
+        assert (
+            'lib.orchestration._definition_contract import' in source
+            or 'lib.orchestration._rust_bridge import' in source
+        )
+        assert "SCHEMA_ID = 'tofu.orchestration/v1'" not in source
+        assert 'MAX_NAME_LEN =' not in source
+        assert 'MAX_NODES =' not in source
     assert contract.count('\n') < 30
     assert validator.count('\n') < 250

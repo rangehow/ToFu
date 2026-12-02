@@ -1,13 +1,12 @@
-"""Transport-neutral terminal outcome model and classification policy."""
+"""Transport-neutral terminal outcome model and classification policy (Rust-backed)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Final
 
-from lib.agent_verdict import is_incomplete_stop
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.wire_formats import OUTCOME_FORMAT
-
 
 OUTCOME_CATEGORIES: Final = ('success', 'incomplete', 'failure', 'aborted')
 
@@ -88,34 +87,6 @@ class TerminalOutcome:
         }
 
 
-def _outcome(
-    category: str,
-    engine_status: str,
-    stop_reason: str,
-    *,
-    error: str = '',
-) -> TerminalOutcome:
-    if category == 'success':
-        return TerminalOutcome(
-            category, engine_status, 'done', 'done', True,
-            stop_reason or 'completed', 'stop', '',
-        )
-    if category == 'incomplete':
-        return TerminalOutcome(
-            category, engine_status, 'error', 'done', False,
-            stop_reason or 'incomplete', 'incomplete', '',
-        )
-    if category == 'aborted':
-        return TerminalOutcome(
-            category, 'aborted', 'aborted', 'aborted', False,
-            'aborted', 'aborted', '',
-        )
-    return TerminalOutcome(
-        'failure', engine_status or 'failed', 'error', 'error', False,
-        stop_reason or 'failed', 'error', error,
-    )
-
-
 def classify_terminal_outcome(
     engine_status: str,
     *,
@@ -127,32 +98,16 @@ def classify_terminal_outcome(
     node_failures: list[dict] | tuple[dict, ...] = (),
 ) -> TerminalOutcome:
     """Classify an engine result once, before any transport projection."""
-    status = str(engine_status or 'failed')
-    detail = str(error or '')
-    reason = str(reported_stop_reason or '')
-
-    if status == 'aborted' or reason == 'aborted':
-        return _outcome('aborted', status, 'aborted')
-    if status == 'failed' or failure_kind:
-        stable_reason = str(failure_kind or reason or 'failed')
-        return _outcome('failure', 'failed', stable_reason, error=detail)
-
-    failures = list(node_failures or ())
-    if failures:
-        first = failures[0] or {}
-        return _outcome(
-            'failure', status, 'node_failed',
-            error=str(first.get('error') or detail or ''),
-        )
-    for exit_record in loop_exits or ():
-        exit_reason = str((exit_record or {}).get('reason') or '')
-        if is_incomplete_stop(exit_reason):
-            return _outcome('incomplete', status, exit_reason)
-    if is_incomplete_stop(reason):
-        return _outcome('incomplete', status, reason)
-    if reported_ok is False:
-        return _outcome('failure', status, reason or 'failed', error=detail)
-    return _outcome('success', status, reason or 'completed')
+    res = _rust_call('lifecycle.classify_terminal_outcome', {
+        'engine_status': str(engine_status or ''),
+        'error': str(error or ''),
+        'failure_kind': str(failure_kind or ''),
+        'reported_stop_reason': str(reported_stop_reason or ''),
+        'reported_ok': reported_ok,
+        'loop_exits': list(loop_exits or ()),
+        'node_failures': list(node_failures or ()),
+    })
+    return TerminalOutcome(**res)
 
 
 def outcome_from_result(
@@ -161,34 +116,14 @@ def outcome_from_result(
     failure_kind: str = '',
 ) -> TerminalOutcome:
     """Normalize canonical or legacy engine facts through one classifier."""
-    result = result if isinstance(result, dict) else {}
-    embedded = result.get('outcome')
-    embedded = embedded if isinstance(embedded, dict) else {}
-    error = embedded.get('error')
-    if error in (None, ''):
-        error = result.get('error') or ''
-    return classify_terminal_outcome(
-        str(embedded.get('engine_status') or result.get('status') or 'failed'),
-        error=str(error or ''),
-        failure_kind=failure_kind,
-        reported_stop_reason=str(
-            embedded.get('stop_reason') or result.get('stop_reason') or ''),
-        reported_ok=(
-            embedded.get('ok')
-            if isinstance(embedded.get('ok'), bool)
-            else result.get('ok')
-            if isinstance(result.get('ok'), bool)
-            else None
-        ),
-        loop_exits=result.get('loop_exits') or (),
-        node_failures=result.get('node_failures') or (),
-    )
+    res = _rust_call('lifecycle.outcome_from_result', {
+        'result': result if isinstance(result, dict) else {},
+        'failure_kind': str(failure_kind or ''),
+    })
+    return TerminalOutcome(**res)
 
 
 __all__ = [
-    'OUTCOME_CATEGORIES',
-    'OUTCOME_FORMAT',
-    'TerminalOutcome',
-    'classify_terminal_outcome',
-    'outcome_from_result',
+    'OUTCOME_CATEGORIES', 'OUTCOME_FORMAT', 'TerminalOutcome',
+    'classify_terminal_outcome', 'outcome_from_result',
 ]

@@ -9,10 +9,10 @@ remain behind the injected classifier port.
 from __future__ import annotations
 
 from collections.abc import Callable
-import re
 from typing import Protocol
 
 from lib.log import get_logger
+from lib.orchestration._rust_bridge import call as _rust_call
 
 
 logger = get_logger(__name__)
@@ -29,37 +29,11 @@ class OrchestrationBranchRuntime:
     def _classifier_choice(
         verdict: str, labels: dict[str, str],
     ) -> str | None:
-        """Return one unambiguous label mention from classifier output.
-
-        Labels are matched on word boundaries, then shorter matches wholly
-        contained by a longer match are discarded. This accepts a harmless
-        preamble such as ``I choose Writer`` while preventing ``A`` from
-        matching ``Data`` and ``Review`` from stealing ``Security Review``.
-        If distinct options are mentioned, the verdict is ambiguous and the
-        caller retains deterministic first-edge fallback.
-        """
-        text = str(verdict or '').casefold()
-        matches: list[tuple[str, int, int]] = []
-        for target, raw_label in labels.items():
-            label = str(raw_label or '').strip().casefold()
-            if not label:
-                continue
-            pattern = rf'(?<!\w){re.escape(label)}(?!\w)'
-            matches.extend(
-                (target, match.start(), match.end())
-                for match in re.finditer(pattern, text)
-            )
-        maximal = [
-            candidate for candidate in matches
-            if not any(
-                other[1] <= candidate[1]
-                and other[2] >= candidate[2]
-                and (other[2] - other[1]) > (candidate[2] - candidate[1])
-                for other in matches
-            )
-        ]
-        targets = {target for target, _start, _end in maximal}
-        return next(iter(targets)) if len(targets) == 1 else None
+        """Return one unambiguous label mention from classifier output."""
+        return _rust_call('runtime.classifier_choice', {
+            'verdict': str(verdict or ''),
+            'labels': dict(labels or {}),
+        })
 
     def __init__(
         self,

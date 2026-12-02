@@ -1,20 +1,12 @@
-"""Subflow authoring and recursive-validation contract.
-
-Owns the nesting cap and subflow-node parameter rules. The recursive child
-validator is injected so this module remains pure and does not import the
-whole-definition validator back into itself.
-"""
+"""Subflow authoring and recursive-validation contract (Rust-backed)."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
 
-from lib.orchestration._role_axes import VALID_EMITS, VALID_SCOPES
-from lib.orchestration.validation_issues import (
-    json_pointer_path, report_nested_validation_verdict,
-    report_validation_issue)
-
+from lib.orchestration._rust_bridge import call as _rust_call
+from lib.orchestration.validation_issues import report_validation_issue
 
 #: Shared nesting cap consumed by authoring, validation and execution.
 MAX_SUBFLOW_DEPTH = 5
@@ -27,73 +19,31 @@ def validate_subflow_node(
     depth: int, seen_refs: frozenset[str], validate_child: ChildValidator,
     path: str = '',
 ) -> None:
-    """Validate one embedded/referenced subflow node.
-
-    ``validate_child`` receives ``(definition, depth, seen_refs)`` and returns
-    the standard validation verdict. Injecting it avoids a module cycle while
-    keeping recursive errors and warnings byte-compatible.
-    """
-    del node  # reserved for future node-level subflow rules
-
-    emits = params.get('emits')
-    params_path = f'{path}/params' if path else '/params'
-    if emits is not None and emits not in VALID_EMITS:
+    """Validate one embedded/referenced subflow node via Rust + child callback."""
+    del node
+    header = _rust_call('validate.subflow_node_header', {
+        'where': where,
+        'params': params,
+        'depth': depth,
+        'seen_refs': sorted(seen_refs),
+        'path': path,
+    })
+    for issue in header.get('errors') or ():
         report_validation_issue(
-            errors,
-            f'{where} invalid emits {emits!r} '
-            f'(expected one of {sorted(VALID_EMITS)})',
-            code='subflow.emits.invalid',
-            path=json_pointer_path(params_path, 'emits'))
-
-    scope = params.get('scope')
-    if scope is not None and scope not in VALID_SCOPES:
-        report_validation_issue(
-            errors,
-            f'{where} invalid scope {scope!r} '
-            f'(expected one of {sorted(VALID_SCOPES)})',
-            code='subflow.scope.invalid',
-            path=json_pointer_path(params_path, 'scope'))
-
-    child = params.get('definition')
-    ref = params.get('ref')
-    if child is None and ref is None:
-        report_validation_issue(
-            errors,
-            f'{where} subflow needs params.definition (embedded) '
-            'or params.ref (stored id)',
-            code='subflow.source.required', path=params_path)
+            errors, issue['message'], code=issue['code'], path=issue['path'])
+    if not header.get('validate_child'):
         return
-
-    if ref is not None:
-        if not isinstance(ref, str) or not ref:
-            report_validation_issue(
-                errors,
-                f'{where} subflow ref must be a non-empty string',
-                code='subflow.ref.required',
-                path=json_pointer_path(params_path, 'ref'))
-        elif ref in seen_refs:
-            report_validation_issue(
-                errors,
-                f'{where} subflow ref {ref!r} is recursive '
-                '(references an ancestor flow)',
-                code='subflow.ref.recursive',
-                path=json_pointer_path(params_path, 'ref'))
-        return
-
-    child_depth = depth + 1
-    if child_depth > MAX_SUBFLOW_DEPTH:
+    verdict = validate_child(
+        params.get('definition'), header['child_depth'], seen_refs)
+    merged = _rust_call('validate.merge_nested_verdict', {
+        'verdict': verdict,
+        'message_prefix': header['message_prefix'],
+        'path_prefix': header['path_prefix'],
+        'fallback_code_prefix': 'subflow.child',
+    })
+    for issue in merged.get('errors') or ():
         report_validation_issue(
-            errors,
-            f'{where} subflow nesting exceeds MAX_SUBFLOW_DEPTH '
-            f'({MAX_SUBFLOW_DEPTH})',
-            code='subflow.depth.exceeded',
-            path=json_pointer_path(params_path, 'definition'))
-        return
-
-    verdict = validate_child(child, child_depth, seen_refs)
-    report_nested_validation_verdict(
-        errors, warnings, verdict,
-        message_prefix=f'{where} subflow: ',
-        path_prefix=json_pointer_path(params_path, 'definition'),
-        fallback_code_prefix='subflow.child',
-    )
+            errors, issue['message'], code=issue['code'], path=issue['path'])
+    for issue in merged.get('warnings') or ():
+        report_validation_issue(
+            warnings, issue['message'], code=issue['code'], path=issue['path'])

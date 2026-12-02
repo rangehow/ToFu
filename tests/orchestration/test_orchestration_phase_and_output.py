@@ -45,10 +45,11 @@ class ExecutionProjectionOwnershipTest(unittest.TestCase):
         self.assertIn('def initial_phase_for_flow(', projection)
         self.assertNotIn('def render_role_brief(', validator)
         self.assertNotIn('def initial_phase_for_flow(', validator)
-        self.assertIn(
-            'from lib.orchestration._execution_projection import render_role_brief',
-            replan,
-        )
+        rust_runtime = (
+            ROOT / 'packages/tofu-orchestration/src/runtime_state.rs'
+        ).read_text()
+        self.assertIn('runtime.build_replan_payload', replan)
+        self.assertIn('render_role_brief(', rust_runtime)
         self.assertNotIn('render_role_brief', engine)
         self.assertIn(
             'from lib.orchestration._execution_projection import _PLANNER_ROLES',

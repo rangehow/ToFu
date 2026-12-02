@@ -191,6 +191,15 @@ __pycache__/
 !/benchmarks/harness_db_bench/results.json
 !/benchmarks/harness_db_bench/src/
 !/benchmarks/harness_db_bench/tests/
+!/benchmarks/agent_e2e_eval/
+/benchmarks/agent_e2e_eval/*
+!/benchmarks/agent_e2e_eval/.gitignore
+!/benchmarks/agent_e2e_eval/Cargo.toml
+!/benchmarks/agent_e2e_eval/Cargo.lock
+!/benchmarks/agent_e2e_eval/E2E_EVAL.md
+!/benchmarks/agent_e2e_eval/results.json
+!/benchmarks/agent_e2e_eval/src/
+!/benchmarks/agent_e2e_eval/tests/
 !/benchmarks/agent_storage/
 /benchmarks/agent_storage/*
 !/benchmarks/agent_storage/README.md
@@ -353,6 +362,7 @@ __pycache__/
 !/scripts/frontend_budget.py
 !/scripts/release_open.sh
 !/scripts/release_open_gates.sh
+!/scripts/release_harness_db.sh
 # scripts/check_helm_render.py is the CI semantic gate for the rendered chart.
 !/scripts/check_helm_render.py
 !/scripts/check_developer_runtime_artifacts.py

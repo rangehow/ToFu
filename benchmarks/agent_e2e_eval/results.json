@@ -1,0 +1,1880 @@
+{
+  "environment": {
+    "os_kernel": "Linux 6.8.0-149-generic x86_64 GNU/Linux",
+    "cpu_model": "AMD EPYC 7402 24-Core Processor",
+    "cpu_logical_cores": 96,
+    "total_memory_gb": 1007.7,
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "sqlite_version": "3.46.0",
+    "build_profile": "release (optimized)",
+    "timestamp_utc": "2026-12-02T08:58:50Z"
+  },
+  "scale": {
+    "scenario_a_base_steps": 150,
+    "scenario_a_base_memories": 300,
+    "scenario_a_branches": 32,
+    "scenario_a_workers": 8,
+    "scenario_a_steps_per_branch": 10,
+    "scenario_a_discoveries_per_branch": 5,
+    "scenario_b_total_steps": 200,
+    "scenario_b_crash_points": [
+      80,
+      160,
+      195
+    ],
+    "scenario_c_milestones": [
+      100,
+      1000,
+      5000,
+      10000
+    ],
+    "scenario_c_probe_turns": 10,
+    "scenario_c_advance_batch": 200
+  },
+  "tiers": [
+    {
+      "tier": {
+        "label": "tmpfs",
+        "root_dir": "/dev/shm/.tmpZBlUVd",
+        "device": "tmpfs",
+        "filesystem": "tmpfs",
+        "rotational": "RAM (tmpfs, zero physical disk fsync)"
+      },
+      "scenario_a_tree_of_thought": {
+        "tofu": {
+          "backend": "tofu-harness-db",
+          "total_harness_wall_ms": 634.196109,
+          "base_ingest_ms": 282.58694099999997,
+          "fork_32_branches_ms": 0.521671,
+          "fork_per_branch_ms": 0.01630221875,
+          "parallel_exploration_wall_ms": 314.572614,
+          "total_context_assembly_ms": 54.47465699999999,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.032020999999999994,
+            "p50_ms": 0.0491275,
+            "p95_ms": 0.18062664999999975,
+            "p99_ms": 0.50212465,
+            "max_ms": 0.762323,
+            "mean_ms": 0.07491384374999999
+          },
+          "context_continuation_avg_steps_scanned": 1.0,
+          "context_total_steps_scanned": 5088,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 0.391938,
+            "p50_ms": 5.4613625,
+            "p95_ms": 10.628574250000002,
+            "p99_ms": 14.34349618,
+            "max_ms": 15.509864,
+            "mean_ms": 4.675596874999998
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 1.176643,
+            "p50_ms": 2.4500785,
+            "p95_ms": 3.7036154500000005,
+            "p99_ms": 4.94270708,
+            "max_ms": 5.426176,
+            "mean_ms": 2.5097474250000023
+          },
+          "diff_all_branches_ms": 25.442466,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 0.686962,
+            "p50_ms": 0.7867295,
+            "p95_ms": 0.8692333499999999,
+            "p99_ms": 0.90818065,
+            "max_ms": 0.9122060000000001,
+            "mean_ms": 0.7893627500000002
+          },
+          "diff_avg_pages_visited": 198.40625,
+          "diff_avg_subtrees_skipped": 437.6875,
+          "diff_avg_records_scanned": 198.40625,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 7.46948,
+          "fork_diff_merge_total_ms": 33.433617,
+          "base_disk_mb": 1.8405418395996094,
+          "post_fork_disk_mb": 1.8558597564697266,
+          "post_explore_disk_mb": 20.402179718017578,
+          "final_disk_mb": 20.441104888916016,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        },
+        "sqlite": {
+          "backend": "sqlite-wal-full",
+          "total_harness_wall_ms": 434.124996,
+          "base_ingest_ms": 8.855046,
+          "fork_32_branches_ms": 1.485995,
+          "fork_per_branch_ms": 0.04643734375,
+          "parallel_exploration_wall_ms": 375.734237,
+          "total_context_assembly_ms": 306.0411449999999,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.348325,
+            "p50_ms": 0.853195,
+            "p95_ms": 1.2759852999999999,
+            "p99_ms": 1.6704313499999999,
+            "max_ms": 2.406036,
+            "mean_ms": 0.846701138888889
+          },
+          "context_continuation_avg_steps_scanned": 155.0,
+          "context_total_steps_scanned": 49440,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 0.13837,
+            "p50_ms": 0.8226720000000001,
+            "p95_ms": 18.96891255,
+            "p99_ms": 54.43647144,
+            "max_ms": 106.97822,
+            "mean_ms": 4.191049031249999
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 0.535978,
+            "p50_ms": 2.5040305,
+            "p95_ms": 7.3218761000000026,
+            "p99_ms": 14.521234280000002,
+            "max_ms": 17.502732,
+            "mean_ms": 3.214352356249999
+          },
+          "diff_all_branches_ms": 37.326148,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 0.663628,
+            "p50_ms": 0.9993254999999999,
+            "p95_ms": 1.9042146,
+            "p99_ms": 2.19042758,
+            "max_ms": 2.2798879999999997,
+            "mean_ms": 1.1450403125
+          },
+          "diff_avg_pages_visited": 0.0,
+          "diff_avg_subtrees_skipped": 0.0,
+          "diff_avg_records_scanned": 620.0,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 3.0390159999999997,
+          "fork_diff_merge_total_ms": 41.851159,
+          "base_disk_mb": 2.0115432739257812,
+          "post_fork_disk_mb": 2.2630081176757812,
+          "post_explore_disk_mb": 13.710174560546875,
+          "final_disk_mb": 13.710174560546875,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        },
+        "jsonl": {
+          "backend": "jsonl-file-harness",
+          "total_harness_wall_ms": 1047.937013,
+          "base_ingest_ms": 6.018491,
+          "fork_32_branches_ms": 26.374359,
+          "fork_per_branch_ms": 0.82419871875,
+          "parallel_exploration_wall_ms": 185.785292,
+          "total_context_assembly_ms": 164.92948900000013,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.451289,
+            "p50_ms": 0.4811145,
+            "p95_ms": 0.69134565,
+            "p99_ms": 0.70860671,
+            "max_ms": 0.7465040000000001,
+            "mean_ms": 0.5087578090277782
+          },
+          "context_continuation_avg_steps_scanned": 155.0,
+          "context_total_steps_scanned": 49440,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 0.034325,
+            "p50_ms": 0.060639,
+            "p95_ms": 0.10832125000000004,
+            "p99_ms": 0.13553707,
+            "max_ms": 0.153418,
+            "mean_ms": 0.06536150625
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 3.125388,
+            "p50_ms": 3.2339580000000003,
+            "p95_ms": 4.673513750000001,
+            "p99_ms": 4.79171666,
+            "max_ms": 4.918661,
+            "mean_ms": 3.437569287499997
+          },
+          "diff_all_branches_ms": 194.212333,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 5.023289,
+            "p50_ms": 5.8814329999999995,
+            "p95_ms": 7.168232849999999,
+            "p99_ms": 7.838871650000001,
+            "max_ms": 8.075459,
+            "mean_ms": 6.005426250000001
+          },
+          "diff_avg_pages_visited": 0.0,
+          "diff_avg_subtrees_skipped": 0.0,
+          "diff_avg_records_scanned": 921.0,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 5.623277000000001,
+          "fork_diff_merge_total_ms": 226.209969,
+          "base_disk_mb": 0.6256656646728516,
+          "post_fork_disk_mb": 20.6469669342041,
+          "post_explore_disk_mb": 21.168413162231445,
+          "final_disk_mb": 21.184703826904297,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        }
+      },
+      "scenario_b_crash_economics": {
+        "total_steps": 200,
+        "total_expensive_tools": 40,
+        "crash_points": [
+          80,
+          160,
+          195
+        ],
+        "periodic_checkpoint_interval": 25,
+        "cost_model": {
+          "input_tokens_per_step": 4000,
+          "output_tokens_per_step": 600,
+          "input_usd_per_1m_tokens": 3.0,
+          "output_usd_per_1m_tokens": 15.0,
+          "modeled_llm_latency_sec_per_step": 2.5,
+          "modeled_tool_latency_sec_per_call": 12.0,
+          "tool_interval_steps": 5
+        },
+        "tofu_frontier_receipts": {
+          "strategy": "tofu-harness-db (Frontier Recovery + Idempotent Tool Receipts)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": true,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 0,
+          "wasted_tokens": 0,
+          "wasted_llm_cost_usd": 0.0,
+          "redundant_completed_tool_executions": 0,
+          "unresolved_intents_safely_fenced": 3,
+          "unsafe_blind_tool_reexecutions": 0,
+          "wasted_modeled_wall_sec": 0.0,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 2.8019600000000002,
+            "p50_ms": 18.044371,
+            "p95_ms": 18.245494,
+            "p99_ms": 18.263371600000003,
+            "max_ms": 18.267841,
+            "mean_ms": 13.038057333333334
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.965225,
+            "p50_ms": 2.3664110000000003,
+            "p95_ms": 2.7324455,
+            "p99_ms": 2.7649819,
+            "max_ms": 2.773116,
+            "mean_ms": 2.0349173333333335
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 3.7671850000000004,
+            "p50_ms": 20.634252,
+            "p95_ms": 20.7991635,
+            "p99_ms": 20.813822299999998,
+            "max_ms": 20.817487,
+            "mean_ms": 15.072974666666667
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 2.8019600000000002,
+              "recovery_scan_ms": 0.965225,
+              "total_recovery_ms": 3.7671850000000004,
+              "recovered_completed_steps": 80,
+              "recovered_completed_tools": 16,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 18.267841,
+              "recovery_scan_ms": 2.3664110000000003,
+              "total_recovery_ms": 20.634252,
+              "recovered_completed_steps": 160,
+              "recovered_completed_tools": 32,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 18.044371,
+              "recovery_scan_ms": 2.773116,
+              "total_recovery_ms": 20.817487,
+              "recovered_completed_steps": 195,
+              "recovered_completed_tools": 39,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            }
+          ]
+        },
+        "sqlite_periodic_checkpoint": {
+          "strategy": "SQLite WAL/FULL Periodic Checkpoint (K=25, No Tool Intent Ledger)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 35,
+          "wasted_tokens": 161000,
+          "wasted_llm_cost_usd": 0.7349999999999999,
+          "redundant_completed_tool_executions": 7,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 171.5,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 1.078589,
+            "p50_ms": 1.622101,
+            "p95_ms": 1.6547692,
+            "p99_ms": 1.6576730400000002,
+            "max_ms": 1.6583990000000002,
+            "mean_ms": 1.4530296666666667
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.721477,
+            "p50_ms": 1.1178430000000001,
+            "p95_ms": 1.1439016,
+            "p99_ms": 1.14621792,
+            "max_ms": 1.146797,
+            "mean_ms": 0.9953723333333334
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 1.8000660000000002,
+            "p50_ms": 2.7399440000000004,
+            "p95_ms": 2.7986708000000005,
+            "p99_ms": 2.8038909600000004,
+            "max_ms": 2.8051960000000005,
+            "mean_ms": 2.448402
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 1.078589,
+              "recovery_scan_ms": 0.721477,
+              "total_recovery_ms": 1.8000660000000002,
+              "recovered_completed_steps": 75,
+              "recovered_completed_tools": 15,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 5,
+              "completed_tools_lost_to_crash": 1,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 1.622101,
+              "recovery_scan_ms": 1.1178430000000001,
+              "total_recovery_ms": 2.7399440000000004,
+              "recovered_completed_steps": 150,
+              "recovered_completed_tools": 30,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 10,
+              "completed_tools_lost_to_crash": 2,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 1.6583990000000002,
+              "recovery_scan_ms": 1.146797,
+              "total_recovery_ms": 2.8051960000000005,
+              "recovered_completed_steps": 175,
+              "recovered_completed_tools": 35,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 20,
+              "completed_tools_lost_to_crash": 4,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        },
+        "jsonl_unreceipted_resume": {
+          "strategy": "JSONL Unreceipted Transcript Resume (Per-Step sync_data, No Tool Intent Ledger)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 3,
+          "wasted_tokens": 13800,
+          "wasted_llm_cost_usd": 0.063,
+          "redundant_completed_tool_executions": 0,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 43.5,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 0.053520000000000005,
+            "p50_ms": 0.103184,
+            "p95_ms": 0.1168622,
+            "p99_ms": 0.11807804,
+            "max_ms": 0.118382,
+            "mean_ms": 0.09169533333333334
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.874234,
+            "p50_ms": 1.85542,
+            "p95_ms": 2.1171642999999998,
+            "p99_ms": 2.1404304599999997,
+            "max_ms": 2.146247,
+            "mean_ms": 1.6253003333333333
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 0.927754,
+            "p50_ms": 1.973802,
+            "p95_ms": 2.2218680999999996,
+            "p99_ms": 2.2439184199999995,
+            "max_ms": 2.249431,
+            "mean_ms": 1.7169956666666668
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.053520000000000005,
+              "recovery_scan_ms": 0.874234,
+              "total_recovery_ms": 0.927754,
+              "recovered_completed_steps": 80,
+              "recovered_completed_tools": 16,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.118382,
+              "recovery_scan_ms": 1.85542,
+              "total_recovery_ms": 1.973802,
+              "recovered_completed_steps": 160,
+              "recovered_completed_tools": 32,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.103184,
+              "recovery_scan_ms": 2.146247,
+              "total_recovery_ms": 2.249431,
+              "recovered_completed_steps": 195,
+              "recovered_completed_tools": 39,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        },
+        "stateless_naive_restart": {
+          "strategy": "Naive Stateless / Unreceipted Restart (Replay from Step 0)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 435,
+          "wasted_tokens": 2001000,
+          "wasted_llm_cost_usd": 9.135,
+          "redundant_completed_tool_executions": 87,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 2131.5,
+          "reopen_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "recovery_scan_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "total_recovery_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 80,
+              "completed_tools_lost_to_crash": 16,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 160,
+              "completed_tools_lost_to_crash": 32,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 195,
+              "completed_tools_lost_to_crash": 39,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        }
+      },
+      "scenario_c_continuous_loop": {
+        "tofu": {
+          "backend": "tofu-harness-db",
+          "total_elapsed_ms": 233.030227,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.6028840000000001,
+                "p50_ms": 0.6196105000000001,
+                "p95_ms": 0.8030383499999999,
+                "p99_ms": 0.84648927,
+                "max_ms": 0.857352,
+                "mean_ms": 0.6620491
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.041929,
+                "p50_ms": 0.053025,
+                "p95_ms": 0.06703709999999999,
+                "p99_ms": 0.06939222,
+                "max_ms": 0.069981,
+                "mean_ms": 0.05369999999999999
+              },
+              "combined_step_overhead_p50_ms": 0.6726355,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 0.10829448699951172
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.484211,
+                "p50_ms": 0.5233645,
+                "p95_ms": 0.5870865999999999,
+                "p99_ms": 0.5951477199999999,
+                "max_ms": 0.597163,
+                "mean_ms": 0.5291173
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.030868000000000003,
+                "p50_ms": 0.036548,
+                "p95_ms": 0.04490904999999999,
+                "p99_ms": 0.048801010000000006,
+                "max_ms": 0.049774,
+                "mean_ms": 0.03684729999999999
+              },
+              "combined_step_overhead_p50_ms": 0.5599125,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 0.46115779876708984
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.34556000000000003,
+                "p50_ms": 0.3932945,
+                "p95_ms": 0.4593662999999999,
+                "p99_ms": 0.48517326,
+                "max_ms": 0.491625,
+                "mean_ms": 0.39168869999999995
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.022542,
+                "p50_ms": 0.023488500000000002,
+                "p95_ms": 0.031506799999999995,
+                "p99_ms": 0.032606960000000004,
+                "max_ms": 0.032882,
+                "mean_ms": 0.0255037
+              },
+              "combined_step_overhead_p50_ms": 0.416783,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 1.6130342483520508
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.524026,
+                "p50_ms": 0.6304055,
+                "p95_ms": 0.75799765,
+                "p99_ms": 0.7641763300000001,
+                "max_ms": 0.765721,
+                "mean_ms": 0.6399858
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.025358,
+                "p50_ms": 0.0368945,
+                "p95_ms": 0.06706009999999996,
+                "p99_ms": 0.08089922,
+                "max_ms": 0.08435899999999999,
+                "mean_ms": 0.041305999999999995
+              },
+              "combined_step_overhead_p50_ms": 0.6673,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 3.060441017150879
+            }
+          ]
+        },
+        "sqlite": {
+          "backend": "sqlite-wal-full",
+          "total_elapsed_ms": 514.447428,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.044564,
+                "p50_ms": 0.060183,
+                "p95_ms": 0.1704269499999998,
+                "p99_ms": 0.23153659000000001,
+                "max_ms": 0.24681399999999998,
+                "mean_ms": 0.07651100000000001
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.17047,
+                "p50_ms": 0.18861,
+                "p95_ms": 0.24772384999999997,
+                "p99_ms": 0.26033357,
+                "max_ms": 0.263486,
+                "mean_ms": 0.20044899999999996
+              },
+              "combined_step_overhead_p50_ms": 0.248793,
+              "avg_steps_scanned": 95.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.4359588623046875
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.050765,
+                "p50_ms": 0.06577350000000001,
+                "p95_ms": 0.11341214999999996,
+                "p99_ms": 0.12732723,
+                "max_ms": 0.130806,
+                "mean_ms": 0.07319149999999999
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 1.809784,
+                "p50_ms": 1.8631894999999998,
+                "p95_ms": 1.8905162500000001,
+                "p99_ms": 1.8914936500000001,
+                "max_ms": 1.891738,
+                "mean_ms": 1.8591910000000003
+              },
+              "combined_step_overhead_p50_ms": 1.9289629999999998,
+              "avg_steps_scanned": 995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 1.3750228881835938
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.040246000000000004,
+                "p50_ms": 0.12306149999999999,
+                "p95_ms": 0.2306995999999999,
+                "p99_ms": 0.26540072,
+                "max_ms": 0.274076,
+                "mean_ms": 0.1216057
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 9.092553,
+                "p50_ms": 12.073684499999999,
+                "p95_ms": 12.982202099999999,
+                "p99_ms": 13.145362019999999,
+                "max_ms": 13.186152,
+                "mean_ms": 11.458969499999998
+              },
+              "combined_step_overhead_p50_ms": 12.196746,
+              "avg_steps_scanned": 4995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 6.5779266357421875
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.055414000000000005,
+                "p50_ms": 0.183014,
+                "p95_ms": 0.35889309999999985,
+                "p99_ms": 0.39754342000000004,
+                "max_ms": 0.407206,
+                "mean_ms": 0.1923297
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 19.517391,
+                "p50_ms": 23.968573499999998,
+                "p95_ms": 33.71610774999999,
+                "p99_ms": 35.11813675,
+                "max_ms": 35.468644,
+                "mean_ms": 25.482389899999998
+              },
+              "combined_step_overhead_p50_ms": 24.151587499999998,
+              "avg_steps_scanned": 9995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 9.159957885742188
+            }
+          ]
+        },
+        "jsonl": {
+          "backend": "jsonl-file-harness",
+          "total_elapsed_ms": 627.3031930000001,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.019527000000000003,
+                "p50_ms": 0.0246965,
+                "p95_ms": 0.030621549999999997,
+                "p99_ms": 0.03079471,
+                "max_ms": 0.030837999999999997,
+                "mean_ms": 0.024883
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.28187999999999996,
+                "p50_ms": 0.304157,
+                "p95_ms": 0.36195715000000006,
+                "p99_ms": 0.36261703,
+                "max_ms": 0.36278200000000005,
+                "mean_ms": 0.31520560000000003
+              },
+              "combined_step_overhead_p50_ms": 0.3288535,
+              "avg_steps_scanned": 95.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.05998516082763672
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.023995,
+                "p50_ms": 0.025266999999999998,
+                "p95_ms": 0.04027509999999998,
+                "p99_ms": 0.04643902,
+                "max_ms": 0.047979999999999995,
+                "mean_ms": 0.028434300000000003
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 3.056399,
+                "p50_ms": 3.1452109999999998,
+                "p95_ms": 3.2118396,
+                "p99_ms": 3.22553112,
+                "max_ms": 3.228954,
+                "mean_ms": 3.1376137
+              },
+              "combined_step_overhead_p50_ms": 3.1704779999999997,
+              "avg_steps_scanned": 995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.6005315780639648
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.051387,
+                "p50_ms": 0.08564150000000001,
+                "p95_ms": 0.19215700000000002,
+                "p99_ms": 0.19220020000000002,
+                "max_ms": 0.192211,
+                "mean_ms": 0.10491339999999998
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 15.643535,
+                "p50_ms": 16.564761999999998,
+                "p95_ms": 18.277249349999998,
+                "p99_ms": 18.49481787,
+                "max_ms": 18.54921,
+                "mean_ms": 16.836904399999998
+              },
+              "combined_step_overhead_p50_ms": 16.6504035,
+              "avg_steps_scanned": 4995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 3.006917953491211
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 0.070793,
+                "p50_ms": 0.0997875,
+                "p95_ms": 0.24905655,
+                "p99_ms": 0.25322571,
+                "max_ms": 0.254268,
+                "mean_ms": 0.1249169
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 30.06486,
+                "p50_ms": 33.209250000000004,
+                "p95_ms": 37.19717955,
+                "p99_ms": 37.46334951,
+                "max_ms": 37.529892000000004,
+                "mean_ms": 33.597497100000005
+              },
+              "combined_step_overhead_p50_ms": 33.3090375,
+              "avg_steps_scanned": 9995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 6.014908790588379
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tier": {
+        "label": "disk",
+        "root_dir": "/tmp/.tmpoTr9UD",
+        "device": "/dev/mapper/ubuntu--vg-ubuntu--lv",
+        "filesystem": "ext4",
+        "rotational": "HDD (ROTA=1, ST16000NM001G-2K)"
+      },
+      "scenario_a_tree_of_thought": {
+        "tofu": {
+          "backend": "tofu-harness-db",
+          "total_harness_wall_ms": 4119.668651999999,
+          "base_ingest_ms": 703.6484240000001,
+          "fork_32_branches_ms": 815.535127,
+          "fork_per_branch_ms": 25.48547271875,
+          "parallel_exploration_wall_ms": 2468.130678,
+          "total_context_assembly_ms": 100.819516,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.031409,
+            "p50_ms": 0.133556,
+            "p95_ms": 0.2762617499999999,
+            "p99_ms": 0.37249028999999995,
+            "max_ms": 2.42942,
+            "mean_ms": 0.16282316666666669
+          },
+          "context_continuation_avg_steps_scanned": 1.0,
+          "context_total_steps_scanned": 5088,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 26.728274,
+            "p50_ms": 46.8117405,
+            "p95_ms": 76.30001060000001,
+            "p99_ms": 450.59361107,
+            "max_ms": 452.682931,
+            "mean_ms": 57.05571990312497
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 1.182885,
+            "p50_ms": 3.3606059999999998,
+            "p95_ms": 5.124050900000002,
+            "p99_ms": 6.22299778,
+            "max_ms": 6.7154110000000005,
+            "mean_ms": 3.326776925
+          },
+          "diff_all_branches_ms": 31.290175000000005,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 0.7362150000000001,
+            "p50_ms": 0.95968,
+            "p95_ms": 1.2113751499999998,
+            "p99_ms": 1.24147835,
+            "max_ms": 1.248799,
+            "mean_ms": 0.96993025
+          },
+          "diff_avg_pages_visited": 198.40625,
+          "diff_avg_subtrees_skipped": 437.6875,
+          "diff_avg_records_scanned": 198.40625,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 23.461821,
+          "fork_diff_merge_total_ms": 870.287123,
+          "base_disk_mb": 1.8403472900390625,
+          "post_fork_disk_mb": 1.8556652069091797,
+          "post_explore_disk_mb": 20.41875171661377,
+          "final_disk_mb": 20.457715034484863,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        },
+        "sqlite": {
+          "backend": "sqlite-wal-full",
+          "total_harness_wall_ms": 16857.410990999997,
+          "base_ingest_ms": 365.231711,
+          "fork_32_branches_ms": 843.8600729999999,
+          "fork_per_branch_ms": 26.370627281249998,
+          "parallel_exploration_wall_ms": 15540.919684,
+          "total_context_assembly_ms": 290.5544960000001,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.303461,
+            "p50_ms": 0.7014290000000001,
+            "p95_ms": 1.1685111499999996,
+            "p99_ms": 2.0116980699999996,
+            "max_ms": 22.912737999999997,
+            "mean_ms": 0.815630736111111
+          },
+          "context_continuation_avg_steps_scanned": 155.0,
+          "context_total_steps_scanned": 49440,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 14.884938,
+            "p50_ms": 72.26106899999999,
+            "p95_ms": 1015.7777594500004,
+            "p99_ms": 4845.1190126,
+            "max_ms": 8281.889104,
+            "mean_ms": 253.97083548124996
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 0.583297,
+            "p50_ms": 1.202632,
+            "p95_ms": 2.8352801500000013,
+            "p99_ms": 11.70102734,
+            "max_ms": 18.398797000000002,
+            "mean_ms": 1.6294355375000003
+          },
+          "diff_all_branches_ms": 20.529875999999998,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 0.597564,
+            "p50_ms": 0.622511,
+            "p95_ms": 0.7252248499999999,
+            "p99_ms": 0.7773211200000001,
+            "max_ms": 0.788403,
+            "mean_ms": 0.6328284375
+          },
+          "diff_avg_pages_visited": 0.0,
+          "diff_avg_subtrees_skipped": 0.0,
+          "diff_avg_records_scanned": 620.0,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 26.586788,
+          "fork_diff_merge_total_ms": 890.9767369999998,
+          "base_disk_mb": 2.0115432739257812,
+          "post_fork_disk_mb": 2.2630081176757812,
+          "post_explore_disk_mb": 15.505538940429688,
+          "final_disk_mb": 15.505538940429688,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        },
+        "jsonl": {
+          "backend": "jsonl-file-harness",
+          "total_harness_wall_ms": 12164.339139000002,
+          "base_ingest_ms": 1188.237764,
+          "fork_32_branches_ms": 2807.425949,
+          "fork_per_branch_ms": 87.73206090625,
+          "parallel_exploration_wall_ms": 7278.381157,
+          "total_context_assembly_ms": 390.94043899999997,
+          "context_continuation_latency": {
+            "samples": 288,
+            "min_ms": 0.48243800000000003,
+            "p50_ms": 1.130296,
+            "p95_ms": 1.7675231499999997,
+            "p99_ms": 2.155547249999992,
+            "max_ms": 8.484860000000001,
+            "mean_ms": 1.2283247291666666
+          },
+          "context_continuation_avg_steps_scanned": 155.0,
+          "context_total_steps_scanned": 49440,
+          "step_commit_latency": {
+            "samples": 320,
+            "min_ms": 96.85539899999999,
+            "p50_ms": 144.11541750000004,
+            "p95_ms": 358.3944943500032,
+            "p99_ms": 835.74733283,
+            "max_ms": 839.50157,
+            "mean_ms": 173.23695999062488
+          },
+          "memory_recall_latency": {
+            "samples": 320,
+            "min_ms": 3.2130739999999998,
+            "p50_ms": 7.095435999999999,
+            "p95_ms": 10.902945049999998,
+            "p99_ms": 11.1013181,
+            "max_ms": 15.840024000000001,
+            "mean_ms": 7.010444771875005
+          },
+          "diff_all_branches_ms": 159.55729699999998,
+          "diff_latency": {
+            "samples": 32,
+            "min_ms": 4.771374,
+            "p50_ms": 4.943408,
+            "p95_ms": 5.0923655,
+            "p99_ms": 5.222132230000001,
+            "max_ms": 5.277767,
+            "mean_ms": 4.9505303750000005
+          },
+          "diff_avg_pages_visited": 0.0,
+          "diff_avg_subtrees_skipped": 0.0,
+          "diff_avg_records_scanned": 921.0,
+          "winner_branch": "cand-07",
+          "winner_merge_ms": 79.323612,
+          "fork_diff_merge_total_ms": 3046.306858,
+          "base_disk_mb": 0.6256656646728516,
+          "post_fork_disk_mb": 20.6469669342041,
+          "post_explore_disk_mb": 21.168413162231445,
+          "final_disk_mb": 21.184703826904297,
+          "memory_cluster_precision_at_5": 1.0,
+          "self_discovery_recall_rate": 1.0,
+          "cross_branch_leakage_probes": 456,
+          "cross_branch_leaks_detected": 0,
+          "cross_branch_leakage_rate_pct": 0.0,
+          "post_merge_integrity_verified": true
+        }
+      },
+      "scenario_b_crash_economics": {
+        "total_steps": 200,
+        "total_expensive_tools": 40,
+        "crash_points": [
+          80,
+          160,
+          195
+        ],
+        "periodic_checkpoint_interval": 25,
+        "cost_model": {
+          "input_tokens_per_step": 4000,
+          "output_tokens_per_step": 600,
+          "input_usd_per_1m_tokens": 3.0,
+          "output_usd_per_1m_tokens": 15.0,
+          "modeled_llm_latency_sec_per_step": 2.5,
+          "modeled_tool_latency_sec_per_call": 12.0,
+          "tool_interval_steps": 5
+        },
+        "tofu_frontier_receipts": {
+          "strategy": "tofu-harness-db (Frontier Recovery + Idempotent Tool Receipts)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": true,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 0,
+          "wasted_tokens": 0,
+          "wasted_llm_cost_usd": 0.0,
+          "redundant_completed_tool_executions": 0,
+          "unresolved_intents_safely_fenced": 3,
+          "unsafe_blind_tool_reexecutions": 0,
+          "wasted_modeled_wall_sec": 0.0,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 1.4974859999999999,
+            "p50_ms": 4.236098,
+            "p95_ms": 4.3447973,
+            "p99_ms": 4.35445946,
+            "max_ms": 4.356875,
+            "mean_ms": 3.363486333333333
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.8230890000000001,
+            "p50_ms": 1.68015,
+            "p95_ms": 1.761492,
+            "p99_ms": 1.7687224,
+            "max_ms": 1.77053,
+            "mean_ms": 1.4245896666666666
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 2.320575,
+            "p50_ms": 6.006628,
+            "p95_ms": 6.033985299999999,
+            "p99_ms": 6.03641706,
+            "max_ms": 6.037025,
+            "mean_ms": 4.788076
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 1.4974859999999999,
+              "recovery_scan_ms": 0.8230890000000001,
+              "total_recovery_ms": 2.320575,
+              "recovered_completed_steps": 80,
+              "recovered_completed_tools": 16,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 4.236098,
+              "recovery_scan_ms": 1.77053,
+              "total_recovery_ms": 6.006628,
+              "recovered_completed_steps": 160,
+              "recovered_completed_tools": 32,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": true,
+              "reopen_ms": 4.356875,
+              "recovery_scan_ms": 1.68015,
+              "total_recovery_ms": 6.037025,
+              "recovered_completed_steps": 195,
+              "recovered_completed_tools": 39,
+              "unresolved_outcome_unknown_detected": 1,
+              "steps_lost_to_crash": 0,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 0
+            }
+          ]
+        },
+        "sqlite_periodic_checkpoint": {
+          "strategy": "SQLite WAL/FULL Periodic Checkpoint (K=25, No Tool Intent Ledger)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 35,
+          "wasted_tokens": 161000,
+          "wasted_llm_cost_usd": 0.7349999999999999,
+          "redundant_completed_tool_executions": 7,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 171.5,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 0.930771,
+            "p50_ms": 1.002946,
+            "p95_ms": 1.3498465,
+            "p99_ms": 1.3806821000000002,
+            "max_ms": 1.3883910000000002,
+            "mean_ms": 1.1073693333333334
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.304443,
+            "p50_ms": 0.636988,
+            "p95_ms": 1.15384,
+            "p99_ms": 1.1997824000000001,
+            "max_ms": 1.211268,
+            "mean_ms": 0.7175663333333334
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 1.235214,
+            "p50_ms": 1.6399339999999998,
+            "p95_ms": 2.5036865,
+            "p99_ms": 2.5804644999999997,
+            "max_ms": 2.599659,
+            "mean_ms": 1.8249356666666667
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.930771,
+              "recovery_scan_ms": 0.304443,
+              "total_recovery_ms": 1.235214,
+              "recovered_completed_steps": 75,
+              "recovered_completed_tools": 15,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 5,
+              "completed_tools_lost_to_crash": 1,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 1.002946,
+              "recovery_scan_ms": 0.636988,
+              "total_recovery_ms": 1.6399339999999998,
+              "recovered_completed_steps": 150,
+              "recovered_completed_tools": 30,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 10,
+              "completed_tools_lost_to_crash": 2,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 1.3883910000000002,
+              "recovery_scan_ms": 1.211268,
+              "total_recovery_ms": 2.599659,
+              "recovered_completed_steps": 175,
+              "recovered_completed_tools": 35,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 20,
+              "completed_tools_lost_to_crash": 4,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        },
+        "jsonl_unreceipted_resume": {
+          "strategy": "JSONL Unreceipted Transcript Resume (Per-Step sync_data, No Tool Intent Ledger)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 3,
+          "wasted_tokens": 13800,
+          "wasted_llm_cost_usd": 0.063,
+          "redundant_completed_tool_executions": 0,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 43.5,
+          "reopen_latency": {
+            "samples": 3,
+            "min_ms": 0.014397,
+            "p50_ms": 0.026789999999999998,
+            "p95_ms": 0.04950419999999999,
+            "p99_ms": 0.05152324,
+            "max_ms": 0.052028,
+            "mean_ms": 0.031071666666666664
+          },
+          "recovery_scan_latency": {
+            "samples": 3,
+            "min_ms": 0.395805,
+            "p50_ms": 0.9696940000000001,
+            "p95_ms": 1.0061323,
+            "p99_ms": 1.00937126,
+            "max_ms": 1.010181,
+            "mean_ms": 0.7918933333333333
+          },
+          "total_recovery_latency": {
+            "samples": 3,
+            "min_ms": 0.410202,
+            "p50_ms": 0.996484,
+            "p95_ms": 1.0556365,
+            "p99_ms": 1.0608944999999999,
+            "max_ms": 1.062209,
+            "mean_ms": 0.822965
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.014397,
+              "recovery_scan_ms": 0.395805,
+              "total_recovery_ms": 0.410202,
+              "recovered_completed_steps": 80,
+              "recovered_completed_tools": 16,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.052028,
+              "recovery_scan_ms": 1.010181,
+              "total_recovery_ms": 1.062209,
+              "recovered_completed_steps": 160,
+              "recovered_completed_tools": 32,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.026789999999999998,
+              "recovery_scan_ms": 0.9696940000000001,
+              "total_recovery_ms": 0.996484,
+              "recovered_completed_steps": 195,
+              "recovered_completed_tools": 39,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 1,
+              "completed_tools_lost_to_crash": 0,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        },
+        "stateless_naive_restart": {
+          "strategy": "Naive Stateless / Unreceipted Restart (Replay from Step 0)",
+          "real_sigkill_verified": true,
+          "offline_verify_all_passed": null,
+          "total_task_steps": 200,
+          "total_expensive_tools": 40,
+          "crash_count": 3,
+          "ideal_tokens": 920000,
+          "ideal_llm_cost_usd": 4.199999999999999,
+          "ideal_modeled_wall_sec": 980.0,
+          "wasted_steps_recomputed": 435,
+          "wasted_tokens": 2001000,
+          "wasted_llm_cost_usd": 9.135,
+          "redundant_completed_tool_executions": 87,
+          "unresolved_intents_safely_fenced": 0,
+          "unsafe_blind_tool_reexecutions": 3,
+          "wasted_modeled_wall_sec": 2131.5,
+          "reopen_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "recovery_scan_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "total_recovery_latency": {
+            "samples": 0,
+            "min_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0
+          },
+          "crash_points": [
+            {
+              "crash_index": 1,
+              "crash_at_step": 80,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 80,
+              "completed_tools_lost_to_crash": 16,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 2,
+              "crash_at_step": 160,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 160,
+              "completed_tools_lost_to_crash": 32,
+              "unsafe_blind_tool_retries": 1
+            },
+            {
+              "crash_index": 3,
+              "crash_at_step": 195,
+              "sigkill_signal_verified": true,
+              "offline_shadow_verify_passed": null,
+              "reopen_ms": 0.0,
+              "recovery_scan_ms": 0.0,
+              "total_recovery_ms": 0.0,
+              "recovered_completed_steps": 0,
+              "recovered_completed_tools": 0,
+              "unresolved_outcome_unknown_detected": 0,
+              "steps_lost_to_crash": 195,
+              "completed_tools_lost_to_crash": 39,
+              "unsafe_blind_tool_retries": 1
+            }
+          ]
+        }
+      },
+      "scenario_c_continuous_loop": {
+        "tofu": {
+          "backend": "tofu-harness-db",
+          "total_elapsed_ms": 5030.422020999999,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 50.525596,
+                "p50_ms": 63.2715845,
+                "p95_ms": 83.578021,
+                "p99_ms": 83.954941,
+                "max_ms": 84.049171,
+                "mean_ms": 67.0576099
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.05843,
+                "p50_ms": 0.0666005,
+                "p95_ms": 0.08114529999999999,
+                "p99_ms": 0.08238585999999999,
+                "max_ms": 0.08269599999999999,
+                "mean_ms": 0.0680303
+              },
+              "combined_step_overhead_p50_ms": 63.338185,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 0.10842514038085938
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 38.639458000000005,
+                "p50_ms": 49.835232500000004,
+                "p95_ms": 134.02271999999994,
+                "p99_ms": 156.58021200000002,
+                "max_ms": 162.219585,
+                "mean_ms": 64.4437985
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.068739,
+                "p50_ms": 0.0783775,
+                "p95_ms": 0.10043389999999999,
+                "p99_ms": 0.10393238,
+                "max_ms": 0.104807,
+                "mean_ms": 0.0808491
+              },
+              "combined_step_overhead_p50_ms": 49.913610000000006,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 0.46129703521728516
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 35.14226,
+                "p50_ms": 46.384767,
+                "p95_ms": 84.38262509999998,
+                "p99_ms": 90.66078822,
+                "max_ms": 92.230329,
+                "mean_ms": 53.08223829999999
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.034856,
+                "p50_ms": 0.0748655,
+                "p95_ms": 0.12490554999999995,
+                "p99_ms": 0.14600911,
+                "max_ms": 0.151285,
+                "mean_ms": 0.0778734
+              },
+              "combined_step_overhead_p50_ms": 46.4596325,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 1.6131315231323242
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 26.1255,
+                "p50_ms": 46.456567,
+                "p95_ms": 69.70520819999996,
+                "p99_ms": 82.12922723999999,
+                "max_ms": 85.235232,
+                "mean_ms": 48.262023799999994
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.075562,
+                "p50_ms": 0.08561099999999999,
+                "p95_ms": 0.1058843,
+                "p99_ms": 0.10693046,
+                "max_ms": 0.107192,
+                "mean_ms": 0.0904801
+              },
+              "combined_step_overhead_p50_ms": 46.542178,
+              "avg_steps_scanned": 1.0,
+              "full_rebuilds": 0,
+              "disk_mb": 3.0605287551879883
+            }
+          ]
+        },
+        "sqlite": {
+          "backend": "sqlite-wal-full",
+          "total_elapsed_ms": 5332.893152000001,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 41.009807,
+                "p50_ms": 49.984117,
+                "p95_ms": 71.93019974999999,
+                "p99_ms": 74.73114555,
+                "max_ms": 75.431382,
+                "mean_ms": 51.7269621
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.257415,
+                "p50_ms": 0.389477,
+                "p95_ms": 0.5287082999999999,
+                "p99_ms": 0.5434128599999999,
+                "max_ms": 0.5470889999999999,
+                "mean_ms": 0.3961813
+              },
+              "combined_step_overhead_p50_ms": 50.373594,
+              "avg_steps_scanned": 95.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.4359588623046875
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 38.937960000000004,
+                "p50_ms": 47.3582025,
+                "p95_ms": 78.35937334999996,
+                "p99_ms": 93.34678427,
+                "max_ms": 97.093637,
+                "mean_ms": 51.4969063
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 2.786792,
+                "p50_ms": 2.8319514999999997,
+                "p95_ms": 3.1337303999999997,
+                "p99_ms": 3.16014288,
+                "max_ms": 3.166746,
+                "mean_ms": 2.9059004999999996
+              },
+              "combined_step_overhead_p50_ms": 50.190154,
+              "avg_steps_scanned": 995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 1.3750228881835938
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 26.407,
+                "p50_ms": 33.504224,
+                "p95_ms": 55.44430919999999,
+                "p99_ms": 59.39356824000001,
+                "max_ms": 60.380883000000004,
+                "mean_ms": 36.50729080000001
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 13.777845000000001,
+                "p50_ms": 14.1363145,
+                "p95_ms": 17.326718149999998,
+                "p99_ms": 18.04701083,
+                "max_ms": 18.227084,
+                "mean_ms": 14.7808587
+              },
+              "combined_step_overhead_p50_ms": 47.6405385,
+              "avg_steps_scanned": 4995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 6.5779266357421875
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 30.715644,
+                "p50_ms": 34.3013335,
+                "p95_ms": 58.21069209999999,
+                "p99_ms": 64.68592642,
+                "max_ms": 66.30473500000001,
+                "mean_ms": 38.9864871
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 18.998185,
+                "p50_ms": 24.362424499999996,
+                "p95_ms": 26.609605350000002,
+                "p99_ms": 26.74485627,
+                "max_ms": 26.778669,
+                "mean_ms": 23.1461804
+              },
+              "combined_step_overhead_p50_ms": 58.663757999999994,
+              "avg_steps_scanned": 9995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 9.159957885742188
+            }
+          ]
+        },
+        "jsonl": {
+          "backend": "jsonl-file-harness",
+          "total_elapsed_ms": 5730.82108,
+          "milestones": [
+            {
+              "milestone_steps": 100,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 24.001626,
+                "p50_ms": 45.7570415,
+                "p95_ms": 65.11710174999997,
+                "p99_ms": 72.42369235,
+                "max_ms": 74.25034,
+                "mean_ms": 45.4853231
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 0.32297800000000004,
+                "p50_ms": 0.6148165000000001,
+                "p95_ms": 0.9597524499999998,
+                "p99_ms": 1.02097369,
+                "max_ms": 1.036279,
+                "mean_ms": 0.611918
+              },
+              "combined_step_overhead_p50_ms": 46.371858,
+              "avg_steps_scanned": 95.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.05998516082763672
+            },
+            {
+              "milestone_steps": 1000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 34.50548199999999,
+                "p50_ms": 45.183462,
+                "p95_ms": 57.12177709999999,
+                "p99_ms": 60.72441302000001,
+                "max_ms": 61.625072,
+                "mean_ms": 45.4435681
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 2.978432,
+                "p50_ms": 5.7204695,
+                "p95_ms": 6.9833295,
+                "p99_ms": 7.1115435,
+                "max_ms": 7.143597,
+                "mean_ms": 5.0608680999999995
+              },
+              "combined_step_overhead_p50_ms": 50.9039315,
+              "avg_steps_scanned": 995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 0.6005315780639648
+            },
+            {
+              "milestone_steps": 5000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 34.079641,
+                "p50_ms": 42.953848,
+                "p95_ms": 54.304153949999986,
+                "p99_ms": 58.31934519000001,
+                "max_ms": 59.323143,
+                "mean_ms": 43.9028001
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 14.683107000000001,
+                "p50_ms": 32.3646255,
+                "p95_ms": 34.030428449999995,
+                "p99_ms": 34.83798009,
+                "max_ms": 35.039868,
+                "mean_ms": 30.859141900000004
+              },
+              "combined_step_overhead_p50_ms": 75.31847350000001,
+              "avg_steps_scanned": 4995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 3.006917953491211
+            },
+            {
+              "milestone_steps": 10000,
+              "probe_turns": 10,
+              "commit_latency": {
+                "samples": 10,
+                "min_ms": 14.790078999999999,
+                "p50_ms": 33.8528095,
+                "p95_ms": 83.11597804999997,
+                "p99_ms": 93.83056121,
+                "max_ms": 96.509207,
+                "mean_ms": 41.7241612
+              },
+              "context_assembly_latency": {
+                "samples": 10,
+                "min_ms": 29.648636999999997,
+                "p50_ms": 39.2891855,
+                "p95_ms": 43.33487220000001,
+                "p99_ms": 43.697192040000004,
+                "max_ms": 43.787772000000004,
+                "mean_ms": 36.9478383
+              },
+              "combined_step_overhead_p50_ms": 73.14199500000001,
+              "avg_steps_scanned": 9995.5,
+              "full_rebuilds": 10,
+              "disk_mb": 6.014908790588379
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

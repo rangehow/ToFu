@@ -14,14 +14,17 @@ export function createEditorView(doc: Document, t: Translate) {
   const indicator = node('span', 'sled-page-indicator');
   const raw = doc.createElement('a'); raw.className = 'sled-open-raw'; raw.target = '_blank'; raw.rel = 'noopener';
   raw.textContent = t('sled.openRaw');
+  const studioExport = createButton({ label: t('sled.studioExport'), variant: 'secondary', size: 'sm' }, doc);
+  studioExport.classList.add('sled-studio-export');
+  studioExport.dataset.sledExport = 'true';
   const close = createButton({ label: '×', variant: 'ghost', size: 'sm' }, doc); close.classList.add('sled-close');
   close.setAttribute('aria-label', t('sled.close'));
-  head.append(title, indicator, raw, close);
+  head.append(title, indicator, raw, studioExport, close);
   const body = node('div', 'sled-body'), rail = node('div', 'sled-rail'), canvas = node('div', 'sled-canvas');
   const frame = doc.createElement('iframe'); frame.className = 'sled-canvas-frame'; frame.title = t('sled.title');
   const side = node('div', 'sled-side'); canvas.append(frame); body.append(rail, canvas, side);
   shell.append(head, body); overlay.append(shell);
-  return { overlay, shell, rail, frame, side, indicator, raw, close };
+  return { overlay, shell, rail, frame, side, indicator, raw, studioExport, close };
 }
 export type EditorView = ReturnType<typeof createEditorView>;
 

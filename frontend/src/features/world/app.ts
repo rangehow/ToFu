@@ -47,6 +47,8 @@ export interface WorldShell {
   activateOffice?(): Promise<void> | void;
   openPaper?(): void;
   openSubscriptions?(): void;
+  openEdition?(): void;
+  readEditionTier?(): Promise<'community' | 'pro' | 'lab' | 'enterprise' | null>;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -95,7 +97,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     router: t('world.role.router'), watchdog: t('world.role.watchdog'), lead: team => t('world.role.lead', { team }),
   };
   const scene = createOffice({ open: target => open(target) });
-  const hud = createHud({ classic: () => shell.classic() });
+  const hud = createHud({ classic: () => shell.classic(), openEdition: shell.openEdition });
+  if (shell.readEditionTier) {
+    void shell.readEditionTier().then(tier => {
+      if (tier) hud.setEditionBadge(tier);
+    }).catch(() => {});
+  }
   const journals = createJournals(live.deliverables, schedule);
   const panel = createPanel({
     close: () => closePanel(),

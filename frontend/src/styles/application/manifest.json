@@ -490,8 +490,7 @@
     },
     {
       "path": "14-conversation-context.css",
-      "responsibility": "Reply quotes, conversation references and dispatch provenance",
-      "legacyTokenSha256": "4d0baaae82c0862a8fd4a2a511fdb73093f043ac9c69d6bed005ef924ac4bc7d"
+      "responsibility": "Reply quotes, conversation references and dispatch provenance"
     },
     {
       "path": "14-agent-role-evidence.css",

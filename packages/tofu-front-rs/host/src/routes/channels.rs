@@ -52,6 +52,8 @@ const REPLY_POLICIES: [&str; 4] = ["auto", "draft", "notify", "never"];
 
 #[derive(Debug)]
 enum ChannelRoute {
+    DxAccount,
+    DxCommandChat,
     GitHubAccount,
     BotAccount(&'static str),
     Threads(&'static str),
@@ -112,6 +114,12 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
     if rest.is_empty() {
         return None;
     }
+    if rest == "dx" {
+        return Some(ChannelRoute::DxAccount);
+    }
+    if rest == "dx/command-chat" {
+        return Some(ChannelRoute::DxCommandChat);
+    }
     if rest == "github" {
         return Some(ChannelRoute::GitHubAccount);
     }
@@ -140,13 +148,33 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
-        Some(ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_)) => *method == Method::PUT,
+        Some(
+            ChannelRoute::DxAccount | ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_),
+        ) => *method == Method::PUT,
+        Some(ChannelRoute::DxCommandChat) => *method == Method::POST,
         Some(ChannelRoute::UpdateThread(_, _)) => *method == Method::PUT,
         Some(ChannelRoute::OutboxApprove(_) | ChannelRoute::OutboxDiscard(_)) => {
             *method == Method::POST
         }
         _ => false,
     }
+}
+
+fn dx_overlay_installed(routes: &NativeRoutes) -> bool {
+    let root = routes.project_root();
+    if root.join("bundles").join("meituan").is_dir() {
+        return true;
+    }
+    // Check if an installed venv carries a `tofu_meituan` distribution.
+    if let Ok(entries) = std::fs::read_dir(root.join(".venv").join("lib")) {
+        for entry in entries.flatten() {
+            let sp = entry.path().join("site-packages");
+            if sp.join("tofu_meituan").is_dir() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,6 +189,105 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        ChannelRoute::DxAccount => match *method {
+            Method::GET | Method::HEAD => {
+                let Some(ctx) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !ctx.has_scope("conversations") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: conversations",
+                        path,
+                        request_id,
+                    ));
+                }
+                if dx_overlay_installed(routes) {
+                    return None;
+                }
+                Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "channel_unavailable",
+                    "The dx channel is not installed on this server",
+                    path,
+                    request_id,
+                ))
+            }
+            Method::PUT => {
+                let Some(ctx) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !ctx.has_scope("admin") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: admin",
+                        path,
+                        request_id,
+                    ));
+                }
+                if let Err(detail) = parse_json_body(
+                    body,
+                    headers,
+                    true,
+                    false,
+                    Some(&["assistantNote", "commandChat", "enabled", "mis", "robot"]),
+                ) {
+                    return Some(v4_bad_request(method, &detail, path, request_id));
+                }
+                if dx_overlay_installed(routes) {
+                    return None;
+                }
+                Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "channel_unavailable",
+                    "The dx channel is not installed on this server",
+                    path,
+                    request_id,
+                ))
+            }
+            _ => None,
+        },
+        ChannelRoute::DxCommandChat => {
+            if *method != Method::POST {
+                return None;
+            }
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if !ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Err(detail) = parse_json_body(body, headers, true, false, Some(&[])) {
+                return Some(v4_bad_request(method, &detail, path, request_id));
+            }
+            if dx_overlay_installed(routes) {
+                return None;
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "channel_unavailable",
+                "The dx channel is not installed on this server",
+                path,
+                request_id,
+            ))
+        }
         ChannelRoute::GitHubAccount => match *method {
             Method::GET | Method::HEAD => Some(
                 handle_github_account(routes, method, path, headers, principal, request_id).await,

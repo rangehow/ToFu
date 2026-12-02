@@ -35,8 +35,10 @@ pub mod channels;
 pub mod client_support;
 pub mod config_surface;
 pub mod conversations;
+pub mod conversations_ext;
 pub mod credentials;
 pub mod daily_report;
+pub mod database_panel;
 pub(crate) mod deflate;
 pub mod devices;
 pub mod dispatch;
@@ -47,6 +49,7 @@ pub mod licensing;
 pub mod local_serve;
 pub mod logs;
 pub mod mcp;
+pub mod mcp_media_ext;
 pub mod media;
 pub mod memory;
 pub mod meta;
@@ -54,24 +57,35 @@ pub mod mobile;
 pub mod model_intelligence;
 pub mod model_routing;
 pub mod motion;
+pub(crate) mod multipart;
 pub mod myday;
 pub mod oauth;
 pub mod oauth_accounts;
+pub mod oauth_ext;
 pub mod optimizer;
 pub mod orchestrations;
+pub mod orchestrations_ext;
 pub mod paper;
+pub mod paper_builds_ext;
+pub mod pricing;
+pub mod project_workspace;
 pub mod projects;
 pub mod proof;
 pub mod providers;
+pub mod providers_ext;
 pub mod research;
+pub mod research_ext;
 pub mod router;
+pub(crate) mod rsa2;
 pub mod scheduler;
+pub mod server_config;
 pub mod site_packs;
 pub mod skills;
 pub mod slides;
 pub mod swarm;
 pub mod tasks;
 pub mod translate;
+pub mod translate_agents_ext;
 pub mod turn_review;
 pub mod uploads;
 pub mod usage;
@@ -401,6 +415,10 @@ impl NativeRoutes {
         self.data_dir_override
             .clone()
             .unwrap_or_else(crate::auth_mode::data_dir)
+    }
+
+    pub(crate) fn has_data_dir_override(&self) -> bool {
+        self.data_dir_override.is_some()
     }
 
     pub(crate) fn logs_dir(&self) -> PathBuf {
@@ -829,53 +847,91 @@ impl NativeRoutes {
         })?
     }
 
+    /// Maximum request body bytes collected for a claimed mutation route.
+    /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
+    /// limits); JSON routes keep the 2 MiB ceiling.
+    pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
+        if *method == Method::POST
+            && matches!(
+                path,
+                "/api/v4/media/attachments"
+                    | "/api/v4/media/attachments/archive"
+                    | "/api/v4/knowledge/documents"
+                    | "/api/v4/skills/install"
+                    | "/api/v4/slides/import-template"
+                    | "/api/v4/project/upload"
+                    | "/api/v4/project/upload-archive"
+            )
+        {
+            32 * 1024 * 1024
+        } else {
+            crate::MAX_NATIVE_JSON_BODY_BYTES
+        }
+    }
+
     /// Whether `NativeRoutes` owns this non-GET/HEAD mutation path natively.
     ///
     /// Only claimed mutation paths have their JSON body collected by
     /// [`FrontHost::handle`](crate::FrontHost::handle); every other mutation
     /// keeps streaming untouched straight to [`FrontHost::proxy`].
     pub fn claims_mutation(&self, method: &Method, path: &str) -> bool {
-        users::claims_mutation(method, path)
+        meta::claims_mutation(method, path)
+            || users::claims_mutation(method, path)
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
             || conversations::claims_mutation(method, path)
+            || conversations_ext::claims_mutation(method, path)
             || tasks::claims_mutation(method, path)
+            || project_workspace::claims_mutation(method, path)
             || projects::claims_mutation(method, path)
             || swarm::claims_mutation(method, path)
             || knowledge::claims_mutation(method, path)
             || billing::claims_mutation(method, path)
+            || pricing::claims_mutation(method, path)
             || licensing::claims_mutation(method, path)
             || devices::claims_mutation(method, path)
             || channels::claims_mutation(method, path)
             || automations::claims_mutation(method, path)
             || orchestrations::claims_mutation(method, path)
+            || orchestrations_ext::claims_mutation(method, path)
             || router::claims_mutation(method, path)
             || artifacts::claims_mutation(method, path)
             || paper::claims_mutation(method, path)
+            || paper_builds_ext::claims_mutation(method, path)
             || myday::claims_mutation(method, path)
             || optimizer::claims_mutation(method, path)
             || daily_report::claims_mutation(method, path)
             || webhooks::claims_mutation(method, path)
             || browser::claims_mutation(method, path)
             || oauth::claims_mutation(method, path)
+            || oauth_ext::claims_mutation(method, path)
+            || slides::claims_mutation(method, path)
             || motion::claims_mutation(method, path)
             || media::claims_mutation(method, path)
             || mobile::claims_mutation(method, path)
             || config_surface::claims_mutation(method, path)
+            || server_config::claims_mutation(method, path)
+            || database_panel::claims_mutation(method, path)
             || logs::claims_mutation(method, path)
             || skills::claims_mutation(method, path)
+            || capabilities::claims_mutation(method, path)
             || site_packs::claims_mutation(method, path)
             || auth_sources::claims_mutation(method, path)
             || mcp::claims_mutation(method, path)
+            || mcp_media_ext::claims_mutation(method, path)
             || client_support::claims_mutation(method, path)
             || turn_review::claims_mutation(method, path)
             || proof::claims_mutation(method, path)
             || providers::claims_mutation(method, path)
+            || providers_ext::claims_mutation(method, path)
+            || research_ext::claims_mutation(method, path)
             || agents::claims_mutation(method, path)
+            || translate_agents_ext::claims_mutation(method, path)
             || user_context::claims_mutation(method, path)
             || model_intelligence::claims_mutation(method, path)
+            || dispatch::claims_mutation(method, path)
             || adapter::claims_mutation(method, path)
             || uploads::claims_mutation(method, path)
     }
@@ -914,7 +970,9 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
-        if let Some(response) = meta::handle(self, method, path, headers, request_id).await {
+        if let Some(response) =
+            meta::handle(self, method, path, headers, &body, principal, request_id).await
+        {
             return Some(response);
         }
         if let Some(response) = users::handle(
@@ -965,8 +1023,24 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            tasks::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = conversations_ext::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = tasks::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = project_workspace::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -1031,6 +1105,12 @@ impl NativeRoutes {
         {
             return Some(response);
         }
+        if let Some(response) =
+            orchestrations_ext::handle(self, method, path, headers, &body, principal, request_id)
+                .await
+        {
+            return Some(response);
+        }
         if let Some(response) = router::handle(
             self, method, path, query, headers, &body, peer_ip, principal, request_id,
         )
@@ -1053,6 +1133,12 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
+            paper_builds_ext::handle(self, method, path, headers, &body, principal, request_id)
+                .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
             myday::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
@@ -1070,7 +1156,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            webhooks::handle(self, method, path, headers, principal, request_id).await
+            webhooks::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -1086,8 +1172,15 @@ impl NativeRoutes {
         {
             return Some(response);
         }
+        if let Some(response) = oauth_ext::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
         if let Some(response) =
-            slides::handle(self, method, path, headers, principal, request_id).await
+            slides::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -1098,8 +1191,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            media::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = media::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -1117,8 +1212,27 @@ impl NativeRoutes {
         {
             return Some(response);
         }
+        if let Some(response) = server_config::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = database_panel::handle(
+            self, method, path, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
         if let Some(response) =
             research::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            research_ext::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -1137,7 +1251,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            capabilities::handle(self, method, path, query, headers, request_id).await
+            capabilities::handle(self, method, path, query, headers, principal, request_id).await
         {
             return Some(response);
         }
@@ -1151,6 +1265,12 @@ impl NativeRoutes {
         {
             return Some(response);
         }
+        if let Some(response) =
+            translate_agents_ext::handle(self, method, path, headers, &body, principal, request_id)
+                .await
+        {
+            return Some(response);
+        }
         if let Some(response) = adapter::handle(
             self, method, path, query, headers, &body, principal, request_id,
         )
@@ -1160,6 +1280,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             providers::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            providers_ext::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -1177,6 +1302,11 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            mcp_media_ext::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -1229,7 +1359,12 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            dispatch::handle(self, method, path, headers, principal, request_id).await
+            dispatch::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            pricing::handle(self, method, path, headers, principal, request_id).await
         {
             return Some(response);
         }

@@ -50,7 +50,7 @@ const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
 /// Bounded JSON request body cap for claimed native mutation endpoints
 /// (mirrors Quart's default bounded JSON boundary for small control payloads;
 /// uploads and large streaming bodies stay proxied untouched).
-const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -314,39 +314,39 @@ impl FrontHost {
                 let (parts, incoming) = request.into_parts();
                 let path = parts.uri.path().to_owned();
                 let query = parts.uri.query().map(str::to_owned);
-                let body_bytes =
-                    match collect_bounded_body(incoming, MAX_NATIVE_JSON_BODY_BYTES).await {
-                        Ok(bytes) => bytes,
-                        Err(BodyReadError::TooLarge) => {
-                            return Ok(with_request_id(
-                                v4_problem_response(
-                                    StatusCode::PAYLOAD_TOO_LARGE,
-                                    "payload_too_large",
-                                    "Payload too large",
-                                    &format!(
-                                        "Payload too large (max {:.1} MB)",
-                                        MAX_NATIVE_JSON_BODY_BYTES as f64 / (1024.0 * 1024.0)
-                                    ),
-                                    &path,
-                                    &request_id,
+                let max_body = routes.max_mutation_body_bytes(&parts.method, &path);
+                let body_bytes = match collect_bounded_body(incoming, max_body).await {
+                    Ok(bytes) => bytes,
+                    Err(BodyReadError::TooLarge) => {
+                        return Ok(with_request_id(
+                            v4_problem_response(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "payload_too_large",
+                                "Payload too large",
+                                &format!(
+                                    "Payload too large (max {:.1} MB)",
+                                    max_body as f64 / (1024.0 * 1024.0)
                                 ),
+                                &path,
                                 &request_id,
-                            ));
-                        }
-                        Err(BodyReadError::Transport) => {
-                            return Ok(with_request_id(
-                                v4_problem_response(
-                                    StatusCode::BAD_REQUEST,
-                                    "bad_request",
-                                    "Bad request",
-                                    "Failed to read request body",
-                                    &path,
-                                    &request_id,
-                                ),
+                            ),
+                            &request_id,
+                        ));
+                    }
+                    Err(BodyReadError::Transport) => {
+                        return Ok(with_request_id(
+                            v4_problem_response(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                "Bad request",
+                                "Failed to read request body",
+                                &path,
                                 &request_id,
-                            ));
-                        }
-                    };
+                            ),
+                            &request_id,
+                        ));
+                    }
+                };
                 if let Some(response) = routes
                     .handle_with_peer(
                         &parts.method,

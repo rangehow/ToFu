@@ -1,4 +1,4 @@
-//! Native Rust handlers for browser-extension status, adapters, probe & domain access policy
+//! Native Rust handlers for browser-extension status, adapters, probe, launch & domain access policy
 //! (mirrors `routes/api_v1/browser.py` + `lib/browser/{access,adapters,queue}.py`):
 //! - `GET` / `HEAD` `/api/v4/browser/status` (idle fast-path when no browser poll/activity seen)
 //! - `GET` / `HEAD` `/api/v4/browser/clients` (idle fast-path when no recent browser poll)
@@ -9,15 +9,15 @@
 //! - `PUT` `/api/v4/browser/access` (falls through to Python whenever `grant`
 //!   is present or `write_grants` introduces a new grant identity that must be
 //!   validated against Python's live `get_connected_clients` registry).
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/browser/open-extensions` (launches local Chromium subprocess).
+//! - `POST` `/api/v4/browser/open-extensions` (loopback-gated Chromium-family launch)
 
 use crate::auth::AuthContext;
+use crate::auth_mode::is_loopback_ip;
 use crate::routes::{
     now_seconds, parse_json_body, query_param, require_owner_id, site_packs,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_unauthorized, JsonFileError, NativeRoutes,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, JsonFileError,
+    NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -36,6 +36,7 @@ struct LocalBrowserInfo {
     family: &'static str,
     name: &'static str,
     extensions_url: &'static str,
+    binary: String,
 }
 
 fn detect_local_browser_uncached() -> Option<LocalBrowserInfo> {
@@ -70,6 +71,7 @@ fn detect_local_browser_uncached() -> Option<LocalBrowserInfo> {
                         family,
                         name,
                         extensions_url,
+                        binary: candidate.to_string_lossy().into_owned(),
                     });
                 }
             }
@@ -164,7 +166,8 @@ const EXACT_FIELDS: &[&str] = &[
 ];
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::PUT && path == ACCESS_PATH
+    (*method == Method::PUT && path == ACCESS_PATH)
+        || (*method == Method::POST && path == "/api/v4/browser/open-extensions")
 }
 
 fn store_path(routes: &NativeRoutes) -> PathBuf {
@@ -303,6 +306,65 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/browser/open-extensions" {
+        if *method != Method::POST {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        let is_local = peer_ip.is_none_or(is_loopback_ip);
+        if !is_local {
+            return Some(v4_forbidden(
+                method,
+                "The extensions page can only be opened when you are browsing from the same machine the server runs on.",
+                path,
+                request_id,
+            ));
+        }
+        let browser = tokio::task::spawn_blocking(detect_local_browser_cached)
+            .await
+            .ok()
+            .flatten();
+        let Some(info) = browser else {
+            return Some(v4_not_found(
+                method,
+                "No Chromium-family browser was found on this machine — open the extensions page manually instead.",
+                path,
+                request_id,
+            ));
+        };
+        let bin = info.binary.clone();
+        let url = info.extensions_url;
+        let spawn_res = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&bin)
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+        })
+        .await;
+        return match spawn_res {
+            Ok(Ok(())) => Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "opened": info.extensions_url,
+                    "browser": info.binary,
+                    "browserName": info.name,
+                }),
+                request_id,
+            )),
+            _ => Some(v4_internal_error(
+                method,
+                "Failed to launch browser",
+                path,
+                request_id,
+            )),
+        };
+    }
     if path == "/api/v4/browser/status" {
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;

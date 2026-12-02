@@ -1,0 +1,527 @@
+//! Native Rust handlers for orchestration authoring, definition CRUD, and
+//! runtime start routes (mirrors `routes/api_v1/orchestration_*_routes.py`):
+//! - `POST` `/api/v4/orchestrations` (100% native via `orchestration.definition.create`)
+//! - `PUT` `/api/v4/orchestrations/{orch_id}` (100% native via `orchestration.definition.update`)
+//! - `POST` `/api/v4/orchestrations/validate` (100% native DAG/node/edge validator)
+//! - `POST` `/api/v4/orchestrations/compose` (validation fast-path; LLM composer falls through)
+//! - `POST` `/api/v4/orchestrations/plan` (validation + definition existence check)
+//! - `POST` `/api/v4/orchestrations/run` (validation + definition existence check)
+//! - `POST` `/api/v4/orchestrations/tasks` (validation + definition existence check)
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    now_millis, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
+    tenant_id_str, v4_bad_request, v4_conflict, v4_internal_error, v4_json_response,
+    v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
+};
+use crate::BoxBody;
+use http::header::{HeaderValue, ETAG, IF_MATCH};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
+
+const RESERVED_ORCH_IDS: [&str; 8] = [
+    "tasks",
+    "authoring-contract",
+    "validate",
+    "compose",
+    "layout",
+    "plan",
+    "run",
+    "builtin",
+];
+
+enum OrchExtRoute {
+    CreateDef,
+    UpdateDef(String),
+    Validate,
+    Compose,
+    Plan,
+    Run,
+    CreateTask,
+}
+
+fn match_route(method: &Method, path: &str) -> Option<OrchExtRoute> {
+    match (method, path) {
+        (&Method::POST, "/api/v4/orchestrations") => Some(OrchExtRoute::CreateDef),
+        (&Method::POST, "/api/v4/orchestrations/validate") => Some(OrchExtRoute::Validate),
+        (&Method::POST, "/api/v4/orchestrations/compose") => Some(OrchExtRoute::Compose),
+        (&Method::POST, "/api/v4/orchestrations/plan") => Some(OrchExtRoute::Plan),
+        (&Method::POST, "/api/v4/orchestrations/run") => Some(OrchExtRoute::Run),
+        (&Method::POST, "/api/v4/orchestrations/tasks") => Some(OrchExtRoute::CreateTask),
+        (&Method::PUT, _) => {
+            let raw_id = path.strip_prefix("/api/v4/orchestrations/")?;
+            if raw_id.is_empty() || raw_id.contains('/') || RESERVED_ORCH_IDS.contains(&raw_id) {
+                return None;
+            }
+            Some(OrchExtRoute::UpdateDef(percent_decode_segment(raw_id)?))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match_route(method, path).is_some()
+}
+
+fn boundary_payload(owner_id: i64, tenant_id: &str) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    payload
+}
+
+fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
+    let Some(raw_header) = headers.get(IF_MATCH) else {
+        return Err("If-Match is required");
+    };
+    let raw = raw_header
+        .to_str()
+        .map_err(|_| "If-Match must be a quoted updatedAt integer")?;
+    let mut token = raw.trim();
+    if let Some(rest) = token.strip_prefix("W/") {
+        token = rest.trim();
+    }
+    if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+        token = &token[1..token.len() - 1];
+    }
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("If-Match must be a quoted updatedAt integer");
+    }
+    let version = token
+        .parse::<i64>()
+        .map_err(|_| "If-Match version exceeds the safe integer range")?;
+    if !(0..=MAX_DEFINITION_VERSION).contains(&version) {
+        return Err("If-Match version exceeds the safe integer range");
+    }
+    Ok(version)
+}
+
+fn validate_definition_graph(def: &Map<String, Value>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut node_ids: HashSet<String> = HashSet::new();
+    match def.get("nodes").and_then(Value::as_array) {
+        None => errors.push("definition.nodes must be a non-empty array".to_owned()),
+        Some(nodes) if nodes.is_empty() => {
+            errors.push("definition.nodes must contain at least one node".to_owned());
+        }
+        Some(nodes) => {
+            for (idx, node) in nodes.iter().enumerate() {
+                let Some(obj) = node.as_object() else {
+                    errors.push(format!("nodes[{idx}] must be an object"));
+                    continue;
+                };
+                let nid = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if nid.is_empty() {
+                    errors.push(format!("nodes[{idx}].id is required"));
+                } else if !node_ids.insert(nid.to_owned()) {
+                    errors.push(format!("duplicate node id '{nid}'"));
+                }
+            }
+        }
+    }
+    let mut indeg: HashMap<String, usize> = node_ids.iter().map(|id| (id.clone(), 0)).collect();
+    let mut adj: HashMap<String, Vec<String>> =
+        node_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+    if let Some(edges_val) = def.get("edges") {
+        let Some(edges) = edges_val.as_array() else {
+            errors.push("definition.edges must be an array".to_owned());
+            return errors;
+        };
+        for (idx, edge) in edges.iter().enumerate() {
+            let Some(eobj) = edge.as_object() else {
+                errors.push(format!("edges[{idx}] must be an object"));
+                continue;
+            };
+            let from = eobj
+                .get("from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let to = eobj
+                .get("to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if from.is_empty() || to.is_empty() {
+                errors.push(format!("edges[{idx}] requires non-empty 'from' and 'to'"));
+                continue;
+            }
+            if !node_ids.contains(from) {
+                errors.push(format!(
+                    "edges[{idx}].from references unknown node '{from}'"
+                ));
+            }
+            if !node_ids.contains(to) {
+                errors.push(format!("edges[{idx}].to references unknown node '{to}'"));
+            }
+            if node_ids.contains(from) && node_ids.contains(to) {
+                if let Some(list) = adj.get_mut(from) {
+                    list.push(to.to_owned());
+                }
+                if let Some(c) = indeg.get_mut(to) {
+                    *c += 1;
+                }
+            }
+        }
+    }
+    if errors.is_empty() && !node_ids.is_empty() {
+        // Kahn's algorithm cycle detection (unless definition explicitly uses loop edges).
+        let mut q: VecDeque<String> = indeg
+            .iter()
+            .filter(|&(_, &v)| v == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut visited = 0usize;
+        while let Some(u) = q.pop_front() {
+            visited += 1;
+            if let Some(nbrs) = adj.get(&u) {
+                for v in nbrs {
+                    if let Some(d) = indeg.get_mut(v) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            q.push_back(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let allows_cycles = def
+            .get("edges")
+            .and_then(Value::as_array)
+            .is_some_and(|es| {
+                es.iter()
+                    .any(|e| e.get("kind").and_then(Value::as_str) == Some("loop"))
+            });
+        if visited < node_ids.len() && !allows_cycles {
+            errors.push("orchestration graph contains a cycle".to_owned());
+        }
+    }
+    errors
+}
+
+fn entry_response_with_etag(
+    method: &Method,
+    status: StatusCode,
+    mut entry: Map<String, Value>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let updated_at = entry
+        .get("updatedAt")
+        .and_then(Value::as_i64)
+        .filter(|&v| (0..=MAX_DEFINITION_VERSION).contains(&v));
+    entry.insert(
+        "format".to_owned(),
+        Value::String("tofu.orchestration.definition-entry/v1".to_owned()),
+    );
+    let data = Value::Object(entry);
+    if let Some(ver) = updated_at {
+        if let Ok(etag) = HeaderValue::from_str(&format!("\"{ver}\"")) {
+            return v4_json_response_with_headers(
+                method,
+                status,
+                &data,
+                request_id,
+                None,
+                &[(ETAG, etag)],
+            );
+        }
+    }
+    v4_json_response(method, status, &data, request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let route = match_route(method, path)?;
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant_id = tenant_id_str(principal);
+
+    match route {
+        OrchExtRoute::Validate => {
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let def_obj = parsed
+                .get("definition")
+                .and_then(Value::as_object)
+                .unwrap_or(&parsed);
+            let errors = validate_definition_graph(def_obj);
+            let diagnostics: Vec<Value> = errors
+                .iter()
+                .map(|e| json!({"severity": "error", "code": "invalid_definition", "message": e}))
+                .collect();
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "valid": errors.is_empty(),
+                    "errors": errors,
+                    "warnings": [],
+                    "diagnostics": diagnostics,
+                    "contract": "tofu.orchestration/v1",
+                }),
+                request_id,
+            ))
+        }
+        OrchExtRoute::Compose => {
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let req = parsed
+                .get("requirement")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if req.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "requirement is required",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+        OrchExtRoute::CreateDef => {
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let mut def_obj = parsed
+                .get("definition")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| parsed.clone());
+            if let Some(name) = parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                def_obj
+                    .entry("name".to_owned())
+                    .or_insert_with(|| Value::String(name.trim().to_owned()));
+            }
+            let errors = validate_definition_graph(&def_obj);
+            if !errors.is_empty() {
+                return Some(v4_bad_request(method, &errors[0], path, request_id));
+            }
+            let suffix = match random_hex(8) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Some(v4_internal_error(
+                        method,
+                        "DefinitionServiceError",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let orch_id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !RESERVED_ORCH_IDS.contains(s))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("orch_{suffix}"));
+            let mut payload = boundary_payload(owner, &tenant_id);
+            payload.insert(
+                "orchestration_id".to_owned(),
+                Value::String(orch_id.clone()),
+            );
+            payload.insert("definition".to_owned(), Value::Object(def_obj));
+            payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+            match routes
+                .command(
+                    "orchestration.definition.create",
+                    payload,
+                    Some(format!(
+                        "orchestration.definition.create:{orch_id}:{suffix}"
+                    )),
+                )
+                .await
+            {
+                Ok(Value::Object(entry)) => Some(entry_response_with_etag(
+                    method,
+                    StatusCode::CREATED,
+                    entry,
+                    request_id,
+                )),
+                Ok(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to create orchestration definition",
+                    path,
+                    request_id,
+                )),
+                Err(err) if err.code == "database_conflict" => Some(v4_conflict(
+                    method,
+                    "Orchestration definition id already exists",
+                    path,
+                    request_id,
+                )),
+                Err(_) => Some(v4_internal_error(
+                    method,
+                    "DefinitionServiceError",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        OrchExtRoute::UpdateDef(orch_id) => {
+            let expected_updated_at = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
+            };
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let mut def_obj = parsed
+                .get("definition")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| parsed.clone());
+            if let Some(name) = parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                def_obj
+                    .entry("name".to_owned())
+                    .or_insert_with(|| Value::String(name.trim().to_owned()));
+            }
+            let errors = validate_definition_graph(&def_obj);
+            if !errors.is_empty() {
+                return Some(v4_bad_request(method, &errors[0], path, request_id));
+            }
+            let suffix = match random_hex(8) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Some(v4_internal_error(
+                        method,
+                        "DefinitionServiceError",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let mut payload = boundary_payload(owner, &tenant_id);
+            payload.insert(
+                "orchestration_id".to_owned(),
+                Value::String(orch_id.clone()),
+            );
+            payload.insert("definition".to_owned(), Value::Object(def_obj));
+            payload.insert(
+                "expected_updated_at".to_owned(),
+                Value::from(expected_updated_at),
+            );
+            payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+            let result = match routes
+                .command(
+                    "orchestration.definition.update",
+                    payload,
+                    Some(format!(
+                        "orchestration.definition.update:{orch_id}:{suffix}"
+                    )),
+                )
+                .await
+            {
+                Ok(Value::Object(obj)) => obj,
+                _ => {
+                    return Some(v4_internal_error(
+                        method,
+                        "DefinitionServiceError",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if result.get("conflict").and_then(Value::as_bool) == Some(true) {
+                return Some(v4_conflict(
+                    method,
+                    "Orchestration changed since the client read it",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some(Value::Object(entry)) = result.get("entry").cloned() else {
+                return Some(v4_not_found(
+                    method,
+                    "Orchestration not found",
+                    path,
+                    request_id,
+                ));
+            };
+            Some(entry_response_with_etag(
+                method,
+                StatusCode::OK,
+                entry,
+                request_id,
+            ))
+        }
+        OrchExtRoute::Plan | OrchExtRoute::Run | OrchExtRoute::CreateTask => {
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let has_def = parsed.get("definition").is_some_and(Value::is_object);
+            let stored_id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !has_def && stored_id.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "Provide either 'definition' or stored 'id'",
+                    path,
+                    request_id,
+                ));
+            }
+            if !has_def && !stored_id.is_empty() {
+                let mut q = boundary_payload(owner, &tenant_id);
+                q.insert(
+                    "orchestration_id".to_owned(),
+                    Value::String(stored_id.to_owned()),
+                );
+                match routes.query("orchestration.definition.get", q).await {
+                    Ok(Value::Null) => {
+                        return Some(v4_not_found(
+                            method,
+                            "Orchestration not found",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "DefinitionServiceError",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
+            None
+        }
+    }
+}

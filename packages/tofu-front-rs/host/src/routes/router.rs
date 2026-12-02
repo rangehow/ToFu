@@ -86,6 +86,7 @@ enum RouterRoute {
     InstructionResume,
     Watchdog,
     WatchdogReview,
+    Office,
     Portfolio,
     PortfolioReview,
     Projects,
@@ -105,6 +106,7 @@ fn match_route(path: &str) -> Option<RouterRoute> {
         "/api/v4/router/instructions/resume" => Some(RouterRoute::InstructionResume),
         "/api/v4/router/watchdog" => Some(RouterRoute::Watchdog),
         "/api/v4/router/watchdog/review" => Some(RouterRoute::WatchdogReview),
+        "/api/v4/router/office" => Some(RouterRoute::Office),
         "/api/v4/router/portfolio" => Some(RouterRoute::Portfolio),
         "/api/v4/router/portfolio/review" => Some(RouterRoute::PortfolioReview),
         "/api/v4/router/projects" => Some(RouterRoute::Projects),
@@ -120,7 +122,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         && matches!(
             match_route(path),
             Some(
-                RouterRoute::WorkerModel
+                RouterRoute::State
+                    | RouterRoute::WorkerModel
                     | RouterRoute::SessionModel
                     | RouterRoute::InstructionCancel
                     | RouterRoute::InstructionPause
@@ -147,11 +150,21 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
-        RouterRoute::State => {
+        RouterRoute::State => match *method {
+            Method::GET | Method::HEAD => Some(
+                handle_router_state(routes, method, path, headers, principal, request_id).await,
+            ),
+            Method::POST => {
+                handle_router_ensure(routes, method, path, headers, body, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
+        RouterRoute::Office => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            Some(handle_router_state(routes, method, path, headers, principal, request_id).await)
+            handle_router_office(routes, method, path, headers, principal, request_id).await
         }
         RouterRoute::WorkerModel => match *method {
             Method::GET | Method::HEAD => Some(
@@ -3590,6 +3603,120 @@ async fn handle_confirm_default(
         }),
         request_id,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_router_ensure(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if let Err(msg) = require_idempotency_key_256(headers) {
+        return Some(v4_bad_request(method, msg, path, request_id));
+    }
+    if let Err(msg) = parse_json_body(body, headers, false, true, Some(&[])) {
+        return Some(v4_bad_request(method, &msg, path, request_id));
+    }
+    let location = router_home_location(routes, owner_id);
+    let binding = match read_coordination_binding(routes, owner_id, &location).await {
+        Ok(b) => b,
+        Err(BindingError::BadRequest(msg)) => {
+            return Some(v4_bad_request(method, &msg, path, request_id));
+        }
+        Err(BindingError::Storage(err)) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+    };
+    if binding.availability != "available" {
+        return None;
+    }
+    let wd_loc = watchdog_location(routes, owner_id);
+    let wd_binding = match read_coordination_binding(routes, owner_id, &wd_loc).await {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    if wd_binding.availability != "available" {
+        return None;
+    }
+    Some(handle_router_state(routes, &Method::GET, path, headers, principal, request_id).await)
+}
+
+async fn handle_router_office(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    // Check if owner has any coordination leads, open fault signals, or active worker jobs.
+    let mut leads_payload = Map::new();
+    leads_payload.insert(
+        "namespace".to_owned(),
+        Value::String(COORDINATION_BINDING_NAMESPACE.to_owned()),
+    );
+    leads_payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
+    leads_payload.insert("limit".to_owned(), json!(1));
+    match routes.query("record.list", leads_payload).await {
+        Ok(Value::Array(rows)) if rows.is_empty() => {}
+        Ok(Value::Object(obj))
+            if obj
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty) => {}
+        Ok(_) => return None,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    let mut sig_payload = Map::new();
+    sig_payload.insert(
+        "namespace".to_owned(),
+        Value::String("router.watchdog.signal.v1".to_owned()),
+    );
+    sig_payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
+    sig_payload.insert("limit".to_owned(), json!(1));
+    match routes.query("record.list", sig_payload).await {
+        Ok(Value::Array(rows)) if rows.is_empty() => {}
+        Ok(Value::Object(obj))
+            if obj
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty) => {}
+        Ok(_) => return None,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    if routes.has_execution_activity() {
+        return None;
+    }
+    let stream_id = random_hex(16).unwrap_or_else(|_| "0000000000000000".to_owned());
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "contract": "tofu.office-facts/v1",
+            "streamId": stream_id,
+            "seq": 0,
+            "facts": [],
+            "coverage": {
+                "busy": "complete",
+                "reports": "complete",
+                "decisions": "complete",
+                "documents": "complete",
+                "boards": "complete",
+                "alarms": "complete",
+            }
+        }),
+        request_id,
+    ))
 }
 
 #[cfg(test)]

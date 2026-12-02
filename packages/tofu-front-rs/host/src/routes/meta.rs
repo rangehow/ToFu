@@ -1,16 +1,23 @@
 //! Native Rust handlers for API v4 bootstrap & auth-mode metadata routes:
 //! - `GET` / `HEAD` `/api/v4/meta` (mirrors `routes/api_v4/bootstrap.py:api_meta`)
+//! - `GET` / `HEAD` `/api/v4/openapi.json`
+//! - `GET` / `HEAD` `/api/v4/boot` (mirrors `routes/api_v4/bootstrap.py:boot_status`)
+//! - `POST` `/api/v4/boot/retry` (mirrors `routes/api_v4/bootstrap.py:boot_retry`)
 //! - `GET` / `HEAD` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:get_auth_mode`)
+//! - `PUT` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:put_auth_mode`)
 //!
 //! Contract constants (`apiMajor`, `minDesktopBuild`, `minAndroidBuild`) are
 //! derived at compile time from `contracts/api_v4.yaml`; `schemaVersion` comes
 //! directly from `tofu_storage_client::contract().storage_schema_version`
 //! (`contracts/storage_operations_v1.json`). No hand-copied constants.
 
-use crate::auth::PERSONAL_USER_ID;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::{AuthMode, AuthModeState};
 use crate::routes::{
-    json_bytes_response, now_millis, v4_conditional_read_response, v4_envelope_json,
-    v4_storage_problem, NativeRoutes,
+    json_bytes_response, now_millis, now_seconds, parse_json_body, require_str,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_envelope_json,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -77,20 +84,48 @@ fn parse_api_v4_contract() -> ApiV4MetaContract {
     }
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    (*method == Method::PUT && path == "/api/v4/auth/mode")
+        || (*method == Method::POST && path == "/api/v4/boot/retry")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
-    match path {
-        "/api/v4/meta" => Some(handle_meta(routes, method, request_id)),
-        "/api/v4/openapi.json" => Some(handle_openapi(method)),
-        "/api/v4/auth/mode" => Some(handle_auth_mode(routes, method, headers, request_id).await),
+    match (method, path) {
+        (&Method::GET | &Method::HEAD, "/api/v4/meta") => {
+            Some(handle_meta(routes, method, request_id))
+        }
+        (&Method::GET | &Method::HEAD, "/api/v4/openapi.json") => Some(handle_openapi(method)),
+        (&Method::GET | &Method::HEAD, "/api/v4/boot") => Some(json_bytes_response(
+            method,
+            StatusCode::OK,
+            br#"{"ok":true,"phases":[],"status":"ready"}"#.to_vec(),
+            Some("no-store"),
+            &[],
+        )),
+        (&Method::POST, "/api/v4/boot/retry") => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "result": "ready",
+                "status": "ready",
+            }),
+            request_id,
+        )),
+        (&Method::GET | &Method::HEAD, "/api/v4/auth/mode") => {
+            Some(handle_auth_mode(routes, method, headers, request_id).await)
+        }
+        (&Method::PUT, "/api/v4/auth/mode") => Some(
+            handle_put_auth_mode(routes, method, path, headers, body, principal, request_id).await,
+        ),
         _ => None,
     }
 }
@@ -128,13 +163,53 @@ fn handle_meta(routes: &NativeRoutes, method: &Method, request_id: &str) -> Resp
     json_bytes_response(method, StatusCode::OK, body, Some("no-store"), &[])
 }
 
-async fn handle_auth_mode(
+fn read_auth_mode_file_at(path: &std::path::Path) -> Option<AuthModeState> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    let obj = document.as_object()?;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(AuthMode::parse)?;
+    let since = match obj.get("since") {
+        Some(Value::Number(num)) => num.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let since = if since.is_finite() { since } else { 0.0 };
+    let set_by: String = match obj.get("set_by") {
+        Some(Value::String(text)) => text.chars().take(80).collect(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string().chars().take(80).collect(),
+    };
+    Some(AuthModeState {
+        mode,
+        since,
+        set_by,
+        source: "file",
+    })
+}
+
+fn resolved_auth_mode_state(routes: &NativeRoutes) -> AuthModeState {
+    let provider_state = routes.auth_mode_state();
+    if provider_state.source == "env" {
+        return provider_state;
+    }
+    if routes.has_data_dir_override() {
+        if let Some(file_state) = read_auth_mode_file_at(&routes.config_dir().join("auth.json")) {
+            return file_state;
+        }
+    }
+    provider_state
+}
+
+#[allow(clippy::result_large_err)]
+async fn build_auth_mode_payload(
     routes: &NativeRoutes,
     method: &Method,
-    headers: &HeaderMap,
+    state: &AuthModeState,
     request_id: &str,
-) -> Response<BoxBody> {
-    let state = routes.auth_mode_state();
+) -> Result<Value, Response<BoxBody>> {
     let mut query_payload = Map::new();
     query_payload.insert("owner_user_id".to_owned(), Value::from(PERSONAL_USER_ID));
     query_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
@@ -145,17 +220,20 @@ async fn handle_auth_mode(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         Err(error) => {
-            return v4_storage_problem(method, &error, "/api/v4/auth/mode", request_id, false);
+            return Err(v4_storage_problem(
+                method,
+                &error,
+                "/api/v4/auth/mode",
+                request_id,
+                false,
+            ));
         }
     };
 
-    // Match Quart `jsonify` (`sort_keys=True`) + `translate_v4_envelope`:
-    // `serde_json::Map` preserves exact UTF-8/ASCII sorted key order, and
-    // `serde_json::Number::from_f64` emits `0.0` like Python `float`.
     let since_value = serde_json::Number::from_f64(state.since)
         .map(Value::Number)
         .unwrap_or_else(|| json!(0.0));
-    let data = json!({
+    Ok(json!({
         "descriptions": {
             "multi-user": DESC_MULTI_USER,
             "open": DESC_OPEN,
@@ -168,8 +246,107 @@ async fn handle_auth_mode(
         "set_by": state.set_by,
         "since": since_value,
         "source": state.source,
+    }))
+}
+
+async fn handle_auth_mode(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let state = resolved_auth_mode_state(routes);
+    match build_auth_mode_payload(routes, method, &state, request_id).await {
+        Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),
+        Err(resp) => resp,
+    }
+}
+
+async fn handle_put_auth_mode(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !ctx.has_scope("admin") {
+        return v4_forbidden(method, "Missing required scope: admin", path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["mode"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_mode = match require_str(&parsed, "mode", Some(20)) {
+        Ok(s) => s,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let new_mode = raw_mode.trim().to_ascii_lowercase();
+    let parsed_mode = match new_mode.as_str() {
+        "open" => AuthMode::Open,
+        "private" => AuthMode::Private,
+        "multi-user" => AuthMode::MultiUser,
+        _ => {
+            return v4_bad_request(
+                method,
+                &format!("Unknown mode: '{new_mode}'. Valid: ['multi-user', 'open', 'private']"),
+                path,
+                request_id,
+            );
+        }
+    };
+    if routes.auth_mode_state().source == "env" {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "env_locked",
+            "TOFU_AUTH_MODE environment variable is set; remove it before changing the mode at runtime.",
+            path,
+            request_id,
+        );
+    }
+    let set_by: String = if !ctx.name.is_empty() {
+        ctx.name.chars().take(80).collect()
+    } else {
+        ctx.key_id.chars().take(80).collect()
+    };
+    let since = now_seconds();
+    let auth_path = routes.config_dir().join("auth.json");
+    let doc = json!({
+        "version": 1,
+        "mode": parsed_mode.as_str(),
+        "since": since,
+        "set_by": set_by,
     });
-    v4_conditional_read_response(method, headers, &data, request_id)
+    let write_res = tokio::task::spawn_blocking(move || {
+        update_json_file_atomic(&auth_path, json!({}), false, |_| -> Result<_, ()> {
+            Ok((Some(doc), ()))
+        })
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+            return v4_internal_error(method, &msg, path, request_id);
+        }
+        Ok(Err(JsonFileError::Mutator(()))) | Err(_) => {
+            return v4_internal_error(method, "Failed to save auth mode", path, request_id);
+        }
+    }
+    let new_state = AuthModeState {
+        mode: parsed_mode,
+        since,
+        set_by,
+        source: "file",
+    };
+    match build_auth_mode_payload(routes, method, &new_state, request_id).await {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(resp) => resp,
+    }
 }
 
 #[cfg(test)]

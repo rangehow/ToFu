@@ -309,7 +309,12 @@ fn inflate_raw_internal(data: &[u8], max_output: usize) -> Result<(Vec<u8>, usiz
     Ok((out, consumed))
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(crate) fn inflate_raw(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    let (out, _consumed) = inflate_raw_internal(data, max_output)?;
+    Ok(out)
+}
+
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in bytes {
         crc ^= u32::from(b);

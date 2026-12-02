@@ -1,0 +1,515 @@
+//! Native Rust handlers for OAuth status, device-login, Antigravity, reset-offer,
+//! and subscription account commands (mirrors `routes/api_v1/oauth.py` +
+//! `routes/api_v1/oauth_accounts.py`):
+//! - `GET` / `HEAD` `/api/v4/oauth/status`
+//! - `GET` / `HEAD` `/api/v4/oauth/device-login`
+//! - `POST` `/api/v4/oauth/device-login`
+//! - `POST` `/api/v4/oauth/reset-offer/consume`
+//! - `POST` `/api/v4/oauth/antigravity`
+//! - `POST` `/api/v4/oauth/antigravity/verify`
+//! - `POST` `/api/v4/oauth/antigravity/logout`
+//! - `POST` `/api/v4/oauth/antigravity/login`
+//! - `POST` `/api/v4/oauth/antigravity/install`
+//! - `POST` `/api/v4/oauth/accounts/commands`
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_unauthorized, NativeRoutes,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+
+const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
+const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
+const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
+
+enum OAuthExtRoute {
+    Status,
+    DeviceLoginGet,
+    DeviceLoginPost,
+    ResetOfferConsume,
+    AntigravityPrompt,
+    AntigravityVerify,
+    AntigravityLogout,
+    AntigravityLogin,
+    AntigravityInstall,
+    AccountsCommands,
+}
+
+fn match_route(method: &Method, path: &str) -> Option<OAuthExtRoute> {
+    match (method, path) {
+        (&Method::GET | &Method::HEAD, "/api/v4/oauth/status") => Some(OAuthExtRoute::Status),
+        (&Method::GET | &Method::HEAD, "/api/v4/oauth/device-login") => {
+            Some(OAuthExtRoute::DeviceLoginGet)
+        }
+        (&Method::POST, "/api/v4/oauth/device-login") => Some(OAuthExtRoute::DeviceLoginPost),
+        (&Method::POST, "/api/v4/oauth/reset-offer/consume") => {
+            Some(OAuthExtRoute::ResetOfferConsume)
+        }
+        (&Method::POST, "/api/v4/oauth/antigravity") => Some(OAuthExtRoute::AntigravityPrompt),
+        (&Method::POST, "/api/v4/oauth/antigravity/verify") => {
+            Some(OAuthExtRoute::AntigravityVerify)
+        }
+        (&Method::POST, "/api/v4/oauth/antigravity/logout") => {
+            Some(OAuthExtRoute::AntigravityLogout)
+        }
+        (&Method::POST, "/api/v4/oauth/antigravity/login") => Some(OAuthExtRoute::AntigravityLogin),
+        (&Method::POST, "/api/v4/oauth/antigravity/install") => {
+            Some(OAuthExtRoute::AntigravityInstall)
+        }
+        (&Method::POST, "/api/v4/oauth/accounts/commands") => Some(OAuthExtRoute::AccountsCommands),
+        _ => None,
+    }
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
+}
+
+fn is_human_ui_provenance(principal: &AuthContext, headers: &HeaderMap) -> bool {
+    // Mirrors `routes/api_v1/auth.py:human_ui_provenance`:
+    // Must be UI session cookie or open-mode UI (never an API key/bearer header)
+    // and carry same-origin browser evidence (Sec-Fetch-Site: same-origin or Origin).
+    let ui_cred = principal.via_open_mode || principal.key_id == "session";
+    if !ui_cred {
+        return false;
+    }
+    if headers.contains_key("authorization") {
+        return false;
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        return sfs.eq_ignore_ascii_case("same-origin");
+    }
+    headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_hex_32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_account_id(s: &str) -> bool {
+    s.strip_prefix("oa_").is_some_and(is_hex_32)
+}
+
+async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    match routes.query("oauth_token.list", payload).await {
+        Ok(Value::Array(arr)) => Some(!arr.is_empty()),
+        Ok(Value::Object(obj)) => {
+            let empty = obj
+                .get("items")
+                .or_else(|| obj.get("tokens"))
+                .and_then(Value::as_array)
+                .map_or(obj.is_empty(), Vec::is_empty);
+            Some(!empty)
+        }
+        Ok(Value::Null) => Some(false),
+        Ok(_) => Some(true),
+        Err(_) => {
+            // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
+            let p = routes.data_dir().join("oauth_tokens.json");
+            if !p.is_file() {
+                return Some(false);
+            }
+            let empty = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.as_object().map(Map::is_empty))
+                .unwrap_or(false);
+            Some(!empty)
+        }
+    }
+}
+
+fn unauthenticated_provider_status(provider: &str) -> Value {
+    let provider_id = match provider {
+        "claude" => "oauth_claude",
+        "codex" => "oauth_codex",
+        "kimi" => "oauth_kimi",
+        _ => provider,
+    };
+    let mut obj = Map::new();
+    obj.insert("provider".to_owned(), Value::String(provider.to_owned()));
+    obj.insert(
+        "provider_id".to_owned(),
+        Value::String(provider_id.to_owned()),
+    );
+    obj.insert("authenticated".to_owned(), Value::Bool(false));
+    obj.insert("logged_in".to_owned(), Value::Bool(false));
+    obj.insert("provider_ready".to_owned(), Value::Bool(false));
+    obj.insert("status".to_owned(), Value::String("idle".to_owned()));
+    obj.insert("access_token_expired".to_owned(), Value::Bool(false));
+    obj.insert("refresh_invalidated".to_owned(), Value::Bool(false));
+    obj.insert("auth_issue".to_owned(), Value::Null);
+    obj.insert("auth_url".to_owned(), Value::Null);
+    obj.insert("credential_source".to_owned(), Value::Null);
+    obj.insert("email".to_owned(), Value::Null);
+    obj.insert("error".to_owned(), Value::Null);
+    obj.insert("exchange".to_owned(), Value::Null);
+    obj.insert("expire".to_owned(), Value::Null);
+    obj.insert("expires_at".to_owned(), Value::Null);
+    obj.insert("account".to_owned(), Value::Null);
+    obj.insert("device".to_owned(), Value::Null);
+    obj.insert(
+        "redirect_mode".to_owned(),
+        Value::String("relay".to_owned()),
+    );
+    obj.insert(
+        "shared_login_reuse_supported".to_owned(),
+        Value::Bool(false),
+    );
+    obj.insert("model_count".to_owned(), json!(0));
+    obj.insert("model_ids".to_owned(), json!([]));
+    obj.insert("catalog_error".to_owned(), Value::Null);
+    obj.insert("catalog_etag".to_owned(), Value::Null);
+    obj.insert("catalog_model_count".to_owned(), json!(0));
+    obj.insert("catalog_visible_model_count".to_owned(), json!(0));
+    obj.insert("catalog_source".to_owned(), Value::Null);
+    obj.insert("catalog_stale".to_owned(), Value::Bool(false));
+    obj.insert("catalog_updated_at".to_owned(), Value::Null);
+    if provider == "codex" {
+        obj.insert("reset_offer".to_owned(), Value::Null);
+    }
+    if matches!(provider, "claude" | "codex") {
+        obj.insert(
+            "egress".to_owned(),
+            json!({
+                "mode": "direct",
+                "reachable": null,
+                "blocked": false,
+                "reason": "",
+            }),
+        );
+    }
+    Value::Object(obj)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let route = match_route(method, path)?;
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let auth_ctx = principal?;
+
+    match route {
+        OAuthExtRoute::Status => {
+            let provider = query_param(query, "provider").unwrap_or_default();
+            if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
+                return Some(v4_bad_request(method, "Invalid provider", path, request_id));
+            }
+            if has_any_oauth_token(routes, owner).await != Some(false) {
+                return None;
+            }
+            let data = if !provider.is_empty() {
+                unauthenticated_provider_status(&provider)
+            } else {
+                let mut all = Map::new();
+                for p in OAUTH_PROVIDERS {
+                    all.insert(p.to_owned(), unauthenticated_provider_status(p));
+                }
+                Value::Object(all)
+            };
+            Some(v4_conditional_read_response(
+                method, headers, &data, request_id,
+            ))
+        }
+        OAuthExtRoute::DeviceLoginGet => {
+            let mut provider_vals = Vec::new();
+            if let Some(q) = query.filter(|s| !s.is_empty()) {
+                for pair in q.split('&') {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    if k != "provider" {
+                        return Some(v4_bad_request(
+                            method,
+                            "Unexpected or duplicate OAuth query parameter",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    provider_vals.push(v);
+                }
+            }
+            if provider_vals.len() > 1 {
+                return Some(v4_bad_request(
+                    method,
+                    "Unexpected or duplicate OAuth query parameter",
+                    path,
+                    request_id,
+                ));
+            }
+            let provider = provider_vals.first().copied().unwrap_or("");
+            if !matches!(provider, "codex" | "kimi") {
+                return Some(v4_bad_request(
+                    method,
+                    "Device login is only available for provider=codex or kimi",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+        OAuthExtRoute::DeviceLoginPost => {
+            if query.is_some_and(|q| !q.is_empty()) {
+                return Some(v4_bad_request(
+                    method,
+                    "Send OAuth POST parameters in the JSON body",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, true, true, Some(&["provider"])) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let provider = parsed
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !matches!(provider, "codex" | "kimi") {
+                return Some(v4_bad_request(
+                    method,
+                    "Device login is only available for provider=codex or kimi",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+        OAuthExtRoute::ResetOfferConsume => {
+            if let Err(msg) = parse_json_body(body, headers, false, false, None) {
+                return Some(v4_bad_request(method, &msg, path, request_id));
+            }
+            if has_any_oauth_token(routes, owner).await == Some(false) {
+                let bytes = serde_json::to_vec(&json!({
+                    "ok": false,
+                    "error": "not_authenticated",
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+                return Some(json_bytes_response(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    bytes,
+                    Some("no-store"),
+                    &[],
+                ));
+            }
+            None
+        }
+        OAuthExtRoute::AntigravityPrompt => {
+            if !auth_ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            if !is_human_ui_provenance(auth_ctx, headers) {
+                return Some(v4_forbidden(
+                    method,
+                    "Send Antigravity prompts from the signed-in Tofu browser.",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, true, false, Some(&["prompt"])) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let prompt = parsed.get("prompt").and_then(Value::as_str).unwrap_or("");
+            if prompt.trim().is_empty() || prompt.chars().count() > ANTIGRAVITY_PROMPT_MAX_CHARS {
+                return Some(v4_bad_request(
+                    method,
+                    "prompt is required",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+        OAuthExtRoute::AntigravityVerify
+        | OAuthExtRoute::AntigravityLogout
+        | OAuthExtRoute::AntigravityLogin
+        | OAuthExtRoute::AntigravityInstall => {
+            if !auth_ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            let deny_msg = match route {
+                OAuthExtRoute::AntigravityVerify => {
+                    "Verify Antigravity from the signed-in Tofu browser."
+                }
+                OAuthExtRoute::AntigravityLogout => {
+                    "Sign out of Antigravity from the signed-in Tofu browser."
+                }
+                OAuthExtRoute::AntigravityLogin => {
+                    "Start Antigravity sign-in from the signed-in Tofu browser."
+                }
+                OAuthExtRoute::AntigravityInstall => {
+                    "Install the Antigravity CLI from the signed-in Tofu browser."
+                }
+                _ => unreachable!(),
+            };
+            if !is_human_ui_provenance(auth_ctx, headers) {
+                return Some(v4_forbidden(method, deny_msg, path, request_id));
+            }
+            if !matches!(route, OAuthExtRoute::AntigravityLogin) && !body.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "This operation takes no request body.",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+        OAuthExtRoute::AccountsCommands => {
+            if !auth_ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            if query.is_some_and(|q| !q.is_empty()) {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid subscription account command",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, true, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let action = parsed.get("action").and_then(Value::as_str).unwrap_or("");
+            let (required, optional): (&[&str], &[&str]) = match action {
+                "add" => (
+                    &["method", "expected_revision"],
+                    &["api_key", "alias", "base_url"],
+                ),
+                "reauth" => (
+                    &["method", "account_id", "expected_revision"],
+                    &["api_key", "alias", "base_url"],
+                ),
+                "rename" => (&["account_id", "alias", "expected_revision"], &[]),
+                "default" | "remove" | "admit_supply" => {
+                    (&["account_id", "expected_revision"], &[])
+                }
+                "select_tier" => (&["tier", "expected_revision"], &[]),
+                "clear_tier" => (&["expected_revision"], &[]),
+                "complete" => (&["flow_id", "code", "state"], &[]),
+                "poll" => (&["flow_id"], &[]),
+                _ => {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid subscription account command",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let mut allowed: HashSet<&str> = HashSet::from(["action", "provider"]);
+            allowed.extend(required.iter().copied());
+            allowed.extend(optional.iter().copied());
+            if !required.iter().all(|k| parsed.contains_key(*k))
+                || !parsed.keys().all(|k| allowed.contains(k.as_str()))
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid subscription account command",
+                    path,
+                    request_id,
+                ));
+            }
+            let provider = parsed.get("provider").and_then(Value::as_str).unwrap_or("");
+            if !SUBSCRIPTION_PROVIDERS.contains(&provider) {
+                return Some(v4_bad_request(
+                    method,
+                    "Unknown subscription",
+                    path,
+                    request_id,
+                ));
+            }
+            if matches!(action, "complete" | "poll") {
+                if !OAUTH_PROVIDERS.contains(&provider) {
+                    return Some(v4_bad_request(
+                        method,
+                        "Only OAuth subscriptions use authorization flows",
+                        path,
+                        request_id,
+                    ));
+                }
+                let fid = parsed.get("flow_id").and_then(Value::as_str).unwrap_or("");
+                if !is_hex_32(fid) {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid subscription identifier",
+                        path,
+                        request_id,
+                    ));
+                }
+                return None;
+            }
+            if parsed
+                .get("expected_revision")
+                .and_then(is_strict_int)
+                .is_none_or(|v| v < 0)
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "Expected a nonnegative JSON integer",
+                    path,
+                    request_id,
+                ));
+            }
+            if required.contains(&"account_id") {
+                let aid = parsed
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !is_valid_account_id(aid) {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid subscription identifier",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            if action == "admit_supply" && provider != "codex" {
+                return Some(v4_bad_request(
+                    method,
+                    "Initial supply admission is Codex-only",
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
+    }
+}

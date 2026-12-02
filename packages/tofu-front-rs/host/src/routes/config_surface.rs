@@ -1,5 +1,10 @@
 //! Native Rust handlers for config-backed and control-surface API v4 routes:
 //! - `GET` / `HEAD` `/api/v4/private-hosts` (`data/config/private_hosts.json`)
+//! - `POST` `/api/v4/private-hosts` (upsert)
+//! - `POST` `/api/v4/private-hosts/{host}/toggle` (enable/disable)
+//! - `DELETE` `/api/v4/private-hosts/{host}` (remove)
+//! - `GET` / `HEAD` `/api/v4/features` (`data/config/features.json` + env defaults)
+//! - `POST` `/api/v4/features` (admin: merge into `features.json` + toggle Daily Optimizer)
 //! - `POST` `/api/v4/database/preferences` (`data/config/database_panel.json`, admin + personal)
 //! - `GET` / `HEAD` `/api/v4/database/migration` (personal + admin; disk checkpoint or idle `null`)
 //! - `POST` `/api/v4/database/migration/cancel` (personal + admin; idle `409 no_migration`, live/checkpoint falls through)
@@ -9,17 +14,15 @@
 //! - `POST` `/api/v4/update/lifecycle-approvals/{approval_id}/decide` (admin + human-UI provenance)
 //! - `GET` / `HEAD` `/api/v4/audio/capabilities` (`model_routing.get` empty/no-offering fast-path;
 //!   populated model-routing offerings fall through cleanly to Python's `RouteCandidateCompiler`)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST`/`DELETE /api/v4/private-hosts*` (load-once Python `_cache` + `sync_search_config_if_loaded`)
-//! - `PUT /api/v4/auth/mode` (Python `lib.auth_mode._cached` has no mtime invalidation).
 
 use crate::auth::AuthContext;
+use crate::routes::capabilities::read_features_flags;
 use crate::routes::{
-    now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    local_iso_now, now_seconds, parse_json_body, percent_decode_segment, query_param, random_hex,
+    require_owner_id, tenant_id_str, update_json_file_atomic, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,6 +40,11 @@ const MIGRATION_SOURCE_COPY_NAME: &str = "tofudb-migration-source.sqlite3";
 
 enum ConfigSurfaceRoute {
     PrivateHostsList,
+    PrivateHostsUpsert,
+    PrivateHostToggle(String),
+    PrivateHostDelete(String),
+    FeaturesGet,
+    FeaturesPost,
     DatabasePreferencesPost,
     DatabaseMigrationGet,
     DatabaseMigrationCancelPost,
@@ -52,6 +60,9 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
         (&Method::GET | &Method::HEAD, "/api/v4/private-hosts") => {
             Some(ConfigSurfaceRoute::PrivateHostsList)
         }
+        (&Method::POST, "/api/v4/private-hosts") => Some(ConfigSurfaceRoute::PrivateHostsUpsert),
+        (&Method::GET | &Method::HEAD, "/api/v4/features") => Some(ConfigSurfaceRoute::FeaturesGet),
+        (&Method::POST, "/api/v4/features") => Some(ConfigSurfaceRoute::FeaturesPost),
         (&Method::POST, "/api/v4/database/preferences") => {
             Some(ConfigSurfaceRoute::DatabasePreferencesPost)
         }
@@ -71,6 +82,19 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
             Some(ConfigSurfaceRoute::AudioCapabilities)
         }
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/v4/private-hosts/") {
+                if *method == Method::POST {
+                    if let Some(raw_host) = rest.strip_suffix("/toggle") {
+                        if !raw_host.is_empty() && !raw_host.contains('/') {
+                            let host = percent_decode_segment(raw_host)?;
+                            return Some(ConfigSurfaceRoute::PrivateHostToggle(host));
+                        }
+                    }
+                } else if *method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
+                    let host = percent_decode_segment(rest)?;
+                    return Some(ConfigSurfaceRoute::PrivateHostDelete(host));
+                }
+            }
             if let Some(rest) = path.strip_prefix("/api/v4/update/lifecycle-approvals/") {
                 if *method == Method::POST {
                     if let Some(raw_id) = rest.strip_suffix("/decide") {
@@ -93,29 +117,36 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && (path == "/api/v4/database/preferences"
-            || path == "/api/v4/database/migration/cancel"
-            || matches!(
-                match_route(method, path),
-                Some(ConfigSurfaceRoute::LifecycleApprovalDecide(_))
-            ))
+    matches!(
+        match_route(method, path),
+        Some(
+            ConfigSurfaceRoute::PrivateHostsUpsert
+                | ConfigSurfaceRoute::PrivateHostToggle(_)
+                | ConfigSurfaceRoute::PrivateHostDelete(_)
+                | ConfigSurfaceRoute::FeaturesPost
+                | ConfigSurfaceRoute::DatabasePreferencesPost
+                | ConfigSurfaceRoute::DatabaseMigrationCancelPost
+                | ConfigSurfaceRoute::LifecycleApprovalDecide(_)
+        )
+    )
 }
 
-/// Mirror `lib/private_hosts.py:normalize_host` (returns `None` on unusable entry).
-fn normalize_private_host(value: &str) -> Option<String> {
+/// Mirror `lib/private_hosts.py:normalize_host` with exact error strings.
+fn normalize_private_host_checked(value: &str) -> Result<String, String> {
     let mut raw = value.trim().to_owned();
     if raw.is_empty() {
-        return None;
+        return Err("host is required".to_owned());
     }
     if raw.contains("://") {
-        let parsed = url::Url::parse(&raw).ok()?;
-        let host = parsed.host_str()?;
-        raw = if let Some(port) = parsed.port() {
-            format!("{host}:{port}")
-        } else {
-            host.to_owned()
-        };
+        let parsed = url::Url::parse(&raw).ok();
+        raw = parsed
+            .and_then(|u| {
+                u.host_str().map(|host| match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                })
+            })
+            .unwrap_or_default();
     }
     raw = raw.split('/').next().unwrap_or("").to_owned();
     if let Some((_, after_at)) = raw.rsplit_once('@') {
@@ -129,15 +160,56 @@ fn normalize_private_host(value: &str) -> Option<String> {
     }
     raw = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if raw.is_empty() {
-        return None;
+        return Err("host is required".to_owned());
     }
     if raw.parse::<IpAddr>().is_ok() {
-        return None;
+        return Err(
+            "bare IP addresses are not accepted — allowlist the HOSTNAME instead. Internal load balancers rotate their address between lookups, so an IP entry silently stops matching."
+                .to_owned(),
+        );
     }
     if !raw.contains('.') && raw != "localhost" {
-        return None;
+        return Err(format!(
+            "'{raw}' is not a qualified hostname (expected e.g. host.example.com)"
+        ));
     }
-    Some(raw)
+    Ok(raw)
+}
+
+/// Mirror `lib/private_hosts.py:normalize_host` (returns `None` on unusable entry).
+fn normalize_private_host(value: &str) -> Option<String> {
+    normalize_private_host_checked(value).ok()
+}
+
+fn load_normalized_private_host_rows(doc: &Value) -> Vec<Value> {
+    let Some(Value::Array(raw_hosts)) = doc.as_object().and_then(|m| m.get("hosts")) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for item in raw_hosts {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_host) = obj.get("host").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(host) = normalize_private_host(raw_host) else {
+            continue;
+        };
+        let label = match obj.get("label").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.chars().take(80).collect::<String>(),
+            _ => host.clone(),
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let updated_at = obj.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
+        rows.push(json!({
+            "host": host,
+            "label": label,
+            "enabled": enabled,
+            "updated_at": updated_at,
+        }));
+    }
+    rows
 }
 
 fn deployment_mode() -> String {
@@ -684,6 +756,362 @@ pub(crate) async fn handle(
                 &json!({"hosts": hosts}),
                 request_id,
             ))
+        }
+        ConfigSurfaceRoute::PrivateHostsUpsert => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["enabled", "host", "label"]),
+            ) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let raw_host = match parsed.get("host") {
+                Some(Value::String(s)) => s.trim().to_owned(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string().trim().to_owned(),
+            };
+            if raw_host.is_empty() {
+                return Some(v4_bad_request(method, "host is required", path, request_id));
+            }
+            let normalized = match normalize_private_host_checked(&raw_host) {
+                Ok(h) => h,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let label_opt: Option<String> = match parsed.get("label") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.trim().chars().take(80).collect()),
+                Some(other) => Some(other.to_string().trim().chars().take(80).collect()),
+            };
+            let enabled_opt: Option<bool> = match parsed.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(json_truthy(Some(v))),
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let now = now_seconds();
+            let saved = tokio::task::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, Value), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let pos = rows.iter().position(|r| {
+                            r.get("host").and_then(Value::as_str) == Some(normalized.as_str())
+                        });
+                        let mut row = match pos {
+                            Some(idx) => rows[idx].as_object().cloned().unwrap_or_default(),
+                            None => {
+                                let mut m = Map::new();
+                                m.insert("host".to_owned(), Value::String(normalized.clone()));
+                                m.insert("label".to_owned(), Value::String(normalized.clone()));
+                                m.insert("enabled".to_owned(), Value::Bool(true));
+                                m.insert("updated_at".to_owned(), Value::from(0.0));
+                                m
+                            }
+                        };
+                        if let Some(ref lbl) = label_opt {
+                            let final_lbl = if lbl.is_empty() {
+                                normalized.clone()
+                            } else {
+                                lbl.clone()
+                            };
+                            row.insert("label".to_owned(), Value::String(final_lbl));
+                        }
+                        if let Some(en) = enabled_opt {
+                            row.insert("enabled".to_owned(), Value::Bool(en));
+                        }
+                        row.insert("updated_at".to_owned(), Value::from(now));
+                        let row_val = Value::Object(row);
+                        if let Some(idx) = pos {
+                            rows[idx] = row_val.clone();
+                        } else {
+                            rows.push(row_val.clone());
+                        }
+                        let next = json!({"version": 1, "hosts": rows});
+                        Ok((Some(next), row_val))
+                    },
+                )
+            })
+            .await;
+            match saved {
+                Ok(Ok(row)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": row}),
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to save private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::PrivateHostToggle(raw_host) => {
+            let parsed = match parse_json_body(body, headers, false, false, Some(&["enabled"])) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let enabled = match parsed.get("enabled") {
+                None => true,
+                Some(v) => json_truthy(Some(v)),
+            };
+            let Some(normalized) = normalize_private_host(&raw_host) else {
+                return Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                ));
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let now = now_seconds();
+            let toggled = tokio::task::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, bool), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let mut found = false;
+                        for item in &mut rows {
+                            if let Some(obj) = item.as_object_mut() {
+                                if obj.get("host").and_then(Value::as_str)
+                                    == Some(normalized.as_str())
+                                {
+                                    obj.insert("enabled".to_owned(), Value::Bool(enabled));
+                                    obj.insert("updated_at".to_owned(), Value::from(now));
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if found {
+                            Ok((Some(json!({"version": 1, "hosts": rows})), true))
+                        } else {
+                            Ok((None, false))
+                        }
+                    },
+                )
+            })
+            .await;
+            match toggled {
+                Ok(Ok(true)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": raw_host, "enabled": enabled}),
+                    request_id,
+                )),
+                Ok(Ok(false)) => Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to update private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::PrivateHostDelete(raw_host) => {
+            let Some(normalized) = normalize_private_host(&raw_host) else {
+                return Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                ));
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let deleted = tokio::task::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, bool), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let before = rows.len();
+                        rows.retain(|item| {
+                            item.get("host").and_then(Value::as_str) != Some(normalized.as_str())
+                        });
+                        if rows.len() < before {
+                            Ok((Some(json!({"version": 1, "hosts": rows})), true))
+                        } else {
+                            Ok((None, false))
+                        }
+                    },
+                )
+            })
+            .await;
+            match deleted {
+                Ok(Ok(true)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": raw_host}),
+                    request_id,
+                )),
+                Ok(Ok(false)) => Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to delete private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::FeaturesGet => {
+            let flags = read_features_flags(routes);
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &Value::Object(flags),
+                request_id,
+            ))
+        }
+        ConfigSurfaceRoute::FeaturesPost => {
+            if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+                return Some(v4_forbidden(
+                    method,
+                    "Admin scope required",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            const MANAGED_KEYS: [&str; 4] = [
+                "pptx_translate_enabled",
+                "cache_extended_ttl",
+                "debug_mode",
+                "optimizer_enabled",
+            ];
+            let updates: Vec<(&'static str, bool)> = MANAGED_KEYS
+                .iter()
+                .filter_map(|&k| parsed.get(k).map(|v| (k, json_truthy(Some(v)))))
+                .collect();
+            let file_path = routes.config_dir().join("features.json");
+            let saved = tokio::task::spawn_blocking(move || {
+                type FeatureUpdate = (Option<Value>, (Map<String, Value>, Vec<String>));
+                update_json_file_atomic(
+                    &file_path,
+                    json!({}),
+                    true,
+                    move |current| -> Result<FeatureUpdate, ()> {
+                        let mut doc = match current {
+                            Value::Null => Map::new(),
+                            Value::Object(m) => m,
+                            _ => return Err(()),
+                        };
+                        let mut changed = Vec::new();
+                        for (k, new_val) in &updates {
+                            let old_val = doc.get(*k).cloned();
+                            let new_v = Value::Bool(*new_val);
+                            doc.insert((*k).to_owned(), new_v.clone());
+                            if old_val.as_ref() != Some(&new_v) {
+                                changed.push((*k).to_owned());
+                            }
+                        }
+                        let out_doc = doc.clone();
+                        let write_doc = if changed.is_empty() {
+                            None
+                        } else {
+                            Some(Value::Object(doc))
+                        };
+                        Ok((write_doc, (out_doc, changed)))
+                    },
+                )
+            })
+            .await;
+
+            match saved {
+                Ok(Ok((saved_doc, changed))) => {
+                    if changed.iter().any(|k| k == "optimizer_enabled") {
+                        let new_enabled = saved_doc
+                            .get("optimizer_enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let mut list_payload = Map::new();
+                        list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                        list_payload.insert("limit".to_owned(), Value::from(0));
+                        list_payload.insert("enabled_only".to_owned(), Value::Bool(false));
+                        if let Ok(Value::Array(rows)) =
+                            routes.query("scheduler.task.list", list_payload).await
+                        {
+                            for row in rows {
+                                let Some(obj) = row.as_object() else {
+                                    continue;
+                                };
+                                if obj.get("task_type").and_then(Value::as_str) == Some("optimizer")
+                                    && obj.get("name").and_then(Value::as_str)
+                                        == Some("Daily Optimizer")
+                                {
+                                    if let Some(tid) = obj.get("id").and_then(Value::as_str) {
+                                        let suffix =
+                                            random_hex(12).unwrap_or_else(|_| "0".to_owned());
+                                        let mut upd = Map::new();
+                                        upd.insert(
+                                            "task_id".to_owned(),
+                                            Value::String(tid.to_owned()),
+                                        );
+                                        upd.insert("user_id".to_owned(), Value::from(owner_id));
+                                        upd.insert("enabled".to_owned(), Value::Bool(new_enabled));
+                                        upd.insert(
+                                            "updated_at".to_owned(),
+                                            Value::String(local_iso_now()),
+                                        );
+                                        let _ = routes
+                                            .command(
+                                                "scheduler.task.update",
+                                                upd,
+                                                Some(format!("features.optimizer:{tid}:{suffix}")),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "saved": Value::Object(saved_doc),
+                            "needs_restart": false,
+                            "changed": changed,
+                        }),
+                        request_id,
+                    ))
+                }
+                _ => Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                )),
+            }
         }
         ConfigSurfaceRoute::DatabasePreferencesPost => {
             if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {

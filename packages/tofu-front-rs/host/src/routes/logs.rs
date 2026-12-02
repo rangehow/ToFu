@@ -10,20 +10,20 @@
 //! - `GET` / `HEAD` `/api/v4/logs/diagnostics` (admin, storage-independent
 //!   `incident.jsonl` + inventory + maintenance + byte-budgeted report; legacy
 //!   `error.log` text fallback falls through to Python)
+//! - `POST` `/api/v4/messages/cost` (pure single cost engine via `pricing::compute_cost`)
+//! - `POST` `/api/v4/messages/cost/batch` (batch cost calculation up to 5,000 items)
+//! - `POST` `/api/v4/logs/compress` (validates empty text natively; non-empty falls through to LLM)
 //! - `POST` `/api/v4/messages/extract-file-changes` (pure stateless projection)
 //! - `POST` `/api/v4/messages/extract-file-changes/batch` (pure batch projection)
 //! - `POST` `/api/v4/text/detect-language` (Tier-0 script fast-path + heuristic;
 //!   falls through cleanly when ambiguous text requests fastText Tier-1)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/logs/client` (feeds Python's `FingerprintHandler` & `QueueListener`)
-//! - `POST /api/v4/messages/cost[/batch]` (reads live in-process pricing tables)
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    civil_from_unix_secs, now_millis, parse_json_body, query_param, require_owner_id,
-    unix_secs_from_civil, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_unauthorized, CivilDateTime, NativeRoutes,
+    civil_from_unix_secs, now_millis, optional_str, parse_json_body, pricing, query_param,
+    require_owner_id, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_unauthorized, CivilDateTime,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -50,8 +50,11 @@ enum LogsRoute {
     Aggregates,
     Digest,
     Clean,
+    Compress,
     ClientRelay,
     Diagnostics,
+    MessageCost,
+    MessageCostBatch,
     ExtractFileChanges,
     ExtractFileChangesBatch,
     DetectLanguage,
@@ -62,8 +65,11 @@ fn match_route(method: &Method, path: &str) -> Option<LogsRoute> {
         (&Method::GET | &Method::HEAD, "/api/v4/logs/aggregates") => Some(LogsRoute::Aggregates),
         (&Method::GET | &Method::HEAD, "/api/v4/logs/digest") => Some(LogsRoute::Digest),
         (&Method::POST, "/api/v4/logs/clean") => Some(LogsRoute::Clean),
+        (&Method::POST, "/api/v4/logs/compress") => Some(LogsRoute::Compress),
         (&Method::POST, "/api/v4/logs/client") => Some(LogsRoute::ClientRelay),
         (&Method::GET | &Method::HEAD, "/api/v4/logs/diagnostics") => Some(LogsRoute::Diagnostics),
+        (&Method::POST, "/api/v4/messages/cost") => Some(LogsRoute::MessageCost),
+        (&Method::POST, "/api/v4/messages/cost/batch") => Some(LogsRoute::MessageCostBatch),
         (&Method::POST, "/api/v4/messages/extract-file-changes") => {
             Some(LogsRoute::ExtractFileChanges)
         }
@@ -80,7 +86,10 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         match_route(method, path),
         Some(
             LogsRoute::Clean
+                | LogsRoute::Compress
                 | LogsRoute::ClientRelay
+                | LogsRoute::MessageCost
+                | LogsRoute::MessageCostBatch
                 | LogsRoute::ExtractFileChanges
                 | LogsRoute::ExtractFileChangesBatch
                 | LogsRoute::DetectLanguage
@@ -1014,6 +1023,158 @@ pub(crate) async fn handle(
                 )),
                 Some(res) => Some(v4_json_response(method, StatusCode::OK, &res, request_id)),
             }
+        }
+        LogsRoute::Compress => {
+            let parsed = match parse_json_body(body, headers, false, false, Some(&["text"])) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let text = parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return Some(v4_bad_request(method, "No text provided", path, request_id));
+            }
+            None
+        }
+        LogsRoute::MessageCost => {
+            if let Some(ctx) = principal {
+                if !ctx.has_scope("chat") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: chat",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["model", "providerId", "provider_id", "usage"]),
+            ) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let usage = match parsed.get("usage") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(o)) => o.clone(),
+                Some(_) => {
+                    return Some(v4_bad_request(
+                        method,
+                        "usage must be an object",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let model = match optional_str(&parsed, "model", "", Some(200)) {
+                Ok(s) => s,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let provider_snake = match optional_str(&parsed, "provider_id", "", Some(80)) {
+                Ok(s) => s,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let provider_camel = match optional_str(&parsed, "providerId", "", Some(80)) {
+                Ok(s) => s,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let provider_id = if !provider_snake.is_empty() {
+                Some(provider_snake.as_str())
+            } else if !provider_camel.is_empty() {
+                Some(provider_camel.as_str())
+            } else {
+                None
+            };
+            let pdata = pricing::load_pricing_data(routes).await;
+            match pricing::compute_cost(&usage, &model, provider_id, &pdata) {
+                Some(cost) => Some(v4_json_response(method, StatusCode::OK, &cost, request_id)),
+                None => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"no_charge": true}),
+                    request_id,
+                )),
+            }
+        }
+        LogsRoute::MessageCostBatch => {
+            if let Some(ctx) = principal {
+                if !ctx.has_scope("chat") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: chat",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            let parsed = match parse_json_body(body, headers, false, false, Some(&["items"])) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let items = match parsed.get("items") {
+                Some(Value::Array(arr)) => {
+                    if arr.len() > 5000 {
+                        return Some(v4_bad_request(
+                            method,
+                            "items exceeds maximum length (5000)",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    arr
+                }
+                None | Some(Value::Null) => {
+                    return Some(v4_bad_request(
+                        method,
+                        "items is required",
+                        path,
+                        request_id,
+                    ));
+                }
+                Some(_) => {
+                    return Some(v4_bad_request(
+                        method,
+                        "items must be an array",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let pdata = pricing::load_pricing_data(routes).await;
+            let mut costs = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    costs.push(Value::Null);
+                    continue;
+                };
+                let Some(usage) = obj.get("usage").and_then(Value::as_object) else {
+                    costs.push(Value::Null);
+                    continue;
+                };
+                let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+                let pid = obj
+                    .get("provider_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        obj.get("providerId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                costs.push(pricing::compute_cost(usage, model, pid, &pdata).unwrap_or(Value::Null));
+            }
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"costs": costs}),
+                request_id,
+            ))
         }
         LogsRoute::ClientRelay => {
             let disabled = std::env::var("TOFU_CLIENT_LOG_RELAY")

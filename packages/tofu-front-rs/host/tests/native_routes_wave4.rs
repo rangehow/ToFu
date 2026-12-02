@@ -1483,17 +1483,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     assert_eq!(oa_clear.json()["data"]["pinned"], "");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthrough: POST /api/v4/webhooks & browser access with `grant`.
-    let wh_post = send_req(
-        server.addr,
-        "POST",
-        "/api/v4/webhooks",
-        auth1,
-        br#"{"url":"https://x.test","events":["task.done"]}"#,
-    )
-    .await;
-    assert_eq!(wh_post.status, 200);
-    assert_eq!(wh_post.json()["data"]["proxied"], 1);
+    // POST /api/v4/webhooks is native in Wave 7; browser access with `grant` still falls through.
     let ba_grant = send_req(
         server.addr,
         "PUT",
@@ -1504,7 +1494,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     .await;
     assert_eq!(ba_grant.status, 200);
     assert_eq!(ba_grant.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
 }
 
 // ── Test 2: Slides, Motion, Media Attachments & Videos + Range 206 ───

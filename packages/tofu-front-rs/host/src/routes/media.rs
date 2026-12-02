@@ -1,32 +1,40 @@
 //! Native Rust handlers for unified chat-attachment and video-status routes
 //! (mirrors `routes/api_v1/media.py` + `routes/api_v1/videos.py` +
-//! `lib/media_attachments.py`):
+//! `lib/media_attachments.py` + `lib/chat_workspace.py`):
 //! - `GET` / `HEAD` `/api/v4/media/attachments/{attachment_id}`
 //! - `GET` / `HEAD` `/api/v4/media/attachments/{attachment_id}/source` (raw Range/conditional)
 //! - `DELETE` `/api/v4/media/attachments/{attachment_id}`
+//! - `POST` `/api/v4/media/attachments/archive` (verbatim archive workspace drop)
 //! - `GET` / `HEAD` `/api/v4/videos/{video_id}` (falls through when a live
 //!   `processing` record requires OS PID liveness or `mark_failed` reconciliation)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/media/attachments`, `POST /api/v4/media/attachments/archive`,
-//!   `POST /api/v4/videos/upload` (streaming multipart uploads, parsers, ffmpeg).
 
 use crate::auth::AuthContext;
+use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, http_idempotency_command_id,
-    percent_decode_segment, percent_encode_component, query_param, require_owner_id,
-    serve_conditional_file, v4_conditional_read_response, v4_conflict, v4_json_response,
-    v4_not_found, v4_service_unavailable, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    percent_decode_segment, percent_encode_component, query_param, random_hex, require_owner_id,
+    serve_conditional_file, v4_bad_request, v4_conditional_read_response, v4_conflict,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_service_unavailable, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderName, HeaderValue, CONTENT_DISPOSITION};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 
+const ARCHIVE_SUFFIXES: [&str; 11] = [
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".tar", ".zip", ".gz", ".bz2", ".xz",
+];
+const MAX_ARCHIVE_NAME_CHARS: usize = 160;
+const MAX_DIRECTORY_STEM_CHARS: usize = 80;
+const MAX_DIRECTORY_SUFFIX_ATTEMPTS: usize = 1000;
+
 enum MediaRoute {
+    AttachmentArchivePost,
     AttachmentGet(String),
     AttachmentSource(String),
     AttachmentDelete(String),
@@ -34,6 +42,9 @@ enum MediaRoute {
 }
 
 fn match_route(method: &Method, path: &str) -> Option<MediaRoute> {
+    if path == "/api/v4/media/attachments/archive" && *method == Method::POST {
+        return Some(MediaRoute::AttachmentArchivePost);
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/media/attachments/") {
         if rest == "archive" || rest.is_empty() {
             return None;
@@ -73,8 +84,128 @@ fn match_route(method: &Method, path: &str) -> Option<MediaRoute> {
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     matches!(
         match_route(method, path),
-        Some(MediaRoute::AttachmentDelete(_))
+        Some(MediaRoute::AttachmentDelete(_) | MediaRoute::AttachmentArchivePost)
     )
+}
+
+fn archive_name_and_stem(filename: &str) -> Result<(String, String), (&'static str, &'static str)> {
+    let normalized = filename.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect::<String>();
+    let name = cleaned.trim_matches(|c| c == ' ' || c == '.');
+    let lowered = name.to_ascii_lowercase();
+    let suffix = ARCHIVE_SUFFIXES
+        .iter()
+        .copied()
+        .find(|s| lowered.ends_with(s))
+        .unwrap_or("");
+    let stem = if !suffix.is_empty() && name.len() >= suffix.len() {
+        name[..name.len() - suffix.len()].trim_matches(|c| c == ' ' || c == '.')
+    } else {
+        ""
+    };
+    if stem.is_empty() {
+        return Err((
+            "archive-invalid",
+            "Only .zip, .tar, .tar.gz, .tgz, .tar.bz2 and .tar.xz archives are accepted",
+        ));
+    }
+    let max_stem = MAX_ARCHIVE_NAME_CHARS.saturating_sub(suffix.len());
+    let truncated_stem: String = stem.chars().take(max_stem).collect();
+    let orig_suffix = &name[name.len() - suffix.len()..];
+    let final_name = format!("{truncated_stem}{orig_suffix}");
+    let raw_dir_stem: String = truncated_stem
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_DIRECTORY_STEM_CHARS)
+        .collect();
+    let trimmed_dir = raw_dir_stem.trim_matches(|c| c == '.' || c == ' ');
+    let directory_stem = if trimmed_dir.is_empty() {
+        "archive".to_owned()
+    } else {
+        trimmed_dir.to_owned()
+    };
+    Ok((final_name, directory_stem))
+}
+
+#[cfg(unix)]
+fn create_dir_0700(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_dir_0700(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+fn fresh_workspace_dir(root: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    for attempt in 0..MAX_DIRECTORY_SUFFIX_ATTEMPTS {
+        let candidate = if attempt == 0 {
+            root.join(stem)
+        } else {
+            root.join(format!("{stem} ({attempt})"))
+        };
+        match create_dir_0700(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("No free workspace directory name for '{stem}'"),
+    ))
+}
+
+fn store_archive_blocking(
+    uploads_dir: &Path,
+    filename: &str,
+    data: &[u8],
+) -> Result<(PathBuf, PathBuf, usize), (&'static str, String)> {
+    let (name, directory_stem) =
+        archive_name_and_stem(filename).map_err(|(k, m)| (k, m.to_owned()))?;
+    let root = uploads_dir.join("workspaces");
+    let directory = fresh_workspace_dir(&root, &directory_stem)
+        .map_err(|e| ("io", format!("Cannot store the archive: {e}")))?;
+    let result = (|| -> Result<(PathBuf, usize), (&'static str, String)> {
+        if data.is_empty() {
+            return Err(("archive-empty", "The uploaded archive is empty".to_owned()));
+        }
+        let rand_id = random_hex(16).unwrap_or_else(|_| "0".to_owned());
+        let partial = directory.join(format!(".{rand_id}.part"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .map_err(|e| ("io", e.to_string()))?;
+        file.write_all(data).map_err(|e| ("io", e.to_string()))?;
+        file.flush().map_err(|e| ("io", e.to_string()))?;
+        file.sync_all().map_err(|e| ("io", e.to_string()))?;
+        drop(file);
+        let archive = directory.join(&name);
+        std::fs::rename(&partial, &archive).map_err(|e| ("io", e.to_string()))?;
+        Ok((archive, data.len()))
+    })();
+    match result {
+        Ok((archive, written)) => Ok((directory, archive, written)),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&directory);
+            Err(err)
+        }
+    }
 }
 
 fn knowledge_source_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
@@ -345,6 +476,7 @@ pub(crate) async fn handle(
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -354,6 +486,69 @@ pub(crate) async fn handle(
     };
 
     match route {
+        MediaRoute::AttachmentArchivePost => {
+            let parts = match parse_multipart(headers, body) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(v4_bad_request(method, "No file provided", path, request_id));
+                }
+            };
+            let Some(file_part) = parts.into_iter().find(|p| p.name == "file") else {
+                return Some(v4_bad_request(method, "No file provided", path, request_id));
+            };
+            let filename = file_part.filename.unwrap_or_default();
+            if filename.is_empty() {
+                return Some(v4_bad_request(method, "No file provided", path, request_id));
+            }
+            let uploads_dir = routes.uploads_dir();
+            let data = file_part.data;
+            let stored = tokio::task::spawn_blocking(move || {
+                store_archive_blocking(&uploads_dir, &filename, &data)
+            })
+            .await;
+            match stored {
+                Ok(Ok((directory, archive, bytes_written))) => {
+                    let dir_name = directory
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let archive_name = archive
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "action": "store_archive",
+                            "directory": dir_name,
+                            "path": directory.to_string_lossy(),
+                            "archiveName": archive_name,
+                            "archivePath": archive.to_string_lossy(),
+                            "bytes": bytes_written,
+                        }),
+                        request_id,
+                    ))
+                }
+                Ok(Err(("io", _))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Cannot store the archive",
+                    path,
+                    request_id,
+                )),
+                Ok(Err((kind, msg))) => Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    kind,
+                    &msg,
+                    path,
+                    request_id,
+                )),
+            }
+        }
         MediaRoute::AttachmentGet(attachment_id) => {
             let doc = match fetch_doc_metadata(routes, owner_id, &attachment_id).await {
                 Ok(Some(d)) => d,

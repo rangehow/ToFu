@@ -2050,17 +2050,11 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
 
     assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Intentionally proxied routes: /billing/pricing, /usage, /usage/summary
-    for proxied_path in [
-        "/api/v4/billing/pricing",
-        "/api/v4/usage",
-        "/api/v4/usage/summary",
-    ] {
-        let r = send_http(host.addr, "GET", proxied_path, &h_admin, &[]).await;
-        assert_eq!(r.status, 200);
-        assert_eq!(r.json()["proxied"], true);
-    }
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 3);
+    // `/billing/pricing` is native in Wave 7 (zero upstream hops); `/usage` and
+    // `/usage/summary` were promoted in Wave 6 (proxy only on missing storage/fallback).
+    let bp = send_http(host.addr, "GET", "/api/v4/billing/pricing", &h_admin, &[]).await;
+    assert_eq!(bp.status, 200);
+    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 6. Devices domain (6 endpoints) ──────────────────────────────────

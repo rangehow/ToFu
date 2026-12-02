@@ -1,0 +1,414 @@
+//! Native Rust handlers for remaining Paper Builds & Proposals endpoints
+//! (mirrors `routes/api_v1/paper_builds.py` + `contracts/paper_build_v1.schema.json`):
+//! - `POST` `/api/v4/paper/proposals/get`
+//! - `POST` `/api/v4/paper/proposals/accept`
+//! - `POST` `/api/v4/paper/proposals/reject`
+//! - `POST` `/api/v4/paper/documents/source/edit`
+//! - `POST` `/api/v4/paper/documents/overleaf/select`
+//! - `POST` `/api/v4/paper/documents/arxiv/import`
+//! - `POST` `/api/v4/paper/builds`
+//! - `POST` `/api/v4/paper/builds/tasks/{task_id}/detach`
+//! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
+
+use crate::auth::AuthContext;
+use crate::routes::{
+    is_strict_int, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+
+enum PaperBuildExtRoute {
+    ProposalGet,
+    ProposalAccept,
+    ProposalReject,
+    DocumentSourceEdit,
+    OverleafSelect,
+    ArxivImport,
+    BuildStart,
+    BuildDetach(String),
+    BuildRenew(String),
+}
+
+fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
+    if *method != Method::POST {
+        return None;
+    }
+    match path {
+        "/api/v4/paper/proposals/get" => Some(PaperBuildExtRoute::ProposalGet),
+        "/api/v4/paper/proposals/accept" => Some(PaperBuildExtRoute::ProposalAccept),
+        "/api/v4/paper/proposals/reject" => Some(PaperBuildExtRoute::ProposalReject),
+        "/api/v4/paper/documents/source/edit" => Some(PaperBuildExtRoute::DocumentSourceEdit),
+        "/api/v4/paper/documents/overleaf/select" => Some(PaperBuildExtRoute::OverleafSelect),
+        "/api/v4/paper/documents/arxiv/import" => Some(PaperBuildExtRoute::ArxivImport),
+        "/api/v4/paper/builds" => Some(PaperBuildExtRoute::BuildStart),
+        _ => {
+            let rest = path.strip_prefix("/api/v4/paper/builds/tasks/")?;
+            let parts: Vec<&str> = rest.split('/').collect();
+            match parts.as_slice() {
+                [raw_id, "detach"] if !raw_id.is_empty() => Some(PaperBuildExtRoute::BuildDetach(
+                    percent_decode_segment(raw_id)?,
+                )),
+                [raw_id, "renew"] if !raw_id.is_empty() => Some(PaperBuildExtRoute::BuildRenew(
+                    percent_decode_segment(raw_id)?,
+                )),
+                _ => None,
+            }
+        }
+    }
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match_route(method, path).is_some()
+}
+
+#[allow(clippy::result_large_err)]
+fn require_tasks_scope(
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Result<i64, Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Err(v4_unauthorized(method, path, request_id));
+    };
+    if !principal.is_some_and(|p| p.has_scope("tasks")) {
+        return Err(v4_forbidden(
+            method,
+            "Missing required scope: tasks",
+            path,
+            request_id,
+        ));
+    }
+    Ok(owner)
+}
+
+fn is_hex_32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let route = match_route(method, path)?;
+    let owner = match require_tasks_scope(method, path, principal, request_id) {
+        Ok(o) => o,
+        Err(resp) => return Some(resp),
+    };
+
+    match route {
+        PaperBuildExtRoute::ProposalGet
+        | PaperBuildExtRoute::ProposalAccept
+        | PaperBuildExtRoute::ProposalReject => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["proposal_id", "indexes"]),
+            ) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let Some(pid) = non_empty_str(&parsed, "proposal_id") else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "Invalid paper build field: proposal_id",
+                    path,
+                    request_id,
+                ));
+            };
+            if !is_hex_32(pid) {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "Invalid paper build field: proposal_id",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Some(idxs) = parsed.get("indexes") {
+                if !idxs.is_null() {
+                    let ok = idxs.as_array().is_some_and(|arr| {
+                        arr.iter().all(|v| is_strict_int(v).is_some_and(|n| n >= 0))
+                    });
+                    if !ok {
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "build_contract",
+                            "indexes must be an array of non-negative integers",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
+            if routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "proposal_not_found",
+                "Paper edit proposal is unavailable",
+                path,
+                request_id,
+            ))
+        }
+        PaperBuildExtRoute::DocumentSourceEdit => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["base_sha256", "content", "document_id", "edits", "path"]),
+            ) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let Some(doc_id) = non_empty_str(&parsed, "document_id") else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "document_id is required",
+                    path,
+                    request_id,
+                ));
+            };
+            let Some(file_path) = non_empty_str(&parsed, "path") else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "path is required",
+                    path,
+                    request_id,
+                ));
+            };
+            if !is_hex_64(doc_id) {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_identity",
+                    "Invalid paper document_id",
+                    path,
+                    request_id,
+                ));
+            }
+            if file_path.starts_with('/') || file_path.split('/').any(|s| s == "..") {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "source_path",
+                    "Invalid paper source path",
+                    path,
+                    request_id,
+                ));
+            }
+            let has_content = parsed.contains_key("content") && !parsed["content"].is_null();
+            let has_edits = parsed.contains_key("edits") && !parsed["edits"].is_null();
+            if has_content == has_edits {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "Exactly one of content or edits is required",
+                    path,
+                    request_id,
+                ));
+            }
+            let mut q = Map::new();
+            q.insert("user_id".to_owned(), Value::from(owner));
+            q.insert("document_id".to_owned(), Value::String(doc_id.to_owned()));
+            match routes.query("paper.document.get", q).await {
+                Ok(Value::Null) => Some(v4_problem_with_code(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "document_not_found",
+                    "Paper document not found",
+                    path,
+                    request_id,
+                )),
+                Err(err) if err.code == "database_not_found" => Some(v4_problem_with_code(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "document_not_found",
+                    "Paper document not found",
+                    path,
+                    request_id,
+                )),
+                Ok(_) => None,
+                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+            }
+        }
+        PaperBuildExtRoute::OverleafSelect => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["conv_id", "main_file", "mcp_server", "project_id", "source"]),
+            ) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            for req in ["conv_id", "project_id", "mcp_server"] {
+                if non_empty_str(&parsed, req).is_none() {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "build_contract",
+                        &format!("{req} is required"),
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            None
+        }
+        PaperBuildExtRoute::ArxivImport => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["arxiv", "conv_id", "project_root"]),
+            ) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            for req in ["conv_id", "arxiv"] {
+                if non_empty_str(&parsed, req).is_none() {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "build_contract",
+                        &format!("{req} is required"),
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            None
+        }
+        PaperBuildExtRoute::BuildStart => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&[
+                    "conv_id",
+                    "document_id",
+                    "engine",
+                    "file",
+                    "line",
+                    "main_file",
+                    "mcp_server",
+                    "needle",
+                    "path",
+                    "project_id",
+                    "project_path",
+                    "project_root",
+                    "request_id",
+                    "source",
+                    "subscriber_id",
+                    "venue_year",
+                ]),
+            ) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            for req in ["source", "conv_id", "request_id", "subscriber_id"] {
+                if non_empty_str(&parsed, req).is_none() {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "build_contract",
+                        &format!("{req} is required"),
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            None
+        }
+        PaperBuildExtRoute::BuildDetach(_task_id) => {
+            let parsed =
+                match parse_json_body(body, headers, false, false, Some(&["subscriber_id"])) {
+                    Ok(m) => m,
+                    Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+                };
+            if non_empty_str(&parsed, "subscriber_id").is_none() {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "subscriber_id is required",
+                    path,
+                    request_id,
+                ));
+            }
+            if routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "detached": false }),
+                request_id,
+            ))
+        }
+        PaperBuildExtRoute::BuildRenew(_task_id) => {
+            let parsed =
+                match parse_json_body(body, headers, false, false, Some(&["subscriber_id"])) {
+                    Ok(m) => m,
+                    Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+                };
+            if non_empty_str(&parsed, "subscriber_id").is_none() {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "subscriber_id is required",
+                    path,
+                    request_id,
+                ));
+            }
+            if routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "renewed": false }),
+                request_id,
+            ))
+        }
+    }
+}

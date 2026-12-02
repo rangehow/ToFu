@@ -1631,11 +1631,8 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     // Zero upstream hits before testing explicit proxy fall-throughs!
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 5. Reserved static single-segment routes, DELETE, refs, and legacy turn proxy cleanly!
+    // 5. Dynamic proxy fall-throughs (refs and legacy turn) proxy cleanly!
     for (method, path) in [
-        ("GET", "/api/v4/conversations/pending-resume"),
-        ("GET", "/api/v4/conversations/conv-1/export?format=text"),
-        ("POST", "/api/v4/conversations/conv-1/generate-title"),
         (
             "GET",
             "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&segmentPayload=refs",
@@ -1656,7 +1653,7 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "{method} {path} should have proxied"
         );
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 5);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();
@@ -2974,31 +2971,33 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 4. Populated `/api/v4/model-routing`, `/api/v4/providers/templates`,
-    //    `PUT /api/v4/model-routing`, and `PATCH /api/v4/conversations/{id}/settings` proxy cleanly.
-    for (method, path) in [
-        ("GET", "/api/v4/model-routing"),
-        ("GET", "/api/v4/providers/templates"),
-        ("PUT", "/api/v4/model-routing"),
-        ("POST", "/api/v4/providers"),
-    ] {
-        let resp = send_body(
-            server.addr,
-            method,
-            path,
-            &[
-                ("Authorization", "Bearer tofu_live_owner1"),
-                ("Content-Type", "application/json"),
-            ],
-            b"{}",
-        )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream"),
-            "{method} {path} should proxy"
-        );
-    }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 4);
+    // 4. Populated `/api/v4/model-routing` proxies cleanly; `/providers/templates` is native in Wave 7.
+    let templates = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers/templates",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(templates.status, 200);
+    assert_eq!(templates.headers.get("x-proxied-by"), None);
+
+    let resp = send_body(
+        server.addr,
+        "GET",
+        "/api/v4/model-routing",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.headers.get("x-proxied-by").map(String::as_str),
+        Some("upstream"),
+        "GET /api/v4/model-routing should proxy"
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
 }

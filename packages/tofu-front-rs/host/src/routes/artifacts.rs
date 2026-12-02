@@ -1,21 +1,24 @@
-//! Native Rust handlers for API v4 artifact metadata & lifecycle routes
-//! (mirrors `routes/api_v1/artifacts.py` + `lib/artifacts/core.py`):
+//! Native Rust handlers for API v4 artifact metadata, preview & lifecycle routes
+//! (mirrors `routes/api_v1/artifacts.py` + `lib/artifacts/{core,presentation_preview}.py`):
 //! - `GET` / `HEAD` `/api/v4/artifacts` (supports `?conv=` and `?limit=`)
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}`
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/versions`
+//! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/pages`
+//! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/pages/{index}`
+//! - `GET` / `HEAD` / `POST` `/api/v4/artifacts/{artifact_id}/review`
 //! - `POST` `/api/v4/artifacts/{artifact_id}/pin`
+//! - `POST` `/api/v4/artifacts/scan`
 //! - `DELETE` `/api/v4/artifacts/{artifact_id}`
 //!
 //! Dynamic fallthrough to Python:
-//! - Any artifact with `source == "response_file"` falls through cleanly to
-//!   Python so `lib.artifacts.response_files.public_file_info` performs full
-//!   JSON Schema validation and provenance enforcement.
-//!
-//! Intentionally kept proxied to Python:
-//! - `/api/v4/artifacts/{id}/review`, `/pages`, `/pages/{n}`, `/scan`
-//!   (Playwright/pptx rendering, workspace scanning, review evidence).
+//! - Any artifact with `source == "response_file"` on metadata endpoints falls
+//!   through cleanly to Python for JSON Schema provenance validation.
+//! - Live PNG rasterization of a valid in-range `.pptx` slide on
+//!   `/api/v4/artifacts/{artifact_id}/pages/{index}` falls through to Playwright.
 
 use crate::auth::AuthContext;
+use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
+use crate::routes::rsa2::base64_decode_strict;
 use crate::routes::turn_review::{
     command_has_fact_bindings, decisions_have_fact_bindings, is_hex64, is_valid_criterion_id,
     principal_subject_id, project_criteria, put_review_record, read_review_record,
@@ -24,9 +27,9 @@ use crate::routes::turn_review::{
 };
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_payload_too_large, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    require_owner_id, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_json_response, v4_not_found, v4_payload_too_large, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -73,6 +76,8 @@ enum ArtifactRoute {
     Scan,
     GetOrDelete(String),
     Versions(String),
+    Pages(String),
+    Page(String, i64),
     Pin(String),
     Review(String),
 }
@@ -97,6 +102,14 @@ fn match_route(path: &str) -> Option<ArtifactRoute> {
             Some(ArtifactRoute::GetOrDelete(percent_decode_segment(raw_id)?))
         }
         [raw_id, "versions"] => Some(ArtifactRoute::Versions(percent_decode_segment(raw_id)?)),
+        [raw_id, "pages"] => Some(ArtifactRoute::Pages(percent_decode_segment(raw_id)?)),
+        [raw_id, "pages", raw_idx] => {
+            if raw_idx.is_empty() || !raw_idx.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let idx: i64 = raw_idx.parse().ok()?;
+            Some(ArtifactRoute::Page(percent_decode_segment(raw_id)?, idx))
+        }
         [raw_id, "pin"] => Some(ArtifactRoute::Pin(percent_decode_segment(raw_id)?)),
         [raw_id, "review"] => Some(ArtifactRoute::Review(percent_decode_segment(raw_id)?)),
         _ => None,
@@ -190,6 +203,38 @@ pub(crate) async fn handle(
             handle_versions(
                 routes,
                 &artifact_id,
+                method,
+                path,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        ArtifactRoute::Pages(artifact_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_presentation_pages(
+                routes,
+                &artifact_id,
+                None,
+                method,
+                path,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        ArtifactRoute::Page(artifact_id, index) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_presentation_pages(
+                routes,
+                &artifact_id,
+                Some(index),
                 method,
                 path,
                 headers,
@@ -472,6 +517,185 @@ async fn handle_versions(
         method,
         headers,
         &json!({"count": count, "versions": versions}),
+        request_id,
+    ))
+}
+
+const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+const EMU_PER_PT: f64 = 12_700.0;
+
+fn valid_response_file_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn extract_xml_attr_i64(tag: &str, attr: &str) -> Option<i64> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    rest[..end].trim().parse::<i64>().ok()
+}
+
+pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64), String> {
+    let entries = parse_zip_directory(data, 4096, 64 * 1024 * 1024)?;
+    let pres_entry = entries
+        .iter()
+        .find(|e| e.filename == "ppt/presentation.xml")
+        .ok_or_else(|| "missing ppt/presentation.xml".to_owned())?;
+    let xml_bytes = extract_zip_entry(data, pres_entry, 8 * 1024 * 1024)?;
+    let xml = std::str::from_utf8(&xml_bytes).map_err(|_| "invalid utf-8 presentation.xml")?;
+
+    let mut page_count = 0usize;
+    let mut scan = xml;
+    while let Some(pos) = scan.find("sldId ") {
+        let before = &scan[..pos];
+        if before.ends_with('<') || before.ends_with(':') {
+            page_count += 1;
+        }
+        scan = &scan[pos + 6..];
+    }
+
+    let mut cx = 9_144_000i64;
+    let mut cy = 6_858_000i64;
+    if let Some(pos) = xml.find("sldSz ") {
+        let rest = &xml[pos..];
+        if let Some(end) = rest.find('>') {
+            let tag = &rest[..end];
+            if let Some(v) = extract_xml_attr_i64(tag, "cx") {
+                cx = v;
+            }
+            if let Some(v) = extract_xml_attr_i64(tag, "cy") {
+                cy = v;
+            }
+        }
+    }
+    let width = ((cx as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
+    let height = ((cy as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
+    Ok((page_count, width, height))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_presentation_pages(
+    routes: &NativeRoutes,
+    artifact_id: &str,
+    page_index: Option<i64>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !valid_response_file_id(artifact_id) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
+    payload.insert("include_content".to_owned(), Value::Bool(true));
+    let row = match routes.query("artifact.get", payload).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let conv_id = row.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    let mut cache = HashMap::new();
+    match conversation_owned(routes, owner_id, conv_id, &mut cache).await {
+        Ok(true) => {}
+        Ok(false) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    let normalized = decode_row_meta(&row);
+    if !is_response_file(&normalized) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let Some(rf) = normalized
+        .get("meta")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("responseFile"))
+        .and_then(Value::as_object)
+    else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    if rf.get("ownerUserId").and_then(Value::as_i64) != Some(owner_id) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let mime = rf.get("mime").and_then(Value::as_str).unwrap_or("");
+    if mime != PPTX_MIME {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "preview_unsupported",
+            "preview_unsupported",
+            path,
+            request_id,
+        ));
+    }
+    let content_raw = normalized
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Ok(Value::Object(env)) = serde_json::from_str::<Value>(content_raw) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let Some(b64) = env.get("data").and_then(Value::as_str) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let Ok(bytes) = base64_decode_strict(b64) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let expected_sha = rf.get("sha256").and_then(Value::as_str).unwrap_or("");
+    let actual_sha = sha256_hex(&bytes);
+    if !expected_sha.is_empty() && actual_sha != expected_sha {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let (page_count, width, height) = match parse_pptx_geometry_bytes(&bytes) {
+        Ok(g) => g,
+        Err(_) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "preview_render_failed",
+                "preview_render_failed",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(idx) = page_index {
+        if idx < 0 || (idx as usize) >= page_count {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        return None;
+    }
+    if page_count < 1 {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "preview_unsupported",
+            "preview_unsupported",
+            path,
+            request_id,
+        ));
+    }
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "version": 1,
+            "artifactId": artifact_id,
+            "sha256": actual_sha,
+            "pageCount": page_count,
+            "width": width,
+            "height": height,
+        }),
         request_id,
     ))
 }

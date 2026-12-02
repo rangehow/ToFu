@@ -27,9 +27,12 @@
 //!
 //! ## Safety & Multi-Tenant Invariants
 //! - `#![deny(unsafe_code)]` across all core storage, indexing, domain, server,
-//!   and CLI code (`#[allow(unsafe_code)]` is isolated strictly to [`ffi`]).
+//!   and CLI code (`#[allow(unsafe_code)]` is isolated strictly to [`ffi`] and
+//!   the two mandatory `rusqlite::vtab` trait declarations inside [`sql`]).
 //! - Explicit multi-tenant [`Scope`] (`tenant_id`, `owner_id`) on EVERY API.
 //! - Zero hardware-based work caps and zero hidden env-var tuning knobs.
+//! - The Analytical SQL Engine (`sql` feature) is enabled by default; ultra-minimal
+//!   zero-C pure-Rust builds remain available via `--no-default-features`.
 
 #![deny(unsafe_code)]
 
@@ -39,6 +42,8 @@ pub mod ffi;
 pub mod kv_adapter;
 pub mod model;
 pub mod server;
+#[cfg(feature = "sql")]
+pub mod sql;
 
 // Core re-exports for ergonomic single-crate embedding.
 pub use db::{HarnessConfig, HarnessDb, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_SESSION_BRANCH};
@@ -57,6 +62,8 @@ pub use model::{
     UnresolvedToolCall, ZERO_DIGEST,
 };
 pub use server::{serve_until_ctrl_c, start_server, RunningServer, ServerConfig};
+#[cfg(feature = "sql")]
+pub use sql::{SqlQueryResult, SqlScanStats};
 
 // Re-export key storage & hybrid-index primitives so callers only need `tofu-harness-db`.
 pub use tofu_engine::{

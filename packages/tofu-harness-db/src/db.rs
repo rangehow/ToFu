@@ -64,24 +64,24 @@ const MAX_BRANCH_NAME_LEN: usize = 120;
 const MAX_CHECKPOINT_ID_LEN: usize = 120;
 
 // Catalog branch prefixes (stored in `Scope`'s `"main"` catalog branch).
-const CAT_SESSION_PREFIX: &[u8] = b"cat/sessions/";
+pub(crate) const CAT_SESSION_PREFIX: &[u8] = b"cat/sessions/";
 const CAT_ART_PREFIX: &[u8] = b"cat/art/";
 
 // Per-session-branch COW B+Tree prefixes.
-const KEY_BRANCH_HEAD: &[u8] = b"b/head";
-const PREFIX_STEP: &[u8] = b"s/step/";
-const PREFIX_STEP_END: &[u8] = b"s/step0"; // '0' (0x30) == '/' (0x2f) + 1
+pub(crate) const KEY_BRANCH_HEAD: &[u8] = b"b/head";
+pub(crate) const PREFIX_STEP: &[u8] = b"s/step/";
+pub(crate) const PREFIX_STEP_END: &[u8] = b"s/step0"; // '0' (0x30) == '/' (0x2f) + 1
 const PREFIX_DIGEST: &[u8] = b"s/digest/";
 const PREFIX_STEP_ID: &[u8] = b"s/step_id/";
 const PREFIX_CMD_RECEIPT: &[u8] = b"r/cmd/";
-const PREFIX_TOOL_CALL: &[u8] = b"t/call/";
+pub(crate) const PREFIX_TOOL_CALL: &[u8] = b"t/call/";
 const PREFIX_TOOL_IDEM: &[u8] = b"t/idem/";
-const PREFIX_MEM_DOC: &[u8] = b"m/doc/";
+pub(crate) const PREFIX_MEM_DOC: &[u8] = b"m/doc/";
 const PREFIX_MEM_INDEX: &[u8] = b"idx/mem";
-const PREFIX_KV: &[u8] = b"kv/";
+pub(crate) const PREFIX_KV: &[u8] = b"kv/";
 const PREFIX_OUTBOX: &[u8] = b"o/evt/";
-const PREFIX_CP_REC: &[u8] = b"cp/rec/";
-const PREFIX_CP_ORD: &[u8] = b"cp/ord/";
+pub(crate) const PREFIX_CP_REC: &[u8] = b"cp/rec/";
+pub(crate) const PREFIX_CP_ORD: &[u8] = b"cp/ord/";
 
 /// Configuration for opening a [`HarnessDb`] instance.
 #[derive(Clone, Debug)]
@@ -108,19 +108,19 @@ impl Default for HarnessConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct BranchHead {
-    epoch_id: Uuid,
-    step_count: u64,
-    first_ordinal: Option<u64>,
-    last_ordinal: Option<u64>,
-    last_step_id: Option<String>,
+pub(crate) struct BranchHead {
+    pub(crate) epoch_id: Uuid,
+    pub(crate) step_count: u64,
+    pub(crate) first_ordinal: Option<u64>,
+    pub(crate) last_ordinal: Option<u64>,
+    pub(crate) last_step_id: Option<String>,
     #[serde(with = "crate::model::hex_bytes32")]
-    last_content_hash: [u8; 32],
+    pub(crate) last_content_hash: [u8; 32],
     #[serde(with = "crate::model::hex_bytes32")]
-    chain_digest: [u8; 32],
-    next_outbox_seq: u64,
-    next_cp_seq: u64,
-    latest_checkpoint_id: Option<String>,
+    pub(crate) chain_digest: [u8; 32],
+    pub(crate) next_outbox_seq: u64,
+    pub(crate) next_cp_seq: u64,
+    pub(crate) latest_checkpoint_id: Option<String>,
 }
 
 impl BranchHead {
@@ -160,9 +160,20 @@ struct StoredCommandReceipt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct BranchCatalogMeta {
-    metadata: Value,
-    created_at_ms: u64,
+pub(crate) struct BranchCatalogMeta {
+    pub(crate) metadata: Value,
+    pub(crate) created_at_ms: u64,
+}
+
+/// Backward-compatible persistence envelope for tool effects that attaches an
+/// optional `created_at_ms` timestamp while remaining wire-compatible with
+/// legacy [`ToolEffectRecord`] JSON entries on disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredToolEffect {
+    #[serde(flatten)]
+    pub(crate) record: ToolEffectRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_at_ms: Option<u64>,
 }
 
 type BranchLockKey = (Scope, String, String);
@@ -171,7 +182,7 @@ type BranchLockMap = HashMap<BranchLockKey, Arc<Mutex<()>>>;
 /// Thread-safe, standalone pure-Rust Agent Harness Database.
 pub struct HarnessDb {
     data_dir: PathBuf,
-    engine: TofuEngine,
+    engine: Arc<TofuEngine>,
     events_tx: broadcast::Sender<CommitEvent>,
     branch_locks: Mutex<BranchLockMap>,
     catalog_locks: Mutex<HashMap<Scope, Arc<Mutex<()>>>>,
@@ -185,7 +196,7 @@ impl HarnessDb {
             encryption_key: config.encryption_key,
             block_cache_bytes: config.block_cache_bytes,
         };
-        let engine = TofuEngine::open(path.as_ref(), engine_cfg)?;
+        let engine = Arc::new(TofuEngine::open(path.as_ref(), engine_cfg)?);
         let cap = config.event_channel_capacity.max(16);
         let (events_tx, _) = broadcast::channel(cap);
         Ok(Self {
@@ -208,7 +219,7 @@ impl HarnessDb {
             encryption_key: config.encryption_key,
             block_cache_bytes: config.block_cache_bytes,
         };
-        let engine = TofuEngine::open_with_vfs(path.as_ref(), vfs, engine_cfg)?;
+        let engine = Arc::new(TofuEngine::open_with_vfs(path.as_ref(), vfs, engine_cfg)?);
         let cap = config.event_channel_capacity.max(16);
         let (events_tx, _) = broadcast::channel(cap);
         Ok(Self {
@@ -218,6 +229,31 @@ impl HarnessDb {
             branch_locks: Mutex::new(HashMap::new()),
             catalog_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Returns a cloned handle to the underlying storage engine (used by SQL virtual tables).
+    #[cfg(feature = "sql")]
+    pub(crate) fn engine(&self) -> Arc<TofuEngine> {
+        Arc::clone(&self.engine)
+    }
+
+    /// Executes a strictly read-only, multi-tenant-isolated analytical SQL query
+    /// over this database's 7 virtual tables (`sessions`, `branches`, `steps`,
+    /// `tool_effects`, `memories`, `checkpoints`, `kv_state`).
+    ///
+    /// - Every virtual table is strictly scoped to `scope` (`tenant_id`, `owner_id`) —
+    ///   zero cross-tenant leakage is possible.
+    /// - Supports positional `?` parameter binding via `params` to prevent SQL injection.
+    /// - Enforces strict read-only execution via SQLite's authorizer and a 30-second
+    ///   structural progress-handler timeout.
+    #[cfg(feature = "sql")]
+    pub fn query_sql(
+        &self,
+        scope: Scope,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<crate::sql::SqlQueryResult> {
+        crate::sql::execute_sql(self, scope, sql, params)
     }
 
     /// Returns the immutable UUID of the underlying storage engine store.
@@ -859,7 +895,7 @@ impl HarnessDb {
         let mut kv_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut mem_upserts: Vec<MemoryRecord> = Vec::new();
         let mut mem_deletes: Vec<String> = Vec::new();
-        let mut tool_updates: Vec<(String, Option<ToolEffectRecord>)> = Vec::new();
+        let mut tool_updates: Vec<(String, Option<StoredToolEffect>)> = Vec::new();
         let mut new_src_steps: Vec<StepNode> = Vec::new();
         let mut new_receipts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut new_outbox: Vec<OutboxEvent> = Vec::new();
@@ -1027,11 +1063,11 @@ impl HarnessDb {
         for (call_id, rec_opt) in tool_updates {
             let key = tool_call_key(&call_id);
             match rec_opt {
-                Some(rec) => {
-                    if let Some(ref idem) = rec.idempotency_key {
+                Some(stored) => {
+                    if let Some(ref idem) = stored.record.idempotency_key {
                         tx.put(tool_idem_key(idem), call_id.as_bytes().to_vec());
                     }
-                    tx.put(key, serde_json::to_vec(&rec)?);
+                    tx.put(key, serde_json::to_vec(&stored)?);
                 }
                 None => tx.delete(key),
             }
@@ -1328,7 +1364,16 @@ impl HarnessDb {
                     tx.put(tool_idem_key(idem), eff.call_id.as_bytes().to_vec());
                 }
             }
-            tx.put(tool_call_key(&eff.call_id), serde_json::to_vec(&eff)?);
+            let key = tool_call_key(&eff.call_id);
+            let existing_ts = tx
+                .get(&key)?
+                .and_then(|raw| serde_json::from_slice::<StoredToolEffect>(&raw).ok())
+                .and_then(|prev| prev.created_at_ms);
+            let stored = StoredToolEffect {
+                record: eff,
+                created_at_ms: Some(existing_ts.unwrap_or(now)),
+            };
+            tx.put(key, serde_json::to_vec(&stored)?);
         }
 
         // 5. Upsert & delete branch-isolated hybrid memories (BM25 + HNSW + canonical doc).
@@ -2465,7 +2510,7 @@ impl HarnessDb {
 // Pure Helper Functions (Validation, Key Encoding, Chain Verification, 3-Way)
 // ============================================================================
 
-fn validate_session_id(session_id: &str) -> Result<()> {
+pub(crate) fn validate_session_id(session_id: &str) -> Result<()> {
     if session_id.is_empty() || session_id.trim().is_empty() {
         return Err(HarnessError::InvalidArgument(
             "session_id must not be empty".into(),
@@ -2484,7 +2529,7 @@ fn validate_session_id(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_branch_name(branch: &str) -> Result<()> {
+pub(crate) fn validate_branch_name(branch: &str) -> Result<()> {
     if branch.is_empty() || branch.trim().is_empty() {
         return Err(HarnessError::InvalidArgument(
             "branch name must not be empty".into(),
@@ -2537,11 +2582,11 @@ fn validate_kv_key(key: &str) -> Result<()> {
 }
 
 /// Bijective physical branch name in `TofuEngine`: `sb:{session_id.len()}:{session_id}:{branch}`.
-fn physical_branch_name(session_id: &str, branch: &str) -> String {
+pub(crate) fn physical_branch_name(session_id: &str, branch: &str) -> String {
     format!("sb:{}:{session_id}:{branch}", session_id.len())
 }
 
-fn parse_physical_branch_name(phys: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_physical_branch_name(phys: &str) -> Option<(&str, &str)> {
     let rest = phys.strip_prefix("sb:")?;
     let colon = rest.find(':')?;
     let sid_len: usize = rest[..colon].parse().ok()?;
@@ -2569,18 +2614,18 @@ fn checkpoint_pin_id(session_id: &str, checkpoint_id: &str) -> String {
     format!("{}{checkpoint_id}", checkpoint_pin_session_prefix(session_id))
 }
 
-fn catalog_session_key(session_id: &str) -> Vec<u8> {
+pub(crate) fn catalog_session_key(session_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(CAT_SESSION_PREFIX.len() + session_id.len());
     k.extend_from_slice(CAT_SESSION_PREFIX);
     k.extend_from_slice(session_id.as_bytes());
     k
 }
 
-fn catalog_bmeta_session_prefix(session_id: &str) -> Vec<u8> {
+pub(crate) fn catalog_bmeta_session_prefix(session_id: &str) -> Vec<u8> {
     format!("cat/bmeta/{}:{session_id}:", session_id.len()).into_bytes()
 }
 
-fn catalog_branch_meta_key(session_id: &str, branch: &str) -> Vec<u8> {
+pub(crate) fn catalog_branch_meta_key(session_id: &str, branch: &str) -> Vec<u8> {
     let mut k = catalog_bmeta_session_prefix(session_id);
     k.extend_from_slice(branch.as_bytes());
     k
@@ -2593,7 +2638,7 @@ fn catalog_artifact_key(artifact_id: &str) -> Vec<u8> {
     k
 }
 
-fn step_key(ordinal: u64) -> Vec<u8> {
+pub(crate) fn step_key(ordinal: u64) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_STEP.len() + 8);
     k.extend_from_slice(PREFIX_STEP);
     k.extend_from_slice(&ordinal.to_be_bytes());
@@ -2607,7 +2652,7 @@ fn digest_key(ordinal: u64) -> Vec<u8> {
     k
 }
 
-fn step_id_key(step_id: &str) -> Vec<u8> {
+pub(crate) fn step_id_key(step_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_STEP_ID.len() + step_id.len());
     k.extend_from_slice(PREFIX_STEP_ID);
     k.extend_from_slice(step_id.as_bytes());
@@ -2621,7 +2666,7 @@ fn cmd_receipt_key(command_id: &str) -> Vec<u8> {
     k
 }
 
-fn tool_call_key(call_id: &str) -> Vec<u8> {
+pub(crate) fn tool_call_key(call_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_TOOL_CALL.len() + call_id.len());
     k.extend_from_slice(PREFIX_TOOL_CALL);
     k.extend_from_slice(call_id.as_bytes());
@@ -2635,14 +2680,14 @@ fn tool_idem_key(idem_key: &str) -> Vec<u8> {
     k
 }
 
-fn mem_doc_key(mem_id: &str) -> Vec<u8> {
+pub(crate) fn mem_doc_key(mem_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_MEM_DOC.len() + mem_id.len());
     k.extend_from_slice(PREFIX_MEM_DOC);
     k.extend_from_slice(mem_id.as_bytes());
     k
 }
 
-fn kv_key(key: &str) -> Vec<u8> {
+pub(crate) fn kv_key(key: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_KV.len() + key.len());
     k.extend_from_slice(PREFIX_KV);
     k.extend_from_slice(key.as_bytes());
@@ -2656,7 +2701,7 @@ fn outbox_key(seq: u64) -> Vec<u8> {
     k
 }
 
-fn cp_rec_key(cp_id: &str) -> Vec<u8> {
+pub(crate) fn cp_rec_key(cp_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_CP_REC.len() + cp_id.len());
     k.extend_from_slice(PREFIX_CP_REC);
     k.extend_from_slice(cp_id.as_bytes());
@@ -2691,7 +2736,7 @@ fn decode_digest_entry(bytes: &[u8]) -> Result<([u8; 32], [u8; 32])> {
     Ok((chain, content))
 }
 
-fn decode_u64_be(bytes: &[u8], label: &str) -> Result<u64> {
+pub(crate) fn decode_u64_be(bytes: &[u8], label: &str) -> Result<u64> {
     if bytes.len() != 8 {
         return Err(HarnessError::CorruptData(format!(
             "expected 8 bytes for {label}, got {}",
@@ -2715,7 +2760,7 @@ fn decode_opt_json(bytes: Option<&[u8]>) -> Option<Value> {
     })
 }
 
-fn read_branch_head_snap(snap: &ReadSnapshot) -> Result<BranchHead> {
+pub(crate) fn read_branch_head_snap(snap: &ReadSnapshot) -> Result<BranchHead> {
     match snap.get(KEY_BRANCH_HEAD)? {
         Some(raw) => decode_json(&raw, "branch_head"),
         None => Ok(BranchHead::new_empty()),

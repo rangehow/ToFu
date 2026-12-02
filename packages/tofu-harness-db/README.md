@@ -1,8 +1,8 @@
 # `tofu-harness-db`
 
-**Standalone, pure-Rust Agent Harness Database** — O(1) COW writable branches, atomic execution frames, certified O(delta) context continuations, zero-rework crash frontier recovery, and transactional BM25 + HNSW hybrid memory in one embedded binary, HTTP/SSE server, or C-ABI shared library.
+**Standalone, pure-Rust Agent Harness Database** — O(1) COW writable branches, atomic execution frames, certified O(delta) context continuations, zero-rework crash frontier recovery, transactional BM25 + HNSW hybrid memory, and a **strictly read-only, multi-tenant-isolated Analytical SQL Engine** in one embedded binary, HTTP/SSE server, or C-ABI shared library.
 
-Zero C/SQLite dependencies. Zero sidecar vector databases. Zero framework lock-in. Dual-licensed `MIT OR Apache-2.0`.
+Core storage, indexing, branching, server, and CLI are 100% pure Rust (pass `--no-default-features` for zero C dependencies); default builds enable the `sql` feature for full declarative SQL analytics over lock-free MVCC virtual tables. Dual-licensed `MIT OR Apache-2.0`.
 
 ---
 
@@ -22,6 +22,10 @@ Zero C/SQLite dependencies. Zero sidecar vector databases. Zero framework lock-i
 5. **Unified Branch-Isolated Hybrid Memory & Time-Travel Checkpoints**
    - Okapi BM25 inverted postings, corpus stats, and Malkov & Yashunin HNSW dense vector graphs (`tofu-harness-index`) live directly inside the branch's COW B+Tree — zero sidecar files, atomic commits, and 100% branch isolation!
    - Native durable workflow/LangGraph checkpoints pin exact COW roots via `tofu-engine` snapshot pins so `time_travel_fork` spawns a writable branch from **any** historical checkpoint in O(1).
+6. **Declarative Read-Only Analytical SQL Engine (`sql` default feature)**
+   - Run ad-hoc cost, latency, failure-rate, and token analytics across sessions and forked COW branches with full SQL power (`SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `INNER/LEFT/CROSS JOIN`, CTEs `WITH`/`WITH RECURSIVE`, Window Functions, `json_extract(...)`, `LIKE`, `GLOB`, `UNION`, `ORDER BY`, `LIMIT`).
+   - Backed by 7 multi-tenant-scoped eponymous-only virtual tables (`sessions`, `branches`, `steps`, `tool_effects`, `memories`, `checkpoints`, `kv_state`) reading directly from lock-free MVCC `tofu-engine` snapshots with predicate pushdown on `session_id`, `branch`, `ordinal`, and local keys.
+   - Enforced strictly read-only via SQLite's authorizer + 30-second structural progress-handler timeout; zero cross-tenant visibility. Pass `--no-default-features` for minimal zero-C pure-Rust builds.
 
 ---
 
@@ -139,9 +143,26 @@ curl -N http://127.0.0.1:7432/v1/events/stream \
   -H 'X-Tofu-Tenant-Id: acme' -H 'X-Tofu-Owner-Id: agent-1'
 ```
 
-### Offline Operations CLI
+### Offline Operations & Analytical SQL CLI
 
 ```bash
+# Ad-hoc cost, token, and failure-rate analytics across COW branches (table or JSON)
+tofu-harness-db sql --data-dir ./harness-data --tenant-id acme --owner-id agent-1 --format table "
+  SELECT
+    b.branch,
+    json_extract(b.metadata_json, '$.model') AS model,
+    COUNT(s.ordinal) AS steps,
+    SUM(s.cost_micro_usd) AS total_cost_micro_usd,
+    SUM(s.input_tokens + s.output_tokens) AS total_tokens
+  FROM branches b
+  LEFT JOIN steps s ON b.session_id = s.session_id AND b.branch = s.branch
+  GROUP BY b.branch, model
+  ORDER BY total_cost_micro_usd DESC
+"
+
+tofu-harness-db sql --data-dir ./harness-data --tenant-id acme --owner-id agent-1 --format json \
+  "SELECT tool_name, state_kind, COUNT(*) AS calls FROM tool_effects GROUP BY tool_name, state_kind"
+
 tofu-harness-db inspect --data-dir ./harness-data
 tofu-harness-db verify  --data-dir ./harness-data
 tofu-harness-db backup  --data-dir ./harness-data --backup-dir ./harness-backup
@@ -151,11 +172,57 @@ tofu-harness-db salvage --data-dir ./harness-data --output-dir ./harness-salvage
 
 ---
 
+## Declarative SQL Analytics (Rust / HTTP / C ABI)
+
+7 multi-tenant-scoped virtual tables are available out of the box (`default = ["sql"]`):
+
+| Virtual Table | Columns |
+| --- | --- |
+| `sessions` | `session_id`, `title`, `default_branch`, `created_at_ms`, `updated_at_ms`, `metadata_json` |
+| `branches` | `session_id`, `branch`, `parent_branch`, `generation`, `head_root`, `created_at_ms`, `updated_at_ms`, `metadata_json` |
+| `steps` | `session_id`, `branch`, `ordinal`, `step_id`, `parent_step_id`, `role`, `status`, `content`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost_micro_usd`, `content_hash`, `chain_digest`, `created_at_ms`, `structured_payload_json` |
+| `tool_effects` | `session_id`, `branch`, `call_id`, `tool_name`, `args_hash`, `idempotency_key`, `state_kind`, `output_json`, `error_text`, `created_at_ms` |
+| `memories` | `session_id`, `branch`, `memory_id`, `namespace`, `text`, `has_embedding`, `metadata_json`, `created_at_ms` |
+| `checkpoints` | `session_id`, `branch`, `checkpoint_id`, `parent_checkpoint_id`, `step_ordinal`, `created_at_ms`, `metadata_json` |
+| `kv_state` | `session_id`, `branch`, `key`, `value_json` |
+
+```rust
+// Rust API (parameterized `?` binding + cumulative window cost per branch)
+let report = db.query_sql(
+    scope.clone(),
+    "SELECT
+        branch,
+        ordinal,
+        role,
+        cost_micro_usd,
+        SUM(cost_micro_usd) OVER (PARTITION BY branch ORDER BY ordinal) AS cumulative_cost
+     FROM steps
+     WHERE session_id = ? AND status = ?
+     ORDER BY branch, ordinal",
+    &[json!("s1"), json!("completed")],
+)?;
+```
+
+```bash
+# HTTP API (`POST /v1/sql`, strictly scoped by X-Tofu-Tenant-Id / X-Tofu-Owner-Id)
+curl -s -X POST http://127.0.0.1:7432/v1/sql \
+  -H 'Content-Type: application/json' \
+  -H 'X-Tofu-Tenant-Id: acme' -H 'X-Tofu-Owner-Id: agent-1' \
+  -d '{
+    "sql": "SELECT branch, SUM(cost_micro_usd) AS cost, SUM(input_tokens + output_tokens) AS tokens FROM steps WHERE session_id = ? GROUP BY branch",
+    "params": ["s1"]
+  }'
+```
+
+For minimal zero-C pure-Rust embeddings without SQL analytics, depend on `tofu-harness-db` with `default-features = false` (or `cargo build --no-default-features`).
+
+---
+
 ## C ABI (`cdylib`)
 
 Build `libtofu_harness_db.so` / `.dylib` / `.dll` and include [`include/tofu_harness_db.h`](include/tofu_harness_db.h):
 - `tofu_harness_open(path_utf8, durability, &handle)`
-- `tofu_harness_exec_json(handle, op_utf8, req_json_utf8, &resp_json, &err_json)`
+- `tofu_harness_exec_json(handle, op_utf8, req_json_utf8, &resp_json, &err_json)` (including `"sql.query"`)
 - `tofu_harness_free_string(ptr)`
 - `tofu_harness_close(handle)`
 
@@ -163,8 +230,8 @@ Build `libtofu_harness_db.so` / `.dylib` / `.dll` and include [`include/tofu_har
 
 ## Engineering Guarantees
 
-- **100% Pure Rust, `#![deny(unsafe_code)]`** across all core storage, indexing, server, and CLI modules (`#[allow(unsafe_code)]` isolated strictly to the C ABI module with `catch_unwind` guards).
-- **Single-user speed now, multi-tenant enterprise seam preserved**: explicit `Scope { tenant_id, owner_id }` on every single API and SSE subscription.
+- **`#![deny(unsafe_code)]`** across all core storage, indexing, domain, server, and CLI modules (`#[allow(unsafe_code)]` isolated strictly to the C ABI module with `catch_unwind` guards and the two mandatory `rusqlite::vtab` trait impls in `src/sql.rs`, with zero `unsafe` blocks in `src/sql.rs`).
+- **Single-user speed now, multi-tenant enterprise seam preserved**: explicit `Scope { tenant_id, owner_id }` on every single API, SQL query, and SSE subscription.
 - **Zero hidden env-var knobs & zero hardware-derived work limits**.
 - **Crash-safe at-rest encryption**: optional AES-256-GCM with fresh random 96-bit CSPRNG nonces per block/WAL frame.
 - **Zero-mutation offline verification & salvage**: `verify_offline` and `salvage_offline` run exclusively through `ReadOnlyShadowVfs`.

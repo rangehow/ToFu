@@ -1,15 +1,17 @@
-//! `tofu-harness-db` CLI — initialize, serve, inspect, verify, salvage, backup, and restore.
+//! `tofu-harness-db` CLI — initialize, serve, sql, inspect, verify, salvage, backup, and restore.
 //!
 //! ## Responsibility
 //! Provides a crisp, zero-external-arg-parser pure-Rust CLI for operating a
-//! `tofu-harness-db` store locally or as an HTTP/JSON + SSE server.
+//! `tofu-harness-db` store locally, running strictly read-only analytical SQL
+//! queries, or serving the HTTP/JSON + SSE API.
 //!
 //! ## Invariants
 //! - Zero hidden `std::env` tuning knobs; all behavior is controlled explicitly
 //!   through CLI flags.
 //! - Every administrative subcommand (`init`, `inspect`, `verify`, `salvage`,
 //!   `backup`, `restore`) emits structured JSON to stdout for both humans and
-//!   automated harnesses.
+//!   automated harnesses; `sql` emits either an aligned ASCII table (`--format table`,
+//!   default) or structured JSON (`--format json`).
 
 #![deny(unsafe_code)]
 
@@ -19,6 +21,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::json;
+#[cfg(feature = "sql")]
+use serde_json::Value;
+#[cfg(feature = "sql")]
+use tofu_harness_db::{Scope, SqlQueryResult};
 use tofu_harness_db::{
     serve_until_ctrl_c, Durability, HarnessConfig, HarnessDb, ServerConfig,
 };
@@ -30,6 +36,7 @@ tofu-harness-db — Standalone pure-Rust Agent Harness Database
 USAGE:
   tofu-harness-db init    --data-dir <path> [--durability strict|normal]
   tofu-harness-db serve   --data-dir <path> [--bind 127.0.0.1:7432] [--durability strict|normal] [--bearer-token <tok>]
+  tofu-harness-db sql     --data-dir <path> [--tenant-id <id>] [--owner-id <id>] [--format table|json] \"<SQL>\"
   tofu-harness-db inspect --data-dir <path>
   tofu-harness-db verify  --data-dir <path>
   tofu-harness-db salvage --data-dir <path> --output-dir <path>
@@ -113,6 +120,10 @@ fn run_cli(args: &[String]) -> std::result::Result<(), String> {
             rt.block_on(serve_until_ctrl_c(db, cfg))
                 .map_err(|e| e.to_string())
         }
+        #[cfg(feature = "sql")]
+        "sql" => run_sql_subcmd(rest),
+        #[cfg(not(feature = "sql"))]
+        "sql" => Err("the 'sql' subcommand requires compiling with the 'sql' feature".into()),
         "inspect" => {
             let data_dir = require_flag_path(rest, "--data-dir")?;
             // Zero-mutation inspection via ReadOnlyShadowVfs offline verify!
@@ -215,4 +226,169 @@ fn print_json<T: serde::Serialize>(value: &T) -> std::result::Result<(), String>
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     println!("{text}");
     Ok(())
+}
+
+#[cfg(feature = "sql")]
+fn run_sql_subcmd(args: &[String]) -> std::result::Result<(), String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut tenant_id = "default".to_string();
+    let mut owner_id = "local".to_string();
+    let mut format = "table".to_string();
+    let mut sql_parts: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            sql_parts.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--data-dir" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --data-dir".to_string())?;
+            data_dir = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--data-dir=") {
+            data_dir = Some(PathBuf::from(v));
+            i += 1;
+        } else if arg == "--tenant-id" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --tenant-id".to_string())?;
+            tenant_id = val.clone();
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--tenant-id=") {
+            tenant_id = v.to_string();
+            i += 1;
+        } else if arg == "--owner-id" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --owner-id".to_string())?;
+            owner_id = val.clone();
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--owner-id=") {
+            owner_id = v.to_string();
+            i += 1;
+        } else if arg == "--format" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --format".to_string())?;
+            format = val.to_ascii_lowercase();
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--format=") {
+            format = v.to_ascii_lowercase();
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag '{arg}' for sql subcommand"));
+        } else {
+            sql_parts.push(arg.clone());
+            i += 1;
+        }
+    }
+
+    let data_dir = data_dir.ok_or_else(|| "missing required flag --data-dir".to_string())?;
+    if sql_parts.is_empty() {
+        return Err("missing required positional <SQL> query argument".to_string());
+    }
+    if sql_parts.len() > 1 {
+        return Err("expected a single quoted <SQL> query argument".to_string());
+    }
+    if format != "table" && format != "json" {
+        return Err(format!(
+            "invalid --format '{format}' (expected 'table' or 'json')"
+        ));
+    }
+
+    let scope = Scope::new(tenant_id, owner_id).map_err(|e| e.to_string())?;
+    let db = HarnessDb::open(&data_dir, HarnessConfig::default()).map_err(|e| e.to_string())?;
+    let result = db
+        .query_sql(scope, &sql_parts[0], &[])
+        .map_err(|e| e.to_string())?;
+
+    if format == "json" {
+        print_json(&result)?;
+    } else {
+        print!("{}", format_sql_table(&result));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+fn format_sql_table(result: &SqlQueryResult) -> String {
+    let mut widths: Vec<usize> = result.columns.iter().map(|c| c.chars().count()).collect();
+    let formatted_rows: Vec<Vec<String>> = result
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(idx, val)| {
+                    let cell = format_sql_cell(val);
+                    if let Some(w) = widths.get_mut(idx) {
+                        *w = (*w).max(cell.chars().count());
+                    }
+                    cell
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut out = String::new();
+    let write_border = |buf: &mut String, widths: &[usize]| {
+        buf.push('+');
+        for &w in widths {
+            for _ in 0..(w + 2) {
+                buf.push('-');
+            }
+            buf.push('+');
+        }
+        buf.push('\n');
+    };
+    let write_row = |buf: &mut String, cells: &[String], widths: &[usize]| {
+        buf.push('|');
+        for (cell, &w) in cells.iter().zip(widths.iter()) {
+            buf.push(' ');
+            buf.push_str(cell);
+            let pad = w.saturating_sub(cell.chars().count());
+            for _ in 0..pad {
+                buf.push(' ');
+            }
+            buf.push_str(" |");
+        }
+        buf.push('\n');
+    };
+
+    write_border(&mut out, &widths);
+    write_row(&mut out, &result.columns, &widths);
+    write_border(&mut out, &widths);
+    for row in &formatted_rows {
+        write_row(&mut out, row, &widths);
+    }
+    write_border(&mut out, &widths);
+    out.push_str(&format!(
+        "({} {}, {:.2} ms)\n",
+        result.row_count,
+        if result.row_count == 1 { "row" } else { "rows" },
+        result.elapsed_us as f64 / 1000.0
+    ));
+    out
+}
+
+#[cfg(feature = "sql")]
+fn format_sql_cell(val: &Value) -> String {
+    match val {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.replace(['\r', '\n'], " "),
+        Value::Array(_) | Value::Object(_) => serde_json::to_string(val).unwrap_or_default(),
+    }
 }

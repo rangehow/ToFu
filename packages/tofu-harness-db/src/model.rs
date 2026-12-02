@@ -168,6 +168,18 @@ pub enum StepRole {
 }
 
 impl StepRole {
+    /// Returns the canonical snake_case wire/SQL name for this step role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StepRole::System => "system",
+            StepRole::User => "user",
+            StepRole::Assistant => "assistant",
+            StepRole::Tool => "tool",
+            StepRole::Checkpoint => "checkpoint",
+            StepRole::Compaction => "compaction",
+        }
+    }
+
     fn tag_byte(self) -> u8 {
         match self {
             StepRole::System => 1,
@@ -193,6 +205,17 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
+    /// Returns the canonical snake_case wire/SQL name for this step status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StepStatus::Pending => "pending",
+            StepStatus::Running => "running",
+            StepStatus::Completed => "completed",
+            StepStatus::Failed => "failed",
+            StepStatus::Interrupted => "interrupted",
+        }
+    }
+
     fn tag_byte(self) -> u8 {
         match self {
             StepStatus::Pending => 1,
@@ -342,6 +365,18 @@ pub enum ToolEffectState {
     },
     /// Tool failed deterministically with an explicit error payload.
     Failed { error: String },
+}
+
+impl ToolEffectState {
+    /// Returns the canonical snake_case state kind tag for this tool effect.
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            ToolEffectState::Intent => "intent",
+            ToolEffectState::Running => "running",
+            ToolEffectState::Completed { .. } => "completed",
+            ToolEffectState::Failed { .. } => "failed",
+        }
+    }
 }
 
 /// Durable ledger entry tracking one tool call's intent or completion outcome.

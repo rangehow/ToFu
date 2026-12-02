@@ -118,6 +118,18 @@ pub enum HarnessError {
     /// Authentication or bearer token check failed.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+
+    /// Read-only SQL authorizer denied a disallowed SQL action (DML, DDL, PRAGMA, ATTACH, etc.).
+    #[error("SQL operation denied by read-only authorizer: {0}")]
+    SqlAuthorizerDenied(String),
+
+    /// Analytical SQL syntax, binding, or execution failure.
+    #[error("SQL error: {0}")]
+    SqlError(String),
+
+    /// Analytical SQL statement exceeded its structural execution deadline.
+    #[error("SQL statement deadline exceeded: {0}")]
+    SqlTimeout(String),
 }
 
 impl HarnessError {
@@ -164,6 +176,9 @@ impl HarnessError {
             HarnessError::ChainIntegrityViolation(_) => "chain_integrity_violation",
             HarnessError::CorruptData(_) => "corrupt_data",
             HarnessError::Unauthorized(_) => "unauthorized",
+            HarnessError::SqlAuthorizerDenied(_) => "sql_authorizer_denied",
+            HarnessError::SqlError(_) => "sql_error",
+            HarnessError::SqlTimeout(_) => "sql_timeout",
         }
     }
 
@@ -171,8 +186,11 @@ impl HarnessError {
     pub fn http_status(&self) -> u16 {
         match self {
             HarnessError::Unauthorized(_) => 401,
+            HarnessError::SqlAuthorizerDenied(_) => 403,
+            HarnessError::SqlTimeout(_) => 408,
             HarnessError::InvalidArgument(_)
             | HarnessError::Json(_)
+            | HarnessError::SqlError(_)
             | HarnessError::CannotDeleteDefaultBranch { .. } => 400,
             HarnessError::Index(
                 IndexError::InvalidArgument(_)

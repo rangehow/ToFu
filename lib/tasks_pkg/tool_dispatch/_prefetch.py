@@ -95,36 +95,26 @@ def speculative_admission_safe(task, name, call_id, args):
         return False
     if not _speculative_approval_safe(task, name, call_id, args):
         return False
+    from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
     from lib.tools.effect_recovery import effect_recovery_policy
     documents = task.get('_toolContractDocumentsByName')
-    # Legacy standalone callers predate the request-owned contract map; the
-    # streaming set itself is the fixed read-only allow-list.
-    if documents is not None:
-        policy = effect_recovery_policy(documents, name)
-        document = documents.get(name) if isinstance(documents, dict) else None
-        # The streaming set is a fixed read-only capability list. Its live
-        # search declaration may be `idempotent`; only reconcile-class or
-        # write-like declarations must wait for the common handler's effect
-        # fence. A present map with no declaration is not evidence.
-        if (policy not in ('read_only', 'idempotent')
-                or not isinstance(document, dict)
-                or document.get('permission') != 'read'
-                or document.get('idempotency') not in ('read_only', 'idempotent')):
-            return False
-    if task.get('_preparedToolEffects') is not None:
-        return False
-    if task.get('_executionLimitReason'):
-        return False
+    policy = effect_recovery_policy(documents, name) if documents is not None else ''
+    doc = documents.get(name) if isinstance(documents, dict) else None
     budget = task.get('_executionBudget')
-    for limits in ((task.get('config') or {}).get('executionLimits'),
-                   getattr(budget, 'limits', None)):
-        if isinstance(limits, dict) and any(
-                limits.get(key) is not None
-                for key in ('max_tokens', 'max_tool_calls', 'deadline')):
-            return False
-    # A project Worker's existing `_execute_one` admission is the single live
-    # authority check; it runs there before the domain handler and provider.
-    return True
+    cfg_limits = (task.get('config') or {}).get('executionLimits')
+    budget_limits = getattr(budget, 'limits', None)
+    return bool(_rust_call('dispatch.speculative_admission_policy_ok', {
+        'has_prepared_effects': task.get('_preparedToolEffects') is not None,
+        'has_execution_limit_reason': bool(task.get('_executionLimitReason')),
+        'has_contract_documents': documents is not None,
+        'effect_recovery_policy': policy,
+        'document': (
+            {'permission': doc.get('permission'), 'idempotency': doc.get('idempotency')}
+            if isinstance(doc, dict) else None
+        ),
+        'config_execution_limits': cfg_limits if isinstance(cfg_limits, dict) else None,
+        'budget_limits': budget_limits if isinstance(budget_limits, dict) else None,
+    }))
 
 
 def _content(value):

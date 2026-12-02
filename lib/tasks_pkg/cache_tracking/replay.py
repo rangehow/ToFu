@@ -193,28 +193,10 @@ def load_probe_dump_rounds(dump_dir: str,
 
 
 def aggregate_round_records(lines) -> dict:
-    """Tally ``bucket`` counts from a stream of ``[CacheRoundRecord]`` log lines.
-
-    THE POST-DEPLOY 'grep | count' the objective needs: after one clean deploy,
-    ``grep '[CacheRoundRecord]' logs/app.log`` and feed the lines here to get
-    the real-traffic client-vs-upstream breakdown — no probe, no replay, no
-    restart-to-verify. Each matching line carries a JSON payload emitted by
-    ``detect_cache_break._emit_round_record``. Non-matching / malformed lines
-    are skipped. Returns ``{bucket: count}``.
-    """
-    counts: dict[str, int] = {}
-    for line in lines or ():
-        if '[CacheRoundRecord]' not in line:
-            continue
-        try:
-            payload = line.split('[CacheRoundRecord]', 1)[1].strip()
-            rec = json.loads(payload)
-        except (ValueError, IndexError) as _e:
-            logger.debug('aggregate round records: unparseable/short/malformed (%s)', _e)
-            continue
-        b = rec.get('bucket')
-        if b:
-            counts[b] = counts.get(b, 0) + 1
-    return counts
+    """Tally ``bucket`` counts from a stream of ``[CacheRoundRecord]`` log lines (Rust-backed)."""
+    from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
+    return dict(_rust_call('cache.aggregate_round_records', {
+        'lines': list(lines or ()),
+    }))
 
 

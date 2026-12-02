@@ -98,6 +98,7 @@ from lib.tasks_pkg.tool_dispatch._execution import (
     _ToolCollectionExpiry as _ToolCollectionExpiry,
     _WRITE_SENSITIVE_READ_TOOLS as _WRITE_SENSITIVE_READ_TOOLS,
 )
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 from lib.tasks_pkg.tool_dispatch._reuse import try_reuse_tool_result
 from lib.tasks_pkg.tool_dispatch._labels import artifact_reader_callable
 
@@ -107,34 +108,27 @@ logger = get_logger(__name__)
 def _tool_result_recovery_policy(task: dict[str, Any], tool_name: str) -> str:
     """Resolve overflow recovery only from the request-owned tool contract."""
     documents = (task or {}).get('_toolContractDocumentsByName') or {}
-    document = documents.get(tool_name) if isinstance(documents, dict) else None
-    policy = (document.get('resultRecovery')
-              if isinstance(document, dict) else 'artifact')
-    policy = str(policy or 'artifact').strip().lower()
-    return policy if policy in {'artifact', 'source', 'none'} else 'artifact'
+    doc = documents.get(tool_name) if isinstance(documents, dict) else None
+    return str(_rust_call('dispatch.tool_result_recovery_policy', {
+        'tool_name': tool_name,
+        'documents': {tool_name: {'resultRecovery': doc.get('resultRecovery')}}
+        if isinstance(doc, dict) else {},
+    }))
 
 
 def _source_retry_safe(task: dict[str, Any], tool_name: str) -> bool:
-    """Whether asking the tool again repeats no effect (read-only/idempotent).
-
-    A partial result whose caller cannot read its artifact names the source
-    tool instead, but only when calling it again is harmless.
-    """
+    """Whether asking the tool again repeats no effect (read-only/idempotent)."""
     documents = (task or {}).get('_toolContractDocumentsByName') or {}
-    document = documents.get(tool_name) if isinstance(documents, dict) else None
-    return (isinstance(document, dict)
-            and document.get('effectRecovery') in {'read_only', 'idempotent'})
+    doc = documents.get(tool_name) if isinstance(documents, dict) else None
+    return bool(_rust_call('dispatch.source_retry_safe', {
+        'tool_name': tool_name,
+        'documents': {tool_name: {'effectRecovery': doc.get('effectRecovery')}}
+        if isinstance(doc, dict) else {},
+    }))
 
 
 def _post_tool_snapshot_enabled(task: dict[str, Any]) -> bool:
-    """Whether to emit the per-round post-tool ``kind='state'`` wire snapshot.
-
-    The snapshot is a DEBUG-only mirror that deep-copies + re-sanitizes the
-    WHOLE message history every round (O(history)); for unattended / autonomous
-    tasks there is no interactive debug UI to consume it, so it is pure
-    overhead. Attended (interactive) tasks keep it. Env override:
-    ``TOFU_POST_TOOL_SNAPSHOT=1`` forces on, ``=0`` forces off.
-    """
+    """Whether to emit the per-round post-tool ``kind='state'`` wire snapshot."""
     raw = os.environ.get('TOFU_POST_TOOL_SNAPSHOT', '').strip().lower()
     if raw in ('1', 'true', 'on', 'yes'):
         return True
@@ -147,11 +141,11 @@ def _blocked_multi_agent_write(
         tc: dict[str, Any], fn_name: str, banned_tools: frozenset) -> str:
     """Return the non-root agent name when its mutation must be refused."""
     caller = tc.get('caller') if isinstance(tc, dict) else None
-    if not isinstance(caller, dict) or caller.get('type') != 'multi_agent':
-        return ''
-    agent_name = str(caller.get('agent_name') or '')
-    return (agent_name if agent_name and agent_name != '/root'
-            and fn_name in banned_tools else '')
+    return str(_rust_call('dispatch.blocked_multi_agent_write', {
+        'tc': {'caller': caller} if isinstance(caller, dict) else {},
+        'fn_name': fn_name,
+        'banned_tools': sorted(banned_tools),
+    }))
 
 
 def _collect_used_tool_call_ids(
@@ -161,41 +155,37 @@ def _collect_used_tool_call_ids(
     current_round_entries: tuple[dict[str, Any], ...] = (),
     exclude_trailing_assistant: bool = False,
 ) -> set[str]:
-    """Index call ids that belong to earlier or enclosing tool occurrences.
-
-    Top-level and nested dispatch both receive their current assistant carrier
-    as the trailing message, while parsing has already appended the current
-    round entries to ``task['toolRounds']``.  Callers performing historical
-    collision detection exclude those exact current objects.  The minting
-    fallback scans everything because a generated id must be globally unique.
-    """
-    seen: set[str] = set()
-    message_limit = len(messages or ())
-    if (exclude_trailing_assistant and message_limit
-            and isinstance(messages[-1], dict)
-            and messages[-1].get('role') == 'assistant'
-            and messages[-1].get('tool_calls')):
-        message_limit -= 1
-    for msg in (messages or ())[:message_limit]:
-        if not isinstance(msg, dict):
-            continue
-        tcid = msg.get('tool_call_id')
-        if tcid:
-            seen.add(str(tcid))
-        for tc in msg.get('tool_calls') or ():
-            if isinstance(tc, dict) and tc.get('id'):
-                seen.add(str(tc.get('id')))
-
+    """Index call ids that belong to earlier or enclosing tool occurrences."""
+    projected_msgs = [
+        {
+            'role': msg.get('role'),
+            'tool_call_id': msg.get('tool_call_id'),
+            'tool_calls': [
+                {'id': str(tc.get('id'))}
+                for tc in (msg.get('tool_calls') or ())
+                if isinstance(tc, dict) and tc.get('id')
+            ],
+        }
+        if isinstance(msg, dict) else {}
+        for msg in (messages or ())
+    ]
     current_entry_ids = {id(entry) for entry in current_round_entries}
-    for row in (task or {}).get('toolRounds') or ():
-        if (isinstance(row, dict) and id(row) not in current_entry_ids
-                and row.get('toolCallId')):
-            seen.add(str(row.get('toolCallId')))
+    round_call_ids = [
+        str(row.get('toolCallId'))
+        for row in ((task or {}).get('toolRounds') or ())
+        if isinstance(row, dict) and id(row) not in current_entry_ids and row.get('toolCallId')
+    ]
+    receipt_ids: list[str] = []
     receipts = (task or {}).get('_tool_call_id_receipts')
     if isinstance(receipts, dict):
         with _tool_receipt_lock(task):
-            seen.update(str(call_id) for call_id in receipts)
-    return seen
+            receipt_ids = [str(call_id) for call_id in receipts]
+    return set(_rust_call('dispatch.collect_used_tool_call_ids', {
+        'messages': projected_msgs,
+        'exclude_trailing_assistant': bool(exclude_trailing_assistant),
+        'round_call_ids': round_call_ids,
+        'receipt_ids': receipt_ids,
+    }))
 
 
 def _mint_fresh_call_id(
@@ -551,62 +541,29 @@ _SEARCH_RESULTS_TRUNCATION_MARKER = (
     '\n… [search-result text truncated to fit the turn accumulator budget]')
 
 
-def _utf8_len(text: str) -> int:
-    return len(text.encode('utf-8', errors='replace'))
-
-
-def _truncate_to_utf8_bytes(text: str, max_bytes: int) -> str:
-    """Longest prefix of *text* whose UTF-8 encoding is <= *max_bytes*."""
-    if max_bytes <= 0:
-        return ''
-    encoded = text.encode('utf-8', errors='replace')
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode('utf-8', errors='ignore')
-
-
 def _trim_search_results_accumulator(results: list[str]) -> None:
     """Bound *results* to :data:`SEARCH_RESULTS_ACCUM_BYTES`, newest kept."""
     if not results:
         return
-    newest = results[-1]
-    if _utf8_len(newest) > SEARCH_RESULTS_ACCUM_BYTES:
-        marker = _SEARCH_RESULTS_TRUNCATION_MARKER
-        head_budget = max(0, SEARCH_RESULTS_ACCUM_BYTES - _utf8_len(marker))
-        results[:] = [_truncate_to_utf8_bytes(newest, head_budget) + marker]
-        return
-    total = sum(_utf8_len(item) for item in results)
-    while total > SEARCH_RESULTS_ACCUM_BYTES and len(results) > 1:
-        total -= _utf8_len(results.pop(0))
+    results[:] = _rust_call('dispatch.search_results_append', {
+        'results': [str(r) for r in results],
+        'max_bytes': SEARCH_RESULTS_ACCUM_BYTES,
+    })
 
 
 def _append_search_result_text(results: list[str], text: str) -> None:
-    """Append one distinct search/fetch result and re-enforce the budget.
-
-    A dedup replay or a repeated prefetch of one page settles to the same
-    text; it moves to the newest position instead of being weighed twice.
-    """
-    text = str(text)
-    if text in results:
-        results.remove(text)
-    results.append(text)
-    _trim_search_results_accumulator(results)
+    """Append one distinct search/fetch result and re-enforce the budget."""
+    results[:] = _rust_call('dispatch.search_results_append', {
+        'results': [str(r) for r in results],
+        'text': str(text),
+        'max_bytes': SEARCH_RESULTS_ACCUM_BYTES,
+    })
 
 
 def _record_round_search_evidence(
     task, parsed_tcs, tool_results, tool_verdicts, results: list[str],
 ) -> None:
-    """Admit this round's web evidence for the no-prose fallback, in call order.
-
-    A result is evidence only when its tool is in ``SEARCH_EVIDENCE_TOOLS``,
-    its producer declared it (the handler's ``is_search``, or the dedup or
-    prefetch cache entry that replays it) and the call settled ``done``: no
-    other tool's receipt, failed result or non-page read ever is. The text is
-    the call's final ``toolContent``, read after the round aggregate budget,
-    so every path (handler, streaming prefetch, dedup replay, native gateway)
-    records exactly what the model received, never a producer's raw text or a
-    cached internal envelope.
-    """
+    """Admit this round's web evidence for the no-prose fallback, in call order."""
     for _tc, fn_name, tc_id, _args, _rn, round_entry, _parse_error in parsed_tcs:
         settled = (round_entry or {}).get('toolContent')
         if (fn_name in SEARCH_EVIDENCE_TOOLS
@@ -622,34 +579,12 @@ def bounded_search_results_text(
     results: list[str],
     separator: str = _SEARCH_RESULTS_FALLBACK_SEPARATOR,
 ) -> str:
-    """Join search results, keeping the JOINED output within the byte budget.
-
-    Newest results are kept first; the oldest are dropped when the budget is
-    exhausted, and a single result larger than the budget is head-truncated
-    with a marker. Used by the orchestrator's no-prose fallback so a list
-    that bypassed the accumulator still cannot re-send an unbounded corpus.
-    """
-    sep_len = _utf8_len(separator)
-    kept: list[str] = []
-    total = 0
-    for item in reversed(results):
-        if not isinstance(item, str):
-            item = str(item)
-        sep_cost = sep_len if kept else 0
-        room = SEARCH_RESULTS_ACCUM_BYTES - total - sep_cost
-        if room <= 0:
-            break
-        if _utf8_len(item) > room:
-            marker = _SEARCH_RESULTS_TRUNCATION_MARKER
-            head_budget = room - _utf8_len(marker)
-            if head_budget > 0:
-                item = _truncate_to_utf8_bytes(item, head_budget) + marker
-            else:
-                item = _truncate_to_utf8_bytes(item, room)
-        kept.append(item)
-        total += sep_cost + _utf8_len(item)
-    kept.reverse()
-    return separator.join(kept)
+    """Join search results, keeping the JOINED output within the byte budget."""
+    return str(_rust_call('dispatch.bounded_search_results_text', {
+        'results': [str(item) for item in results],
+        'separator': separator,
+        'max_bytes': SEARCH_RESULTS_ACCUM_BYTES,
+    }))
 
 
 def _register_spilled_artifact_origin(task, round_entry, tool_name, content):
@@ -1281,41 +1216,16 @@ def _settle_tool_result(
 
 
 def _screenshot_display_content(model: str, tool_content: dict) -> tuple[str, bool]:
-    """Resolve what a screenshot result should DISPLAY, and whether the active
-    model can actually see it.
-
-    Returns ``(display_text, is_no_vision)``.
-
-    WHY THIS IS A FUNCTION (). The screenshot branch used to live
-    entirely in the post-phase, justified as "the verdict depends on the model's
-    vision capability, which is resolved later". That reasoning was WRONG:
-    ``model`` is a parameter of ``execute_tool_pipeline`` and
-    ``model_supports_vision(model) -> bool`` is a pure function of it, so the
-    verdict is knowable the instant the tool returns. Measured consequence of
-    the old placement: a zero-cost screenshot beside a 1.2s ``web_search``
-    emitted its ``tool_complete`` AFTER the slow sibling — and a browser
-    screenshot is one of the calls a user is most likely to read as "stuck".
-
-    Only the MESSAGE side genuinely has to stay in the post-phase: appending the
-    multimodal / placeholder ``role:'tool'`` message must follow the model's
-    original tool-call order.
-    """
-    if model and not model_supports_vision(model):
-        # Text-only model: never build an image_url block (build_body would
-        # strip it later and leave a misleading "analyze it visually" text).
-        # Return a truthful result so the model knows the image is unreadable
-        # and stops re-rendering / re-reading images.
-        custom_fallback = tool_content.get('_no_vision_fallback')
-        if custom_fallback:
-            return (str(custom_fallback), True)
-        return (
-            '[Image not shown — the current model (%s) has no vision '
-            'support, so this image cannot be analyzed. Do not retry '
-            'reading images; rely on text, code, and test output '
-            'instead.]' % model,
-            True,
-        )
-    return (tool_content.get('_text_fallback', '') or 'Image captured.', False)
+    """Resolve what a screenshot result should DISPLAY, and whether the model sees it."""
+    res = _rust_call('dispatch.screenshot_display_content', {
+        'model': model or '',
+        'supports_vision': bool(model_supports_vision(model)) if model else True,
+        'tool_content': {
+            '_no_vision_fallback': tool_content.get('_no_vision_fallback'),
+            '_text_fallback': tool_content.get('_text_fallback'),
+        },
+    })
+    return str(res['text']), bool(res['no_vision'])
 
 
 _INLINE_MODEL_IMAGE_MAX_BYTES = 256 * 1024
@@ -2022,38 +1932,16 @@ def _mcp_image_refs_for_call(task, call_id) -> list:
 
 
 def _mcp_image_blocks_for_model(task, text, payloads, call_id) -> list:
-    """Multimodal content blocks: text + one image block per payload.
-
-    Persisted images become ``tofu-media:<attachmentId>`` refs, which
-    build_body's owner-scoped validation resolves to inline base64 for BOTH
-    the live message and the replayed toolModelContent. A payload whose
-    capture failed falls back to its inline data URL within the per-image
-    budget, else to a truthful text marker — never silently dropped.
-    """
+    """Multimodal content blocks: text + one image block per payload."""
     from lib.mcp.result_content import MAX_MCP_IMAGE_BYTES
 
-    ref_by_ordinal = {
-        ref.get('sourceOrdinal'): ref
-        for ref in _mcp_image_refs_for_call(task, call_id)
-    }
-    blocks = [{'type': 'text', 'text': str(text)}]
-    for ordinal, payload in enumerate(payloads):
-        ref = ref_by_ordinal.get(ordinal)
-        attachment_id = str((ref or {}).get('attachmentId') or '')
-        if attachment_id:
-            blocks.append({'type': 'image_url',
-                           'image_url': {'url': f'tofu-media:{attachment_id}'}})
-            continue
-        compact = ''.join(payload['data'].split())
-        mime = str(payload.get('mimeType') or 'image/png')
-        if (len(compact) * 3) // 4 <= MAX_MCP_IMAGE_BYTES:
-            blocks.append({'type': 'image_url',
-                           'image_url': {'url': f'data:{mime};base64,{compact}'}})
-        else:
-            blocks.append({'type': 'text', 'text': (
-                f'[tool image {ordinal} unavailable: media capture failed '
-                f'for call {call_id}]')})
-    return blocks
+    return list(_rust_call('dispatch.mcp_image_blocks_for_model', {
+        'text': str(text),
+        'payloads': payloads,
+        'refs': _mcp_image_refs_for_call(task, call_id),
+        'call_id': str(call_id),
+        'max_mcp_image_bytes': int(MAX_MCP_IMAGE_BYTES),
+    }))
 
 
 def _prepare_mcp_image_replay(task, row, content, model, tool_name, call_id):
@@ -2143,23 +2031,15 @@ def _missing_tool_result(task, name, call_id, round_entry):
 
     policy = effect_recovery_policy(task.get('_toolContractDocumentsByName'), name)
     effect = (round_entry or {}).get('executionEffect')
-    retryable = policy in {'read_only', 'idempotent'} and (
-        effect is None or isinstance(effect, dict) and effect.get('recovery') == policy)
-    if retryable:
-        next_action = (
-            'The declared recovery policy permits retry through the normal tool '
-            'gateway and its authorization checks. Continue independent authorized '
-            'work if result collection fails again.')
-    else:
-        next_action = (
-            'Inspect the existing operation status or durable receipt before '
-            'repeating this call; its effects are unconfirmed. Continue independent '
-            'authorized work and report any unresolved outcome.')
+    spec = _rust_call('dispatch.missing_tool_result_spec', {
+        'name': name,
+        'call_id': call_id,
+        'policy': policy,
+        'execution_effect': effect if isinstance(effect, dict) else (None if effect is None else str(effect)),
+    })
     return typed_tool_error(
-        'tool_result_missing', retryable=retryable, next_action=next_action,
-        message=f'The harness did not collect a result for tool "{name}" '
-                f'(call "{call_id}"). Tool availability and execution outcome '
-                'cannot be inferred from the missing receipt.',
+        'tool_result_missing', retryable=bool(spec['retryable']),
+        next_action=str(spec['next_action']), message=str(spec['message']),
     ).to_envelope_text()
 
 
@@ -2778,63 +2658,29 @@ def _unbounded_occurrence(name, arguments, write_tools) -> bool:
 
 
 def _declared_parallel_names(task, cfg, write_tools, confirmation_tools):
-    """Resolve the optional read-only qualification / serial rollback switch.
-
-    ``parallel_tool_names`` absent keeps the owner-decided 2026-10-28
-    scheduler: every admitted call starts at once, with only same-target
-    ordering. An explicit list selects the conservative mode: only the named
-    side-effect-free reads may overlap; every other call (writes, ordered
-    state, gateways, confirmation-gated calls, human waits) is a barrier that
-    waits for every earlier call and holds every later call. ``[]`` is the
-    full serial rollback.
-
-    The list is validated before admission so a typo can never silently
-    serialize or overlap a call with an effect. Names outside the write,
-    ordered-state, gateway and confirmation partitions are accepted; an
-    unknown name is inert because it cannot match an admitted call.
-    """
+    """Resolve the optional read-only qualification / serial rollback switch."""
     if not isinstance(cfg, dict) or 'parallel_tool_names' not in cfg:
         return None
-    names = cfg.get('parallel_tool_names')
-    if (not isinstance(names, list)
-            or any(not isinstance(name, str) or not name for name in names)
-            or len(names) != len(set(names))):
-        raise ValueError(
-            'parallel_tool_names must be a list of unique non-empty tool names')
-    forbidden = (set(write_tools) | set(_ORDERED_STATE_TOOLS)
-                 | set(GATEWAY_TOOL_NAMES) | set(confirmation_tools))
-    invalid = sorted(set(names) & forbidden)
-    if invalid:
-        raise ValueError(
-            'parallel_tool_names may name only side-effect-free read tools; '
-            'refused: ' + ', '.join(invalid))
-    return frozenset(names)
+    res = _rust_call('dispatch.declared_parallel_names', {
+        'cfg': {'parallel_tool_names': cfg.get('parallel_tool_names')},
+        'write_tools': sorted(write_tools),
+        'gateway_tool_names': sorted(GATEWAY_TOOL_NAMES),
+        'confirmation_tools': sorted(confirmation_tools),
+    })
+    return None if res is None else frozenset(res)
 
 
 def _qualified_call_predecessors(admitted, predecessors, parallel_names):
-    """Add provider-order barriers around every non-qualified call.
-
-    A qualified read waits for every earlier barrier, so it can never observe
-    a write that was issued before it. A non-qualified call waits for every
-    earlier call, so it can never start before a read or write it follows.
-    Qualified reads may overlap each other. All waits point at earlier
-    futures, so the graph stays acyclic.
-    """
-    ordered_ids: list[str] = []
-    barrier_ids: list[str] = []
-    qualified: dict[str, tuple[str, ...]] = {}
-    for item in admitted:
-        call_id = item[2]
-        inherited = list(predecessors.get(call_id, ()))
-        if item[1] in parallel_names and not item[6]:
-            inherited.extend(barrier_ids)
-        else:
-            inherited.extend(ordered_ids)
-        qualified[call_id] = tuple(dict.fromkeys(inherited))
-        ordered_ids.append(call_id)
-        if item[1] not in parallel_names or item[6]:
-            barrier_ids.append(call_id)
-    return qualified
+    """Add provider-order barriers around every non-qualified call."""
+    res = _rust_call('dispatch.qualified_call_predecessors', {
+        'admitted': [
+            {'call_id': item[2], 'name': item[1], 'has_parse_error': bool(item[6])}
+            for item in admitted
+        ],
+        'predecessors': {k: list(v) for k, v in predecessors.items()},
+        'parallel_names': sorted(parallel_names),
+    })
+    return {k: tuple(v) for k, v in res.items()}
 
 
 def _plan_admitted_calls(task, admitted, project_path, write_tools,
@@ -3213,65 +3059,8 @@ def _run_tool_pipeline(
 
 
 def _append_screenshot_message(messages, tc_id, tool_content):
-    """Convert a screenshot dict into a multimodal tool message and append it.
-
-    Parameters
-    ----------
-    messages : list[dict]
-        Conversation messages — appended in-place.
-    tc_id : str
-        The tool_call_id to associate with the result message.
-    tool_content : dict
-        Screenshot dict with keys ``dataUrl``, ``format``, ``originalSize``,
-        ``compressedSize``, ``compressionApplied``.
-    """
-    # A multi-image batch (read_files of several images) carries every image
-    # in ``images``; otherwise treat the dict itself as the single image.
-    if isinstance(tool_content.get('_modelReplayBlocks'), list):
-        import copy
-        messages.append({'role': 'tool', 'tool_call_id': tc_id,
-                         'content': copy.deepcopy(tool_content['_modelReplayBlocks']),
-                         '_modelImageSources': list(tool_content.get('_modelReplaySources') or [])})
-        return
-    img_dicts = tool_content.get('images') or [tool_content]
-
-    def _data_url_parts(img):
-        du = img.get('dataUrl', '')
-        if du.startswith('data:'):
-            header, b64 = du.split(',', 1)
-            return header.split(':')[1].split(';')[0], b64
-        return f'image/{img.get("format", "png")}', du
-
-    content_blocks = []
-    for img in img_dicts:
-        media_type, b64_data = _data_url_parts(img)
-        content_blocks.append({
-            'type': 'image_url',
-            'image_url': {'url': f'data:{media_type};base64,{b64_data}'},
-        })
-
-    # Use custom text description if provided (e.g. image gen results),
-    # otherwise fall back to the generic screenshot description.
-    text_desc = tool_content.get('_text_fallback')
-    if not text_desc:
-        fmt = tool_content.get('format', 'png')
-        orig_size = tool_content.get('originalSize', 0)
-        comp_size = tool_content.get('compressedSize', 0)
-        size_info = f'{comp_size:,} bytes'
-        if tool_content.get('compressionApplied') and orig_size:
-            size_info = f'{orig_size:,} → {comp_size:,} bytes (compressed)'
-        text_desc = (
-            f'📸 Screenshot captured ({fmt}, {size_info}). '
-            f'The image above shows the current visible area of the page. '
-            f'Analyze it visually.'
-        )
-    if len(img_dicts) > 1:
-        text_desc = f'{len(img_dicts)} images loaded above.\n{text_desc}'
-
-    content_blocks.append({'type': 'text', 'text': text_desc})
-
-    messages.append({
-        'role': 'tool',
-        'tool_call_id': tc_id,
-        'content': content_blocks,
-    })
+    """Convert a screenshot dict into a multimodal tool message and append it."""
+    messages.append(_rust_call('dispatch.build_screenshot_message', {
+        'tc_id': tc_id,
+        'tool_content': tool_content,
+    }))

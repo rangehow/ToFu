@@ -39,6 +39,8 @@ use crate::wire::{self, Protocol, SealedRequest};
 
 use super::cancel::{CancelGuard, CancelToken};
 use super::ports::{ProviderPort, ProviderRequest, StreamItem};
+use super::provider_adapters::{apply_vendor_adaptations, ProviderVendor};
+use super::provider_routing::ResolvedProviderRoute;
 use super::types::{ProviderOutcome, ToolCall};
 
 pub struct RequestOptions<'a> {
@@ -1583,6 +1585,184 @@ impl std::fmt::Debug for WireEndpointTarget {
     }
 }
 
+impl WireEndpointTarget {
+    /// Convert a storage-resolved route into a wire endpoint target, preserving
+    /// vendor defaults, OAuth bearer authentication, and keyless local-serve semantics.
+    pub fn from_resolved(resolved: ResolvedProviderRoute, default_max_tokens: u64) -> Self {
+        let mut extra_headers = resolved.extra_headers;
+        for &(name, value) in resolved.vendor.default_headers() {
+            if !extra_headers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                extra_headers.push((name.to_owned(), value.to_owned()));
+            }
+        }
+        let api_key = if resolved.oauth_bearer {
+            // Send OAuth token strictly as `Authorization: Bearer <token>` and
+            // omit API-key-only headers (`x-api-key`, `x-goog-api-key`).
+            let bearer = format!("Bearer {}", resolved.api_key);
+            if let Some(slot) = extra_headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                slot.1 = bearer;
+            } else {
+                extra_headers.push(("Authorization".to_owned(), bearer));
+            }
+            String::new()
+        } else {
+            resolved.api_key
+        };
+        Self {
+            wire_model_id: resolved.wire_model_id,
+            base_url: resolved.base_url,
+            api_key,
+            protocol: resolved.dialect.to_protocol(),
+            extra_headers,
+            inference_profile: resolved.inference_profile,
+            max_tokens: resolved.max_output_tokens.unwrap_or(default_max_tokens),
+        }
+    }
+
+    pub fn endpoint_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.protocol.name(),
+            self.base_url.trim_end_matches('/'),
+            self.wire_model_id
+        )
+    }
+}
+
+/// Circuit breaker state for one upstream provider endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Debug, Clone)]
+struct EndpointCircuit {
+    consecutive_failures: u32,
+    opened_at_ms: Option<u64>,
+    last_failure_ms: u64,
+}
+
+/// Thread-safe per-endpoint circuit breaker shared across Turns in `tofu-engine serve`.
+///
+/// Opens an endpoint after `failure_threshold` consecutive transient upstream
+/// failures (429/5xx/dropped) so subsequent requests immediately route to healthy
+/// ranked fallback endpoints; transitions to `HalfOpen` after `cooldown` so the
+/// primary automatically recovers when healthy.
+pub struct ProviderCircuitBreaker {
+    failure_threshold: u32,
+    cooldown_ms: u64,
+    endpoints: Mutex<HashMap<String, EndpointCircuit>>,
+    clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl ProviderCircuitBreaker {
+    pub fn new(failure_threshold: u32, cooldown: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            failure_threshold: failure_threshold.max(1),
+            cooldown_ms: cooldown.as_millis() as u64,
+            endpoints: Mutex::new(HashMap::new()),
+            clock_ms: None,
+        })
+    }
+
+    pub fn with_clock(
+        failure_threshold: u32,
+        cooldown: Duration,
+        clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            failure_threshold: failure_threshold.max(1),
+            cooldown_ms: cooldown.as_millis() as u64,
+            endpoints: Mutex::new(HashMap::new()),
+            clock_ms: Some(clock_ms),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        match &self.clock_ms {
+            Some(f) => f(),
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn state(&self, endpoint_key: &str) -> CircuitState {
+        let now = self.now_ms();
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get(endpoint_key) else {
+            return CircuitState::Closed;
+        };
+        let Some(opened_at) = entry.opened_at_ms else {
+            return CircuitState::Closed;
+        };
+        if now.saturating_sub(opened_at) >= self.cooldown_ms {
+            CircuitState::HalfOpen
+        } else {
+            CircuitState::Open
+        }
+    }
+
+    pub fn record_success(&self, endpoint_key: &str) {
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(endpoint_key);
+    }
+
+    pub fn record_transient_failure(&self, endpoint_key: &str) -> CircuitState {
+        let now = self.now_ms();
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(endpoint_key.to_owned())
+            .or_insert(EndpointCircuit {
+                consecutive_failures: 0,
+                opened_at_ms: None,
+                last_failure_ms: now,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_failure_ms = now;
+        if entry.consecutive_failures >= self.failure_threshold {
+            entry.opened_at_ms = Some(now);
+            CircuitState::Open
+        } else {
+            CircuitState::Closed
+        }
+    }
+
+    /// Return endpoints that are `Closed` or `HalfOpen`; if EVERY endpoint is
+    /// `Open`, fall back to probing the oldest-failed endpoint so recovery never stalls.
+    pub fn select_available<'a>(
+        &self,
+        targets: &'a [WireEndpointTarget],
+    ) -> Vec<&'a WireEndpointTarget> {
+        let available: Vec<&WireEndpointTarget> = targets
+            .iter()
+            .filter(|t| self.state(&t.endpoint_key()) != CircuitState::Open)
+            .collect();
+        if !available.is_empty() || targets.is_empty() {
+            return available;
+        }
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = targets
+            .iter()
+            .min_by_key(|t| {
+                map.get(&t.endpoint_key())
+                    .map(|c| c.last_failure_ms)
+                    .unwrap_or(0)
+            })
+            .expect("targets non-empty");
+        vec![oldest]
+    }
+}
+
 /// Merge route/deployment/credential headers into a sealed request without
 /// clobbering transport framing headers (`host`, `content-length`, `connection`,
 /// `content-type`).
@@ -1658,6 +1838,7 @@ pub struct ResilientStreamingProvider<T> {
     pub working_dir: String,
     pub trace_id: String,
     pub sleep_fn: Option<SleepHook>,
+    pub circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
 }
 
 impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
@@ -1696,12 +1877,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             reasoning: self.reasoning.as_ref(),
         };
         let mut prepared = prepare(&wire_request, &options).map_err(|err| err.to_string())?;
+        let vendor = ProviderVendor::detect("", &target.base_url, &target.wire_model_id);
+        apply_vendor_adaptations(
+            &mut prepared.sealed,
+            target.protocol,
+            vendor,
+            target.api_key.is_empty(),
+            None,
+        );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
         Ok(prepared)
     }
 
-    /// Execute one request across ranked endpoints with bounded transient retry
-    /// and failover, returning the final `ProviderReport` and attempt count.
+    /// Execute one request across ranked endpoints with bounded transient retry,
+    /// circuit-breaker health filtering, and failover, returning the final
+    /// `ProviderOutcome` and attempt count.
     pub fn stream_with_stats(
         &self,
         request: &ProviderRequest,
@@ -1727,8 +1917,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         for pass in 0..=max_passes {
             let mut pass_retry_after: Option<u64> = None;
             let mut had_transient = false;
+            let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
+                Some(cb) => cb.select_available(targets),
+                None => targets.iter().collect(),
+            };
 
-            for target in targets {
+            for target in candidate_targets {
                 if cancel.is_cancelled() {
                     return (
                         ProviderOutcome::Cancelled {
@@ -1752,6 +1946,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 } else {
                     format!("{}-a{total_attempts}", self.trace_id)
                 };
+                let ep_key = target.endpoint_key();
 
                 match self
                     .transport
@@ -1771,6 +1966,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     Err(TransportFailure::Dropped(detail)) => {
                         // Zero response headers arrived and zero deltas emitted:
                         // safe to fail over / retry within bounded budget.
+                        if let Some(ref cb) = self.circuit_breaker {
+                            cb.record_transient_failure(&ep_key);
+                        }
                         had_transient = true;
                         last_outcome = Some(ProviderOutcome::Dropped {
                             partial_text: String::new(),
@@ -1799,12 +1997,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 && partial_text.is_empty()
                                 && is_transient_http_status(*status) =>
                             {
+                                if let Some(ref cb) = self.circuit_breaker {
+                                    cb.record_transient_failure(&ep_key);
+                                }
                                 had_transient = true;
                                 if let Some(secs) = header_retry_after {
                                     pass_retry_after =
                                         Some(pass_retry_after.map_or(secs, |prev| prev.max(secs)));
                                 }
                                 last_outcome = Some(report.outcome);
+                            }
+                            ProviderOutcome::Completed { .. } => {
+                                if let Some(ref cb) = self.circuit_breaker {
+                                    cb.record_success(&ep_key);
+                                }
+                                return (report.outcome, total_attempts);
                             }
                             _ => return (report.outcome, total_attempts),
                         }

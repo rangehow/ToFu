@@ -57,13 +57,11 @@ const LEGACY_ALLOWLIST = new Set([
   'application/25-conversation-bar.css',
   'settings/01-core-panels.css',
   'settings/02-mcp-apps.css',
-  'settings/03-model-visibility.css',
   'settings/04-search-network-advanced.css',
   'settings/05-remote-devices.css',
   'settings/06-model-routing-v2.css',
   'settings/07-access-matrix.css',
   'settings/08-local-deploy.css',
-  'settings/09-dropdown.css',
 ]);
 
 /** The token layer defines colors; everyone else consumes them. */

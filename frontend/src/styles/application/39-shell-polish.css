@@ -310,3 +310,65 @@
     opacity: 1;
   }
 }
+
+/* ── 6. Calm Token-Unified Log Clean Banner ────────────────────────────── */
+.log-clean-banner {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-panel);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius);
+}
+.log-clean-banner-info {
+  color: var(--text-secondary);
+}
+.log-clean-banner-info strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-tag {
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  border: var(--control-edge-inset) solid var(--border-light);
+  color: var(--text-secondary);
+}
+.log-clean-btn {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+}
+.log-clean-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+}
+.log-clean-btn.apply {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-btn.apply:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+.log-clean-btn.ai-compress {
+  background: var(--accent-subtle);
+  border-color: var(--border);
+  color: var(--accent);
+}
+.log-clean-btn.ai-compress:hover {
+  border-color: var(--accent);
+}
+.log-clean-btn.dismiss {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-tertiary);
+}
+.log-clean-btn.dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: transparent;
+}

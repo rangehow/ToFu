@@ -1022,55 +1022,7 @@
   animation:none;
 }
 
-/* ── Log clean banner — readable on ivory ── */
-[data-theme="tofu"] .log-clean-banner{
-  background:rgba(90,138,168,0.14);
-  border:2px solid rgba(90,138,168,0.35);
-  border-radius:var(--radius);
-  box-shadow:var(--clay-sm)}
-[data-theme="tofu"] .log-clean-banner-info{color:#3A6878}
-[data-theme="tofu"] .log-clean-banner-info strong{color:#2A5868}
-[data-theme="tofu"] .log-clean-tag{
-  background:rgba(90,138,168,0.18);
-  border:1px solid rgba(90,138,168,0.35);
-  color:#3A6878;
-  border-radius:var(--radius-sm)}
-[data-theme="tofu"] .log-clean-btn{
-  background:rgba(90,138,168,0.14);
-  border:2px solid rgba(90,138,168,0.35);
-  color:#2A5868;
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm)}
-[data-theme="tofu"] .log-clean-btn:hover{
-  background:rgba(90,138,168,0.25);
-  border-color:rgba(90,138,168,0.50)
-}
-[data-theme="tofu"] .log-clean-btn.apply{
-  background:rgba(90,138,168,0.20);
-  border-color:rgba(90,138,168,0.45);
-  color:#1A4858
-}
-[data-theme="tofu"] .log-clean-btn.apply:hover{
-  background:rgba(90,138,168,0.30)
-}
-[data-theme="tofu"] .log-clean-btn.ai-compress{
-  background:rgba(138,120,176,0.18);
-  border-color:rgba(138,120,176,0.40);
-  color:#5A4880
-}
-[data-theme="tofu"] .log-clean-btn.ai-compress:hover{
-  background:rgba(138,120,176,0.28)
-}
-[data-theme="tofu"] .log-clean-btn.dismiss{
-  background:transparent;
-  border-color:transparent;
-  color:#8A7A68;
-  box-shadow:none
-}
-[data-theme="tofu"] .log-clean-btn.dismiss:hover{
-  color:#5A4A38;
-  background:rgba(143,81,38,0.12)
-}
+/* ── Log clean banner — inherits unified editorial tokens from 39-shell-polish.css ── */
 
 /* ── Search/fetch result blocks — card style ── */
 [data-theme="tofu"] .search-result-title{color:#5A8AA8}

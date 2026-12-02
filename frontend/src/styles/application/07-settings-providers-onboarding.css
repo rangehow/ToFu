@@ -194,9 +194,9 @@
   line-height: 1.5;
 }
 .stg-auto-loading {
-  background: rgba(99, 102, 241, 0.08);
-  color: #6366f1;
-  border: 1.5px solid rgba(99, 102, 241, 0.25);
+  background: var(--info-bg);
+  color: var(--info-text);
+  border: 1px solid var(--info-border);
   animation: stgPulse 1.5s ease infinite;
 }
 @keyframes stgPulse {
@@ -204,14 +204,14 @@
   50% { opacity: 0.6; }
 }
 .stg-auto-success {
-  background: rgba(22, 163, 74, 0.08);
-  color: #16a34a;
-  border: 1.5px solid rgba(22, 163, 74, 0.25);
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
 }
 .stg-auto-error {
-  background: rgba(239, 68, 68, 0.08);
-  color: var(--s-blocked);
-  border: 1.5px solid rgba(239, 68, 68, 0.25);
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
 }
 
 /* ══════════════════════════════════════

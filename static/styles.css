@@ -1324,7 +1324,7 @@
   --warning-text:#8B560F;
   --warning-bg:rgba(139,86,15,0.06);
   --warning-border:rgba(139,86,15,0.25);
-  --info-text:#3F6E8C;
+  --info-text:#335E7A;
   --info-bg:rgba(94,144,174,0.12);
   --info-border:rgba(94,144,174,0.35);
   --signal-proactive-bg:rgba(124,92,184,0.10);
@@ -7126,36 +7126,36 @@ input.settings-mono {
 .stg-field { margin-bottom: var(--space-3); }
 .stg-field label {
   display: block;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: rgba(26, 24, 20, 0.55);
-  margin-bottom: 6px;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink-soft);
+  margin-bottom: var(--space-1);
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
-.stg-field .stg-hint { font-weight: 500; text-transform: none; letter-spacing: 0; opacity: 0.65; }
+.stg-field .stg-hint { display: block; margin-top: var(--space-1); font-size: var(--font-size-xs); font-weight: var(--weight-regular); text-transform: none; letter-spacing: 0; color: var(--text-tertiary); }
 .stg-field input:not(.stg-keys-input),
 .stg-field textarea,
 .stg-field select {
   width: 100%;
-  padding: 9px var(--space-3);
-  background: #fff;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-control);
   border: var(--s-border);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   box-shadow: none;
   color: var(--s-ink);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: var(--font-size-sm);
   outline: none;
   resize: vertical;
   box-sizing: border-box;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
 }
 .stg-field input:not(.stg-keys-input):focus,
 .stg-field textarea:focus,
 .stg-field select:focus {
-  border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow);
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
 }
 .stg-field-row {
   display: flex;
@@ -8174,9 +8174,9 @@ input.settings-mono {
   line-height: 1.5;
 }
 .stg-auto-loading {
-  background: rgba(99, 102, 241, 0.08);
-  color: #6366f1;
-  border: 1.5px solid rgba(99, 102, 241, 0.25);
+  background: var(--info-bg);
+  color: var(--info-text);
+  border: 1px solid var(--info-border);
   animation: stgPulse 1.5s ease infinite;
 }
 @keyframes stgPulse {
@@ -8184,14 +8184,14 @@ input.settings-mono {
   50% { opacity: 0.6; }
 }
 .stg-auto-success {
-  background: rgba(22, 163, 74, 0.08);
-  color: #16a34a;
-  border: 1.5px solid rgba(22, 163, 74, 0.25);
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
 }
 .stg-auto-error {
-  background: rgba(239, 68, 68, 0.08);
-  color: var(--s-blocked);
-  border: 1.5px solid rgba(239, 68, 68, 0.25);
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
 }
 
 /* ══════════════════════════════════════
@@ -15994,55 +15994,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
   animation:none;
 }
 
-/* ── Log clean banner — readable on ivory ── */
-[data-theme="tofu"] .log-clean-banner{
-  background:rgba(90,138,168,0.14);
-  border:2px solid rgba(90,138,168,0.35);
-  border-radius:var(--radius);
-  box-shadow:var(--clay-sm)}
-[data-theme="tofu"] .log-clean-banner-info{color:#3A6878}
-[data-theme="tofu"] .log-clean-banner-info strong{color:#2A5868}
-[data-theme="tofu"] .log-clean-tag{
-  background:rgba(90,138,168,0.18);
-  border:1px solid rgba(90,138,168,0.35);
-  color:#3A6878;
-  border-radius:var(--radius-sm)}
-[data-theme="tofu"] .log-clean-btn{
-  background:rgba(90,138,168,0.14);
-  border:2px solid rgba(90,138,168,0.35);
-  color:#2A5868;
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm)}
-[data-theme="tofu"] .log-clean-btn:hover{
-  background:rgba(90,138,168,0.25);
-  border-color:rgba(90,138,168,0.50)
-}
-[data-theme="tofu"] .log-clean-btn.apply{
-  background:rgba(90,138,168,0.20);
-  border-color:rgba(90,138,168,0.45);
-  color:#1A4858
-}
-[data-theme="tofu"] .log-clean-btn.apply:hover{
-  background:rgba(90,138,168,0.30)
-}
-[data-theme="tofu"] .log-clean-btn.ai-compress{
-  background:rgba(138,120,176,0.18);
-  border-color:rgba(138,120,176,0.40);
-  color:#5A4880
-}
-[data-theme="tofu"] .log-clean-btn.ai-compress:hover{
-  background:rgba(138,120,176,0.28)
-}
-[data-theme="tofu"] .log-clean-btn.dismiss{
-  background:transparent;
-  border-color:transparent;
-  color:#8A7A68;
-  box-shadow:none
-}
-[data-theme="tofu"] .log-clean-btn.dismiss:hover{
-  color:#5A4A38;
-  background:rgba(143,81,38,0.12)
-}
+/* ── Log clean banner — inherits unified editorial tokens from 39-shell-polish.css ── */
 
 /* ── Search/fetch result blocks — card style ── */
 [data-theme="tofu"] .search-result-title{color:#5A8AA8}
@@ -30856,4 +30808,66 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
   .message:focus-within .message-actions {
     opacity: 1;
   }
+}
+
+/* ── 6. Calm Token-Unified Log Clean Banner ────────────────────────────── */
+.log-clean-banner {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-panel);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius);
+}
+.log-clean-banner-info {
+  color: var(--text-secondary);
+}
+.log-clean-banner-info strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-tag {
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  border: var(--control-edge-inset) solid var(--border-light);
+  color: var(--text-secondary);
+}
+.log-clean-btn {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+}
+.log-clean-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+}
+.log-clean-btn.apply {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+  font-weight: var(--weight-semibold);
+}
+.log-clean-btn.apply:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+.log-clean-btn.ai-compress {
+  background: var(--accent-subtle);
+  border-color: var(--border);
+  color: var(--accent);
+}
+.log-clean-btn.ai-compress:hover {
+  border-color: var(--accent);
+}
+.log-clean-btn.dismiss {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-tertiary);
+}
+.log-clean-btn.dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: transparent;
 }

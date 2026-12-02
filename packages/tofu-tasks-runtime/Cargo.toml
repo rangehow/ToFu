@@ -1,0 +1,33 @@
+[package]
+name = "tofu-tasks-runtime"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust tasks runtime domain engine (orchestrator, tool dispatch, context composer, cache tracking), rlib, and zero-libpython CLI & JSON-lines RPC daemon"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_tasks_runtime"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-tasks-runtime-cli"
+path = "src/bin/tofu_tasks_runtime_cli.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

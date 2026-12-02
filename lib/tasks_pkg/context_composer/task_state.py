@@ -1,80 +1,12 @@
-"""Versioned task-state projection derived from transcript and tool events.
-
-The transcript remains authoritative.  This module produces a bounded,
-rebuildable projection for context planning and compaction validation; it does
-not write durable state or infer successful completion from assistant prose.
-"""
+"""Versioned task-state projection derived from transcript and tool events (Rust-backed)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 from dataclasses import asdict, dataclass
-from typing import Any, Iterable
+from typing import Any
 
-
-_CONSTRAINT = re.compile(
-    r"\b(must|must not|never|required|only|at most|no more than)\b|"
-    r"(必须|不得|不能|只允许|不超过|严禁)", re.I)
-_TEST_COMMAND = re.compile(
-    r"(?:^|\s)(?:pytest|unittest|npm\s+(?:run\s+)?test|pnpm\s+test|"
-    r"yarn\s+test|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)", re.I)
-_PATH_KEY = re.compile(r"(?:^|_)(?:path|file|filename)$", re.I)
-
-
-def _text(content: Any) -> str:
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return ""
-    return "\n".join(
-        str(block.get("text") or block.get("content") or "").strip()
-        for block in content if isinstance(block, dict)
-    ).strip()
-
-
-def _bounded_unique(values: Iterable[str], limit: int = 32,
-                    chars: int = 600) -> tuple[str, ...]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for raw in values:
-        value = " ".join(str(raw or "").split())[:chars]
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        out.append(value)
-        if len(out) >= limit:
-            break
-    return tuple(out)
-
-
-def _call_name(call: dict[str, Any]) -> str:
-    function = call.get("function")
-    return str((function or {}).get("name") or call.get("name") or "")
-
-
-def _call_arguments(call: dict[str, Any]) -> dict[str, Any]:
-    function = call.get("function")
-    value = (function or {}).get("arguments", call.get("arguments", {}))
-    if isinstance(value, dict):
-        return value
-    try:
-        parsed = json.loads(value or "{}")
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
-        return {}
-
-
-def _paths(value: Any, *, key: str = "") -> Iterable[str]:
-    if isinstance(value, dict):
-        for child_key, child in value.items():
-            yield from _paths(child, key=str(child_key))
-    elif isinstance(value, list):
-        for child in value:
-            yield from _paths(child, key=key)
-    elif _PATH_KEY.search(key) and isinstance(value, str) and value.strip():
-        yield value.strip()
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 
 
 @dataclass(frozen=True)
@@ -109,80 +41,40 @@ def derive_task_state_snapshot(messages: list[dict[str, Any]],
                                task: dict[str, Any] | None = None
                                ) -> TaskStateSnapshotV1:
     """Derive state without treating unverified assistant text as completion."""
-    task = task if isinstance(task, dict) else {}
+    task_dict = task if isinstance(task, dict) else {}
     from lib.tasks_pkg.message_semantics import is_request_message
-    user_texts = [_text(message.get("content")) for message in messages
-                  if is_request_message(message)]
-    goal = next((value for value in user_texts if value), "")[:4000]
-    constraints = [value for value in user_texts if _CONSTRAINT.search(value)]
-    constraints.extend(task.get("_hardConstraints") or ())
-
-    decisions: list[str] = list(task.get("_decisions") or ())
-    completed: list[str] = []
-    files: list[str] = []
-    tests: list[str] = []
-    errors: list[str] = []
-    evidence: list[str] = []
-
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        for call in message.get("tool_calls") or ():
-            if not isinstance(call, dict):
-                continue
-            name = _call_name(call)
-            arguments = _call_arguments(call)
-            files.extend(_paths(arguments))
-            command = str(arguments.get("command") or arguments.get("cmd") or "")
-            if command and _TEST_COMMAND.search(command):
-                tests.append(f"requested:{command}")
-            if call.get("id"):
-                evidence.append(f"tool-call:{call['id']}")
-        if message.get("role") != "tool":
-            continue
-        content = _text(message.get("content"))
-        name = str(message.get("name") or "tool")
-        status = str(message.get("status") or "").lower()
-        if status in {"error", "failed", "rejected", "cancelled"}:
-            errors.append(f"{name}:{status}:{content[:300]}")
-        elif status in {"ok", "success", "completed", "done"}:
-            completed.append(f"{name}:{content[:300]}")
-        for key in ("evidenceId", "artifactRef", "tool_call_id"):
-            if message.get(key):
-                evidence.append(f"{key}:{message[key]}")
-
-    for row in task.get("toolRounds") or ():
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("tool") or row.get("name") or "tool")
-        status = str(row.get("status") or "").lower()
-        summary = str(row.get("summary") or row.get("result") or "")[:300]
-        if status in {"ok", "success", "completed", "done"}:
-            completed.append(f"{name}:{summary}")
-        elif status in {"error", "failed", "rejected", "cancelled"}:
-            errors.append(f"{name}:{status}:{summary}")
-        for key in ("evidenceId", "artifactRef"):
-            if row.get(key):
-                evidence.append(f"{key}:{row[key]}")
-
-    source = json.dumps({"messages": messages, "toolRounds": task.get("toolRounds")},
-                        ensure_ascii=False, sort_keys=True, default=str,
-                        separators=(",", ":"))
+    flags = [bool(is_request_message(m)) for m in messages]
+    data = _rust_call('context.derive_task_state_snapshot', {
+        'messages': messages,
+        'task': {
+            '_hardConstraints': list(task_dict.get('_hardConstraints') or ()),
+            '_decisions': list(task_dict.get('_decisions') or ()),
+            '_tests': list(task_dict.get('_tests') or ()),
+            '_openQuestions': list(task_dict.get('_openQuestions') or ()),
+            '_todos': list(task_dict.get('_todos') or ()),
+            '_nextSteps': list(task_dict.get('_nextSteps') or ()),
+            '_observedAtMs': task_dict.get('_observedAtMs'),
+            '_worldVersion': task_dict.get('_worldVersion'),
+            'toolRounds': task_dict.get('toolRounds'),
+        },
+        'request_message_flags': flags,
+    })
     return TaskStateSnapshotV1(
-        goal=goal,
-        hard_constraints=_bounded_unique(constraints),
-        decisions=_bounded_unique(decisions),
-        completed_work=_bounded_unique(completed),
-        files=_bounded_unique(files, limit=64, chars=1000),
-        tests=_bounded_unique([*tests, *(task.get("_tests") or ())]),
-        errors=_bounded_unique(errors),
-        open_questions=_bounded_unique(task.get("_openQuestions") or ()),
-        todos=_bounded_unique(task.get("_todos") or ()),
-        evidence_refs=_bounded_unique(evidence, limit=64),
-        next_steps=_bounded_unique(task.get("_nextSteps") or ()),
-        observed_at_ms=max(0, int(task.get("_observedAtMs") or 0)),
-        world_version=str(task.get("_worldVersion") or ""),
-        source_digest=hashlib.sha256(source.encode("utf-8")).hexdigest()[:24],
+        contract_version=str(data['contract_version']),
+        goal=str(data['goal']),
+        hard_constraints=tuple(data['hard_constraints']),
+        decisions=tuple(data['decisions']),
+        completed_work=tuple(data['completed_work']),
+        files=tuple(data['files']),
+        tests=tuple(data['tests']),
+        errors=tuple(data['errors']),
+        open_questions=tuple(data['open_questions']),
+        todos=tuple(data['todos']),
+        evidence_refs=tuple(data['evidence_refs']),
+        next_steps=tuple(data['next_steps']),
+        observed_at_ms=int(data['observed_at_ms']),
+        world_version=str(data['world_version']),
+        source_digest=str(data['source_digest']),
     )
 
 

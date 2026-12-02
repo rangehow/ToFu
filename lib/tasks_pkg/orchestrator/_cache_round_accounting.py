@@ -53,6 +53,7 @@ from lib.tasks_pkg.cache_tracking._detect import detect_cache_break
 from lib.tasks_pkg.cache_tracking._state import get_prev_turn_cache_read
 from lib.tasks_pkg.cache_tracking._roi import log_round_cache_stats
 from lib.tasks_pkg.manager import task_user_id
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 from lib.tasks_pkg.write_breakdown import _compute_write_breakdown
 from lib.task_replay.task_result_checkpoint_contract import (
     TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD,
@@ -154,25 +155,24 @@ def stamp_round_cache_accounting(
             and not task.get('_inline_messages')
             and not is_child_invocation(task)):
         def stage_cache_prefix_hwm(boundary: int) -> None:
-            if (isinstance(boundary, bool)
-                    or not isinstance(boundary, int)
-                    or not 0 < boundary <= TASK_RESULT_CACHE_FACT_MAXIMUM):
+            if isinstance(boundary, bool) or not isinstance(boundary, int):
                 raise ValueError('cache-prefix HWM candidate is invalid')
             current = task.get(TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD)
-            current = (
-                current if isinstance(current, int)
-                and not isinstance(current, bool) else 0
-            )
-            task[TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD] = max(
-                current, boundary,
-            )
+            cur_int = current if isinstance(current, int) and not isinstance(current, bool) else 0
+            task[TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD] = int(_rust_call(
+                'orchestrator.validate_cache_fact_candidate', {
+                    'kind': 'hwm', 'value': boundary, 'current': cur_int,
+                    'maximum': TASK_RESULT_CACHE_FACT_MAXIMUM,
+                }))
 
         def stage_last_turn_cache_read(cache_read: int) -> None:
-            if (isinstance(cache_read, bool)
-                    or not isinstance(cache_read, int)
-                    or not 0 <= cache_read <= TASK_RESULT_CACHE_FACT_MAXIMUM):
+            if isinstance(cache_read, bool) or not isinstance(cache_read, int):
                 raise ValueError('last-turn cache-read candidate is invalid')
-            task[TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD] = cache_read
+            task[TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD] = int(_rust_call(
+                'orchestrator.validate_cache_fact_candidate', {
+                    'kind': 'last_turn_read', 'value': cache_read,
+                    'maximum': TASK_RESULT_CACHE_FACT_MAXIMUM,
+                }))
 
         cache_prefix_hwm_sink = stage_cache_prefix_hwm
         last_turn_cache_read_sink = stage_last_turn_cache_read
@@ -200,18 +200,10 @@ def stamp_round_cache_accounting(
     # The generic detector deliberately ignores sub-2k fluctuations, so carry
     # the provider-specific, wire-proven verdict stamped by cache_settle into
     # the round record instead of silently losing the event.
-    _codex_cache = usage.get('_codex_cache') or {}
-    _codex_status = _codex_cache.get('status')
-    if (not _cache_break and _codex_status in (
-            'implicit_breakpoint_fallback', 'upstream_cache_miss')):
-        _cache_break = {
-            'codex_cache': {
-                key: _codex_cache.get(key)
-                for key in (
-                    'status', 'cached_tokens', 'previous_cached_tokens',
-                    'max_cached_tokens', 'drop_tokens', 'wire_append_only')
-            }
-        }
+    if not _cache_break and isinstance(usage.get('_codex_cache'), dict):
+        _cache_break = _rust_call('orchestrator.extract_codex_cache_break', {
+            'codex_cache': usage.get('_codex_cache'),
+        })
     # Stamp the break reason onto the round we just recorded so
     # the frontend cost popover can explain WHY cache_read dropped
     # (system-prompt change, tools change, TTL expiry, …). Guard on

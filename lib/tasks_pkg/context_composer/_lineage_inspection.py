@@ -72,24 +72,11 @@ def _select(document, request, wire):
 
 
 def _cache_observation(document, trace):
-    records = document.get('cacheRecords', [])
-    if isinstance(document.get('cacheRecord'), dict):
-        records = [*records, document['cacheRecord']] if isinstance(records, list) else []
-    if not isinstance(records, list) or not records:
-        return {'status': 'missing'}
-    identity = trace.get('requestIdentity') or {}
-    keys = ('semantic_request_id', 'provider_prefix_id')
-    matches = [row for row in records if isinstance(row, dict)
-               and trace.get('traceId') and row.get('trace_id') == trace['traceId']
-               and isinstance(row.get('request_identity'), dict)
-               and all(identity.get(key) and identity[key] == row['request_identity'].get(key) for key in keys)]
-    if len(matches) != 1:
-        return {'status': 'ambiguous' if matches else 'request_mismatch'}
-    keys = ('bucket', 'cache_read', 'cache_write', 'body_identical', 'wire_available',
-            'wire_changed', 'namespace_verified', 'ttl_flip', 'breakpoint_lost',
-            'routing_diff', 'culprits')
-    return {'status': 'matched', 'owner': 'cache_tracking',
-            **{key: matches[0][key] for key in keys if key in matches[0]}}
+    from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
+    return dict(_rust_call('context.lineage_cache_observation', {
+        'document': document,
+        'trace': trace,
+    }))
 
 
 def inspect_lineage(document, request, *, wire):

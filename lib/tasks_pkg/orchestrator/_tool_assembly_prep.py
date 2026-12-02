@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from lib.log import get_logger
 from lib.tasks_pkg.model_config import _assemble_tool_list
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 
 
 logger = get_logger(__name__)
@@ -102,27 +103,11 @@ def project_dispatch_file_tools(profile):
     """Canonical file declarations narrowed to one files-mode dispatch profile."""
     from lib.tools.registry import project_dispatch_tool_schemas
     schemas = project_dispatch_tool_schemas(profile['tools'])
-    allowed_fields = {'read_files': {'path', 'start_line', 'end_line', 'reads'},
-                      'write_file': {'path', 'content', 'description', 'append'},
-                      'edit_file': {'description', 'edits'}}
-    for tool in schemas:
-        name = tool['function']['name']
-        parameters = tool['function']['parameters']
-        parameters['properties'] = {key: value for key, value in parameters['properties'].items()
-                                    if key in allowed_fields[name]}
-        parameters['additionalProperties'] = False
-        for key in ('oneOf', 'anyOf', 'allOf'):
-            parameters.pop(key, None)
-        parameters['required'] = (['path', 'content'] if name == 'write_file' else
-                                  ['edits'] if name == 'edit_file' else [])
-        if name == 'read_files':
-            # ARGUMENT_ALTERNATIVES admits at least one of path/reads at the
-            # contract; lib.project_dispatch.scope also refuses both here.
-            tool['function']['description'] += ' Pass exactly one of path or reads.'
-        tool['function']['description'] += (' Only explicit project-relative text files are authorized; '
-            'no aliases, converters, external roots or content refs. Read prefixes: '
-            + ', '.join(profile['readPaths']) + '; write prefixes: ' + ', '.join(profile['writePaths']))
-    return schemas
+    return _rust_call('orchestrator.project_dispatch_file_tools', {
+        'schemas': schemas,
+        'read_paths': list(profile['readPaths']),
+        'write_paths': list(profile['writePaths']),
+    })
 
 
 def _child_tool_inputs(task):
@@ -350,15 +335,22 @@ def _assemble_round_tools(cfg, task, mcfg):
         # execute_tools reach it, and the frozen grant's wire, name budget and prompt prefix stay.
         unlisted = ((ROLE_SCHEDULER_TOOL_NAMES | {WORKSPACE_SUBMIT_TOOL}) - set(profile['tools'])
                     if profile['mode'] == 'project' else frozenset())
-        tool_list = [item for item in tool_list
-                     if item['function']['name'] in allowed and item['function']['name'] not in unlisted]
-        cfg['_executableToolCatalog'] = [item for item in cfg.get('_executableToolCatalog', [])
-                                         if item['function']['name'] in allowed]
-        for key in ('_toolContractDocumentsByName', '_toolNamespaceByName',
+        map_keys = ('_toolContractDocumentsByName', '_toolNamespaceByName',
                     '_executableToolNamespaceByName', '_toolDiscoveryPolicyByName',
-                    '_toolScriptSafeByName', '_executableToolSearchTextByName'):
-            cfg[key] = {name: value for name, value in (cfg.get(key) or {}).items() if name in allowed}
-        cfg['_requiredDirectToolNames'] = [name for name in cfg.get('_requiredDirectToolNames', []) if name in allowed]
+                    '_toolScriptSafeByName', '_executableToolSearchTextByName')
+        filtered = _rust_call('orchestrator.filter_dispatch_grant_tools', {
+            'allowed': sorted(allowed),
+            'unlisted': sorted(unlisted),
+            'tool_list': tool_list,
+            'executable_catalog': cfg.get('_executableToolCatalog', []),
+            'required_direct': cfg.get('_requiredDirectToolNames', []),
+            'maps': {k: cfg.get(k) or {} for k in map_keys},
+        })
+        tool_list = filtered['tool_list']
+        cfg['_executableToolCatalog'] = filtered['executable_catalog']
+        for key in map_keys:
+            cfg[key] = filtered['maps'][key]
+        cfg['_requiredDirectToolNames'] = filtered['required_direct']
         has_real_tools = bool(tool_list)
     scheduler_role = None
     if coordinator:

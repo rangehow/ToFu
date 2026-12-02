@@ -61,6 +61,7 @@ from lib.task_replay.task_result_checkpoint_contract import (
     TASK_RESULT_CACHE_BASELINE_MAXIMUM_BYTES,
     TASK_RESULT_CACHE_FACT_MAXIMUM,
 )
+from lib.tasks_pkg.orchestrator._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -127,77 +128,34 @@ def _is_count(value: Any) -> bool:
 
 
 def _baseline_fits(baseline: dict) -> bool:
-    import json
-    # ASCII-escaped compact JSON is never shorter than either authority's
-    # canonical UTF-8 encoding, so a candidate accepted here is accepted there.
-    return len(json.dumps(baseline, sort_keys=True, separators=(',', ':'))
-               ) <= TASK_RESULT_CACHE_BASELINE_MAXIMUM_BYTES
+    return bool(_rust_call('cache.baseline_fits', {'baseline': baseline}))
 
 
 def durable_cache_baseline(state) -> dict | None:
-    """Project one advanced ``CacheState`` onto its process-stable evidence.
-
-    Only digests of actual bytes and plain routing strings survive a process;
-    per-message fingerprints use process-randomized ``hash()`` and are omitted.
-    """
-    baseline: dict[str, Any] = {
-        'v': CACHE_BASELINE_VERSION,
-        'model': str(state.model or ''),
-        'updated_at': round(float(state.last_update_time), 3),
-        'calls': state.call_count,
-        'messages': state.message_count,
-        'read': state.last_cache_read_tokens,
-        'write': state.last_cache_write_tokens,
-    }
-    if not all(_is_count(baseline[f]) for f in _BASELINE_COUNT_FIELDS):
-        return None
-    for name, source in (('region', state.wire_region),
-                         ('hoisted', state.wire_system)):
-        if isinstance(source, dict):
-            digests = {f: source[f] for f in _BASELINE_DIGEST_FIELDS[name]
-                       if _is_digest(source.get(f))}
-            if digests:
-                baseline[name] = digests
-    if isinstance(state.wire_routing, dict):
-        baseline['routing'] = {f: str(state.wire_routing.get(f) or '')
-                               for f in _BASELINE_ROUTING_FIELDS}
-    if isinstance(state.wire_controls, dict):
-        baseline['controls'] = state.wire_controls
-    if _baseline_fits(baseline):
-        return baseline
-    # Control values are the only unbounded field; digests remain comparable.
-    baseline.pop('controls', None)
-    return baseline if _baseline_fits(baseline) else None
+    """Project one advanced ``CacheState`` onto its process-stable evidence."""
+    return _rust_call('cache.durable_baseline', {
+        'state': {
+            'model': state.model,
+            'last_update_time': float(state.last_update_time),
+            'call_count': state.call_count,
+            'message_count': state.message_count,
+            'last_cache_read_tokens': state.last_cache_read_tokens,
+            'last_cache_write_tokens': state.last_cache_write_tokens,
+            'wire_region': state.wire_region,
+            'wire_system': state.wire_system,
+            'wire_routing': state.wire_routing,
+            'wire_controls': state.wire_controls,
+        },
+    })
 
 
 def comparable_durable_baseline(raw: Any) -> dict | None:
     """Return a stored baseline only when this version can compare it."""
-    if not isinstance(raw, dict):
-        return None
-    if raw.get('v') != CACHE_BASELINE_VERSION:
+    if isinstance(raw, dict) and raw.get('v') != CACHE_BASELINE_VERSION:
         logger.debug('[CacheTrack] durable baseline version %r is not '
                      'comparable with %d', raw.get('v'), CACHE_BASELINE_VERSION)
         return None
-    updated_at = raw.get('updated_at')
-    if (not isinstance(raw.get('model'), str)
-            or isinstance(updated_at, bool)
-            or not isinstance(updated_at, (int, float)) or updated_at < 0
-            or not all(_is_count(raw.get(f)) for f in _BASELINE_COUNT_FIELDS)):
-        return None
-    baseline = {key: raw[key] for key in ('v', 'model', 'updated_at',
-                                           *_BASELINE_COUNT_FIELDS)}
-    for name, fields in _BASELINE_DIGEST_FIELDS.items():
-        source = raw.get(name)
-        if isinstance(source, dict):
-            baseline[name] = {f: source[f] for f in fields
-                              if _is_digest(source.get(f))}
-    routing = raw.get('routing')
-    if isinstance(routing, dict) and all(
-            isinstance(routing.get(f), str) for f in _BASELINE_ROUTING_FIELDS):
-        baseline['routing'] = {f: routing[f] for f in _BASELINE_ROUTING_FIELDS}
-    if isinstance(raw.get('controls'), dict):
-        baseline['controls'] = raw['controls']
-    return baseline
+    return _rust_call('cache.comparable_durable_baseline', {'raw': raw})
 
 
 def remember_persisted_cache_facts(

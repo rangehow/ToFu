@@ -16,50 +16,21 @@ Dependencies: process_roles, router.home, router.watchdog.signals.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
+from lib.channels._rust_bridge import call as _rust
 from lib.log import get_logger
 
-from .signals import _bounded, _report
+from .signals import _report
 
 logger = get_logger(__name__)
 
 STORAGE_FENCE_ERROR_KIND = 'storage_fenced'
-_HINT = ('While storage was fenced every persistence wait of this deployment stopped: running Turns, Workers '
-         'and background-command deliveries held until readiness returned, and no owner-facing alert could be '
-         'written. The storage host\'s verdict (liveness probes, recycle, restart breaker) is in '
-         'logs/server-console.log; the manager logged the outage in logs/server-manager.log as "is live but not '
-         'ready". Check that the interrupted work resumed, then close this signal with watchdog_resolve_signals.')
-
-
-def _utc(seconds: float) -> str:
-    return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-
-
-def _detail(episode: dict) -> str:
-    since, until = float(episode['since']), float(episode['until'])
-    parts = [f'Storage was fenced for {max(0.0, until - since):.0f}s, from {_utc(since)} until {_utc(until)}',
-             f"cause: {episode.get('cause') or 'unknown'}"]
-    if episode.get('lastRestartError'):
-        parts.append(f"last restart error: {episode['lastRestartError']}")
-    parts.append(f"{int(episode.get('restartAttempts') or 0)} restart attempt(s)")
-    return '; '.join(parts)
 
 
 def report_storage_fence(owner: int, episode: dict, *, client=None, dispatch=None) -> dict | None:
-    """One signal per episode; the episode's start is its identity.
-
-    The ``fence`` tag and the ``fence`` fault episode keep a fence apart from
-    the supervisor's ``authority`` storage episodes (an unresponsive authority,
-    fenced or kept) that start at the same millisecond. The tuple is the
-    condition-aware ``_report`` shape; a base that reads three parts ignores
-    the condition and the episode.
-    """
+    """One signal per episode; the episode's start is its identity."""
     def build(owner, watchdog):
-        error = {'kind': STORAGE_FENCE_ERROR_KIND, 'detail': _bounded('detail', _detail(episode)),
-                 'hint': _bounded('hint', _HINT)}
-        identity = ['fence', round(float(episode['since']) * 1000)]
-        return identity, {'role': 'storage'}, error, {'kind': 'event'}, ['fence']
+        res = _rust('router.watchdog.storage.build_fence', {'episode': episode})
+        return res['identity'], res['subject'], res['error'], res['condition'], res['episode']
     return _report(owner, 'storage', build, client=client, dispatch=dispatch)
 
 

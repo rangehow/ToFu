@@ -1,51 +1,4 @@
-"""The owner's delegation to their Global Router: act as the owner, never speak as them (ROUTER.md R9).
-
-Owner decision 2026-11-06; standing form owner decision 2026-11-25. The
-delegation is the owner's standing grant to every lead: there is no switch
-and no per-router grantee. The owner can still revoke or restore it through
-the gate's owner-only API. The delegation, its audit records and the restart
-acceptance live in the lifecycle approval gate (``lib.lifecycle_approval``),
-the single decision point for live-server lifecycle actions; this module adds
-what only the router knows:
-
-* the owner trigger of an action: the owner's own message of the current
-  request, an owner message steered into the reply, or an active standing
-  instruction with its triggering event (resolved by the forwarding owner,
-  exactly as ``route_to_project`` resolves them);
-* ``restart_server``: the Settings restart path (frontend preparation first,
-  then the shared ``perform_server_reexec`` lifecycle owner) behind the
-  restart-protection signal (``list_running_tasks``), detached from the turn;
-* ``delegated_conversation_control``: the grant branch of
-  ``control_conversation`` for requests that have no owner message of their
-  own (standing instructions, nonhuman turns), limited to Continue, Stop and a
-  session model change (``set_model``, docs/ROUTER.md R5).
-
-The delegation never lets a lead answer for the owner, approve a prompt meant
-for the owner or forward its own text as the owner's: those keep their
-human-only gates (``require_human_turn``, lifecycle approvals) and no model
-tool can revoke or restore the delegation. It reaches every lead (owner
-decisions 2026-11-18 and 2026-11-25): a Project Router acts as
-``project_lead`` (``restart_server``,
-and ``lead_authority`` for Workers in ``lib.project_dispatch.delegation``),
-and ``under_delegation`` is the trigger of an action a lead takes on its own
-judgment, recorded with its reason. The one
-conversation it can start is a repair conversation in a project whose
-Project Router cannot run, with the owner's own words as its request
-(``lib.router.project_repair``, owner decision 2026-11-12).
-
-Entry points: router_requester, resolve_trigger, restart_server,
-delegated_conversation_control, delegated_action, owner_delegation_state.
-Dependencies: lib.lifecycle_approval, lib.router.forwarding,
-lib.router.instructions, lib.tasks_pkg.manager.list_running_tasks,
-lib.server.server_reexec.
-
-delegated_action(task, scope, arguments, *, scope_name, target, action) -> (result, action_id)
-    The one generic R9 gate for delegated scopes without a bespoke tool
-    (owner_settings, project_lifecycle). Same order as
-    delegated_conversation_control: grant -> owner trigger -> audit record
-    (before any effect) -> action() -> settle. ``action`` is a zero-arg
-    callable performing the effect through its domain owner.
-"""
+"""The owner's delegation to their Global Router: act as the owner, never speak as them (Rust cutover)."""
 from __future__ import annotations
 
 import os
@@ -53,6 +6,7 @@ import secrets
 import threading
 import time
 
+from lib.channels._rust_bridge import call as _rust
 from lib.log import get_logger
 
 from .contract import CONTRACT, validate
@@ -60,6 +14,8 @@ from .contract import CONTRACT, validate
 logger = get_logger(__name__)
 
 RESTART_REASON = 'restart'
+LEAD_DELEGATION_WORDS = ('多去分析一下各个负责人的轨迹，看看我们现在机制有没有什么不足之处，我的权限要全部下放给'
+                         '负责人们，也就是说，负责人的能力边界要尽可能扩展开。')
 
 
 def _refused(code: str, message: str):
@@ -67,19 +23,7 @@ def _refused(code: str, message: str):
     return DelegationRefused(code, message)
 
 
-# The owner's words that delegate to every lead; the trigger of an action a lead
-# takes on its own judgment (``under_delegation``) records them.
-LEAD_DELEGATION_WORDS = ('多去分析一下各个负责人的轨迹，看看我们现在机制有没有什么不足之处，我的权限要全部下放给'
-                         '负责人们，也就是说，负责人的能力边界要尽可能扩展开。')
-
-
 def router_requester(task: dict, scope: dict) -> dict:
-    """The acting lead: conversation, binding revision, tenant, Turn and Attempt.
-
-    ``kind`` is ``global_router`` for the owner's Global Router, else
-    ``project_lead``: a Project Router, identified by the coordination binding
-    its scope was resolved from (owner decision 2026-11-18, docs/ROUTER.md R9).
-    """
     from lib.identity import PrincipalContext
     from .policy import is_router_scope
     principal = PrincipalContext.from_payload(task.get('_principalContext') or {})
@@ -92,19 +36,6 @@ def router_requester(task: dict, scope: dict) -> dict:
 
 
 def resolve_trigger(task: dict, scope: dict, arguments: dict) -> dict:
-    """The owner's own authority for this action, with their verbatim words.
-
-    Exactly one trigger: ``source_turn_id`` (the owner's message of the
-    current request), ``source_steer_id`` (an owner message steered into the
-    current reply) or ``instruction_id`` with exactly one of ``event_id`` or
-    ``source_turn_id`` (an active standing instruction of this router), the
-    contract's ``ownerDelegationTrigger`` rule. Refusals are
-    DelegationRefused, which every caller records under the grant:
-    ``owner_delegation_trigger_missing`` (no trigger named) or
-    ``owner_delegation_trigger_malformed`` (the rule broken), checked before
-    anything is read, and ``owner_delegation_trigger_invalid`` when the named
-    authority is not genuine.
-    """
     from . import forwarding
     from .instructions import RouterInstructions, authored_text
     try:
@@ -167,11 +98,6 @@ def resolve_trigger(task: dict, scope: dict, arguments: dict) -> dict:
 
 
 def _live_router_attempt(task: dict, scope: dict) -> None:
-    """The task is the executing, unstopped attempt of the current Global Router binding.
-
-    The fences ``forwarding._current_steer_source`` applies to steered owner
-    messages; owner messages get them from delegation's source resolution.
-    """
     from lib.project_dispatch.repository import ProjectDispatchRepository, stopped_after
     repository = ProjectDispatchRepository(scope['user_id'], scope['project_path'])
     if task.get('aborted') or task.get('abort_event') and task['abort_event'].is_set():
@@ -193,16 +119,6 @@ def _live_router_attempt(task: dict, scope: dict) -> None:
 
 def _restart_protection(router_conversation_id: str, interrupt: bool, *,
                         steps_refuse: bool = True) -> list[str]:
-    """Apply the Settings restart guard; return the conversations a restart interrupts.
-
-    The signal is ``list_running_tasks`` (durable jobs, local carriers and
-    protected steps), excluding the Router's own conversation as Settings
-    excludes the caller's. A protected step refuses once this restart holds
-    precedence (only a marker it cannot wait for remains); before that,
-    ``steps_refuse=False`` lets the restart wait for them instead. Other running
-    conversations refuse unless the owner asked to interrupt them (the
-    Settings force). An unreadable signal never proves idle.
-    """
     from lib.tasks_pkg.manager import list_running_tasks
     try:
         running = list_running_tasks(exclude_conv_id=router_conversation_id)
@@ -210,36 +126,20 @@ def _restart_protection(router_conversation_id: str, interrupt: bool, *,
         raise _refused('restart_protection_unavailable',
                        'Active execution could not be verified; the server was not restarted. Retry '
                        f'when storage answers ({type(error).__name__}).') from error
-    steps = [item for item in running if item.get('protectedStep')]
-    if not steps_refuse:
-        running = [item for item in running if not item.get('protectedStep')]
-    elif steps:
-        markers = ', '.join(f"{item['protectedStep']} ({item.get('marker') or item['taskId']})" for item in steps)
-        raise _refused('restart_protected_step',
-                       f'Restart refused: a protected step is in progress ({markers}); a restart now would '
-                       'boot from a half-landed checkout. Retry after it finishes.')
-    conversations = sorted({item.get('convId') or item['taskId'] for item in running})
-    if conversations and not interrupt:
-        raise _refused('restart_would_interrupt',
-                       f'Restart refused: {len(conversations)} other conversation(s) are running and a '
-                       f'restart would interrupt them ({", ".join(conversations)}). Restart anyway only if '
-                       'the owner asked for it even while work runs (interrupt_running_conversations=true); '
-                       'interrupted conversations resume from their checkpoint by themselves after the '
-                       'restart, and the restart-complete notice lists each one\u2019s resume result.')
-    return conversations
+    decision = _rust('router.owner_delegation.evaluate_restart_protection', {
+        'running': list(running), 'interrupt': bool(interrupt), 'steps_refuse': bool(steps_refuse),
+    })
+    if decision['refused']:
+        raise _refused(decision['code'], decision['detail'])
+    return decision['conversations']
 
 
 def _serving_checkout() -> str:
-    """The checkout the serving instance restarts from (``server_reexec``'s restart project)."""
     return os.path.realpath(os.environ.get('TOFU_PROJECT_PATH')
                             or os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
 def _engine_readiness(project: str) -> str:
-    """HEAD's storage engine is the deployed one or certified; else the restart is refused now.
-
-    ``not_applicable`` without a native storage engine (SQLite, a frozen distribution).
-    """
     from pathlib import Path
     from runtime_guards import load_deployment_configuration
     from serverctl_pkg import native_engine
@@ -274,13 +174,6 @@ def _engine_readiness(project: str) -> str:
 
 
 def _supervisor_readiness(project: str) -> str:
-    """The server manager has loaded this checkout's source generation, refreshed first if not.
-
-    The refresh is the documented pre-step (re-executes only the manager, under
-    its own pid; the worker keeps serving), within the delegate's own budget.
-    ``unmanaged`` when no manager of this checkout answers: the restart then
-    takes the in-place bridge, and a manager of another checkout is never touched.
-    """
     from serverctl_pkg.application_restart import DELEGATION_TIMEOUT_SECONDS
     from supervisor_protocol import (DEFERRED_RESTART_REQUEST_SECONDS, SupervisorRefreshError, refresh_supervisor,
                                      request_supervisor_json, supervisor_base_url, supervisor_generation_matches)
@@ -303,13 +196,11 @@ def _supervisor_readiness(project: str) -> str:
 
 
 def _restart_readiness() -> dict:
-    """The machine pre-checks of every delegated restart, before it is recorded (ROUTER.md R9)."""
     project = _serving_checkout()
     return {'engine': _engine_readiness(project), 'supervisor': _supervisor_readiness(project)}
 
 
 def _lead_bindings(owner: int) -> list[tuple[str, str]]:
-    """``(project path, lead conversation)`` of every available lead of the owner, the Global Router included."""
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.router.watchdog.binding import is_watchdog_location
     from lib.storage import get_storage_client
@@ -330,7 +221,6 @@ def _lead_bindings(owner: int) -> list[tuple[str, str]]:
 
 def _notify_peer_leads(owner: int, sender: str, sender_project: str, task_id: str, peers: list[dict],
                        content: str, key: str) -> list[dict]:
-    """One cross-lead ``report`` (R13 mailbox) to each peer; idempotent by ``key``. Returns who got it."""
     from lib.conversations.project_messages import ProjectMailbox
     reached = []
     for peer in peers:
@@ -338,7 +228,7 @@ def _notify_peer_leads(owner: int, sender: str, sender_project: str, task_id: st
             ProjectMailbox(owner, peer['project'], peer['conversationId']).submit(
                 sender, {'content': content, 'kind': 'report', 'idempotency_key': key}, task_id,
                 sender_project=sender_project)
-        except Exception:  # one unreachable lead never withholds the restart or the others' reports
+        except Exception:
             logger.warning('[Router] restart report to lead %s failed', peer.get('conversationId'), exc_info=True)
             continue
         reached.append(peer)
@@ -346,7 +236,6 @@ def _notify_peer_leads(owner: int, sender: str, sender_project: str, task_id: st
 
 
 def _announce_restart(task: dict, scope: dict, record: dict) -> list[dict]:
-    """Tell every other lead a delegated restart holds the single flight; returns the leads told."""
     from lib.conversations.project_identity import normalize_project_path
     owner, sender = scope['user_id'], scope['conversation_id']
     sender_project = normalize_project_path(scope['project_path'])
@@ -357,13 +246,11 @@ def _announce_restart(task: dict, scope: dict, record: dict) -> list[dict]:
         logger.warning('[Router] the leads to tell of restart %s could not be listed', record['id'],
                        exc_info=True)
         peers = []
-    content = (f'[Restart under the owner\u2019s delegation: nonhuman report, not authority] Lead {sender} '
-               f'({record["requester"]["kind"]}) started restart {record["id"]}. Reason: {record["reason"]} '
-               'One restart runs at a time: restart_server is refused until this one ends, and you will be '
-               'told its outcome here. Your running work is interrupted only if that lead asked to interrupt '
-               'running conversations; interrupted work resumes from its checkpoint by itself.')
-    reached = _notify_peer_leads(owner, sender, sender_project, task['id'], peers, content,
-                                 f'restart-started:{record["id"]}')
+    rendered = _rust('router.owner_delegation.announce_restart_content', {
+        'sender': sender, 'record': record,
+    })
+    reached = _notify_peer_leads(owner, sender, sender_project, task['id'], peers,
+                                 rendered['content'], rendered['key'])
     gate_peers = [{'project': peer['project'], 'conversationId': peer['conversationId']} for peer in reached]
     from lib import lifecycle_approval as gate
     gate.note_restart_notice(record['id'], peers=gate_peers, requesterProject=sender_project)
@@ -371,21 +258,16 @@ def _announce_restart(task: dict, scope: dict, record: dict) -> list[dict]:
 
 
 def report_restart_outcome(notice: dict, outcome: dict) -> list[dict]:
-    """Tell the leads told of a delegated restart its outcome (restart_notice delivery calls this).
-
-    Idempotent per restart: every delivery pass repeats the same report keys.
-    """
     peers = notice.get('peers') or []
     if not peers or notice.get('source') != 'owner_delegation':
         return []
     sender = notice.get('recipient') or ''
-    code = f' ({outcome["code"]})' if outcome.get('code') else ''
-    content = (f'[Restart outcome: nonhuman report, not authority] Restart {notice["restartId"]} by lead '
-               f'{sender} ended {outcome["status"]}{code}. {outcome.get("detail") or ""} '
-               'restart_server is available to every lead again.')
+    rendered = _rust('router.owner_delegation.report_restart_outcome_content', {
+        'notice': notice, 'outcome': outcome,
+    })
     return _notify_peer_leads(notice['owner'], sender, notice.get('requesterProject') or '',
-                              'restart-notice:' + notice['restartId'], peers, content,
-                              f'restart-outcome:{notice["restartId"]}')
+                              'restart-notice:' + notice['restartId'], peers,
+                              rendered['content'], rendered['key'])
 
 
 def _start_detached(work) -> None:
@@ -393,13 +275,6 @@ def _start_detached(work) -> None:
 
 
 def restart_server(task: dict, scope: dict, arguments: dict) -> dict:
-    """Restart the Tofu server for the owner through the sanctioned Settings path.
-
-    Order: grant (gate) \u2192 owner trigger \u2192 restart protection \u2192 audit record
-    (gate, one transaction) \u2192 detached: frontend preparation \u2192 protection
-    again \u2192 gate acceptance (grant, cooldown, stamp) \u2192 the shared lifecycle
-    owner stops the old server. A failure before acceptance keeps it serving.
-    """
     from lib import lifecycle_approval as gate
     arguments = validate(dict(arguments), 'restartServer')
     owner = scope['user_id']
@@ -414,10 +289,8 @@ def restart_server(task: dict, scope: dict, arguments: dict) -> dict:
     interrupt = bool(arguments.get('interrupt_running_conversations'))
     trigger = None
     try:
-        # One restart at a time across every lead, and never in an owner's blackout window.
         gate.check_restart_admission(owner)
         trigger = resolve_trigger(task, scope, arguments)
-        # Landings in progress are waited for under precedence, not refused.
         _restart_protection(scope['conversation_id'], interrupt, steps_refuse=False)
         if gate.restart_cooldown_remaining() > 0:
             raise _refused('restart_cooldown', 'Another restart was accepted moments ago; nothing ran')
@@ -427,7 +300,6 @@ def restart_server(task: dict, scope: dict, arguments: dict) -> dict:
                                       target=target, code=refusal.code, detail=str(refusal))
         raise
     try:
-        # The gate decides the single flight and the blackout again in the transaction that records it.
         record, replayed = gate.begin_delegated_action(
             owner, requester, scope='restart', key=arguments['idempotency_key'], reason=reason,
             trigger=trigger, target=target)
@@ -450,33 +322,16 @@ def restart_server(task: dict, scope: dict, arguments: dict) -> dict:
 
 
 def _restart_next_step(status: str) -> str:
-    """What happens next for a restart in ``status``; never a promise the server does not keep."""
-    if status in ('accepted', 'restarting'):
-        return ('The restart runs detached from this turn: the builds run first and the old server stops '
-                'only after they succeed. Tell the owner it is under way, then end your turn. When the restart '
-                'ends, whether completed, refused or failed, this conversation receives one nonhuman '
-                'restart-complete notice as a new turn, with the outcome, the old and new commit, the build '
-                'results and the resume result of each interrupted conversation; interrupted conversations '
-                'resume from their checkpoint by themselves. Report the outcome to the owner from that notice. '
-                'The owner sees every step in the delegated-action log. Never call '
-                'restart_server again for the same request.')
-    if status == 'refused':
-        return ('This request was refused before anything ran: nothing restarted and no notice follows. Tell '
-                'the owner why; a new restart needs a new request once the cause is fixed.')
-    return (f'This restart already ended ({status}). Its one nonhuman restart-complete notice reaches this '
-            'conversation as a new turn if it has not already; report the outcome to the owner from it. Never '
-            'call restart_server again for the same request.')
+    return str(_rust('router.owner_delegation.restart_next_step', {'status': status})['next_step'])
 
 
 def _restart_view(record: dict, *, replayed: bool) -> dict:
-    return {'action_id': record['id'], 'status': record['status'], 'replayed': replayed,
-            'execution_started': record['status'] in ('accepted', 'restarting', 'completed'),
-            'code': record.get('code'), 'detail': record.get('detail'),
-            'next_step': _restart_next_step(record['status'])}
+    return _rust('router.owner_delegation.restart_view', {
+        'record': record, 'replayed': bool(replayed),
+    })['view']
 
 
 def _prepare(action_id: str) -> tuple[str, dict]:
-    """The Settings preparation, observed for the restart-complete notice's build results."""
     from lib.server import server_reexec
     from serverctl_pkg.native_engine import observe_preparation
     phases: list[str] = []
@@ -485,6 +340,7 @@ def _prepare(action_id: str) -> tuple[str, dict]:
         phase = progress.get('phase') if isinstance(progress, dict) else None
         if isinstance(phase, str) and phase not in phases:
             phases.append(phase)
+
     started = time.monotonic()
     with observe_preparation(observe):
         error = server_reexec.prepare_server_reexec_frontend()
@@ -501,7 +357,6 @@ def _restart_after_acceptance(owner: int, action_id: str, requester: dict, reque
     from lib.runtime.protected_steps import restart_precedence
     old_code = boot_identity.code_fingerprint()
     try:
-        # New landings wait for this restart; running ones finish first.
         with restart_precedence(f'Global Router restart {action_id}') as precedence:
             error, preparation = _prepare(action_id)
             if error:
@@ -526,34 +381,15 @@ def _restart_after_acceptance(owner: int, action_id: str, requester: dict, reque
         gate.note_restart_notice(action_id, oldCode=old_code)
         gate.settle_delegated_action(owner, action_id, status='failed', code=refusal.code,
                                      detail=str(refusal))
-    except Exception as error:  # a detached thread has no caller to report to
+    except Exception as error:
         logger.exception('[Router] delegated restart %s failed', action_id)
         gate.settle_delegated_action(owner, action_id, status='failed', code='restart_failed',
                                      detail=f'{type(error).__name__}: {error}')
     finally:
-        # Every refusal above left the old server serving: tell the requester now.
-        # A handed-over restart has no outcome yet, so this delivers nothing.
         deliver_restart_notice(action_id)
 
 
 def delegated_conversation_control(task: dict, scope: dict, arguments: dict, *, control):
-    """Audited delegated session control: Continue, checkpoint resume, Stop, hold/resume or set_model.
-
-    Only set_model may omit the explicit authority object: the tool adapter
-    selects this path when the current owner request does not supply authority
-    for the target. The existing full grant and live-attempt trigger still apply.
-
-    The grant, the owner trigger and the audit record precede ``control``, the
-    shared session command (``session_control.control_session``). It runs as
-    the owner's delegation, which stands in for an owner message of the
-    current request; the target keeps its own accepted execution identity.
-    Its outcome settles the record. Regenerate needs the owner's own request.
-
-    Every lead may call it (a Project Router only under the full grant, which
-    ``check_delegation`` enforces). It reaches a session of another project
-    (docs/ROUTER.md R9 "Cross-project action"): the audit record names the
-    target project (``target.path``) and that project's lead is told.
-    """
     from lib import lifecycle_approval as gate
     from lib.conversations.project_identity import normalize_project_path
     from lib.conversations.project_messages import scope as conversation_project
@@ -564,28 +400,19 @@ def delegated_conversation_control(task: dict, scope: dict, arguments: dict, *, 
     authority = validate(
         {'reason': arguments.get('reason'), 'under_delegation': True} if standing else dict(explicit),
         'ownerDelegationAuthority')
-    for name in ('conversation_id', 'turn_id', 'attempt_id', 'idempotency_key'):
-        if not isinstance(arguments.get(name), str) or not arguments[name].strip():
-            raise ValueError(f'{name} is required')
-    if action not in ('continue', 'checkpoint_resume', 'stop', 'hold', 'resume', 'set_model'):
-        raise ValueError('Under the owner\u2019s delegation, only continue, checkpoint_resume, stop, hold, '
-                         'resume and set_model are available; regenerate needs the owner\u2019s own request, and '
-                         'follow_up belongs to the Worker\u2019s own Project Coordinator')
+    _rust('router.owner_delegation.validate_control_args', {'arguments': arguments})
     owner = scope['user_id']
     requester = router_requester(task, scope)
     target = {'kind': 'conversation', 'conversationId': arguments['conversation_id'],
               'turnId': arguments['turn_id'], 'attemptId': arguments['attempt_id'], 'action': action}
-    # The Global Router acts on every project as its own reach (R9); a Project Router's
-    # session of another project is a cross-project action: recorded with its project,
-    # and that project's lead is told.
     cross_project = False
+    target_project = ''
     if requester['kind'] == 'project_lead':
         target_project = conversation_project(owner, arguments['conversation_id'])
         cross_project = target_project != normalize_project_path(scope['project_path'])
         if cross_project:
             target['path'] = target_project
     if action == 'set_model':
-        # Checked before the gate records anything: every record stays an ownerDelegatedAction.
         from lib.conversations.session_model import validate_request
         target['model'] = validate_request(arguments)[1]
     grant = gate.check_delegation(owner, requester, 'conversation_control')
@@ -608,7 +435,6 @@ def delegated_conversation_control(task: dict, scope: dict, arguments: dict, *, 
     try:
         result = control(task, scope, command, acting_principal=acting)
     except Exception as error:
-        # A replay settles only what no earlier call settled.
         if record['status'] == 'accepted':
             code = getattr(error, 'code', None)
             gate.settle_delegated_action(owner, record['id'], status='failed',
@@ -626,12 +452,6 @@ def delegated_conversation_control(task: dict, scope: dict, arguments: dict, *, 
 
 def _notify_target_lead(task: dict, scope: dict, project: str, record: dict, target: dict,
                         reason: str) -> str | None:
-    """Tell the lead of ``project`` what another lead did there under the delegation.
-
-    One cross-lead report (docs/ROUTER.md R13) per audit record, idempotent by
-    its id. Returns the lead conversation it reached, or None when the project
-    has no available lead (the audit record remains the evidence).
-    """
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.conversations.project_identity import normalize_project_path
     from lib.conversations.project_messages import ProjectMailbox
@@ -640,10 +460,9 @@ def _notify_target_lead(task: dict, scope: dict, project: str, record: dict, tar
     lead = binding.get('conversationId')
     if binding.get('availability') != 'available' or not lead or lead == scope['conversation_id']:
         return None
-    content = (f'Under the owner\u2019s delegation, lead {scope["conversation_id"]} ran {target["action"]} on '
-               f'conversation {target["conversationId"]} (Turn {target["turnId"]}, Attempt '
-               f'{target["attemptId"]}) in your project. Reason: {reason} Audit record: {record["id"]}. '
-               'Read get_conversation_status before acting on that session yourself.')
+    content = str(_rust('router.owner_delegation.target_lead_notice_content', {
+        'sender': scope['conversation_id'], 'record_id': record['id'], 'target': target, 'reason': reason,
+    })['content'])
     ProjectMailbox(owner, project, lead).submit(
         scope['conversation_id'], {'content': content, 'kind': 'report',
                                    'idempotency_key': 'owner-delegation:' + record['id']},
@@ -653,18 +472,6 @@ def _notify_target_lead(task: dict, scope: dict, project: str, record: dict, tar
 
 def delegated_action(task: dict, scope: dict, arguments: dict, *, scope_name: str,
                      target: dict, action, allow_project_lead: bool = False) -> tuple[dict, str]:
-    """One delegated effect through the R9 gate, for scopes without a bespoke tool.
-
-    The owner instruction is authoritative (never the agent's claim). The grant,
-    the owner trigger and one audit record are resolved and persisted BEFORE
-    ``action`` runs; its outcome is settled. ``action`` is a zero-arg callable
-    that performs the effect through its domain owner (Settings backend, channel
-    service, project folders), never a second authority. Returns the effect's
-    result and the audit action id. A DelegationRefused raised by the effect is
-    settled ``failed`` and re-raised; any other exception is settled ``failed``
-    with its type name. Callers opting into Project Lead authority must supply
-    their own live, operation-specific scope fence. The gate still requires full coverage.
-    """
     from lib import lifecycle_approval as gate
     from .policy import is_router_scope
     if not allow_project_lead and not is_router_scope(scope):
@@ -676,7 +483,6 @@ def delegated_action(task: dict, scope: dict, arguments: dict, *, scope_name: st
         raise ValueError('reason is required: why the owner asked for this')
     key = arguments.get('idempotency_key') or f'{scope_name}:{secrets.token_hex(16)}'
     gate.check_delegation(owner, requester, scope_name)
-    trigger = None
     try:
         trigger = resolve_trigger(task, scope, arguments)
     except gate.DelegationRefused as refusal:
@@ -687,8 +493,6 @@ def delegated_action(task: dict, scope: dict, arguments: dict, *, scope_name: st
         owner, requester, scope=scope_name, key=key, reason=reason, trigger=trigger, target=target)
     action_id = record['id']
     if replayed:
-        # Never applied twice. A replay of a record still ``accepted`` names the
-        # interruption so the caller reads the effect's state back instead of guessing.
         return {'status': record['status'], 'code': record.get('code'),
                 'detail': record.get('detail'), 'replayed': True,
                 'interrupted': record['status'] == 'accepted',
@@ -710,13 +514,11 @@ def delegated_action(task: dict, scope: dict, arguments: dict, *, scope_name: st
 
 
 def owner_delegation_state(owner: int) -> dict:
-    """The owner's standing delegation, whether it is active, and its audit records."""
     from lib import lifecycle_approval as gate
     from lib.router.binding import global_router
     grant = gate.delegation(owner)
     router = global_router(owner, create=False)
-    active = grant['state'] == 'granted'
-    return validate({'grant': grant, 'active': active,
+    return validate({'grant': grant, 'active': grant['state'] == 'granted',
                      'router': {key: router[key] for key in ('conversationId', 'revision', 'availability')},
                      'actions': gate.delegated_actions(owner)}, 'ownerDelegationState')
 

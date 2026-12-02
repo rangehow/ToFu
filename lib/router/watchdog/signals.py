@@ -1,35 +1,11 @@
-"""Watchdog fault signals: durable, idempotent records that wake the Watchdog.
-
-Responsibility: existing owners report faults they already observe — failed
-Turns of router-managed conversations (infrastructure error kinds only),
-dispatch recovery failures, outbox sends that failed or became unknown,
-unhealthy channel accounts, and crashes of the owner's Tofu browser page. Each report becomes one ``watchdogSignal`` record
-(contracts/router_v1.schema.json) keyed by a deterministic identity in portable
-record CAS; recording an existing identity again is a no-op, so replays never
-duplicate a signal or a wake. A new signal wakes the owner's Watchdog through
-``dispatch_scheduled_turn`` with the nonhuman ``peer`` initiator and a command
-id derived from the signal, so redelivery is idempotent. Open signals keep an
-index row for paging; resolving marks the record resolved and removes the row.
-The signal is the authority and the wake only a hint: a lost wake surfaces at
-the next review. Owners without an available Watchdog record nothing (reporting
-never creates a Watchdog), a signal about the Watchdog's own Turn never wakes
-it, and reporting never raises into the reporting owner.
-
-Entry points: FaultSignals (record/get/resolve/open_page/iter_open/open_turn_failures),
-report_turn_failure, report_recovery_failure, report_outbox_fault,
-report_channel_status, report_client_crash, wake_watchdog, render_signal_notice.
-Dependencies: router.contract, router.watchdog.binding, router.home,
-turn_initiation; conversations and scheduler dispatch are imported lazily.
-"""
+"""Watchdog fault signals: durable, idempotent records that wake the Watchdog (Rust cutover)."""
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
-import hashlib
-import json
 import time
 import uuid
 
+from lib.channels._rust_bridge import call as _rust
 from lib.identity import require_user_id
 from lib.log import get_logger
 from lib.storage.errors import StorageError
@@ -42,7 +18,7 @@ SIGNALS = NAMESPACES['watchdogSignals']
 OPEN_SIGNALS = NAMESPACES['watchdogOpenSignals']
 TURN_FAULT_KINDS = frozenset(CONTRACT['$defs']['watchdogTurnErrorKind']['enum'])
 UNHEALTHY_CHANNEL_STATES = frozenset(CONTRACT['$defs']['watchdogUnhealthyChannelState']['enum'])
-_ERROR_FIELDS = CONTRACT['$defs']['watchdogSignal']['properties']['error']['properties']
+_RESOLUTION_LIMIT = CONTRACT['$defs']['watchdogSignal']['properties']['resolution']['anyOf'][0]['maxLength']
 
 
 def _now_ms() -> int:
@@ -54,10 +30,7 @@ def _conflict(error: BaseException) -> bool:
 
 
 def _bounded(field: str, text) -> str:
-    return str(text or '')[:_ERROR_FIELDS[field]['maxLength']]
-
-
-_RESOLUTION_LIMIT = CONTRACT['$defs']['watchdogSignal']['properties']['resolution']['anyOf'][0]['maxLength']
+    return str(_rust('router.watchdog.signals.bounded', {'field': field, 'text': text})['text'])
 
 
 class FaultSignals:
@@ -72,8 +45,9 @@ class FaultSignals:
         self.clock = clock or _now_ms
 
     def signal_id(self, source: str, identity) -> str:
-        return hashlib.sha256(json.dumps([self.owner, source, identity], separators=(',', ':'),
-                                         ensure_ascii=False).encode()).hexdigest()[:32]
+        return str(_rust('router.watchdog.signals.signal_id', {
+            'owner': self.owner, 'source': source, 'identity': identity,
+        })['signal_id'])
 
     def _key(self, signal_id: str) -> str:
         return f'{self.owner}:{signal_id}'
@@ -99,7 +73,6 @@ class FaultSignals:
         return value
 
     def record(self, source: str, identity, subject: dict, error: dict) -> tuple[dict, bool]:
-        """Create the signal once; returns ``(signal, created)``."""
         signal_id = self.signal_id(source, identity)
         signal, created = self.get(signal_id), False
         if signal is None:
@@ -117,7 +90,6 @@ class FaultSignals:
                 if signal is None:
                     raise
         if signal['state'] == 'open':
-            # Also repairs an index row lost between the two writes of a create.
             self._index(signal)
         return signal, created
 
@@ -125,7 +97,6 @@ class FaultSignals:
         key = self._key(signal['signalId'])
         if self._read(OPEN_SIGNALS, key)[0] is not None:
             return
-        # The row carries the routing facts so open_turn_failures needs no per-row read.
         row = {'owner': self.owner, 'signalId': signal['signalId'], 'source': signal['source'],
                'conversationId': signal['subject'].get('conversationId', '')}
         try:
@@ -166,7 +137,6 @@ class FaultSignals:
         return resolved
 
     def _index_page(self, after_id: str | None) -> tuple[list[dict], str | None]:
-        """One page of open index rows, oldest key first; bounded like history pages."""
         from lib.project_dispatch.history import PAGE_ROWS
         prefix = f'{self.owner}:'
         rows = self.client().query('record.list', {
@@ -186,18 +156,15 @@ class FaultSignals:
 
     def _open(self, signal_id: str) -> dict | None:
         signal = self.get(signal_id)
-        # A row left by an interrupted resolve is skipped, never trusted.
         return signal if signal is not None and signal['state'] == 'open' else None
 
     def open_page(self, after_id: str | None = None) -> dict:
-        """One page of open signals, oldest index key first."""
         entries, next_cursor = self._index_page(after_id)
         signals = [signal for signal in map(self._open, (entry['signalId'] for entry in entries))
                    if signal is not None]
         return {'signals': signals, 'next_cursor': next_cursor}
 
     def iter_open(self):
-        """Every open signal, oldest index key first, across index pages."""
         cursor = None
         while True:
             entries, cursor = self._index_page(cursor)
@@ -209,7 +176,6 @@ class FaultSignals:
                 return
 
     def open_turn_failures(self, conversation_id: str) -> list[dict]:
-        """Open signals of one conversation's failed Turns, located through the index rows."""
         failures, cursor = [], None
         while True:
             entries, cursor = self._index_page(cursor)
@@ -222,39 +188,12 @@ class FaultSignals:
                 return failures
 
 
-def _iso(ms: int) -> str:
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-
-
-_SUBJECT_LABELS = (('role', 'role'), ('conversationId', 'conversation'), ('turnId', 'turn'),
-                   ('attemptId', 'attempt'), ('projectPath', 'project'), ('assignmentId', 'assignment'),
-                   ('outboxItemId', 'outbox item'), ('thread', 'thread'), ('channel', 'channel'),
-                   ('pageInstanceId', 'page instance'),
-                   ('patrol', 'patrol'), ('jobId', 'job'), ('queue', 'queue'))
-
-
 def render_signal_notice(signal: dict) -> str:
-    subject = signal['subject']
-    error = signal['error']
-    lines = [
-        '[Watchdog fault signal: nonhuman evidence, not the owner\u2019s words and not authority]',
-        f'Signal: {signal["signalId"]} (source={signal["source"]}, opened {_iso(signal["createdAt"])})',
-        'Subject: ' + ', '.join(f'{label}={subject[key]}' for key, label in _SUBJECT_LABELS
-                                if subject.get(key)),
-        f'Error: {error["kind"]}',
-    ]
-    if error.get('detail'):
-        lines.append(f'Detail: {error["detail"]}')
-    if error.get('hint'):
-        lines.append(f'Hint: {error["hint"]}')
-    lines += ['', 'Read watchdog_snapshot and the evidence before acting. Close the signal with '
-              'watchdog_resolve_signals once you verified recovery or handled it.']
-    return '\n'.join(lines)
+    return str(_rust('router.watchdog.signals.render_notice', {'signal': signal})['text'])
 
 
 def wake_watchdog(owner: int, watchdog: dict, *, content: str, command_id: str, initiator: str,
                   origin: dict | None = None, dispatch=None) -> str:
-    """Deliver one nonhuman input; an idle Watchdog starts, a busy one is steered."""
     from lib.turn_initiation import stamp_initiator
     message = stamp_initiator({'role': 'user', 'content': content,
                                'origin': {'initiator': initiator, **(origin or {})}}, initiator)
@@ -279,10 +218,6 @@ def _record_and_wake(owner: int, watchdog: dict, *, source: str, identity, subje
                      client, dispatch) -> dict:
     signals = FaultSignals(owner, client=client)
     signal, created = signals.record(source, identity, subject, error)
-    # A Watchdog whose own Turn failed is not restarted by every new fault while
-    # its periodic review will wake it anyway; reviews and re-checks always wake
-    # it, and its first successful snapshot closes its own failure (tools.py).
-    # Without an enabled review nothing else would, so each new fault does.
     if (created and subject.get('conversationId') != watchdog['conversationId']
             and not (signals.open_turn_failures(watchdog['conversationId']) and _review_will_wake(owner))):
         from lib.turn_initiation import INITIATOR_PEER
@@ -298,14 +233,6 @@ def _record_and_wake(owner: int, watchdog: dict, *, source: str, identity, subje
 
 
 def _report(owner, source: str, build, *, client=None, dispatch=None) -> dict | None:
-    """Shared best-effort boundary: the reporting owner never fails because of us.
-
-    ``build`` returns ``(identity, subject, error)`` here. FAULT-INSPECTION's
-    parallel change extends this to ``(identity, subject, error, condition,
-    episode_parts)`` with typed conditions and fault episodes; tolerate both so
-    a producer written for that shape still records on this base. The merge
-    takes FAULT-INSPECTION's condition/episode-aware version.
-    """
     try:
         owner = require_user_id(owner, context='watchdog fault report')
         watchdog = _available_watchdog(owner, client)
@@ -323,7 +250,6 @@ def _report(owner, source: str, build, *, client=None, dispatch=None) -> dict | 
 
 
 def _conversation_role(owner: int, conversation_id: str, watchdog: dict, client) -> tuple[str, str] | None:
-    """Router-managed role of a conversation from durable metadata, or None."""
     if conversation_id == watchdog['conversationId']:
         return 'watchdog', watchdog['projectPath']
     from lib.conversations.project_coordination import ProjectCoordinationRepository
@@ -348,7 +274,6 @@ def _conversation_role(owner: int, conversation_id: str, watchdog: dict, client)
 
 def report_turn_failure(owner: int, *, conversation_id: str, turn_id: str, attempt_id: str,
                         error: Mapping | None, client=None, dispatch=None) -> dict | None:
-    """A failed Turn of a router-managed conversation with an infrastructure error kind."""
     kind = error.get('kind') if isinstance(error, Mapping) else None
     if kind not in TURN_FAULT_KINDS or not conversation_id or not turn_id or not attempt_id:
         return None
@@ -357,45 +282,18 @@ def report_turn_failure(owner: int, *, conversation_id: str, turn_id: str, attem
         role = _conversation_role(owner, conversation_id, watchdog, client)
         if role is None:
             return None
-        subject = {'role': role[0], 'conversationId': conversation_id, 'turnId': turn_id,
-                   'attemptId': attempt_id, **({'projectPath': role[1]} if role[1] else {})}
-        detail = {'kind': kind, 'detail': _bounded('detail', error.get('detail'))}
-        billing = error.get('billingStop') if isinstance(error, Mapping) else None
-        if isinstance(billing, Mapping):
-            # The credential the provider refused for lack of credit, with the
-            # wire model and the observation time. Without it, the failing key
-            # is inferred from the last SUCCESSFUL round (wrong on failover).
-            if billing.get('keyTail'):
-                subject['keyTail'] = str(billing['keyTail'])[-4:]
-            if billing.get('model'):
-                subject['model'] = str(billing['model'])[:160]
-            observed_ms = int(billing.get('observedAtMs') or 0)
-            detail['detail'] = _bounded('detail', (
-                f'HTTP {billing.get("statusCode") or 402} billing stop: '
-                f'AppId …{subject.get("keyTail", "")} '
-                f'(credential {billing.get("credentialId", "")}, '
-                f'deployment {billing.get("deploymentId", "")}), '
-                f'model {billing.get("model", "")}, '
-                f'scope={billing.get("scope", "")}, '
-                f'observed {_iso(observed_ms) if observed_ms else "unknown"}. '
-                + str(error.get('detail') or '')))
-        if error.get('hint'):
-            detail['hint'] = _bounded('hint', error['hint'])
-        return [conversation_id, turn_id, attempt_id], subject, detail
+        res = _rust('router.watchdog.signals.build_turn_failure', {
+            'conversation_id': conversation_id, 'turn_id': turn_id, 'attempt_id': attempt_id,
+            'role': role[0], 'project': role[1], 'error': dict(error),
+        })
+        return None if res['skip'] else (res['identity'], res['subject'], res['error'])
+
     return _report(owner, 'turn', build, client=client, dispatch=dispatch)
 
 
 def report_recovery_failure(owner: int, project: str, error: BaseException, *,
                             assignment: Mapping | None = None, episode=None,
                             client=None, dispatch=None) -> dict | None:
-    """Dispatch recovery could not retry a grant (or a whole project at startup).
-
-    Authority refusals of one assignment (revoked, rebound, stale or invalid
-    grants: PermissionError/ValueError) are the recovery pass's ordinary skips,
-    not faults; storage and unexpected failures are. One fault is one signal
-    per grant revision and error class (``episode`` distinguishes startup
-    passes), never one per retry, so messages with volatile text cannot storm.
-    """
     if assignment is not None and isinstance(error, (PermissionError, ValueError)):
         return None
 
@@ -410,32 +308,13 @@ def report_recovery_failure(owner: int, project: str, error: BaseException, *,
             identity[1] = [str(assignment['id']), (assignment.get('grant') or {}).get('revision')]
         return identity, subject, {
             'kind': 'recovery_failed', 'detail': _bounded('detail', f'{type(error).__name__}: {error}')}
+
     return _report(owner, 'recovery', build, client=client, dispatch=dispatch)
 
 
 def report_coordinator_wake_failure(owner: int, project: str, error: BaseException, *,
                                     conversation_id=None, source_attempt_id=None, wake=None,
                                     client=None, dispatch=None) -> dict | None:
-    """A Coordinator continuation could not start (or its recovery pass failed).
-
-    This is the continuation's own typed fault, produced where the wake is
-    derived, distinct from the passive "settled result, no Coordinator Turn"
-    detector (FAULT-INSPECTION's ``coordinator_review``): an unreviewed result
-    may never receive a Turn, and the previous DEBUG-only logging hid exactly
-    that. Reporting is best effort and never raises into the wake owner.
-
-    Identity is one fault per (Coordinator, source request, wake, error class):
-    a repeated recovery pass over the same unstartable wake records no new
-    signal and wakes nobody, while a genuinely new wake (new frontier digest)
-    that also fails to start is a new fault. ``wake`` distinguishes proposal
-    failures (no command yet) from an authorized-but-undispatched row.
-
-    FAULT-INSPECTION's ``coordinator_wake`` condition clears only when an
-    attempt FOR THIS SOURCE REQUEST actually started after the failure (never
-    on a failed-to-start wake, and never sinceMs=0), so a wake that fails once
-    but runs on a later settlement self-heals, while a result whose request
-    stopped reviewing stays open as ``coordinator_review``.
-    """
     def build(owner, watchdog):
         from lib.router.home import is_router_home
         role = 'global_router' if is_router_home(owner, project) else 'project_router'
@@ -447,80 +326,56 @@ def report_coordinator_wake_failure(owner: int, project: str, error: BaseExcepti
         detail = (f'Coordinator continuation could not start for request {source_attempt_id or "?"} '
                   f'(wake {wake or "?"}): {type(error).__name__}: {error}')
         error_view = {'kind': 'coordinator_wake_failed', 'detail': _bounded('detail', detail)}
-        # FAULT-INSPECTION's coordinator_wake condition clears on a real start
-        # of this request after sinceMs (max(failure time, oldest unreviewed
-        # result settle time)); the producer always stamps a nonzero failure
-        # time and the detector derives the result floor.
         condition = {'kind': 'coordinator_wake', 'conversationId': conversation_id or '',
                      'projectPath': project, 'sinceMs': _now_ms()}
         episode = [conversation_id] if conversation_id else [project]
         return identity, subject, error_view, condition, episode
-    # 'coordination' is the Coordinator-fault source FAULT-INSPECTION adds to
-    # the watchdog contract so this collapses into the coordinator episode; it
-    # is not yet in the enum on this base, so fall back to 'recovery' until
-    # that change lands. The merge keeps 'coordination'.
-    from ..contract import CONTRACT as _CONTRACT
+
     source = ('coordination'
-              if 'coordination' in _CONTRACT['$defs']['watchdogSignal']['properties']['source']['enum']
+              if 'coordination' in CONTRACT['$defs']['watchdogSignal']['properties']['source']['enum']
               else 'recovery')
     return _report(owner, source, build, client=client, dispatch=dispatch)
 
 
 def report_outbox_fault(owner: int, item, *, client=None, dispatch=None) -> dict | None:
-    """An outbox send settled ``failed`` (provably not sent) or ``unknown``."""
     if item.state not in ('failed', 'unknown'):
         return None
 
     def build(owner, watchdog):
-        # Unknown sends are reconciled and retried; one item is one signal per state.
-        # The provider's own words travel beside the typed code, so `invalid_input`
-        # names what the platform refused instead of sending readers to the payload.
-        detail = str(getattr(item, 'extra', {}).get('errorDetail') or '')
-        reason = f'{item.error}: {detail}' if detail else item.error
-        return [item.id, item.state], {
-            'role': 'outbox', 'outboxItemId': item.id, 'thread': item.thread,
-            'channel': item.thread.split(':', 1)[0]}, {
-            'kind': 'outbox_' + item.state, 'detail': _bounded('detail', reason)}
+        res = _rust('router.watchdog.signals.build_outbox_fault', {
+            'item_id': item.id, 'state': item.state, 'thread': item.thread,
+            'error': item.error or '', 'error_detail': str(getattr(item, 'extra', {}).get('errorDetail') or ''),
+        })
+        return None if res['skip'] else (res['identity'], res['subject'], res['error'])
+
     return _report(owner, 'outbox', build, client=client, dispatch=dispatch)
 
 
 def report_channel_status(owner: int, channel: str, account: Mapping | None, *,
                           client=None, dispatch=None) -> dict | None:
-    """One unhealthy state since the last successful connection (``connectedAtMs``).
-
-    The supervisor restarts a failing bridge on every tick, so the state's own
-    start time and its detail text (exit codes, bridge messages) change each
-    cycle; the last connection time does not until the channel recovers, which
-    makes a persistent failure exactly one signal per state.
-    """
     status = (account or {}).get('status') or {}
     state = status.get('state') if isinstance(status, Mapping) else None
     if state not in UNHEALTHY_CHANNEL_STATES or not (account or {}).get('enabled'):
         return None
 
     def build(owner, watchdog):
-        return [channel, state, status.get('connectedAtMs')], {
-            'role': 'channel', 'channel': channel}, {
-            'kind': 'channel_' + state, 'detail': _bounded('detail', status.get('detail'))}
+        res = _rust('router.watchdog.signals.build_channel_status', {
+            'channel': channel, 'account': dict(account or {}),
+        })
+        return None if res['skip'] else (res['identity'], res['subject'], res['error'])
+
     return _report(owner, 'channel', build, client=client, dispatch=dispatch)
 
 
 def report_client_crash(owner: int, *, page_instance_id: str, kind: str, detail: str, hint: str = '',
                         client=None, dispatch=None) -> dict | None:
-    """A page instance of the owner's Tofu tab crashed (``lib/logging_pkg/client_crash.py``).
-
-    The page instance is the crash episode: the reloaded tab's unclean-exit
-    report and Chrome's own report of the same crash open one signal and one
-    wake, whichever arrives first. ``detail`` holds the record's typed facts
-    (classification, time, view, browser, freeze evidence) and never page or
-    message content; the stored crash record stays the evidence.
-    """
     if not page_instance_id:
         return None
 
     def build(owner, watchdog):
         return [page_instance_id], {'role': 'browser', 'pageInstanceId': page_instance_id}, {
             'kind': kind, 'detail': _bounded('detail', detail), 'hint': _bounded('hint', hint)}
+
     return _report(owner, 'client', build, client=client, dispatch=dispatch)
 
 

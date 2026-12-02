@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from lib.channels import _rust_bridge
 from lib.channels.protocol import rust_stdio, stdio
 from lib.channels.protocol.host import AdapterHost
 from lib.channels.protocol.rust_stdio import LINK_BIN_ENV, RustStdioLink, link_binary
@@ -129,8 +130,10 @@ def test_default_launcher_selects_rust_link_automatically(
     compiled_link_binary, store, monkeypatch, tmp_path, source
 ):
     install_reference_channel(monkeypatch)
+    channels_router_bin = Path(_rust_bridge.resolve_cli_bin())
     empty_path = tmp_path / 'empty-path'
     empty_path.mkdir()
+    (empty_path / channels_router_bin.name).symlink_to(channels_router_bin)
     missing_release = tmp_path / 'no-release' / 'tofu-channel-stdio-link'
 
     monkeypatch.delenv(LINK_BIN_ENV, raising=False)
@@ -143,6 +146,7 @@ def test_default_launcher_selects_rust_link_automatically(
         path_dir = tmp_path / 'packaged-bin'
         path_dir.mkdir()
         (path_dir / 'tofu-channel-stdio-link').symlink_to(compiled_link_binary)
+        (path_dir / channels_router_bin.name).symlink_to(channels_router_bin)
         monkeypatch.setenv('PATH', str(path_dir))
     else:
         rel_dir = tmp_path / 'local-release'

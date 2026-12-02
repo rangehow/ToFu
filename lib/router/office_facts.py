@@ -1,45 +1,4 @@
-"""Office facts: the owner's team facts as one snapshot plus ordered deltas.
-
-Responsibility: derive the facts the office shows (docs/PROJECT_COORDINATION.md,
-"Office team facts") from their existing owners, and deliver them as one
-snapshot (``GET /api/v4/router/office``) plus ``office.fact`` push frames
-(docs/contracts/EVENTS.md). Every fact is an exact diff of two consecutive
-reads of its owner. The feed starts no work and grants no access; it writes
-nothing of its own, and reading owner questions through their index
-(``open_questions``) lets that index record the answers it finds.
-
-A pass runs only after the conversation commit watch reports a commit of the
-owner (``broker.add_scope_listener``; the watch sees the commits of every
-process, the execution host's included), after a watch gap, or after an API-host
-``project`` hint (a report marked read over HTTP commits no conversation), and
-only for an owner whose browser holds an ``office`` push subscription or has
-just read the snapshot. An owner nobody watches keeps its baseline (one per
-owner) with no pass run for it; its next pass or snapshot catches up as one
-watch gap, with the ``project`` hints it missed. Passes are single flight: one
-thread runs them, and triggers that arrive meanwhile join that owner's next
-pass. No timer, interval or poll exists.
-
-Facts derived by this build:
-
-- ``busy``: a conversation whose attempt runs now, placed by the attempt's
-  accepted dispatch admission. A running attempt whose conversation committed is
-  read again while no pass waits: its terminal commit precedes its job's
-  completion, which commits nothing;
-- ``report``: a lead's newest coordinator report (with ``unread``), a pending
-  ``kind=report`` project message to a lead, and a Worker's completed
-  assignment result until its lead reviews it;
-- ``decision``: an owner question a lead asked (``ask_human``) until answered;
-- ``document``: a Worker result its lead accepted;
-- ``board``: the revision of a lead's task board;
-- ``alarm``: an open Router Watchdog signal.
-
-Entry points: snapshot(owner), stats(), stop(); OfficeFacts (injectable ports)
-for tests.
-Dependencies: conversation_sync.broker (scope listener), agent_core.push and
-events (frames, subscriber check, publication listener), tasks_pkg.manager
-(running attempts), turn_lifecycle (attempts and Turns), project_dispatch
-(assignments and history), conversations (bindings, reports, mailboxes).
-"""
+"""Office facts: the owner's team facts as one snapshot plus ordered deltas (Rust cutover)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -48,21 +7,20 @@ import threading
 import time
 import uuid
 
+from lib.agent_core.model_context_revision import model_context_revision
+from lib.channels._rust_bridge import call as _rust
 from lib.identity import require_user_id
 from lib.log import get_logger
-from lib.agent_core.model_context_revision import model_context_revision
 
 logger = get_logger(__name__)
 
 CONTRACT = 'tofu.office-facts/v1'
 CHANNEL = 'office'
 TASK = '__office__'
-#: Coverage names of every fact kind in the contract, in wire order.
 SOURCES = ('busy', 'reports', 'decisions', 'documents', 'boards', 'alarms')
 _ATTEMPT_TASK = 'conversation-attempt:'
 _ADMISSION = '_projectDispatchAdmission'
 _RESULT_PLACEMENT = ('conversationId', 'attemptId', 'projectPath', 'assignmentId', 'coordinatorId')
-#: ``conversation.list``'s declared page maximum (lib/conversations/repository.py, storage contract).
 CONVERSATION_LIST_MAXIMUM = 10_000
 
 
@@ -83,7 +41,6 @@ class StoragePorts:
         return running_conversation_tasks(user_id=owner)
 
     def placement(self, owner: int, conversation_id: str, task_id: str) -> dict:
-        """Project, assignment and lead of a running attempt, from its accepted config."""
         if not task_id.startswith(_ATTEMPT_TASK):
             return {}
         attempt_id = task_id[len(_ATTEMPT_TASK):]
@@ -111,11 +68,6 @@ class StoragePorts:
         return get_attempt(attempt_id, user_id=owner)['status']
 
     def changed_conversations(self, owner: int, since_ms: int | None) -> tuple[list[tuple[str, int]], bool]:
-        """``([(conversationId, updatedAtMs)], complete)`` updated at or after ``since_ms``.
-
-        ``since_ms`` None reads only the newest row (the starting watermark).
-        ``complete`` is False when the listing filled the storage contract's page maximum.
-        """
         from lib.conversations.repository import ConversationRepository
         limit = 1 if since_ms is None else CONVERSATION_LIST_MAXIMUM
         rows = ConversationRepository().list(
@@ -125,7 +77,6 @@ class StoragePorts:
         return changed, since_ms is None or len(changed) < limit
 
     def leads(self, owner: int) -> list[dict]:
-        """Every bound lead: ``{conversationId, projectPath, revision, watchdog}``, in key order."""
         from lib.conversations.project_coordination import NAMESPACE
         from lib.project_dispatch.history import PAGE_ROWS
         from lib.router.watchdog.binding import is_watchdog_location
@@ -144,12 +95,6 @@ class StoragePorts:
             after = rows[-1]['key']
 
     def questions(self, owner: int, lead: dict) -> list[dict]:
-        """The lead's open owner questions with their Turn ordinal, from the owner-question index.
-
-        Answers are recorded on the index when they happen (docs/ROUTER.md R10), so
-        an answered question is never read and an open non-blocking one needs no
-        Turn read; an open blocking question's card is read once (``open_questions``).
-        """
         from lib.router.proactive.questions import open_questions
         found = []
         for question in open_questions(owner, coordinator_id=lead['conversationId']):
@@ -161,12 +106,10 @@ class StoragePorts:
         return found
 
     def board(self, owner: int, lead: dict) -> int | None:
-        """The revision of the lead's task board, or None when it keeps none."""
         from lib.conversations.coordinator_progress import CoordinatorTaskProgress
         return CoordinatorTaskProgress(owner, lead['projectPath']).revision(lead)
 
     def alarms(self, owner: int) -> list[dict]:
-        """Every open Watchdog signal: ``{signalId, conversationId}`` (subject, '' when none)."""
         from lib.router.watchdog.signals import FaultSignals
         signals, cursor, found = FaultSignals(owner), None, []
         while True:
@@ -178,15 +121,10 @@ class StoragePorts:
                 return found
 
     def report(self, owner: int, lead: dict) -> dict | None:
-        """The lead's newest coordinator report pointer with ``unread``, or None."""
         from lib.conversations.coordinator_reports import CoordinatorReports
         return CoordinatorReports(owner, lead['projectPath']).latest(lead)
 
     def report_messages(self, owner: int, lead: dict, known_version):
-        """``(version, pending kind=report messages)``; messages are None when unchanged.
-
-        Messages sent but not yet absorbed by the lead count too; the feed never absorbs.
-        """
         from lib.conversations.project_messages import ProjectMailbox
         version, pending = ProjectMailbox(owner, lead['projectPath'], lead['conversationId']).observe()
         if version == known_version:
@@ -194,7 +132,6 @@ class StoragePorts:
         return version, [message for message in pending if message['kind'] == 'report']
 
     def result(self, owner: int, placement: dict) -> dict | None:
-        """The unreviewed completed result of an attempt bound to its assignment, or None."""
         from lib.project_dispatch.repository import ProjectDispatchRepository
         row = ProjectDispatchRepository(owner, placement['projectPath']).read_point(placement['assignmentId'])
         if row['request']['recipientId'] != placement['conversationId']:
@@ -202,10 +139,6 @@ class StoragePorts:
         return self._unreviewed(owner, row, placement['attemptId'])
 
     def review(self, owner: int, fact: dict) -> dict | None:
-        """None while a result fact awaits its lead; else the review that ended the wait.
-
-        A revoked or rebound assignment ends it as ``{'decision': 'withdrawn'}``.
-        """
         from lib.project_dispatch.repository import ProjectDispatchRepository
         row = ProjectDispatchRepository(owner, fact['projectPath']).read_point(fact['assignmentId'])
         association = row['execution']
@@ -216,13 +149,6 @@ class StoragePorts:
         return None
 
     def newest_results(self, owner: int, lead: dict, running: frozenset) -> tuple[list[dict], list[dict]]:
-        """``(unreviewed completed results, accepted results)`` of the lead's Workers on its newest history page.
-
-        One page read. A reviewed row is final (``_unreviewed``): its review decides it
-        with no read. An unreviewed row whose attempt runs (``running``: the attempt ids
-        of this pass's running set) has no result yet. Any other row is decided by
-        ``_unreviewed``, the rule the busy-to-idle edge (``result``) uses too.
-        """
         from lib.project_dispatch.repository import ProjectDispatchRepository
         unreviewed, accepted = [], []
         for row in ProjectDispatchRepository(owner, lead['projectPath']).history_page(None)['rows']:
@@ -245,13 +171,6 @@ class StoragePorts:
 
     @staticmethod
     def _unreviewed(owner: int, row: dict, attempt_id: str) -> dict | None:
-        """The row's completed result at ``attempt_id`` while it awaits its review, or None.
-
-        A reviewed row is final: ``record_review`` is immutable and ``continue_execution``
-        refuses a reviewed association, so it never yields another result. Otherwise one
-        Turn metadata read decides: the Turn's own status while its current attempt is
-        the association's, the association's attempt only once the Turn moved on.
-        """
         from lib.turn_lifecycle import get_attempt, get_turn
         association, request = row['execution'], row['request']
         if (row['grant']['revoked'] or row['review'] is not None or association is None
@@ -278,14 +197,6 @@ class StoragePorts:
 
 @dataclass
 class _Dirty:
-    """What changed for one owner since its last pass.
-
-    ``gap``: the commit watch could not name its scopes (it lists only commits made while it
-    waits), so the catalog's recency index names them (``_committed``).
-    ``catch_up``: the first pass after the baseline was parked. A Worker whose attempt began
-    and ended while it was parked left no busy fact to end, so this pass also reads each
-    lead's newest history page, as the baseline does.
-    """
     gap: bool = False
     conversations: set[str] = field(default_factory=set)
     projects: set[str] = field(default_factory=set)
@@ -298,64 +209,44 @@ class _Owner:
     stream_id: str
     seq: int = 0
     built: bool = False
-    # A snapshot read keeps the owner through its next pass before a socket subscribes.
     held: bool = True
     facts: dict[str, dict] = field(default_factory=dict)
     groups: dict[str, frozenset] = field(default_factory=dict)
     coverage: dict[str, str] = field(default_factory=lambda: dict.fromkeys(SOURCES, 'unsupported'))
-    # Running task -> its placement; an attempt's accepted config never changes.
     placements: dict[str, dict] = field(default_factory=dict)
     leads: list[dict] = field(default_factory=list)
     mailbox_versions: dict[str, int] = field(default_factory=dict)
-    # Nobody watches (no office subscription, no snapshot read pending): no pass runs. The
-    # baseline stays; the next pass catches it up as one watch gap (_take_catch_up_locked).
     parked: bool = False
-    # ``project`` hints that arrived while parked: they name changes no conversation commit names.
     missed_projects: set[str] = field(default_factory=set)
-    # Running jobs whose attempt already settled: its job completes without a commit.
     terminal_tasks: set[str] = field(default_factory=set)
-    # Running attempts whose conversation committed since their attempt was last read:
-    # a commit may be the attempt's terminal one. Checked while the feed has no pass to run.
     suspects: dict[str, str] = field(default_factory=dict)
-    # The latest conversation updatedAt seen and the ids seen at it: names the commits of a gap.
     watermark: int | None = None
     watermark_ids: frozenset = frozenset()
     pass_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _report_fact(lead: dict, pointer: dict) -> dict:
-    key = f"report:{lead['conversationId']}:{pointer['turnId']}"
-    return {'fact': 'report', 'key': key, 'conversationId': lead['conversationId'],
-            'source': 'coordinator_report', 'projectPath': lead['projectPath'], 'turnId': pointer['turnId'],
-            'ordinal': pointer['ordinal'], 'reportKind': pointer['kind'], 'unread': pointer['unread']}
+    return _rust('router.office_facts.report_fact', {'lead': lead, 'pointer': pointer})['fact']
 
 
 def _message_fact(lead: dict, message: dict) -> dict:
-    return {'fact': 'report', 'key': 'message:' + message['id'], 'conversationId': lead['conversationId'],
-            'source': 'project_message', 'projectPath': lead['projectPath'], 'messageId': message['id'],
-            'senderId': message['sender']}
+    return _rust('router.office_facts.message_fact', {'lead': lead, 'message': message})['fact']
 
 
 def _result_fact(result: dict) -> dict:
-    return {'fact': 'report', 'key': f"result:{result['assignmentId']}:{result['revision']}",
-            'source': 'assignment_result', **result}
+    return _rust('router.office_facts.result_fact', {'result': result})['fact']
 
 
 def _document_fact(result: dict) -> dict:
-    fields = ('conversationId', 'projectPath', 'assignmentId', 'coordinatorId', 'revision', 'turnId')
-    return {'fact': 'document', 'key': f"document:{result['assignmentId']}:{result['revision']}",
-            'source': 'accepted_result', **{name: result[name] for name in fields if name in result}}
+    return _rust('router.office_facts.document_fact', {'result': result})['fact']
 
 
 def _question_fact(lead: dict, question: dict) -> dict:
-    return {'fact': 'decision', 'key': f"question:{lead['conversationId']}:{question['guidanceId']}",
-            'conversationId': lead['conversationId'], 'source': 'owner_question',
-            'projectPath': lead['projectPath'], **question}
+    return _rust('router.office_facts.question_fact', {'lead': lead, 'question': question})['fact']
 
 
 def _board_fact(lead: dict, revision: int) -> dict:
-    return {'fact': 'board', 'key': 'board:' + lead['projectPath'], 'conversationId': lead['conversationId'],
-            'source': 'task_board', 'projectPath': lead['projectPath'], 'revision': revision}
+    return _rust('router.office_facts.board_fact', {'lead': lead, 'revision': revision})['fact']
 
 
 class OfficeFacts:
@@ -366,7 +257,6 @@ class OfficeFacts:
         self._lock = threading.Condition()
         self._owners: dict[int, _Owner] = {}
         self._dirty: dict[int, _Dirty] = {}
-        # One process lifetime: a restarted server can never repeat a streamId.
         self._boot = uuid.uuid4().hex[:16]
         self._generation = 0
         self._thread: threading.Thread | None = None
@@ -376,7 +266,6 @@ class OfficeFacts:
                        'passCpuSeconds': 0.0}
 
     def snapshot(self, owner: int) -> dict:
-        """The owner's facts with the streamId and seq that order the frames after them."""
         owner = require_user_id(owner, context='office facts')
         with self._lock:
             if self._closed:
@@ -393,13 +282,12 @@ class OfficeFacts:
                     elif catch_up is not None:
                         self._catch_up(state, catch_up)
         with self._lock:
-            self._schedule_locked()  # the baseline's suspected attempts are read off this request
+            self._schedule_locked()
             return {'contract': CONTRACT, 'streamId': state.stream_id, 'seq': state.seq,
                     'facts': [dict(state.facts[key]) for key in sorted(state.facts)],
                     'coverage': dict(state.coverage)}
 
     def observe_scopes(self, scopes: list[dict] | None) -> None:
-        """Broker scope listener: record which owners need a pass; never reads here."""
         with self._lock:
             if self._closed:
                 return
@@ -416,12 +304,11 @@ class OfficeFacts:
                             continue
                         self._activate_locked(owner).held = False
                     elif state.parked and not self._ports.subscribed(owner):
-                        continue  # its catch-up pass finds this commit through the recency index
+                        continue
                     self._dirty.setdefault(owner, _Dirty()).conversations.add(scope.get('conversationId'))
             self._schedule_locked()
 
     def observe_publication(self, channel: str, _task_id: str, payload: dict) -> None:
-        """Push Hub publication listener: an API-host ``project`` hint (e.g. a report read)."""
         if channel != 'project':
             return
         try:
@@ -440,7 +327,6 @@ class OfficeFacts:
             self._schedule_locked()
 
     def wait_idle(self, timeout: float) -> bool:
-        """Wait until no pass or attempt check runs or waits; False when ``timeout`` seconds pass first."""
         with self._lock:
             return self._lock.wait_for(
                 lambda: self._closed or not (self._dirty or self._passing or self._suspected_locked()), timeout)
@@ -450,12 +336,9 @@ class OfficeFacts:
 
     @staticmethod
     def _settling(state: _Owner) -> bool:
-        """Whether idle attempt checks run for this owner: it has suspects and someone watches it."""
         return bool(state.suspects) and not state.parked
 
     def stats(self) -> dict:
-        """Cumulative pass and frame counters (passes, frames, encoded frame bytes, pass time), and the
-        baselines held: ``owners`` (one per owner) of which ``parked`` run no pass, and their ``facts``."""
         with self._lock:
             return {**self._stats, 'owners': len(self._owners),
                     'parked': sum(state.parked for state in self._owners.values()),
@@ -487,14 +370,10 @@ class OfficeFacts:
         return state
 
     def _park_locked(self, state: _Owner, dirty: _Dirty) -> None:
-        """Keep the baseline of an owner nobody watches, and run no pass or attempt check for it until
-        someone does. Its suspects stay: a suspect's settling commit can predate the kept watermark,
-        so the catch-up pass would not suspect it again."""
         state.parked = True
         state.missed_projects |= dirty.projects
 
     def _take_catch_up_locked(self, state: _Owner) -> _Dirty | None:
-        """Unpark: the watch gap that names everything the owner missed, or None when not parked."""
         if not state.parked:
             return None
         state.parked = False
@@ -503,7 +382,6 @@ class OfficeFacts:
         return dirty
 
     def _catch_up(self, state: _Owner, dirty: _Dirty) -> None:
-        """The catch-up pass; one that fails parks the baseline again, so the next read retries the gap."""
         try:
             self._pass(state, dirty)
         except BaseException:
@@ -517,6 +395,7 @@ class OfficeFacts:
 
     def _run(self) -> None:
         while True:
+            owner = None
             with self._lock:
                 while not self._dirty and not self._closed and not self._suspected_locked():
                     self._lock.wait()
@@ -538,8 +417,8 @@ class OfficeFacts:
                         dirty = catch_up
                     state.held = False
                 else:
-                    # Nothing to pass: read the suspected attempts (_settle yields to the next trigger).
                     dirty, state = None, next(state for state in self._owners.values() if self._settling(state))
+                    owner = state.owner
                 self._passing = True
             try:
                 with state.pass_lock:
@@ -549,7 +428,6 @@ class OfficeFacts:
                         else:
                             (self._catch_up if dirty.catch_up else self._pass)(state, dirty)
             except Exception:
-                # A failed pass keeps the last baseline; the next trigger retries it.
                 logger.warning('[OfficeFacts] pass failed for owner %s', owner, exc_info=True)
             finally:
                 with self._lock:
@@ -557,12 +435,6 @@ class OfficeFacts:
                     self._lock.notify_all()
 
     def _settle(self, state: _Owner) -> None:
-        """Read suspected attempts until a trigger arrives; a settled one ends its busy fact now.
-
-        The attempt's terminal commit precedes its job's completion, which commits nothing.
-        Under load the next pass re-reads the running jobs anyway, so these reads run only
-        while no pass waits, and stop as soon as one does.
-        """
         settled = False
         while True:
             with self._lock:
@@ -579,11 +451,6 @@ class OfficeFacts:
             self._pass(state, _Dirty())
 
     def _committed(self, state: _Owner, dirty: _Dirty) -> tuple[set[str], bool]:
-        """The conversations that committed, and whether that set is every conversation.
-
-        A gap names nothing, so the catalog's recency index names its commits: every
-        conversation updated at or after the watermark (taken from the rows' own clock).
-        """
         committed = set(dirty.conversations)
         if state.built and not dirty.gap:
             return committed, False
@@ -592,18 +459,17 @@ class OfficeFacts:
         if not ok:
             return committed, True
         rows, complete = answer
-        if state.watermark is not None:
-            committed |= {conversation_id for conversation_id, updated in rows
-                          if not (updated == state.watermark and conversation_id in state.watermark_ids)}
-        if rows:
-            newest = max(updated for _conversation_id, updated in rows)
-            at_newest = {conversation_id for conversation_id, updated in rows if updated == newest}
-            state.watermark_ids = frozenset(at_newest | (state.watermark_ids if newest == state.watermark else set()))
-            state.watermark = newest
-        elif state.watermark is None:
-            state.watermark = 0
-        # The baseline suspects every running attempt once: it has seen none of their commits.
-        return committed, not state.built or not complete
+        res = _rust('router.office_facts.advance_watermark', {
+            'committed': [c for c in committed if isinstance(c, str)],
+            'rows': [[cid, int(ts)] for cid, ts in rows],
+            'complete': bool(complete),
+            'built': bool(state.built),
+            'watermark': state.watermark,
+            'watermark_ids': list(state.watermark_ids),
+        })
+        state.watermark = res['watermark']
+        state.watermark_ids = frozenset(res['watermark_ids'])
+        return set(res['committed']), bool(res['everything'])
 
     def _pass(self, state: _Owner, dirty: _Dirty) -> None:
         started, cpu = time.perf_counter(), time.thread_time()
@@ -627,53 +493,39 @@ class OfficeFacts:
 
     def _busy_pass(self, state: _Owner, committed: set[str], everything: bool, groups: dict,
                    coverage: dict) -> tuple[list[dict], frozenset]:
-        """Busy facts; returns the busy facts of attempts that ended since the last pass, and the
-        attempt ids running now (empty when unreadable)."""
-        ok, running = self._read(state.owner, 'running attempts', self._ports.running)
+        ok, raw_running = self._read(state.owner, 'running attempts', self._ports.running)
         coverage['busy'] = 'complete' if ok else 'unavailable'
         if not ok:
             return [], frozenset()
-        state.terminal_tasks &= set(running.values())
-        running = {conversation_id: task_id for conversation_id, task_id in running.items()
-                   if task_id not in state.terminal_tasks}
-        suspects = {conversation_id: task_id for conversation_id, task_id in state.suspects.items()
-                    if running.get(conversation_id) == task_id}
-        suspects.update((conversation_id, task_id) for conversation_id, task_id in running.items()
-                        if task_id.startswith(_ATTEMPT_TASK) and (everything or conversation_id in committed))
+        step = _rust('router.office_facts.busy_step', {
+            'running': raw_running,
+            'terminal_tasks': list(state.terminal_tasks),
+            'suspects': state.suspects,
+            'committed': [c for c in committed if isinstance(c, str)],
+            'everything': everything,
+        })
+        state.terminal_tasks = set(step['terminal_tasks'])
+        running = step['running']
         with self._lock:
-            state.suspects = suspects
-        previous = [state.facts[key] for key in sorted(state.groups.get('busy', ()))]
-        groups['busy'] = busy = self._busy(state, running)
-        return ([fact for fact in previous if busy.get(fact['key'], {}).get('attemptId') != fact.get('attemptId')],
-                frozenset(task_id[len(_ATTEMPT_TASK):] for task_id in running.values()
-                          if task_id.startswith(_ATTEMPT_TASK)))
-
-    def _busy(self, state: _Owner, running: dict[str, str]) -> dict[str, dict]:
-        facts = {}
+            state.suspects = step['suspects']
         for conversation_id, task_id in running.items():
-            placement = state.placements.get(task_id)
-            if placement is None:
+            if task_id not in state.placements:
                 try:
-                    placement = self._ports.placement(state.owner, conversation_id, task_id)
+                    state.placements[task_id] = self._ports.placement(state.owner, conversation_id, task_id)
                 except Exception:
-                    # Unplaced until a later pass reads it; the fact itself stays exact.
                     logger.debug('[OfficeFacts] placement unreadable for %s', task_id, exc_info=True)
-                else:
-                    state.placements[task_id] = placement
-            key = 'busy:' + conversation_id
-            fact = {'fact': 'busy', 'key': key, 'conversationId': conversation_id, 'source': 'attempt'}
-            if task_id.startswith(_ATTEMPT_TASK):
-                # Another attempt of the same conversation is a changed fact, never silence.
-                fact['attemptId'] = task_id[len(_ATTEMPT_TASK):]
-            facts[key] = {**fact, **(placement or {})}
         live = set(running.values())
-        for task_id in [task_id for task_id in state.placements if task_id not in live]:
+        for task_id in [tid for tid in state.placements if tid not in live]:
             del state.placements[task_id]
-        return facts
+        previous = [state.facts[key] for key in sorted(state.groups.get('busy', ()))]
+        built = _rust('router.office_facts.build_busy_facts', {
+            'running': running, 'placements': state.placements, 'previous': previous,
+        })
+        groups['busy'] = built['facts']
+        return built['ended'], frozenset(step['running_attempts'])
 
     def _lead_pass(self, state: _Owner, dirty: _Dirty, committed: set[str], everything: bool,
                    ended: list[dict], running: frozenset, groups: dict, coverage: dict) -> None:
-        """Facts owned by the owner's leads: reports, owner questions, boards, documents, alarms."""
         baseline = not state.built
         owner = state.owner
         ok, leads = self._read(owner, 'leads', self._ports.leads)
@@ -704,12 +556,9 @@ class OfficeFacts:
             ok, alarms = self._read(owner, 'Watchdog signals', self._ports.alarms)
             coverage['alarms'] = 'complete' if ok else 'unavailable'
             if ok:
-                fallback = watchdog['conversationId'] if watchdog else ''
-                facts = [{'fact': 'alarm', 'key': 'alarm:' + alarm['signalId'],
-                          'conversationId': alarm['conversationId'] or fallback, 'source': 'watchdog_signal',
-                          'signalId': alarm['signalId']} for alarm in alarms
-                         if alarm['conversationId'] or fallback]
-                groups['alarms'] = {fact['key']: fact for fact in facts}
+                groups['alarms'] = _rust('router.office_facts.build_alarm_facts', {
+                    'alarms': alarms, 'fallback': watchdog['conversationId'] if watchdog else '',
+                })['facts']
 
     def _questions_and_boards(self, state: _Owner, touched: list[dict], groups: dict) -> tuple[bool, bool]:
         decisions_ok = boards_ok = True
@@ -748,12 +597,6 @@ class OfficeFacts:
 
     def _results(self, state: _Owner, leads: list[dict], touched: list[dict], baseline: bool, catch_up: bool,
                  ended: list[dict], running: frozenset) -> tuple[dict[str, dict], bool, dict[str, dict]]:
-        """Unreviewed results and accepted documents; documents are never withdrawn once set.
-
-        The baseline and a catch-up pass read each lead's newest history page once. A catch-up
-        pass only adds what the page shows: its kept results may lie beyond that page, and the
-        reviews of its touched leads' results are read below as in any pass.
-        """
         owner, ok_all = state.owner, True
         results = {key: state.facts[key] for key in state.groups.get('results', ())}
         documents = {key: state.facts[key] for key in state.groups.get('documents', ())}
@@ -765,7 +608,7 @@ class OfficeFacts:
                     continue
                 unreviewed, accepted = found
                 if baseline:
-                    for key in [key for key, fact in results.items() if fact['coordinatorId'] == lead['conversationId']]:
+                    for key in [k for k, fact in results.items() if fact['coordinatorId'] == lead['conversationId']]:
                         del results[key]
                 results.update((fact['key'], fact) for fact in map(_result_fact, unreviewed))
                 documents.update((fact['key'], fact) for fact in map(_document_fact, accepted))
@@ -795,22 +638,18 @@ class OfficeFacts:
         with self._lock:
             if self._closed or self._owners.get(state.owner) is not state:
                 return
-            changes = []
-            for group, facts in groups.items():
-                previous = state.groups.get(group, frozenset())
-                changes += [('cleared', state.facts.pop(key)) for key in sorted(previous - facts.keys())]
-                changes += [('set', facts[key]) for key in sorted(facts) if state.facts.get(key) != facts[key]]
-                state.facts.update(facts)
-                if facts:
-                    state.groups[group] = frozenset(facts)
-                else:
-                    state.groups.pop(group, None)
+            diff = _rust('router.office_facts.commit_diff', {
+                'facts': state.facts,
+                'groups_index': {k: sorted(v) for k, v in state.groups.items()},
+                'groups': groups,
+            })
+            state.facts = diff['facts']
+            state.groups = {k: frozenset(v) for k, v in diff['groups_index'].items()}
             state.coverage.update(coverage)
             if not state.built:
-                # The first pass is the baseline: readers receive it as the snapshot.
                 state.built = True
                 return
-            for status, fact in changes:
+            for status, fact in diff['changes']:
                 state.seq += 1
                 frame = build_push_frame('office.fact', userId=state.owner, streamId=state.stream_id,
                                          seq=state.seq, state=status, **fact)
@@ -819,7 +658,6 @@ class OfficeFacts:
                 try:
                     self._ports.publish(state.owner, frame)
                 except Exception:
-                    # A lost frame is a seq gap its reader repairs from the snapshot.
                     logger.warning('[OfficeFacts] frame publish failed for owner %s',
                                    state.owner, exc_info=True)
 
@@ -841,19 +679,16 @@ def _instance() -> OfficeFacts:
 
 
 def snapshot(owner: int) -> dict:
-    """The office facts snapshot of ``owner`` (starts the process feed on first use)."""
     return _instance().snapshot(owner)
 
 
 def stats() -> dict | None:
-    """Counters of the process feed, or None before its first snapshot."""
     with _feed_lock:
         feed = _feed
     return feed.stats() if feed is not None else None
 
 
 def stop() -> None:
-    """Detach from the broker and Push Hub and join the pass thread; runs before storage shutdown."""
     global _feed
     with _feed_lock:
         feed, _feed = _feed, None

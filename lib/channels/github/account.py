@@ -1,33 +1,15 @@
-"""GitHub channel account: Settings view and commands, token custody (C8).
-
-Responsibility: the owner-facing GitHub account surface used by the HTTP
-routes — the view (status, identity, credential name with the vault's
-redacted hint, API base, poll schedule, Global Router) and the update
-(enable/disable, paste a token or choose an existing credential vault entry,
-a GitHub Enterprise Server API base while disabled). Any token is verified
-before it is used: ``GET /user`` resolves the identity and ``GET
-/notifications`` proves it can read notifications (only a personal access
-token (classic) can). A pasted token is stored in the owner-scoped vault
-entry ``channel.u<owner>.github.token``; ``lib.credentials_vault`` reserves
-``channel.`` entries from agents and generic credential routes. The value is
-never returned, logged or written to channel storage.
-
-Entry points: ``account_view``, ``update_account``, ``probe``,
-``vault_entry_name``, ``normalize_api_base_url``, ``web_base_url``.
-Dependencies: ``ChannelStore``, ``client``, ``lib.credentials_vault``,
-``delivery.global_router_binding``, ``supervisor.notify_account_changed``.
-"""
+"""GitHub channel account: Settings view and commands, token custody (C8, Rust transitions)."""
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.github.adapter import CHANNEL, api_base_url
 from lib.channels.github.client import (
-    DEFAULT_API_BASE_URL, GitHubAuthError, GitHubClient, GitHubError, GitHubHTTPError,
-    GitHubRateLimited, GitHubUnavailable, iso_seconds,
+    GitHubAuthError, GitHubClient, GitHubError, GitHubHTTPError, GitHubRateLimited,
+    GitHubUnavailable, iso_seconds,
 )
-from lib.channels.model import ChannelError, session_owns_status
+from lib.channels.model import ChannelError
 from lib.channels.store import ChannelStore, now_ms
 
 _UPDATE_FIELDS = frozenset({'enabled', 'token', 'credentialName', 'apiBaseUrl'})
@@ -39,28 +21,14 @@ def vault_entry_name(owner: int) -> str:
 
 
 def normalize_api_base_url(value: Any) -> str:
-    if value is None:
-        return DEFAULT_API_BASE_URL
-    text = str(value).strip().rstrip('/')
-    parts = urlsplit(text)
-    if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
-            or parts.query or parts.fragment):
-        raise ChannelError('invalid_update', 'apiBaseUrl must be an https URL, for example '
-                                             'https://github.example.com/api/v3')
-    return text
+    return _rust('channels.github.normalize_api_base_url', {'value': value})['url']
 
 
 def web_base_url(api_base: str) -> str:
-    if api_base == DEFAULT_API_BASE_URL:
-        return 'https://github.com'
-    if api_base.endswith('/api/v3'):
-        return api_base[:-len('/api/v3')]
-    parts = urlsplit(api_base)
-    return f'{parts.scheme}://{parts.netloc}'
+    return _rust('channels.github.web_base_url', {'api_base': api_base})['url']
 
 
 def probe(api_base: str, token: str, *, transport=None) -> dict[str, Any]:
-    """Verify ``token``: identity from ``GET /user``, notification access, GitHub's poll interval."""
     client = GitHubClient(api_base, lambda: token, transport=transport)
     try:
         user = client.get('/user')
@@ -76,11 +44,8 @@ def probe(api_base: str, token: str, *, transport=None) -> dict[str, Any]:
     except GitHubAuthError as error:
         raise ChannelError('auth_failed', 'GitHub rejected the token') from error
     except GitHubRateLimited as error:
-        raise ChannelError('rate_limited', f'GitHub rate limit; try again after '
-                                           f'{iso_seconds(error.resume_at_ms)}') from error
-    except GitHubUnavailable as error:
-        raise ChannelError('github_unavailable', str(error)) from error
-    except GitHubError as error:
+        raise ChannelError('rate_limited', f'GitHub rate limit; try again after {iso_seconds(error.resume_at_ms)}') from error
+    except (GitHubUnavailable, GitHubError) as error:
         raise ChannelError('github_unavailable', str(error)) from error
     return {'identity': {'uid': str(body['id']), 'mis': str(body['login']), 'name': str(body.get('name') or '')},
             'pollIntervalS': notifications.poll_interval_s,
@@ -93,7 +58,6 @@ def _vault_hint(name: str) -> str:
 
 
 def account_view(owner: int, *, store: ChannelStore | None = None) -> dict[str, Any]:
-    """Contract ``GitHubAccountView``."""
     from lib.channels.delivery import RouterUnavailable, global_router_binding
     store = store or ChannelStore(owner)
     account = store.account(CHANNEL) or {}
@@ -106,17 +70,13 @@ def account_view(owner: int, *, store: ChannelStore | None = None) -> dict[str, 
         router_id = None
     api_base = api_base_url(account)
     return {
-        'channel': CHANNEL,
-        'enabled': bool(account.get('enabled')),
-        'identity': account.get('identity') or None,
+        'channel': CHANNEL, 'enabled': bool(account.get('enabled')), 'identity': account.get('identity') or None,
         'status': {'state': status.get('state') or 'disabled', 'detail': status.get('detail') or '',
-                   'updatedAtMs': int(status.get('updatedAtMs') or 0),
-                   'connectedAtMs': status.get('connectedAtMs')},
+                   'updatedAtMs': int(status.get('updatedAtMs') or 0), 'connectedAtMs': status.get('connectedAtMs')},
         'credential': None if not credential else {
             'name': str(credential['name']), 'hint': _vault_hint(str(credential['name'])),
             'managed': bool(credential.get('managed'))},
-        'apiBaseUrl': api_base,
-        'webBaseUrl': web_base_url(api_base),
+        'apiBaseUrl': api_base, 'webBaseUrl': web_base_url(api_base),
         'poll': {'intervalS': poll.get('intervalS'), 'lastPollAtMs': poll.get('lastAtMs'),
                  'nextPollAtMs': poll.get('nextAtMs')},
         'routerConversationId': router_id,
@@ -141,7 +101,6 @@ def _chosen_credential(owner: int, name: Any) -> tuple[dict[str, Any], str]:
 
 def update_account(owner: int, update: dict[str, Any], *, store: ChannelStore | None = None,
                    prober=None) -> dict[str, Any]:
-    """Apply ``GitHubAccountUpdate``; every token is verified before it is stored or used."""
     store = store or ChannelStore(owner)
     unknown = set(update) - _UPDATE_FIELDS
     if unknown:
@@ -165,10 +124,8 @@ def update_account(owner: int, update: dict[str, Any], *, store: ChannelStore | 
         token = token.strip()
         credential = {'name': vault_entry_name(store.owner), 'managed': True}
     elif 'credentialName' in update:
-        if update['credentialName'] is None:
-            credential = None
-        else:
-            credential, token = _chosen_credential(store.owner, update['credentialName'])
+        credential, token = (None, None) if update['credentialName'] is None else _chosen_credential(
+            store.owner, update['credentialName'])
     if enabled is True and credential is None:
         raise ChannelError('invalid_update', 'The account cannot be enabled without a credential')
     if token is None and (enabled is True or 'apiBaseUrl' in update) and credential is _UNSET:
@@ -188,44 +145,15 @@ def update_account(owner: int, update: dict[str, Any], *, store: ChannelStore | 
         from lib.credentials_vault import delete_entry
         delete_entry(str(previous['name']))
     moment = now_ms()
-
-    def change(value):
-        keep_status = session_owns_status(value)
-        if 'apiBaseUrl' in update:
-            value['apiBaseUrl'] = None if api_base == DEFAULT_API_BASE_URL else api_base
-        if credential is not _UNSET:
-            value['credential'] = credential
-        if probed is not None:
-            value['identity'] = probed['identity']
-            poll = dict(value.get('poll') or {})
-            if probed.get('pollIntervalS') is not None:
-                poll['intervalS'] = probed['pollIntervalS']
-            poll['lastAtMs'] = moment
-            # The probe read /notifications: GitHub's interval applies from now.
-            poll['nextAtMs'] = moment + int(poll['intervalS']) * 1000 if poll.get('intervalS') else None
-            value['poll'] = poll
-        if enabled is True:
-            value['enabled'] = True
-            if value.get('frontierAtMs') is None:
-                # Ingress starts at enable time; earlier activity is not replayed.
-                value['frontierAtMs'] = (probed or {}).get('serverNowMs') or moment
-            if not keep_status:
-                value['status'] = {'state': 'starting', 'detail': '', 'updatedAtMs': moment,
-                                   'connectedAtMs': None}
-        elif enabled is False or (credential is None and value.get('enabled')):
-            value['enabled'] = False
-            value['status'] = {'state': 'disabled', 'detail': '', 'updatedAtMs': moment,
-                               'connectedAtMs': None}
-        elif probed is not None and value.get('enabled') and not keep_status:
-            # A verified replacement token clears needs_login; the session restarts.
-            value['status'] = {'state': 'starting', 'detail': '', 'updatedAtMs': moment,
-                               'connectedAtMs': None}
-        return value
-    store.update_account(CHANNEL, change)
+    store.update_account(CHANNEL, lambda value: _rust('channels.github.apply_account_update', {
+        'current': value, 'update': update, 'api_base': api_base,
+        'has_credential': credential is not _UNSET,
+        'credential': None if credential is _UNSET else credential,
+        'probed': probed, 'moment_ms': moment,
+    })['account'])
     from lib.channels.github.supervisor import notify_account_changed
     notify_account_changed(store.owner)
     return account_view(store.owner, store=store)
 
 
-__all__ = ['account_view', 'normalize_api_base_url', 'probe', 'update_account', 'vault_entry_name',
-           'web_base_url']
+__all__ = ['account_view', 'normalize_api_base_url', 'probe', 'update_account', 'vault_entry_name', 'web_base_url']

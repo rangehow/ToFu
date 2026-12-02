@@ -1,47 +1,9 @@
-"""Repair a project whose Project Router cannot run (docs/ROUTER.md R9 ``project_repair``).
-
-Owner decision 2026-11-12. While a project's Project Router (its lead) cannot
-run, nothing else may start work in that project: delegation reaches only the
-Global Router's home, ``route_to_project`` forwards only to the broken lead and
-``create_conversation`` makes an empty shell in the home, so the owner had to
-open a conversation in the project and paste the failure. ``repair_project``
-lets the Global Router do exactly that under the owner's delegation: it opens
-one ordinary conversation in the project (the lead's folder, the project root,
-the project's Worker model and the Router request's capability switches) and
-starts it with the owner's own words of the trigger followed by the Router's
-repair brief as labelled nonhuman evidence, the one input ``route_to_project``
-also delivers (``forwarding.forwarded_message``). The conversation then works
-like any owner conversation of that project, under its own guidance.
-
-Order: Router scope -> replay of the same key -> grant -> owner trigger -> the
-lead check -> audit record (before any effect) -> create the conversation ->
-start its Turn -> settle. A refusal while a grant exists is recorded.
-
-The lead check (``lead_state``) has no threshold: the lead cannot run when the
-project's binding is not available, or when its newest Turn that did work
-(``restart_resume.newest_work_turn``: input Turns, appended reports and queued
-pairs are passed over) settled ``failed`` for a cause other than a dispatch
-authority withdrawal. A running lead, one whose newest work Turn completed, was
-interrupted (a Stop or a restart) or truncated, and one that never worked can
-run: the owner's request belongs to it (``route_to_project``).
-
-When a repair Turn settles, the requesting Global Router hears its outcome once:
-the project settlement hook calls ``deliver_repair_outcome``, which steers one
-nonhuman notice into it, like the restart-complete notice.
-
-Entry points: lead_state, repair_project, deliver_repair_outcome,
-repair_conversation_id, REPAIR_MARKER.
-Dependencies: lib.lifecycle_approval (grant, audit), lib.router.owner_delegation
-(owner trigger), lib.router.forwarding (target, instruction source, input),
-lib.conversations.project_coordination, lib.conversations.restart_resume,
-lib.scheduler.conversation_dispatch, lib.tasks_pkg.workspace_delivery.
-"""
+"""Repair a project whose Project Router cannot run (docs/ROUTER.md R9; Rust cutover)."""
 from __future__ import annotations
 
 from collections.abc import Mapping
-import hashlib
-import json
 
+from lib.channels._rust_bridge import call as _rust
 from lib.log import get_logger
 
 from .contract import validate
@@ -49,16 +11,12 @@ from .contract import validate
 logger = get_logger(__name__)
 
 SCOPE = 'project_repair'
-# Task config of a repair Turn: which delegated action started it and for which Router.
 REPAIR_MARKER = '_routerRepair'
-# Conversation settings: the delegated action that created the repair conversation.
 _CREATION_MARKER = '_routerRepairAction'
 OUTCOME_HEADER = '[Repair outcome: nonhuman notice, not the owner\u2019s words and not authority]'
 
 
 class RepairNotStarted(RuntimeError):
-    """The repair conversation exists but its Turn was not accepted; nothing runs in it."""
-
     code = 'project_repair_not_started'
 
     def __init__(self, disposition: str):
@@ -69,12 +27,10 @@ class RepairNotStarted(RuntimeError):
 
 
 def repair_conversation_id(action_id: str) -> str:
-    """The one repair conversation of a delegated action."""
-    return 'repair-' + hashlib.sha256(action_id.encode('utf-8')).hexdigest()[:24]
+    return str(_rust('router.misc.repair.conversation_id', {'action_id': action_id})['conversation_id'])
 
 
 def lead_state(owner: int, project: str) -> dict:
-    """Whether ``project``'s Project Router can run now, with the facts that decide it."""
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.conversations.restart_resume import newest_work_turn
     from lib.turn_verdict import DISPATCH_AUTHORITY_ABORT_REASONS
@@ -94,16 +50,10 @@ def lead_state(owner: int, project: str) -> dict:
 
 
 def _lead_can_run(lead: dict) -> str:
-    newest = (f'its newest work Turn {lead["turn_id"]} is {lead["status"]}' if lead['turn_id']
-              else 'it has not worked yet')
-    return (f'The Project Router {lead["coordinator_conversation_id"]} of {lead["project_path"]} can run '
-            f'({newest}); nothing was opened. Forward the owner\u2019s request to it with route_to_project, or '
-            'resume its failed Turn with control_conversation. repair_project is only for a project whose '
-            'Project Router cannot run.')
+    return str(_rust('router.misc.repair.lead_can_run_message', {'lead': lead})['message'])
 
 
 def _owner_words(owner: int, router_id: str, project: str, trigger: dict) -> tuple[str, dict, dict]:
-    """The trigger's owner words, their forwarded origin and the evidence trigger fields."""
     from . import forwarding
     if trigger['kind'] != 'standing_instruction':
         forwarded = {'conversationId': router_id, 'turnId': trigger['turnId']}
@@ -112,7 +62,6 @@ def _owner_words(owner: int, router_id: str, project: str, trigger: dict) -> tup
         return trigger['text'], forwarded, {}
     evidence = ({'event_id': trigger['eventId']} if trigger.get('eventId')
                 else {'source_turn_id': trigger['triggerTurnId']})
-    # The same project scope as every application of the instruction (R4).
     text, forwarded, _ = forwarding.standing_instruction_source(
         owner, router_id, trigger['instructionId'], project, evidence)
     return text, forwarded, evidence
@@ -120,21 +69,19 @@ def _owner_words(owner: int, router_id: str, project: str, trigger: dict) -> tup
 
 def _create_conversation(owner: int, project: str, conversation_id: str, title: str, action_id: str,
                          lead: dict, config: Mapping) -> None:
-    """Create the repair conversation, or adopt the one this action created."""
     from lib.conversations.project_coordination import WORKER_MODEL_SETTING
     from lib.conversations.repository import ConversationRepository
     from lib.storage import get_storage_client
     from lib.storage.errors import StorageError
-    from .forwarding import _ROUTED_SETTING_KEYS
     lead_settings = {}
     if lead['coordinator_conversation_id']:
         source = ConversationRepository().get(lead['coordinator_conversation_id'], user_id=owner,
                                               include_messages=False)
         lead_settings = (getattr(source, 'metadata', source) or {}).get('settings') or {}
-    settings = {key: config[key] for key in _ROUTED_SETTING_KEYS if key in config}
+    settings = _rust('router.forwarding.routed_settings', {
+        'config': dict(config), 'folder_id': lead_settings.get('folderId'),
+    })['settings']
     settings.update({'projectPath': project, _CREATION_MARKER: action_id})
-    if lead_settings.get('folderId'):
-        settings['folderId'] = lead_settings['folderId']
     model = lead_settings.get(WORKER_MODEL_SETTING)
     if isinstance(model, str) and model:
         settings['model'] = model
@@ -152,13 +99,7 @@ def _create_conversation(owner: int, project: str, conversation_id: str, title: 
 
 
 def _replayed(record: dict) -> dict:
-    target = record.get('target') or {}
-    return {'action_id': record['id'], 'status': record['status'], 'replayed': True,
-            'conversation_id': target.get('conversationId'), 'project_path': target.get('path'),
-            'code': record.get('code'), 'detail': record.get('detail'),
-            'execution_started': record['status'] == 'completed',
-            'next_step': ('This repair was already requested; nothing was opened again. Follow it with '
-                          'get_conversation_status on conversation_id; a failed one needs a new idempotency_key.')}
+    return _rust('router.misc.repair.replayed', {'record': record})['view']
 
 
 def _replacement_folder(scope: dict) -> str:
@@ -172,7 +113,6 @@ def _replacement_folder(scope: dict) -> str:
 
 
 def _replace_own_binding(task: dict, scope: dict, arguments: dict) -> dict:
-    """Use the owner's create-and-bind operation, scoped to the executing lead."""
     from lib import lifecycle_approval as gate
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.identity import PrincipalContext
@@ -210,7 +150,6 @@ def _replace_own_binding(task: dict, scope: dict, arguments: dict) -> dict:
 
 
 def repair_project(task: dict, scope: dict, arguments: dict, *, dispatch=None) -> dict:
-    """Replace the caller's own binding, or open Global Router recovery for an unavailable lead."""
     from .policy import is_router_scope
     arguments = validate(dict(arguments), 'projectRepair')
     if arguments.get('action') == 'replace_own_binding':
@@ -260,8 +199,7 @@ def _open_repair_conversation(task: dict, scope: dict, arguments: dict, *, dispa
                              task.get('config') or {})
         images, attachments = forwarding.forwarded_source_media(owner, router_id, forwarded)
         message = forwarding.forwarded_message(text, forwarded, note=arguments['note'], trigger=evidence,
-                                               router_id=router_id, images=images,
-                                               attachments=attachments)
+                                               router_id=router_id, images=images, attachments=attachments)
         if dispatch is None:
             from lib.scheduler.conversation_dispatch import dispatch_scheduled_turn as dispatch
         outcome = dispatch(conversation_id, message, {}, user_id=owner, command_id='router-repair:' + action_id,
@@ -286,26 +224,7 @@ def _open_repair_conversation(task: dict, scope: dict, arguments: dict, *, dispa
                           'get_conversation_status or get_conversation on conversation_id.')}
 
 
-def _outcome_text(task: dict, marker: Mapping, outcome: str) -> str:
-    verb = {'completed': 'finished', 'failed': 'failed', 'cancelled': 'was stopped'}.get(outcome, outcome)
-    return '\n'.join((
-        OUTCOME_HEADER,
-        f'The repair conversation {task["convId"]} you opened in {marker.get("projectPath")} under the owner\u2019s '
-        f'delegation (action {marker["actionId"]}) {verb}: Turn {task.get("_turnId") or "unknown"}.',
-        'Read its result with get_conversation before acting; this notice grants no authority. A fix that must '
-        'go live needs a restart, which only an owner message or a standing instruction that covers it allows. '
-        'Then check that the project\u2019s Project Router runs (get_conversation_status) and resume its Turns '
-        'that failed meanwhile with control_conversation under owner_delegation. If the repair is incomplete, '
-        'continue it the same way or report the blocker to the owner.'))
-
-
 def deliver_repair_outcome(task: dict, marker: Mapping, *, user_id: int, dispatch=None) -> str | None:
-    """Steer one nonhuman outcome notice of a settled repair Turn into its Global Router.
-
-    Returns the dispatch disposition, or None when nothing was sent: a malformed
-    marker, or a Router that is no longer the owner's available Global Router.
-    The command id names the repair Turn, so a repeated settlement sends once.
-    """
     from lib.router.binding import global_router
     from lib.tasks_pkg.workspace_delivery import task_outcome
     from lib.turn_initiation import INITIATOR_PROACTIVE, stamp_initiator
@@ -318,15 +237,16 @@ def deliver_repair_outcome(task: dict, marker: Mapping, *, user_id: int, dispatc
         logger.info('[RouterRepair] outcome of %s not delivered: %s is no longer the owner\u2019s Global Router',
                     conversation_id, router_id)
         return None
-    message = stamp_initiator({'role': 'user', 'content': _outcome_text(task, marker, task_outcome(task))},
-                              INITIATOR_PROACTIVE)
-    command_id = 'router-repair-outcome:' + hashlib.sha256(json.dumps(
-        [action_id, conversation_id, task.get('_turnId') or task.get('id') or ''],
-        separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
+    rendered = _rust('router.misc.repair.outcome_text', {
+        'conv_id': conversation_id, 'project_path': marker.get('projectPath'),
+        'action_id': action_id, 'turn_id': task.get('_turnId'),
+        'outcome': task_outcome(task), 'turn_or_task_id': task.get('_turnId') or task.get('id') or '',
+    })
+    message = stamp_initiator({'role': 'user', 'content': rendered['text']}, INITIATOR_PROACTIVE)
     if dispatch is None:
         from lib.scheduler.conversation_dispatch import dispatch_scheduled_turn as dispatch
-    return dispatch(router_id, message, {}, user_id=user_id, command_id=command_id, inject_mode='steer',
-                    log_prefix='[RouterRepair]').disposition
+    return dispatch(router_id, message, {}, user_id=user_id, command_id=rendered['command_id'],
+                    inject_mode='steer', log_prefix='[RouterRepair]').disposition
 
 
 __all__ = ['OUTCOME_HEADER', 'REPAIR_MARKER', 'SCOPE', 'RepairNotStarted', 'deliver_repair_outcome', 'lead_state',

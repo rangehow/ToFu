@@ -8,17 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from lib.channels._rust_bridge import call as _rust
 from lib.storage.errors import StorageError
 from lib.turn_verdict import DISPATCH_AUTHORITY_ABORT_REASONS
 
 from .contract import validate
 
-_WIRE_NAMES = {'state': 'state', 'turn_id': 'turnId', 'status': 'status',
-               'authority_withdrawn': 'authorityWithdrawn'}
-
 
 def execution_health_wire(facts: dict) -> dict:
-    return {_WIRE_NAMES[key]: value for key, value in facts.items()}
+    return _rust('router.misc.exec_health.wire', {'facts': facts})['wire']
 
 
 def _observed_health(storage, identity: dict, records: list) -> dict | None:

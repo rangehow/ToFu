@@ -1,51 +1,13 @@
-"""QQ 官方机器人 transport: token, WebSocket gateway and OpenAPI sends (C12).
-
-Responsibility, following the QQ 机器人 documents:
-
-- **Token** (接口调用与鉴权): ``POST x-qq.tokenUrl`` {appId, clientSecret} →
-  ``access_token`` valid ``expires_in`` seconds; reused until the last
-  ``tokenRefreshLeadS`` seconds, when the endpoint issues a new one. Requests
-  carry ``Authorization: QQBot <token>``.
-- **Gateway** (WebSocket 方式): ``GET /gateway`` gives the URL; Hello names the
-  heartbeat interval; Identify (op 2) subscribes ``GROUP_AND_C2C_EVENT``
-  with one shard; heartbeats (op 1) carry the last sequence; READY gives the
-  session, which a reconnect (op 7, or a close the document marks
-  resumable) Resumes (op 6) so the gateway re-sends what was missed. A
-  reconnect happens only after a connection reached READY/RESUMED; otherwise
-  the session ends and the supervisor's tick restarts it. Banned or
-  offline bots (4914, 4915) and refused tokens are ``needs_login``.
-- **Messages**: ``C2C_MESSAGE_CREATE`` (a private chat) and
-  ``GROUP_AT_MESSAGE_CREATE`` (an @-mention in a group) become ``Inbound``
-  with their time and their ID as the reply context; the same message pushed
-  again yields the same event ID. A quote reply (``message_type`` 103) names
-  the quoted message's index (``message_scene.ext`` ``ref_msg_idx``) and
-  carries its content and author (``msg_elements``).
-- **Sends** (发送单聊消息 / 发送群消息): plain text (``msg_type`` 0). Inside the
-  documented passive-reply window of the chat's latest message (and its reply
-  count) the send quotes it (``msg_id``) with a ``msg_seq`` derived from the
-  outbox item, so a resend is answered "消息被去重" (40054005), which proves
-  the first one; an expired window falls back to an active message once.
-  ``x-qq.sendErrors`` classifies refusals.
-- **Close** ends every wait of the run thread: a token or ``/gateway``
-  lookup in flight (the shared client's owner interruption) and the gateway
-  connection; a close that races the gateway connect is honored before
-  Identify. A send in flight completes, so its outcome stays known.
-
-Entry points: ``QQTransport``, ``open_transport``, ``probe``. Dependencies:
-``lib.channels.bots.http``, ``lib.http_transport.outbound`` (owner
-interruption), ``lib.http_transport.websocket`` (shared route plan and connect
-failover), the vault.
-"""
+"""QQ 官方机器人 transport: token, WebSocket gateway and OpenAPI sends (C12, Rust normalization)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 import time
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.bots.http import request_json
 from lib.channels.bots.platform import Inbound, SessionEnded, failure
 from lib.channels.model import QQ, ChannelError, QuotedAttachment, QuotedMessage
@@ -57,7 +19,6 @@ logger = get_logger(__name__)
 CHANNEL = 'qq'
 _ERRORS = {code: kind for kind, codes in QQ['sendErrors'].items() for code in codes}
 _SEND_CODES = {'invalidInput': 'invalid_input', 'forbidden': 'forbidden', 'rateLimited': 'rate_limited'}
-# Gateway close codes (WebSocket 错误码): the bot is offline or banned.
 _FATAL_CLOSES = frozenset({4914, 4915})
 
 
@@ -67,88 +28,24 @@ class QQUnavailable(Exception):
         self.code = 'qq_unavailable'
 
 
-def _seconds(value: Any) -> int | None:
-    try:
-        return int(datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp())
-    except (TypeError, ValueError):
-        return None
-
-
-def _attachments(data: Mapping[str, Any]) -> list[str]:
-    pieces = []
-    for item in data.get('attachments') or []:
-        kind = str(item.get('content_type') or '')
-        if kind.startswith('image/'):
-            pieces.append('[image]')
-        elif kind == 'voice':
-            pieces.append(str(item.get('asr_refer_text') or '').strip() or '[voice]')
-        elif kind.startswith('video/'):
-            pieces.append('[video]')
-        else:
-            pieces.append(f'[file: {item.get("filename") or "attachment"}]')
-    return pieces
-
-
-# message_type of a quote reply (C2C_MESSAGE_CREATE / GROUP_AT_MESSAGE_CREATE).
-_QUOTE_MESSAGE_TYPE = 103
-_KINDS = (('image/', 'image'), ('voice', 'voice'), ('video/', 'video'))
-
-
-def _quote(data: Mapping[str, Any]) -> tuple[str, QuotedMessage | None]:
-    """``(ref_msg_idx, copy)`` of a quote reply (message_type 103): message_scene.ext names the quoted
-    message's index, and msg_elements carry its content and author. Its originals are only named."""
-    if data.get('message_type') != _QUOTE_MESSAGE_TYPE:
-        return '', None
-    ext = (data.get('message_scene') or {}).get('ext') or []
-    reference = next((str(item).split('=', 1)[1] for item in ext
-                      if isinstance(item, str) and item.startswith('ref_msg_idx=')), '')
-    element = next((item for item in data.get('msg_elements') or [] if isinstance(item, Mapping)), None)
-    if element is None:
-        return reference, None
-    author = element.get('author') if isinstance(element.get('author'), Mapping) else {}
-    sender = str(author.get('member_openid') or author.get('user_openid') or author.get('id') or '')
-    attachments = []
-    for item in element.get('attachments') or []:
-        kind = str(item.get('content_type') or '')
-        attachments.append(QuotedAttachment(
-            next((name for prefix, name in _KINDS if kind.startswith(prefix)), 'file'),
-            str(item.get('filename') or 'attachment'), mime_type=kind if '/' in kind else '',
-            size_bytes=int(item.get('size') or 0)))
-    return reference, QuotedMessage(sender_id=sender, sender_name=str(author.get('username') or ''),
-                                    sender_kind=('bot' if author.get('bot') else 'user') if sender else '',
-                                    text=str(element.get('content') or '').strip(), attachments=tuple(attachments))
-
-
 def normalize(event: str, data: Mapping[str, Any]) -> Inbound | None:
-    author = data.get('author') or {}
-    message_id = str(data.get('id') or '')
-    sent = _seconds(data.get('timestamp'))
-    if not message_id or author.get('bot'):
+    res = _rust('channels.qq.normalize', {'event': event, 'data': dict(data)})['inbound']
+    if res is None:
         return None
-    text = ' '.join(piece for piece in [str(data.get('content') or '').strip(), *_attachments(data)] if piece)
-    reply = {'msgId': message_id, 'atS': sent} if sent is not None else {}
-    reference, quoted = _quote(data)
-    if event == 'C2C_MESSAGE_CREATE':
-        user = str(author.get('user_openid') or author.get('id') or '')
-        if not user:
-            return None
-        return Inbound(kind='uid', peer=user, sender=user, sender_name=str(author.get('username') or user),
-                       message_id=message_id, text=text, sent_at_s=sent, reply=reply,
-                       quote_message_id=reference, quoted=quoted)
-    if event == 'GROUP_AT_MESSAGE_CREATE':
-        group = str(data.get('group_openid') or '')
-        member = str(author.get('member_openid') or author.get('id') or '')
-        if not group or not member:
-            return None
-        return Inbound(kind='gid', peer=group, sender=member, sender_name=str(author.get('username') or member),
-                       message_id=message_id, text=text, sent_at_s=sent, title=group, reply=reply,
-                       quote_message_id=reference, quoted=quoted)
-    return None
+    q = res.get('quoted')
+    quoted = None if q is None else QuotedMessage(
+        sender_id=q['sender_id'], sender_name=q['sender_name'], sender_kind=q['sender_kind'],
+        text=q['text'],
+        attachments=tuple(QuotedAttachment(a['kind'], a['name'], mime_type=a['mime_type'], size_bytes=a['size_bytes'])
+                          for a in q.get('attachments') or ()))
+    return Inbound(
+        kind=res['kind'], peer=res['peer'], sender=res['sender'], sender_name=res['sender_name'],
+        message_id=res['message_id'], text=res['text'], sent_at_s=res['sent_at_s'], title=res['title'],
+        reply=res['reply'], quote_message_id=res['quote_message_id'], quoted=quoted)
 
 
 def _msg_seq(item_id: str) -> int:
-    """The outbox item's own reply sequence: a resend repeats it and is deduplicated."""
-    return 1 + int(hashlib.sha256(item_id.encode('utf-8')).hexdigest(), 16) % (2 ** 31 - 1)
+    return int(_rust('channels.qq.msg_seq', {'item_id': item_id})['seq'])
 
 
 class QQTransport:
@@ -176,7 +73,6 @@ class QQTransport:
         self._closing = threading.Event()
         self._interruption = RequestInterruption()
 
-    # ── auth ─────────────────────────────────────────────────────────
     def token(self) -> str:
         with self._token_lock:
             now = self._clock()
@@ -196,7 +92,6 @@ class QQTransport:
         with self._token_lock:
             self._token = None
 
-    # ── gateway ──────────────────────────────────────────────────────
     def run(self, sink) -> None:
         from lib.http_transport.outbound import network_interruption
         while not sink.stopped.is_set() and not self._closing.is_set():
@@ -207,7 +102,7 @@ class QQTransport:
                                               headers={'authorization': f'QQBot {token}'})
             except Exception:
                 if self._closing.is_set():
-                    return  # close() ended the lookup
+                    return
                 raise
             if status in (401, 403):
                 raise SessionEnded('needs_login', 'QQ refused the bot token')
@@ -217,7 +112,6 @@ class QQTransport:
                 return
 
     def _connection(self, url: str, token: str, sink) -> bool:
-        """One gateway connection; True when it made progress and asks for a reconnect."""
         from websockets.exceptions import ConnectionClosed
         beat = threading.Event()
         ready = threading.Event()
@@ -225,7 +119,7 @@ class QQTransport:
             with self._connect(url) as ws:
                 with self._conn_lock:
                     if self._closing.is_set():
-                        return False  # closed while connecting: leaving the block closes it unidentified
+                        return False
                     self._conn = ws
                 hello = json.loads(ws.recv())
                 interval = self._heartbeat_override or (hello.get('d') or {}).get('heartbeat_interval', 0) / 1000
@@ -279,7 +173,7 @@ class QQTransport:
             if message is not None:
                 sink.deliver([message])
         if isinstance(frame.get('s'), int):
-            self._seq = frame['s']  # after the message was ingested
+            self._seq = frame['s']
 
     def _heartbeat(self, ws, beat: threading.Event, interval: float) -> None:
         while not beat.wait(interval):
@@ -289,17 +183,14 @@ class QQTransport:
                 logger.debug('qq heartbeat stopped: %s', exc)
                 return
 
-    # ── sends ────────────────────────────────────────────────────────
     def _passive(self, kind: str, reply: Mapping[str, Any]) -> bool:
-        rule = QQ['passiveReply'][kind]
-        at = reply.get('atS')
-        return (bool(reply.get('msgId')) and isinstance(at, int) and self._clock() - at < rule['windowS']
-                and int(reply.get('used') or 0) < rule['replies'])
+        return bool(_rust('channels.qq.passive_allowed', {
+            'kind': kind, 'reply': dict(reply), 'now_s': float(self._clock()),
+        })['allowed'])
 
     def _post(self, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         token = self.token()
-        status, answer = self._http('POST', self._api + path, headers={'authorization': f'QQBot {token}'},
-                                    body=body)
+        status, answer = self._http('POST', self._api + path, headers={'authorization': f'QQBot {token}'}, body=body)
         if status == 401:
             self._forget_token()
         return status, answer
@@ -317,7 +208,6 @@ class QQTransport:
             return failure('auth_failed', refused.detail)
         kind_of = _ERRORS.get(answer.get('code'))
         if passive and kind_of == 'passiveExpired':
-            # The window or count ran out on QQ's side: once more as an active message.
             reply = {**reply, 'used': QQ['passiveReply'][kind]['replies']}
             passive = False
             status, answer = self._post(path, {'content': text, 'msg_type': 0})
@@ -347,7 +237,6 @@ class QQTransport:
 
 
 def probe(app_id: str, secret: str, *, token_url: str = QQ['tokenUrl'], http=request_json) -> None:
-    """Verify an AppID and AppSecret with one token request (no other side effect)."""
     try:
         QQTransport(app_id, lambda: secret, token_url=token_url, http=http).token()
     except SessionEnded as refused:

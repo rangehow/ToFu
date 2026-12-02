@@ -1,345 +1,169 @@
-"""Channel protocol codec: protocol objects <-> the core's shapes and today's vocabulary.
-
-Responsibility: the core-owned translations of docs/CHANNEL_PROTOCOL.md, each
-reproducing today's durable identities exactly (Backward compatibility):
-
-- thread keys from ``ThreadRef`` and back (``x-threadKeyCodecs``: 大象 digits,
-  GitHub ``owner/repo#n`` lowercased, base32 for the bot platforms and every
-  channel added later);
-- the ordered external ID of an event from its ``MessageRef`` (``x-externalIds``:
-  ``seq`` verbatim, else platform seconds plus a digest of the message ID, minted
-  once at first sighting when the platform sends no time);
-- ``InboundEvent`` envelopes into ``ChannelEvent`` (messages) or
-  ``ChannelChange`` (edits, recalls) and, for the compatibility shim,
-  ``ChannelEvent`` into envelopes; a quote's ``QuotedMessage`` (the
-  platform's copy, or the one-message lookup's answer) into the core's
-  ``QuotedMessage`` and back;
-- outbox sender results <-> ``Receipt``; channels_v1 account states <-> ``Health``.
-
-Pure functions apart from ``external_id``'s first-sighting mint through the
-store. Entry points: ``thread_key``, ``thread_ref``, ``external_id``,
-``event_from_envelope``, ``change_from_envelope``, ``envelope_from_event``, ``quoted_from_protocol``,
-``quoted_to_protocol``, ``receipt_from_legacy``, ``legacy_from_receipt``, ``health_from_legacy``,
-``legacy_from_health``.
-Dependencies: ``lib.channels.model``, ``lib.channels.bots.ids``,
-``lib.channels.outbox`` (its definite-failure vocabulary), ``contract``.
-"""
+"""Channel protocol codec: protocol objects <-> the core's shapes (single-path Rust cutover)."""
 from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from lib.channels.bots import ids as bot_ids
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import (
-    CHANGE_KINDS, MEDIA_KINDS, ChannelChange, ChannelError, ChannelEvent, ChannelMedia, QuotedAttachment, QuotedMessage,
-    ThreadKey,
+    ChannelChange, ChannelEvent, ChannelMedia, QuotedAttachment, QuotedMessage, ThreadKey,
 )
-from lib.channels.protocol.contract import EXTERNAL_IDS, HEALTH_CODES, LEGACY, THREAD_KEY_CODECS
+from lib.channels.protocol.contract import LEGACY
 
-_SECONDS_DIGITS = int(EXTERNAL_IDS['secondsDigits'])
 DEFERRED_SEND_CODES = frozenset(LEGACY['deferredSendCodes'])
 
 
-def _codec(channel: str) -> str:
-    return THREAD_KEY_CODECS.get(channel, THREAD_KEY_CODECS['default'])
+def _thread_from_dict(data: dict[str, Any]) -> ThreadKey:
+    return ThreadKey(data['channel'], data['kind'], data['external_id'])
+
+
+def _quoted_from_dict(data: dict[str, Any]) -> QuotedMessage:
+    return QuotedMessage(
+        sender_id=data['sender_id'], sender_name=data['sender_name'],
+        sender_kind=data['sender_kind'], sent_at_ms=data['sent_at_ms'],
+        text=data['text'],
+        attachments=tuple(
+            QuotedAttachment(a['kind'], a['name'], mime_type=a['mime_type'],
+                             size_bytes=a['size_bytes'], duration_s=a['duration_s'])
+            for a in data.get('attachments') or ()),
+        marker=data['marker'], host_sent=data['host_sent'], recalled=data['recalled'])
+
+
+def _quoted_to_dict(quoted: QuotedMessage) -> dict[str, Any]:
+    return {
+        'sender_id': quoted.sender_id, 'sender_name': quoted.sender_name,
+        'sender_kind': quoted.sender_kind, 'sent_at_ms': quoted.sent_at_ms,
+        'text': quoted.text,
+        'attachments': [
+            {'kind': a.kind, 'name': a.name, 'mime_type': a.mime_type,
+             'size_bytes': int(a.size_bytes), 'duration_s': int(a.duration_s)}
+            for a in quoted.attachments],
+        'marker': quoted.marker, 'host_sent': quoted.host_sent, 'recalled': quoted.recalled,
+    }
 
 
 def thread_key(channel: str, ref: Mapping[str, Any]) -> ThreadKey:
-    """The core's thread key of a platform conversation (``ThreadKey`` validates it)."""
-    codec, kind, ident = _codec(channel), str(ref['kind']), str(ref['id'])
-    if codec == 'github_issue':
-        if kind != 'issue':
-            raise ChannelError('invalid_thread', 'GitHub threads are issues or pull requests')
-        return ThreadKey.parse('github:' + ident)
-    if codec == 'digits':
-        return ThreadKey(channel, kind, ident)
-    return ThreadKey(channel, kind, bot_ids.encode(ident))
+    return _thread_from_dict(_rust('channels.codec.thread_key', {
+        'channel': channel, 'ref': dict(ref),
+    }))
 
 
 def thread_ref(key: ThreadKey, title: str = '') -> dict[str, Any]:
-    """The platform conversation a thread key addresses (inverse of ``thread_key``)."""
-    codec = _codec(key.channel)
-    ident = key.external_id if codec in ('digits', 'github_issue') else bot_ids.decode(key.external_id)
-    ref: dict[str, Any] = {'kind': key.kind, 'id': ident}
-    if title:
-        ref['title'] = title
-    return ref
+    return _rust('channels.codec.thread_ref', {'thread': str(key), 'title': title})['ref']
 
 
 def external_id(channel: str, message: Mapping[str, Any], *, store=None,
                 clock: Callable[[], float] = time.time) -> str:
-    """The ordered external ID of a message (``x-externalIds``).
-
-    Without ``seq``, and given the store, the core records the ID under the message's platform ID at
-    first sighting, so a quote or a change naming the message by that ID finds its record (P2, P16).
-    """
-    if message.get('seq'):
-        return str(message['seq'])
-    ident = str(message['id'])
-    if message.get('timeMs') is not None:
-        timed = bot_ids.external_id(int(message['timeMs']) // 1000, ident)
-        return timed if store is None else store.provider_message_id(channel, ident, lambda: timed)
-    if store is None:
-        raise ChannelError('invalid_event', 'A message without seq or time is minted through the store')
-    seconds = int(clock())
-    return store.provider_message_id(channel, ident, lambda: bot_ids.external_id(seconds, ident))
+    payload: dict[str, Any] = {'message': dict(message)}
+    if store is not None and not message.get('seq') and message.get('timeMs') is None:
+        payload['clock_seconds'] = int(clock())
+    res = _rust('channels.codec.external_id_pure', payload)
+    if res['kind'] == 'seq' or store is None:
+        return res['external_id']
+    return store.provider_message_id(channel, res['ident'], lambda: res['external_id'])
 
 
 def quoted_from_protocol(message: Mapping[str, Any]) -> QuotedMessage:
-    """A protocol ``QuotedMessage`` (a quote's copy, or the one-message lookup's answer) as the core's.
-
-    Its text parts join in order (a card contributes its fallback text); its
-    attachments are descriptors only.
-    """
-    sender = message.get('sender') or {}
-    texts: list[str] = []
-    attachments: list[QuotedAttachment] = []
-    for part in message.get('parts') or ():
-        if part['type'] == 'text':
-            texts.append(part['text'])
-        elif part['type'] == 'card':
-            texts.append(part['fallbackText'])
-        else:
-            attachments.append(QuotedAttachment(part['kind'], part['name'], mime_type=part.get('mimeType', ''),
-                                                size_bytes=int(part.get('sizeBytes') or 0),
-                                                duration_s=int(part.get('durationS') or 0)))
-    echo = message.get('echo') or {}
-    return QuotedMessage(
-        sender_id=str(sender.get('id') or ''), sender_name=str(sender.get('name') or ''),
-        sender_kind=str(sender.get('kind') or ''), sent_at_ms=message.get('timeMs'),
-        text='\n'.join(text for text in texts if text), attachments=tuple(attachments),
-        marker=str(echo.get('marker') or ''), host_sent=bool(echo.get('hostSent')),
-        recalled=bool(message.get('recalled')))
+    return _quoted_from_dict(_rust('channels.codec.quoted_from_protocol', {
+        'message': dict(message),
+    })['quoted'])
 
 
 def quoted_to_protocol(quoted: QuotedMessage) -> dict[str, Any]:
-    """The core's ``QuotedMessage`` as a protocol ``QuotedMessage`` (inverse of ``quoted_from_protocol``)."""
-    message: dict[str, Any] = {'parts': [{'type': 'text', 'text': quoted.text}] if quoted.text else []}
-    for item in quoted.attachments:
-        part: dict[str, Any] = {'type': 'attachment', 'kind': item.kind, 'name': item.name}
-        if item.mime_type:
-            part['mimeType'] = item.mime_type
-        if item.size_bytes:
-            part['sizeBytes'] = int(item.size_bytes)
-        if item.duration_s:
-            part['durationS'] = int(item.duration_s)
-        message['parts'].append(part)
-    if quoted.sender_id or quoted.sender_kind:
-        message['sender'] = {'id': quoted.sender_id, 'kind': quoted.sender_kind or 'user'}
-        if quoted.sender_name:
-            message['sender']['name'] = quoted.sender_name
-    if quoted.sent_at_ms is not None:
-        message['timeMs'] = int(quoted.sent_at_ms)
-    echo: dict[str, Any] = {}
-    if quoted.marker:
-        echo['marker'] = quoted.marker
-    if quoted.host_sent:
-        echo['hostSent'] = True
-    if echo:
-        message['echo'] = echo
-    if quoted.recalled:
-        message['recalled'] = True
-    return message
+    return _rust('channels.codec.quoted_to_protocol', {
+        'quoted': _quoted_to_dict(quoted),
+    })['message']
 
 
 def event_from_envelope(channel: str, envelope: Mapping[str, Any], *, store=None) -> ChannelEvent:
-    """A ``message`` envelope as the core's ``ChannelEvent`` (facts only, no policy).
-
-    Text parts concatenate in order (a card contributes its fallback text); an
-    attachment's locator rides in ``ChannelMedia.source``, which is never
-    recorded, rendered or logged, and comes back to the adapter in ``download``.
-    A quote's ``seq`` is the quoted message's external ID; its ``messageId`` is
-    kept apart only when it differs (opaque IDs); its ``message`` is the
-    platform's copy of the quoted message.
-    """
-    if envelope.get('type') != 'message':
-        raise ChannelError('unsupported_event', f'{envelope.get("type")} events have no ChannelEvent form')
-    message = envelope['message']
-    thread = thread_key(channel, envelope['thread'])
-    external = external_id(channel, message, store=store)
-    texts: list[str] = []
-    mentioned: list[str] = []
-    everyone = False
-    quote: Mapping[str, Any] | None = None
-    media: list[ChannelMedia] = []
-    for part in envelope.get('parts') or ():
-        kind = part['type']
-        if kind == 'text':
-            texts.append(part['text'])
-        elif kind == 'card':
-            texts.append(part['fallbackText'])
-        elif kind == 'mention':
-            if part.get('userId'):
-                mentioned.append(str(part['userId']))
-            everyone = everyone or bool(part.get('all'))
-        elif kind == 'quote' and quote is None:
-            quote = part
-        elif kind == 'attachment' and part['kind'] in MEDIA_KINDS:
-            media.append(ChannelMedia(part['kind'], part['name'], mime_type=part.get('mimeType', ''),
-                                      size_bytes=int(part.get('sizeBytes') or 0),
-                                      duration_s=int(part.get('durationS') or 0), source=part['locator']))
-    text = texts[0] if len(texts) == 1 else '\n'.join(piece for piece in texts if piece)
-    if message.get('timeMs') is not None:
-        sent_at_ms = int(message['timeMs'])
-    else:
-        sent_at_ms = 0 if message.get('seq') else int(external[:_SECONDS_DIGITS]) * 1000
-    echo = envelope.get('echo') or {}
-    sender = envelope['sender']
+    ext = external_id(channel, envelope['message'], store=store) if envelope.get('type') == 'message' else ''
+    data = _rust('channels.codec.event_from_envelope', {
+        'channel': channel, 'envelope': dict(envelope), 'external_id': ext,
+    })['event']
     return ChannelEvent(
-        thread=thread, external_id=external, sender_id=str(sender['id']),
-        sender_name=str(sender.get('name') or ''), sender_kind=str(sender['kind']), text=text, sent_at_ms=sent_at_ms,
-        thread_title=str(envelope['thread'].get('title') or ''),
-        mentioned_ids=tuple(dict.fromkeys(mentioned)), mentions_all=everyone,
-        reply_to_external_id=str((quote or {}).get('seq') or ''),
-        reply_to_sender_id=str((quote or {}).get('senderId') or ''),
-        reply_to_message_id=_quoted_message_id(quote),
-        quoted=quoted_from_protocol(quote['message']) if quote and quote.get('message') else None,
-        client_id=str(message.get('clientId') or ''), outbox_marker=str(echo.get('marker') or ''),
-        own_connection=bool(echo.get('ownConnection')), host_sent=bool(echo.get('hostSent')),
-        url=str(envelope.get('url') or ''), media=tuple(media))
-
-
-def _quoted_message_id(quote: Mapping[str, Any] | None) -> str:
-    """The quoted message's platform ID when it is not already its ordered ID (``seq``)."""
-    message_id = str((quote or {}).get('messageId') or '')
-    return '' if message_id == str((quote or {}).get('seq') or '') else message_id
+        thread=_thread_from_dict(data['thread']), external_id=data['external_id'],
+        sender_id=data['sender_id'], sender_name=data['sender_name'], sender_kind=data['sender_kind'],
+        text=data['text'], sent_at_ms=data['sent_at_ms'], thread_title=data['thread_title'],
+        mentioned_ids=tuple(data['mentioned_ids']), mentions_all=data['mentions_all'],
+        reply_to_external_id=data['reply_to_external_id'],
+        reply_to_sender_id=data['reply_to_sender_id'],
+        reply_to_message_id=data['reply_to_message_id'],
+        quoted=_quoted_from_dict(data['quoted']) if data.get('quoted') is not None else None,
+        client_id=data['client_id'], outbox_marker=data['outbox_marker'],
+        own_connection=data['own_connection'], host_sent=data['host_sent'], url=data['url'],
+        media=tuple(
+            ChannelMedia(m['kind'], m['name'], mime_type=m['mime_type'],
+                         size_bytes=m['size_bytes'], duration_s=m['duration_s'], source=m['source'])
+            for m in data.get('media') or ()))
 
 
 def change_from_envelope(channel: str, envelope: Mapping[str, Any], *, store=None) -> ChannelChange:
-    """An ``edit`` or ``recall`` envelope as the core's ``ChannelChange`` (facts only, no policy).
-
-    The target is the changed message's ordered external ID: its ``seq``, else
-    the ID the core minted at the message's first sighting (``x-externalIds``);
-    '' when neither exists, and the core then drops the change. An edit's text
-    joins its text parts (a card contributes its fallback text).
-    """
-    if envelope.get('type') not in CHANGE_KINDS:
-        raise ChannelError('unsupported_event', f'{envelope.get("type")} events are not changes')
     target = envelope.get('target') or {}
     if target.get('seq'):
-        changed = str(target['seq'])
+        resolved = str(target['seq'])
     elif store is not None and target.get('messageId'):
-        changed = store.provider_message_alias(channel, str(target['messageId'])) or ''
+        resolved = store.provider_message_alias(channel, str(target['messageId'])) or ''
     else:
-        changed = ''
-    texts = [part['text'] if part['type'] == 'text' else part['fallbackText']
-             for part in envelope.get('parts') or () if part['type'] in ('text', 'card')]
+        resolved = ''
+    data = _rust('channels.codec.change_from_envelope', {
+        'channel': channel, 'envelope': dict(envelope), 'resolved_target': resolved,
+    })['change']
     return ChannelChange(
-        kind=envelope['type'], thread=thread_key(channel, envelope['thread']), target=changed,
-        change_id=str(envelope['eventId']), sender_id=str(envelope['sender']['id']),
-        text='\n'.join(text for text in texts if text),
-        sent_at_ms=int(envelope['message'].get('timeMs') or 0))
+        kind=data['kind'], thread=_thread_from_dict(data['thread']), target=data['target'],
+        change_id=data['change_id'], sender_id=data['sender_id'],
+        text=data['text'], sent_at_ms=data['sent_at_ms'])
 
 
 def envelope_from_event(event: ChannelEvent, *, source: str = 'live',
                         locator: Callable[[ChannelMedia], str] | None = None) -> dict[str, Any]:
-    """A legacy adapter's ``ChannelEvent`` as a ``message`` envelope (compatibility shim).
-
-    The external ID is already the ordered ID, so it is both the message ID and
-    ``seq``; ``event_from_envelope`` turns the envelope back into the same event.
-    Legacy adapters report no sender kind, so their senders are ``user``. ``locator``
-    registers each media original and returns its opaque handle.
-    """
-    message: dict[str, Any] = {'id': event.external_id, 'seq': event.external_id}
-    if event.sent_at_ms:
-        message['timeMs'] = int(event.sent_at_ms)
-    if event.client_id:
-        message['clientId'] = event.client_id
-    parts: list[dict[str, Any]] = [{'type': 'text', 'text': event.text}]
-    parts.extend({'type': 'mention', 'userId': uid} for uid in event.mentioned_ids)
-    if event.mentions_all:
-        parts.append({'type': 'mention', 'all': True})
-    if event.reply_to_external_id or event.reply_to_message_id or event.quoted is not None:
-        quote: dict[str, Any] = {'type': 'quote'}
-        if event.reply_to_message_id or event.reply_to_external_id:
-            quote['messageId'] = event.reply_to_message_id or event.reply_to_external_id
-        if event.reply_to_external_id:
-            quote['seq'] = event.reply_to_external_id
-        if event.reply_to_sender_id:
-            quote['senderId'] = event.reply_to_sender_id
-        if event.quoted is not None:
-            quote['message'] = quoted_to_protocol(event.quoted)
-        parts.append(quote)
-    for item in event.media:
-        handle = locator(item) if locator is not None else item.source
-        parts.append({'type': 'attachment', 'kind': item.kind, 'name': item.name or 'attachment',
-                      'mimeType': item.mime_type, 'sizeBytes': int(item.size_bytes),
-                      'durationS': int(item.duration_s), 'locator': handle})
-    envelope: dict[str, Any] = {
-        'type': 'message', 'eventId': event.event_id, 'thread': thread_ref(event.thread, event.thread_title),
-        'message': message, 'sender': {'id': event.sender_id, 'name': event.sender_name, 'kind': event.sender_kind},
-        'parts': parts, 'source': source}
-    echo: dict[str, Any] = {}
-    if event.outbox_marker:
-        echo['marker'] = event.outbox_marker
-    if event.own_connection:
-        echo['ownConnection'] = True
-    if event.host_sent:
-        echo['hostSent'] = True
-    if echo:
-        envelope['echo'] = echo
-    if event.url:
-        envelope['url'] = event.url
-    return envelope
+    ev_dict = {
+        'thread': str(event.thread), 'external_id': event.external_id,
+        'sent_at_ms': int(event.sent_at_ms), 'client_id': event.client_id,
+        'text': event.text, 'mentioned_ids': list(event.mentioned_ids),
+        'mentions_all': event.mentions_all,
+        'reply_to_external_id': event.reply_to_external_id,
+        'reply_to_message_id': event.reply_to_message_id,
+        'reply_to_sender_id': event.reply_to_sender_id,
+        'quoted': _quoted_to_dict(event.quoted) if event.quoted is not None else None,
+        'media': [
+            {'kind': item.kind, 'name': item.name, 'mime_type': item.mime_type,
+             'size_bytes': int(item.size_bytes), 'duration_s': int(item.duration_s),
+             'locator': locator(item) if locator is not None else item.source}
+            for item in event.media],
+        'thread_title': event.thread_title, 'sender_id': event.sender_id,
+        'sender_name': event.sender_name, 'sender_kind': event.sender_kind,
+        'outbox_marker': event.outbox_marker, 'own_connection': event.own_connection,
+        'host_sent': event.host_sent, 'url': event.url,
+    }
+    return _rust('channels.codec.envelope_from_event', {
+        'event': ev_dict, 'source': source,
+    })['envelope']
 
 
 def receipt_from_legacy(intent: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
-    """An outbox sender result (``lib.channels.outbox.OutboxSender``) as a ``Receipt``."""
-    from lib.channels.outbox import DEFINITE_SEND_FAILURES
-    receipt: dict[str, Any] = {'intentId': intent['intentId'], 'identity': intent['identity']}
-    if result.get('clientId'):
-        receipt['clientId'] = str(result['clientId'])
-    if result.get('ok'):
-        receipt['status'] = 'accepted' if intent['part']['type'] == 'attachment' else 'sent'
-        receipt['platformMessageId'] = str(result.get('externalId') or '') or None
-        return receipt
-    error = result.get('error') or {}
-    code = str(error.get('code') or '')
-    if code in DEFINITE_SEND_FAILURES:
-        receipt.update(status='failed', code=code)
-    elif code in DEFERRED_SEND_CODES:
-        receipt.update(status='deferred', code=code)
-    else:
-        receipt.update(status='unknown', code='answer_lost')
-    detail = ' '.join(piece for piece in (code if code != receipt['code'] else '', str(error.get('message') or ''))
-                      if piece)
-    if detail:
-        receipt['detail'] = detail
-    return receipt
+    return _rust('channels.codec.receipt_from_legacy', {
+        'intent': dict(intent), 'result': dict(result),
+    })['receipt']
 
 
 def legacy_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
-    """A ``Receipt`` in the outbox's sender-result vocabulary (a deferral keeps its ``retryAfterMs``)."""
-    if receipt['status'] in ('sent', 'accepted'):
-        return {'ok': True, 'externalId': receipt.get('platformMessageId') or '',
-                'clientId': receipt.get('clientId') or ''}
-    result = {'ok': False, 'clientId': receipt.get('clientId') or '',
-              'error': {'code': receipt.get('code') or 'unknown', 'message': receipt.get('detail') or ''}}
-    if receipt['status'] == 'deferred' and receipt.get('retryAfterMs') is not None:
-        result['retryAfterMs'] = int(receipt['retryAfterMs'])
-    return result
+    return _rust('channels.codec.legacy_from_receipt', {
+        'receipt': dict(receipt),
+    })['result']
 
 
 def health_from_legacy(state: str, detail: str = '', *, at_ms: int) -> dict[str, Any] | None:
-    """A channels_v1 account state as ``Health`` (``x-legacy``); None for ``disabled``/``starting``."""
-    entry = LEGACY['accountStateHealth'].get(state)
-    if entry is None:
-        return None
-    code = entry['code']
-    health: dict[str, Any] = {'state': HEALTH_CODES[code]['state'], 'code': code, 'atMs': int(at_ms)}
-    if detail:
-        health['detail'] = detail
-    return health
+    return _rust('channels.codec.health_from_legacy', {
+        'state': state, 'detail': detail, 'at_ms': int(at_ms),
+    })['health']
 
 
 def legacy_from_health(health: Mapping[str, Any]) -> tuple[str, str]:
-    """``(AccountState, detail)`` that today's account view stores for a health transition."""
-    detail = str(health.get('detail') or '')
-    return HEALTH_CODES[health['code']]['legacyState'], (f'{health["code"]}: {detail}' if detail else health['code'])
+    res = _rust('channels.codec.legacy_from_health', {'health': dict(health)})
+    return res['state'], res['detail']
 
 
 __all__ = ['DEFERRED_SEND_CODES', 'change_from_envelope', 'envelope_from_event', 'event_from_envelope', 'external_id',
-           'health_from_legacy',
-           'legacy_from_health', 'legacy_from_receipt', 'quoted_from_protocol', 'quoted_to_protocol',
-           'receipt_from_legacy', 'thread_key', 'thread_ref']
+           'health_from_legacy', 'legacy_from_health', 'legacy_from_receipt', 'quoted_from_protocol',
+           'quoted_to_protocol', 'receipt_from_legacy', 'thread_key', 'thread_ref']

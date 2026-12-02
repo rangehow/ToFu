@@ -1,19 +1,45 @@
-"""Lightweight reader of the one automation schema and lifecycle vocabulary.
-
-Entry points: definition_schema, storage_schema, storage_input_validator, LIMITS, RUNTIME. No generated or handwritten
-copy may redefine limits or persisted states; schema callers receive copies.
-"""
+"""Lightweight reader of the one automation schema and lifecycle vocabulary (Rust-backed)."""
 
 from functools import lru_cache
 import json
-from pathlib import Path
-from types import MappingProxyType
+import math
+from types import MappingProxyType, SimpleNamespace
+
+from lib.billing import _rust_bridge
+
+_ALLOWED_STORAGE_KINDS = frozenset({
+    'admit', 'advance', 'cancel', 'approve', 'definitionUpdate',
+    'clockJob', 'taskStartedContext', 'taskStartedJob',
+    'eventDeliveryCursor', 'eventSettle', 'projectUpdate',
+})
+
+
+def _is_py_json_compatible(value, max_depth: int = 128) -> bool:
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            return False
+        t = type(item)
+        if t is dict:
+            for k, v in item.items():
+                if type(k) is not str:
+                    return False
+                stack.append((v, depth + 1))
+        elif t is list:
+            for v in item:
+                stack.append((v, depth + 1))
+        elif t is float:
+            if not math.isfinite(item):
+                return False
+        elif item is not None and t not in (str, int, bool):
+            return False
+    return True
 
 
 @lru_cache(maxsize=1)
 def _schema_json() -> str:
-    path = Path(__file__).resolve().parents[2] / 'contracts' / 'automation_v1.schema.json'
-    return path.read_text(encoding='utf-8')
+    return json.dumps(_rust_bridge.call('auto_definition_schema'), ensure_ascii=False)
 
 
 def definition_schema() -> dict:
@@ -22,13 +48,15 @@ def definition_schema() -> dict:
 
 LIMITS = MappingProxyType(definition_schema()['x-limits'])
 SCHEDULE = MappingProxyType(definition_schema()['x-schedule'])
-RUNTIME = MappingProxyType({key: tuple(value) if isinstance(value, list) else value
-                          for key, value in definition_schema()['x-runtime'].items()})
+RUNTIME = MappingProxyType({
+    key: tuple(value) if isinstance(value, list) else value
+    for key, value in definition_schema()['x-runtime'].items()
+})
 
 
 @lru_cache(maxsize=1)
 def _storage_schema_json() -> str:
-    return (Path(__file__).resolve().parents[2] / 'contracts/automation_storage_v1.schema.json').read_text(encoding='utf-8')
+    return json.dumps(_rust_bridge.call('auto_storage_schema'), ensure_ascii=False)
 
 
 def storage_schema() -> dict:
@@ -40,45 +68,15 @@ RESERVED_WORKER_TASK_KINDS = MappingProxyType(storage_schema()['x-reservedTaskKi
 
 
 def _supports_small_context_schema(schema: dict) -> bool:
-    """Closed supported vocabulary; new schema semantics use the full oracle."""
-    if not isinstance(schema, dict):
+    if not isinstance(schema, dict) or not _is_py_json_compatible(schema):
         return False
-    allowed = {None: {'enum'}, 'object': {'properties', 'required', 'additionalProperties', 'enum'},
-               'array': {'items', 'maxItems', 'enum'}, 'string': {'minLength', 'maxLength', 'enum'}}
-    kind = schema.get('type')
-    if not isinstance(kind, (str, type(None))):
-        return False
-    if kind not in allowed or set(schema) - (allowed[kind] | {'type'}):
-        return False
-    if 'enum' in schema and not all(isinstance(value, str) for value in schema['enum']):
-        return False
-    if 'additionalProperties' in schema and type(schema['additionalProperties']) is not bool:
-        return False
-    return (all(_supports_small_context_schema(value) for value in schema.get('properties', {}).values())
-            and ('items' not in schema or _supports_small_context_schema(schema['items'])))
+    return bool(_rust_bridge.call('auto_supports_small_context_schema', {'schema': schema}, strict=True))
 
 
 def _matches_small_context_schema(value, schema: dict) -> bool:
-    """Evaluate only the admitted subset, using every bound from the schema."""
-    if 'enum' in schema and (not isinstance(value, str) or value not in schema['enum']):
+    if not _is_py_json_compatible(value):
         return False
-    kind = schema.get('type')
-    if kind == 'object':
-        if not isinstance(value, dict) or not set(schema.get('required', ())).issubset(value):
-            return False
-        properties = schema.get('properties', {})
-        if schema.get('additionalProperties') is False and set(value) - properties.keys():
-            return False
-        return all(_matches_small_context_schema(value[key], child)
-                   for key, child in properties.items() if key in value)
-    if kind == 'array':
-        if not isinstance(value, list) or len(value) > schema.get('maxItems', len(value)):
-            return False
-        return 'items' not in schema or all(_matches_small_context_schema(item, schema['items']) for item in value)
-    if kind == 'string':
-        return (isinstance(value, str) and schema.get('minLength', 0) <= len(value)
-                <= schema.get('maxLength', len(value)))
-    return True
+    return bool(_rust_bridge.call('auto_matches_small_context_schema', {'value': value, 'schema': schema}, strict=True))
 
 
 @lru_cache(maxsize=1)
@@ -88,18 +86,36 @@ def _task_started_context_schema() -> tuple[dict, bool]:
 
 
 def task_started_context_is_valid(value) -> bool:
-    """Avoid optional schema-engine import for ordinary task-start evidence."""
     schema, supported = _task_started_context_schema()
     if supported:
         return _matches_small_context_schema(value, schema)
     return next(storage_input_validator('taskStartedContext').iter_errors(value), None) is None
 
 
-@lru_cache(maxsize=10)
+class _RustStorageValidator:
+    __slots__ = ('_kind',)
+
+    def __init__(self, kind: str) -> None:
+        self._kind = kind
+
+    def iter_errors(self, value):
+        if not _is_py_json_compatible(value):
+            yield SimpleNamespace(message='Invalid JSON value', absolute_path=[])
+            return
+        res = _rust_bridge.call('auto_validate_storage_input', {'kind': self._kind, 'value': value}, strict=True)
+        if not res.get('valid'):
+            path_str = str(res.get('path') or '').lstrip('/')
+            yield SimpleNamespace(
+                message=str(res.get('message') or 'Validation failed'),
+                absolute_path=path_str.split('/') if path_str else [],
+            )
+
+    def is_valid(self, value) -> bool:
+        return next(self.iter_errors(value), None) is None
+
+
+@lru_cache(maxsize=12)
 def storage_input_validator(kind: str):
-    """Load a local semantic input schema only when its operation is used."""
-    from jsonschema import Draft202012Validator
-    if kind not in {'admit', 'advance', 'cancel', 'approve', 'definitionUpdate', 'clockJob', 'taskStartedContext', 'taskStartedJob', 'eventDeliveryCursor', 'eventSettle', 'projectUpdate'}:
+    if kind not in _ALLOWED_STORAGE_KINDS:
         raise ValueError('Unknown automation storage input')
-    schema = storage_schema()
-    return Draft202012Validator({**schema, 'oneOf': [{'$ref': '#/$defs/' + kind}]})
+    return _RustStorageValidator(kind)

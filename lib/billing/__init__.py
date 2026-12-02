@@ -1,118 +1,87 @@
 """lib.billing — Multi-tenant credit accounting for the Tofu relay.
 
-The billing layer is OFF for personal/private installs (no users table
-rows, middleware short-circuits). It activates when ``auth_mode`` is
-``multi-user`` AND a user account exists for the request's API key.
-
-Unit
-----
-All amounts are stored in **micro-credits**: 1 credit = 1,000,000 µ.
-Conversion to display currency happens only at presentation time, via
-:func:`format_credits`. This keeps every accounting value an integer
-(no float rounding bugs) and gives ~10⁹ resolution per US dollar at
-the default $0.001/credit conversion. Payment providers' minor units
-(cents/分) are converted on ingest.
-
-Layered API
------------
-
-  ``pricing``  — model → unit prices, hot-reloadable from
-                  ``data/config/pricing.json``.
-  ``cost``     — pure: tokens × unit price → micro-credits.
-  ``ledger``   — append-only log; every credit movement lives here.
-  ``wallet``   — denormalized balance cache + atomic debit/credit.
-  ``users``    — user row CRUD; binds API keys to a wallet.
-
-Hot path::
-
-    from lib.billing import wallet, cost, pricing
-    estimate = cost.estimate_request_cost(model, prompt_tokens=prompt_tokens)
-    wallet.reserve(user_id, estimate, ref_id=task_id)
-    # ... call upstream LLM ...
-    actual = cost.compute_request_cost(
-        model, input_tokens=prompt_tokens, output_tokens=completion_tokens)
-    wallet.settle(user_id, reserved=estimate, actual=actual, ref_id=task_id)
-
-Reservations are themselves ledger entries (kind=``reserve``), released
-on settle (kind=``reserve_release``). A debit (kind=``debit``) records
-the actual usage. This makes every step recoverable: a crash mid-stream
-leaves a dangling reserve which a janitor sweep cleans up after the
-configured timeout (default 30 minutes).
+Uses PEP 562 lazy attribute resolution so importing `lib.billing._rust_bridge`
+from storage-free contexts (such as the `tofu-agent` wheel) incurs zero storage
+or heavy submodule side effects while preserving the full public surface and
+monkeypatch compatibility on `lib.billing`.
 """
 
 from __future__ import annotations
 
-from lib.billing.cost import (
-    compute_request_cost,
-    estimate_request_cost,
-    format_credits,
-    micro_to_credits,
-    credits_to_micro,
-)
-from lib.billing.ledger import (
-    append_entry,
-    list_entries,
-    LedgerEntry,
-    LEDGER_KINDS,
-)
-from lib.billing.pricing import (
-    ModelPrice,
-    get_price,
-    list_prices,
-    reload_pricing,
-    save_margin,
-    PricingError,
-)
-from lib.billing.users import (
-    create_user,
-    find_user,
-    get_user,
-    list_users,
-    set_user_status,
-    update_user_role,
-)
-from lib.billing.wallet import (
-    BillingError,
-    InsufficientFunds,
-    debit,
-    deposit,
-    get_balance,
-    get_wallet,
-    reserve,
-    reserve_release,
-    settle,
-)
-from lib.billing.wallet_janitor import sweep_stale_reserves
-from lib.billing.redeem_codes import (
-    RedeemCode,
-    RedeemCodeAlreadyUsed,
-    RedeemCodeExpired,
-    RedeemCodeNotFound,
-    Redemption,
-    list_codes as list_redeem_codes,
-    mint_codes as mint_redeem_codes,
-    redeem_code,
-)
+import importlib
 
-__all__ = [
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # pricing
-    'ModelPrice', 'get_price', 'list_prices', 'reload_pricing',
-    'save_margin', 'PricingError',
+    'ModelPrice': ('lib.billing.pricing', 'ModelPrice'),
+    'get_price': ('lib.billing.pricing', 'get_price'),
+    'list_prices': ('lib.billing.pricing', 'list_prices'),
+    'reload_pricing': ('lib.billing.pricing', 'reload_pricing'),
+    'save_margin': ('lib.billing.pricing', 'save_margin'),
+    'PricingError': ('lib.billing.pricing', 'PricingError'),
     # cost
-    'compute_request_cost', 'estimate_request_cost',
-    'format_credits', 'micro_to_credits', 'credits_to_micro',
+    'compute_request_cost': ('lib.billing.cost', 'compute_request_cost'),
+    'estimate_request_cost': ('lib.billing.cost', 'estimate_request_cost'),
+    'format_credits': ('lib.billing.cost', 'format_credits'),
+    'micro_to_credits': ('lib.billing.cost', 'micro_to_credits'),
+    'credits_to_micro': ('lib.billing.cost', 'credits_to_micro'),
     # ledger
-    'LedgerEntry', 'LEDGER_KINDS', 'append_entry', 'list_entries',
+    'LedgerEntry': ('lib.billing.ledger', 'LedgerEntry'),
+    'LEDGER_KINDS': ('lib.billing.ledger', 'LEDGER_KINDS'),
+    'append_entry': ('lib.billing.ledger', 'append_entry'),
+    'list_entries': ('lib.billing.ledger', 'list_entries'),
     # wallet
-    'BillingError', 'InsufficientFunds',
-    'debit', 'deposit', 'get_balance', 'get_wallet',
-    'reserve', 'reserve_release', 'settle',
-    'sweep_stale_reserves',
+    'BillingError': ('lib.billing.wallet', 'BillingError'),
+    'InsufficientFunds': ('lib.billing.wallet', 'InsufficientFunds'),
+    'debit': ('lib.billing.wallet', 'debit'),
+    'deposit': ('lib.billing.wallet', 'deposit'),
+    'get_balance': ('lib.billing.wallet', 'get_balance'),
+    'get_wallet': ('lib.billing.wallet', 'get_wallet'),
+    'reserve': ('lib.billing.wallet', 'reserve'),
+    'reserve_release': ('lib.billing.wallet', 'reserve_release'),
+    'settle': ('lib.billing.wallet', 'settle'),
+    'sweep_stale_reserves': ('lib.billing.wallet_janitor', 'sweep_stale_reserves'),
     # redemption codes
-    'RedeemCode', 'RedeemCodeAlreadyUsed', 'RedeemCodeExpired',
-    'RedeemCodeNotFound', 'Redemption', 'list_redeem_codes',
-    'mint_redeem_codes', 'redeem_code',
+    'RedeemCode': ('lib.billing.redeem_codes', 'RedeemCode'),
+    'RedeemCodeAlreadyUsed': ('lib.billing.redeem_codes', 'RedeemCodeAlreadyUsed'),
+    'RedeemCodeExpired': ('lib.billing.redeem_codes', 'RedeemCodeExpired'),
+    'RedeemCodeNotFound': ('lib.billing.redeem_codes', 'RedeemCodeNotFound'),
+    'Redemption': ('lib.billing.redeem_codes', 'Redemption'),
+    'list_redeem_codes': ('lib.billing.redeem_codes', 'list_codes'),
+    'mint_redeem_codes': ('lib.billing.redeem_codes', 'mint_codes'),
+    'redeem_code': ('lib.billing.redeem_codes', 'redeem_code'),
     # users
-    'create_user', 'find_user', 'get_user', 'list_users',
-    'set_user_status', 'update_user_role',
-]
+    'create_user': ('lib.billing.users', 'create_user'),
+    'find_user': ('lib.billing.users', 'find_user'),
+    'get_user': ('lib.billing.users', 'get_user'),
+    'list_users': ('lib.billing.users', 'list_users'),
+    'set_user_status': ('lib.billing.users', 'set_user_status'),
+    'update_user_role': ('lib.billing.users', 'update_user_role'),
+}
+
+_LAZY_SUBMODULES = frozenset({
+    'cost', 'cost_types', 'generated_billing_contract', 'janitor', 'ledger',
+    'native_actor_fees', 'native_admission', 'native_aggregate_fees',
+    'native_cost', 'native_settlement', 'payments', 'pricing', 'redeem_codes',
+    'request_flow', 'request_settlement', 'reservation_admission', 'users',
+    'wallet', 'wallet_janitor',
+})
+
+__all__ = list(_LAZY_EXPORTS)
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        value = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = value
+        return value
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f'lib.billing.{name}')
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | _LAZY_SUBMODULES)

@@ -627,6 +627,80 @@ pub fn is_registered_phase(phase: &str) -> bool {
     registry().phase_values.contains(phase)
 }
 
+/// Evaluate schema violation handling mode (`strict` / `warn` / `off`).
+pub fn evaluate_violation(
+    event_type_repr: &str,
+    violations: &[String],
+    env_mode: Option<&str>,
+    is_pytest: bool,
+    already_warned: bool,
+) -> Result<Value, CoreError> {
+    let mode = match env_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("strict") => "strict",
+        Some("warn") => "warn",
+        Some("off") => "off",
+        _ => {
+            if is_pytest {
+                "strict"
+            } else {
+                "warn"
+            }
+        }
+    };
+    if mode == "off" {
+        return Ok(json!({ "action": "noop", "mode": "off" }));
+    }
+    let detail = violations.join("; ");
+    if mode == "strict" {
+        return Err(CoreError::typed(
+            "EventContractError",
+            format!("event {event_type_repr} violates its wire contract: {detail}"),
+        ));
+    }
+    Ok(json!({
+        "action": if already_warned { "noop" } else { "warn" },
+        "mode": "warn",
+        "detail": detail,
+    }))
+}
+
+/// Extract event `type` strings from raw event/row envelopes and assert all are registered.
+pub fn extract_types_and_assert(events: &Value, consumer: &str) -> Result<(), CoreError> {
+    let mut types = Vec::new();
+    if let Some(arr) = events.as_array() {
+        for row in arr {
+            let Some(ro) = row.as_object() else {
+                continue;
+            };
+            let payload = ro.get("payload").and_then(Value::as_object).unwrap_or(ro);
+            if let Some(ty) = payload.get("type").and_then(Value::as_str) {
+                types.push(ty.to_owned());
+            }
+        }
+    }
+    assert_registered_event_types(&types, consumer)
+}
+
+/// Return canonical bootstrap sets (`event_types`, `phase_values`, `terminal_types`, `interaction_types`).
+pub fn bootstrap_sets() -> Value {
+    let reg = registry();
+    let mut event_types: Vec<&str> = reg.event_schemas.keys().map(String::as_str).collect();
+    event_types.sort_unstable();
+    let mut phase_values: Vec<&str> = reg.phase_values.iter().map(String::as_str).collect();
+    phase_values.sort_unstable();
+    let mut terminal_types: Vec<&str> = reg.event_terminal.iter().map(String::as_str).collect();
+    terminal_types.sort_unstable();
+    let mut interaction_types: Vec<&str> =
+        reg.event_interaction.iter().map(String::as_str).collect();
+    interaction_types.sort_unstable();
+    json!({
+        "event_types": event_types,
+        "phase_values": phase_values,
+        "terminal_types": terminal_types,
+        "interaction_types": interaction_types,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

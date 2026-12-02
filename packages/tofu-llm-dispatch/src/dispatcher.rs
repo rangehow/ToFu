@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::config::{alias_group_for, is_chat_compatible, DISPATCHER_NON_CHAT_CAPS};
 use crate::contention::{
     armed_gates, entries_to_map, expire_gates, is_rejecting, map_to_entries, rejecting_credentials,
-    rejecting_past_window, ContentionConfig, GateEntry, GateKey, GateState,
+    rejecting_past_window, ContentionConfig, ContentionStore, GateEntry, GateKey, GateState,
 };
 
 // ── Logical Model Index ──
@@ -563,7 +563,10 @@ fn fast_preferred_pool<'a>(
     soonest.into_iter().filter(|s| quality(s) == best).collect()
 }
 
-pub fn select_slot(req: &SelectSlotRequest) -> Value {
+fn select_slot_core(
+    req: &SelectSlotRequest,
+    gates_map: &mut BTreeMap<GateKey, GateState>,
+) -> (Option<usize>, Vec<GateKey>) {
     let ex_models: HashSet<&str> = req.exclude_models.iter().map(String::as_str).collect();
     let ex_keys: HashSet<&str> = req.exclude_keys.iter().map(String::as_str).collect();
     let ex_pairs: HashSet<(&str, &str)> = req
@@ -589,11 +592,7 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
 
     if candidates.is_empty() {
         if has_pin || (req.strict_model && has_prefer) {
-            return json!({
-                "chosen_index": Value::Null,
-                "opened_gates": [],
-                "contention_entries": req.contention_entries,
-            });
+            return (None, Vec::new());
         }
         if req.capability != "text" {
             candidates = req
@@ -606,20 +605,15 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
                 .collect();
         }
         if candidates.is_empty() {
-            return json!({
-                "chosen_index": Value::Null,
-                "opened_gates": [],
-                "contention_entries": req.contention_entries,
-            });
+            return (None, Vec::new());
         }
     }
 
     let cfg = &req.contention_config;
-    let (gates_map, opened_gates) = expire_gates(
-        entries_to_map(&req.contention_entries),
-        req.selection_now,
-        cfg,
-    );
+    let taken = std::mem::take(gates_map);
+    let (next_map, opened_gates) = expire_gates(taken, req.selection_now, cfg);
+    *gates_map = next_map;
+
     let avoided_set: Option<BTreeSet<(String, String)>> = req
         .avoided_appids
         .as_ref()
@@ -639,7 +633,7 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
         if !preferred.is_empty() {
             select_from_pool(
                 &preferred,
-                &gates_map,
+                gates_map,
                 req.selection_now,
                 avoided_set.as_ref(),
                 sticky_aff,
@@ -651,7 +645,7 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
         } else {
             select_from_pool(
                 &candidates,
-                &gates_map,
+                gates_map,
                 req.selection_now,
                 avoided_set.as_ref(),
                 sticky_aff,
@@ -663,17 +657,17 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
         let pool = if has_pin || sticky_aff.is_some() {
             candidates
         } else {
-            rotation_pool(&candidates, &req.rotate_models, &gates_map)
+            rotation_pool(&candidates, &req.rotate_models, gates_map)
         };
         let fast = if !req.speed_evidence.is_empty() {
-            fast_preferred_pool(&pool, &req.speed_evidence, &gates_map, req.selection_now)
+            fast_preferred_pool(&pool, &req.speed_evidence, gates_map, req.selection_now)
         } else {
             Vec::new()
         };
         let effective = if fast.is_empty() { &pool } else { &fast };
         select_from_pool(
             effective,
-            &gates_map,
+            gates_map,
             req.selection_now,
             avoided_set.as_ref(),
             sticky_aff,
@@ -683,11 +677,24 @@ pub fn select_slot(req: &SelectSlotRequest) -> Value {
     };
 
     let chosen = chosen.filter(|c| !(req.strict_model && c.is_cooling()));
+    (chosen.map(|c| c.index), opened_gates)
+}
 
+pub fn select_slot(req: &SelectSlotRequest) -> Value {
+    let mut gates_map = entries_to_map(&req.contention_entries);
+    let (chosen_idx, opened_gates) = select_slot_core(req, &mut gates_map);
     json!({
-        "chosen_index": chosen.map(|c| c.index),
+        "chosen_index": chosen_idx,
         "opened_gates": opened_gates,
         "contention_entries": map_to_entries(&gates_map),
+    })
+}
+
+pub fn select_slot_with_store(req: &SelectSlotRequest, store: &mut ContentionStore) -> Value {
+    let (chosen_idx, opened_gates) = select_slot_core(req, &mut store.gates);
+    json!({
+        "chosen_index": chosen_idx,
+        "opened_gates": opened_gates,
     })
 }
 
@@ -985,6 +992,470 @@ pub fn sticky_cooldown_remaining(
         }),
         _ => Value::Null,
     }
+}
+
+// ── Route admission, key picking, summaries, resource snapshots, quota hold filtering, slot spec ──
+
+pub fn route_admission(
+    scope: &[CandidateSlotView],
+    prefer_model: &str,
+    capability: &str,
+    logical_index: &BTreeMap<String, String>,
+    direct_models: &BTreeSet<String>,
+    now: f64,
+    picked_available: bool,
+) -> Value {
+    if picked_available {
+        return json!({"admissible": true, "holds": []});
+    }
+    let resolved = if prefer_model.is_empty() {
+        None
+    } else {
+        route_logical(prefer_model, logical_index, direct_models)
+    };
+    let mut holds = Vec::new();
+    for s in scope {
+        if !s.capabilities.iter().any(|c| c == capability) {
+            continue;
+        }
+        if !is_chat_compatible(&s.capabilities) {
+            continue;
+        }
+        if !prefer_model.is_empty()
+            && !slot_matches_prefer(
+                &s.model,
+                &s.logical_model,
+                prefer_model,
+                resolved.as_deref(),
+            )
+        {
+            continue;
+        }
+        if s.cooldown_until <= now {
+            continue;
+        }
+        holds.push(json!({
+            "key": s.key_name,
+            "model": s.model,
+            "reason": if s.cooldown_reason.is_empty() { "error" } else { s.cooldown_reason.as_str() },
+            "until": s.cooldown_until,
+            "providerNamed": s.provider_retry_at == s.cooldown_until,
+        }));
+    }
+    json!({"admissible": false, "holds": holds})
+}
+
+pub fn pick_key_for_model(scope: &[CandidateSlotView], model: &str) -> Option<usize> {
+    scope
+        .iter()
+        .filter(|s| s.model == model && s.is_available && !s.quota_blocked && s.key_admitted)
+        .min_by(|a, b| a.effective_score().total_cmp(&b.effective_score()))
+        .map(|s| s.index)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SummarizeSlotInput {
+    #[serde(default)]
+    pub key_name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub current_rpm_usage: f64,
+    #[serde(default)]
+    pub rpm_limit: f64,
+    #[serde(default)]
+    pub inflight: i64,
+    #[serde(default)]
+    pub consecutive_errors: i64,
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+pub fn summarize_slots(slots: &[SummarizeSlotInput], capability: Option<&str>) -> String {
+    let cap_filter = capability.filter(|c| !c.is_empty());
+    let mut filtered: Vec<&SummarizeSlotInput> = slots
+        .iter()
+        .filter(|s| cap_filter.is_none_or(|c| s.capabilities.iter().any(|sc| sc == c)))
+        .collect();
+    if filtered.is_empty() {
+        return "(no slots)".to_owned();
+    }
+    filtered.sort_by(|a, b| {
+        a.score
+            .unwrap_or(f64::INFINITY)
+            .total_cmp(&b.score.unwrap_or(f64::INFINITY))
+    });
+    filtered
+        .into_iter()
+        .map(|s| {
+            format!(
+                "{}/{}:rpm={:.0}/{:.0} inf={} err={}",
+                s.key_name,
+                s.model,
+                s.current_rpm_usage,
+                s.rpm_limit,
+                s.inflight,
+                s.consecutive_errors
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SlotInfoInput {
+    #[serde(default)]
+    pub owner_user_id: i64,
+    #[serde(default)]
+    pub key_name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub rpm_limit: f64,
+    #[serde(default)]
+    pub current_rpm_usage: f64,
+    #[serde(default)]
+    pub rpm_headroom: f64,
+    #[serde(default)]
+    pub latency_ema: f64,
+    #[serde(default)]
+    pub ttft_ema: f64,
+    #[serde(default)]
+    pub throughput_ema: f64,
+    #[serde(default)]
+    pub inflight: i64,
+    #[serde(default)]
+    pub consecutive_errors: i64,
+    #[serde(default)]
+    pub success_rate: f64,
+    #[serde(default)]
+    pub total_requests: i64,
+    #[serde(default)]
+    pub total_errors: i64,
+    #[serde(default)]
+    pub contention_errors: i64,
+    #[serde(default)]
+    pub gateway_errors: i64,
+    #[serde(default)]
+    pub requests_5h: i64,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub is_available: bool,
+    #[serde(default)]
+    pub cooldown_until: f64,
+    #[serde(default)]
+    pub cooldown_reason: String,
+    #[serde(default)]
+    pub last_success_time: f64,
+    #[serde(default)]
+    pub last_error_time: f64,
+    #[serde(default)]
+    pub last_error_msg: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+pub fn format_slots_info(slots: &[SlotInfoInput]) -> Vec<Value> {
+    let mut ordered: Vec<&SlotInfoInput> = slots.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.score
+            .unwrap_or(f64::INFINITY)
+            .total_cmp(&b.score.unwrap_or(f64::INFINITY))
+    });
+    ordered
+        .into_iter()
+        .map(|s| {
+            let mut caps = s.capabilities.clone();
+            caps.sort();
+            caps.dedup();
+            let score_val = match s.score {
+                Some(v) if v.is_finite() => json!(round1(v)),
+                _ => Value::Null,
+            };
+            json!({
+                "owner_user_id": s.owner_user_id,
+                "key": s.key_name,
+                "model": s.model,
+                "capabilities": caps,
+                "rpm_limit": s.rpm_limit,
+                "rpm_current": s.current_rpm_usage,
+                "rpm_headroom_pct": round1(s.rpm_headroom * 100.0),
+                "latency_ema_ms": round1(s.latency_ema),
+                "ttft_ema_ms": round1(s.ttft_ema),
+                "throughput_ema_tps": round1(s.throughput_ema),
+                "inflight": s.inflight,
+                "consecutive_errors": s.consecutive_errors,
+                "success_rate": round3(s.success_rate),
+                "total_requests": s.total_requests,
+                "total_errors": s.total_errors,
+                "contention_errors": s.contention_errors,
+                "gateway_errors": s.gateway_errors,
+                "requests_5h": s.requests_5h,
+                "provider_id": s.provider_id,
+                "base_url": s.base_url,
+                "available": s.is_available,
+                "cooldown_until": s.cooldown_until,
+                "cooldown_reason": s.cooldown_reason,
+                "last_success_time": s.last_success_time,
+                "last_error_time": s.last_error_time,
+                "last_error_msg": s.last_error_msg,
+                "score": score_val,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResourceSlotInput {
+    #[serde(default)]
+    pub inflight: i64,
+    #[serde(default)]
+    pub total_requests: i64,
+    #[serde(default)]
+    pub total_errors: i64,
+}
+
+pub fn resource_snapshot(
+    slots: &[ResourceSlotInput],
+    now_monotonic: f64,
+    pressure_from_store: Option<bool>,
+    last_strike_times: &[f64],
+) -> Value {
+    let used: i64 = slots.iter().map(|s| s.inflight).sum();
+    let completed: i64 = slots
+        .iter()
+        .map(|s| (s.total_requests - s.inflight).max(0))
+        .sum();
+    let errors: i64 = slots.iter().map(|s| s.total_errors).sum();
+    let pressure = pressure_from_store
+        .unwrap_or_else(|| last_strike_times.iter().any(|&t| now_monotonic - t < 15.0));
+    json!({
+        "capacity": used.max(1),
+        "used": used,
+        "blocked": 0,
+        "completed": completed,
+        "errors": errors,
+        "pressure": pressure,
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QuotaHoldSlotInput {
+    pub index: usize,
+    #[serde(default)]
+    pub cooldown_reason: String,
+    #[serde(default)]
+    pub cooldown_until: f64,
+    #[serde(default)]
+    pub routing_owner_user_id: i64,
+    #[serde(default)]
+    pub routing_tenant_id: String,
+    #[serde(default)]
+    pub bound_account_id: String,
+    #[serde(default)]
+    pub oauth: String,
+}
+
+pub fn filter_quota_holds(
+    slots: &[QuotaHoldSlotInput],
+    owner_user_id: Option<i64>,
+    now: f64,
+) -> Value {
+    let mut clear_indices: Vec<usize> = Vec::new();
+    let mut clear_health_targets: Vec<Value> = Vec::new();
+    for s in slots {
+        if s.cooldown_reason != "quota" || s.cooldown_until <= now {
+            continue;
+        }
+        if let Some(owner) = owner_user_id {
+            if s.routing_owner_user_id != 0 && s.routing_owner_user_id != owner {
+                continue;
+            }
+        }
+        clear_indices.push(s.index);
+        if !s.bound_account_id.is_empty() && s.routing_owner_user_id != 0 {
+            clear_health_targets.push(json!({
+                "owner_user_id": s.routing_owner_user_id,
+                "tenant_id": s.routing_tenant_id,
+                "account_id": s.bound_account_id,
+                "oauth": s.oauth,
+                "reason_prefix": "subscription_quota_exhausted:",
+            }));
+        }
+    }
+    json!({
+        "clear_indices": clear_indices,
+        "clear_health_targets": clear_health_targets,
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LoadedModelSlotInput {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub logical_model: String,
+}
+
+pub fn loaded_model_match(
+    initialized: bool,
+    model: &str,
+    scope_slots: &[LoadedModelSlotInput],
+    logical_index: &BTreeMap<String, String>,
+    direct_models: &BTreeSet<String>,
+) -> Option<bool> {
+    if !initialized || model.is_empty() {
+        return None;
+    }
+    let resolved = route_logical(model, logical_index, direct_models);
+    Some(
+        scope_slots
+            .iter()
+            .any(|s| slot_matches_prefer(&s.model, &s.logical_model, model, resolved.as_deref())),
+    )
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BuildSlotSpecInput {
+    #[serde(default)]
+    pub credential_id: String,
+    #[serde(default)]
+    pub deployment_id: String,
+    #[serde(default)]
+    pub wire_model_id: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub offering_id: String,
+    #[serde(default)]
+    pub connection_id: String,
+    #[serde(default)]
+    pub owner_user_id: i64,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub oauth: String,
+    #[serde(default)]
+    pub codex_account_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub quota_rpm: f64,
+    #[serde(default)]
+    pub access_quota_rpm: f64,
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default)]
+    pub pricing_input: f64,
+    #[serde(default)]
+    pub pricing_output: f64,
+    #[serde(default)]
+    pub max_output_tokens: i64,
+    #[serde(default)]
+    pub connection_headers: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub deployment_headers: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub secret_headers: serde_json::Map<String, Value>,
+}
+
+pub fn build_slot_spec(inp: &BuildSlotSpecInput) -> Value {
+    if !inp.codex_account_fingerprints.is_empty()
+        && (inp.oauth != "codex" || !inp.api_key.is_empty())
+    {
+        return json!({"skip": true});
+    }
+    let mut extra_headers = serde_json::Map::new();
+    for (k, v) in &inp.connection_headers {
+        extra_headers.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &inp.deployment_headers {
+        extra_headers.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &inp.secret_headers {
+        extra_headers.insert(k.clone(), v.clone());
+    }
+    let rpm_limit = if inp.quota_rpm != 0.0 {
+        inp.quota_rpm
+    } else if inp.access_quota_rpm != 0.0 {
+        inp.access_quota_rpm
+    } else {
+        30.0
+    };
+    let latency_ema = if inp.latency_ms != 0.0 {
+        inp.latency_ms
+    } else {
+        3000.0
+    };
+    let cost_per_1k = (inp.pricing_input + inp.pricing_output) / 2000.0;
+
+    json!({
+        "skip": false,
+        "spec": {
+            "key_name": format!("{}:{}", inp.credential_id, inp.deployment_id),
+            "api_key": inp.api_key,
+            "model": inp.wire_model_id,
+            "logical_model": inp.model_id,
+            "base_url": inp.base_url,
+            "provider_id": inp.provider_id,
+            "routing_provider_id": inp.provider_id,
+            "routing_owner_user_id": inp.owner_user_id,
+            "routing_tenant_id": inp.tenant_id,
+            "route_offering_id": inp.offering_id,
+            "route_deployment_id": inp.deployment_id,
+            "route_connection_id": inp.connection_id,
+            "route_credential_id": inp.credential_id,
+            "max_output_tokens": inp.max_output_tokens.max(0),
+            "extra_headers": extra_headers,
+            "protocol": inp.protocol,
+            "oauth": inp.oauth,
+            "rpm_limit": rpm_limit,
+            "latency_ema": latency_ema,
+            "cost_per_1k_tokens": cost_per_1k,
+        },
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QuotaWaitRepickSlotInput {
+    #[serde(default)]
+    pub cooldown_until: f64,
+    #[serde(default)]
+    pub quota_blocked: bool,
+    #[serde(default)]
+    pub key_admitted: bool,
+}
+
+pub fn quota_wait_repick(slots: &[QuotaWaitRepickSlotInput], wait_seconds: f64, now: f64) -> Value {
+    let first_ready = slots
+        .iter()
+        .filter(|s| !s.quota_blocked && s.key_admitted)
+        .map(|s| (s.cooldown_until - now).max(0.0))
+        .fold(wait_seconds, f64::min);
+    json!({
+        "repick_in": if first_ready < wait_seconds { Some(first_ready) } else { None },
+    })
 }
 
 #[cfg(test)]

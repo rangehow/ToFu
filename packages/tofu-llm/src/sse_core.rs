@@ -7,12 +7,15 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
+use crate::diagnostics::dumps_py_default;
 use crate::errors::{
     classified_to_value, classify_http_error, is_prompt_too_long, provider_error_http_status,
     repair_mojibake, ClassifyHttpErrorInput,
 };
 use crate::stream_result::is_gateway_limit_response;
+use crate::transport_state::StreamProgressEngine;
 
 pub const INTERNAL_TOOL_PREFIXES: &[&str] = &["antml:", "anthropic.", "__"];
 pub const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 10;
@@ -320,6 +323,7 @@ pub struct SseAccumulatorEngine {
     tc_unindexed_slot: Option<usize>,
     tc_index_map: HashMap<usize, usize>,
     pub tc_obs_slot_split: usize,
+    pub progress_handle: Option<u64>,
 }
 
 impl SseAccumulatorEngine {
@@ -355,7 +359,13 @@ impl SseAccumulatorEngine {
             tc_unindexed_slot: None,
             tc_index_map: HashMap::new(),
             tc_obs_slot_split: 0,
+            progress_handle: None,
         }
+    }
+
+    pub fn with_progress_handle(mut self, progress_handle: Option<u64>) -> Self {
+        self.progress_handle = progress_handle;
+        self
     }
 
     pub fn produced_output(&self) -> bool {
@@ -1383,6 +1393,708 @@ impl SseAccumulatorEngine {
             "thinking_len": self.thinking_text.chars().count(),
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_core_extended(
+        &mut self,
+        semantic_progress_timeout_s: f64,
+        resp_trace: &str,
+        stream_elapsed_s: f64,
+        diagnostics: &[String],
+        semantic_progress_diagnostics: Option<&Map<String, Value>>,
+        cache_write: i64,
+        cache_read: i64,
+        prompt_tokens: i64,
+    ) -> Value {
+        let mut base = self.finalize_core(semantic_progress_timeout_s);
+        let Some(obj) = base.as_object_mut() else {
+            return base;
+        };
+        let finish_reason = obj
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_owned();
+        let provider_finish_reason = obj
+            .get("provider_finish_reason")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let stream_state = obj
+            .get("stream_state")
+            .and_then(Value::as_str)
+            .unwrap_or("provider_finished")
+            .to_owned();
+        let saw_done = obj
+            .get("saw_done")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let saw_finish_reason = obj
+            .get("saw_finish_reason")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let malformed_count = obj
+            .get("malformed_frame_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let chunk_count = obj.get("chunk_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let content_len = obj.get("content_len").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let thinking_len = obj.get("thinking_len").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let tool_calls_count = obj
+            .get("tool_calls_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let tool_calls_seen = obj
+            .get("tool_calls_seen")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let empty_response = obj
+            .get("empty_response")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let gateway_limit_response = obj
+            .get("gateway_limit_response")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tool_calls_void = obj
+            .get("tool_calls_void")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let aborted = self.aborted_by_client;
+
+        let mut cache_info = String::new();
+        if cache_write != 0 || cache_read != 0 {
+            cache_info = format!(" cache_w={cache_write} cache_r={cache_read}");
+            if cache_read > 0 {
+                let denom = prompt_tokens.max(1) as f64;
+                let pct = ((cache_read as f64 / denom) * 100.0).round_ties_even() as i64;
+                cache_info.push_str(&format!(" (saved ~{pct}%)"));
+            }
+        }
+
+        let round2 = |v: f64| -> f64 { (v * 100.0).round_ties_even() / 100.0 };
+        let resp_trace_disp = if resp_trace.is_empty() {
+            "none"
+        } else {
+            resp_trace
+        };
+        let model_disp = if self.model.is_empty() {
+            "?"
+        } else {
+            self.model.as_str()
+        };
+
+        let mut anomalies: Vec<Value> = Vec::new();
+        if !aborted && !saw_done && !saw_finish_reason {
+            if semantic_progress_timeout_s > 0.0 {
+                let req_el = semantic_progress_diagnostics
+                    .and_then(|m| m.get("request_elapsed_s"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(stream_elapsed_s);
+                let last_age = semantic_progress_diagnostics
+                    .and_then(|m| m.get("last_progress_age_s"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(semantic_progress_timeout_s);
+                let r_chunks = semantic_progress_diagnostics
+                    .and_then(|m| m.get("reasoning_chunks"))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as i64)
+                    .unwrap_or(0);
+                anomalies.push(json!({
+                    "reason": "semantic_progress_timeout",
+                    "kind": "premature_close",
+                    "dump_kwargs": {
+                        "diagnostics": diagnostics,
+                        "timeout_s": round2(semantic_progress_timeout_s),
+                        "elapsed_s": round2(stream_elapsed_s),
+                        "request_elapsed_s": round2(req_el),
+                        "last_progress_age_s": round2(last_age),
+                        "chunks": chunk_count,
+                        "reasoning_chunks": r_chunks,
+                        "saw_finish_reason": saw_finish_reason,
+                        "finish_reason": finish_reason,
+                        "content_len": content_len,
+                        "thinking_len": thinking_len,
+                        "tool_calls": tool_calls_count,
+                        "resp_trace": resp_trace_disp,
+                        "model": self.model,
+                    }
+                }));
+            } else {
+                anomalies.push(json!({
+                    "reason": "missing_done",
+                    "kind": "premature_close",
+                    "dump_kwargs": {
+                        "diagnostics": diagnostics,
+                        "elapsed_s": round2(stream_elapsed_s),
+                        "chunks": chunk_count,
+                        "saw_finish_reason": saw_finish_reason,
+                        "finish_reason": finish_reason,
+                        "content_len": content_len,
+                        "thinking_len": thinking_len,
+                        "tool_calls": tool_calls_count,
+                        "resp_trace": resp_trace_disp,
+                    }
+                }));
+            }
+        } else if !aborted && !saw_finish_reason {
+            anomalies.push(json!({
+                "reason": "missing_finish_reason",
+                "kind": "missing_finish_reason",
+                "dump_kwargs": {
+                    "diagnostics": diagnostics,
+                    "elapsed_s": round2(stream_elapsed_s),
+                    "chunks": chunk_count,
+                    "content_len": content_len,
+                    "thinking_len": thinking_len,
+                    "tool_calls": tool_calls_count,
+                }
+            }));
+        }
+
+        if empty_response {
+            anomalies.push(json!({
+                "reason": "empty_stop",
+                "kind": "empty_stop",
+                "dump_kwargs": {
+                    "diagnostics": diagnostics,
+                    "elapsed_s": round2(stream_elapsed_s),
+                    "chunks": chunk_count,
+                    "thinking_len": thinking_len,
+                    "finish_reason": finish_reason,
+                    "resp_trace": resp_trace_disp,
+                }
+            }));
+        }
+
+        if gateway_limit_response {
+            anomalies.push(json!({
+                "reason": "gateway_limit_response",
+                "kind": "gateway_limit_response",
+                "dump_kwargs": {
+                    "diagnostics": diagnostics,
+                    "elapsed_s": round2(stream_elapsed_s),
+                    "chunks": chunk_count,
+                    "content_len": content_len,
+                    "finish_reason": provider_finish_reason,
+                    "model": self.model,
+                }
+            }));
+        }
+
+        if let Some(ref cause) = tool_calls_void {
+            anomalies.push(json!({
+                "reason": "tool_calls_no_payload",
+                "kind": "tool_calls_no_payload",
+                "dump_kwargs": {
+                    "diagnostics": diagnostics,
+                    "cause": cause,
+                    "pre_filter_count": tool_calls_seen,
+                    "elapsed_s": round2(stream_elapsed_s),
+                    "chunks": chunk_count,
+                    "content_len": content_len,
+                    "thinking_len": thinking_len,
+                    "finish_reason": finish_reason,
+                    "mm_mode": self.mm_mode,
+                    "resp_trace": resp_trace_disp,
+                }
+            }));
+        }
+
+        if !aborted && malformed_count > 0 {
+            anomalies.push(json!({
+                "reason": "malformed_stream",
+                "kind": "malformed_stream",
+                "dump_kwargs": {
+                    "malformed_frames": malformed_count,
+                    "chunks": chunk_count,
+                    "diagnostics": diagnostics,
+                    "saw_done": saw_done,
+                    "saw_finish_reason": saw_finish_reason,
+                    "finish_reason": provider_finish_reason,
+                    "model": self.model,
+                }
+            }));
+        }
+
+        let mut usage_patch = Map::new();
+        if gateway_limit_response {
+            usage_patch.insert("_gateway_limit_response".to_owned(), Value::Bool(true));
+        }
+        usage_patch.insert("trace_id".to_owned(), Value::String(self.trace_id.clone()));
+        if !resp_trace.is_empty() && resp_trace != self.trace_id {
+            usage_patch.insert(
+                "resp_trace_id".to_owned(),
+                Value::String(resp_trace.to_owned()),
+            );
+        }
+
+        let terminal_payload = json!({
+            "state": stream_state,
+            "finish_reason": provider_finish_reason,
+            "saw_finish_reason": saw_finish_reason,
+            "saw_done": saw_done,
+            "malformed_frames": malformed_count,
+            "content_chars": content_len,
+            "reasoning_chars": thinking_len,
+            "tool_calls": tool_calls_count,
+        });
+        let terminal_line = format!("terminal: {}", dumps_py_default(&terminal_payload));
+        let dumper_finish_summary = json!({
+            "finish_reason": finish_reason,
+            "content_len": content_len,
+            "thinking_len": thinking_len,
+            "tool_calls": tool_calls_count,
+            "saw_done": saw_done,
+            "saw_finish_reason": saw_finish_reason,
+        });
+
+        obj.insert("anomalies".to_owned(), Value::Array(anomalies));
+        obj.insert("cache_info".to_owned(), Value::String(cache_info));
+        obj.insert("usage_patch".to_owned(), Value::Object(usage_patch));
+        obj.insert("terminal_line".to_owned(), Value::String(terminal_line));
+        obj.insert("dumper_finish_summary".to_owned(), dumper_finish_summary);
+        obj.insert(
+            "model_display".to_owned(),
+            Value::String(model_disp.to_owned()),
+        );
+        base
+    }
+}
+
+/// Apply accumulator step effects directly to a linked `StreamProgressEngine` in Rust.
+/// Returns any newly opened tool-call `StreamWaitStatus` values so Python can fire `on_tool_call_open`.
+pub fn apply_step_effects_to_progress(
+    eff: &Value,
+    progress: &mut StreamProgressEngine,
+    count_event: bool,
+    now: f64,
+) -> (Vec<Value>, bool) {
+    if count_event {
+        progress.mark_sse_event(now);
+    }
+    let mut tool_open_statuses = Vec::new();
+    let mut actionable_fired = false;
+
+    if let Some(entries) = eff.get("malformed").and_then(Value::as_array) {
+        for entry in entries {
+            let count = entry.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let diags: Vec<String> = entry
+                .get("diagnostics")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            progress.mark_malformed(count, &diags);
+        }
+    }
+    if let Some(deltas) = eff.get("thinking_deltas").and_then(Value::as_array) {
+        for d in deltas {
+            if let Some(txt) = d.as_str() {
+                progress.mark_reasoning(Some(txt), now);
+            }
+        }
+    }
+    if let Some(deltas) = eff.get("content_deltas").and_then(Value::as_array) {
+        for d in deltas {
+            if let Some(txt) = d.as_str() {
+                if progress.mark_content(Some(txt), now) {
+                    actionable_fired = true;
+                }
+            }
+        }
+    }
+    if let Some(evs) = eff.get("tool_progress_events").and_then(Value::as_array) {
+        for ev in evs {
+            let recognized = ev
+                .get("recognized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let arg = ev.get("argument_delta").and_then(Value::as_str);
+            let name = ev.get("name").and_then(Value::as_str);
+            let cid = ev.get("call_id").and_then(Value::as_str);
+            let (marked, status) = progress.mark_tool_delta(recognized, arg, name, cid, now);
+            if marked {
+                actionable_fired = true;
+            }
+            if let Some(st) = status {
+                tool_open_statuses.push(st);
+            }
+        }
+    }
+    if eff
+        .get("provider_finish")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        progress.mark_provider_finish();
+    }
+    if eff.get("done").and_then(Value::as_bool).unwrap_or(false) {
+        progress.mark_done(now);
+    }
+    (tool_open_statuses, actionable_fired)
+}
+
+pub const SUBSCRIPTION_404_MAX_RETRIES: i64 = 2;
+
+pub fn sse_native_orchestration_fallback(
+    status_code: i64,
+    error_text: &str,
+    programmatic_backend: &str,
+    multi_agent_backend: &str,
+    has_programmatic_eligible_tools: bool,
+    has_spawn_agents: bool,
+) -> Value {
+    if !matches!(status_code, 400 | 404 | 422) {
+        return json!({
+            "activated": false,
+            "force_local_programmatic": false,
+            "force_local_multi_agent": false,
+            "changed": [],
+            "warning": Value::Null,
+        });
+    }
+    let lower = error_text.to_lowercase();
+    let mut changed: Vec<&'static str> = Vec::new();
+    let mut force_ptc = false;
+    let mut force_ma = false;
+
+    const PTC_SIGNALS: &[&str] = &[
+        "programmatic_tool_calling",
+        "programmatic tool calling",
+        "allowed_callers",
+    ];
+    if programmatic_backend == "native_openai"
+        && PTC_SIGNALS.iter().any(|s| lower.contains(s))
+        && has_programmatic_eligible_tools
+    {
+        force_ptc = true;
+        changed.push("PTC");
+    }
+
+    const MULTI_AGENT_SIGNALS: &[&str] = &[
+        "multi_agent",
+        "multi-agent",
+        "max_concurrent_subagents",
+        "responses_multi_agent",
+    ];
+    if multi_agent_backend == "native_openai"
+        && MULTI_AGENT_SIGNALS.iter().any(|s| lower.contains(s))
+        && has_spawn_agents
+    {
+        force_ma = true;
+        changed.push("Multi-agent");
+    }
+
+    if changed.is_empty() {
+        return json!({
+            "activated": false,
+            "force_local_programmatic": false,
+            "force_local_multi_agent": false,
+            "changed": [],
+            "warning": Value::Null,
+        });
+    }
+    let warning = format!(
+        "Native {} rejected by provider (HTTP {status_code}); retrying with local orchestration",
+        changed.join(" + ")
+    );
+    json!({
+        "activated": true,
+        "force_local_programmatic": force_ptc,
+        "force_local_multi_agent": force_ma,
+        "changed": changed,
+        "warning": warning,
+    })
+}
+
+pub fn sse_subscription_404_retry(status_code: i64, oauth: &str, absorbed: i64) -> Value {
+    if status_code != 404 || oauth.is_empty() || absorbed >= SUBSCRIPTION_404_MAX_RETRIES {
+        return json!({
+            "retry": false,
+            "next_absorbed": absorbed,
+            "warning": Value::Null,
+        });
+    }
+    let next = absorbed + 1;
+    json!({
+        "retry": true,
+        "next_absorbed": next,
+        "warning": format!(
+            "Subscription upstream returned a transient 404 (absorb {next}/{SUBSCRIPTION_404_MAX_RETRIES}); retrying the same route"
+        ),
+    })
+}
+
+fn scan_cache_probe_ttls(container: &Value, loc: &str, out: &mut Vec<Value>) {
+    let Some(obj) = container.as_object() else {
+        return;
+    };
+    if let Some(cc) = obj.get("cache_control").and_then(Value::as_object) {
+        let ttl = cc
+            .get("ttl")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        out.push(json!({"loc": loc, "ttl": ttl}));
+    }
+    if let Some(content) = obj.get("content").and_then(Value::as_array) {
+        for (j, blk) in content.iter().enumerate() {
+            scan_cache_probe_ttls(blk, &format!("{loc}.content[{j}]"), out);
+        }
+    }
+}
+
+pub fn sse_cache_probe_stable_ttls(body: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(obj) = body.as_object() else {
+        return out;
+    };
+    if let Some(sysblk) = obj.get("system").and_then(Value::as_array) {
+        for (i, blk) in sysblk.iter().enumerate() {
+            scan_cache_probe_ttls(blk, &format!("system[{i}]"), &mut out);
+        }
+    }
+    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+        for (i, t) in tools.iter().enumerate() {
+            scan_cache_probe_ttls(t, &format!("tools[{i}]"), &mut out);
+        }
+    }
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        for (i, m) in msgs.iter().enumerate() {
+            scan_cache_probe_ttls(m, &format!("messages[{i}]"), &mut out);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sse_cache_probe_snapshot(
+    body: &Value,
+    round: i64,
+    ts: f64,
+    conv_id: &str,
+    task_id: &str,
+    url: &str,
+    base_url: &str,
+    api_key: &str,
+    hdrs: Option<&Map<String, Value>>,
+    trace_id: &str,
+    attempt: i64,
+    api_protocol: &str,
+    sticky: Option<&Value>,
+) -> Value {
+    let key_hash = if !api_key.is_empty() {
+        let salted = format!("tofu-cache-probe:{api_key}");
+        let hex_str = hex::encode(Sha256::digest(salted.as_bytes()));
+        hex_str[..12].to_owned()
+    } else {
+        String::new()
+    };
+    let anthropic_beta = hdrs
+        .and_then(|h| h.get("anthropic-beta"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let routing = json!({
+        "url": url,
+        "base_url": base_url,
+        "key_hash": key_hash,
+        "anthropic_beta": anthropic_beta,
+        "trace_id": trace_id,
+        "attempt": attempt,
+        "api_protocol": api_protocol,
+        "sticky": sticky.cloned().unwrap_or_else(|| json!({})),
+    });
+    let stable_ttls = sse_cache_probe_stable_ttls(body);
+    let obj = body.as_object();
+    let messages = obj
+        .and_then(|m| {
+            m.get("messages")
+                .filter(|v| is_truthy(v))
+                .or_else(|| m.get("input").filter(|v| is_truthy(v)))
+        })
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let snapshot = json!({
+        "round": round,
+        "ts": ts,
+        "conv_id": conv_id,
+        "task_id": task_id,
+        "model": obj.and_then(|m| m.get("model")).cloned().unwrap_or_else(|| Value::String(String::new())),
+        "routing": routing,
+        "stable_ttls": stable_ttls,
+        "system": obj.and_then(|m| m.get("system")).cloned().unwrap_or(Value::Null),
+        "tools": obj.and_then(|m| m.get("tools")).cloned().unwrap_or(Value::Null),
+        "messages": messages,
+        "prompt_cache_key": obj.and_then(|m| m.get("prompt_cache_key")).cloned().unwrap_or(Value::Null),
+        "context_management": obj.and_then(|m| m.get("context_management")).cloned().unwrap_or(Value::Null),
+    });
+    json!({
+        "routing": routing,
+        "snapshot": snapshot,
+    })
+}
+
+pub fn sse_prepare_transport_plan(params: &Value) -> Value {
+    let api_protocol = params
+        .get("api_protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("openai");
+    let oauth = params.get("oauth").and_then(Value::as_str).unwrap_or("");
+    let feature_profile = params
+        .get("responses_feature_profile")
+        .and_then(Value::as_str)
+        .unwrap_or("compatible")
+        .trim()
+        .to_ascii_lowercase();
+    let transport_requested = params
+        .get("responses_transport_requested")
+        .and_then(Value::as_str)
+        .unwrap_or("sse")
+        .trim()
+        .to_ascii_lowercase();
+    let transport_owned = params
+        .get("responses_transport_owned")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state_key = params
+        .get("responses_state_key")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let declared_websocket = params.get("declared_websocket").and_then(Value::as_bool);
+    let is_official_gpt56 = params
+        .get("is_official_gpt56")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_codex_binding = params
+        .get("has_codex_account_binding")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let zstd_available = params
+        .get("zstd_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_claude_model = params
+        .get("is_claude_model")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let use_extended_ttl = params
+        .get("use_extended_ttl")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let credential_binding_error =
+        has_codex_binding && (oauth != "codex" || api_protocol != "responses");
+
+    let mut responses_profile = "";
+    let mut responses_transport = "sse";
+    if api_protocol == "responses" {
+        responses_profile = if oauth == "codex" { "codex" } else { "default" };
+        let supports_ws = match declared_websocket {
+            Some(v) => v,
+            None => feature_profile == "openai" && is_official_gpt56,
+        };
+        if (responses_profile == "default"
+            && supports_ws
+            && transport_requested == "websocket"
+            && !state_key.is_empty())
+            || (responses_profile == "codex" && transport_owned && !state_key.is_empty())
+        {
+            responses_transport = "websocket";
+        }
+    }
+
+    let content_encoding = if oauth == "codex" && api_protocol == "responses" && zstd_available {
+        "zstd"
+    } else {
+        ""
+    };
+
+    let mut extra_headers = params
+        .get("extra_headers")
+        .and_then(Value::as_object)
+        .cloned();
+    if is_claude_model && use_extended_ttl {
+        let mut hdrs = extra_headers.unwrap_or_default();
+        let existing_beta = hdrs
+            .get("anthropic-beta")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let ttl_beta = "extended-cache-ttl-2025-04-11";
+        if !existing_beta.contains(ttl_beta) {
+            let next = if existing_beta.is_empty() {
+                ttl_beta.to_owned()
+            } else {
+                format!("{existing_beta},{ttl_beta}")
+            };
+            hdrs.insert("anthropic-beta".to_owned(), Value::String(next));
+        }
+        extra_headers = Some(hdrs);
+    }
+
+    let body = params.get("body").and_then(Value::as_object);
+    let mut limit_key = "max_tokens";
+    let mut output_limit: i64 = 0;
+    let mut minimum_output: i64 = 1;
+    let mut allowed_custom_names: Vec<String> = Vec::new();
+    if let Some(b) = body {
+        for key in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
+            if b.contains_key(key) {
+                limit_key = key;
+                break;
+            }
+        }
+        if let Some(val) = b.get(limit_key) {
+            if !val.is_boolean() {
+                if let Some(n) = val.as_i64() {
+                    if n > 0 {
+                        output_limit = n;
+                    }
+                }
+            }
+        }
+        if let Some(thinking) = b.get("thinking").and_then(Value::as_object) {
+            if let Some(bt) = thinking.get("budget_tokens") {
+                if !bt.is_boolean() {
+                    if let Some(n) = bt.as_i64() {
+                        if n > 0 {
+                            minimum_output = n + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tools) = b.get("tools").and_then(Value::as_array) {
+            let mut seen = HashSet::new();
+            for tool in tools {
+                if let Some(tobj) = tool.as_object() {
+                    if tobj.get("type").and_then(Value::as_str) == Some("custom") {
+                        if let Some(name) = tobj.get("name").and_then(Value::as_str) {
+                            if seen.insert(name.to_owned()) {
+                                allowed_custom_names.push(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "credential_binding_error": credential_binding_error,
+        "responses_profile": responses_profile,
+        "responses_transport": responses_transport,
+        "content_encoding": content_encoding,
+        "extra_headers": extra_headers.map(Value::Object).unwrap_or(Value::Null),
+        "limit_key": limit_key,
+        "output_limit": output_limit,
+        "minimum_output": minimum_output,
+        "allowed_custom_names": allowed_custom_names,
+        "network_scope": if oauth.is_empty() { Value::Null } else { Value::String("subscription".to_owned()) },
+    })
 }
 
 fn is_truthy(v: &Value) -> bool {

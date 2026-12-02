@@ -22,29 +22,23 @@ THINKING_FORMATS = frozenset({
 _TRUNCATION_WINDOW_S = 600.0
 _TRUNCATION_WINDOW_MIN = 3
 
+__all__ = ['Slot', 'THINKING_FORMATS']
+
 
 def key_stats_namespace(routing_owner_user_id: int, provider_id: str) -> str:
-    """Key-stats namespace of a slot's credential: owner+Provider when routed."""
     return str(_bridge.call('slot_key_stats_namespace', {
         'routing_owner_user_id': int(routing_owner_user_id or 0),
         'provider_id': str(provider_id or ''),
     }))
 
 
-def _is_valid_thinking_format(value: str) -> bool:
+def _plugin_thinking_formats(value: str) -> list[str]:
     try:
         from lib.llm_dispatch.provider_registry import is_valid_thinking_format
-        return is_valid_thinking_format(value)
+        return [value] if is_valid_thinking_format(value) else []
     except Exception as e:
-        logger.debug('[Slot] provider_registry unavailable, using built-in '
-                     'THINKING_FORMATS only: %s', e)
-        return value in THINKING_FORMATS
-
-
-__all__ = [
-    'Slot',
-    'THINKING_FORMATS',
-]
+        logger.debug('[Slot] provider_registry unavailable: %s', e)
+        return []
 
 
 @dataclass
@@ -56,25 +50,24 @@ class Slot:
     capabilities: set
 
     def __post_init__(self):
-        if self.protocol == 'openai_responses':
-            self.protocol = 'responses'
         self.capabilities = set(self.capabilities)
-        if not self.logical_model:
-            self.logical_model = self.model
         self.adapter = dict(self.adapter or {})
-        if (isinstance(self.context_window, bool)
-                or not isinstance(self.context_window, int)
-                or self.context_window < 0):
-            raise ValueError('context_window must be a nonnegative integer')
+        norm = _bridge.call('slot_normalize_init', {
+            'protocol': str(self.protocol or ''),
+            'model': str(self.model or ''),
+            'logical_model': str(self.logical_model or ''),
+            'context_window': self.context_window,
+            'thinking_format': str(self.thinking_format or ''),
+            'plugin_thinking_formats': _plugin_thinking_formats(str(self.thinking_format or '')),
+            'rpm_limit': float(self.rpm_limit),
+            'rpm_limit_max': float(self.rpm_limit_max),
+        })
+        self.protocol = str(norm['protocol'])
+        self.logical_model = str(norm['logical_model'])
+        self.context_window = int(norm['context_window'])
+        self.rpm_limit_max = float(norm['rpm_limit_max'])
         from lib.model_routing.inference import validate_inference_profile
         self.inference_profile = validate_inference_profile(self.inference_profile)
-        if not _is_valid_thinking_format(self.thinking_format):
-            raise ValueError(
-                'thinking_format=%r is not one of %s (nor a registered '
-                'tofu.providers plugin dialect)' % (
-                    self.thinking_format, sorted(THINKING_FORMATS)))
-        if self.rpm_limit_max <= 0:
-            self.rpm_limit_max = self.rpm_limit
 
     logical_model: str = ''
     base_url: str = ''
@@ -126,35 +119,42 @@ class Slot:
         default_factory=collections.deque, repr=False, compare=False)
 
     inflight: int = 0
-
     is_available: bool = True
     cooldown_until: float = 0.0
     cooldown_reason: str = ''
     provider_retry_at: float = 0.0
-
     cost_per_1k_tokens: float = 0.01
-
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def _metrics(self) -> dict:
+        with self._lock:
+            snap = _bridge.call('slot_metrics_snapshot', {
+                'now': float(time.time()),
+                'rpm_window': [float(t) for t in self.rpm_window],
+                'window_5h': [float(t) for t in self._5h_window],
+                'rpm_limit': float(self.rpm_limit),
+                'total_requests': int(self.total_requests),
+                'total_errors': int(self.total_errors),
+            })
+            self.rpm_window = [float(t) for t in snap['rpm_window']]
+            self._5h_window = [float(t) for t in snap['window_5h']]
+            return snap
 
     @property
     def current_rpm_usage(self) -> float:
-        cutoff = time.time() - 60
-        with self._lock:
-            self.rpm_window = [t for t in self.rpm_window if t > cutoff]
-            return len(self.rpm_window)
+        return float(self._metrics()['current_rpm_usage'])
 
     @property
     def rpm_headroom(self) -> float:
-        usage = self.current_rpm_usage
-        if self.rpm_limit <= 0:
-            return 0.0
-        return max(0.0, 1.0 - usage / self.rpm_limit)
+        return float(self._metrics()['rpm_headroom'])
 
     @property
     def success_rate(self) -> float:
-        if self.total_requests < 3:
-            return 0.95
-        return max(0.0, 1.0 - self.total_errors / self.total_requests)
+        return float(self._metrics()['success_rate'])
+
+    @property
+    def requests_5h(self) -> int:
+        return int(self._metrics()['requests_5h'])
 
     def subscription_attribution(self) -> dict:
         if not self.oauth:
@@ -187,13 +187,6 @@ class Slot:
     def cache_profile(self) -> str:
         return self.oauth or ''
 
-    @property
-    def requests_5h(self) -> int:
-        cutoff = time.time() - 5 * 3600
-        with self._lock:
-            self._5h_window = [t for t in self._5h_window if t > cutoff]
-            return len(self._5h_window)
-
     def record_request(self):
         now = time.time()
         with self._lock:
@@ -220,7 +213,6 @@ class Slot:
             return changed
 
     def record_success(self, latency_ms, ttft_ms=None, output_tokens: int = 0):
-        now = time.time()
         with self._lock:
             res = _bridge.call('slot_record_success', {
                 'inflight': int(self.inflight),
@@ -233,7 +225,7 @@ class Slot:
                 'latency_ms': float(latency_ms or 0.0),
                 'ttft_ms': float(ttft_ms) if ttft_ms is not None else None,
                 'output_tokens': int(output_tokens or 0),
-                'now': float(now),
+                'now': float(time.time()),
             })
             self.inflight = int(res['inflight'])
             self.consecutive_errors = int(res['consecutive_errors'])
@@ -242,7 +234,6 @@ class Slot:
             self.latency_ema = float(res['latency_ema'])
             self.ttft_ema = float(res['ttft_ema'])
             self.throughput_ema = float(res['throughput_ema'])
-
         try:
             from lib.key_stats import record_outcome
             record_outcome(self.key_stats_provider_id(), self.key_stats_key_name(), success=True)
@@ -250,7 +241,6 @@ class Slot:
             logger.debug('[Slot] key_stats record_outcome(success) failed: %s', e)
 
     def record_truncation(self, error: str = '', *, release_reservation: bool = False):
-        now = time.time()
         with self._lock:
             res = _bridge.call('slot_record_truncation', {
                 'inflight': int(self.inflight),
@@ -261,7 +251,7 @@ class Slot:
                 'cooldown_reason': str(self.cooldown_reason or ''),
                 'error': str(error or ''),
                 'release_reservation': bool(release_reservation),
-                'now': float(now),
+                'now': float(time.time()),
             })
             self.inflight = int(res['inflight'])
             self.consecutive_errors = int(res['consecutive_errors'])
@@ -274,12 +264,11 @@ class Slot:
             self.cooldown_until = float(res['cooldown_until'])
             self.cooldown_reason = str(res['cooldown_reason'])
             if res.get('cooled_s') is not None:
-                logger.warning('  ⚠️ Slot %s:%s cooled down %ds '
-                               'after %d truncations/empty outputs '
+                logger.warning('  ⚠️ Slot %s:%s cooled down %ds after %d truncations/empty outputs '
                                '(consecutive=%d, %dmin-window=%d)',
-                               self.key_name, self.model, int(res['cooled_s']),
-                               int(res['strikes']), self.consecutive_errors,
-                               int(_TRUNCATION_WINDOW_S // 60), int(res['window_hits']))
+                               self.key_name, self.model, int(res['cooled_s']), int(res['strikes']),
+                               self.consecutive_errors, int(_TRUNCATION_WINDOW_S // 60),
+                               int(res['window_hits']))
 
     def record_error(self, is_rate_limit=False, error: str | Exception = '',
                      is_quota_exhausted: bool = False, is_gateway: bool = False,
@@ -291,7 +280,6 @@ class Slot:
         safe_cd = (float(cooldown_s)
                    if (cooldown_s is not None and math.isfinite(float(cooldown_s)) and float(cooldown_s) > 0)
                    else None)
-        now = time.time()
         with self._lock:
             res = _bridge.call('slot_record_error', {
                 'inflight': int(self.inflight),
@@ -312,21 +300,16 @@ class Slot:
                 'cooldown_s': safe_cd,
                 'has_quota_recovery': quota_recovery is not None,
                 'error_message': error_message,
-                'now': float(now),
+                'now': float(time.time()),
             })
-            self.inflight = int(res['inflight'])
-            self.consecutive_errors = int(res['consecutive_errors'])
-            self.total_requests = int(res['total_requests'])
-            self.total_errors = int(res['total_errors'])
-            self.contention_errors = int(res['contention_errors'])
-            self.gateway_errors = int(res['gateway_errors'])
-            self.last_error_time = float(res['last_error_time'])
+            for attr in ('inflight', 'consecutive_errors', 'total_requests', 'total_errors',
+                         'contention_errors', 'gateway_errors'):
+                setattr(self, attr, int(res[attr]))
+            for attr in ('last_error_time', 'rpm_limit', 'cooldown_until', 'provider_retry_at'):
+                setattr(self, attr, float(res[attr]))
             if res.get('last_error_msg') is not None:
                 self.last_error_msg = str(res['last_error_msg'])
-            self.rpm_limit = float(res['rpm_limit'])
-            self.cooldown_until = float(res['cooldown_until'])
             self.cooldown_reason = str(res['cooldown_reason'])
-            self.provider_retry_at = float(res['provider_retry_at'])
             log_kind = res.get('log_kind') or ''
             if log_kind == 'subscription_quota_reset':
                 logger.warning('  ⏳ Slot %s:%s cooled down %.0fs (subscription quota reset)',
@@ -335,53 +318,31 @@ class Slot:
                 logger.warning('  ⚠️ Slot %s:%s cooled down %ds after %d consecutive errors',
                                self.key_name, self.model, int(res['log_cooldown_s']),
                                self.consecutive_errors)
+        self._report_key_stats_error(res.get('key_stats_action') or 'none', error, error_message,
+                                     is_account_quota, quota_recovery)
 
-        action = res.get('key_stats_action') or 'none'
-        if action == 'mark_key_exhausted':
-            try:
-                from lib.key_stats import mark_key_exhausted
-                mark_key_exhausted(
-                    self.key_stats_provider_id(),
-                    self.key_stats_key_name(),
-                    reason=error_message or 'quota exhausted (HTTP 402/429)',
+    def _report_key_stats_error(self, action, error, error_message, is_account_quota, quota_recovery):
+        if action == 'none':
+            return
+        try:
+            from lib import key_stats
+            pid, kn = self.key_stats_provider_id(), self.key_stats_key_name()
+            if action == 'mark_key_exhausted':
+                key_stats.mark_key_exhausted(
+                    pid, kn, reason=error_message or 'quota exhausted (HTTP 402/429)',
                     model='' if is_account_quota else self.model,
-                    **({'recovery': quota_recovery} if quota_recovery else {}),
-                )
-            except Exception as e:
-                logger.debug('[Slot] key_stats mark_key_exhausted failed: %s', e)
-        elif action == 'record_gateway_error':
-            try:
-                from lib.key_stats import record_gateway_error
-                record_gateway_error(
-                    self.key_stats_provider_id(),
-                    self.key_stats_key_name(),
-                    reason=error_message or 'gateway 5xx',
-                )
-            except Exception as e:
-                logger.debug('[Slot] key_stats record_gateway_error failed: %s', e)
-        elif action == 'record_rate_limit':
-            try:
-                from lib.key_stats import record_rate_limit
-                record_rate_limit(
-                    self.key_stats_provider_id(),
-                    self.key_stats_key_name(),
-                    reason=error_message or 'HTTP 429',
-                )
-            except Exception as e:
-                logger.debug('[Slot] key_stats record_rate_limit failed: %s', e)
-        elif action == 'record_outcome_failure':
-            try:
-                from lib.key_stats import record_outcome
+                    **({'recovery': quota_recovery} if quota_recovery else {}))
+            elif action == 'record_gateway_error':
+                key_stats.record_gateway_error(pid, kn, reason=error_message or 'gateway 5xx')
+            elif action == 'record_rate_limit':
+                key_stats.record_rate_limit(pid, kn, reason=error_message or 'HTTP 429')
+            elif action == 'record_outcome_failure':
                 from lib.llm.llm_errors import PermissionError_
-                record_outcome(
-                    self.key_stats_provider_id(),
-                    self.key_stats_key_name(),
-                    success=False, error=error_message,
-                    credential_failure=(isinstance(error, PermissionError_)
-                                        and error.is_credential_error),
-                )
-            except Exception as e:
-                logger.debug('[Slot] key_stats record_outcome(failure) failed: %s', e)
+                key_stats.record_outcome(
+                    pid, kn, success=False, error=error_message,
+                    credential_failure=(isinstance(error, PermissionError_) and error.is_credential_error))
+        except Exception as e:
+            logger.debug('[Slot] key_stats %s failed: %s', action, e)
 
     def score(self) -> float:
         now = time.time()
@@ -407,7 +368,5 @@ class Slot:
     def __repr__(self):
         return (f'Slot({self.key_name}:{self.model} '
                 f'rpm={self.current_rpm_usage:.0f}/{self.rpm_limit:.0f} '
-                f'lat={self.latency_ema:.0f}ms '
-                f'inflight={self.inflight} '
-                f'err={self.consecutive_errors} '
-                f'score={self.score():.0f})')
+                f'lat={self.latency_ema:.0f}ms inflight={self.inflight} '
+                f'err={self.consecutive_errors} score={self.score():.0f})')

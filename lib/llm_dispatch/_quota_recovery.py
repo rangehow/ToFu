@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 import math
 import threading
 import time
@@ -16,34 +16,33 @@ from lib.log import get_logger
 logger = get_logger('lib.llm_dispatch.api')
 
 
-def _next_delay(step: int) -> float:
-    return float(_bridge.call('outage_backoff_delay', {'count': int(step)}))
+def _slot_identity(slot) -> dict:
+    return {
+        'owner_user_id': int(slot.routing_owner_user_id or 0),
+        'tenant_id': str(slot.routing_tenant_id or ''),
+        'key_stats_provider_id': str(slot.key_stats_provider_id() or ''),
+        'key_stats_key_name': str(slot.key_stats_key_name() or ''),
+        'oauth': str(slot.oauth or ''),
+        'bound_account_id': str(_bound_account_id(slot) or '') if slot.oauth else '',
+        'model': str(slot.model or ''),
+    }
 
 
-def _identities(slot):
-    owner = slot.routing_owner_user_id
-    tenant = slot.routing_tenant_id
-    credential = (owner, tenant, slot.key_stats_provider_id(), slot.key_stats_key_name())
+def _flight_identity(slot) -> tuple:
+    owner, tenant = slot.routing_owner_user_id, slot.routing_tenant_id
     if slot.oauth:
-        credential = (owner, tenant, 'subscription', slot.oauth, _bound_account_id(slot))
-    return credential + ('key',), credential + ('model', slot.model), credential + ('plan',)
+        return (owner, tenant, 'subscription', slot.oauth, _bound_account_id(slot), 'key')
+    return (owner, tenant, slot.key_stats_provider_id(), slot.key_stats_key_name(), 'key')
 
 
-@dataclass
-class _Hold:
-    retry_at: float
-    step: int
-    provider_named: bool
-    action: str
-    reason: str
-    changed: AbortSignal = field(default_factory=AbortSignal)
-    probing: bool = False
-    receipt: object = None
-    committing: bool = False
-
-    def publish_change(self):
-        changed, self.changed = self.changed, AbortSignal()
-        changed.set()
+def _encode_stops(stops) -> list[dict]:
+    return [{
+        'model': str(s.model or ''),
+        'receipt': s.receipt,
+        'retry_at': float(s.retry_at) if s.retry_at is not None else None,
+        'step': int(s.step or 0),
+        'provider_named': bool(s.provider_named),
+    } for s in stops]
 
 
 @dataclass(frozen=True)
@@ -70,7 +69,7 @@ class QuotaWait:
 
 @dataclass(frozen=True)
 class _Probe:
-    holds: tuple
+    holds: tuple[int, ...]
     provider: str
     credential: str
     stops: tuple
@@ -137,122 +136,113 @@ class QuotaRecovery:
 
     def __init__(self):
         self._lock = threading.RLock()
-        self._holds = {}
+        self._handle: int = int(_bridge.call('quota_recovery_create', {})['handle'])
+        self._gen: int = _bridge.daemon_generation()
+        self._signals: dict[int, AbortSignal] = {}
+        self._has_holds: bool = False
 
-    def _matching(self, slot):
-        return tuple((key, self._holds[key]) for key in _identities(slot) if key in self._holds)
+    def __del__(self):
+        handle = getattr(self, '_handle', None)
+        gen = getattr(self, '_gen', None)
+        if handle is not None and gen is not None:
+            _bridge.queue_drop('quota_recovery_drop', handle, gen)
 
-    def blocks(self, slot):
-        if not self._holds:
+    def _signal(self, signal_id: int) -> AbortSignal:
+        sig = self._signals.get(signal_id)
+        if sig is None:
+            sig = AbortSignal()
+            self._signals[signal_id] = sig
+        return sig
+
+    def _publish(self, signal_ids) -> None:
+        for sid in signal_ids or ():
+            sig = self._signals.pop(int(sid), None)
+            if sig is not None:
+                sig.set()
+
+    def blocks(self, slot) -> bool:
+        if not self._has_holds:
             return False
         with self._lock:
-            return bool(self._matching(slot))
+            return bool(_bridge.call('quota_recovery_blocks', {
+                'handle': self._handle, 'slot': _slot_identity(slot),
+            }))
 
-    def still_owns(self, probe, slot):
+    def still_owns(self, probe, slot) -> bool:
         with self._lock:
-            matches = self._matching(slot)
-            return len(matches) == len(probe.holds) and all(
-                left[0] == right[0] and left[1] is right[1]
-                for left, right in zip(matches, probe.holds))
+            return bool(_bridge.call('quota_recovery_still_owns', {
+                'handle': self._handle,
+                'slot': _slot_identity(slot),
+                'hold_ids': list(probe.holds),
+            }))
 
     def reject(self, slot, *, billing, account_wide, subscription, seconds):
         from lib.network_routes import HEALTH_CACHE_TTL_S
 
-        keys = _identities(slot)
-        key = keys[0 if account_wide else 2 if subscription else 1]
         now = time.time()
         safe_seconds = float(seconds) if math.isfinite(seconds) else 0.0
         with self._lock:
-            for old_key, old in list(self._holds.items()):
-                if not old.probing and old.retry_at + HEALTH_CACHE_TTL_S < now:
-                    self._holds.pop(old_key)
-                    old.publish_change()
-            previous = self._holds.get(key)
-            plan = _bridge.call('policy_quota_recovery_reject', {
-                'now': float(now),
-                'seconds': safe_seconds,
+            res = _bridge.call('quota_recovery_reject', {
+                'handle': self._handle,
+                'slot': _slot_identity(slot),
                 'billing': bool(billing),
+                'account_wide': bool(account_wide),
                 'subscription': bool(subscription),
-                'previous_retry_at': previous.retry_at if previous is not None else None,
-                'previous_step': previous.step if previous is not None else None,
-                'previous_provider_named': bool(previous.provider_named) if previous is not None else False,
+                'seconds': safe_seconds,
+                'now': float(now),
+                'health_cache_ttl_s': float(HEALTH_CACHE_TTL_S),
+                'receipt': uuid4().hex if billing else None,
             })
-            retry_at = float(plan['retry_at'])
-            step = int(plan['step'])
-            provider_named = bool(plan['provider_named'])
-            receipt = uuid4().hex if billing else None
-            hold = _Hold(retry_at, step, provider_named,
-                         str(plan['action']), str(plan['reason']),
-                         receipt=receipt, committing=bool(billing))
-            self._holds[key] = hold
-            if previous is not None:
-                previous.publish_change()
-        if billing:
-            return {'receipt': receipt, 'retry_at': retry_at,
-                    'provider_named': provider_named, 'step': step}
-        return None
+            self._has_holds = True
+            self._publish(res.get('published_signal_ids'))
+            return res.get('evidence') if billing else None
 
-    def recorded(self, slot, evidence):
+    def recorded(self, slot, evidence) -> None:
         with self._lock:
-            for key in _identities(slot):
-                hold = self._holds.get(key)
-                if hold is not None and hold.receipt == evidence['receipt']:
-                    hold.committing = False
-                    hold.publish_change()
-
-    def _candidate(self, request, slot):
-        if not request.permits(slot):
-            return None
-        from lib.key_stats.quota_recovery import recovery_admission
-        provider, credential = slot.key_stats_provider_id(), slot.key_stats_key_name()
-        allowed, stops = recovery_admission(provider, credential, slot.model)
-        if not allowed:
-            return None
-        key_scope, model_scope, _ = _identities(slot)
-        by_key = {model_scope if stop.model else key_scope: stop for stop in stops}
-        for key in (key_scope, model_scope):
-            self._reconcile_stop(key, by_key.get(key))
-        matching = self._matching(slot)
-        return (matching, provider, credential, stops) if matching else None
-
-    def _reconcile_stop(self, key, stop):
-        previous = self._holds.get(key)
-        if previous is not None and previous.committing:
-            return
-        if stop is None:
-            if previous is not None and previous.receipt is not None:
-                self._holds.pop(key)
-                previous.publish_change()
-            return
-        if previous is not None and previous.receipt == stop.receipt:
-            if stop.provider_named and stop.retry_at > previous.retry_at:
-                previous.retry_at, previous.provider_named = stop.retry_at, True
-                previous.publish_change()
-            return
-        self._holds[key] = _Hold(stop.retry_at or time.time() + _next_delay(0),
-                                 stop.step, stop.provider_named, 'recharge', 'quota',
-                                 receipt=stop.receipt)
-        if previous is not None:
-            previous.publish_change()
+            res = _bridge.call('quota_recovery_recorded', {
+                'handle': self._handle,
+                'slot': _slot_identity(slot),
+                'receipt': str(evidence['receipt']),
+            })
+            self._publish(res.get('published_signal_ids'))
 
     def reserve(self, request, slots):
+        from lib.key_stats.quota_recovery import recovery_admission
+
         with self._lock:
             now = time.time()
             for slot in slots:
-                candidate = self._candidate(request, slot)
-                if candidate is None:
+                if not request.permits(slot):
                     continue
-                matching, provider, credential, stops = candidate
-                if slot.cooldown_until > now or any(
-                        hold.retry_at > now or hold.probing or hold.committing
-                        for _, hold in matching):
+                provider, credential = slot.key_stats_provider_id(), slot.key_stats_key_name()
+                allowed, stops = recovery_admission(provider, credential, slot.model)
+                if not allowed:
                     continue
-                flight = self._claim_flight(_identities(slot)[0], slot, provider, credential, stops)
+                if stops:
+                    self._has_holds = True
+                slot_id = _slot_identity(slot)
+                chk = _bridge.call('quota_recovery_check_reserve', {
+                    'handle': self._handle,
+                    'slot': slot_id,
+                    'stops': _encode_stops(stops),
+                    'now': float(now),
+                    'cooldown_until': float(slot.cooldown_until),
+                })
+                self._publish(chk.get('published_signal_ids'))
+                if not chk.get('eligible'):
+                    continue
+                flight = self._claim_flight(_flight_identity(slot), slot, provider, credential, stops)
                 if flight is None:
                     continue
-                for _, hold in matching:
-                    hold.probing = True
-                request.probe = _Probe(matching, provider, credential, stops, flight)
+                com = _bridge.call('quota_recovery_commit_probe', {
+                    'handle': self._handle,
+                    'slot': slot_id,
+                    'hold_ids': chk['hold_ids'],
+                })
+                if not com.get('committed'):
+                    self._close_flight(flight)
+                    continue
+                request.probe = _Probe(tuple(com['hold_ids']), provider, credential, stops, flight)
                 try:
                     slot.record_request()
                 except BaseException:
@@ -288,51 +278,45 @@ class QuotaRecovery:
             logger.warning('[Dispatch] quota recovery flight cleanup: %s', type(error).__name__)
 
     def waiting(self, request, slots):
+        from lib.key_stats.quota_recovery import recovery_admission
+
         with self._lock:
             now = time.time()
-            openings = set()
-            slot_views = []
-            changed_by_idx = {}
+            candidates = []
             for idx, slot in enumerate(slots):
-                candidate = self._candidate(request, slot)
-                if candidate is None:
+                if not request.permits(slot):
                     continue
-                matching, _, _, _ = candidate
-                holds_only = [hold for _, hold in matching]
-                openings.update(hold.changed for hold in holds_only)
-                top_hold = max(holds_only, key=lambda item: (item.retry_at, item.provider_named))
-                changed_by_idx[idx] = top_hold.changed
-                slot_views.append({
+                provider, credential = slot.key_stats_provider_id(), slot.key_stats_key_name()
+                allowed, stops = recovery_admission(provider, credential, slot.model)
+                if not allowed:
+                    continue
+                if stops:
+                    self._has_holds = True
+                candidates.append({
                     'index': idx,
+                    'slot': _slot_identity(slot),
+                    'stops': _encode_stops(stops),
                     'model': str(slot.model),
                     'provider': str(slot.routing_provider_id or slot.provider_id),
                     'cooldown_until': float(slot.cooldown_until),
-                    'holds': [{
-                        'retry_at': float(h.retry_at),
-                        'step': int(h.step),
-                        'provider_named': bool(h.provider_named),
-                        'action': str(h.action),
-                        'reason': str(h.reason),
-                    } for h in holds_only],
                 })
-            if not slot_views:
+            if not candidates:
                 return None
-            res = _bridge.call('policy_quota_recovery_waiting', {
-                'slots': slot_views,
-                'now': float(now),
+            res = _bridge.call('quota_recovery_waiting', {
+                'handle': self._handle, 'candidates': candidates, 'now': float(now),
             })
-            if not res:
+            self._publish(res.get('published_signal_ids'))
+            w = res.get('wait')
+            if not w:
                 return None
-            changed = changed_by_idx[int(res['slot_index'])]
-            decision = QuotaWait(
-                float(res['seconds']), bool(res['provider_named']),
-                str(res['model']), str(res['provider']),
-                str(res['action']), str(res['reason']), changed,
-                reset_at=float(res['reset_at']) if res.get('reset_at') is not None else None,
+            return QuotaWait(
+                float(w['seconds']), bool(w['provider_named']),
+                str(w['model']), str(w['provider']),
+                str(w['action']), str(w['reason']),
+                self._signal(int(w['changed_signal_id'])),
+                reset_at=float(w['reset_at']) if w.get('reset_at') is not None else None,
+                other_openings=tuple(self._signal(int(s)) for s in (w.get('other_signal_ids') or ())),
             )
-            if len(openings) > 1:
-                return replace(decision, other_openings=tuple(openings - {decision.changed}))
-            return decision
 
     def settle(self, probe, *, served):
         try:
@@ -345,12 +329,10 @@ class QuotaRecovery:
         finally:
             self._close_flight(probe.flight)
             with self._lock:
-                for key, hold in probe.holds:
-                    if self._holds.get(key) is hold:
-                        if served:
-                            self._holds.pop(key)
-                        else:
-                            hold.retry_at = time.time() + _next_delay(hold.step)
-                            hold.provider_named = False
-                    hold.probing = False
-                    hold.publish_change()
+                res = _bridge.call('quota_recovery_settle', {
+                    'handle': self._handle,
+                    'hold_ids': list(probe.holds),
+                    'served': bool(served),
+                    'now': float(time.time()),
+                })
+                self._publish(res.get('published_signal_ids'))

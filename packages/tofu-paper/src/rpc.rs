@@ -5,11 +5,16 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use crate::bib_citations;
+use crate::build_ops;
 use crate::error::{PaperError, PaperResult};
+use crate::harvest_pipeline;
 use crate::insight_recommend::{self, ReportHeading};
+use crate::overleaf_ops;
+use crate::paper_tools;
 use crate::pdf_fidelity;
 use crate::podcast;
 use crate::prompts_and_report;
+use crate::repositories;
 use crate::research_pipeline;
 use crate::review;
 use crate::security_qa::{self, QaSection};
@@ -139,6 +144,11 @@ pub fn dispatch_op(_state: &mut RpcState, op: &str, payload: &Value) -> PaperRes
                 "video_abstract_ideate_survey",
                 "badboxes_compiler_checks_layout_synctex_records",
                 "pdf_fidelity_translation",
+                "paper_tools_usage_runtime",
+                "harvest_pipeline",
+                "build_ops_cache_proposals_documents_archive",
+                "overleaf_ops",
+                "repositories_storage_validation",
             ],
         })),
 
@@ -1393,6 +1403,503 @@ pub fn dispatch_op(_state: &mut RpcState, op: &str, payload: &Value) -> PaperRes
         "extract_prompt_source" => Ok(json!(pdf_fidelity::extract_prompt_source(str_field(
             payload, "prompt"
         ))?)),
+        "format_unsupported_pages_error" => {
+            Ok(json!(pdf_fidelity::format_unsupported_pages_error(
+                value_slice_field(payload, "unsupported_pages")
+            )))
+        }
+        "pdf_translation_fake_transform" => {
+            Ok(json!(pdf_fidelity::pdf_translation_fake_transform(
+                str_field(payload, "name"),
+                str_field(payload, "prompt"),
+                usize_field(payload, "call_index", 0),
+            )?))
+        }
+        "normalize_raw_pdf_page_dict" => Ok(pdf_fidelity::normalize_raw_pdf_page_dict(
+            f64_field(payload, "width", 0.0),
+            f64_field(payload, "height", 0.0),
+            payload.get("raw_text_dict").unwrap_or(&Value::Null),
+            value_slice_field(payload, "raw_tables"),
+        )),
+
+        // ── Wave 14F Deep Pass 2: Paper Tools, Usage & Task Runtime ─────
+        "resolve_paper_tool_config" => paper_tools::resolve_paper_tool_config(payload),
+        "plan_paper_full_tool_epoch" => paper_tools::plan_paper_full_tool_epoch(payload),
+        "build_text_only_paper_tool_epoch" => {
+            paper_tools::build_text_only_paper_tool_epoch(payload)
+        }
+        "paper_tool_epoch_telemetry" => paper_tools::paper_tool_epoch_telemetry(payload),
+        "paper_tool_epoch_guidance" => paper_tools::paper_tool_epoch_guidance(payload),
+        "build_paper_exec_shim" => paper_tools::build_paper_exec_shim(payload),
+        "format_tool_contract_rejection" => paper_tools::format_tool_contract_rejection(payload),
+        "paper_result_budget_telemetry" => paper_tools::paper_result_budget_telemetry(payload),
+        "paper_result_budget_annotate" => paper_tools::paper_result_budget_annotate(payload),
+        "paper_batch_outcome" => paper_tools::paper_batch_outcome(payload),
+        "build_paper_batch_progress_event" => {
+            paper_tools::build_paper_batch_progress_event(payload)
+        }
+        "plan_paper_web_search_batch" => paper_tools::plan_paper_web_search_batch(payload),
+        "assemble_paper_web_search_batch" => paper_tools::assemble_paper_web_search_batch(payload),
+        "plan_paper_fetch_url_batch" => paper_tools::plan_paper_fetch_url_batch(payload),
+        "assemble_paper_fetch_url_batch" => paper_tools::assemble_paper_fetch_url_batch(payload),
+        "build_paper_tool_round_start" => paper_tools::build_paper_tool_round_start(payload),
+        "build_paper_tool_round_done" => paper_tools::build_paper_tool_round_done(payload),
+        "validate_usage_snapshot" => paper_tools::validate_usage_snapshot(payload),
+        "apply_usage_record" => paper_tools::apply_usage_record(payload),
+        "check_usage_budget" => paper_tools::check_usage_budget(payload),
+        "format_usage_snapshot" => paper_tools::format_usage_snapshot(payload),
+        "build_paper_task_fields" => paper_tools::build_paper_task_fields(payload),
+
+        // ── Wave 14F Deep Pass 2: Harvest Pipeline ──────────────────────
+        "harvest_paper_id" => Ok(json!(harvest_pipeline::harvest_paper_id(str_field(
+            payload, "arxiv_id"
+        )))),
+        "plan_harvest_batch" => harvest_pipeline::plan_harvest_batch(payload),
+        "select_existing_harvest_hits" => harvest_pipeline::select_existing_harvest_hits(payload),
+        "build_harvest_library_entry" => harvest_pipeline::build_harvest_library_entry(payload),
+        "classify_harvest_parse_result" => harvest_pipeline::classify_harvest_parse_result(payload),
+        "summarize_harvest_batch" => harvest_pipeline::summarize_harvest_batch(payload),
+
+        // ── Wave 14F Deep Pass 2: Research Pipeline (Ideate/Survey/Video) ─
+        "plan_novelty_retrieval_ladder" => {
+            research_pipeline::plan_novelty_retrieval_ladder(payload)
+        }
+        "finalize_novelty_prior_set" => research_pipeline::finalize_novelty_prior_set(payload),
+        "build_ideate_generation_messages" => {
+            research_pipeline::build_ideate_generation_messages(payload)
+        }
+        "extract_raw_ideas_list" => research_pipeline::extract_raw_ideas_list(payload),
+        "prepare_prior_art_candidates" => research_pipeline::prepare_prior_art_candidates(payload),
+        "prepare_ideate_candidates_batch" => {
+            research_pipeline::prepare_ideate_candidates_batch(payload)
+        }
+        "settle_ideate_verdicts" => research_pipeline::settle_ideate_verdicts(payload),
+        "normalize_survey_id_batch" => research_pipeline::normalize_survey_id_batch(payload),
+        "shape_survey_paper_inputs" => research_pipeline::shape_survey_paper_inputs(payload),
+        "plan_survey_ground_probes" => research_pipeline::plan_survey_ground_probes(payload),
+        "verify_gap_map_against_library" => {
+            research_pipeline::verify_gap_map_against_library(payload)
+        }
+        "finalize_survey_gap_map" => research_pipeline::finalize_survey_gap_map(payload),
+        "build_video_abstract_dedup_key" => {
+            research_pipeline::build_video_abstract_dedup_key(payload)
+        }
+
+        // ── Wave 14F Deep Pass 2: Build Ops & Archive ───────────────────
+        "build_cache_validate_paths" => build_ops::build_cache_validate_paths(payload),
+        "build_cache_scan_records" => build_ops::build_cache_scan_records(payload),
+        "build_cache_scan_warm_and_orphans" => {
+            build_ops::build_cache_scan_warm_and_orphans(payload)
+        }
+        "build_cache_eviction_plan" => build_ops::build_cache_eviction_plan(payload),
+        "build_cache_should_promote_latest" => {
+            build_ops::build_cache_should_promote_latest(payload)
+        }
+        "build_cache_apply_viewer_op" => build_ops::build_cache_apply_viewer_op(payload),
+        "build_identity_hash" => build_ops::build_identity_hash(payload),
+        "extract_tex_style_stems_graph" => build_ops::extract_tex_style_stems_graph(payload),
+        "check_venue_year_match" => build_ops::check_venue_year_match(payload),
+        "resolve_host_document_binding" => build_ops::resolve_host_document_binding(payload),
+        "route_preview_root_reference" => build_ops::route_preview_root_reference(payload),
+        "check_locate_artifacts" => build_ops::check_locate_artifacts(payload),
+        "normalize_proposal_edits" => build_ops::normalize_proposal_edits(payload),
+        "prevalidate_proposal_edits" => build_ops::prevalidate_proposal_edits(payload),
+        "compute_proposal_status" => build_ops::compute_proposal_status(payload),
+        "plan_proposal_decision" => build_ops::plan_proposal_decision(payload),
+        "sweep_and_evict_proposals" => build_ops::sweep_and_evict_proposals(payload),
+        "resolve_safe_document_root" => build_ops::resolve_safe_document_root(payload),
+        "resolve_safe_relative_path" => build_ops::resolve_safe_relative_path(payload),
+        "scan_local_tex_documents" => build_ops::scan_local_tex_documents(payload),
+        "validate_local_selection" => build_ops::validate_local_selection(payload),
+        "validate_source_target_suffix" => build_ops::validate_source_target_suffix(payload),
+        "plan_arxiv_import_roots" => build_ops::plan_arxiv_import_roots(payload),
+        "build_saved_document_record" => build_ops::build_saved_document_record(payload),
+        "dir_regular_output_bytes" => build_ops::dir_regular_output_bytes(payload),
+        "artifact_file_metadata" => build_ops::artifact_file_metadata(payload),
+        "plan_compile_command_and_receipt" => build_ops::plan_compile_command_and_receipt(payload),
+        "parse_tex_root_and_includes" => build_ops::parse_tex_root_and_includes(payload),
+        "manifest_digest_rows" => build_ops::manifest_digest_rows(payload),
+        "bundle_verify_manifest_and_chunk" => build_ops::bundle_verify_manifest_and_chunk(payload),
+        "normalize_synctex_lines" => build_ops::normalize_synctex_lines(payload),
+        "detect_tex_engine_and_bin" => build_ops::detect_tex_engine_and_bin(payload),
+        "format_build_failed_xml" => build_ops::format_build_failed_xml(payload),
+        "parse_active_viewers_json" => build_ops::parse_active_viewers_json(payload),
+        "parse_build_budgets" => build_ops::parse_build_budgets(payload),
+        "validate_desktop_resolve_and_settlement" => {
+            build_ops::validate_desktop_resolve_and_settlement(payload)
+        }
+        "needle_to_line" => Ok(json!(build_ops::needle_to_line(
+            str_field(payload, "text"),
+            str_field(payload, "needle"),
+        ))),
+        "archive_member_parts" => Ok(json!(build_ops::archive_member_parts(str_field(
+            payload, "raw"
+        ))?)),
+        "archive_sanitize_stem" => Ok(json!(build_ops::archive_sanitize_stem(
+            str_field(payload, "name_hint"),
+            str_field(payload, "archive_name"),
+        ))),
+        "parse_process_worker_args" => build_ops::parse_process_worker_args(payload),
+        "validate_desktop_status_json" => build_ops::validate_desktop_status_json(payload),
+        "format_windows_cmdline" => build_ops::format_windows_cmdline(payload),
+        "classify_compiler_returncode" => build_ops::classify_compiler_returncode(payload),
+        "validate_pdf_validation_report" => build_ops::validate_pdf_validation_report(payload),
+
+        // ── Wave 14F Deep Pass 2: Overleaf Ops ──────────────────────────
+        "normalize_mcp_schema_shape" => overleaf_ops::normalize_mcp_schema_shape(payload),
+        "resolve_overleaf_enabled_capabilities" => {
+            overleaf_ops::resolve_overleaf_enabled_capabilities(payload)
+        }
+        "normalize_overleaf_main_file" => overleaf_ops::normalize_overleaf_main_file(payload),
+        "validate_overleaf_sources" => overleaf_ops::validate_overleaf_sources(payload),
+        "build_overleaf_source_document" => overleaf_ops::build_overleaf_source_document(payload),
+        "resolve_overleaf_bound_source" => overleaf_ops::resolve_overleaf_bound_source(payload),
+        "plan_overleaf_source_mutation" => overleaf_ops::plan_overleaf_source_mutation(payload),
+        "bind_overleaf_identity" => overleaf_ops::bind_overleaf_identity(payload),
+        "plan_overleaf_chunk_reads" => overleaf_ops::plan_overleaf_chunk_reads(payload),
+        "verify_overleaf_chunk" => overleaf_ops::verify_overleaf_chunk(payload),
+        "build_overleaf_receipt" => overleaf_ops::build_overleaf_receipt(payload),
+
+        // ── Wave 14F Deep Pass 2: Repositories ──────────────────────────
+        "validate_report_get_request" => repositories::validate_report_get_request(payload),
+        "validate_reopen_report_request" => repositories::validate_reopen_report_request(payload),
+        "validate_report_excerpts_request" => {
+            repositories::validate_report_excerpts_request(payload)
+        }
+        "validate_library_by_arxiv_ids_request" => {
+            repositories::validate_library_by_arxiv_ids_request(payload)
+        }
+        "validate_library_identity_request" => {
+            repositories::validate_library_identity_request(payload)
+        }
+        "normalize_paper_artifact_projection" => {
+            repositories::normalize_paper_artifact_projection(payload)
+        }
+        "encode_paper_library_storage_payload" => {
+            repositories::encode_paper_library_storage_payload(payload)
+        }
+        "plan_retained_upload_gc" => repositories::plan_retained_upload_gc(payload),
+        "verify_retained_receipt_identity" => {
+            repositories::verify_retained_receipt_identity(payload)
+        }
+
+        // ── Wave 14F Deep Pass 2: TeX Diagnostics Extensions ────────────
+        "find_compile_root_in_dir" => {
+            tex_diagnostics::find_compile_root_in_dir(str_field(payload, "workdir"))
+        }
+        "pages_from_pdf_bytes" => tex_diagnostics::pages_from_pdf_bytes(payload),
+        "parse_mediabox_height_text" => tex_diagnostics::parse_mediabox_height_text(payload),
+        "synctex_body_bottom" => tex_diagnostics::synctex_body_bottom(payload),
+        "synctex_tags_for_label" => tex_diagnostics::synctex_tags_for_label(payload),
+        "synctex_page_for_line" => tex_diagnostics::synctex_page_for_line(payload),
+        "section_page_map_from_dir" => tex_diagnostics::section_page_map_from_dir(payload),
+        "finalize_section_page_map_end" => tex_diagnostics::finalize_section_page_map_end(payload),
+        "scan_tex_sources_dir" => tex_diagnostics::scan_tex_sources_dir(payload),
+        "run_source_checks_dir" => tex_diagnostics::run_source_checks_dir(payload),
+        "build_pdf_size_page_row" => tex_diagnostics::build_pdf_size_page_row(payload),
+        "merge_and_cap_check_rows" => tex_diagnostics::merge_and_cap_check_rows(payload),
+
+        // ── Wave 14F Deep Pass 2: Bib Citations & arXiv Extensions ──────
+        "parse_arxiv_verify_atom" => bib_citations::parse_arxiv_verify_atom(payload),
+        "select_and_classify_crossref_items" => {
+            bib_citations::select_and_classify_crossref_items(payload)
+        }
+        "select_and_classify_openalex_results" => {
+            bib_citations::select_and_classify_openalex_results(payload)
+        }
+        "citation_walk_sources" => bib_citations::citation_walk_sources(payload),
+        "citation_safe_rel_path" => bib_citations::citation_safe_rel_path(payload),
+        "citation_default_bib_path" => bib_citations::citation_default_bib_path(payload),
+        "format_skipped_verify_row" => bib_citations::format_skipped_verify_row(payload),
+        "plan_citation_audit_page" => bib_citations::plan_citation_audit_page(payload),
+        "finalize_citation_audit_page" => bib_citations::finalize_citation_audit_page(payload),
+        "format_citation_audit_card" => bib_citations::format_citation_audit_card(payload),
+        "plan_arxiv_titles_batch" => bib_citations::plan_arxiv_titles_batch(payload),
+        "parse_arxiv_atom_title" => bib_citations::parse_arxiv_atom_title(payload),
+        "parse_arxiv_atom_titles_batch" => bib_citations::parse_arxiv_atom_titles_batch(payload),
+
+        // ── Wave 14F Deep Pass 2: Prompts / Report / Figures Extensions ─
+        "clean_and_normalize_report_body" => {
+            prompts_and_report::clean_and_normalize_report_body(payload)
+        }
+        "apply_report_title_heading" => prompts_and_report::apply_report_title_heading(payload),
+        "finalize_review_or_rebuttal_body" => {
+            prompts_and_report::finalize_review_or_rebuttal_body(payload)
+        }
+        "build_report_meta" => prompts_and_report::build_report_meta(payload),
+        "accumulate_normalized_usage" => prompts_and_report::accumulate_normalized_usage(payload),
+        "build_postpass_second_pass_entry" => {
+            prompts_and_report::build_postpass_second_pass_entry(payload)
+        }
+        "build_postpass_events" => prompts_and_report::build_postpass_events(payload),
+        "resolve_canonical_report_body" => {
+            prompts_and_report::resolve_canonical_report_body(payload)
+        }
+        "build_image_manifest" => prompts_and_report::build_image_manifest(payload),
+        "validate_figure_manifest" => prompts_and_report::validate_figure_manifest(payload),
+        "build_figure_entry" => prompts_and_report::build_figure_entry(payload),
+        "stash_report_math" => prompts_and_report::stash_report_math(payload),
+
+        // ── Wave 14F Deep Pass 2: Podcast Extensions ────────────────────
+        "podcast_chunk_text" => Ok(json!(podcast::podcast_chunk_text(
+            str_field(payload, "text"),
+            usize_field(payload, "max_chars", 4000),
+        ))),
+        "plan_podcast_audio_synthesis" => podcast::plan_podcast_audio_synthesis(
+            payload.get("script").unwrap_or(&Value::Null),
+            usize_field(payload, "max_chars", 4000),
+            payload.get("max_workers"),
+            payload
+                .get("default_workers")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize),
+        ),
+        "plan_podcast_audio_stitch" => Ok(podcast::plan_podcast_audio_stitch(
+            value_slice_field(payload, "segment_results"),
+            value_slice_field(payload, "segments"),
+            payload.get("exact_wav_duration").and_then(Value::as_f64),
+        )),
+        "parse_podcast_critic_verdict" => Ok(json!(podcast::parse_podcast_critic_verdict(
+            str_field(payload, "content")
+        ))),
+        "podcast_script_char_target" => Ok(json!(podcast::podcast_script_char_target(
+            opt_str_field(payload, "lang").unwrap_or("en"),
+            opt_str_field(payload, "mode").unwrap_or("short"),
+        ))),
+        "build_podcast_revision_messages" => {
+            Ok(Value::Array(podcast::build_podcast_revision_messages(
+                value_slice_field(payload, "base_messages"),
+                str_field(payload, "reason"),
+                opt_str_field(payload, "lang").unwrap_or("en"),
+                payload.get("script").filter(|v| !v.is_null()),
+                &string_vec_field(payload, "issues"),
+            )?))
+        }
+        "podcast_voice_slug" => Ok(json!(podcast::podcast_voice_slug(str_field(
+            payload, "voice"
+        )))),
+        "podcast_audio_url" => Ok(json!(podcast::podcast_audio_url(
+            str_field(payload, "paper_hash"),
+            str_field(payload, "mode"),
+            str_field(payload, "lang"),
+            str_field(payload, "voice"),
+        ))),
+        "podcast_phase_event" => podcast::podcast_phase_event(
+            str_field(payload, "phase"),
+            f64_field(payload, "started_at", 0.0),
+        ),
+        "build_podcast_terminal_payloads" => podcast::build_podcast_terminal_payloads(
+            str_field(payload, "kind"),
+            str_field(payload, "paper_hash"),
+            str_field(payload, "mode"),
+            str_field(payload, "lang"),
+            str_field(payload, "voice"),
+            payload.get("script").unwrap_or(&Value::Null),
+            payload.get("script_meta").unwrap_or(&Value::Null),
+            payload.get("audio").filter(|v| !v.is_null()),
+            payload.get("error_status").and_then(Value::as_i64),
+            opt_str_field(payload, "error_detail"),
+        ),
+
+        // ── Wave 14F Deep Pass 2: Insight / Recommend / Checkpoints Ext ─
+        "insight_is_self_reference" => Ok(json!(insight_recommend::insight_is_self_reference(
+            payload.get("ref").unwrap_or(&Value::Null),
+            str_field(payload, "conn_text"),
+            opt_str_field(payload, "self_aid"),
+            str_field(payload, "self_title"),
+        ))),
+        "extract_report_head_identity" => Ok(insight_recommend::extract_report_head_identity(
+            str_field(payload, "report_md"),
+            opt_str_field(payload, "self_arxiv_id"),
+            opt_str_field(payload, "self_title"),
+            opt_str_field(payload, "library_arxiv_id"),
+            opt_str_field(payload, "library_title"),
+        )),
+        "match_arxiv_grounding_candidates" => {
+            Ok(insight_recommend::match_arxiv_grounding_candidates(
+                str_field(payload, "title"),
+                opt_str_field(payload, "raw_arxiv_id")
+                    .or_else(|| opt_str_field(payload, "arxiv_id")),
+                value_slice_field(payload, "search_results"),
+                opt_str_field(payload, "real_title_fallback"),
+                opt_str_field(payload, "mode").unwrap_or("insight"),
+                str_field(payload, "why"),
+                str_field(payload, "venue"),
+            ))
+        }
+        "render_reader_context" => Ok(json!(insight_recommend::render_reader_context(
+            value_slice_field(payload, "library"),
+            value_slice_field(payload, "memories"),
+            opt_str_field(payload, "ui_lang").unwrap_or("en"),
+        ))),
+        "score_insight_rubric_parsed" => Ok(insight_recommend::score_insight_rubric_parsed(
+            payload.get("parsed").unwrap_or(&Value::Null),
+        )),
+        "build_insight_synthesize_messages" => {
+            let existing = payload
+                .get("existing_messages")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice);
+            Ok(insight_recommend::build_insight_synthesize_messages(
+                str_field(payload, "paper_text"),
+                str_field(payload, "report_md"),
+                str_field(payload, "reader_context"),
+                opt_str_field(payload, "ui_lang").unwrap_or("en"),
+                opt_str_field(payload, "today"),
+                opt_str_field(payload, "bad_content"),
+                existing,
+            ))
+        }
+        "build_insight_persist_meta" => Ok(insight_recommend::build_insight_persist_meta(
+            payload.get("items").filter(|v| !v.is_null()),
+            payload.get("usage").filter(|v| !v.is_null()),
+            payload.get("baseline").and_then(Value::as_f64),
+            payload.get("rubric_usage").filter(|v| !v.is_null()),
+            payload.get("synthesis_usage").filter(|v| !v.is_null()),
+        )),
+        "resolve_paper_feature_flag" => Ok(json!(insight_recommend::resolve_paper_feature_flag(
+            payload.get("cfg").filter(|v| !v.is_null()),
+            str_field(payload, "cfg_key"),
+            opt_str_field(payload, "env_value"),
+            bool_field(payload, "default_enabled", true),
+        ))),
+        "plan_recommend_attempts" => Ok(insight_recommend::plan_recommend_attempts(
+            str_field(payload, "description"),
+            i64_field(payload, "max_results", 6),
+            payload.get("parsed").filter(|v| !v.is_null()),
+        )),
+        "fold_recommend_events" => Ok(insight_recommend::fold_recommend_events(
+            str_field(payload, "description"),
+            value_slice_field(payload, "events"),
+        )),
+        "parse_checkpoint_cards" => Ok(Value::Array(insight_recommend::parse_checkpoint_cards(
+            payload.get("parsed").unwrap_or(&Value::Null),
+        ))),
+        "build_checkpoint_repair_messages" => {
+            Ok(insight_recommend::build_checkpoint_repair_messages(
+                value_slice_field(payload, "messages"),
+                str_field(payload, "bad_content"),
+            ))
+        }
+
+        // ── Wave 14F Deep Pass 2: Deepen / QA / Translate / Continuation ─
+        "validate_deepen_start_request" => Ok(security_qa::validate_deepen_start_request(
+            str_field(payload, "paper_hash"),
+            str_field(payload, "lang"),
+            str_field(payload, "mode"),
+            payload.get("section_idx").and_then(Value::as_i64),
+            opt_str_field(payload, "report_md"),
+            opt_str_field(payload, "model"),
+            opt_str_field(payload, "ui_lang"),
+            i64_field(payload, "user_id", 0),
+            payload.get("config").filter(|v| !v.is_null()),
+        )),
+        "validate_deepen_cache_row" => Ok(security_qa::validate_deepen_cache_row(
+            opt_str_field(payload, "report"),
+            payload.get("meta").filter(|v| !v.is_null()),
+            str_field(payload, "model"),
+            str_field(payload, "expected_section_hash"),
+        )),
+        "build_deepen_cache_meta" => Ok(security_qa::build_deepen_cache_meta(
+            str_field(payload, "mode"),
+            i64_field(payload, "section_idx", 0),
+            opt_str_field(payload, "ui_lang").unwrap_or("en"),
+            str_field(payload, "section_hash"),
+            payload.get("usage").unwrap_or(&Value::Null),
+        )),
+        "build_deepen_task_fields" => Ok(security_qa::build_deepen_task_fields(
+            str_field(payload, "task_id"),
+            str_field(payload, "paper_hash"),
+            str_field(payload, "lang"),
+            opt_str_field(payload, "model"),
+            i64_field(payload, "section_idx", 0),
+            str_field(payload, "mode"),
+            str_field(payload, "section_heading"),
+            payload.get("config").filter(|v| !v.is_null()),
+        )),
+        "build_qa_task_terminal_payload" => Ok(security_qa::build_qa_task_terminal_payload(
+            bool_field(payload, "aborted", false),
+            bool_field(payload, "continued", false),
+            opt_str_field(payload, "terminal_text"),
+            str_field(payload, "full_content"),
+            str_field(payload, "paper_hash"),
+            payload.get("agent_usage").unwrap_or(&Value::Null),
+        )),
+        "prepare_paper_translation_plan" => security_qa::prepare_paper_translation_plan(
+            str_field(payload, "paper_text"),
+            str_field(payload, "lang"),
+            opt_str_field(payload, "model"),
+            bool_field(payload, "force", false),
+            usize_field(
+                payload,
+                "max_source_chars",
+                security_qa::TRANSLATE_MAX_SOURCE_CHARS,
+            ),
+            usize_field(
+                payload,
+                "chunk_size",
+                security_qa::DEFAULT_TRANSLATE_CHUNK_SIZE,
+            ),
+            usize_field(payload, "max_chunks", security_qa::TRANSLATE_MAX_CHUNKS),
+        ),
+        "validate_translated_chunk_bounds" => security_qa::validate_translated_chunk_bounds(
+            opt_str_field(payload, "piece"),
+            usize_field(payload, "chunk_index", 0),
+            usize_field(payload, "total", 1),
+            usize_field(payload, "prev_chars", 0),
+            usize_field(payload, "prev_bytes", 0),
+            bool_field(payload, "has_prev_parts", false),
+            usize_field(
+                payload,
+                "max_output_chars",
+                security_qa::PAPER_TRANSLATION_MAX_OUTPUT_CHARS,
+            ),
+            usize_field(
+                payload,
+                "max_output_bytes",
+                security_qa::PAPER_TRANSLATION_MAX_OUTPUT_BYTES,
+            ),
+        ),
+        "resolve_translation_artifact_model" => {
+            Ok(json!(security_qa::resolve_translation_artifact_model(
+                opt_str_field(payload, "requested_model"),
+                &string_vec_field(payload, "resolved_models"),
+                str_field(payload, "fallback_model"),
+            )))
+        }
+        "continuation_observe_and_advance" => security_qa::continuation_observe_and_advance(
+            str_field(payload, "action"),
+            opt_str_field(payload, "terminal_text"),
+            opt_str_field(payload, "continued_prefix"),
+            payload.get("message").filter(|v| !v.is_null()),
+            opt_str_field(payload, "ui_lang"),
+        ),
+
+        // ── Wave 14F Deep Pass 2: Terminology Backfill Extensions ───────
+        "parse_and_normalize_termfill_json" => Ok(Value::Object(
+            terminology::parse_and_normalize_termfill_json(
+                payload.get("raw_obj").filter(|v| !v.is_null()),
+                opt_str_field(payload, "raw_text"),
+            ),
+        )),
+        "build_termfill_repair_messages" => {
+            Ok(Value::Array(terminology::build_termfill_repair_messages(
+                value_slice_field(payload, "messages"),
+                str_field(payload, "bad_content"),
+            )))
+        }
+        "plan_termfill_chunks" => Ok(terminology::plan_termfill_chunks(
+            payload.get("audit").unwrap_or(&Value::Null),
+            usize_field(payload, "max_terms", 60),
+            usize_field(
+                payload,
+                "max_terms_per_call",
+                terminology::DEFAULT_MAX_TERMS_PER_CALL,
+            ),
+        )),
+        "sum_paper_usage_dicts" => Ok(terminology::sum_paper_usage_dicts(value_slice_field(
+            payload, "usages",
+        ))),
 
         other => Err(PaperError::value_error(format!(
             "unknown operation: {other}"
@@ -1502,5 +2009,186 @@ mod tests {
 
         let err = dispatch_op(&mut st, "nonexistent_op", &json!({})).unwrap_err();
         assert_eq!(err.error_type, "ValueError");
+    }
+
+    #[test]
+    fn rpc_wave14f_deep_pass2_smoke_all_modules() {
+        let mut st = RpcState::new();
+
+        // 1. paper_tools
+        let cfg = dispatch_op(
+            &mut st,
+            "resolve_paper_tool_config",
+            &json!({"cfg": {"paperToolSearch": true}}),
+        )
+        .unwrap();
+        assert!(cfg.is_object());
+        let formatted_snap = dispatch_op(
+            &mut st,
+            "format_usage_snapshot",
+            &json!({"state": {"stage": "report", "token_budget": 100, "dispatch_budget": 2}}),
+        )
+        .unwrap();
+        let usage_snap = dispatch_op(
+            &mut st,
+            "validate_usage_snapshot",
+            &json!({"snapshot": formatted_snap}),
+        )
+        .unwrap();
+        assert!(usage_snap.is_object());
+
+        // 2. harvest_pipeline
+        let hid = dispatch_op(
+            &mut st,
+            "harvest_paper_id",
+            &json!({"arxiv_id": "2502.09992v2"}),
+        )
+        .unwrap();
+        assert_eq!(hid, "harvest_2502.09992v2");
+
+        // 3. research_pipeline
+        let dedup = dispatch_op(
+            &mut st,
+            "build_video_abstract_dedup_key",
+            &json!({"user_id": 7, "paper_hash": "abc", "lang": "zh", "voice": "nova"}),
+        )
+        .unwrap();
+        assert!(dedup.is_object());
+        let ideas = dispatch_op(
+            &mut st,
+            "extract_raw_ideas_list",
+            &json!({"parsed": {"ideas": [{"title": "X"}]}}),
+        )
+        .unwrap();
+        assert_eq!(ideas["found"], true);
+        assert_eq!(ideas["ideas"].as_array().unwrap().len(), 1);
+
+        // 4. build_ops
+        let line = dispatch_op(
+            &mut st,
+            "needle_to_line",
+            &json!({"text": "a\nb\nc", "needle": "b"}),
+        )
+        .unwrap();
+        assert_eq!(line, 2);
+        let parts = dispatch_op(
+            &mut st,
+            "archive_member_parts",
+            &json!({"raw": "dir/main.tex"}),
+        )
+        .unwrap();
+        assert_eq!(parts, json!(["dir", "main.tex"]));
+        let stem = dispatch_op(
+            &mut st,
+            "archive_sanitize_stem",
+            &json!({"name_hint": "my paper!", "archive_name": "a.tar.gz"}),
+        )
+        .unwrap();
+        assert!(!stem.as_str().unwrap().is_empty());
+
+        // 5. overleaf_ops
+        let mf = dispatch_op(
+            &mut st,
+            "normalize_overleaf_main_file",
+            &json!({"value": "main.tex"}),
+        )
+        .unwrap();
+        assert_eq!(mf, "main.tex");
+
+        // 6. repositories
+        let rget = dispatch_op(
+            &mut st,
+            "validate_report_get_request",
+            &json!({"paper_hash": "abcd", "lang": "en"}),
+        )
+        .unwrap();
+        assert_eq!(rget["paper_hash"], "abcd");
+
+        // 7. tex_diagnostics
+        let merged = dispatch_op(
+            &mut st,
+            "merge_and_cap_check_rows",
+            &json!({"row_groups": [[{"severity": "warning", "code": "a"}]], "max_rows": 10}),
+        )
+        .unwrap();
+        assert_eq!(merged.as_array().unwrap().len(), 1);
+
+        // 8. bib_citations
+        let card = dispatch_op(
+            &mut st,
+            "format_citation_audit_card",
+            &json!({
+                "has_suspicious": true,
+                "total": 2,
+                "counts": {"verified": 1, "suspicious": 1, "unverifiable": 0},
+                "suspicious": [{
+                    "citation": {"arxiv_id": "9999.99999"},
+                    "evidence": {"reason": "not_found", "checked": "arxiv", "claimed_title": "X", "matched_title": ""},
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(card["suspicious"][0]["identifier"], "9999.99999");
+
+        // 9. prompts_and_report
+        let stash = dispatch_op(
+            &mut st,
+            "stash_report_math",
+            &json!({"md": "Hello $x+1$ world"}),
+        )
+        .unwrap();
+        assert!(stash.is_object());
+
+        // 10. podcast
+        let chunks = dispatch_op(
+            &mut st,
+            "podcast_chunk_text",
+            &json!({"text": "Hello world. Second sentence.", "max_chars": 20}),
+        )
+        .unwrap();
+        assert_eq!(chunks.as_array().unwrap().len(), 2);
+        let url = dispatch_op(
+            &mut st,
+            "podcast_audio_url",
+            &json!({"paper_hash": "abc", "mode": "short", "lang": "en", "voice": "v/1"}),
+        )
+        .unwrap();
+        assert_eq!(url, "/api/v4/paper/podcast/audio/abc/short/en/v%2F1");
+
+        // 11. insight_recommend
+        let flag = dispatch_op(
+            &mut st,
+            "resolve_paper_feature_flag",
+            &json!({"cfg": {"paperInsightEnabled": false}, "cfg_key": "paperInsightEnabled"}),
+        )
+        .unwrap();
+        assert_eq!(flag, false);
+
+        // 12. security_qa
+        let model = dispatch_op(
+            &mut st,
+            "resolve_translation_artifact_model",
+            &json!({"resolved_models": ["identity", "m1"], "fallback_model": "fb"}),
+        )
+        .unwrap();
+        assert_eq!(model, "m1");
+
+        // 13. terminology
+        let sum = dispatch_op(
+            &mut st,
+            "sum_paper_usage_dicts",
+            &json!({"usages": [{"prompt_tokens": 3}, {"prompt_tokens": 4}]}),
+        )
+        .unwrap();
+        assert_eq!(sum["prompt_tokens"], 7);
+
+        // 14. pdf_fidelity
+        let err_msg = dispatch_op(
+            &mut st,
+            "format_unsupported_pages_error",
+            &json!({"unsupported_pages": [{"page_number": 0, "reason": "scanned"}]}),
+        )
+        .unwrap();
+        assert!(err_msg.as_str().unwrap().contains("1 (scanned)"));
     }
 }

@@ -667,6 +667,25 @@ pub fn project_agent_evidence(
     })
 }
 
+/// Export canonical `run_contract` constants in one bootstrap call.
+pub fn run_contract_constants() -> Value {
+    let mut tag_map = Map::new();
+    for &(tag, key, bval, sval) in TOOL_TAG_ENTRIES {
+        let val = match sval {
+            Some(s) => Value::String(s.to_owned()),
+            None => Value::Bool(bval),
+        };
+        tag_map.insert(tag.to_owned(), json!([key, val]));
+    }
+    json!({
+        "AGENT_EVIDENCE_VERSION": AGENT_EVIDENCE_VERSION,
+        "THINKING_DEPTHS": THINKING_DEPTHS,
+        "TOOL_TAG_MAP": Value::Object(tag_map),
+        "TOOLS_ALL": Value::Object(tools_all()),
+        "TOOLS_NONE": Value::Object(tools_none()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

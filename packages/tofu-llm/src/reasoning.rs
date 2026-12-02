@@ -1036,6 +1036,462 @@ pub fn compile_configured_reasoning(
     Ok(body)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_reasoning_common(
+    body: &mut Map<String, Value>,
+    intent: &Map<String, Value>,
+    inference_profile: Option<&Map<String, Value>>,
+    requested: &str,
+    effective: &str,
+    source: &str,
+    reason: &str,
+    mode: &str,
+    value: Option<&str>,
+    enabled: bool,
+    fmt: &str,
+    resolved: Option<&str>,
+    set_effort: bool,
+) -> Result<(), RpcError> {
+    let empty = Map::new();
+    let r = inference_profile
+        .and_then(|p| p.get("reasoning"))
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    if set_effort {
+        if let Some(res) = resolved {
+            if enabled || fmt == "reasoning_effort" {
+                let effort_field = r
+                    .get("effort_field")
+                    .and_then(Value::as_str)
+                    .unwrap_or("reasoning_effort");
+                body.insert(effort_field.to_owned(), Value::String(res.to_owned()));
+            }
+        }
+    }
+    let sampling_cfg = inference_profile
+        .and_then(|p| p.get("sampling"))
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    apply_sampling(body, sampling_cfg, mode);
+
+    if let Some(budget) = intent.get("budget_tokens").and_then(Value::as_i64) {
+        let thinking_ok = !matches!(mode, "off" | "default")
+            && body
+                .get("thinking")
+                .and_then(Value::as_object)
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                == Some("enabled");
+        if !thinking_ok {
+            return Err(contract_err(
+                "unrepresentable_budget",
+                "destination cannot represent an explicit reasoning budget",
+            ));
+        }
+        let min_b = r
+            .get("min_budget_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        let max_b = r
+            .get("max_budget_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(1_000_000);
+        if !(min_b..=max_b).contains(&budget) {
+            return Err(contract_err(
+                "unsupported_budget",
+                "requested reasoning budget exceeds destination bounds",
+            ));
+        }
+        if let Some(t) = body.get_mut("thinking").and_then(Value::as_object_mut) {
+            t.insert("budget_tokens".into(), json!(budget));
+        }
+    }
+
+    let actual = native_intent(body)?;
+    body.insert(
+        "_reasoning_resolution".into(),
+        json!({
+            "requested": requested,
+            "effective": effective,
+            "source": source,
+            "reason": reason,
+            "requestedValue": value.unwrap_or(""),
+            "actualMode": actual.get("mode").and_then(Value::as_str).unwrap_or("default"),
+            "actualValue": actual.get("value").and_then(Value::as_str).unwrap_or(""),
+        }),
+    );
+    Ok(())
+}
+
+fn post_legacy_checks(
+    body: &Map<String, Value>,
+    mode: &str,
+    value: Option<&str>,
+    strict: bool,
+    has_profile: bool,
+    effective: &mut String,
+    reason: &mut String,
+) -> Result<(), RpcError> {
+    let actual = native_intent(body)?;
+    let actual_mode = actual
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let actual_value = actual.get("value").and_then(Value::as_str);
+
+    if mode == "off" && actual_mode != "off" {
+        *effective = actual_mode.to_owned();
+        *reason = "disable_not_verified".to_owned();
+        if has_profile && strict {
+            return Err(contract_err(
+                "cannot_disable",
+                "destination cannot guarantee reasoning off",
+            ));
+        }
+    }
+    if has_profile && strict {
+        if mode == "exact" && (actual_mode != "exact" || actual_value != value) {
+            return Err(contract_err(
+                "unsupported_effort",
+                "destination cannot represent exact effort",
+            ));
+        }
+        if matches!(mode, "enabled" | "lowest" | "preset")
+            && matches!(actual_mode, "off" | "default")
+        {
+            return Err(contract_err(
+                "unsupported_reasoning",
+                "destination reasoning support is not declared",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Unified Rust compiler for `_compile_legacy_or_plugin` (`lib/llm/reasoning.py:211-292`).
+/// Runs the full legacy compilation inline when no external Python dialect plugin is required,
+/// or returns a structured `needs_plugin` / `needs_legacy_plugin` handoff so Python invokes
+/// `plugin.apply_build(...)` and finishes via `finalize_plugin`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_legacy_or_plugin(
+    body_in: &Map<String, Value>,
+    model: &str,
+    inference_profile: Option<&Map<String, Value>>,
+    thinking_format: &str,
+    plugin_registered: bool,
+    legacy_plugin_registered: bool,
+    facts: Option<&crate::reasoning_legacy::LegacyModelFacts>,
+) -> Result<Value, RpcError> {
+    let mut body = body_in.clone();
+    if !body.contains_key("_reasoning_intent") {
+        let ni = native_intent(&body)?;
+        body.insert("_reasoning_intent".into(), Value::Object(ni));
+    }
+    let intent_val = body
+        .get("_reasoning_intent")
+        .cloned()
+        .unwrap_or(Value::Null);
+    validate_intent(&intent_val)?;
+    let intent = intent_val.as_object().unwrap().clone();
+    body.insert("_reasoning_intent".into(), Value::Object(intent.clone()));
+
+    let requested = intent
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
+    let value = intent
+        .get("value")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let strict = intent
+        .get("strict")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    clear_reasoning_fields(&mut body);
+    if let Some(sampling) = intent.get("sampling").and_then(Value::as_object) {
+        for (k, v) in sampling {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+
+    let empty = Map::new();
+    let r = inference_profile
+        .and_then(|p| p.get("reasoning"))
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let legacy_unconfigured = inference_profile.is_none()
+        || r.get("support")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.is_empty());
+
+    let mut mode = requested.clone();
+    let mut effective = requested.clone();
+    let mut reason = "matched".to_owned();
+
+    if legacy_unconfigured {
+        let source = "legacy";
+        let wire_fmt = r
+            .get("wire_format")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(thinking_format);
+        let mut legacy_value = value.as_deref().unwrap_or("medium");
+        if mode == "preset"
+            && !strict
+            && matches!(
+                legacy_value,
+                "opus" | "qwen" | "gemini" | "minimax" | "doubao" | "off" | "low"
+            )
+        {
+            legacy_value = "medium";
+        }
+        let mut log_infos: Vec<String> = Vec::new();
+        if mode != "default" {
+            let temperature = body.remove("temperature").unwrap_or_else(|| json!(1.0));
+            let thinking_enabled = mode != "off";
+            if !wire_fmt.is_empty() && legacy_plugin_registered {
+                return Ok(json!({
+                    "stage": "needs_legacy_plugin",
+                    "plugin_dialect": wire_fmt,
+                    "thinking_enabled": thinking_enabled,
+                    "temperature": temperature,
+                    "effort": legacy_value,
+                    "body": Value::Object(body),
+                    "ctx": {
+                        "requested": requested,
+                        "effective": effective,
+                        "source": source,
+                        "reason": reason,
+                        "mode": mode,
+                        "value": value,
+                        "strict": strict,
+                        "has_profile": inference_profile.is_some(),
+                        "fmt": wire_fmt,
+                        "enabled": thinking_enabled,
+                        "resolved": Value::Null,
+                    },
+                }));
+            }
+            let default_facts = crate::reasoning_legacy::LegacyModelFacts::default();
+            let used_facts = facts.unwrap_or(&default_facts);
+            log_infos = crate::reasoning_legacy::apply_legacy_to_body(
+                &mut body,
+                model,
+                wire_fmt,
+                thinking_enabled,
+                Some(&temperature),
+                Some(legacy_value),
+                used_facts,
+            );
+        }
+        post_legacy_checks(
+            &body,
+            &mode,
+            value.as_deref(),
+            strict,
+            inference_profile.is_some(),
+            &mut effective,
+            &mut reason,
+        )?;
+        finalize_reasoning_common(
+            &mut body,
+            &intent,
+            inference_profile,
+            &requested,
+            &effective,
+            source,
+            &reason,
+            &mode,
+            value.as_deref(),
+            mode != "off",
+            wire_fmt,
+            None,
+            false,
+        )?;
+        return Ok(json!({
+            "stage": "done",
+            "body": Value::Object(body),
+            "log_infos": log_infos,
+        }));
+    }
+
+    // Configured profile with non-builtin (plugin) dialect
+    let source = "profile";
+    let support = r
+        .get("support")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if mode == "off" && !strict && support == "unknown" {
+        mode = "default".to_owned();
+        effective = "default".to_owned();
+        reason = "disable_not_verified".to_owned();
+    }
+    let (fmt, enabled, resolved, next_mode) =
+        resolve_reasoning_control(r, &mode, value.as_deref(), plugin_registered)?;
+    mode = next_mode;
+
+    if requested != "default"
+        && mode == "default"
+        && r.get("effort_knowledge").and_then(Value::as_str) == Some("undocumented")
+    {
+        effective = "default".to_owned();
+        reason = "effort_undocumented_fell_back_to_default".to_owned();
+    }
+    if requested == "off" && enabled && reason == "matched" {
+        effective = "lowest".to_owned();
+        reason = "disable_unavailable_fell_back_to_lowest".to_owned();
+    } else if requested == "preset" && value.is_some() && resolved != value && reason == "matched" {
+        effective = "preset".to_owned();
+        reason = "preset_clamped_to_representable".to_owned();
+    }
+
+    if mode != "default" && support != "unsupported" {
+        if !plugin_registered {
+            return Err(contract_err(
+                "unknown_dialect",
+                "destination dialect is not registered",
+            ));
+        }
+        let temp = body.get("temperature").cloned().unwrap_or(Value::Null);
+        return Ok(json!({
+            "stage": "needs_plugin",
+            "plugin_dialect": fmt,
+            "thinking_enabled": enabled,
+            "temperature": temp,
+            "effort": resolved,
+            "body": Value::Object(body),
+            "ctx": {
+                "requested": requested,
+                "effective": effective,
+                "source": source,
+                "reason": reason,
+                "mode": mode,
+                "value": value,
+                "strict": strict,
+                "has_profile": true,
+                "fmt": fmt,
+                "enabled": enabled,
+                "resolved": resolved,
+            },
+        }));
+    }
+
+    finalize_reasoning_common(
+        &mut body,
+        &intent,
+        inference_profile,
+        &requested,
+        &effective,
+        source,
+        &reason,
+        &mode,
+        value.as_deref(),
+        enabled,
+        &fmt,
+        resolved.as_deref(),
+        false,
+    )?;
+    Ok(json!({
+        "stage": "done",
+        "body": Value::Object(body),
+        "log_infos": [],
+    }))
+}
+
+/// Complete compilation after an external Python dialect plugin's `apply_build` mutated `body`.
+pub fn finalize_plugin(
+    body_in: &Map<String, Value>,
+    ctx: &Map<String, Value>,
+    inference_profile: Option<&Map<String, Value>>,
+    is_legacy_plugin: bool,
+    facts: Option<&crate::reasoning_legacy::LegacyModelFacts>,
+) -> Result<Map<String, Value>, RpcError> {
+    let mut body = body_in.clone();
+    let intent = body
+        .get("_reasoning_intent")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let requested = ctx
+        .get("requested")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let mut effective = ctx
+        .get("effective")
+        .and_then(Value::as_str)
+        .unwrap_or(requested)
+        .to_owned();
+    let source = ctx
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("profile");
+    let mut reason = ctx
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("matched")
+        .to_owned();
+    let mode = ctx.get("mode").and_then(Value::as_str).unwrap_or("default");
+    let value = ctx.get("value").and_then(Value::as_str);
+    let strict = ctx.get("strict").and_then(Value::as_bool).unwrap_or(false);
+    let has_profile = ctx
+        .get("has_profile")
+        .and_then(Value::as_bool)
+        .unwrap_or(inference_profile.is_some());
+    let fmt = ctx.get("fmt").and_then(Value::as_str).unwrap_or("none");
+    let enabled = ctx.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let resolved = ctx.get("resolved").and_then(Value::as_str);
+
+    if is_legacy_plugin {
+        if let Some(f) = facts {
+            crate::reasoning_legacy::prune_family_params(&mut body, f);
+        }
+        post_legacy_checks(
+            &body,
+            mode,
+            value,
+            strict,
+            has_profile,
+            &mut effective,
+            &mut reason,
+        )?;
+        finalize_reasoning_common(
+            &mut body,
+            &intent,
+            inference_profile,
+            requested,
+            &effective,
+            source,
+            &reason,
+            mode,
+            value,
+            enabled,
+            fmt,
+            resolved,
+            false,
+        )?;
+    } else {
+        finalize_reasoning_common(
+            &mut body,
+            &intent,
+            inference_profile,
+            requested,
+            &effective,
+            source,
+            &reason,
+            mode,
+            value,
+            enabled,
+            fmt,
+            resolved,
+            true,
+        )?;
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

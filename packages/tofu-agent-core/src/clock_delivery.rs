@@ -106,6 +106,145 @@ pub fn canonicalize_terminal_payload(value: &Value) -> Result<Value, CoreError> 
     })
 }
 
+/// Stateful per-task `TerminalDelivery` handle held in `RpcState.terminal_deliveries`.
+#[derive(Debug, Clone)]
+pub struct TerminalDeliveryState {
+    pub task_id: String,
+    pub owner_user_id: i64,
+    pub prepared: Option<Value>,
+    pub preparation_identity: Option<Value>,
+    pub preparing: bool,
+    pub acknowledged: bool,
+    pub delivering: bool,
+}
+
+impl TerminalDeliveryState {
+    pub fn new(
+        task_id: &str,
+        owner_user_id: &Value,
+        validate_bind: bool,
+        receiver_callable: bool,
+        already_bound: bool,
+        has_preparer: bool,
+        preparer_callable: bool,
+    ) -> Result<Self, CoreError> {
+        let uid = if owner_user_id.is_boolean() {
+            None
+        } else {
+            owner_user_id.as_i64()
+        };
+        if validate_bind {
+            if task_id.is_empty() || uid.is_none_or(|n| n < 1) {
+                return Err(CoreError::value(
+                    "terminal delivery requires owned task identity",
+                ));
+            }
+            if !receiver_callable || already_bound {
+                return Err(CoreError::value(
+                    "terminal delivery requires one callable receiver",
+                ));
+            }
+            if has_preparer && !preparer_callable {
+                return Err(CoreError::value(
+                    "terminal persistence preparer must be callable",
+                ));
+            }
+        }
+        Ok(Self {
+            task_id: task_id.to_owned(),
+            owner_user_id: uid.unwrap_or(0),
+            prepared: None,
+            preparation_identity: None,
+            preparing: false,
+            acknowledged: false,
+            delivering: false,
+        })
+    }
+
+    pub fn begin_prepare(
+        &mut self,
+        actual_task_id: Option<&str>,
+        actual_owner_user_id: Option<i64>,
+        status: &str,
+        content: &str,
+        content_epoch: i64,
+        has_preparer: bool,
+    ) -> Result<Value, CoreError> {
+        validate_terminal_identity(
+            &self.task_id,
+            self.owner_user_id,
+            actual_task_id,
+            actual_owner_user_id,
+        )?;
+        if !is_terminal_status(status) || !has_preparer {
+            return Ok(json!({ "action": "none" }));
+        }
+        let identity = terminal_persistence_identity(status, content_epoch, content);
+        if let Some(ref prepared) = self.prepared {
+            if Some(&identity) != self.preparation_identity.as_ref() {
+                return Err(CoreError::value("terminal persistence input changed"));
+            }
+            return Ok(json!({ "action": "cached", "prepared": prepared }));
+        }
+        if self.preparing {
+            return Err(CoreError::runtime(
+                "recursive terminal persistence preparation",
+            ));
+        }
+        self.preparing = true;
+        Ok(json!({ "action": "prepare", "identity": identity }))
+    }
+
+    pub fn finish_prepare(
+        &mut self,
+        succeeded: bool,
+        value: Option<&Value>,
+        identity: Option<&Value>,
+    ) -> Result<Value, CoreError> {
+        self.preparing = false;
+        if !succeeded {
+            return Ok(Value::Null);
+        }
+        let canon = canonicalize_terminal_payload(value.unwrap_or(&Value::Null))?;
+        self.prepared = Some(canon.clone());
+        self.preparation_identity = identity.cloned();
+        Ok(json!({ "prepared": canon }))
+    }
+
+    pub fn begin_deliver(
+        &mut self,
+        actual_task_id: Option<&str>,
+        actual_owner_user_id: Option<i64>,
+        status: &str,
+    ) -> Result<Value, CoreError> {
+        validate_terminal_identity(
+            &self.task_id,
+            self.owner_user_id,
+            actual_task_id,
+            actual_owner_user_id,
+        )?;
+        if !is_terminal_status(status) || self.acknowledged {
+            return Ok(json!({ "action": "skip" }));
+        }
+        if self.delivering {
+            return Err(CoreError::runtime("recursive terminal delivery"));
+        }
+        self.delivering = true;
+        Ok(json!({ "action": "deliver" }))
+    }
+
+    pub fn finish_deliver(&mut self, acknowledged: bool, failed: bool) -> Result<Value, CoreError> {
+        self.delivering = false;
+        if !failed {
+            if !acknowledged {
+                return Err(CoreError::runtime("terminal receiver did not acknowledge"));
+            }
+            self.acknowledged = true;
+        }
+        Ok(Value::Bool(true))
+    }
+}
+
 // ── Principal ────────────────────────────────────────────────────────
 
 pub fn resolve_principal_key(

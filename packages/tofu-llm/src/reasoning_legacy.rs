@@ -302,3 +302,70 @@ pub fn compute_legacy_reasoning(
         "log_infos": log_infos,
     })
 }
+
+/// Prune family-disallowed sampling parameters directly on `body`.
+/// Mirrors `lib/llm/_reasoning_legacy.py::_prune_family_params`.
+pub fn prune_family_params(body: &mut Map<String, Value>, facts: &LegacyModelFacts) -> Vec<String> {
+    let mut removed: Vec<String> = Vec::new();
+    if (facts.is_kimi_k3 || facts.is_gpt5 || facts.is_gemini || facts.is_muse_spark)
+        && body.remove("temperature").is_some()
+    {
+        removed.push("temperature".to_owned());
+    }
+    if facts.is_claude_opus_47 {
+        for key in ["temperature", "top_p", "top_k"] {
+            if body.remove(key).is_some() {
+                removed.push(key.to_owned());
+            }
+        }
+    }
+    if facts.is_grok {
+        for key in ["presence_penalty", "frequency_penalty", "stop"] {
+            if body.remove(key).is_some() {
+                removed.push(key.to_owned());
+            }
+        }
+    }
+    removed
+}
+
+/// Apply legacy name-based reasoning directly onto `body` and return `log_infos`.
+pub fn apply_legacy_to_body(
+    body: &mut Map<String, Value>,
+    model: &str,
+    thinking_format: &str,
+    thinking_enabled: bool,
+    temperature: Option<&Value>,
+    effort: Option<&str>,
+    facts: &LegacyModelFacts,
+) -> Vec<String> {
+    let existing_kw = body.get("chat_template_kwargs").cloned();
+    let res = compute_legacy_reasoning(
+        model,
+        thinking_format,
+        thinking_enabled,
+        temperature,
+        effort,
+        existing_kw.as_ref().filter(|v| v.is_object()),
+        facts,
+    );
+    if let Some(pop_arr) = res.get("pop").and_then(Value::as_array) {
+        for k in pop_arr.iter().filter_map(Value::as_str) {
+            body.remove(k);
+        }
+    }
+    if let Some(set_obj) = res.get("set").and_then(Value::as_object) {
+        for (k, v) in set_obj {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    res.get("log_infos")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}

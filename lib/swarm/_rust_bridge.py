@@ -128,6 +128,7 @@ def _auto_build_cli() -> str:
                     'build',
                     '--locked',
                     '--offline',
+                    '--no-default-features',
                     '--target-dir',
                     str(cache_dir),
                     '--bin',

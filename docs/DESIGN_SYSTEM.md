@@ -591,9 +591,19 @@ flat accent buttons; and visual iteration required booting the full backend.
   hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
   is mounted.
 - Add `designs/ui-lab/` (`index.html` + `audit.py`): a pure-static visual
-  workbench that captures 20 scenes across `tofu`, `dark`, `light`, and 390px
-  mobile in ~13 seconds without booting the backend, producing screenshots plus
-  machine-readable contrast, luminance, overflow, provenance, and CSS-debt JSON.
+  workbench that captures 29 scenes (chat, composer, topbar, settings, settings
+  sub-panels, onboarding API form, context cards, paper reader, world empty,
+  dialogs) across `tofu`, `dark`, `light`, and 390px mobile without booting the
+  backend, producing screenshots plus machine-readable contrast, luminance,
+  overflow, provenance, `app-runtime.js` byte size, and CSS-debt JSON.
+- Eliminate all 83 `check_style_tokens.mjs` violations in
+  `14-conversation-context.css` (removing its `legacyTokenSha256` exemption so
+  `npm run check:styles` passes with 0 repo-wide violations), migrate
+  `settings/09-dropdown.css` and `settings/03-model-visibility.css` out of
+  `LEGACY_ALLOWLIST` (28 → 26), deepen Tofu `--info-text` to `#335E7A` (5.45:1
+  AA on `--info-bg`), and finish dark-mode parity across Settings sub-panels,
+  `.stg-field` inputs/labels, and the Log Clean banner (retiring 48 lines of
+  Tofu-only `.log-clean-*` overrides in `11-tofu-theme-foundation.css`).
 
 **Alternatives rejected:** A full big-bang CSS rewrite breaks existing visual
 contracts and drifts past the `1,500,000 B` stylesheet budget; keeping separate
@@ -601,5 +611,6 @@ per-theme override blocks in `11/12/13-tofu-theme-*.css` and
 `04-paper-reader-themes.css` caused the multi-era drift in the first place;
 removing `#debugToggle` or `#optimizerBadge` from DOM instead of folding them
 into a native `<details>` popover would break keyboard/diagnostic flows and
-existing tests.
+existing tests; refreshing `legacyTokenSha256` digests to hide raw hex colors
+would defeat the style-token ratchet.
 

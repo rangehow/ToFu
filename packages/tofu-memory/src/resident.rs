@@ -468,4 +468,24 @@ mod tests {
         assert_eq!(out["rows"].as_array().unwrap().len(), 2);
         assert_eq!(out["details"]["listing"], "walked");
     }
+
+    #[test]
+    fn refresh_requested_while_running_is_queued() {
+        let mut store = ResidentListingStore::new();
+        let begin = store.begin_snapshot("/tmp/q".into(), "project".into());
+        assert_eq!(begin["action"], "load");
+        store.publish_step(
+            "/tmp/q".into(),
+            "project".into(),
+            vec![mk_entry("q.md", "q", false)],
+            1.0,
+        );
+        let first = store.finish_load("/tmp/q".into(), "project".into(), "walked", None);
+        assert_eq!(first["start_refresh"], true);
+        let during = store.begin_snapshot("/tmp/q".into(), "project".into());
+        assert_eq!(during["action"], "hit");
+        assert_eq!(during["start_refresh"], false);
+        assert!(store.continue_refresh("/tmp/q".into(), "project".into(), false));
+        assert!(!store.continue_refresh("/tmp/q".into(), "project".into(), false));
+    }
 }

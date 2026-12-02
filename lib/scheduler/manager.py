@@ -907,20 +907,20 @@ def start_scheduler_worker(*, principal: PrincipalContext):
     elif not has_owner:
         logger.info('[Scheduler] Distributed scheduler has no implicit owner; personal built-in tasks and project/peer sweeps are disabled')
     dispatch = {
-        'daily_report': mgr._ensure_default_daily_report_task,
-        'provider_probe': mgr._ensure_default_provider_probe_task,
-        'model_intelligence': mgr._ensure_default_model_intelligence_task,
-        'optimizer': mgr._ensure_default_optimizer_task,
-        'storage_backup': mgr._ensure_default_storage_backup_task,
-        'storage_reclaim': mgr._ensure_default_storage_reclaim_task,
-        'reserve_reclaim': mgr._ensure_default_reserve_reclaim_task,
-        'proactive_digest': mgr._ensure_default_proactive_digest_task,
-        'proactive_quiet_release': mgr._ensure_default_proactive_quiet_release_task,
-        'router_portfolio_review': mgr._ensure_default_router_portfolio_review_task,
-        'router_health_checks': mgr._ensure_default_router_health_checks,
+        'daily_report': '_ensure_default_daily_report_task',
+        'provider_probe': '_ensure_default_provider_probe_task',
+        'model_intelligence': '_ensure_default_model_intelligence_task',
+        'optimizer': '_ensure_default_optimizer_task',
+        'storage_backup': '_ensure_default_storage_backup_task',
+        'storage_reclaim': '_ensure_default_storage_reclaim_task',
+        'reserve_reclaim': '_ensure_default_reserve_reclaim_task',
+        'proactive_digest': '_ensure_default_proactive_digest_task',
+        'proactive_quiet_release': '_ensure_default_proactive_quiet_release_task',
+        'router_portfolio_review': '_ensure_default_router_portfolio_review_task',
+        'router_health_checks': '_ensure_default_router_health_checks',
     }
     plan = _rust_call('manager.bootstrap_plan', {'has_owner': has_owner, 'backups_enabled': backups})
-    mgr.start(principal=principal, startup_tasks=tuple(dispatch[k] for k in plan))
+    mgr.start(principal=principal, startup_tasks=tuple(getattr(mgr, dispatch[k]) for k in plan))
     logger.info('[Scheduler] Background scheduler worker started')
     try:
         from lib.scheduler.timer import resume_active_timers

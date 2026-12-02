@@ -87,7 +87,7 @@ def _execute_continuation(timer: dict[str, Any]) -> TimerContinuationOutcome:
         return TimerContinuationOutcome('retry')
     if resolved['action'] == 'terminal_failed':
         logger.error('%s Terminal continuation failure: %s', pfx, resolved['reason'])
-        _mark_dispatch_failed(current, resolved['reason'], req=resolved['update'])
+        _mark_dispatch_failed(current, resolved['reason'])
         return TimerContinuationOutcome('closed')
     req, delivery = resolved['update'], str(resolved['delivery'])
     try:

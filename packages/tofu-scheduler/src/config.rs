@@ -115,6 +115,7 @@ pub fn assemble_task_config(
         "thinkingEnabled": thinking_enabled,
         "projectPaths": conversation.get("projectPaths").cloned().unwrap_or_else(|| json!([])),
         "readOnlyPaths": conversation.get("readOnlyPaths").cloned().unwrap_or_else(|| json!([])),
+        "disabledTools": conversation.get("disabledTools").cloned().unwrap_or_else(|| json!([])),
         "autoApply": conversation.get("autoApply").cloned().unwrap_or(Value::Bool(false)),
         "autopilot": false,
         "autopilotEnabled": false,

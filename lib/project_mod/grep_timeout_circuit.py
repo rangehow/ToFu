@@ -1,26 +1,16 @@
 """Owner-scoped cooldown for directory grep scans proven too slow.
 
-Responsibility: remember only that one ``(owner, target, include)`` scan timed
-out, then reject equivalent live directory walks for a short bounded window.
-The module never caches paths, patterns, file contents, or search results.
-
-Entry points are :func:`check`, :func:`record_timeout`, and
-:func:`record_success`. ``read_tools.tool_grep`` owns policy placement: an
-available tree index is always tried before this circuit, and a narrower path
-or different include glob is a different key. Dependencies are deliberately
-limited to the standard library so this resource guard stays usable from every
-project-tool execution path.
+Single-path pure-Rust implementation backed by ``packages/tofu-project``
+via ``lib.project_mod._rust_bridge`` (zero Python fallback).
 """
 
 from __future__ import annotations
 
-import hashlib
-import os
-import threading
-import time
-from collections import OrderedDict
 from dataclasses import dataclass
+import os
+import time
 
+from lib.project_mod import _rust_bridge
 
 _DEFAULT_COOLDOWN_SECONDS = 300.0
 _MAX_COOLDOWN_SECONDS = 900.0
@@ -40,16 +30,6 @@ class CircuitDecision:
         """Log first/power-of-two rejections without unbounded log growth."""
         count = self.rejection_count
         return count == 1 or count & (count - 1) == 0
-
-
-@dataclass
-class _CircuitEntry:
-    blocked_until: float
-    rejection_count: int = 0
-
-
-_lock = threading.RLock()
-_entries: OrderedDict[str, _CircuitEntry] = OrderedDict()
 
 
 def _env_float(name: str, default: float, maximum: float) -> float:
@@ -86,88 +66,80 @@ def entry_capacity() -> int:
     )
 
 
-def _key(owner_user_id, target: str, include: str | None) -> str | None:
-    """Return a fixed-width key, or None when no explicit owner was supplied."""
-    if owner_user_id is None or str(owner_user_id).strip() == '':
+def _norm_owner(owner_user_id) -> str | None:
+    if owner_user_id is None:
         return None
-    normalized_target = os.path.normcase(os.path.abspath(target))
-    material = '\0'.join((str(owner_user_id), normalized_target, str(include or '')))
-    return hashlib.sha256(material.encode('utf-8', 'surrogateescape')).hexdigest()
+    text = str(owner_user_id)
+    return None if text.strip() == '' else text
 
 
-def _prune(now: float) -> None:
-    expired = [key for key, entry in _entries.items()
-               if entry.blocked_until <= now]
-    for key in expired:
-        _entries.pop(key, None)
-    capacity = entry_capacity()
-    while len(_entries) > capacity:
-        _entries.popitem(last=False)
+def _norm_target(target: str) -> str:
+    return os.path.normcase(os.path.abspath(target))
 
 
 def check(owner_user_id, target: str, include: str | None = None,
           *, now: float | None = None) -> CircuitDecision | None:
-    """Return cooldown evidence for an equivalent live scan, else None.
-
-    Missing owner identity intentionally disables the shared state. Production
-    dispatch passes the authenticated task owner; legacy/direct callers retain
-    their historical behavior rather than sharing an anonymous circuit.
-    """
-    key = _key(owner_user_id, target, include)
-    if key is None or cooldown_seconds() <= 0:
+    """Return cooldown evidence for an equivalent live scan, else None."""
+    owner = _norm_owner(owner_user_id)
+    cooldown = cooldown_seconds()
+    if owner is None or cooldown <= 0:
         return None
-    observed_at = time.monotonic() if now is None else now
-    with _lock:
-        _prune(observed_at)
-        entry = _entries.get(key)
-        if entry is None:
-            return None
-        entry.rejection_count += 1
-        _entries.move_to_end(key)
-        return CircuitDecision(
-            remaining_seconds=max(0.0, entry.blocked_until - observed_at),
-            rejection_count=entry.rejection_count,
-        )
+    observed_at = time.monotonic() if now is None else float(now)
+    res = _rust_bridge.call('grep_circuit_check', {
+        'owner': owner,
+        'target': _norm_target(target),
+        'include': include,
+        'now': observed_at,
+        'cooldown_s': cooldown,
+        'capacity': entry_capacity(),
+    })
+    if res is None:
+        return None
+    return CircuitDecision(
+        remaining_seconds=float(res['remaining_seconds']),
+        rejection_count=int(res['rejection_count']),
+    )
 
 
 def record_timeout(owner_user_id, target: str, include: str | None = None,
                    *, now: float | None = None) -> None:
     """Open or extend the bounded cooldown after a real backend timeout."""
-    key = _key(owner_user_id, target, include)
+    owner = _norm_owner(owner_user_id)
     cooldown = cooldown_seconds()
-    if key is None or cooldown <= 0:
+    if owner is None or cooldown <= 0:
         return
-    observed_at = time.monotonic() if now is None else now
-    with _lock:
-        _prune(observed_at)
-        _entries[key] = _CircuitEntry(blocked_until=observed_at + cooldown)
-        _entries.move_to_end(key)
-        _prune(observed_at)
+    observed_at = time.monotonic() if now is None else float(now)
+    _rust_bridge.call('grep_circuit_record_timeout', {
+        'owner': owner,
+        'target': _norm_target(target),
+        'include': include,
+        'now': observed_at,
+        'cooldown_s': cooldown,
+        'capacity': entry_capacity(),
+    })
 
 
 def record_success(owner_user_id, target: str, include: str | None = None) -> None:
     """Clear old slow-root evidence after an equivalent search succeeds."""
-    key = _key(owner_user_id, target, include)
-    if key is None:
+    owner = _norm_owner(owner_user_id)
+    if owner is None:
         return
-    with _lock:
-        _entries.pop(key, None)
+    _rust_bridge.call('grep_circuit_record_success', {
+        'owner': owner,
+        'target': _norm_target(target),
+        'include': include,
+    })
 
 
 def snapshot(*, now: float | None = None) -> dict[str, int | float]:
     """Return content-free resource evidence for tests and diagnostics."""
-    observed_at = time.monotonic() if now is None else now
-    with _lock:
-        _prune(observed_at)
-        return {
-            'activeEntries': len(_entries),
-            'entryCapacity': entry_capacity(),
-            'cooldownSeconds': cooldown_seconds(),
-            'fastRejections': sum(
-                entry.rejection_count for entry in _entries.values()),
-        }
+    observed_at = time.monotonic() if now is None else float(now)
+    return _rust_bridge.call('grep_circuit_snapshot', {
+        'now': observed_at,
+        'cooldown_s': cooldown_seconds(),
+        'capacity': entry_capacity(),
+    })
 
 
 def _reset_for_tests() -> None:
-    with _lock:
-        _entries.clear()
+    _rust_bridge.call('grep_circuit_reset')

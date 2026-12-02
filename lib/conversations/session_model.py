@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import audit_log
 
 SETTING = 'modelOverride'
@@ -104,20 +105,11 @@ def apply_session_policy(conversation_id: str, config: dict, *, owner: int,
 
 
 def validate_request(arguments: Mapping) -> tuple[str, str | None, str]:
-    """``(conversation_id, model or None, reason)`` of a model change, before any effect or record.
-
-    The model bound is the router contract's ``id`` (1–256 characters), the
-    shape a delegated action's audit target records.
-    """
-    for name in ('conversation_id', 'reason', 'idempotency_key'):
-        if not isinstance(arguments.get(name), str) or not arguments[name].strip():
-            raise ValueError(f'{name} is required')
-    model = arguments.get('model')
-    if model is not None and (not isinstance(model, str) or not model.strip() or len(model.strip()) > 256):
-        raise ValueError('model must be a model id of 1–256 characters, or null to clear the session override')
-    if len(arguments['reason']) > 2048:
-        raise ValueError('reason exceeds 2048 characters')
-    return arguments['conversation_id'], (model or '').strip() or None, arguments['reason']
+    """``(conversation_id, model or None, reason)`` of a model change, before any effect or record."""
+    res = _rb.invoke('restart_session', 'validate_session_model_request',
+        arguments=dict(arguments) if isinstance(arguments, Mapping) else arguments,
+    )
+    return res['conversation_id'], res['model'], res['reason']
 
 
 def store_session_model(conversation_id: str, model: str | None, *, owner: int,

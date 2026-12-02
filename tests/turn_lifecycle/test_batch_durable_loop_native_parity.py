@@ -1,26 +1,22 @@
-"""Native durable-row reconciliation and batch bisection loop match the oracle."""
+"""Single-path Rust durable-row reconciliation and batch bisection loop."""
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from lib import turn_lifecycle as life
+from lib.storage.errors import StorageError
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(life._native is None,
-                       reason='native turn-lifecycle extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 
-def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
-
-
-def _stamp(value):
-    return {'stamped': value}
+def test_python_batch_durable_loop_fallbacks_are_deleted():
+    for name in (
+        '_python_task_event_rows_durable',
+        '_python_drive_task_event_batches',
+    ):
+        assert not hasattr(life, name)
 
 
 def _entry(*events, sequence=1):
@@ -35,64 +31,60 @@ def _entry(*events, sequence=1):
 
 
 def _rows_for(entry):
+    from lib.event_envelope import stamp_event_format_envelope
+    from lib.task_replay.persistence_projection import project_event_usage_for_storage
     rows = [*(entry.task_event.get('preceding_events') or ()),
             entry.task_event]
-    return {row['sequence']: {'stamped': row['event']} for row in rows}
+    return {
+        row['sequence']: stamp_event_format_envelope(project_event_usage_for_storage(row['event']))
+        for row in rows
+    }
 
 
-def _read(rows, calls=None):
-    def read_events(task_id, *, since_event_id, limit, raise_on_error):
+def _reconcile(monkeypatch, entries, stored, calls=None):
+    def fake_read(task_id, *, since_event_id, limit, raise_on_error):
         if calls is not None:
             calls.append((task_id, since_event_id, limit, raise_on_error))
         return [{'event_id': sequence, 'payload': payload}
-                for sequence, payload in rows.items()]
-    return read_events
+                for sequence, payload in stored.items()]
+
+    monkeypatch.setattr('lib.tasks_pkg.event_log.read_events', fake_read)
+    return life._task_event_rows_durable('t', entries)
 
 
-def _reconcile(entries, stored, calls=None):
-    return life._native.task_event_rows_durable(
-        't', entries, _stamp, lambda event: event, _canonical,
-        _read(stored, calls))
-
-
-def test_missing_rows_are_not_durable():
+def test_missing_rows_are_not_durable(monkeypatch):
     entry = _entry({'type': 'delta'}, sequence=2)
-    assert _reconcile([entry], {}) == ('missing', '')
+    assert _reconcile(monkeypatch, [entry], {}) is False
 
 
-def test_matching_rows_are_durable():
+def test_matching_rows_are_durable(monkeypatch):
     entry = _entry({'type': 'delta'}, {'type': 'done'}, sequence=2)
-    stored = {sequence: {'stamped': event} for sequence, event in {
-        1: {'type': 'delta'}, 2: {'type': 'done'}}.items()}
-    assert _reconcile([entry], stored) == ('durable', '')
+    assert _reconcile(monkeypatch, [entry], _rows_for(entry)) is True
 
 
-def test_partial_rows_are_a_conflict():
+def test_partial_rows_are_a_conflict(monkeypatch):
     entry = _entry({'type': 'delta'}, sequence=2)
-    stored = {2: {'stamped': {'type': 'done'}}}
-    status, message = _reconcile([entry], stored)
-    assert status == 'conflict'
-    assert message == ('Turn event batch is partially durable; '
-                       'refusing to rebase it')
+    stored = {2: {'type': 'done'}}
+    with pytest.raises(StorageError, match='partially durable'):
+        _reconcile(monkeypatch, [entry], stored)
 
 
-def test_extra_durable_rows_are_ignored():
+def test_extra_durable_rows_are_ignored(monkeypatch):
     entry = _entry({'type': 'delta'}, sequence=2)
-    stored = {2: {'stamped': {'type': 'delta'}},
-              99: {'stamped': {'type': 'other'}}}
-    assert _reconcile([entry], stored) == ('durable', '')
+    stored = {**_rows_for(entry), 99: {'type': 'other'}}
+    assert _reconcile(monkeypatch, [entry], stored) is True
 
 
-def test_read_range_covers_the_complete_carrier():
+def test_read_range_covers_the_complete_carrier(monkeypatch):
     entry = _entry({'type': 'a'}, {'type': 'b'}, sequence=3)
     calls = []
-    assert _reconcile([entry], _rows_for(entry), calls) == ('durable', '')
+    assert _reconcile(monkeypatch, [entry], _rows_for(entry), calls) is True
     assert calls == [('t', 0, 3, True)]
 
 
-def test_empty_entries_raise():
+def test_empty_entries_raise(monkeypatch):
     with pytest.raises(ValueError):
-        _reconcile([], {})
+        _reconcile(monkeypatch, [], {})
 
 
 class _BatchEntry:
@@ -101,7 +93,7 @@ class _BatchEntry:
         self.outcome = None
 
 
-def _run(driver, scenario, count=4):
+def _run(scenario, count=4):
     entries = [_BatchEntry(index + 1) for index in range(count)]
     calls = []
 
@@ -115,7 +107,7 @@ def _run(driver, scenario, count=4):
             entry.outcome = 'carried'
         return True
 
-    driver(entries, chunk, per_event)
+    life._drive_task_event_batches(entries, chunk, per_event)
     return calls, [entry.outcome for entry in entries]
 
 
@@ -141,18 +133,20 @@ def _stop(pending, calls):
     return False, True, None
 
 
-@pytest.mark.parametrize('scenario', [
-    _commit_all, _refuse_then_commit, _unsupported_then_per_event, _stop,
-])
-def test_batch_driver_matches_python_loop(scenario):
-    native = _run(life._native.drive_task_event_batches, scenario)
-    oracle = _run(life._python_drive_task_event_batches, scenario)
-    assert native == oracle
+def test_commit_all_scenario():
+    calls, outcomes = _run(_commit_all)
+    assert calls == [('chunk', [1, 2, 3, 4])]
+    assert outcomes == ['carried'] * 4
+
+
+def test_unsupported_falls_back_to_per_event():
+    calls, outcomes = _run(_unsupported_then_per_event)
+    assert calls == [('chunk', [1, 2, 3, 4]), ('per_event', [1, 2, 3, 4])]
+    assert outcomes == ['carried'] * 4
 
 
 def test_bisection_processes_head_middle_tail_in_order():
-    calls, outcomes = _run(
-        life._native.drive_task_event_batches, _refuse_then_commit, count=5)
+    calls, outcomes = _run(_refuse_then_commit, count=5)
     assert calls == [
         ('chunk', [1, 2, 3, 4, 5]),
         ('chunk', [1, 2]),
@@ -162,7 +156,6 @@ def test_bisection_processes_head_middle_tail_in_order():
 
 
 def test_committed_false_stops_the_loop():
-    calls, outcomes = _run(
-        life._native.drive_task_event_batches, _stop, count=3)
+    calls, outcomes = _run(_stop, count=3)
     assert calls == [('chunk', [1, 2, 3])]
     assert outcomes == [None, None, None]

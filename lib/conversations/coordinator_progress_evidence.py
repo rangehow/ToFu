@@ -23,6 +23,7 @@ Attempt/Turn readers.
 """
 from __future__ import annotations
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -33,25 +34,7 @@ _STALLED_IN_PROGRESS_PHASES = frozenset({'ready_to_dispatch', 'ended', 'delivere
 
 def _phase_for_unlinked(task):
     """The phase of a row with no linked Worker, from its status and typed blocker only."""
-    status = task['status']
-    if status not in _OPEN:
-        return status
-    blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
-    kind = blocker.get('kind')
-    if kind == 'needs_external_resource':
-        return 'limit' if blocker.get('unavailable') is True else 'waiting'
-    if kind in ('blocked_by_dependency', 'needs_owner_decision'):
-        return 'waiting'
-    if kind == 'next_action':
-        if status == 'pending':
-            # The pending idle flag owns whether the action names real work
-            # (a generic "keep working" is idle there and here alike).
-            from .coordinator_progress import task_is_idle
-            return 'idle' if task_is_idle(task) else 'ready_to_dispatch'
-        return 'ready_to_dispatch'
-    if status == 'in_progress':
-        return 'unverified'
-    return 'idle'
+    return _rb.call('continuation', {'action': 'phase_for_unlinked', 'task': task})
 
 
 def _assignment_phase(service, row, *, evidence=None):
@@ -66,16 +49,11 @@ def _assignment_phase(service, row, *, evidence=None):
 
 
 def _last_evidence(repository, row, *, evidence=None):
-    """Epoch milliseconds of the newest real event of ``row``'s Attempt and Turn.
-
-    The immutable association names the Attempt; a queued assignment without
-    one falls back to its grant creation (a dispatch event, not a board write).
-    ``evidence`` answers the same reads from the board read's batch.
-    """
+    """Epoch milliseconds of the newest real event of ``row``'s Attempt and Turn."""
     execution = row.get('execution') or {}
     attempt_id = execution.get('attemptId')
     owner = (row.get('grant') or {}).get('owner') if evidence is not None else getattr(repository, 'owner', None)
-    stamps = []
+    attempt, turn = None, None
     if attempt_id:
         if not isinstance(execution.get('turnId'), str) or not execution['turnId']:
             return None
@@ -84,52 +62,23 @@ def _last_evidence(repository, row, *, evidence=None):
                        else repository.get_attempt(attempt_id))
         except Exception:
             return None
-        if (not isinstance(attempt, dict) or attempt.get('attemptId') != attempt_id
-                or attempt.get('turnId') != execution.get('turnId')
-                or attempt.get('conversationId') != row['request']['recipientId']):
-            return None
-    else:
-        if row.get('execution') is not None:
-            return None
-        attempt = None
-    if isinstance(attempt, dict):
-        for field in ('createdAt', 'startedAt', 'settledAt'):
-            value = attempt.get(field)
-            if type(value) is int and value > 0:
-                stamps.append(value)
-        turn_id = attempt.get('turnId')
-        if turn_id:
+        if isinstance(attempt, dict) and attempt.get('turnId'):
             try:
-                turn = (evidence.metadata_turn(owner, row['request']['recipientId'], turn_id)
+                turn = (evidence.metadata_turn(owner, row['request']['recipientId'], attempt['turnId'])
                         if evidence is not None else
-                        repository.turn_get(row['request']['recipientId'], turn_id,
+                        repository.turn_get(row['request']['recipientId'], attempt['turnId'],
                                             user_id=repository.owner, include_projection=False))
             except Exception:
                 turn = None
-            if (not isinstance(turn, dict) or turn.get('turnId') != execution.get('turnId')
-                    or turn.get('conversationId') != row['request']['recipientId']
-                    or turn.get('actor') != 'assistant'):
-                return None
-            if isinstance(turn, dict):
-                for field in ('createdAt', 'updatedAt'):
-                    value = turn.get(field)
-                    if type(value) is int and value > 0:
-                        stamps.append(value)
-    if not attempt_id and not stamps:
-        created = (row.get('grant') or {}).get('createdAt')
-        if type(created) in (int, float) and created > 0:
-            stamps.append(int(created * 1000))
-    return max(stamps) if stamps else None
+    return _rb.invoke('conversations_ext', 'extract_last_evidence_ms',
+                      row=row, attempt=attempt, turn=turn)
 
 
 def _owned_assignment(row, owner, project, scope, tenant_id):
     """Whether a row is exactly this owner, tenant, project and binding's assignment."""
-    request, grant = row.get('request') or {}, row.get('grant') or {}
-    return (request.get('projectPath') == project
-            and request.get('coordinatorId') == scope['coordinatorId']
-            and grant.get('owner') == owner
-            and 'tenant' in grant and grant['tenant'] == tenant_id
-            and grant.get('bindingRevision') == scope['bindingRevision'])
+    return bool(_rb.invoke('continuation', 'owned_assignment',
+        row=row, owner=int(owner), project=project, scope=scope, tenant_id=tenant_id,
+    ))
 
 
 def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, witness=None):
@@ -184,48 +133,20 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     except Exception:
         logger.debug('Task history unavailable for board progress evidence', exc_info=True)
         records = []
-    history = {record['key']: record for record in records if isinstance(record, dict) and record.get('key')}
-
-    work = {}
-    for group in [work_evidence or {}] + list((work_evidence or {}).get('additionalRequests') or []):
-        for row in group.get('rows') or ():
-            for task_key in row.get('taskKeys') or ():
-                work.setdefault(task_key, row)
-
-    # Find actual shared links first, so distinct assignments retain no copied
-    # documents or reusable evidence. This is an exact identity test, not a
-    # size-dependent threshold, and preserves board order.
-    links, uses = [], {}
-    for task, task_key in zip(tasks, keys):
-        check_cancelled()
-        record = history.get(task_key) or {}
-        blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
-        blocker_id = blocker.get('assignmentId') if blocker.get('kind') == 'active_dispatch' else None
-        work_row = work.get(task_key)
-        assignment_id = blocker_id or (work_row or {}).get('assignmentId') or record.get('lastAssignmentId')
-        source = ('active_dispatch' if assignment_id == blocker_id else
-                  'board_key' if assignment_id == (work_row or {}).get('assignmentId') else
-                  'history' if assignment_id else None)
-        links.append((task, task_key, assignment_id, source, work_row))
-        if hydrate and assignment_id and task['status'] in _OPEN:
-            uses[assignment_id] = uses.get(assignment_id, 0) + 1
+    plan = _rb.invoke('conversations_ext', 'plan_progress_links',
+                      tasks=tasks, keys=keys, records=records,
+                      work_evidence=work_evidence, hydrate=bool(hydrate))
+    links = [(item['task'], item['taskKey'], item['assignmentId'], item['source'], item['workRow'])
+             for item in plan['links']]
+    uses, open_ids = plan['uses'], plan['openIds']
+    check_cancelled()
 
     repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
     service = ProjectDispatchService(repository)
-    # Resolve each open link once. Successful documents also seed one batched
-    # Attempt/Turn/workspace read; failures are not memoized and retry per row.
     resolved, batch_answers = {}, set()
     if hydrate:
-        open_ids = []
-        for task, _, assignment_id, _, _ in links:
-            if assignment_id and task['status'] in _OPEN and assignment_id not in open_ids:
-                open_ids.append(assignment_id)
-        missing = []
-        if witness is not None:
-            cached = {ident for ident in open_ids if witness.has_assignment(ident)}
-            missing = [ident for ident in open_ids if ident not in cached]
-        else:
-            missing = list(open_ids)
+        missing = ([ident for ident in open_ids if not witness.has_assignment(ident)]
+                   if witness is not None else list(open_ids))
         if missing and witness is not None and repository.storage_version == 2:
             check_cancelled()
             try:
@@ -333,8 +254,5 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                     evidence['phase'] = 'unknown'
                     evidence.pop('conversationId', None)
                     evidence.pop('lastEvidenceAt', None)
-    stalled = [evidence['taskKey'] for evidence in rows
-               if evidence['status'] == 'in_progress' and evidence['phase'] in _STALLED_IN_PROGRESS_PHASES]
-    unverified = [evidence['taskKey'] for evidence in rows
-                  if evidence['status'] == 'in_progress' and evidence['phase'] == 'unverified']
-    return rows, stalled, unverified
+    summary = _rb.invoke('continuation', 'progress_stalled_and_unverified', rows=rows)
+    return rows, summary['stalled'], summary['unverified']

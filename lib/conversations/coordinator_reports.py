@@ -15,11 +15,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import lru_cache
-import hashlib
 import json
 from pathlib import Path
 import uuid
 
+from lib.conversations import _rust_bridge as _rb
 from lib.conversations.project_coordination import ProjectCoordinationRepository
 from lib.conversations.project_identity import normalize_project_path, project_channel_key
 from lib.identity import require_user_id
@@ -45,15 +45,15 @@ def validate_report(value, definition):
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    return _rb.call('project_domain', {'action': 'report_digest', 'value': value})
 
 
 def _head_key(owner, project):
-    return str(owner) + ':' + _digest(project)
+    return _rb.invoke('project_domain', 'report_head_key', owner=int(owner), project=project)
 
 
 def _intent_key(scope, request):
-    return _head_key(scope['owner'], scope['projectPath']) + ':' + _digest([scope, request['idempotency_key']])
+    return _rb.invoke('project_domain', 'report_intent_key', scope=scope, idempotency_key=request['idempotency_key'])
 
 
 class CoordinatorReports:
@@ -200,20 +200,12 @@ class CoordinatorReports:
             self._scope(scope)
             row = self._record(POLICY['headNamespace'], self.key, 'reportHead')
             original = row['value'] if row else None
-            if original and original['scope']['bindingRevision'] > scope['bindingRevision']:
-                raise PermissionError('Coordinator binding changed')
-            current = deepcopy(original) if original and original['scope'] == scope else None
-            if pointer is not None:
-                if current is None:
-                    current = {'scope': scope, 'latest': pointer, 'readOrdinal': -1}
-                elif pointer['ordinal'] > current['latest']['ordinal']:
-                    current['latest'] = pointer
-                elif pointer['ordinal'] == current['latest']['ordinal'] and pointer != current['latest']:
-                    raise StorageError('database_integrity', 'Report ordinal has conflicting identity')
-            elif current and current['latest']['turnId'] == read_id:
-                current['readOrdinal'] = max(current['readOrdinal'], current['latest']['ordinal'])
-            if current is None or current == original:
+            res = _rb.invoke('conversations_ext', 'compute_report_head_change',
+                original=original, scope=scope, pointer=pointer, read_id=read_id,
+            )
+            if not res['changed']:
                 return
+            current = res['current']
             validate_report(current, 'reportHead')
             try:
                 self._put(POLICY['headNamespace'], self.key, current, row['version'] if row else 0)
@@ -258,16 +250,12 @@ class CoordinatorReports:
         self._scope(scope)  # A read racing replacement must not show old-team content.
         if turn is None:
             return result
-        if (turn['conversationId'] != scope['coordinatorId']
-                or turn['actor'] != 'assistant' or turn['ordinal'] != pointer['ordinal']
-                or turn['kind'] != 'coordinator_report.' + pointer['kind']):
-            raise StorageError('database_integrity', 'Coordinator report message is unavailable')
-        result['latest'] = {**pointer, 'content': turn['projection'].get('content', '')}
-        translated = ' '.join(str(turn['projection'].get('translatedContent') or '').partition('\n\n')[0].split())
-        if translated:
-            limit = CONTRACT['$defs']['reportState']['properties']['latest']['anyOf'][1]['properties']['translatedTitle']['maxLength']
-            result['latest']['translatedTitle'] = translated if len(translated) <= limit else translated[:limit - 1] + '\u2026'
-        result['unread'] = pointer['ordinal'] > head['readOrdinal']
+        limit = CONTRACT['$defs']['reportState']['properties']['latest']['anyOf'][1]['properties']['translatedTitle']['maxLength']
+        formatted = _rb.invoke('conversations_ext', 'format_report_read_latest',
+            scope=scope, head=head, turn=turn, translated_limit=int(limit),
+        )
+        result['latest'] = formatted['latest']
+        result['unread'] = formatted['unread']
         validate_report(result, 'reportState')
         return result
 

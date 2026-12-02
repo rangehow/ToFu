@@ -70,59 +70,37 @@ import logging
 import time
 import uuid
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 logger = get_logger(__name__)
 
 RESTART_PAUSED_NAMESPACE = 'conversation.restart_paused.v1'
 RESUME_OPERATIONS = ('continue', 'checkpoint_resume')
-# The conversation_sync_v3 round-actor enum of input Turns.
 INPUT_ACTORS = frozenset({'human', 'critic', 'virtual_user'})
 
 
 def unknown_effects_to_review(turn: Mapping | None) -> list[dict]:
-    """The calls a restart cut off with an unknown side effect, as the settlement names them.
-
-    Durable worker recovery names them (``error.unknownEffects``) when it
-    settles an Attempt whose process died mid-call. No automated path continues
-    such a Turn in place: its owner (a Worker's Coordinator, or the human)
-    checks them first. Every other restart interruption resumes by itself.
-    """
-    settlement = turn.get('settlement') if isinstance(turn, Mapping) else None
-    error = settlement.get('error') if isinstance(settlement, Mapping) else None
-    effects = error.get('unknownEffects') if isinstance(error, Mapping) else None
-    return [dict(item) for item in effects if isinstance(item, Mapping)] if isinstance(effects, list) else []
+    """The calls a restart cut off with an unknown side effect, as the settlement names them."""
+    return _rb.invoke('restart_session', 'unknown_effects_to_review',
+        turn=dict(turn) if isinstance(turn, Mapping) else turn,
+    )
 
 
 def describe_unknown_effects(effects) -> str:
-    return ('the restart cut off ' + ', '.join(f"{item.get('toolName')} {item.get('toolCallId')}"
-                                              for item in effects)
-            + ' with an unknown side effect; check what each changed before continuing it')
+    return _rb.invoke('restart_session', 'describe_unknown_effects',
+        effects=[dict(item) if isinstance(item, Mapping) else item for item in (effects or ())],
+    )
 
 
 def lane_tail_verdict(turn: Mapping, later_turns, *, interrupted_at=None) -> dict:
-    """Whether a later input moved past ``turn``, and how many Turns follow it.
-
-    ``later_turns`` are the Turns after ``turn`` on its lane, oldest first.
-    ``supersededBy`` is the first later input Turn that is not an appended
-    (ingested) record: the newer input owns the lane, so the Turn is not
-    resumed. Without one the Turn resumes in place, whatever appended records
-    follow it: a resume preserves every later Turn. ``tail`` and ``later``
-    describe the lane; ``queued`` says the superseding input was accepted
-    before the interruption (``interrupted_at``: the interrupted Attempt's
-    settledAt).
-    Pure: both resume owners (this pass and project dispatch recovery) supply
-    the later Turns through their own read ports.
-    """
-    later = list(later_turns)
-    superseding = next((row for row in later if row.get('actor') in INPUT_ACTORS
-                        and row.get('kind') != 'ingested'
-                        and (row.get('settlement') or {}).get('cause') != 'ingested'), None)
-    accepted = (superseding or {}).get('createdAt')
-    return {'tail': not later, 'later': len(later),
-            'supersededBy': superseding.get('turnId') if superseding else None,
-            'queued': (superseding is not None and interrupted_at is not None
-                       and isinstance(accepted, (int, float)) and accepted < interrupted_at)}
+    """Whether a later input moved past ``turn``, and how many Turns follow it."""
+    return _rb.invoke('restart_session', 'lane_tail_verdict',
+        later_turns=[dict(row) if isinstance(row, Mapping) else row for row in later_turns],
+        interrupted_at=interrupted_at
+                           if isinstance(interrupted_at, (int, float)) and not isinstance(interrupted_at, bool)
+                           else None,
+    )
 # The storage record.list protocol maximum per page.
 _RECORD_LIST_LIMIT = 1000
 
@@ -269,27 +247,14 @@ def _candidates(records: list[dict], boot_recovered: list[dict]) -> list[dict]:
         if isinstance(accepted, (int, float)) and accepted < boot_identity.BOOT_TS:
             named.extend({'owner': int(notice['owner']), 'conversationId': str(conversation)}
                          for conversation in notice.get('interrupted') or ())
-    recorded = {(item['owner'], item['conversationId']) for item in named if item.get('turnId')}
-    candidates: dict[tuple, dict] = {}
-    for item in named:
-        pair = (item['owner'], item['conversationId'])
-        if item.get('turnId') or pair not in recorded:
-            candidates.setdefault((*pair, item.get('turnId')), {'turnId': None, 'attemptId': None, **item})
-    return list(candidates.values())
+    return _rb.call('restart_session', {'action': 'merge_restart_candidates', 'named': named})
 
 
 def _pause(previous_shutdown) -> dict | None:
     """Why this generation's automatic resume stands down: ``{'guard', 'reason'}``, or None."""
-    if not isinstance(previous_shutdown, Mapping):
-        return None
-    if previous_shutdown.get('restart_storm'):
-        return {'guard': 'restart_storm',
-                'reason': ('restart storm: the server is in a crash loop, so automatic resume stands '
-                           'down and cannot re-run paid turns into it; Continue it when the server is stable')}
-    if previous_shutdown.get('verdict') == 'clean' and previous_shutdown.get('reason') == 'manual':
-        return {'guard': 'manual_shutdown',
-                'reason': 'manual shutdown: the owner stopped the server, so nothing resumes by itself'}
-    return None
+    return _rb.invoke('restart_session', 'pause_reason',
+        previous_shutdown=dict(previous_shutdown) if isinstance(previous_shutdown, Mapping) else None,
+    )
 
 
 def _stand_down(previous_shutdown) -> str:
@@ -298,27 +263,19 @@ def _stand_down(previous_shutdown) -> str:
 
 
 def automatic_resume_pause() -> dict | None:
-    """This generation's stand-down of automatic resume (``{'guard', 'reason'}``), or None.
-
-    The settlement of a Turn this generation's recovery interrupts carries it
-    (``worker_recovery``), and the restart notice reports it, so a paused
-    resume is never silent.
-    """
+    """This generation's stand-down of automatic resume (``{'guard', 'reason'}``), or None."""
     return _pause(_PREVIOUS_SHUTDOWN)
 
 
-# Where one candidate's work stands after the pass. ``lost`` work stays
-# interrupted until its owner acts; every other disposition is accounted for.
 DISPOSITIONS = ('resumed', 'already_continued', 'handed_off', 'superseded', 'not_interrupted', 'lost')
 
 
 def _result(owner, conversation_id, outcome, reason='', *, disposition=None, **fields) -> dict:
-    if disposition is None:
-        disposition = {'resumed': 'resumed', 'superseded': 'superseded'}.get(outcome, 'lost')
-    return {'owner': owner, 'conversationId': conversation_id, 'outcome': outcome, 'reason': reason,
-            'disposition': disposition,
-            'turnId': fields.get('turnId'), 'attemptId': fields.get('attemptId'),
-            'operation': fields.get('operation'), 'supersededBy': fields.get('supersededBy')}
+    return _rb.invoke('restart_session', 'restart_result_row',
+        owner=owner, conversation_id=str(conversation_id), outcome=str(outcome), reason=str(reason),
+        disposition=disposition, turn_id=fields.get('turnId'), attempt_id=fields.get('attemptId'),
+        operation=fields.get('operation'), superseded_by=fields.get('supersededBy'),
+    )
 
 
 def _lane_tail(owner: int, conversation_id: str) -> dict | None:
@@ -394,13 +351,7 @@ def _superseded(verdict: Mapping) -> str:
 
 def _reply_state(later: list[dict], input_id: str) -> str:
     """How the reply to the superseding input stands, when the lane holds one."""
-    after = False
-    for row in later:
-        if row.get('turnId') == input_id:
-            after = True
-        elif after and row.get('actor') not in INPUT_ACTORS and not _appended(row):
-            return f'; its reply is {row.get("status")}'
-    return ''
+    return _rb.invoke('restart_session', 'reply_state', later=later, input_id=str(input_id))
 
 
 def _resume_accepted_turn(owner: int, conversation_id: str, turn: Mapping, option: Mapping,
@@ -445,84 +396,53 @@ def resume_conversation(owner: int, conversation_id: str, *, turn_id: str | None
     if turn is None:
         return skip('its interrupted Turn no longer exists' if turn_id else 'no Turn on its main lane',
                     disposition='not_interrupted', turnId=turn_id, attemptId=attempt_id)
-    ids = {'turnId': turn.get('turnId'), 'attemptId': turn.get('currentAttemptId')}
-    if (turn.get('laneId') or 'main') != 'main':
-        return skip(f'it runs on lane {turn.get("laneId")}, not the main lane', **ids)
-    if attempt_id and turn.get('currentAttemptId') != attempt_id:
-        return skip(f'already continued in Attempt {turn.get("currentAttemptId")}',
-                    disposition='already_continued', **ids)
-    settlement = turn.get('settlement') or {}
-    if turn.get('status') != 'interrupted':
-        return skip(f'its Turn is {turn.get("status")}, not interrupted', disposition='not_interrupted', **ids)
-    if settlement.get('cause') != 'server_restart':
-        return skip(f'interrupted by {settlement.get("cause") or "an unknown cause"}, not by the restart',
-                    disposition='not_interrupted', **ids)
+    pre1 = _rb.invoke('conversations_ext', 'resume_conversation_precheck',
+        owner=owner, conversation_id=str(conversation_id), turn=turn, later=later, attempt=None,
+        expected_attempt_id=attempt_id,
+    )
+    if not pre1['ok']:
+        return pre1['result']
     attempt = turns.get_attempt(turn['currentAttemptId'], user_id=owner, include_execution_config=True)
-    verdict = lane_tail_verdict(turn, later, interrupted_at=attempt.get('settledAt'))
-    if verdict['supersededBy']:
-        return skip(_superseded(verdict), 'superseded', supersededBy=verdict['supersededBy'], **ids)
-    review = unknown_effects_to_review(turn)
-    if review:
-        return skip(describe_unknown_effects(review), unknownEffects=review, **ids)
-    options = [option for option in settlement.get('resumeOptions') or () if isinstance(option, Mapping)]
-    offered = [option.get('operation') for option in options]
-    if 'answer_guidance' in offered:
-        return skip('waiting for the owner\u2019s answer to its question (answer_guidance)', **ids)
-    option = next((option for option in options if option.get('operation') in RESUME_OPERATIONS), None)
-    if option is None:
-        return skip('only ' + (', '.join(map(str, offered)) or 'nothing')
-                    + ' is offered; regenerate would redo the work', **ids)
+    pre2 = _rb.invoke('conversations_ext', 'resume_conversation_precheck',
+        owner=owner, conversation_id=str(conversation_id), turn=turn, later=later, attempt=attempt,
+        expected_attempt_id=attempt_id,
+    )
+    if not pre2['ok']:
+        return pre2['result']
+    option = pre2['option']
     config = attempt.get('config')
-    if not isinstance(config, Mapping):
-        return skip('its accepted execution config is unavailable', **ids)
+    ids = {'turnId': turn.get('turnId'), 'attemptId': turn.get('currentAttemptId')}
     if turn_dispatch(conversation_id, turn, config, user_id=owner) is not None:
         return skip('a project dispatch grant runs it; project dispatch recovery continues it',
                     disposition='handed_off', **ids)
-    if config.get('autopilot') is True:
-        return skip('a Goal run owns it; Goal continuity resumes it', disposition='handed_off', **ids)
-    if any(config.get(key) for key in ('activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId')):
-        return skip('a Flow run owns it; Flow runs resume on request (orchestration continuity)', **ids)
+    if pre2.get('post_dispatch_skip') is not None:
+        return pre2['post_dispatch_skip']
     return _resume_accepted_turn(owner, conversation_id, turn, option, config,
                                  command_id='restart-resume:' + turn['currentAttemptId'],
                                  log_prefix='[RestartResume]')
 
 
-def failed_notice_resume_option(turn: Mapping | None) -> tuple[Mapping | None, str]:
-    """The existing resume option of one failed nonhuman notice review, or why not.
+_POST_SOURCE_REASONS = frozenset({
+    'this Turn waits for the owner\u2019s answer (answer_guidance)',
+    'its settlement offers no continue/checkpoint resume; regenerate would replay completed operations',
+})
 
-    This is a gate, never a verdict rewrite: the failed Turn keeps its status,
-    error and evidence, and the returned option is exactly what its settlement
-    already offered the owner. A valid ``[SILENT]`` declaration never reaches
-    here (it settles completed); a Turn that did produce a deliverable answer
-    is not an unreviewed notice either.
-    """
+
+def failed_notice_resume_option(turn: Mapping | None) -> tuple[Mapping | None, str]:
+    """The existing resume option of one failed nonhuman notice review, or why not."""
     from lib.turn_initiation import (
         is_nonhuman_notice_turn, require_human_turn, steer_author_turn,
     )
-    if not isinstance(turn, Mapping):
-        return None, 'no Turn was supplied'
-    if turn.get('status') != 'failed':
-        return None, f'this Turn is {turn.get("status")}, not a failed notice review'
-    if not turn.get('currentAttemptId'):
-        return None, 'this failed Turn has no Attempt to resume'
-    settlement = turn.get('settlement') or {}
-    error = settlement.get('error') or {}
-    if not (isinstance(error, Mapping) and error.get('kind') == 'abnormal_stop'
-            and 'empty_stop' in str(error.get('raw') or '')):
-        return None, ('only an exhausted empty_stop review is recoverable here; '
-                      'other failures keep their own next action')
-    projection = turn.get('projection') or {}
-    if projection.get('content'):
-        return None, 'this Turn already has an answer; it is not an unreviewed notice'
-    if any(isinstance(segment, Mapping) and segment.get('noteKind') == 'deliberate-silence'
-           for segment in projection.get('segments') or ()):
-        return None, 'this notice was already declared reviewed; never resume it'
+    pre = _rb.invoke('restart_session', 'failed_notice_resume_precheck',
+        turn=dict(turn) if isinstance(turn, Mapping) else turn,
+    )
+    if not pre['ok'] and pre['reason'] not in _POST_SOURCE_REASONS:
+        return None, pre['reason']
     source = (turn.get('parentTurn') or turn.get('_parentNoticeTurn')
               or turn.get('_noticeSourceTurn'))
-    if not isinstance(source, Mapping) or not source.get('turnId'):
-        return None, 'the notice input Turn is required to prove nonhuman authorship'
     if not is_nonhuman_notice_turn(source):
         return None, 'only a nonhuman notice resumes here; owner-authored Turns keep Continue'
+    projection = turn.get('projection') or {}
     for record in projection.get('_userSteerInjects') or ():
         if not isinstance(record, Mapping) or not record.get('author'):
             continue
@@ -531,15 +451,9 @@ def failed_notice_resume_option(turn: Mapping | None) -> tuple[Mapping | None, s
         except ValueError:
             continue
         return None, 'a current-Turn owner steer must be answered; it is not a silent notice'
-    options = [option for option in settlement.get('resumeOptions') or () if isinstance(option, Mapping)]
-    offered = [option.get('operation') for option in options]
-    if 'answer_guidance' in offered:
-        return None, 'this Turn waits for the owner\u2019s answer (answer_guidance)'
-    option = next((option for option in options if option.get('operation') in RESUME_OPERATIONS), None)
-    if option is None:
-        return None, ('its settlement offers no continue/checkpoint resume; regenerate would '
-                      'replay completed operations')
-    return option, ''
+    if not pre['ok']:
+        return None, pre['reason']
+    return pre['option'], ''
 
 
 def resume_failed_notice_turn(owner: int, conversation_id: str, turn_id: str | None = None) -> dict:
@@ -585,21 +499,9 @@ def resume_failed_notice_turn(owner: int, conversation_id: str, turn_id: str | N
 
 
 def _log_summary(results: list[dict]) -> None:
-    """One line accounting for every candidate: the count per disposition, then each
-    conversation with its disposition and reason. A skip is usually work another owner
-    already continued or will continue, or a Turn that was settled or superseded;
-    only ``lost`` work waits for its owner, so only lost work makes the line a warning
-    (2026-11-18 02:15: '1 of 21 resumed' read as 20 losses; all 20 were already continued)."""
-    counts = {name: 0 for name in DISPOSITIONS}
-    named = []
-    for item in results:
-        counts[item['disposition']] += 1
-        reason = item['reason'] if item['disposition'] != 'resumed' else ''
-        named.append(f"{item['conversationId']}: {item['disposition']}" + (f' ({reason})' if reason else ''))
-    logger.log(logging.WARNING if counts['lost'] else logging.INFO,
-               '[RestartResume] summary: %d of %d interrupted conversation(s) resumed; %s; '
-               'conversations=[%s]', counts['resumed'], len(results),
-               ' '.join(f'{name}={count}' for name, count in counts.items()), ', '.join(named))
+    """One line accounting for every candidate: the count per disposition, then each conversation."""
+    summary = _rb.invoke('restart_session', 'format_restart_summary', results=results)
+    logger.log(logging.WARNING if summary['warning'] else logging.INFO, '%s', summary['message'])
 
 
 def resume_restart_paused_turns(*, previous_shutdown=None, boot_recovered=None) -> list[dict]:
@@ -648,43 +550,20 @@ def resume_restart_paused_turns(*, previous_shutdown=None, boot_recovered=None) 
 
 
 def describe_conversation(owner: int, conversation_id: str, since) -> str:
-    """Where one conversation stands after a restart accepted at ``since`` (durable Turn state).
-
-    It describes the interrupted Turn this process's pass selected, else the
-    newest main-lane Turn that did work, never a report appended after it.
-    """
+    """Where one conversation stands after a restart accepted at ``since`` (durable Turn state)."""
     from lib import turn_lifecycle as turns
     selected = next((item for item in _LAST_RESULTS if item.get('owner') == owner
                      and item['conversationId'] == conversation_id and item.get('turnId')), {})
     turn, later = _interrupted_turn(owner, conversation_id, selected.get('turnId'))
     if turn is None:
         return 'no Turn found'
-    status, settlement = turn.get('status'), turn.get('settlement') or {}
     attempt = (turns.get_attempt(turn['currentAttemptId'], user_id=owner)
                if turn.get('currentAttemptId') else {})
-    operation = attempt.get('operation')
-    after = isinstance(since, (int, float)) and (attempt.get('createdAt') or 0) / 1000 >= since
-    resumed = operation in RESUME_OPERATIONS and after
-    if status in ('pending', 'running'):
-        if resumed:
-            return f'resumed from its checkpoint ({operation}), running'
-        return 'continuing in a newer Turn, running' if after else 'kept running through the restart'
-    if status == 'interrupted' and settlement.get('cause') == 'server_restart':
-        verdict = lane_tail_verdict(turn, later, interrupted_at=attempt.get('settledAt'))
-        if verdict['supersededBy']:
-            return (_superseded(verdict) + ', not resumed'
-                    + _reply_state(later, verdict['supersededBy']))
-        reason = selected.get('reason', '') if selected.get('outcome') == 'not_resumed' else ''
-        return 'still interrupted, not resumed' + (f': {reason}' if reason else '')
-    if resumed:
-        return f'resumed from its checkpoint ({operation}), then {status}'
-    settled = attempt.get('settledAt')
-    if (not after and isinstance(settled, (int, float)) and isinstance(since, (int, float))
-            and settled / 1000 < since):
-        ended = {'completed': 'completed', 'failed': 'failed'}.get(status, f'was {status}')
-        return f'not interrupted by this restart: its latest work {ended} before it'
-    cause = settlement.get('cause')
-    return f'{status} ({cause})' if cause else str(status)
+    return _rb.invoke('restart_session', 'describe_conversation_state',
+        turn=turn, later=later, attempt=attempt or {},
+        since=since if isinstance(since, (int, float)) and not isinstance(since, bool) else None,
+        selected=selected,
+    )
 
 
 __all__ = ['INPUT_ACTORS', 'RESTART_PAUSED_NAMESPACE', 'RESUME_OPERATIONS', 'automatic_resume_pause',

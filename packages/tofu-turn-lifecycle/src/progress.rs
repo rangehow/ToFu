@@ -1,0 +1,958 @@
+//! Coordinator task-board pure logic (`lib/conversations/coordinator_progress.py`
+//! and `lib/conversations/coordinator_board_rebase.py`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::error::RpcError;
+use crate::text::{collapse_ws, is_truthy, py_json_dumps, py_repr_str, sha256_hex, strict_i64};
+
+const PLAN_STATUSES: &[&str] = &["pending", "in_progress", "completed"];
+const REASON_STATUSES: &[&str] = &["pending", "cancelled"];
+const OPEN_TASK_STATUSES: &[&str] = &["pending", "in_progress"];
+const DEAD_DEPENDENCY_PHASES: &[&str] = &[
+    "awaiting_review",
+    "awaiting_delivery",
+    "delivered",
+    "held",
+    "ended",
+];
+
+const NON_ACTION_WORDS: &[&str] = &[
+    "a", "an", "and", "as", "before", "continue", "follow", "handle", "it", "keep", "later",
+    "monitor", "more", "need", "needs", "on", "ongoing", "proceed", "review", "same", "still",
+    "stay", "the", "then", "this", "to", "up", "wait", "waiting", "work",
+];
+
+fn blocker_hint(kind: &str) -> &'static str {
+    match kind {
+        "active_dispatch" => {
+            "name the id of a Worker assignment this board's Coordinator dispatched and that is active now (starting, queued or running)"
+        }
+        "blocked_by_dependency" => {
+            "name the assignment this task waits on and its current grant revision that must settle; that assignment must still be running"
+        }
+        "needs_external_resource" => {
+            "name the exact external resource, the check that proves it is present, and either ownerAction (the one concrete thing the owner does elsewhere to obtain it) or unavailable with the limit that stays unverified"
+        }
+        "needs_owner_decision" => {
+            "name the ask_human question or guidance the answer arrives through and its question in plain language"
+        }
+        "next_action" => "name the concrete action a Worker can start now",
+        _ => "",
+    }
+}
+
+pub fn pending_help() -> String {
+    let parts = [
+        "active_dispatch",
+        "blocked_by_dependency",
+        "needs_external_resource",
+        "needs_owner_decision",
+        "next_action",
+    ]
+    .iter()
+    .map(|k| format!("{k} ({})", blocker_hint(k)))
+    .collect::<Vec<_>>()
+    .join("; ");
+    format!(
+        "say what it waits for with exactly one typed blocker: {parts}. A free-text note (reason) is supplemental prose and never states the wait by itself"
+    )
+}
+
+fn re_ascii_words() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[a-z']+").expect("valid"))
+}
+
+fn filled(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(v) => strict_i64(v).is_some_and(|n| n >= 1),
+        None => false,
+    }
+}
+
+/// What a typed blocker is missing, or None when its kind's payload is complete.
+pub fn blocker_problem(blocker: &Value, blocker_payloads: &Map<String, Value>) -> Option<String> {
+    let Some(obj) = blocker.as_object() else {
+        return Some("is not a typed blocker object".to_owned());
+    };
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    let Some(req_val) = blocker_payloads.get(kind) else {
+        let kinds: Vec<&str> = blocker_payloads.keys().map(String::as_str).collect();
+        return Some(format!(
+            "names no known blocker kind; use exactly one of {}",
+            kinds.join(", ")
+        ));
+    };
+    let req_names: Vec<&str> = req_val
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let missing: Vec<&str> = req_names
+        .into_iter()
+        .filter(|name| !filled(obj.get(*name)))
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "is {kind} without {}; {}",
+            missing.join(" and "),
+            blocker_hint(kind)
+        ));
+    }
+    if kind == "needs_external_resource" {
+        let owner_action = filled(obj.get("ownerAction"));
+        let unavailable = obj.get("unavailable") == Some(&Value::Bool(true));
+        if owner_action && unavailable {
+            return Some(
+                "is needs_external_resource with both ownerAction and unavailable; state exactly one: the owner's action, or the limit that stays unverified"
+                    .to_owned(),
+            );
+        }
+        if !owner_action && !unavailable {
+            return Some(format!(
+                "is needs_external_resource without ownerAction or unavailable; {}",
+                blocker_hint(kind)
+            ));
+        }
+        if unavailable && !filled(obj.get("limit")) {
+            return Some(
+                "is needs_external_resource unavailable without limit; state what stays unverified because the resource cannot be obtained now"
+                    .to_owned(),
+            );
+        }
+    }
+    None
+}
+
+pub fn generic_action(action: &str) -> bool {
+    let lower = action.to_lowercase();
+    let words: Vec<&str> = re_ascii_words()
+        .find_iter(&lower)
+        .map(|m| m.as_str())
+        .collect();
+    !words.is_empty() && words.iter().all(|w| NON_ACTION_WORDS.contains(w))
+}
+
+pub fn task_is_limit(task: &Value) -> bool {
+    task.get("blocker")
+        .and_then(Value::as_object)
+        .is_some_and(|b| {
+            b.get("kind").and_then(Value::as_str) == Some("needs_external_resource")
+                && b.get("unavailable") == Some(&Value::Bool(true))
+        })
+}
+
+pub fn task_is_idle(
+    task: &Value,
+    running_assignment_ids: &HashSet<String>,
+    dependency_phases: &HashMap<String, String>,
+) -> bool {
+    if task.get("status").and_then(Value::as_str) != Some("pending") {
+        return false;
+    }
+    let Some(blocker) = task.get("blocker").filter(|v| is_truthy(v)) else {
+        return true;
+    };
+    let kind = blocker.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "active_dispatch" => {
+            let aid = blocker
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            !running_assignment_ids.contains(aid)
+        }
+        "blocked_by_dependency" => {
+            let aid = blocker
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            dependency_phases
+                .get(aid)
+                .is_some_and(|p| DEAD_DEPENDENCY_PHASES.contains(&p.as_str()))
+        }
+        "next_action" => {
+            let action = blocker.get("action").and_then(Value::as_str).unwrap_or("");
+            generic_action(action)
+        }
+        _ => false,
+    }
+}
+
+pub fn idle_task_keys(
+    tasks: &[Value],
+    keys: &[String],
+    running_assignment_ids: &HashSet<String>,
+    dependency_phases: &HashMap<String, String>,
+) -> Vec<String> {
+    tasks
+        .iter()
+        .zip(keys.iter())
+        .filter(|(t, _)| task_is_idle(t, running_assignment_ids, dependency_phases))
+        .map(|(_, k)| k.clone())
+        .collect()
+}
+
+/// Do not publish conflicting positive phases for one assignment in one read.
+pub fn reconcile_work_phases(work: &mut Value, projected_rows: Option<&mut Vec<Value>>) -> bool {
+    let Some(proj_rows) = projected_rows else {
+        return false;
+    };
+    let mut phases: HashMap<String, String> = HashMap::new();
+    let mut collect_work = |group: &Value| {
+        if let Some(rows) = group.get("rows").and_then(Value::as_array) {
+            for row in rows {
+                if let (Some(aid), Some(phase)) = (
+                    row.get("assignmentId").and_then(Value::as_str),
+                    row.get("phase").and_then(Value::as_str),
+                ) {
+                    phases.insert(aid.to_owned(), phase.to_owned());
+                }
+            }
+        }
+    };
+    collect_work(work);
+    if let Some(additional) = work.get("additionalRequests").and_then(Value::as_array) {
+        for g in additional {
+            collect_work(g);
+        }
+    }
+    let mut conflicts: HashSet<String> = HashSet::new();
+    for row in proj_rows.iter() {
+        let Some(aid) = row.get("assignmentId").and_then(Value::as_str) else {
+            continue;
+        };
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let phase = row.get("phase").and_then(Value::as_str).unwrap_or("");
+        if let Some(wp) = phases.get(aid) {
+            if OPEN_TASK_STATUSES.contains(&status)
+                && phase != "unknown"
+                && wp != "unknown"
+                && phase != wp
+            {
+                conflicts.insert(aid.to_owned());
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return false;
+    }
+    let clear_group = |group: &mut Value| {
+        if let Some(rows) = group.get_mut("rows").and_then(Value::as_array_mut) {
+            for row in rows {
+                if let Some(obj) = row.as_object_mut() {
+                    if obj
+                        .get("assignmentId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| conflicts.contains(id))
+                    {
+                        obj.insert("phase".to_owned(), Value::String("unknown".to_owned()));
+                    }
+                }
+            }
+        }
+    };
+    clear_group(work);
+    if let Some(additional) = work
+        .get_mut("additionalRequests")
+        .and_then(Value::as_array_mut)
+    {
+        for g in additional {
+            clear_group(g);
+        }
+    }
+    for row in proj_rows.iter_mut() {
+        if let Some(obj) = row.as_object_mut() {
+            let aid_conflict = obj
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| conflicts.contains(id));
+            let is_open = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| OPEN_TASK_STATUSES.contains(&s));
+            if aid_conflict && is_open {
+                obj.insert("phase".to_owned(), Value::String("unknown".to_owned()));
+                obj.remove("conversationId");
+                obj.remove("lastEvidenceAt");
+            }
+        }
+    }
+    true
+}
+
+pub fn idle_evidence_inputs(
+    head: &Value,
+    work: &Value,
+    projected_rows: Option<&[Value]>,
+) -> (Vec<String>, HashMap<String, String>) {
+    let mut phases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut add_row = |row: &Value| {
+        if let (Some(aid), Some(phase)) = (
+            row.get("assignmentId").and_then(Value::as_str),
+            row.get("phase").and_then(Value::as_str),
+        ) {
+            let entry = phases.entry(aid.to_owned()).or_default();
+            if !entry.iter().any(|p| p == phase) {
+                entry.push(phase.to_owned());
+            }
+        }
+    };
+    if let Some(rows) = work.get("rows").and_then(Value::as_array) {
+        for r in rows {
+            add_row(r);
+        }
+    }
+    if let Some(additional) = work.get("additionalRequests").and_then(Value::as_array) {
+        for g in additional {
+            if let Some(rows) = g.get("rows").and_then(Value::as_array) {
+                for r in rows {
+                    add_row(r);
+                }
+            }
+        }
+    }
+    if let Some(prows) = projected_rows {
+        for r in prows {
+            if r.get("assignmentId").is_some_and(is_truthy) {
+                add_row(r);
+            }
+        }
+    }
+    let mut blockers: HashSet<String> = HashSet::new();
+    if let Some(tasks) = head
+        .get("board")
+        .and_then(|b| b.get("tasks"))
+        .and_then(Value::as_array)
+    {
+        for task in tasks {
+            if let Some(b) = task.get("blocker").and_then(Value::as_object) {
+                if b.get("kind").and_then(Value::as_str) == Some("active_dispatch") {
+                    if let Some(aid) = b.get("assignmentId").and_then(Value::as_str) {
+                        blockers.insert(aid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let running: Vec<String> = blockers
+        .into_iter()
+        .filter(|id| match phases.get(id) {
+            None => true,
+            Some(vals) => !vals
+                .iter()
+                .all(|p| DEAD_DEPENDENCY_PHASES.contains(&p.as_str())),
+        })
+        .collect();
+    let settled: HashMap<String, String> = phases
+        .into_iter()
+        .filter(|(_, vals)| {
+            !vals.is_empty()
+                && vals
+                    .iter()
+                    .all(|p| DEAD_DEPENDENCY_PHASES.contains(&p.as_str()))
+        })
+        .map(|(k, vals)| (k, vals[0].clone()))
+        .collect();
+    (running, settled)
+}
+
+/// Validate `coordinator_progress.py::board_from_update`.
+pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, RpcError> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| RpcError::value("arguments must be an object"))?;
+    if let Some(tasks) = args.get("tasks") {
+        let summary = args
+            .get("summary")
+            .cloned()
+            .ok_or_else(|| RpcError::value("summary is required"))?;
+        return Ok(json!({"summary": summary, "tasks": tasks}));
+    }
+    if previous.is_null() && !args.contains_key("summary") {
+        return Err(RpcError::value(
+            "summary is required to create the first task board",
+        ));
+    }
+    let mut tasks: Vec<Value> = previous
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut positions: HashMap<String, Option<usize>> = HashMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let title = task
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        match positions.entry(title) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(None);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Some(idx));
+            }
+        }
+    }
+    let changes = args
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value("changes must be an array"))?;
+    let mut seen: HashSet<String> = HashSet::new();
+    for change in changes {
+        let ch = change
+            .as_object()
+            .ok_or_else(|| RpcError::value("change must be an object"))?;
+        let title = ch
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value("change title is required"))?;
+        if !seen.insert(title.to_owned()) {
+            return Err(RpcError::value(format!(
+                "specify one change per title: {}",
+                py_repr_str(title)
+            )));
+        }
+        match positions.get(title) {
+            None => {
+                if !ch.contains_key("status") {
+                    return Err(RpcError::value(format!(
+                        "new task {} needs status; to edit a task, use its exact title",
+                        py_repr_str(title)
+                    )));
+                }
+                let mut new_task = Map::new();
+                for (k, v) in ch {
+                    if k != "reason" || !v.is_null() {
+                        new_task.insert(k.clone(), v.clone());
+                    }
+                }
+                tasks.push(Value::Object(new_task));
+            }
+            Some(None) => {
+                return Err(RpcError::value(format!(
+                    "title {} is ambiguous; use a complete replacement to distinguish the tasks",
+                    py_repr_str(title)
+                )));
+            }
+            Some(Some(idx)) => {
+                let old = tasks[*idx].as_object().cloned().unwrap_or_default();
+                let mut updated = old.clone();
+                for (k, v) in ch {
+                    updated.insert(k.clone(), v.clone());
+                }
+                let status_changed = updated.get("status") != old.get("status");
+                if updated.get("reason").is_some_and(Value::is_null)
+                    || (!ch.contains_key("reason") && status_changed)
+                {
+                    updated.remove("reason");
+                }
+                if updated.get("blocker").is_some_and(Value::is_null)
+                    || (!ch.contains_key("blocker") && status_changed)
+                {
+                    updated.remove("blocker");
+                }
+                tasks[*idx] = Value::Object(updated);
+            }
+        }
+    }
+    let summary = match args.get("summary") {
+        Some(s) => s.clone(),
+        None => previous.get("summary").cloned().unwrap_or(Value::Null),
+    };
+    Ok(json!({"summary": summary, "tasks": tasks}))
+}
+
+pub fn board_texts(board: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |s: &str| {
+        if seen.insert(s.to_owned()) {
+            texts.push(s.to_owned());
+        }
+    };
+    if let Some(s) = board.get("summary").and_then(Value::as_str) {
+        push(s);
+    }
+    if let Some(tasks) = board.get("tasks").and_then(Value::as_array) {
+        for task in tasks {
+            if let Some(t) = task.get("title").and_then(Value::as_str) {
+                push(t);
+            }
+            for field in ["progress", "reason"] {
+                if let Some(v) = task.get(field).and_then(Value::as_str) {
+                    push(v);
+                }
+            }
+        }
+    }
+    texts
+}
+
+pub fn stored_translations(value: &Value, target: Option<&str>) -> HashMap<String, String> {
+    let Some(t) = target else {
+        return HashMap::new();
+    };
+    let Some(stored) = value.get("translation").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    if stored.get("target").and_then(Value::as_str) != Some(t) {
+        return HashMap::new();
+    }
+    let mut map = HashMap::new();
+    if let Some(texts) = stored.get("texts").and_then(Value::as_array) {
+        for entry in texts {
+            if let (Some(src), Some(txt)) = (
+                entry.get("source").and_then(Value::as_str),
+                entry.get("text").and_then(Value::as_str),
+            ) {
+                map.insert(src.to_owned(), txt.to_owned());
+            }
+        }
+    }
+    map
+}
+
+pub fn build_translation(
+    target: Option<&str>,
+    translations: &HashMap<String, String>,
+    board: &Value,
+) -> Option<Value> {
+    let t = target?;
+    let texts: Vec<Value> = board_texts(board)
+        .into_iter()
+        .filter_map(|src| {
+            translations
+                .get(&src)
+                .map(|txt| json!({"source": src, "text": txt}))
+        })
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(json!({"target": t, "texts": texts}))
+    }
+}
+
+pub fn head_key(owner: i64, project: &str) -> String {
+    let raw = py_json_dumps(&Value::String(project.to_owned()), false, false, false);
+    format!("{owner}:{}", sha256_hex(raw.as_bytes()))
+}
+
+pub fn plan_from_board(board: &Value) -> Value {
+    let todos: Vec<Value> = board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter(|t| t.get("status").and_then(Value::as_str) != Some("cancelled"))
+                .map(|t| {
+                    json!({
+                        "content": t.get("title").cloned().unwrap_or(Value::Null),
+                        "status": t.get("status").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "todos": todos,
+        "explanation": board.get("summary").cloned().unwrap_or(Value::Null),
+    })
+}
+
+pub fn board_from_plan(
+    previous: &Value,
+    todos: &[Value],
+    explanation: &str,
+) -> Result<Option<Value>, RpcError> {
+    let mut notes: HashMap<(String, String), &Value> = HashMap::new();
+    let mut dues: HashMap<String, Value> = HashMap::new();
+    if let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) {
+        for task in prev_tasks {
+            let title = task
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let status = task
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            notes.insert((title.clone(), status), task);
+            if let Some(due) = task.get("due") {
+                dues.insert(title, due.clone());
+            }
+        }
+    }
+    let mut tasks = Vec::with_capacity(todos.len());
+    for (idx, item) in todos.iter().enumerate() {
+        let number = idx + 1;
+        let title = item.get("content").and_then(Value::as_str).unwrap_or("");
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        if !PLAN_STATUSES.contains(&status) {
+            return Err(RpcError::value(format!(
+                "item {number} is {status}, which no task-board status shows: keep it pending and name what it waits for in reason with update_task_progress"
+            )));
+        }
+        if title.contains('\n') || title.contains('\r') {
+            return Err(RpcError::value(format!(
+                "item {number} spans several lines; a task-board task is one line"
+            )));
+        }
+        let mut task = Map::new();
+        task.insert("title".to_owned(), Value::String(title.to_owned()));
+        task.insert("status".to_owned(), Value::String(status.to_owned()));
+        if let Some(earlier) = notes.get(&(title.to_owned(), status.to_owned())).copied() {
+            for field in ["progress", "reason", "blocker"] {
+                if let Some(val) = earlier.get(field) {
+                    task.insert(field.to_owned(), val.clone());
+                }
+            }
+        }
+        if let Some(due) = dues.get(title) {
+            task.insert("due".to_owned(), due.clone());
+        }
+        tasks.push(Value::Object(task));
+    }
+    if !previous.is_null() {
+        let summary = previous.get("summary").cloned().unwrap_or(Value::Null);
+        return Ok(Some(json!({"summary": summary, "tasks": tasks})));
+    }
+    if tasks.is_empty() {
+        return Ok(None);
+    }
+    let line = collapse_ws(explanation);
+    let summary = if !line.is_empty() {
+        line
+    } else {
+        tasks
+            .iter()
+            .find(|t| t.get("status").and_then(Value::as_str) == Some("in_progress"))
+            .or_else(|| tasks.first())
+            .and_then(|t| t.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    Ok(Some(json!({"summary": summary, "tasks": tasks})))
+}
+
+pub fn check_task_reasons(tasks: &[Value]) -> Result<(), RpcError> {
+    for task in tasks {
+        if let Some(obj) = task.as_object() {
+            if obj.contains_key("reason") {
+                let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+                if !REASON_STATUSES.contains(&status) {
+                    let title = obj.get("title").and_then(Value::as_str).unwrap_or("");
+                    return Err(RpcError::value(format!(
+                        "task {}: reason is only for pending (a note beside its blocker) or cancelled (why it stopped)",
+                        py_repr_str(title)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply `mark_commitments_woken` update to a head record; returns `(changed, next_head)`.
+pub fn mark_commitments_woken_pure(
+    head: &Value,
+    commitments: &[Value],
+    now_ms: i64,
+    via: &str,
+    command_id: &str,
+    disposition: &str,
+) -> (bool, Value) {
+    let mut updated = head.clone();
+    let Some(receipts) = updated
+        .as_object_mut()
+        .and_then(|m| m.get_mut("commitments"))
+        .and_then(Value::as_array_mut)
+    else {
+        return (false, updated);
+    };
+    let mut changed = false;
+    for due in commitments {
+        let Some(title) = due.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(due_at) = due.get("dueAt").and_then(strict_i64) else {
+            continue;
+        };
+        if let Some(receipt) = receipts
+            .iter_mut()
+            .find(|r| r.get("title").and_then(Value::as_str) == Some(title))
+        {
+            let Some(robj) = receipt.as_object_mut() else {
+                continue;
+            };
+            if robj.get("state").and_then(Value::as_str) != Some("open")
+                || robj.get("dueAt").and_then(strict_i64) != Some(due_at)
+            {
+                continue;
+            }
+            if robj
+                .get("wake")
+                .and_then(Value::as_object)
+                .and_then(|w| w.get("dueAt"))
+                .and_then(strict_i64)
+                == Some(due_at)
+            {
+                continue;
+            }
+            robj.insert(
+                "wake".to_owned(),
+                json!({
+                    "dueAt": due_at,
+                    "at": now_ms,
+                    "via": via,
+                    "commandId": command_id,
+                    "disposition": disposition,
+                }),
+            );
+            changed = true;
+        }
+    }
+    (changed, updated)
+}
+
+/// Merge new translation strings into a board head; returns `None` if unchanged.
+pub fn attach_board_translation_pure(
+    current_head: &Value,
+    scope: &Value,
+    target: &str,
+    texts: &Map<String, Value>,
+) -> Option<Value> {
+    let board = current_head.get("board")?;
+    let mut merged = stored_translations(current_head, Some(target));
+    for (src, val) in texts {
+        if let Some(s) = val.as_str() {
+            let norm = collapse_ws(s);
+            if !norm.is_empty() {
+                merged.insert(src.clone(), norm);
+            }
+        }
+    }
+    let next_translation = build_translation(Some(target), &merged, board);
+    let prev_translation = current_head.get("translation");
+    if next_translation.as_ref() == prev_translation {
+        return None;
+    }
+    let mut next_head = Map::new();
+    next_head.insert("scope".to_owned(), scope.clone());
+    next_head.insert("board".to_owned(), board.clone());
+    if let Some(tr) = next_translation {
+        next_head.insert("translation".to_owned(), tr);
+    }
+    if current_head.get("commitments").is_some_and(is_truthy) {
+        if let Some(c) = current_head.get("commitments") {
+            next_head.insert("commitments".to_owned(), c.clone());
+        }
+    }
+    for field in ["taskKeys", "historyDelta"] {
+        if let Some(v) = current_head.get(field) {
+            next_head.insert(field.to_owned(), v.clone());
+        }
+    }
+    Some(Value::Object(next_head))
+}
+
+// ── coordinator_board_rebase.py pure logic ─────────────────────────────────
+
+pub fn check_replacement_removals(snapshot: &Value, request: &Value) -> Result<(), RpcError> {
+    let mut before: HashMap<&str, i64> = HashMap::new();
+    if let Some(tasks) = snapshot
+        .get("board")
+        .and_then(|b| b.get("tasks"))
+        .and_then(Value::as_array)
+    {
+        for row in tasks {
+            if let Some(t) = row.get("title").and_then(Value::as_str) {
+                *before.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut after: HashMap<&str, i64> = HashMap::new();
+    if let Some(tasks) = request.get("tasks").and_then(Value::as_array) {
+        for row in tasks {
+            if let Some(t) = row.get("title").and_then(Value::as_str) {
+                *after.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut removed: HashMap<&str, i64> = HashMap::new();
+    for (t, count) in before {
+        let rem = count - after.get(t).copied().unwrap_or(0);
+        if rem > 0 {
+            removed.insert(t, rem);
+        }
+    }
+    let mut named: HashMap<&str, i64> = HashMap::new();
+    if let Some(arr) = request.get("remove_titles").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(t) = item.as_str() {
+                *named.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+    if removed != named {
+        return Err(RpcError::value(
+            "For a complete replacement, explicitly list every omitted task title in remove_titles (repeat duplicate titles), or keep those tasks on the board.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_checklist_removals(snapshot: &Value, todos: &[Value]) -> Result<(), RpcError> {
+    let mut active: HashMap<&str, i64> = HashMap::new();
+    if let Some(tasks) = snapshot
+        .get("board")
+        .and_then(|b| b.get("tasks"))
+        .and_then(Value::as_array)
+    {
+        for row in tasks {
+            if row.get("status").and_then(Value::as_str) != Some("cancelled") {
+                if let Some(t) = row.get("title").and_then(Value::as_str) {
+                    *active.entry(t).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut retained: HashMap<&str, i64> = HashMap::new();
+    for row in todos {
+        if let Some(c) = row.get("content").and_then(Value::as_str) {
+            *retained.entry(c).or_insert(0) += 1;
+        }
+    }
+    for (t, count) in active {
+        if count > retained.get(t).copied().unwrap_or(0) {
+            return Err(RpcError::value(
+                "The checklist would remove board tasks. Keep them, or explicitly remove them with update_task_progress after reading the complete board.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Value>, RpcError> {
+    let matches: Vec<&Value> = board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| t.get("title").and_then(Value::as_str) == Some(title))
+                .collect()
+        })
+        .unwrap_or_default();
+    if matches.len() > 1 {
+        return Err(RpcError::task_board_changed("TaskBoardChanged"));
+    }
+    Ok(matches.first().copied())
+}
+
+enum Desired<'a> {
+    NoIntent,
+    Missing,
+    Value(&'a Value),
+}
+
+fn field_changed(before: &Value, current: &Value, field: &str, desired: Desired<'_>) -> bool {
+    let old = before.get(field);
+    let new = current.get(field);
+    if old == new {
+        return false;
+    }
+    match desired {
+        Desired::NoIntent => true,
+        Desired::Missing => new.is_some(),
+        Desired::Value(v) => new != Some(v),
+    }
+}
+
+pub fn check_board_patch_conflict(
+    before: &Value,
+    current: &Value,
+    request: &Value,
+) -> Result<(), RpcError> {
+    if let Some(summary) = request.get("summary") {
+        if field_changed(before, current, "summary", Desired::Value(summary)) {
+            return Err(RpcError::task_board_changed("TaskBoardChanged"));
+        }
+    }
+    if let Some(changes) = request.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            let Some(ch) = change.as_object() else {
+                continue;
+            };
+            let title = ch.get("title").and_then(Value::as_str).unwrap_or("");
+            let old = find_unique_task(before, title)?;
+            let new = find_unique_task(current, title)?;
+            if old.is_none() != new.is_none() {
+                return Err(RpcError::task_board_changed("TaskBoardChanged"));
+            }
+            let (Some(old_t), Some(new_t)) = (old, new) else {
+                continue;
+            };
+            let mut fields: HashSet<&str> = ch
+                .keys()
+                .map(String::as_str)
+                .filter(|&k| k != "title")
+                .collect();
+            fields.insert("status");
+            if ch.contains_key("status") {
+                fields.insert("reason");
+                fields.insert("blocker");
+            }
+            for field in fields {
+                let desired = match ch.get(field) {
+                    None => Desired::NoIntent,
+                    Some(Value::Null) if matches!(field, "reason" | "blocker") => Desired::Missing,
+                    Some(v) => Desired::Value(v),
+                };
+                if field_changed(old_t, new_t, field, desired) {
+                    return Err(RpcError::task_board_changed("TaskBoardChanged"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_from_update_patches_and_clears_stale_blocker() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [{"title": "T1", "status": "pending", "blocker": {"kind": "next_action", "action": "run"}}]
+        });
+        let updated = board_from_update(
+            &prev,
+            &json!({"changes": [{"title": "T1", "status": "completed"}]}),
+        )
+        .unwrap();
+        assert_eq!(updated["tasks"][0]["status"], "completed");
+        assert!(updated["tasks"][0].get("blocker").is_none());
+    }
+
+    #[test]
+    fn replacement_removal_check_catches_unlisted_title() {
+        let snap = json!({"board": {"tasks": [{"title": "A"}, {"title": "B"}]}});
+        let req = json!({"tasks": [{"title": "A"}]});
+        assert!(check_replacement_removals(&snap, &req).is_err());
+        let req_ok = json!({"tasks": [{"title": "A"}], "remove_titles": ["B"]});
+        assert!(check_replacement_removals(&snap, &req_ok).is_ok());
+    }
+}

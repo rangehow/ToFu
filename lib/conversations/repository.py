@@ -42,6 +42,7 @@ from itertools import islice
 from typing import Any, Callable
 
 from lib.agent_core.storage_errors import StorageError, is_resource_bound_refusal
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 
@@ -73,35 +74,18 @@ def _message_page_start(
     before_sequence: int | None,
 ) -> int:
     """Validate one window's ``message_page`` and return its first sequence."""
-    page = document.get("message_page")
-    if not isinstance(page, Mapping):
-        raise RuntimeError("conversation message page is malformed")
-    start, end, total = page.get("start"), page.get("end"), page.get("total_count")
-    if (
-        any(isinstance(value, bool) or not isinstance(value, int)
-            for value in (start, end, total))
-        or not 0 <= start <= end <= total
-        or end - start != message_count
-    ):
-        raise RuntimeError("conversation message page is malformed")
-    # Sequences are append-stable, so a window must end exactly at the cursor;
-    # a shorter transcript was truncated between windows.
-    if end != (total if before_sequence is None else before_sequence):
-        raise RuntimeError(
-            "conversation transcript changed during a windowed read")
-    return start
+    return _rb.invoke("diagnostic", "validate_message_page_start",
+        document={"message_page": document.get("message_page")} if isinstance(document, Mapping) else document,
+        message_count=int(message_count), before_sequence=before_sequence,
+    )
 
 
 def _owner_id(user_id: int) -> int:
-    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
-        raise ValueError("user_id must be a positive integer")
-    return user_id
+    return _rb.call("diagnostic", {"action": "validate_owner_id", "user_id": user_id})
 
 
 def _conversation_id(conversation_id: str) -> str:
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
-        raise ValueError("conversation_id is required")
-    return conversation_id.strip()
+    return _rb.invoke("diagnostic", "validate_conversation_id", conversation_id=conversation_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,59 +151,21 @@ class ConversationTurnUsage:
 
 def _turn_usage_payload(conversation_id, user_id, timestamp_gte, timestamp_lt,
                         title_fallback_characters):
-    for value in (timestamp_gte, timestamp_lt, title_fallback_characters):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("turn usage bounds must be integers")
-    if timestamp_gte >= timestamp_lt:
-        raise ValueError("timestamp_gte must precede timestamp_lt")
-    if not 0 <= title_fallback_characters <= 256:
-        raise ValueError("title_fallback_characters must be between 0 and 256")
-    return {
-        "user_id": _owner_id(user_id),
-        "conv_id": _conversation_id(conversation_id),
-        "timestamp_gte": timestamp_gte,
-        "timestamp_lt": timestamp_lt,
-        "title_fallback_characters": title_fallback_characters,
-    }
+    return _rb.invoke("diagnostic", "validate_turn_usage_payload",
+        conversation_id=conversation_id, user_id=user_id, timestamp_gte=timestamp_gte,
+        timestamp_lt=timestamp_lt, title_fallback_characters=title_fallback_characters,
+    )
 
 
 def _turn_usage_projection(result: Any) -> ConversationTurnUsage:
-    malformed = RuntimeError("conversation turn usage projection is malformed")
-    if not isinstance(result, Mapping):
-        raise malformed
-    metadata = result.get("metadata")
-    message_count = result.get("message_count")
-    title_fallback = result.get("title_fallback")
-    turns = result.get("turns")
-    if (
-        not isinstance(metadata, Mapping)
-        or not isinstance(metadata.get("id"), str)
-        or not isinstance(metadata.get("title"), str)
-        or not isinstance(metadata.get("settings"), Mapping)
-        or any(isinstance(metadata.get(field), bool)
-               or not isinstance(metadata.get(field), int)
-               for field in ("created_at", "updated_at"))
-        or isinstance(message_count, bool)
-        or not isinstance(message_count, int)
-        or message_count < 0
-        or not isinstance(title_fallback, str)
-        or not isinstance(turns, list)
-    ):
-        raise malformed
-    for turn in turns:
-        index = turn.get("index") if isinstance(turn, Mapping) else None
-        if (
-            isinstance(index, bool)
-            or not isinstance(index, int)
-            or not 0 <= index < message_count
-            or not isinstance(turn.get("usage"), Mapping)
-        ):
-            raise malformed
+    _rb.invoke("diagnostic", "validate_turn_usage_projection",
+        result=dict(result) if isinstance(result, Mapping) else result,
+    )
     return ConversationTurnUsage(
-        metadata=dict(metadata),
-        message_count=message_count,
-        title_fallback=title_fallback,
-        turns=[dict(turn) for turn in turns],
+        metadata=dict(result["metadata"]),
+        message_count=result["message_count"],
+        title_fallback=result["title_fallback"],
+        turns=[dict(turn) for turn in result["turns"]],
     )
 
 
@@ -323,30 +269,16 @@ class ConversationRepository:
         if document is None:
             return None
         snapshot = self._snapshot(document)
-        page = document.get("message_page")
-        anchor = page.get("anchor_sequence") if isinstance(page, Mapping) else None
-        if (not isinstance(page, Mapping) or "anchor_sequence" not in page
-                or (anchor is not None and (isinstance(anchor, bool)
-                                            or not isinstance(anchor, int)))):
-            raise RuntimeError("anchored conversation window is malformed")
-        start, end, total = page.get("start"), page.get("end"), page.get("total_count")
-        if (
-            any(isinstance(value, bool) or not isinstance(value, int)
-                for value in (start, end, total))
-            or not 0 <= start <= end <= total
-            or end - start != len(snapshot.messages)
-            or (anchor is None and end != 0)
-            or (anchor is not None and not (
-                start <= anchor < end
-                and snapshot.messages[anchor - start].get("_turnId") == turn_id))
-        ):
-            raise RuntimeError("anchored conversation window is malformed")
+        res = _rb.invoke("conversations_ext", "validate_anchored_window",
+            page=document.get("message_page"),
+            messages=[{"_turnId": m.get("_turnId")} for m in snapshot.messages], turn_id=turn_id,
+        )
         return AnchoredMessageWindow(
             snapshot=ConversationSnapshot(
                 metadata=snapshot.metadata, messages=snapshot.messages,
-                message_start=start),
-            total_count=total,
-            anchor_sequence=anchor,
+                message_start=res["start"]),
+            total_count=res["total"],
+            anchor_sequence=res["anchor"],
         )
 
     def _get_document(
@@ -359,38 +291,12 @@ class ConversationRepository:
         before_sequence: int | None,
         anchor_turn_id: str | None = None,
     ) -> Mapping[str, Any] | None:
-        if message_window is not None:
-            if (
-                isinstance(message_window, bool)
-                or not isinstance(message_window, int)
-                or not 1 <= message_window <= MAX_MESSAGE_WINDOW
-            ):
-                raise ValueError(
-                    f"message_window must be between 1 and {MAX_MESSAGE_WINDOW}")
-            if not include_messages:
-                raise ValueError(
-                    "message_window requires include_messages=True"
-                )
-        if before_sequence is not None:
-            if (
-                isinstance(before_sequence, bool)
-                or not isinstance(before_sequence, int)
-                or before_sequence < 0
-            ):
-                raise ValueError("before_sequence must be a non-negative integer")
-            if message_window is None:
-                raise ValueError("before_sequence requires message_window")
-        operation, payload = conversation_read_request(
-            conversation_id, user_id=user_id, include_messages=include_messages)
-        if message_window is not None:
-            payload["message_window"] = message_window
-        if before_sequence is not None:
-            payload["before_sequence"] = before_sequence
-        if anchor_turn_id is not None:
-            if message_window is None or before_sequence is not None:
-                raise ValueError("anchor_turn_id requires message_window without before_sequence")
-            payload["anchor_turn_id"] = anchor_turn_id
-        return self._client().query(operation, payload)
+        payload = _rb.invoke("conversations_ext", "build_get_document_payload",
+            conversation_id=conversation_id, user_id=user_id, include_messages=bool(include_messages),
+            message_window=message_window, before_sequence=before_sequence, anchor_turn_id=anchor_turn_id,
+            max_window=MAX_MESSAGE_WINDOW,
+        )
+        return self._client().query("conversation.get", payload)
 
     def list(
         self,
@@ -407,51 +313,14 @@ class ConversationRepository:
         include_messages: bool = True,
         settings_keys: list[str] | tuple[str, ...] | None = None,
     ) -> list[ConversationSnapshot]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise ValueError("limit must be an integer")
-        if limit < 0 or limit > 10_000:
-            raise ValueError("limit must be between 0 and 10000")
-        payload: dict[str, Any] = {
-            "user_id": _owner_id(user_id),
-            "order_by": order_by,
-            "limit": limit,
-            "include_messages": bool(include_messages),
-            "derive_messages": bool(include_messages),
-        }
-        if ids is not None:
-            payload["ids"] = [
-                _conversation_id(conversation_id) for conversation_id in ids
-            ]
-        if project_path is not None:
-            if (
-                not isinstance(project_path, str)
-                or not project_path
-                or len(project_path) > 4096
-            ):
-                raise ValueError("project_path must be a non-empty bounded string")
-            payload["project_path"] = project_path
-        if title_contains is not None:
-            if (
-                not isinstance(title_contains, str)
-                or not title_contains.strip()
-                or len(title_contains) > 512
-            ):
-                raise ValueError(
-                    "title_contains must be non-empty bounded text"
-                )
-            payload["title_contains"] = title_contains.strip()
-        if settings_keys is not None:
-            if not all(
-                isinstance(key, str) and key.strip() for key in settings_keys
-            ):
-                raise ValueError("settings_keys must contain non-empty strings")
-            payload["settings_keys"] = [key.strip() for key in settings_keys]
-        if updated_at_gte is not None:
-            payload["updated_at_gte"] = int(updated_at_gte)
-        if updated_at_gt is not None:
-            payload["updated_at_gt"] = int(updated_at_gt)
-        if created_at_lt is not None:
-            payload["created_at_lt"] = int(created_at_lt)
+        payload = _rb.invoke("diagnostic", "build_list_payload",
+            user_id=user_id, ids=list(ids) if isinstance(ids, (list, tuple)) else ids,
+            project_path=project_path, title_contains=title_contains, updated_at_gte=updated_at_gte,
+            updated_at_gt=updated_at_gt, created_at_lt=created_at_lt, order_by=order_by, limit=limit,
+            include_messages=bool(include_messages),
+            settings_keys=list(settings_keys) if isinstance(settings_keys, (list, tuple))
+                              else settings_keys,
+        )
         documents = self._client().query("conversation.list", payload) or []
         if not isinstance(documents, list):
             raise RuntimeError("conversation list projection is malformed")
@@ -468,51 +337,26 @@ class ConversationRepository:
         settings_keys: list[str] | tuple[str, ...] | None = None,
     ) -> ConversationCatalogPage:
         """Read a cursor page and complete matching count in one Sidecar RPC."""
-        owner_id = _owner_id(user_id)
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= 1000
-        ):
-            raise ValueError("limit must be between 1 and 1000")
-        normalized_folder_id = None
-        if folder_id is not None:
-            if (
-                not isinstance(folder_id, str)
-                or not folder_id.strip()
-                or len(folder_id) > 512
-            ):
-                raise ValueError("folder_id must be a non-empty bounded string")
-            normalized_folder_id = folder_id.strip()
-        if before_updated_at is not None and (
-            isinstance(before_updated_at, bool)
-            or not isinstance(before_updated_at, int)
-            or before_updated_at < 0
-        ):
-            raise ValueError("before_updated_at must be a non-negative integer")
-        if not isinstance(before_id, str) or len(before_id) > 256:
-            raise ValueError("before_id must be a bounded string")
-        if before_updated_at is None and before_id:
-            raise ValueError("before_id requires before_updated_at")
-
+        args = _rb.invoke("diagnostic", "validate_catalog_page_args",
+            user_id=user_id, limit=limit, folder_id=folder_id, before_updated_at=before_updated_at,
+            before_id=before_id,
+            settings_keys=list(settings_keys) if isinstance(settings_keys, (list, tuple))
+                              else settings_keys,
+        )
         payload: dict[str, Any] = {
-            "user_id": owner_id,
+            "user_id": args["user_id"],
             "catalog_page": True,
             "include_messages": False,
             "order_by": "updated_at_desc",
-            "limit": limit,
-            "before_id": before_id,
+            "limit": args["limit"],
+            "before_id": args["before_id"],
         }
-        if normalized_folder_id is not None:
-            payload["folder_id"] = normalized_folder_id
-        if before_updated_at is not None:
-            payload["before_updated_at"] = before_updated_at
-        if settings_keys is not None:
-            if not all(
-                isinstance(key, str) and key.strip() for key in settings_keys
-            ):
-                raise ValueError("settings_keys must contain non-empty strings")
-            payload["settings_keys"] = [key.strip() for key in settings_keys]
+        if args["folder_id"] is not None:
+            payload["folder_id"] = args["folder_id"]
+        if args["before_updated_at"] is not None:
+            payload["before_updated_at"] = args["before_updated_at"]
+        if args["settings_keys"] is not None:
+            payload["settings_keys"] = args["settings_keys"]
 
         result = self._client().query("conversation.list", payload)
         if not isinstance(result, Mapping):
@@ -619,62 +463,17 @@ class ConversationRepository:
         limit: int = 10_000,
     ) -> tuple[int, list[int]]:
         """Count distinct active conversations in explicit time intervals."""
-        if (
-            isinstance(updated_at_gte, bool)
-            or not isinstance(updated_at_gte, int)
-        ):
-            raise ValueError("updated_at_gte must be an integer")
-        if created_at_lt is not None and (
-            isinstance(created_at_lt, bool) or not isinstance(created_at_lt, int)
-        ):
-            raise ValueError("created_at_lt must be an integer")
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= 10_000
-        ):
-            raise ValueError("limit must be between 1 and 10000")
         boundaries = list(day_boundaries_ms)
-        if (
-            not 2 <= len(boundaries) <= _ACTIVITY_DATE_MAX_INTERVALS + 1
-            or any(
-                isinstance(value, bool) or not isinstance(value, int)
-                for value in boundaries
-            )
-            or any(
-                left >= right
-                for left, right in zip(boundaries, boundaries[1:])
-            )
-        ):
-            raise ValueError("day_boundaries_ms must be strictly increasing")
-        payload: dict[str, Any] = {
-            "user_id": _owner_id(user_id),
-            "updated_at_gte": updated_at_gte,
-            "day_boundaries_ms": boundaries,
-            "limit": limit,
-        }
-        if created_at_lt is not None:
-            payload["created_at_lt"] = created_at_lt
+        payload = _rb.invoke("conversations_ext", "validate_activity_counts_args",
+            user_id=user_id, updated_at_gte=updated_at_gte, day_boundaries_ms=boundaries,
+            created_at_lt=created_at_lt, limit=limit, max_intervals=_ACTIVITY_DATE_MAX_INTERVALS,
+        )
         result = self._client().query("conversation.activity_dates", payload)
-        if not isinstance(result, Mapping):
-            raise RuntimeError("conversation activity projection is malformed")
-        candidate_count = result.get("candidate_count")
-        counts = result.get("counts")
-        if (
-            isinstance(candidate_count, bool)
-            or not isinstance(candidate_count, int)
-            or not 0 <= candidate_count <= limit
-            or not isinstance(counts, list)
-            or len(counts) != len(boundaries) - 1
-            or any(
-                isinstance(count, bool)
-                or not isinstance(count, int)
-                or not 0 <= count <= candidate_count
-                for count in counts
-            )
-        ):
-            raise RuntimeError("conversation activity projection is malformed")
-        return candidate_count, list(counts)
+        checked = _rb.invoke("conversations_ext", "validate_activity_counts_result",
+            result=dict(result) if isinstance(result, Mapping) else result, limit=payload["limit"],
+            interval_count=len(boundaries) - 1,
+        )
+        return checked["candidate_count"], checked["counts"]
 
     def turn_usage(
         self,
@@ -999,31 +798,11 @@ class ConversationRepository:
         limit: int = 200,
     ) -> list[str]:
         """Return owner-scoped matching ids without transcript payloads."""
-        if not isinstance(query, str) or not query.strip():
+        payload = _rb.invoke("conversations_ext", "validate_search_ids_args", query=query, user_id=user_id, limit=limit)
+        if payload is None:
             return []
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise ValueError("limit must be an integer")
-        if limit < 1 or limit > 1000:
-            raise ValueError("limit must be between 1 and 1000")
-        hits = self._client().query(
-            "conversation.search",
-            {
-                "query": query.strip(),
-                "user_id": _owner_id(user_id),
-                "limit": limit,
-            },
-        ) or []
-        if not isinstance(hits, list):
-            raise RuntimeError("conversation search projection is malformed")
-        result: list[str] = []
-        for hit in hits:
-            if not isinstance(hit, Mapping):
-                raise RuntimeError("conversation search hit is malformed")
-            conversation_id = hit.get("id")
-            if not isinstance(conversation_id, str) or not conversation_id:
-                raise RuntimeError("conversation search hit has no id")
-            result.append(conversation_id)
-        return result
+        hits = self._client().query("conversation.search", payload) or []
+        return _rb.invoke("conversations_ext", "validate_search_ids_result", hits=hits)
 
 
 def get_conversation(
@@ -1147,25 +926,8 @@ def search_conversation_page(query: str, *, user_id: int, limit: int = 200,
         'query': query.strip(), 'user_id': _owner_id(user_id),
         'limit': limit, 'page': True, 'cursor': cursor,
     })
-    if (not isinstance(page, dict) or not isinstance(page.get('items'), list)
-            or 'next_cursor' not in page or not isinstance(page.get('incomplete'), bool)
-            or (page['next_cursor'] is not None and not isinstance(page['next_cursor'], str))):
-        raise RuntimeError('conversation search page is malformed')
-    for hit in page['items']:
-        if not isinstance(hit, Mapping) or not isinstance(hit.get('id'), str) or not hit['id']:
-            raise RuntimeError('conversation search hit is malformed')
-        if not _search_hit_turn_is_valid(hit.get('turn_id'), hit.get('ordinal')):
-            raise RuntimeError('conversation search hit turn is malformed')
+    _rb.invoke("conversations_ext", "validate_repo_search_page_result", page=page)
     return page
-
-
-def _search_hit_turn_is_valid(turn_id: Any, ordinal: Any) -> bool:
-    """A hit names its live Turn and lane ordinal together, or neither."""
-    if turn_id is None:
-        return ordinal is None
-    return (isinstance(turn_id, str) and bool(turn_id)
-            and not isinstance(ordinal, bool) and isinstance(ordinal, int)
-            and ordinal >= 0)
 
 
 def get_anchored_conversation_window(

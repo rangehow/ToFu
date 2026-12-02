@@ -3,56 +3,18 @@
 The latest-request page is preserved. One newest order-index page may add
 explicitly linked older requests; neither subset proves total coverage.
 """
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 logger = get_logger(__name__)
 
 
 def unknown_evidence():
-    return {'scope': 'latest_request', 'coverage': 'unknown',
-            'requestId': None, 'sourceTurnId': None, 'rows': []}
+    return _rb.call('continuation', {'action': 'unknown_work_evidence'})
 
 
 def _phase(view):
-    execution, review = view['execution'], view['review']
-    if execution is None:
-        return 'unknown'
-    if review is not None and review['resultRevision'] != execution['resultRevision']:
-        return 'unknown'
-    if view['revoked']:
-        return 'ended'
-    status = execution['status']
-    if status in ('queued', 'pending'):
-        return 'queued'
-    if status == 'running':
-        return 'active'
-    if status == 'held':
-        return 'held'
-    if status in ('failed', 'cancelled', 'interrupted', 'truncated', 'superseded'):
-        return 'ended'
-    if status != 'completed':
-        return 'unknown'
-    if review is None:
-        return 'awaiting_review'
-    if review['decision'] != 'accept':
-        return 'ended'
-    receipt = view['delivery'] or {}
-    publication = view.get('publication') or {}
-    if (publication.get('resultRevision') != execution['resultRevision']
-            or publication.get('grantRevision') != view['grantRevision']
-            or not publication.get('checkpointSha')
-            or publication['checkpointSha'] != receipt.get('checkpointSha')):
-        return 'unknown'
-    delivery = receipt.get('status')
-    if view['canonicalDelivery']:
-        return 'delivered'
-    if delivery in ('blocked', 'failed', 'preserved'):
-        return 'held'
-    if delivery in ('working', 'pending', 'queued'):
-        return 'awaiting_delivery'
-    if delivery == 'closed':
-        return 'ended'
-    return 'unknown'
+    return _rb.call('continuation', {'action': 'work_evidence_phase', 'view': view})
 
 
 def read_evidence(owner, project, scope, head, *, client, bindings, principal, witness=None,

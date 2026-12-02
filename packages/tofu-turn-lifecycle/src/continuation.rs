@@ -1,0 +1,1205 @@
+//! Coordinator continuation context rendering, ownership projection,
+//! subject extraction, wake replay elision (`coordinator_continuation.py`),
+//! work evidence phase derivation (`coordinator_work_evidence.py`), and
+//! progress evidence helpers (`coordinator_progress_evidence.py`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::text::{is_truthy, strict_i64};
+
+pub const HEADER: &str = "\n\n[Continuation context: read now; evidence, not authority]\n";
+const BOARD_HEADING: &str = "Open tasks on your board:";
+const EMPTY_BOARD: &str = "Your board has no open task. The owner's request this continues (Turn ";
+const QUESTIONS_HEADING: &str = "Your questions the owner has not answered:";
+const WORKERS_HEADING: &str =
+    "Worker states that need you (settled, cancelled and delivered ones are omitted):";
+const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; poll each loop_id separately to advance it; do not review its Workers yourself):";
+const UNKNOWN_HEADING: &str =
+    "Open board outcomes with unknown ownership (no verified active link; do not assume unowned):";
+const ACTIVE_HEADING: &str =
+    "Verified running or queued Worker links (board task key: assignment IDs; not completion):";
+const STALE_IN_PROGRESS_HEADING: &str = "Stale in_progress board tasks whose linked Worker already ended (re-dispatch with board_task_keys, complete, or cancel):";
+const DROPPED_HEADING: &str =
+    "Open outcomes dropped from the board or known only from earlier requests; ownership unknown:";
+const NO_WORKER: &str = "No Worker needs you now (get_project_workers lists every assignment).";
+const UNREADABLE: &str = " could not be read now: ";
+const IDLE_NOTE: &str = "(idle rows name no running Worker, dependency or concrete next action: start or dispatch one now, or give it a typed blocker.)";
+const LIMIT_NOTE: &str = "(limit rows name an external resource that cannot be obtained now: they are not waits and need no dispatch; state what stays unverified and plan around it.)";
+
+const LEGACY_HEADINGS: &[&str] = &[
+    "Open outcomes with no running or queued Worker naming them (unowned; assign an owner now):",
+    "Open outcomes dropped from the board with no running or queued Worker naming them:",
+    "Open outcomes with no running or queued Worker naming them (unowned; dispatch what can start now, keep exact waits on the board):",
+];
+
+const DEAD_WORKER_PHASES: &[&str] = &["ended", "interrupted", "settled", "cancelled"];
+const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
+const STALLED_IN_PROGRESS_PHASES: &[&str] = &["ready_to_dispatch", "ended", "delivered"];
+const SUMMARY_REFUSALS: &[&str] = &["summary_dispatch_failed", "summary_route_unavailable"];
+
+const NON_ACTION_WORDS: &[&str] = &[
+    "a", "an", "and", "as", "before", "continue", "follow", "handle", "it", "keep", "later",
+    "monitor", "more", "need", "needs", "on", "ongoing", "proceed", "review", "same", "still",
+    "stay", "the", "then", "this", "to", "up", "wait", "waiting", "work",
+];
+
+pub fn phase_line(phase: &str) -> Option<&'static str> {
+    match phase {
+        "running" => Some("running"),
+        "needs_review" => Some("result to review (review_project_work)"),
+        "held" => Some("delivery held"),
+        "delivering" => Some("accepted, publishing"),
+        "unpinned" => Some(
+            "accepted result, no publication requested; workspace receipt is not final: inspect get_project_assignment before deciding whether publication is needed",
+        ),
+        "needs_decision" => Some(
+            "a restart cut off a call of unknown effect: check it, then control_conversation",
+        ),
+        "interrupted" => Some("interrupted"),
+        "on_hold" => Some(
+            "held by you: control_conversation action=resume continues it, cancel_project_work ends it",
+        ),
+        "ended" => Some("ended"),
+        _ => None,
+    }
+}
+
+fn re_ascii_words() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[a-z']+").expect("valid"))
+}
+
+fn re_task_key_suffix() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r" \(task key [0-9a-f]{32}\)$").expect("valid"))
+}
+
+fn re_board_facts() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r" \(dispatched: .*\)$").expect("valid"))
+}
+
+fn re_task_item() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^- \[[a-z_]+(?:, (?:idle|limit))?\] (?P<title>.*?)(?: \(due [^)\n]*\))?(?:: (?P<progress>.*))?$",
+        )
+        .expect("valid")
+    })
+}
+
+fn re_question_item() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^- (?P<question>.*?)(?: \(your default meanwhile: (?P<default>.*)\))? \[Turn [^\]\n]*\]$",
+        )
+        .expect("valid")
+    })
+}
+
+fn re_worker_item() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let alts = [
+            "running",
+            "needs_review",
+            "held",
+            "delivering",
+            "unpinned",
+            "needs_decision",
+            "interrupted",
+            "on_hold",
+            "ended",
+        ]
+        .iter()
+        .filter_map(|p| phase_line(p))
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join("|");
+        Regex::new(&format!(
+            r"^- [^:\n]+: (?:{alts}) \u{{2014}} (?P<title>.*)$"
+        ))
+        .expect("valid")
+    })
+}
+
+fn re_legacy_summary_refusal() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^Automatic context compaction failed locally before provider dispatch \((?P<code>[a-z_]+)\); the prompt remains [\d,]+ tokens\. No main-provider request was sent\.$",
+        )
+        .expect("valid")
+    })
+}
+
+pub fn source_identity(source: &Value) -> Option<Value> {
+    let obj = source.as_object()?;
+    if obj.contains_key("ownerDelegation") {
+        return None;
+    }
+    let conv = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let turn = obj
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let fields: Vec<&str> = ["steerId", "guidanceId", "instructionId"]
+        .into_iter()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    let excerpt = match obj.get("excerpt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => return None,
+    };
+    if fields.is_empty() {
+        return match excerpt {
+            Some(ex) => Some(json!([conv, turn, "excerpt", ex])),
+            None => Some(json!([conv, turn, null, null])),
+        };
+    }
+    if fields.len() != 1 {
+        return None;
+    }
+    let f = fields[0];
+    let fval = obj
+        .get(f)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let val = match excerpt {
+        Some(ex) => format!("{fval}:{ex}"),
+        None => fval.to_owned(),
+    };
+    Some(json!([conv, turn, f, val]))
+}
+
+pub fn outcome_ownership(
+    tasks: &[Value],
+    active: &Map<String, Value>,
+    dropped: &[Value],
+    routed: &HashSet<String>,
+) -> Value {
+    let mut act = Map::new();
+    for task in tasks.iter().chain(dropped.iter()) {
+        if task.get("historicalOnly").is_some_and(is_truthy) {
+            continue;
+        }
+        if let Some(k) = task.get("key").and_then(Value::as_str) {
+            if let Some(ids) = active.get(k) {
+                act.insert(k.to_owned(), ids.clone());
+            }
+        }
+    }
+    let unknown: Vec<Value> = tasks
+        .iter()
+        .filter(|t| {
+            let k = t.get("key").and_then(Value::as_str);
+            k.is_none_or(|key| !active.contains_key(key) && !routed.contains(key))
+        })
+        .cloned()
+        .collect();
+    let dropped_out: Vec<Value> = dropped
+        .iter()
+        .filter(|t| {
+            let k = t.get("key").and_then(Value::as_str);
+            let not_routed = k.is_none_or(|key| !routed.contains(key));
+            let hist_or_inactive = t.get("historicalOnly").is_some_and(is_truthy)
+                || k.is_none_or(|key| !active.contains_key(key));
+            not_routed && hist_or_inactive
+        })
+        .cloned()
+        .collect();
+    json!({
+        "active": act,
+        "unknown": unknown,
+        "dropped": dropped_out,
+    })
+}
+
+pub fn task_is_limit(task: &Value) -> bool {
+    task.get("blocker")
+        .and_then(Value::as_object)
+        .is_some_and(|b| {
+            b.get("kind").and_then(Value::as_str) == Some("needs_external_resource")
+                && b.get("unavailable") == Some(&Value::Bool(true))
+        })
+}
+
+pub fn blocker_wait(blocker: &Value) -> Option<String> {
+    let obj = blocker.as_object()?;
+    let kind = obj.get("kind").and_then(Value::as_str)?;
+    match kind {
+        "active_dispatch" => {
+            let v = obj
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(format!("Worker {v} is running"))
+        }
+        "blocked_by_dependency" => {
+            let v = obj
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let rev = obj
+                .get("revision")
+                .and_then(strict_i64)
+                .filter(|&r| r >= 1)?;
+            Some(format!("assignment {v} at revision {rev}"))
+        }
+        "needs_external_resource" => {
+            if task_is_limit(&json!({"blocker": blocker})) {
+                return None;
+            }
+            let res = obj
+                .get("resource")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let chk = obj
+                .get("check")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let mut text = format!("{res} (proved by: {chk})");
+            if let Some(act) = obj
+                .get("ownerAction")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                text.push_str(&format!("; you: {act}"));
+            }
+            Some(text)
+        }
+        "needs_owner_decision" => {
+            let qid = obj
+                .get("questionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let mut text = format!("your answer to {qid}");
+            if let Some(q) = obj
+                .get("question")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                text.push_str(&format!(": {q}"));
+            }
+            Some(text)
+        }
+        "next_action" => {
+            let act = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(format!("next action: {act}"))
+        }
+        _ => None,
+    }
+}
+
+pub fn generic_action(action: &str) -> bool {
+    let lower = action.to_lowercase();
+    let words: Vec<&str> = re_ascii_words()
+        .find_iter(&lower)
+        .map(|m| m.as_str())
+        .collect();
+    words.is_empty() || words.iter().all(|w| NON_ACTION_WORDS.contains(w))
+}
+
+pub fn row_is_idle(
+    task: &Value,
+    links: &[(String, String)],
+    active_ids: &HashSet<String>,
+    assignment_ids: Option<&HashSet<String>>,
+    phases: Option<&HashMap<String, String>>,
+    revisions: Option<&HashMap<String, Value>>,
+) -> bool {
+    let blocker = task.get("blocker").and_then(Value::as_object);
+    let kind = blocker
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind == "blocked_by_dependency" {
+        let (Some(ph), Some(aids)) = (phases, assignment_ids) else {
+            return false;
+        };
+        let val = blocker
+            .and_then(|b| b.get("assignmentId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !aids.contains(val) {
+            return true;
+        }
+        if let Some(revs) = revisions {
+            if revs.get(val) != blocker.and_then(|b| b.get("revision")) {
+                return true;
+            }
+        }
+        return ph.get(val).map(String::as_str) != Some("running");
+    }
+    if matches!(kind, "needs_external_resource" | "needs_owner_decision") {
+        return false;
+    }
+    if kind == "next_action" {
+        let act = blocker
+            .and_then(|b| b.get("action"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !generic_action(act) {
+            return false;
+        }
+    }
+    if kind == "active_dispatch" {
+        let aid = blocker
+            .and_then(|b| b.get("assignmentId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return !active_ids.contains(aid);
+    }
+    !links.iter().any(|(aid, _)| active_ids.contains(aid))
+}
+
+fn dead_dependency_note(
+    blocker: &Map<String, Value>,
+    assignment_ids: &HashSet<String>,
+    phases: &HashMap<String, String>,
+    revisions: &HashMap<String, Value>,
+) -> Option<String> {
+    let aid_val = blocker.get("assignmentId");
+    let aid = aid_val.and_then(Value::as_str).unwrap_or("");
+    let aid_disp = aid_val
+        .map(crate::projection::value_to_py_str)
+        .unwrap_or_else(|| "None".to_owned());
+    if !assignment_ids.contains(aid) {
+        return Some(format!(
+            "dependency assignment {aid_disp} is not in this Coordinator binding"
+        ));
+    }
+    let actual_rev = revisions.get(aid);
+    let pinned_rev = blocker.get("revision");
+    if actual_rev != pinned_rev {
+        let a_str = actual_rev
+            .map(crate::projection::value_to_py_str)
+            .unwrap_or_else(|| "None".to_owned());
+        let p_str = pinned_rev
+            .map(crate::projection::value_to_py_str)
+            .unwrap_or_else(|| "None".to_owned());
+        return Some(format!(
+            "dependency assignment {aid_disp} is at revision {a_str}, not the pinned revision {p_str}"
+        ));
+    }
+    let phase = phases.get(aid).map(String::as_str);
+    if phase == Some("running") {
+        return None;
+    }
+    let label = phase
+        .and_then(|p| phase_line(p).or(Some(p)))
+        .unwrap_or("unknown");
+    Some(format!("dependency assignment {aid_disp} is {label}"))
+}
+
+fn dead_dispatch_note(
+    blocker: &Map<String, Value>,
+    assignment_ids: Option<&HashSet<String>>,
+    active_ids: &HashSet<String>,
+    phases: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let aid = blocker
+        .get("assignmentId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    if active_ids.contains(aid) {
+        return None;
+    }
+    if let Some(aids) = assignment_ids {
+        if !aids.contains(aid) {
+            return Some(format!("Worker {aid} is not in this Coordinator binding"));
+        }
+    }
+    if let Some(phase) = phases.and_then(|m| m.get(aid)) {
+        if !phase.is_empty() {
+            let label = phase_line(phase).unwrap_or(phase.as_str());
+            return Some(format!("Worker {aid} is {label}, not running"));
+        }
+    }
+    Some(format!("Worker {aid} is no longer running"))
+}
+
+fn idle_turns_since_end(
+    task: &Value,
+    linked_ids: &[String],
+    wake_times: Option<&[i64]>,
+    ended_at: Option<&HashMap<String, i64>>,
+) -> Option<usize> {
+    let wakes = wake_times?;
+    let max_stamp = ended_at.and_then(|map| {
+        linked_ids
+            .iter()
+            .filter_map(|id| map.get(id).copied())
+            .max()
+    });
+    let since = max_stamp.or_else(|| task.get("firstSeenAt").and_then(strict_i64));
+    Some(
+        wakes
+            .iter()
+            .filter(|&&at| since.is_none_or(|s| at >= s))
+            .count(),
+    )
+}
+
+fn task_key_suffix(task: &Value) -> String {
+    if task.get("historicalOnly").is_some_and(is_truthy) {
+        return String::new();
+    }
+    match task
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => format!(" (task key {k})"),
+        None => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn board_task_line(
+    task: &Value,
+    dispatched: Option<&HashMap<String, Vec<(String, String)>>>,
+    assignment_ids: Option<&HashSet<String>>,
+    active_ids: Option<&HashSet<String>>,
+    wake_times: Option<&[i64]>,
+    phases: Option<&HashMap<String, String>>,
+    revisions: Option<&HashMap<String, Value>>,
+    ended_at: Option<&HashMap<String, i64>>,
+) -> String {
+    let limit = task_is_limit(task);
+    let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+    let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+    let mut line = format!("- [{status}{}] {title}", if limit { ", limit" } else { "" });
+    if let Some(due) = task
+        .get("due")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        line.push_str(&format!(" (due {due})"));
+    }
+    let known = dispatched.is_some();
+    let task_key = task
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let empty_links: Vec<(String, String)> = Vec::new();
+    let links: &[(String, String)] = match (dispatched, task_key) {
+        (Some(d), Some(k)) => d.get(k).map(Vec::as_slice).unwrap_or(&empty_links),
+        _ => &empty_links,
+    };
+    let empty_set: HashSet<String> = HashSet::new();
+    let empty_rev: HashMap<String, Value> = HashMap::new();
+    let active_ref = active_ids.unwrap_or(&empty_set);
+    let blocker_val = task.get("blocker").cloned().unwrap_or(Value::Null);
+    let blocker_obj = blocker_val.as_object();
+    let kind = blocker_obj
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let wait = blocker_wait(&blocker_val);
+    let dead_dispatch = if known && kind == "active_dispatch" {
+        blocker_obj.and_then(|b| dead_dispatch_note(b, assignment_ids, active_ref, phases))
+    } else {
+        None
+    };
+    let dead_dependency = if known && phases.is_some() && kind == "blocked_by_dependency" {
+        blocker_obj.and_then(|b| {
+            dead_dependency_note(
+                b,
+                assignment_ids.unwrap_or(&empty_set),
+                phases.unwrap(),
+                revisions.unwrap_or(&empty_rev),
+            )
+        })
+    } else {
+        None
+    };
+    let has_live = if !known {
+        false
+    } else {
+        links.iter().any(|(aid, _)| active_ref.contains(aid))
+            || (kind == "active_dispatch"
+                && blocker_obj
+                    .and_then(|b| b.get("assignmentId"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|aid| active_ref.contains(aid)))
+    };
+    let assigned = if !known {
+        None
+    } else {
+        let in_aids = kind == "active_dispatch"
+            && blocker_obj
+                .and_then(|b| b.get("assignmentId"))
+                .and_then(Value::as_str)
+                .is_some_and(|aid| assignment_ids.unwrap_or(&empty_set).contains(aid));
+        Some(!links.is_empty() || in_aids)
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if limit {
+        let res = blocker_obj
+            .and_then(|b| b.get("resource"))
+            .map(crate::projection::value_to_py_str)
+            .unwrap_or_else(|| "None".to_owned());
+        let lim = blocker_obj
+            .and_then(|b| b.get("limit"))
+            .map(crate::projection::value_to_py_str)
+            .unwrap_or_else(|| "None".to_owned());
+        notes.push(format!(
+            "Limit: {res} cannot be obtained now; stays unverified: {lim}"
+        ));
+    } else if let Some(dd) = dead_dispatch {
+        notes.push(dd);
+    } else if let Some(ddep) = dead_dependency {
+        notes.push(format!("{ddep}; its wait ended"));
+    } else if let Some(w) = wait {
+        notes.push(format!("Waiting for: {w}"));
+    } else {
+        for (aid, ph) in links {
+            if !ph.is_empty() {
+                notes.push(format!("assignment {aid} ({ph})"));
+            } else {
+                notes.push(format!("assignment {aid}"));
+            }
+        }
+    }
+    if known && row_is_idle(task, links, active_ref, assignment_ids, phases, revisions) {
+        notes.push("idle: dispatch or cancel".to_owned());
+    }
+    if !notes.is_empty() {
+        line.push_str(": ");
+        line.push_str(&notes.join("; "));
+    }
+    let facts = if !known {
+        "dispatch facts unreadable".to_owned()
+    } else if has_live {
+        "dispatched: yes; open 0 continuation turns without a dispatch".to_owned()
+    } else if assigned == Some(true) {
+        let mut linked_ids: Vec<String> = links.iter().map(|(aid, _)| aid.clone()).collect();
+        if kind == "active_dispatch" {
+            if let Some(aid) = blocker_obj
+                .and_then(|b| b.get("assignmentId"))
+                .and_then(Value::as_str)
+            {
+                linked_ids.push(aid.to_owned());
+            }
+        }
+        match idle_turns_since_end(task, &linked_ids, wake_times, ended_at) {
+            None => "dispatched: ended; continuation turns unreadable".to_owned(),
+            Some(count) => format!(
+                "dispatched: ended; idle {count} continuation turn{} since last Worker ended",
+                if count == 1 { "" } else { "s" }
+            ),
+        }
+    } else {
+        let first = task.get("firstSeenAt").and_then(strict_i64);
+        match wake_times {
+            None => "dispatched: no; continuation turns unreadable".to_owned(),
+            Some(wakes) => {
+                let count = wakes
+                    .iter()
+                    .filter(|&&at| first.is_none_or(|f| at >= f))
+                    .count();
+                format!(
+                    "dispatched: no; open {count} continuation turn{} without a dispatch",
+                    if count == 1 { "" } else { "s" }
+                )
+            }
+        }
+    };
+    format!("{line} ({facts}){}", task_key_suffix(task))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stale_in_progress_lines(
+    tasks: &[Value],
+    active: &Map<String, Value>,
+    dispatched: Option<&HashMap<String, Vec<(String, String)>>>,
+    active_ids: &HashSet<String>,
+    assignment_ids: Option<&HashSet<String>>,
+    phases: &HashMap<String, String>,
+    wake_times: Option<&[i64]>,
+    ended_at: &HashMap<String, i64>,
+) -> Vec<String> {
+    let Some(disp) = dispatched else {
+        return Vec::new();
+    };
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let mut stale = Vec::new();
+    for task in tasks {
+        if task.get("status").and_then(Value::as_str) != Some("in_progress") {
+            continue;
+        }
+        let task_key = task.get("key").and_then(Value::as_str);
+        if task_key.is_some_and(|k| active.contains_key(k)) {
+            continue;
+        }
+        let blocker_obj = task.get("blocker").and_then(Value::as_object);
+        let blocker_id = blocker_obj
+            .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"))
+            .and_then(|b| b.get("assignmentId"))
+            .and_then(Value::as_str);
+        if blocker_id.is_some_and(|id| active_ids.contains(id)) {
+            continue;
+        }
+        let links: &[(String, String)] = task_key
+            .and_then(|k| disp.get(k))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut dead_blocker: Option<(&str, &str)> = None;
+        if let Some(bid) = blocker_id.filter(|s| !s.is_empty()) {
+            if assignment_ids.is_some_and(|aids| !aids.contains(bid)) {
+                dead_blocker = Some((bid, "not in this Coordinator binding"));
+            } else if let Some(ph) = phases.get(bid) {
+                if DEAD_WORKER_PHASES.contains(&ph.as_str()) {
+                    dead_blocker = Some((bid, ph.as_str()));
+                }
+            }
+        }
+        let dead_links: Vec<(&str, &str)> = links
+            .iter()
+            .filter(|(_, ph)| DEAD_WORKER_PHASES.contains(&ph.as_str()))
+            .map(|(id, ph)| (id.as_str(), ph.as_str()))
+            .collect();
+        let (last_id, last_phase, linked_ids) = if let Some((bid, bph)) = dead_blocker {
+            let mut ids = vec![bid.to_owned()];
+            ids.extend(links.iter().map(|(aid, _)| aid.clone()));
+            (bid, bph, ids)
+        } else if !links.is_empty() && dead_links.len() == links.len() {
+            let (lid, lph) = dead_links[0];
+            let ids = links.iter().map(|(aid, _)| aid.clone()).collect();
+            (lid, lph, ids)
+        } else {
+            continue;
+        };
+        let count = idle_turns_since_end(task, &linked_ids, wake_times, Some(ended_at));
+        let detail = match count {
+            None => last_phase.to_owned(),
+            Some(c) => format!(
+                "{last_phase}; idle {c} continuation turn{} since ending",
+                if c == 1 { "" } else { "s" }
+            ),
+        };
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        stale.push(format!(
+            "- [stale_in_progress] {title}: last Worker {last_id} ({detail}){}",
+            task_key_suffix(task)
+        ));
+    }
+    stale
+}
+
+pub fn review_loop_line(loop_obj: &Value, known_workers: Option<&HashSet<String>>) -> String {
+    let loop_id = loop_obj
+        .get("loop_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = loop_obj.get("status").and_then(Value::as_str).unwrap_or("");
+    let round = loop_obj.get("round").and_then(strict_i64).unwrap_or(0);
+    let mut line = format!("- {loop_id}: {status}, round {round}");
+    if let Some(workers) = loop_obj.get("workers").and_then(Value::as_array) {
+        if !workers.is_empty() {
+            let aids: Vec<&str> = workers
+                .iter()
+                .filter_map(|w| w.get("assignment_id").and_then(Value::as_str))
+                .collect();
+            line.push_str(&format!("; Workers: {}", aids.join(", ")));
+            if let Some(known) = known_workers {
+                let any_missing = aids.iter().any(|aid| !known.contains(*aid));
+                if any_missing {
+                    line.push_str(
+                        " (not in this binding's assignment records: unproven, not a failed review)",
+                    );
+                }
+            }
+        }
+    }
+    if loop_obj.get("stale_binding").is_some_and(is_truthy) {
+        let br = loop_obj
+            .get("binding_revision")
+            .map(crate::projection::value_to_py_str)
+            .unwrap_or_else(|| "None".to_owned());
+        line.push_str(&format!("; stale binding r{br} (a new poll refuses it)"));
+    }
+    let title = loop_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split('\n')
+        .next()
+        .unwrap_or("");
+    if !title.is_empty() {
+        line.push_str(&format!(" \u{2014} {title}"));
+    }
+    line
+}
+
+pub fn continuation_context_subject(text: &str) -> Option<String> {
+    let start = text.find(HEADER)?;
+    let rest = &text[start + HEADER.len()..];
+    let mut subject: Vec<String> = Vec::new();
+    for raw_line in rest.split('\n') {
+        let skip = matches!(
+            raw_line,
+            BOARD_HEADING
+                | QUESTIONS_HEADING
+                | WORKERS_HEADING
+                | REVIEW_LOOPS_HEADING
+                | NO_WORKER
+                | IDLE_NOTE
+                | LIMIT_NOTE
+                | UNKNOWN_HEADING
+                | ACTIVE_HEADING
+                | STALE_IN_PROGRESS_HEADING
+                | DROPPED_HEADING
+        ) || LEGACY_HEADINGS.contains(&raw_line)
+            || raw_line.starts_with(EMPTY_BOARD)
+            || raw_line.starts_with("- [active_owner] ")
+            || raw_line.starts_with("- [stale_in_progress] ")
+            || (raw_line.starts_with('(') && raw_line.contains(UNREADABLE));
+        if skip {
+            continue;
+        }
+        let line = re_task_key_suffix().replace(raw_line, "");
+        if let Some(caps) = re_worker_item().captures(&line) {
+            if let Some(t) = caps.name("title") {
+                subject.push(t.as_str().to_owned());
+            }
+        } else if let Some(caps) = re_question_item().captures(&line) {
+            if let Some(q) = caps.name("question").filter(|m| !m.as_str().is_empty()) {
+                subject.push(q.as_str().to_owned());
+            }
+            if let Some(d) = caps.name("default").filter(|m| !m.as_str().is_empty()) {
+                subject.push(d.as_str().to_owned());
+            }
+        } else if let Some(caps) = re_task_item().captures(&line) {
+            let title = caps.name("title").map(|m| m.as_str()).unwrap_or("");
+            let prog = caps.name("progress").map(|m| m.as_str()).unwrap_or("");
+            let note = re_board_facts().replace(prog, "");
+            let note = note.replace("idle: dispatch or cancel", "");
+            let note = note.trim_matches(|c| c == ';' || c == ' ');
+            if !title.is_empty() {
+                subject.push(title.to_owned());
+            }
+            if !note.is_empty() {
+                subject.push(note.to_owned());
+            }
+        } else if !line.trim().is_empty() {
+            subject.push(line.into_owned());
+        }
+    }
+    Some(subject.join("\n"))
+}
+
+pub fn undispatched_wake_reply(turn: &Value) -> bool {
+    if turn.get("status").and_then(Value::as_str) != Some("failed") {
+        return false;
+    }
+    let Some(attempt_id) = turn
+        .get("currentAttemptId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let projection = turn.get("projection").and_then(Value::as_object);
+    if turn.get("toolRounds").is_some_and(is_truthy) {
+        return false;
+    }
+    if let Some(p) = projection {
+        for key in [
+            "content",
+            "thinking",
+            "toolRounds",
+            "toolSummary",
+            "apiRounds",
+            "images",
+            "_responsesItems",
+            "_anthropicContentBlocks",
+            "_userSteerInjects",
+        ] {
+            if p.get(key).is_some_and(is_truthy) {
+                return false;
+            }
+        }
+        if let Some(segs) = p.get("segments").and_then(Value::as_array) {
+            for seg in segs {
+                let Some(sobj) = seg.as_object() else {
+                    return false;
+                };
+                if sobj.get("type").and_then(Value::as_str) == Some("system_note")
+                    && sobj.get("action").and_then(Value::as_str) == Some("prompt")
+                {
+                    continue;
+                }
+                if sobj.get("type").and_then(Value::as_str) != Some("text")
+                    || sobj.get("text").is_some_and(is_truthy)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let settlement = turn.get("settlement").and_then(Value::as_object);
+    if settlement
+        .and_then(|s| s.get("cause"))
+        .and_then(Value::as_str)
+        != Some("generation_error")
+    {
+        return false;
+    }
+    let Some(error) = settlement
+        .and_then(|s| s.get("error"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let Some(attr) = error.get("failureAttribution").and_then(Value::as_object) else {
+        return false;
+    };
+    if attr.get("roundNum").and_then(strict_i64) != Some(1) {
+        return false;
+    }
+    if error.get("origin").and_then(Value::as_str) == Some("local")
+        && error.get("providerReached") == Some(&Value::Bool(false))
+        && matches!(
+            error.get("failureStage").and_then(Value::as_str),
+            Some("prompt_admission" | "context_compaction")
+        )
+    {
+        return error
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| SUMMARY_REFUSALS.contains(&r));
+    }
+    let Some(raw) = error.get("raw").and_then(Value::as_str) else {
+        return false;
+    };
+    if error.get("source").and_then(Value::as_str) != Some("orchestrator")
+        || error.get("providerReached") == Some(&Value::Bool(true))
+    {
+        return false;
+    }
+    let Some(caps) = re_legacy_summary_refusal().captures(raw) else {
+        return false;
+    };
+    let code = &caps["code"];
+    if !SUMMARY_REFUSALS.contains(&code) {
+        return false;
+    }
+    let Some(entries) = projection
+        .and_then(|p| p.get("activityTimeline"))
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("entries"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry.as_object().is_some_and(|e| {
+            e.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
+                && e.get("reasonCode").and_then(Value::as_str) == Some("context_compaction")
+                && e.get("trigger").and_then(Value::as_str) == Some("dispatch_guard")
+                && e.get("status").and_then(Value::as_str) == Some("failed")
+                && e.get("roundNum").and_then(strict_i64) == Some(0)
+                && e.get("detailArgs")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str)
+                    == Some(code)
+        })
+    })
+}
+
+/// Split context into `(brief, shared, workers)` when `content` carries `HEADER`.
+pub fn split_wake_content(content: &str) -> Option<(String, String, String)> {
+    let (brief, context) = content.split_once(HEADER)?;
+    if context.contains(HEADER) {
+        return None;
+    }
+    let marker = format!("\n{WORKERS_HEADING}\n");
+    if let Some((shared, workers)) = context.rsplit_once(&marker) {
+        Some((
+            brief.to_owned(),
+            shared.to_owned(),
+            format!("{WORKERS_HEADING}\n{workers}"),
+        ))
+    } else {
+        Some((brief.to_owned(), context.to_owned(), String::new()))
+    }
+}
+
+/// Apply wake-elision pass over rows given per-row pre-parsed `(brief, shared, workers)` optional parts.
+pub fn replay_wake_inputs_apply(
+    rows: &[Value],
+    plain_parts: &[Option<(String, String, String)>],
+    target_turn_id: Option<&str>,
+) -> Value {
+    let mut seen_shared: HashSet<String> = HashSet::new();
+    let mut seen_workers: HashSet<(String, String)> = HashSet::new();
+    let mut reply: Option<&Value> = None;
+    let mut edits: Vec<(usize, Option<String>)> = Vec::new();
+    for idx in (0..rows.len()).rev() {
+        let turn = &rows[idx];
+        let kind = turn.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.starts_with("coordinator_report.") {
+            continue;
+        }
+        if kind == "reply" && turn.get("actor").and_then(Value::as_str) == Some("assistant") {
+            if reply.is_some() {
+                seen_shared.clear();
+                seen_workers.clear();
+            }
+            reply = Some(turn);
+            continue;
+        }
+        let parts = plain_parts.get(idx).and_then(|p| p.as_ref());
+        let following = reply.take();
+        let valid_pair = parts.is_some()
+            && following.is_some_and(|f| {
+                f.get("parentTurnId") == turn.get("turnId") && f.get("laneId") == turn.get("laneId")
+            });
+        if !valid_pair {
+            seen_shared.clear();
+            seen_workers.clear();
+            continue;
+        }
+        let following = following.unwrap();
+        let f_tid = following.get("turnId").and_then(Value::as_str);
+        if f_tid == target_turn_id || !undispatched_wake_reply(following) {
+            seen_shared.clear();
+            seen_workers.clear();
+        }
+        let (brief, shared, workers) = parts.unwrap();
+        let drop_shared = seen_shared.contains(shared);
+        let drop_workers = seen_workers.contains(&(brief.clone(), workers.clone()));
+        if (!shared.is_empty() && drop_shared) || (!workers.is_empty() && drop_workers) {
+            if drop_shared && drop_workers {
+                edits.push((idx, None));
+            } else {
+                let mut evidence_parts = Vec::new();
+                if !shared.is_empty() && !drop_shared {
+                    evidence_parts.push(shared.as_str());
+                }
+                if !workers.is_empty() && !drop_workers {
+                    evidence_parts.push(workers.as_str());
+                }
+                let evidence = evidence_parts.join("\n");
+                let mut content =
+                    format!("{brief}\n\n[Repeated continuation evidence appears in a later wake.]");
+                if !evidence.is_empty() {
+                    content.push_str(HEADER);
+                    content.push_str(&evidence);
+                }
+                edits.push((idx, Some(content)));
+            }
+        }
+        seen_shared.insert(shared.clone());
+        seen_workers.insert((brief.clone(), workers.clone()));
+    }
+    json!({"edits": edits})
+}
+
+// ── coordinator_work_evidence.py & coordinator_progress_evidence.py ────────
+
+pub fn unknown_work_evidence() -> Value {
+    json!({
+        "scope": "latest_request",
+        "coverage": "unknown",
+        "requestId": null,
+        "sourceTurnId": null,
+        "rows": [],
+    })
+}
+
+pub fn work_evidence_phase(view: &Value) -> &'static str {
+    let Some(exec) = view.get("execution").and_then(Value::as_object) else {
+        return "unknown";
+    };
+    let review = view.get("review").and_then(Value::as_object);
+    if let Some(rev) = review {
+        if rev.get("resultRevision") != exec.get("resultRevision") {
+            return "unknown";
+        }
+    }
+    if view.get("revoked").is_some_and(is_truthy) {
+        return "ended";
+    }
+    let status = exec.get("status").and_then(Value::as_str).unwrap_or("");
+    match status {
+        "queued" | "pending" => return "queued",
+        "running" => return "active",
+        "held" => return "held",
+        "failed" | "cancelled" | "interrupted" | "truncated" | "superseded" => return "ended",
+        "completed" => {}
+        _ => return "unknown",
+    }
+    let Some(rev) = review else {
+        return "awaiting_review";
+    };
+    if rev.get("decision").and_then(Value::as_str) != Some("accept") {
+        return "ended";
+    }
+    let receipt = view.get("delivery").and_then(Value::as_object);
+    let publication = view.get("publication").and_then(Value::as_object);
+    let pub_sha = publication
+        .and_then(|p| p.get("checkpointSha"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let rec_sha = receipt
+        .and_then(|r| r.get("checkpointSha"))
+        .and_then(Value::as_str);
+    if publication.and_then(|p| p.get("resultRevision")) != exec.get("resultRevision")
+        || publication.and_then(|p| p.get("grantRevision")) != view.get("grantRevision")
+        || pub_sha.is_none()
+        || pub_sha != rec_sha
+    {
+        return "unknown";
+    }
+    if view.get("canonicalDelivery").is_some_and(is_truthy) {
+        return "delivered";
+    }
+    match receipt
+        .and_then(|r| r.get("status"))
+        .and_then(Value::as_str)
+    {
+        Some("blocked" | "failed" | "preserved") => "held",
+        Some("working" | "pending" | "queued") => "awaiting_delivery",
+        Some("closed") => "ended",
+        _ => "unknown",
+    }
+}
+
+pub fn phase_for_unlinked(task: &Value) -> &'static str {
+    let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+    if !OPEN_STATUSES.contains(&status) {
+        return match status {
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            _ => "unknown",
+        };
+    }
+    let blocker = task.get("blocker").and_then(Value::as_object);
+    let kind = blocker
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "needs_external_resource" => {
+            if blocker.and_then(|b| b.get("unavailable")) == Some(&Value::Bool(true)) {
+                "limit"
+            } else {
+                "waiting"
+            }
+        }
+        "blocked_by_dependency" | "needs_owner_decision" => "waiting",
+        "next_action" => {
+            if status == "pending" {
+                let empty_set = HashSet::new();
+                let empty_map = HashMap::new();
+                if crate::progress::task_is_idle(task, &empty_set, &empty_map) {
+                    "idle"
+                } else {
+                    "ready_to_dispatch"
+                }
+            } else {
+                "ready_to_dispatch"
+            }
+        }
+        _ => {
+            if status == "in_progress" {
+                "unverified"
+            } else {
+                "idle"
+            }
+        }
+    }
+}
+
+pub fn owned_assignment(
+    row: &Value,
+    owner: i64,
+    project: &str,
+    scope: &Value,
+    tenant_id: &Value,
+) -> bool {
+    let req = row.get("request").and_then(Value::as_object);
+    let grant = row.get("grant").and_then(Value::as_object);
+    let (Some(r), Some(g)) = (req, grant) else {
+        return false;
+    };
+    r.get("projectPath").and_then(Value::as_str) == Some(project)
+        && r.get("coordinatorId") == scope.get("coordinatorId")
+        && g.get("owner").and_then(strict_i64) == Some(owner)
+        && g.contains_key("tenant")
+        && g.get("tenant") == Some(tenant_id)
+        && g.get("bindingRevision") == scope.get("bindingRevision")
+}
+
+pub fn progress_stalled_and_unverified(rows: &[Value]) -> (Vec<String>, Vec<String>) {
+    let mut stalled = Vec::new();
+    let mut unverified = Vec::new();
+    for ev in rows {
+        if ev.get("status").and_then(Value::as_str) != Some("in_progress") {
+            continue;
+        }
+        let phase = ev.get("phase").and_then(Value::as_str).unwrap_or("");
+        let key = ev.get("taskKey").and_then(Value::as_str).unwrap_or("");
+        if STALLED_IN_PROGRESS_PHASES.contains(&phase) {
+            stalled.push(key.to_owned());
+        }
+        if phase == "unverified" {
+            unverified.push(key.to_owned());
+        }
+    }
+    (stalled, unverified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_subject_extracts_task_and_worker_titles() {
+        let text = format!(
+            "Brief{HEADER}{BOARD_HEADING}\n- [in_progress] Build crate: Waiting for: Worker a1 is running (dispatched: yes; open 0 continuation turns without a dispatch) (task key 0123456789abcdef0123456789abcdef)\n{WORKERS_HEADING}\n- a1: running — Compile module"
+        );
+        let subj = continuation_context_subject(&text).unwrap();
+        assert!(subj.contains("Build crate"));
+        assert!(subj.contains("Compile module"));
+    }
+
+    #[test]
+    fn work_evidence_phase_matches_contract() {
+        assert_eq!(
+            work_evidence_phase(&json!({"execution": null, "review": null})),
+            "unknown"
+        );
+        assert_eq!(
+            work_evidence_phase(
+                &json!({"execution": {"status": "running", "resultRevision": 1}, "review": null, "revoked": false})
+            ),
+            "active"
+        );
+        assert_eq!(
+            work_evidence_phase(
+                &json!({"execution": {"status": "completed", "resultRevision": 1}, "review": null, "revoked": false})
+            ),
+            "awaiting_review"
+        );
+    }
+}

@@ -1,5 +1,23 @@
-//! Turn projection/state helpers, ported from `lib/turn_lifecycle.py`.
+//! Pure-Rust Turn lifecycle, projection, batch state machine, and conversation
+//! domain engine (`tofu_turn_lifecycle`).
 
+pub mod batch;
+pub mod commitments;
+pub mod continuation;
+pub mod conversations_ext;
+pub mod deliverables;
+pub mod diagnostic;
+pub mod error;
+pub mod folders;
+pub mod progress;
+pub mod project_domain;
+pub mod projection;
+pub mod restart_session;
+pub mod review_loops;
+pub mod rpc;
+pub mod search_title;
+pub mod secrets;
+pub mod task_history;
 pub mod text;
 
 #[cfg(feature = "python")]

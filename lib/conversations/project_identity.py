@@ -1,32 +1,25 @@
 """Canonical project identity and push-channel routing.
 
-This leaf is the single non-storage authority for normalizing a project key.
-It has no dependency on retired Board/Feed implementations.
+Single-path Rust implementation via ``tofu-turn-lifecycle-cli``.
 """
 
 from __future__ import annotations
 
-import hashlib
-import re
-
-
-_TRAILING_SEPARATORS = re.compile(r'[/\\]+$')
+from lib.conversations import _rust_bridge as _rb
 
 
 def normalize_project_path(project_path: str) -> str:
     """Strip trailing separators exactly as the browser project key does."""
     if not project_path:
         return ''
-    return _TRAILING_SEPARATORS.sub('', str(project_path))
+    return _rb.invoke('text', 'normalize_project_path', project_path=str(project_path))
 
 
 def project_channel_key(project_path: str) -> str:
     """Return the path-free 16-character routing key for project push."""
-    normalized = normalize_project_path(project_path)
-    if not normalized:
+    if not project_path:
         return ''
-    return hashlib.sha1(
-        normalized.encode('utf-8', 'replace')).hexdigest()[:16]
+    return _rb.invoke('text', 'project_channel_key', project_path=str(project_path))
 
 
 __all__ = ['normalize_project_path', 'project_channel_key']

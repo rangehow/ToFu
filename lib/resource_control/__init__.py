@@ -28,6 +28,8 @@ def resource_snapshot() -> dict:
     return controller.snapshot() if controller else {'active': False, 'resources': {}}
 
 
-__all__ = ['ResourceController', 'ResourceConflict', 'ResourceLease', 'ResourceOwner',
-           'ResourcePlan', 'ResourcePort', 'ResourceSample', 'current_controller',
-           'install_controller', 'uninstall_controller', 'resource_snapshot']
+__all__ = [
+    'ResourceController', 'ResourceConflict', 'ResourceLease', 'ResourceOwner',
+    'ResourcePlan', 'ResourcePort', 'ResourceSample', 'current_controller',
+    'install_controller', 'uninstall_controller', 'resource_snapshot',
+]

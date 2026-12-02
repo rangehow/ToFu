@@ -1,26 +1,20 @@
-"""lib/agent_verdict/_rounds.py — Usage-dict accumulation helper.
-
-The state-changing tool-round counter (``count_state_changing_rounds``) and its
-tool sets live in ``_handoff`` (they are consumed there alongside the sentinels
-and are re-exported from the package ``__init__``).  This module carries the
-remaining round-bookkeeping primitive: merging per-turn usage dicts.
-
-Pure logic — imports only ``lib.log``.
-"""
+"""lib/agent_verdict/_rounds.py — Usage-dict accumulation helper (Rust-backed)."""
 
 from __future__ import annotations
 
 from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
 
-# ══════════════════════════════════════════════════════════
-#  Usage accumulation
-# ══════════════════════════════════════════════════════════
-
 def accumulate_usage(total, delta):
     """Merge ``delta`` usage dict into ``total`` (in-place)."""
-    for k, v in (delta or {}).items():
-        if isinstance(v, (int, float)):
-            total[k] = total.get(k, 0) + v
+    if not delta:
+        return
+    subset = {k: total[k] for k in delta if k in total and isinstance(total[k], (int, float))}
+    updates = _tail_call('agent_verdict.accumulate_usage', {
+        'total': subset,
+        'delta': delta,
+    }, sanitize=True, strict=False)
+    total.update(updates)

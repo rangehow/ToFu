@@ -1,8 +1,4 @@
-"""Project pack manifests onto the browser adapter registry.
-
-Imported lazily by lib/browser/adapters.py at sync time: this module imports
-the adapter contract, so a module-level import from adapters would cycle.
-"""
+"""Project pack manifests onto the browser adapter registry."""
 
 from __future__ import annotations
 
@@ -15,30 +11,16 @@ from ._manifest import PackManifest
 def pack_to_adapter(pack: PackManifest) -> SiteAdapter:
     commands = tuple(
         AdapterCommand(
-            operation.name,
-            operation.description,
-            access=operation.access,
-            input_schema=operation.input_schema,
-            output_schema=operation.output_schema,
-            required_capabilities=operation_capabilities(operation),
-            min_interval_s=operation.min_interval_s,
-            cooldown_s=operation.cooldown_s,
-            session=operation.session,
-            window_mode=operation.window_mode,
-            timeout=operation.timeout,
-            handler=operation_handler(pack, operation),
+            op.name, op.description, access=op.access, input_schema=op.input_schema,
+            output_schema=op.output_schema, required_capabilities=operation_capabilities(op),
+            min_interval_s=op.min_interval_s, cooldown_s=op.cooldown_s, session=op.session,
+            window_mode=op.window_mode, timeout=op.timeout, handler=operation_handler(pack, op),
         )
-        for operation in pack.operations
+        for op in pack.operations
     )
     return SiteAdapter(
-        id=pack.id,
-        name=pack.name,
-        domains=pack.domains,
-        aliases=pack.aliases,
-        commands=commands,
+        id=pack.id, name=pack.name, domains=pack.domains, aliases=pack.aliases, commands=commands,
         login_url=pack.auth.login_url if pack.auth else '',
         risk_notice=pack.auth.risk_notice if pack.auth else '',
-        builtin=False,
-        version=pack.version,
-        routing_hint=pack.routing_hint,
+        builtin=False, version=pack.version, routing_hint=pack.routing_hint,
     )

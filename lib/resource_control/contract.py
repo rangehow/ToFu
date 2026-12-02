@@ -8,11 +8,12 @@ from pathlib import Path
 import threading
 from typing import Callable
 
+from lib.server_boot._tail_bridge import call as _tail_call
+
 
 @lru_cache(maxsize=1)
 def catalog_document() -> dict:
-    return json.loads((Path(__file__).resolve().parents[2]
-                       / 'contracts/resource_policy_v1.json').read_text())
+    return json.loads((Path(__file__).resolve().parents[2] / 'contracts/resource_policy_v1.json').read_text())
 
 
 @dataclass(frozen=True)
@@ -33,14 +34,13 @@ class ResourceOwner:
     task_id: str
 
     def __post_init__(self):
-        if (type(self.owner_user_id) is not int or self.owner_user_id <= 0
-                or not isinstance(self.task_id, str) or not self.task_id.strip()):
-            raise ValueError('resource ownership requires a user and task identity')
+        _tail_call('resource_control.validate_owner', {
+            'owner_user_id': self.owner_user_id, 'task_id': self.task_id,
+        }, sanitize=True, strict=False)
 
 
 @dataclass
 class ResourcePort:
-    """The original resource owner remains the sole accounting authority."""
     read: Callable[[], ResourceSample]
     resize: Callable[[int], None]
     minimum: int
@@ -58,13 +58,9 @@ class ResourcePlan:
 
 
 class ResourceLease:
-    """Exactly one release of the underlying owner's token, with no counter."""
     def __init__(self, resource_id: str, owner: ResourceOwner, release: Callable):
-        self.resource_id = resource_id
-        self.owner = owner
-        self._release = release
-        self._lock = threading.Lock()
-        self._released = False
+        self.resource_id, self.owner, self._release = resource_id, owner, release
+        self._lock, self._released = threading.Lock(), False
 
     def release(self):
         with self._lock:

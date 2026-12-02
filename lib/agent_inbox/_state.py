@@ -1,12 +1,4 @@
-"""lib/agent_inbox/_state.py — the SINGLE process-wide home of the inbox state.
-
-This module owns the exactly-once delivery registry.  **Every** queue operation
-imports these objects BY REFERENCE (``from lib.agent_inbox._state import
-_inboxes`` etc.) so there is exactly one ``_inboxes`` / ``_tombstones`` in the
-process.  A divergent copy would drop peer messages or double-deliver — breaking
-the exactly-once guarantee.  Do NOT reassign these names anywhere; only mutate
-the objects in place under ``_lock``.
-"""
+"""lib/agent_inbox/_state.py — Process-wide inbox state backed by pure-Rust `agent_exec`."""
 
 from __future__ import annotations
 
@@ -14,38 +6,110 @@ import threading
 from typing import Any
 
 from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
-
-# ═══════════════════════════════════════════════════════════
-#  Priority order (lower number = higher priority)
-# ═══════════════════════════════════════════════════════════
-
-_PRIORITY: dict[str, int] = {
-    'now':   0,   # urgent — drained before user-typed input
-    'next':  1,   # default — drained alongside user input
-    'later': 2,   # background — system notifications, never starves user
-}
+_PRIORITY: dict[str, int] = {'now': 0, 'next': 1, 'later': 2}
+_lock = threading.RLock()
 
 
-# ═══════════════════════════════════════════════════════════
-#  Per-task storage
-# ═══════════════════════════════════════════════════════════
+class _RustTombstoneSet:
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and bool(_tail_call('agent_inbox.is_tombstoned', {'task_id': key}))
 
-# task_id → list[InboxItem]; accepted items remain until drain/clear.
-_inboxes: dict[str, list[dict[str, Any]]] = {}
-_lock = threading.Lock()
+    def add(self, key: str) -> None:
+        with _lock:
+            _tail_call('agent_inbox.tombstone_add', {'task_id': str(key)})
 
-#: Tombstone: keys whose owning task has ended.  Late-arriving producers
-#: (e.g. a swarm worker that finished after ``clear()`` was called) will be
-#: prevented from re-creating the inbox until explicit revival or process exit.
-_tombstones: set[str] = set()
+    def discard(self, key: str) -> None:
+        with _lock:
+            _tail_call('agent_inbox.tombstone_discard', {'task_id': str(key)})
+
+    def clear(self) -> None:
+        with _lock:
+            _tail_call('agent_inbox.tombstone_clear', {})
+
+    def __iter__(self):
+        return iter(_tail_call('agent_inbox.tombstone_list', {}))
+
+    def __len__(self) -> int:
+        return len(_tail_call('agent_inbox.tombstone_list', {}))
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
 
 
-#: Consumed durable identities grouped by the task/conversation receiver slot.
-#: Clear/revival retains these proofs because old producers can still publish.
-#: No count eviction: forgetting an identity can re-deliver accepted work.
-#: Process shutdown owns retirement; test reset may explicitly forget a slot.
-#: No payloads or durable delivery history are held here.
-_consumed_queue_ids: dict[str, set[str]] = {}
+class _RustInboxMap:
+    def get(self, key: str, default: Any = None) -> Any:
+        items = _tail_call('agent_inbox.pending_items', {'task_id': str(key)})
+        return items if items else default
+
+    def __getitem__(self, key: str) -> list[dict[str, Any]]:
+        items = _tail_call('agent_inbox.pending_items', {'task_id': str(key)})
+        if not items:
+            raise KeyError(key)
+        return items
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and int(_tail_call('agent_inbox.peek', {'task_id': key})) > 0
+
+    def __iter__(self):
+        return iter(_tail_call('agent_inbox.stats', {}))
+
+    def __len__(self) -> int:
+        return len(_tail_call('agent_inbox.stats', {}))
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+
+class _RustConsumedSlot:
+    __slots__ = ('_tid',)
+
+    def __init__(self, tid: str) -> None:
+        self._tid = tid
+
+    def __len__(self) -> int:
+        return int(_tail_call('agent_inbox.consumed_info', {'task_id': self._tid})['count'])
+
+    def __contains__(self, item: object) -> bool:
+        return bool(_tail_call('agent_inbox.consumed_info', {
+            'task_id': self._tid, 'check_id': str(item),
+        })['contains'])
+
+    def __iter__(self):
+        return iter(_tail_call('agent_inbox.consumed_info', {
+            'task_id': self._tid, 'include_ids': True,
+        })['ids'])
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+
+class _RustConsumedMap:
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and bool(
+            _tail_call('agent_inbox.consumed_info', {'task_id': key})['present'])
+
+    def __getitem__(self, key: str) -> _RustConsumedSlot:
+        if key not in self:
+            raise KeyError(key)
+        return _RustConsumedSlot(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return _RustConsumedSlot(key) if key in self else default
+
+    def __len__(self) -> int:
+        return int(_tail_call('agent_inbox.consumed_info', {})['count'])
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __iter__(self):
+        return iter(_tail_call('agent_inbox.consumed_info', {})['keys'])
+
+
+_inboxes: Any = _RustInboxMap()
+_tombstones: Any = _RustTombstoneSet()
+_consumed_queue_ids: Any = _RustConsumedMap()

@@ -1,30 +1,33 @@
-"""Process capability shared by the desktop launcher and its server child.
-
-Responsibility: own the one in-memory credential the packaged desktop app's
-in-process agent presents to ``/api/desktop/poll``. The launcher (tray
-process) runs the agent; the server is its child process, so the value is
-minted by the launcher and handed to the child through one environment
-variable, which this module removes from ``os.environ`` on import so tool
-subprocesses spawned by the server never inherit it.
-
-Entry points: :func:`process_agent_token`, :func:`child_environment`.
-Dependencies: standard library only (imported early in ``server.py``).
-"""
+"""Process capability shared by the desktop launcher and its server child."""
 
 from __future__ import annotations
 
 import os
 import secrets
+import threading
+
+from lib.server_boot._tail_bridge import call as _tail_call
 
 _ENVIRONMENT_NAME = 'TOFU_DESKTOP_AGENT_TOKEN'
+_RAW_TOKEN = os.environ.pop(_ENVIRONMENT_NAME, '')
+_RESOLVED: dict | None = None
+_LOCK = threading.Lock()
 
-_TOKEN = os.environ.pop(_ENVIRONMENT_NAME, '').strip() or secrets.token_urlsafe(32)
+
+def _resolve() -> dict:
+    global _RESOLVED
+    if _RESOLVED is None:
+        with _LOCK:
+            if _RESOLVED is None:
+                _RESOLVED = _tail_call('desktop_wire.resolve_process_agent_token', {
+                    'raw': _RAW_TOKEN, 'entropy_hex': secrets.token_hex(32), 'env_name': _ENVIRONMENT_NAME,
+                })
+    return _RESOLVED
 
 
 def process_agent_token() -> str:
-    return _TOKEN
+    return _resolve()['token']
 
 
 def child_environment() -> dict[str, str]:
-    """Environment entry that makes a child server accept this capability."""
-    return {_ENVIRONMENT_NAME: _TOKEN}
+    return dict(_resolve()['child_env'])

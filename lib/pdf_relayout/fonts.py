@@ -1,48 +1,29 @@
-"""Installed-font resolution and glyph-accurate advances for re-layout.
-
-No renderer is involved: fontTools reads each face's ``cmap``/``hmtx``/``head``
-tables, and the solver measures the same advance the later renderer will use.
-The fallback order lives in :mod:`lib.pdf_relayout.typography`; this module
-only resolves it against the host's font directories and reports families that
-are absent instead of substituting silently.
-"""
+"""Installed-font resolution and glyph-accurate advances for re-layout."""
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from pathlib import Path
 from typing import Iterable
 
 from fontTools.ttLib import TTCollection, TTFont
 
+from lib.server_boot._tail_bridge import call as _tail_call
+
 from .typography import FONT_DIRECTORIES, FONT_FALLBACK_ORDER
 
 _FONT_SUFFIXES = frozenset({'.ttf', '.otf', '.ttc'})
-_ACCEPTED_SUBFAMILIES = frozenset({'regular', 'book', 'roman', 'normal', 'bold'})
-_CJK_RANGES = (
-    (0x2E80, 0x2FFF),    # CJK radicals, Kangxi, symbols
-    (0x3000, 0x303F),    # CJK punctuation
-    (0x3040, 0x30FF),    # Hiragana, Katakana
-    (0x3400, 0x4DBF),    # CJK Extension A
-    (0x4E00, 0x9FFF),    # CJK Unified Ideographs
-    (0xA960, 0xA97F),    # Hangul Jamo Extended-A
-    (0xAC00, 0xD7AF),    # Hangul syllables
-    (0xF900, 0xFAFF),    # CJK compatibility ideographs
-    (0xFE30, 0xFE4F),    # CJK compatibility forms
-    (0xFF00, 0xFFEF),    # Halfwidth/fullwidth forms
-    (0x20000, 0x2FA1F),  # CJK Extension B+
-)
 
 
 class FontEnvironmentError(RuntimeError):
     """No installed face can serve a requested script."""
 
 
+@lru_cache(maxsize=4096)
 def is_cjk_char(ch: str) -> bool:
-    codepoint = ord(ch)
-    return any(low <= codepoint <= high for low, high in _CJK_RANGES)
+    return bool(_tail_call('pdf_relayout.is_cjk_char', {'ch': ch}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,14 +36,15 @@ class FontFace:
     def covers(self, ch: str) -> bool:
         return ord(ch) in _font_data(self.path, self.index).cmap
 
-    def advance(self, ch: str, size_pt: float) -> float:
+    def advance_raw(self, ch: str) -> tuple[int, int]:
         data = _font_data(self.path, self.index)
         glyph = data.cmap.get(ord(ch))
-        if glyph is None:
-            width = data.notdef_advance
-        else:
-            width = data.advances.get(glyph, data.notdef_advance)
-        return width / data.units_per_em * size_pt
+        width = data.notdef_advance if glyph is None else data.advances.get(glyph, data.notdef_advance)
+        return width, data.units_per_em
+
+    def advance(self, ch: str, size_pt: float) -> float:
+        width, units_per_em = self.advance_raw(ch)
+        return width / units_per_em * size_pt
 
     @property
     def ascent_ratio(self) -> float:
@@ -84,25 +66,14 @@ def _font_data(path: str, index: int) -> _FontData:
     try:
         cmap = dict(font.getBestCmap() or {})
         units_per_em = int(font['head'].unitsPerEm) or 1000
-        hmtx = font['hmtx'].metrics
-        advances = {glyph: metrics[0] for glyph, metrics in hmtx.items()}
+        advances = {glyph: metrics[0] for glyph, metrics in font['hmtx'].metrics.items()}
         notdef = advances.get('.notdef', units_per_em // 2)
-        # PyMuPDF reports a text line's top as ``baseline - hhea.ascent``;
-        # the solver's baseline = line_top + size * ascent_ratio must invert
-        # exactly that relation.  OS/2 sTypoAscender is smaller (DejaVu: 1556
-        # vs hhea 1901), so using it shifts every painted baseline upward.
         ascent = int(font['hhea'].ascent)
         if not ascent:
             os2 = font.get('OS/2')
             ascent = int(getattr(os2, 'sTypoAscender', 0) or 0) if os2 else 0
         ascent_ratio = max(0.7, min(1.4, ascent / units_per_em))
-        return _FontData(
-            units_per_em=units_per_em,
-            cmap=cmap,
-            advances=advances,
-            notdef_advance=notdef,
-            ascent_ratio=ascent_ratio,
-        )
+        return _FontData(units_per_em, cmap, advances, notdef, ascent_ratio)
     finally:
         font.close()
 
@@ -117,39 +88,25 @@ def _face_names(font: TTFont) -> tuple[str, str] | None:
     return (family.strip(), subfamily.strip()) if family else None
 
 
-def _classify_subfamily(subfamily: str) -> str | None:
-    tokens = subfamily.casefold().replace('-', ' ').split()
-    if not tokens:
-        return None
-    if any(token in {'italic', 'oblique', 'light', 'thin', 'condensed'} for token in tokens):
-        return None
-    if set(tokens) <= _ACCEPTED_SUBFAMILIES:
-        if 'bold' in tokens:
-            return 'bold'
-        return 'regular'
-    return None
-
-
-def _iter_candidate_faces(path: str, suffix: str) -> Iterable[tuple[int, TTFont, bool]]:
-    """Yield (index, font, owned) for every face in a file."""
+def _iter_candidate_faces(path: str, suffix: str) -> Iterable[tuple[int, TTFont]]:
     if suffix == '.ttc':
         collection = TTCollection(path, lazy=True)
         try:
             for index, font in enumerate(collection.fonts):
-                yield index, font, False
+                yield index, font
         finally:
             collection.close()
         return
     font = TTFont(path, fontNumber=0, lazy=True)
     try:
-        yield 0, font, True
+        yield 0, font
     finally:
         font.close()
 
 
 @lru_cache(maxsize=8)
 def _build_index(directories: tuple[str, ...]) -> dict[str, dict[str, tuple[FontFace, ...]]]:
-    index: dict[str, dict[str, list[FontFace]]] = {}
+    candidates: list[dict[str, object]] = []
     for directory in directories:
         root = Path(directory).expanduser()
         if not root.is_dir():
@@ -161,23 +118,24 @@ def _build_index(directories: tuple[str, ...]) -> dict[str, dict[str, tuple[Font
                     continue
                 path = str(Path(current) / filename)
                 try:
-                    for face_index, font, _owned in _iter_candidate_faces(path, suffix):
+                    for face_index, font in _iter_candidate_faces(path, suffix):
                         names = _face_names(font)
-                        if names is None:
-                            continue
-                        family, subfamily = names
-                        weight = _classify_subfamily(subfamily)
-                        if weight is None:
-                            continue
-                        bucket = index.setdefault(family.casefold(), {})
-                        bucket.setdefault(weight, []).append(
-                            FontFace(family=family, path=path, index=face_index, weight=weight)
-                        )
+                        if names is not None:
+                            candidates.append({
+                                'family': names[0],
+                                'subfamily': names[1],
+                                'path': path,
+                                'index': face_index,
+                            })
                 except Exception:
                     continue
+    raw = _tail_call('pdf_relayout.build_font_index', {'candidates': candidates})
     return {
-        family: {weight: tuple(faces) for weight, faces in weights.items()}
-        for family, weights in index.items()
+        fam: {
+            wt: tuple(FontFace(**item) for item in faces)
+            for wt, faces in weights.items()
+        }
+        for fam, weights in raw.items()
     }
 
 
@@ -189,12 +147,10 @@ def _directories_key(directories: Iterable[str] | None) -> tuple[str, ...]:
 def missing_stack_families(directories: Iterable[str] | None = None) -> tuple[str, ...]:
     """Return ``stack:family`` entries whose family is not installed."""
     index = _build_index(_directories_key(directories))
-    missing = []
-    for stack, families in FONT_FALLBACK_ORDER.items():
-        for family in families:
-            if not index.get(family.casefold()):
-                missing.append(f'{stack}:{family}')
-    return tuple(missing)
+    return tuple(_tail_call(
+        'pdf_relayout.missing_stack_families',
+        {'installed_families': list(index)},
+    ))
 
 
 class FontLibrary:
@@ -212,8 +168,8 @@ class FontLibrary:
             return self._faces[key]
         weights = self._index.get(family.casefold(), {})
         face = None
-        for candidate_weight in ((weight, 'regular') if weight == 'bold' else ('regular', 'bold')):
-            faces = weights.get(candidate_weight)
+        for cand in ((weight, 'regular') if weight == 'bold' else ('regular', 'bold')):
+            faces = weights.get(cand)
             if faces:
                 face = faces[0]
                 break

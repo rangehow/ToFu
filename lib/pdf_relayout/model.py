@@ -1,25 +1,11 @@
-"""Immutable input/output model for the pure-CPU PDF re-layout solver.
-
-Coordinates use the extraction model's page space: origin at the top-left,
-x grows right and y grows down, all values in PDF points.  A block's bbox is
-its text/content band, not a padded cell.
-
-The extraction layer (a separate task) produces :class:`PageLayout` plus a
-translation per flowable block; :func:`lib.pdf_relayout.solver.solve_page`
-returns a :class:`PagePlan`.  Nothing in this module reads a PDF, calls a
-model, touches the network, or paints pixels.
-"""
+"""Immutable input/output model for the pure-CPU PDF re-layout solver."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from .typography import (
-    FIXED_BLOCK_KINDS,
-    FLOWABLE_BLOCK_KINDS,
-    MIN_READABLE_FONT_SIZE_PT,
-)
+from .typography import FIXED_BLOCK_KINDS, FLOWABLE_BLOCK_KINDS, MIN_READABLE_FONT_SIZE_PT
 
 _EPS = 1e-6
 
@@ -29,7 +15,7 @@ class LayoutInputError(ValueError):
 
 
 class LayoutInvariantError(RuntimeError):
-    """The solver produced an overlapping or out-of-column plan (never expected)."""
+    """The solver produced an overlapping or out-of-column plan."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,26 +30,18 @@ class Rect:
             raise LayoutInputError(f'inverted rectangle: {self!r}')
 
     @property
-    def width(self) -> float:
-        return self.x1 - self.x0
+    def width(self) -> float: return self.x1 - self.x0
 
     @property
-    def height(self) -> float:
-        return self.y1 - self.y0
+    def height(self) -> float: return self.y1 - self.y0
 
     def intersects(self, other: 'Rect', tolerance: float = 0.0) -> bool:
-        return (
-            min(self.x1, other.x1) - max(self.x0, other.x0) > tolerance
-            and min(self.y1, other.y1) - max(self.y0, other.y0) > tolerance
-        )
+        return (min(self.x1, other.x1) - max(self.x0, other.x0) > tolerance
+                and min(self.y1, other.y1) - max(self.y0, other.y0) > tolerance)
 
     def contains(self, inner: 'Rect', tolerance: float = _EPS) -> bool:
-        return (
-            inner.x0 >= self.x0 - tolerance
-            and inner.y0 >= self.y0 - tolerance
-            and inner.x1 <= self.x1 + tolerance
-            and inner.y1 <= self.y1 + tolerance
-        )
+        return (inner.x0 >= self.x0 - tolerance and inner.y0 >= self.y0 - tolerance
+                and inner.x1 <= self.x1 + tolerance and inner.y1 <= self.y1 + tolerance)
 
     def horizontally_overlaps(self, other: 'Rect', tolerance: float = _EPS) -> bool:
         return min(self.x1, other.x1) - max(self.x0, other.x0) > tolerance
@@ -77,13 +55,6 @@ class Column:
 
 @dataclass(frozen=True, slots=True)
 class FontSpec:
-    """Source typography for one block.
-
-    ``leading_pt`` is baseline-to-baseline distance.  ``family`` is the name
-    reported by extraction; the solver maps it onto the curated stack rather
-    than trusting an unavailable embedded face.
-    """
-
     family: str = 'DejaVu Sans'
     size_pt: float = 10.0
     leading_pt: float = 12.0
@@ -95,9 +66,7 @@ class FontSpec:
         if not (0 < self.leading_pt <= 400):
             raise LayoutInputError(f'invalid leading: {self.leading_pt!r}')
         if self.leading_pt < self.size_pt:
-            raise LayoutInputError(
-                f'leading {self.leading_pt!r} is smaller than font size {self.size_pt!r}'
-            )
+            raise LayoutInputError(f'leading {self.leading_pt!r} is smaller than font size {self.size_pt!r}')
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +88,7 @@ class Block:
             raise LayoutInputError(f'flowable block {self.block_id!r} needs a FontSpec')
 
     @property
-    def is_fixed(self) -> bool:
-        return self.kind in FIXED_BLOCK_KINDS
+    def is_fixed(self) -> bool: return self.kind in FIXED_BLOCK_KINDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,20 +129,14 @@ class BlockPlacement:
     scale: float
     preserved_geometry: bool
     attached_to: str | None = None
-    #: Where the source block's text was painted.  A length-compensating
-    #: reflow moves a translated block down the column, so the renderer must
-    #: remove the source glyphs at this original rectangle, not at ``bbox``.
     source_bbox: Rect | None = None
 
     @property
-    def text(self) -> str:
-        return '\n'.join(line.text for line in self.lines)
+    def text(self) -> str: return '\n'.join(line.text for line in self.lines)
 
 
 @dataclass(frozen=True, slots=True)
 class LayoutRefusal:
-    """One block that could not be placed without violating the contract."""
-
     block_id: str
     code: str
     message: str
@@ -195,13 +157,10 @@ class PagePlan:
     _index: Mapping[str, BlockPlacement] = field(default_factory=dict, repr=False)
 
     @property
-    def accepted(self) -> bool:
-        return not self.refusals
+    def accepted(self) -> bool: return not self.refusals
 
-    def placement(self, block_id: str) -> BlockPlacement | None:
-        return self._index.get(block_id)
+    def placement(self, block_id: str) -> BlockPlacement | None: return self._index.get(block_id)
 
 
 def minimum_readable_size_for(font: FontSpec) -> float:
-    """Never enlarge, and never shrink below the documented floor."""
     return min(font.size_pt, MIN_READABLE_FONT_SIZE_PT)

@@ -1,33 +1,15 @@
-"""lib/file_reader/_router.py — Extension categories and native-reader dispatch.
-
-Owns the shared constants (``IMAGE_EXTENSIONS`` / ``SUPPORTED_EXTENSIONS`` /
-``_EXT_MIME``) plus ``read_local_file`` — the top-level
-router that dispatches by file extension to the image / PDF / office / text
-readers.
-
-Dependency direction is acyclic: ``read_local_file`` imports the leaf readers
-(``_read_image`` from ``._image``; ``_read_pdf`` / ``_read_office`` /
-``_read_text`` from ``._docs``) lazily inside the function body, while those
-leaf modules import only the constants declared here.
-"""
+"""lib/file_reader/_router.py — Extension categories and native-reader dispatch (Rust-backed)."""
 
 import os
 
 from lib.log import get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
-# ── Extension categories ──────────────────────────────────────────────
-
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
-
 PDF_EXTENSIONS = {'.pdf'}
-
-OFFICE_EXTENSIONS = {
-    '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
-}
-
-# Text extensions — we'll also try any unknown extension as text
+OFFICE_EXTENSIONS = {'.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt'}
 TEXT_EXTENSIONS = {
     '.txt', '.md', '.markdown', '.csv', '.tsv',
     '.json', '.jsonl', '.xml', '.html', '.htm',
@@ -38,9 +20,7 @@ TEXT_EXTENSIONS = {
     '.css', '.scss', '.less', '.sql', '.r', '.m', '.swift',
     '.jsx', '.tsx', '.vue', '.svelte',
 }
-
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | PDF_EXTENSIONS | OFFICE_EXTENSIONS | TEXT_EXTENSIONS
-
 _EXT_MIME = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
     '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
@@ -48,54 +28,28 @@ _EXT_MIME = {
 
 
 def read_local_file(path: str) -> dict | str:
-    """Read a local file and return its content.
-
-    Args:
-        path: Absolute or user-expandable file path.
-
-    Returns:
-        For images: dict with ``__screenshot__`` protocol (sent as image_url
-        to VLM).
-        For all other files: str with extracted text content.
-
-    Raises:
-        FileNotFoundError: If the file doesn't exist.
-        ValueError: If the file is unsupported.
-    """
-    # Leaf readers imported here so the router owns dispatch while the
-    # doc/pdf parsers themselves stay lazily loaded inside _read_pdf/_read_office.
+    """Read a local file and return its content."""
     from ._docs import _read_office, _read_pdf, _read_text
     from ._image import _read_image
 
-    # Strip file:// URI prefix if present (e.g. file:///home/user/doc.pdf → /home/user/doc.pdf)
-    if path.startswith('file://'):
-        path = path[7:]  # len('file://') == 7
-        logger.debug('[FileReader] Stripped file:// prefix → %s', path)
-    # Expand ~ and resolve
-    path = os.path.expanduser(path)
-    path = os.path.abspath(path)
+    norm = _tail_call('file_reader.normalize_path', {'path': path})
+    if norm['stripped_uri']:
+        logger.debug('[FileReader] Stripped file:// prefix → %s', norm['path'])
+    resolved = os.path.abspath(os.path.expanduser(norm['path']))
+    if not os.path.isfile(resolved):
+        return f'Error: File not found: {resolved}'
 
-    if not os.path.isfile(path):
-        return f'Error: File not found: {path}'
-
-    file_size = os.path.getsize(path)
-    filename = os.path.basename(path)
-    ext = os.path.splitext(filename)[1].lower()
-
+    file_size = os.path.getsize(resolved)
+    filename = os.path.basename(resolved)
+    info = _tail_call('file_reader.classify_file', {'filename': filename})
+    ext, category = info['ext'], info['category']
     logger.info('[FileReader] Reading file: %s (ext=%s, size=%s)',
-                path, ext, f'{file_size:,}')
+                resolved, ext, f'{file_size:,}')
 
-    # ── Images → native VLM upload ────────────────────────────────
-    if ext in IMAGE_EXTENSIONS:
-        return _read_image(path, ext, file_size)
-
-    # ── PDFs → text extraction ────────────────────────────────────
-    if ext in PDF_EXTENSIONS:
-        return _read_pdf(path, file_size)
-
-    # ── Office documents → text extraction ────────────────────────
-    if ext in OFFICE_EXTENSIONS:
-        return _read_office(path, filename, file_size)
-
-    # ── Everything else → try as text ─────────────────────────────
-    return _read_text(path, filename, file_size)
+    if category == 'image':
+        return _read_image(resolved, ext, file_size)
+    if category == 'pdf':
+        return _read_pdf(resolved, file_size)
+    if category == 'office':
+        return _read_office(resolved, filename, file_size)
+    return _read_text(resolved, filename, file_size)

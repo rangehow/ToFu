@@ -1,13 +1,17 @@
-"""Owner-addressed accounting for demand-driven SubAgent execution.
-
-No permit or waiter queue decides whether authorized child work can start.
-The existing scheduler owns dependencies and worker lifetime; this module
-tracks active execution by explicit owner and checks cancellation at entry.
-"""
+"""Owner-addressed accounting for demand-driven SubAgent execution (Rust-backed)."""
 from __future__ import annotations
+
 from collections.abc import Callable, Hashable
 import threading
+
 from lib.llm.llm_errors import AbortedError
+from lib.swarm._rust_bridge import (
+    daemon_epoch as _daemon_epoch,
+    defer_drop as _defer_drop,
+    op as _rust_op,
+)
+
+_exec = _rust_op("execution")
 
 
 class SwarmExecutionAccounting:
@@ -15,8 +19,23 @@ class SwarmExecutionAccounting:
         self.capacity = 0
         self.waiter_capacity = 0
         self._lock = threading.RLock()
-        self._active_by_owner: dict[Hashable, int] = {}
-        self._active = self._accepted = self._cancelled = self._peak_active = 0
+        self._handle: int | None = None
+        self._epoch: int = 0
+        self._owner_ids: dict[Hashable, str] = {}
+        self._next_owner_id = 0
+
+    def _ensure_handle_locked(self) -> int:
+        ep = _daemon_epoch()
+        if self._handle is None or self._epoch != ep:
+            self._handle = int(_exec("gate_create")["handle"])
+            self._epoch = ep
+            self._owner_ids.clear()
+        return self._handle
+
+    def __del__(self, _defer=_defer_drop) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle is not None and _defer is not None:
+            _defer("execution", {"action": "gate_drop", "handle": handle}, self._epoch)
 
     @staticmethod
     def _validate_owner(owner_key: Hashable) -> None:
@@ -27,30 +46,34 @@ class SwarmExecutionAccounting:
         except TypeError as exc:
             raise ValueError('swarm execution owner must be hashable') from exc
 
+    def _owner_token_locked(self, owner_key: Hashable, *, create: bool) -> str:
+        tok = self._owner_ids.get(owner_key)
+        if tok is None and create:
+            self._next_owner_id += 1
+            tok = f"o{self._next_owner_id}"
+            self._owner_ids[owner_key] = tok
+        return tok or f"missing:{id(owner_key)}"
+
     def acquire(self, owner_key: Hashable, *,
                 abort_check: Callable[[], bool] | None = None) -> None:
         self._validate_owner(owner_key)
         if abort_check is not None and abort_check():
             with self._lock:
-                self._cancelled += 1
+                _exec("gate_record_cancelled", handle=self._ensure_handle_locked())
             raise AbortedError('swarm execution cancelled before entry')
         with self._lock:
-            self._active += 1
-            self._accepted += 1
-            self._active_by_owner[owner_key] = self._active_by_owner.get(owner_key, 0) + 1
-            self._peak_active = max(self._peak_active, self._active)
+            h = self._ensure_handle_locked()
+            tok = self._owner_token_locked(owner_key, create=True)
+            _exec("gate_acquire", handle=h, owner_key=tok)
 
     def release(self, owner_key: Hashable) -> None:
         self._validate_owner(owner_key)
         with self._lock:
-            count = self._active_by_owner.get(owner_key, 0)
-            if not count:
-                raise RuntimeError('swarm execution released by non-owner')
-            if count == 1:
-                del self._active_by_owner[owner_key]
-            else:
-                self._active_by_owner[owner_key] = count - 1
-            self._active -= 1
+            h = self._ensure_handle_locked()
+            tok = self._owner_token_locked(owner_key, create=False)
+            res = _exec("gate_release", handle=h, owner_key=tok)
+            if not res.get("ok"):
+                raise RuntimeError(res.get("message") or 'swarm execution released by non-owner')
 
     def resize(self, capacity: int) -> None:
         """Old feedback must not restore an execution admission ceiling."""
@@ -59,11 +82,7 @@ class SwarmExecutionAccounting:
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
-            return {'capacity': 0, 'waiterCapacity': 0,
-                    'active': self._active, 'activeOwners': len(self._active_by_owner),
-                    'waiting': 0, 'waitingOwners': 0, 'accepted': self._accepted,
-                    'rejected': 0, 'cancelled': self._cancelled,
-                    'peakActive': self._peak_active, 'peakWaiting': 0}
+            return _exec("gate_snapshot", handle=self._ensure_handle_locked())
 
 
 _PROCESS_SWARM_EXECUTION_GATE = SwarmExecutionAccounting()

@@ -1,10 +1,4 @@
-"""lib/swarm/integration/_rehydrate.py — resume swarms after a server restart.
-
-Loads every resumable persisted swarm session, rebuilds its
-``MasterOrchestrator`` + sub-agent tool list, and re-spawns the still-running
-sub-agents from their checkpointed message history. Called once from
-``server.py`` startup after the DB is ready.
-"""
+"""lib/swarm/integration/_rehydrate.py — resume swarms after a server restart."""
 
 from __future__ import annotations
 
@@ -27,12 +21,7 @@ logger = get_logger(__name__)
 
 
 def _rebuild_tool_list(config: dict) -> list:
-    """Rebuild the sub-agent tool schema list from a persisted session config.
-
-    New rows retain the declared live catalog, never expanding it from flags.
-    Legacy non-isolated rows use ``_assemble_tool_list``. A rebuild failure
-    retains the checkpoint and refuses launch rather than silently dropping tools.
-    """
+    """Rebuild the sub-agent tool schema list from a persisted session config."""
     try:
         if 'tool_catalog' in config:
             catalog = config['tool_catalog']
@@ -52,9 +41,6 @@ def _rebuild_tool_list(config: dict) -> list:
             'memoryEnabled':     config.get('memoryEnabled', True),
         }
         # Preserve the parent's tool-plugin allow-list so a rehydrated sub-agent
-        # sees the same third-party plugins it had at spawn (else it would fall
-        # back to the deployment default). Absent → resolve_enabled_plugins
-        # fail-closes, same as a fresh request. See docs/contracts/TOOL_PLUGINS.md.
         if 'plugins' in config:
             cfg['plugins'] = config['plugins']
         tool_list, _has = _assemble_tool_list(
@@ -76,15 +62,7 @@ def _rebuild_tool_list(config: dict) -> list:
 
 
 def _recovery_allowed(sess: dict, *, user_id: int) -> bool:
-    """Retained child evidence is not permission to restart cancelled work.
-
-    A terminated driver can retain a running checkpoint when cancellation or
-    its bounded drain ended before the worker saved another round. Only a
-    still-running session owns checkpoint resume; terminal sessions may replay
-    already-terminal results, never fill absent checkpoints with fresh work.
-    Conversation cancellation is read from the existing owner-scoped Turn
-    authority, not a second durable cancellation flag.
-    """
+    """Retained child evidence is not permission to restart cancelled work."""
     if sess.get('status') == 'terminated':
         agents = {a.get('agent_id'): a for a in sess.get('agents') or []}
         if any(agents.get(s.get('id'), {}).get('status')
@@ -124,71 +102,28 @@ def _recovery_allowed(sess: dict, *, user_id: int) -> bool:
 
 
 def _restore_execution_context(config: dict) -> dict:
-    """Only the declared durable snapshot may restore borrowed authority.
-
-    Canonical-path metadata is a deny-only legacy marker, never a permission
-    source. Older isolated rows without the detached snapshot retain evidence
-    but cannot launch work using a guessed writable root.
-    """
-    parent_cfg = config.get('parent_cfg') or {}
-    if not isinstance(parent_cfg, dict):
-        raise ValueError('Invalid durable swarm parent config')
-    snapshot = config.get('workspace_execution_context')
-    canonical = parent_cfg.get('canonicalProjectPath') or parent_cfg.get('_canonicalProjectPath')
-    isolated = bool(config.get('workspace_isolated')
-                    or canonical and canonical != config.get('project_path'))
-    if snapshot is None:
-        from lib.tasks_pkg.workspace_delivery import _checkout, WorkspaceBindingError
+    """Only the declared durable snapshot may restore borrowed authority (Rust-validated)."""
+    from lib.swarm._rust_bridge import op as _rust_op
+    checkout_mismatch = False
+    if isinstance(config, dict) and config.get('workspace_execution_context') is None:
+        from lib.tasks_pkg.workspace_delivery import WorkspaceBindingError, _checkout
         try:
             checkout = _checkout(config.get('project_path') or '')
         except WorkspaceBindingError as error:
             raise ValueError('Legacy swarm workspace identity is unavailable') from error
-        if (isolated or parent_cfg.get('canonicalProjectPaths')
-                or parent_cfg.get('_canonicalProjectPaths')
-                or checkout and checkout[0] != checkout[1]):
-            raise ValueError('Isolated swarm has no durable execution policy')
-        return {}
-    if (not isinstance(snapshot, dict) or snapshot.get('schema') != 1
-            or set(snapshot) != {'schema', '_workspaceExecution', '_workspaceRootPolicy'}):
-        raise ValueError('Invalid durable workspace execution snapshot')
-    execution = snapshot['_workspaceExecution']
-    policy = snapshot['_workspaceRootPolicy']
-    if (not isinstance(execution, dict) or set(execution) != {'repositories'}
-            or not isinstance(execution['repositories'], list)
-            or not execution['repositories']):
-        raise ValueError('Invalid durable workspace repositories')
-    for row in execution['repositories']:
-        if (not isinstance(row, dict) or set(row) != {'canonicalRoot', 'workspacePath'}
-                or any(not isinstance(row[key], str) or not os.path.isabs(row[key])
-                       for key in ('canonicalRoot', 'workspacePath'))
-                or row['canonicalRoot'] == row['workspacePath']):
-            raise ValueError('Invalid durable workspace repository identity')
-    if (not isinstance(policy, dict) or set(policy) != {'primaryPath', 'roots'}
-            or not isinstance(policy['primaryPath'], str)
-            or not os.path.isabs(policy['primaryPath'])
-            or not isinstance(policy['roots'], dict) or not policy['roots']):
-        raise ValueError('Invalid durable workspace root policy')
-    paths = set()
-    for name, state in policy['roots'].items():
-        if (not isinstance(name, str) or not name or not isinstance(state, dict)
-                or not isinstance(state.get('path'), str)
-                or not os.path.isabs(state['path']) or state.get('access') not in ('ro', 'rw')):
-            raise ValueError('Invalid durable workspace root state')
-        paths.add(state['path'])
-    if (policy['primaryPath'] not in paths
-            or any(row['workspacePath'] not in paths for row in execution['repositories'])
-            or any(row['canonicalRoot'] in paths for row in execution['repositories'])):
-        raise ValueError('Durable workspace roots do not match execution identity')
-    return deepcopy({key: snapshot[key] for key in ('_workspaceExecution', '_workspaceRootPolicy')})
+        checkout_mismatch = bool(checkout and checkout[0] != checkout[1])
+    res = _rust_op("recovery")(
+        "validate_workspace_execution_context",
+        config=config,
+        checkout_mismatch=checkout_mismatch,
+    )
+    if not res.get("ok"):
+        raise ValueError(res.get("message") or 'Invalid durable workspace execution snapshot')
+    return res["context"]
 
 
 def _continue_execution_parent(config: dict, task: dict) -> dict:
-    """Borrow original execution roots, with current declared access as a veto.
-
-    Continue proves the original assignment, not permission to write a new or
-    removed root. The new parent may own a different checkout of the same
-    canonical project; interrupted child edits remain in their original tree.
-    """
+    """Borrow original execution roots, with current declared access as a veto."""
     context = _restore_execution_context(config)
     if not context:
         return task
@@ -220,37 +155,37 @@ def _continue_execution_parent(config: dict, task: dict) -> dict:
             return str(Path(row[target]) / suffix)
         return path
 
-    def authority_at(path, roots):
-        candidates = [root for root in roots if
-                      Path(path).is_relative_to(os.path.realpath(root['path']))]
-        return max(candidates, key=lambda root: len(os.path.realpath(root['path'])), default=None)
-
     restored_roots = context['_workspaceRootPolicy']['roots']
-    original_roots = deepcopy(list(restored_roots.values()))
-    for state in restored_roots.values():
-        canonical = remap(state['path'], rows, 'workspacePath', 'canonicalRoot')
-        current = os.path.realpath(route_project_tool_args(task, 'read_files',
-                                                          {'path': canonical})['path'])
-        authority = authority_at(current, current_policy['roots'].values())
-        if authority is None:
-            raise ValueError('Original swarm root is no longer declared by Continue')
-        if authority['access'] == 'ro':
-            state['access'] = 'ro'
-    # Intersect both policies at every declared boundary, not just old roots.
-    # Writable exceptions remain usable only where BOTH policies grant them.
     from lib.tasks_pkg.workspace_delivery import execution_repositories
-    for name, state in current_policy['roots'].items():
-        canonical = remap(state['path'], execution_repositories(task), 'workspacePath', 'canonicalRoot')
-        original = remap(canonical, rows, 'canonicalRoot', 'workspacePath')
-        authority = authority_at(original, original_roots)
-        if authority is None or any(os.path.realpath(root['path']) == original
-                                    for root in restored_roots.values()):
-            continue
-        label = f'continue-{name}'
-        while label.lower() in {key.lower() for key in restored_roots}:
-            label += '-subroot'
-        restored_roots[label] = {**deepcopy(state), 'path': original,
-            'access': 'ro' if 'ro' in (state['access'], authority['access']) else 'rw'}
+    restored_real_paths = {k: os.path.realpath(v['path']) for k, v in restored_roots.items()}
+    routed_currents = {
+        k: os.path.realpath(route_project_tool_args(
+            task, 'read_files',
+            {'path': remap(v['path'], rows, 'workspacePath', 'canonicalRoot')},
+        )['path'])
+        for k, v in restored_roots.items()
+    }
+    current_roots = current_policy['roots']
+    current_real_paths = {k: os.path.realpath(v['path']) for k, v in current_roots.items()}
+    cur_repos = execution_repositories(task)
+    mapped_originals = {
+        k: remap(remap(v['path'], cur_repos, 'workspacePath', 'canonicalRoot'),
+                 rows, 'canonicalRoot', 'workspacePath')
+        for k, v in current_roots.items()
+    }
+    from lib.swarm._rust_bridge import op as _rust_op
+    inter = _rust_op("execution")(
+        "intersect_continue_roots",
+        restored_roots=restored_roots,
+        restored_real_paths=restored_real_paths,
+        routed_currents=routed_currents,
+        current_roots=current_roots,
+        current_real_paths=current_real_paths,
+        mapped_originals=mapped_originals,
+    )
+    if not inter.get("ok"):
+        raise ValueError(inter.get("message") or 'Original swarm root is no longer declared by Continue')
+    context['_workspaceRootPolicy']['roots'] = inter['roots']
     parent = {key: value for key, value in task.items()
               if not key.startswith('_workspaceDelivery') and key != '_workspaceRegistration'}
     parent.update(context)
@@ -321,12 +256,7 @@ def _owning_job_unfinished(task_id: str, *, user_id: int) -> bool:
 
 
 def detached_swarm_unfinished(context) -> bool:
-    """True while this claim's retained session has not finished its driver.
-
-    The session marks its durable row terminated only when its driver ends
-    without a restart suspension, so this holds even when shutdown suspended
-    the session before the attempt's hold first looked.
-    """
+    """True while this claim's retained session has not finished its driver."""
     from lib.swarm import persistence
     sess = persistence.load_session(_claim_swarm_key(context), required=True)
     return (sess is not None and sess.get('status') == 'running'
@@ -334,13 +264,7 @@ def detached_swarm_unfinished(context) -> bool:
 
 
 def resume_detached_swarm_for_claim(context) -> bool:
-    """Resume the detached session that this reclaimed attempt job owns.
-
-    Every birth under a durable attempt needs its current claim, so startup
-    leaves such a session to the attempt's unfinished worker job: after
-    takeover the new claim resumes it and holds it
-    (``turn_handoff.hold_detached_swarm``).
-    """
+    """Resume the detached session that this reclaimed attempt job owns."""
     from lib.swarm import persistence
     from lib.swarm.restart_recovery import recovery_lock
     key = _claim_swarm_key(context)
@@ -436,21 +360,15 @@ def _rehydrate_one_locked(sess: dict, *, resume_task: dict | None = None,
     if 'native_execution_required' in config and type(config['native_execution_required']) is not bool:
         raise ValueError('Invalid durable native delegation binding')
     if config.get('native_execution_required'):
-        agents = {row.get('agent_id'): row for row in sess.get('agents') or []}
-        def needs_actor_checkpoint(spec):
-            agent = agents.get(spec.id, {})
-            return (agent.get('status') not in ('completed', 'failed', 'cancelled')
-                or (resume_task is not None and agent.get('status') == 'cancelled'
-                    and (agent.get('result') or {}).get('recovery_reason') == 'parent_stop'
-                    and not spec.retained_agent_id))
-        if any(needs_actor_checkpoint(spec) for spec in specs):
-            # Transcript checkpoints cannot authorize native actor takeover.
-            # Keep the original evidence until whole-tree handoff is admitted.
+        from lib.swarm._rust_bridge import op as _rust_op
+        if _rust_op("execution")(
+            "check_native_actor_checkpoints_needed",
+            specs=[{"id": s.id, "retained_agent_id": s.retained_agent_id or ""} for s in specs],
+            agents=list(sess.get('agents') or []),
+            is_continue=resume_task is not None,
+        ):
             if resume_task is not None:
                 from lib.error_envelope import make_envelope
-                # The accepted lineage lacks a complete actor accounting cut.
-                # Preserve known spend; common admission and settlement read
-                # these existing completeness fields, including uncapped runs.
                 resume_task['_executionActualsComplete'] = False
                 resume_task['_checkpointUsageComplete'] = False
                 error = RuntimeError('Native delegated recovery requires acknowledged actor checkpoints; no worker resumed')
@@ -496,23 +414,16 @@ def _rehydrate_one_locked(sess: dict, *, resume_task: dict | None = None,
             {**policy_view, 'config': {**current_cfg, '_executableToolCatalog': all_tools}},
             model=config['model'], tools=all_tools, project_path=config['project_path'],
             thinking_enabled=config['thinking_enabled'])
-        parent_cfg = child_policy['config']
-        parent_cfg.update(child_policy['conversation_tool_policy'])
-
-        if policy:
-            primary = policy['primaryPath']
-            parent_cfg['projectPaths'] = [primary, *dict.fromkeys(
-                state['path'] for state in policy['roots'].values() if state['path'] != primary)]
-            parent_cfg['readOnlyPaths'] = list(dict.fromkeys(
-                state['path'] for state in policy['roots'].values() if state['access'] == 'ro'))
-        parent_cfg.update({key: value for key, value in original.items()
-                          if key.startswith('_swarm')})
-
-        parent_cfg.pop('_swarmRecoveryFailedAttempt', None)
-        parent_cfg['_swarmParentAttemptId'] = (resume_task.get('config') or {}).get('_attemptId')
-        parent_cfg['_swarmParentTaskId'] = resume_task['id']
-        # A later recovery starts from the last accepted Continue, while the
-        # launch receipt/run id stays stable for result and snapshot identity.
+        from lib.swarm._rust_bridge import op as _rust_op
+        parent_cfg = _rust_op("execution")(
+            "build_continue_parent_cfg",
+            original={k: v for k, v in original.items() if k.startswith('_swarm')},
+            child_policy_cfg=child_policy['config'],
+            child_conv_policy=child_policy['conversation_tool_policy'],
+            workspace_policy=policy,
+            resume_task_id=str(resume_task['id']),
+            resume_attempt_id=(resume_task.get('config') or {}).get('_attemptId'),
+        )
         config['parent_cfg'] = parent_cfg
         config['search_mode'] = current_cfg.get('searchMode', 'multi')
 
@@ -845,20 +756,7 @@ def resume_swarm_for_continue(task: dict, tool_list: list) -> bool:
 
 
 def rehydrate_swarms_on_startup() -> int:
-    """Resume all persisted non-terminal swarm sessions after a restart.
-
-    Run by the post-readiness boot recovery step, whose bounded backoff
-    retries a retryable storage failure. Lists the resumable keys, reads each
-    session through bounded storage pages, rebuilds its MasterOrchestrator +
-    tool list, and re-spawns the still-running sub-agents from their
-    checkpointed message history. Returns the count successfully resumed.
-
-    Isolated per session: one unreadable or broken session never blocks the
-    others. A storage failure is never reported as "nothing to resume": an
-    unreadable index raises, and a transient session read raises after the
-    other sessions resumed, so the retry finishes the pass (live sessions
-    are skipped).
-    """
+    """Resume all persisted non-terminal swarm sessions after a restart."""
     from lib.swarm import persistence
     keys = persistence.list_resumable_session_keys()
     resumed = 0

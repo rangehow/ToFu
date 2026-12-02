@@ -1,17 +1,17 @@
-"""Model-facing run messages. Session lookup stays with Swarm integration.
-
-This service checks the caller and exact target; repository owns durable CAS.
-A body cannot set owner, parent, generation, provenance or tool permissions.
-"""
+"""Model-facing run messages (Rust-backed argument validation & read projection)."""
 from __future__ import annotations
 
 from collections.abc import Callable
+
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.message_contract import NAMESPACE
 from lib.swarm.run_messages import (
-    RunMessageError, RunMessageRepository, binding_for, mailbox_key, validate_target,
-    validate_message,
+    RunMessageError, RunMessageRepository, _raise_msg_err, binding_for, mailbox_key,
+    validate_message, validate_target,
 )
 from lib.tasks_pkg.manager import task_user_id
+
+_msgs = _rust_op("messages")
 
 
 def _caller(task: dict) -> tuple[int, str, str]:
@@ -29,34 +29,38 @@ def _caller(task: dict) -> tuple[int, str, str]:
 
 
 def _arguments(args: dict, *, sending: bool) -> tuple[str, str]:
-    fields = {'agent_id', 'swarm_run_id', 'content', 'kind', 'idempotency_key'} if sending else {
-        'agent_id', 'swarm_run_id', 'message_id'}
     if not isinstance(args, dict):
-        raise RunMessageError('message_invalid_arguments', 'Unknown message fields')
-    extras = set(args) - fields
-    if extras:
-        raise RunMessageError('message_invalid_arguments',
-            'Unknown exact-run message fields: ' + ', '.join(sorted(extras))
-            + '. Exact-run messages omit retained_agent_id, scope and intent.')
-    for key in ('agent_id', 'swarm_run_id'):
-        if not isinstance(args.get(key), str) or not 1 <= len(args[key]) <= 256:
-            raise RunMessageError('message_invalid_identity', f'{key} is required')
-    return args['agent_id'], args['swarm_run_id']
+        _raise_msg_err(_msgs("validate_message_service_args", args=None, sending=sending))
+    # Only agent_id, swarm_run_id and key names are checked here; content/idempotency_key
+    # may hold invalid UTF-8 surrogates validated subsequently by validate_message.
+    wire_args: dict = {}
+    for k, v in args.items():
+        if k in ('agent_id', 'swarm_run_id'):
+            if isinstance(v, str):
+                try:
+                    v.encode('utf-8')
+                except UnicodeEncodeError as error:
+                    raise RunMessageError('message_invalid_identity', f'{k} is required') from error
+            wire_args[k] = v if isinstance(v, str) else None
+        else:
+            wire_args[k] = None
+    res = _msgs("validate_message_service_args", args=wire_args, sending=sending)
+    _raise_msg_err(res)
+    return res["agent_id"], res["run_id"]
 
 
 def existing_receipt(task: dict, args: dict) -> dict | None:
     """An exact durable retry is evidence lookup, not another execution."""
-    import uuid
     owner, tenant, conversation_id = _caller(task)
     agent_id, run_id = _arguments(args, sending=True)
     validate_message(content=args.get('content'), kind=args.get('kind', 'reference'),
                      key=args.get('idempotency_key'))
     key = mailbox_key(owner, tenant, conversation_id, run_id, agent_id)
     from lib.swarm.team_messages import message_key
-    message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key + ':' + message_key(task, args['idempotency_key'])))
+    message_id = _msgs("uuid5_url", name=key + ':' + message_key(task, args['idempotency_key']))
     try:
         history = read(task, {'agent_id': agent_id, 'swarm_run_id': run_id,
-                             'message_id': message_id})
+                              'message_id': message_id})
     except RunMessageError as error:
         if error.code not in {'message_run_not_found', 'message_not_found'}:
             raise
@@ -82,7 +86,7 @@ def send(task: dict, args: dict, session, *,
     prior = existing_receipt(task, args)
     if prior is not None:
         return prior
-    from lib.swarm.team_messages import validate_worker, coordinator_binding, message_key
+    from lib.swarm.team_messages import coordinator_binding, message_key, validate_worker
     worker = validate_worker(task, run_id, session)
     if (session is None or session.task_id != run_id or session.user_id != owner
             or session.conv_id != conversation_id
@@ -96,7 +100,6 @@ def send(task: dict, args: dict, session, *,
     with session._lock:
         spec = next((item for item in session.specs if item.id == agent_id), None)
         terminal = agent_id in session._results_by_id
-
         agent = getattr(session, '_agents', {}).get(agent_id)
         child = getattr(agent, '_child', None)
         if child is not None and (child.get('aborted') or
@@ -116,8 +119,6 @@ def send(task: dict, args: dict, session, *,
     repository = RunMessageRepository(binding, checkpoint_writer_epoch=getattr(session, '_checkpoint_writer_epoch', 0))
     def active():
         validate_target(binding)
-        # Recheck the live caller after scope validation and before mailbox CAS.
-        # Stable routing may pass a copied task, so preserve its original check.
         caller_active()
         validate_worker(task, run_id, session)
         if coordinator and (parent.get('aborted') or parent.get('status') not in {'running', 'pending'}):
@@ -138,11 +139,6 @@ def send(task: dict, args: dict, session, *,
     item = repository.submit(
         content=args.get('content'), kind=args.get('kind', 'reference'),
         key=message_key(task, args.get('idempotency_key')), sender_task_id=task['id'], before_commit=active)
-    # submit returned durable evidence. A later Stop, scope revocation or read
-    # failure cannot turn that commit into a rejection. Do not close the target
-    # mailbox on the caller's behalf or bypass scoped read ownership; use only
-    # evidence already saved by this invocation. Exact-run termination remains
-    # responsible for closing its mailbox.
     saved_receipt = None
     try:
         saved_receipt = {
@@ -161,7 +157,6 @@ def send(task: dict, args: dict, session, *,
 
 def _uncreated_mailbox_binding(task: dict, agent_id: str, run_id: str,
                                worker: dict | None) -> dict:
-    """Resolve lazy inbox identity from execution evidence, never caller text."""
     from types import SimpleNamespace
     from lib.swarm.integration import _get_session
     from lib.swarm.persistence import load_session
@@ -178,18 +173,16 @@ def _uncreated_mailbox_binding(task: dict, agent_id: str, run_id: str,
         parent = session._parent_task_proxy
     else:
         row = load_session(key, required=True, include_agents=False)
-        config = (row or {}).get('config') or {}
-        parent_cfg = config.get('parent_cfg') or {}
-        if (row is None or row.get('task_id') != run_id
-                or row.get('conv_id', '') != conversation_id
-                or config.get('user_id') != owner
-                or str(parent_cfg.get('_tenant_id') or '') != tenant):
-            raise RunMessageError('message_run_not_found', 'No owned original run matches this exact handle')
-        saved_spec = next((item for item in row.get('specs') or []
-                           if item.get('id') == agent_id), None)
+        chk = _msgs(
+            "msg_service_validate_uncreated_session",
+            row=row, run_id=run_id, conversation_id=conversation_id,
+            owner=owner, tenant=tenant, agent_id=agent_id,
+        )
+        _raise_msg_err(chk)
+        saved_spec = chk.get("saved_spec")
         spec = SubTaskSpec.from_dict(saved_spec) if saved_spec is not None else None
         parent = {'id': run_id, 'convId': conversation_id, '_userId': owner,
-                  '_tenant_id': tenant, 'config': parent_cfg}
+                  '_tenant_id': tenant, 'config': chk["parent_cfg"]}
     if agent_id == run_id:
         spec = SimpleNamespace(id=run_id, retained_agent_id='', retained_run_id='', retained_scope='')
     if spec is None:
@@ -221,11 +214,10 @@ def read(task: dict, args: dict) -> dict:
     repository = RunMessageRepository(binding)
     from lib.swarm.persistence import load_session
     execution = load_session(binding['swarmKey'], required=True, agent_id=agent_id)
-    ended = False
-    if execution is not None and execution.get('task_id') == run_id:
-        ended = execution.get('status') in {'terminated', 'quarantined', 'cancelled'} or any(
-            item.get('agent_id') == agent_id and item.get('status') not in {'running', 'pending', 'interrupted'}
-            for item in execution.get('agents') or [])
+    ended = bool(_msgs(
+        "msg_service_execution_ended",
+        execution=execution, run_id=run_id, agent_id=agent_id,
+    ))
     if agent_id == run_id:
         from lib.swarm.team_messages import validate_coordinator
         try:
@@ -234,26 +226,13 @@ def read(task: dict, args: dict) -> dict:
         except RunMessageError:
             ended = True
     value, _ = repository.load()
-    if ended:
-        value['closed'] = True
-        for item in value['messages']:
-            if item['state'] == 'submitted':
-                item['state'] = 'unconfirmed'
-    message_id = args.get('message_id')
-    if message_id is not None and (not isinstance(message_id, str) or not 1 <= len(message_id) <= 128):
-        raise RunMessageError('message_invalid_identity', 'Invalid message_id')
-    items = value['messages']
-    if message_id:
-        items = [item for item in items if item['id'] == message_id]
-        if not items:
-            raise RunMessageError('message_not_found', 'No message matches this exact ID')
-    return {
-        'agent_id': agent_id, 'swarm_run_id': run_id, 'run_closed': value['closed'],
-        'messages': [{**{key: item[key] for key in (
-            'id', 'kind', 'state', 'senderTaskId', 'submittedAt', 'inputTaskId',
-            'inputRound', 'inputInjectedAt', 'inputInjectedRound', 'inputConfirmedAt') if key in item},
-            'content': item['content'] if message_id else item['content'][:256],
-            'contentChars': len(item['content']),
-            'contentTruncated': not bool(message_id) and len(item['content']) > 256,
-        } for item in items],
-    }
+    res = _msgs(
+        "format_message_service_read",
+        value=value,
+        agent_id=agent_id,
+        run_id=run_id,
+        ended=ended,
+        message_id=args.get('message_id'),
+    )
+    _raise_msg_err(res)
+    return res["result"]

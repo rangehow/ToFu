@@ -1,55 +1,72 @@
-"""Public receipt projection from committed mailbox facts; never input authority.
-
-Reuses task replay, conversation push and Swarm snapshots. Publication failures
-cannot undo a mailbox commit or acknowledge model consumption.
-
-Roster snapshots (``snapshot_receipts``) read their sources from storage. The
-background-activity read (``resident_snapshot``) projects the same receipts from
-the sources its live session holds (``ResidentReceipts``) and reads no storage,
-so the execution control can acknowledge within its contract deadline.
-"""
+"""Public receipt projection from committed mailbox facts (Rust-backed state)."""
 from __future__ import annotations
 
-from collections import OrderedDict
-import copy
-import itertools
+import json
 import logging
 import os
 import re
 import threading
 import time
 
-from lib.log import get_logger, log_event
-
 from lib.agent_core.storage_errors import StorageError
+from lib.log import get_logger, log_event
+from lib.swarm._rust_bridge import (
+    daemon_epoch as _daemon_epoch,
+    defer_drop as _defer_drop,
+    op as _rust_op,
+)
 from lib.swarm.message_contract import LIMITS
 
 logger = get_logger(__name__)
+_msgs = _rust_op("messages")
+
 RECEIPT_FIELDS = ('state', 'senderTaskId', 'submittedAt', 'content', 'kind',
                   'messageSequence', 'inputInjectedAt',
                   'inputTaskId', 'inputRound', 'inputInjectedRound', 'inputConfirmedAt')
 
-# Roster snapshots and activity refreshes re-read mailboxes, so one broken
-# run would otherwise warn on each read. Report at most one failure and one
-# recovery line per run per interval, carrying the suppressed repeat count.
 _SNAPSHOT_FAILURE_LOG_INTERVAL_S = 300.0
 _SNAPSHOT_FAILURE_LOG_RUNS = 256
 _snapshot_failures_lock = threading.Lock()
-_snapshot_failures: OrderedDict[str, dict] = OrderedDict()
 _ERROR_CODE = re.compile(r'[a-z][a-z0-9_]{0,63}')
 
 
-def receipt_fields(binding: dict, item: dict) -> dict:
+class _RustFailureLog:
+    """Rust-backed bounded LRU throttle table for snapshot failure logging."""
 
-    # Defense in depth for old/corrupt rows: never truncate authored evidence.
-    if 'content' in item:
-        content = item['content']
-        if (not isinstance(content, str) or len(content) > LIMITS['messageChars']
-                or len(content.encode('utf-8')) > LIMITS['messageBytes']):
-            raise ValueError('Invalid bounded receipt content')
-    return {'swarmRunId': binding['swarmRunId'], 'agentId': binding['agentId'],
-            'messageId': item['id'],
-            **{key: item[key] for key in RECEIPT_FIELDS if key in item}}
+    def __init__(self) -> None:
+        self._id: int | None = None
+        self._epoch: int = 0
+
+    def handle(self) -> int:
+        ep = _daemon_epoch()
+        if self._id is None or self._epoch != ep:
+            self._id = int(_msgs("receipts_create_failure_log")["log_id"])
+            self._epoch = ep
+        return self._id
+
+    def __iter__(self):
+        if self._id is None or self._epoch != _daemon_epoch():
+            return iter(())
+        return iter(_msgs("receipts_failure_log_keys", log_id=self._id))
+
+    def __del__(self, _defer=_defer_drop) -> None:
+        log_id = getattr(self, "_id", None)
+        if log_id is not None and _defer is not None:
+            _defer("messages", {"action": "receipts_drop_failure_log", "log_id": log_id}, self._epoch)
+
+
+_snapshot_failures = _RustFailureLog()
+
+
+def _scope_wire_key(key: tuple) -> str:
+    return json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
+
+
+def receipt_fields(binding: dict, item: dict) -> dict:
+    res = _msgs("receipt_fields", binding=binding, item=item, limits=LIMITS)
+    if not res.get("ok"):
+        raise ValueError(res.get("message") or 'Invalid bounded receipt content')
+    return res["fields"]
 
 
 def publish_receipt(binding: dict, item: dict) -> None:
@@ -58,8 +75,6 @@ def publish_receipt(binding: dict, item: dict) -> None:
     from lib.tasks_pkg.manager.runtime import chat_task_runtime
 
     event = build_event(EventType.SWARM_MESSAGE_RECEIPT, **receipt_fields(binding, item))
-    # Parent replay and the sending task are independent observers. Never route
-    # an old receipt onto a replacement task or infer ownership from a handle.
     for task_id in {binding['swarmRunId'], item['senderTaskId']}:
         try:
             task = chat_task_runtime.get(task_id)
@@ -79,7 +94,6 @@ def publish_receipt(binding: dict, item: dict) -> None:
 
 
 def _live_session(binding: dict):
-    """This process's live session of the binding's exact run, else None."""
     from lib.swarm.integration import get_active_session
     session = get_active_session(binding['swarmKey'])
     if (session is not None and session.task_id == binding['swarmRunId']
@@ -91,7 +105,6 @@ def _live_session(binding: dict):
 
 
 def persist_receipt_snapshot(binding: dict) -> None:
-    """Refresh once per mailbox commit, including batched injection/close."""
     try:
         session = _live_session(binding)
         if session is not None:
@@ -100,17 +113,12 @@ def persist_receipt_snapshot(binding: dict) -> None:
         logger.warning('Swarm message snapshot publication failed')
 
 
-_observation_tickets = itertools.count(1)
-
-
 def observation_ticket() -> int:
-    """Order observations by when their storage call started, in every session."""
-    return next(_observation_tickets)
+    return int(_msgs("receipts_next_ticket")["ticket"])
 
 
 def hold_committed_mailbox(binding: dict, key: str, revision: int, value: dict,
                            ticket: int) -> None:
-    """Apply this process's mailbox commit to its live session's resident receipts."""
     session = _live_session(binding)
     if session is not None:
         session.resident_receipts.observe_row(
@@ -118,7 +126,6 @@ def hold_committed_mailbox(binding: dict, key: str, revision: int, value: dict,
 
 
 def forget_mailbox(binding: dict, key: str) -> None:
-    """A write whose outcome this process does not know: hold no row for it."""
     session = _live_session(binding)
     if session is not None:
         session.resident_receipts.forget_row(key)
@@ -129,58 +136,51 @@ class ResidentReceiptsUnread(LookupError):
 
 
 class ResidentReceipts:
-    """One live session's receipt sources, held so the activity read does no I/O.
-
-    This process's ``RunMessageRepository`` commits apply here before
-    ``change`` returns; a write with an unknown outcome forgets its row until a
-    read that started afterwards restores it. The conversation scope and the
-    mailboxes can also change in another process (another execution shard, a
-    retained run, an archive), so every activity read requests a refresh (one
-    running, at most one queued behind it) that revalidates the scope and
-    re-reads every mailbox off the request path; roster snapshots record what
-    they read too. Each observation carries the ticket taken before
-    its storage call: a held row never returns to an older revision, and a scope
-    verdict is replaced only by a validation that started later. A failed read
-    changes nothing it could not prove. Retention is the session's mailboxes,
-    bounded by the mailbox contract, and ends with the session object.
-    """
+    """One live session's receipt sources (Rust-backed state)."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._rows: dict[str, tuple[int, dict | None]] = {}  # key -> (revision, row)
-        self._forgotten: dict[str, int] = {}  # key -> ticket of the unknown outcome
-        self._scopes: dict[tuple, tuple[int, tuple | None]] = {}  # key -> (ticket, refusal)
+        self._session_id: int | None = None
+        self._epoch: int = 0
         self._refreshing = False
         self._refresh_again = False
 
+    def _ensure_session_locked(self) -> int:
+        ep = _daemon_epoch()
+        if self._session_id is None or self._epoch != ep:
+            self._session_id = int(_msgs("receipts_create_session")["session_id"])
+            self._epoch = ep
+        return self._session_id
+
+    def __del__(self, _defer=_defer_drop) -> None:
+        sid = getattr(self, "_session_id", None)
+        if sid is not None and _defer is not None:
+            _defer("messages", {"action": "receipts_drop_session", "session_id": sid}, self._epoch)
+
     def observe_row(self, key: str, revision: int, row: dict | None, ticket: int) -> None:
         with self._lock:
-            forgotten = self._forgotten.get(key)
-            if forgotten is not None:
-                if ticket <= forgotten:
-                    return
-                del self._forgotten[key]
-            held = self._rows.get(key)
-            if held is None or revision > held[0]:
-                self._rows[key] = (revision, copy.deepcopy(row))
+            _msgs("receipts_observe_row", session_id=self._ensure_session_locked(),
+                  key=key, revision=int(revision), row=row, ticket=int(ticket))
 
     def forget_row(self, key: str) -> None:
         with self._lock:
-            self._rows.pop(key, None)
-            self._forgotten[key] = observation_ticket()
+            _msgs("receipts_forget_row", session_id=self._ensure_session_locked(), key=key)
 
     def observe_scope(self, key: tuple, refusal: tuple | None, ticket: int) -> None:
         with self._lock:
-            held = self._scopes.get(key)
-            if held is None or ticket > held[0]:
-                self._scopes[key] = (ticket, refusal)
+            _msgs("receipts_observe_scope", session_id=self._ensure_session_locked(),
+                  scope_key=_scope_wire_key(key),
+                  refusal=list(refusal) if refusal is not None else None,
+                  ticket=int(ticket))
 
     def view(self) -> _ResidentSources:
         with self._lock:
-            return _ResidentSources(dict(self._rows), dict(self._scopes))
+            if self._session_id is None or self._epoch != _daemon_epoch():
+                return _ResidentSources({}, {})
+            snap = _msgs("receipts_snapshot_view", session_id=self._session_id)
+            return _ResidentSources(snap.get("rows") or {}, snap.get("scopes") or {})
 
     def request_refresh(self, session) -> None:
-        """Start a refresh, or queue one behind the running one; never wait."""
         with self._lock:
             if self._refreshing:
                 self._refresh_again = True
@@ -210,18 +210,17 @@ class ResidentReceipts:
 
 
 class _ResidentSources:
-    """The sources one session held at one instant; reading them is no storage read."""
-
     def __init__(self, rows: dict, scopes: dict):
         self._rows, self._scopes = rows, scopes
 
     def validate_scope(self, binding: dict) -> None:
         from lib.swarm.run_messages import RunMessageError, scope_key
-        held = self._scopes.get(scope_key(binding))
+        held = self._scopes.get(_scope_wire_key(scope_key(binding)))
         if held is None:
             raise ResidentReceiptsUnread('No validation of this conversation scope is held')
-        if held[1] is not None:
-            raise RunMessageError(*held[1])
+        refusal = held.get("refusal")
+        if refusal is not None:
+            raise RunMessageError(refusal[0], refusal[1])
 
     def load(self, binding: dict) -> tuple[dict, int]:
         from lib.swarm.run_messages import RunMessageRepository
@@ -229,12 +228,10 @@ class _ResidentSources:
         held = self._rows.get(repository.key)
         if held is None:
             raise ResidentReceiptsUnread('No read of this mailbox is held since it changed')
-        return repository.decode(held[1])
+        return repository.decode(held.get("row"))
 
 
 class _StoredSources:
-    """One storage pass over the sources, recorded on the session's resident receipts."""
-
     def __init__(self, resident: ResidentReceipts):
         self._resident = resident
         self._ticket = observation_ticket()
@@ -264,7 +261,6 @@ class _StoredSources:
 
 
 def _failure_signature(error: BaseException) -> str:
-    """Class, typed code and raise site; exception text may carry mailbox content."""
     signature = type(error).__name__
     code = getattr(error, 'code', None)
     if isinstance(code, str) and _ERROR_CODE.fullmatch(code):
@@ -281,17 +277,16 @@ def _failure_signature(error: BaseException) -> str:
 def _report_snapshot_failure(run_id: str, signature: str, failed: int, total: int) -> None:
     now = time.monotonic()
     with _snapshot_failures_lock:
-        state = _snapshot_failures.get(run_id)
-        if state is not None and now - state['reported_at'] < _SNAPSHOT_FAILURE_LOG_INTERVAL_S:
-            state['suppressed'] += 1
-            state['failing'] = True
-            _snapshot_failures.move_to_end(run_id)
-            return
-        suppressed = state['suppressed'] if state is not None else 0
-        _snapshot_failures[run_id] = {'reported_at': now, 'suppressed': 0, 'failing': True}
-        _snapshot_failures.move_to_end(run_id)
-        while len(_snapshot_failures) > _SNAPSHOT_FAILURE_LOG_RUNS:
-            _snapshot_failures.popitem(last=False)
+        suppressed = _msgs(
+            "receipts_report_failure",
+            log_id=_snapshot_failures.handle(),
+            run_id=run_id,
+            now=now,
+            interval_s=float(_SNAPSHOT_FAILURE_LOG_INTERVAL_S),
+            max_runs=int(_SNAPSHOT_FAILURE_LOG_RUNS),
+        )
+    if suppressed is None:
+        return
     log_event(logger, logging.WARNING, 'swarm_receipt_snapshot_read_failed',
               'Swarm receipt snapshot read failed run=%s error=%s failed_targets=%d/%d '
               'suppressed_repeats=%d', run_id, signature, failed, total, suppressed,
@@ -302,26 +297,19 @@ def _report_snapshot_failure(run_id: str, signature: str, failed: int, total: in
 def _report_snapshot_success(run_id: str) -> None:
     now = time.monotonic()
     with _snapshot_failures_lock:
-        state = _snapshot_failures.get(run_id)
-        # Inside the window a flapping run keeps its state, so failure and
-        # recovery lines stay bounded by the same interval.
-        if (state is None or not state['failing']
-                or now - state['reported_at'] < _SNAPSHOT_FAILURE_LOG_INTERVAL_S):
-            return
-        del _snapshot_failures[run_id]
-    if state['suppressed']:
+        suppressed = _msgs(
+            "receipts_report_success",
+            log_id=_snapshot_failures.handle(),
+            run_id=run_id,
+            now=now,
+            interval_s=float(_SNAPSHOT_FAILURE_LOG_INTERVAL_S),
+        )
+    if suppressed:
         logger.info('Swarm receipt snapshot read recovered run=%s suppressed_repeats=%d',
-                    run_id, state['suppressed'])
+                    run_id, suppressed)
 
 
 def snapshot_receipts(session, agents: list[dict], specs: list) -> dict:
-    """Read bounded owned mailboxes once; the parent is not a child row.
-
-    Child invocation IDs are random task identities, not assignment IDs. Only
-    an exact live binding or a mailbox input witness can join the two. A resumed
-    assignment can therefore have more than one participant task identity.
-    What the read observes is held on the session for ``resident_snapshot``.
-    """
     snapshot, failures, total = _project_receipts(
         session, agents, specs, _StoredSources(session.resident_receipts))
     _report_snapshot_reads(session.task_id, failures, total)
@@ -329,13 +317,6 @@ def snapshot_receipts(session, agents: list[dict], specs: list) -> dict:
 
 
 def resident_snapshot(session, agents: list[dict], specs: list) -> dict:
-    """``snapshot_receipts`` projected from the session's held sources; no storage read.
-
-    A source the session has not read since it could change makes the snapshot
-    unavailable, never an empty mailbox. Each call requests a refresh, so a
-    scope change made by another process reaches every read that starts after
-    the first refresh that started after the change.
-    """
     resident = session.resident_receipts
     snapshot, _failures, _total = _project_receipts(session, agents, specs, resident.view())
     resident.request_refresh(session)
@@ -343,9 +324,8 @@ def resident_snapshot(session, agents: list[dict], specs: list) -> dict:
 
 
 def refresh_resident_receipts(session) -> None:
-    """Revalidate the session's scope and re-read its mailboxes, off the request path."""
     if getattr(session, 'is_terminated', False):
-        return  # Torn down: no activity read can answer from it again.
+        return
     with session._lock:
         specs = list(session.specs)
     _snapshot, failures, total = _project_receipts(
@@ -362,19 +342,15 @@ def _report_snapshot_reads(run_id: str, failures: list[BaseException], total: in
 
 def _project_receipts(session, agents: list[dict], specs: list, sources
                       ) -> tuple[dict, list[BaseException], int]:
-    """The one receipt projection; ``sources`` validates the scope and loads mailboxes."""
     from lib.swarm.run_messages import binding_for, scope_key
     from lib.swarm.team_messages import coordinator_binding
     from lib.tasks_pkg.manager import task_user_id
 
     receipts, participants, versions = [], [], {}
     failures: list[BaseException] = []
-    # Every target shares the session's conversation scope: read it once per
-    # snapshot, not once per agent (an O(N) snapshot per event made it O(N^2)).
     scope_verdicts: dict[tuple, BaseException | None] = {}
     agent_rows = {agent['id']: agent for agent in agents}
     targets = [(spec.id, spec.role, spec) for spec in specs]
-    # Run parent identity is topology, not the project Coordinator role.
     targets.append((session.task_id, 'Main agent', None))
     for agent_id, label, spec in targets:
         try:
@@ -390,7 +366,6 @@ def _project_receipts(session, agents: list[dict], specs: list, sources
                     sources.validate_scope(binding)
                     scope_verdicts[key] = None
                 except Exception as error:
-                    # One scope's failure must not hide another agent's mailbox.
                     logger.debug('Swarm snapshot scope rejected for %s: %s', agent_id, error)
                     scope_verdicts[key] = error
             if scope_verdicts[key] is not None:
@@ -398,28 +373,31 @@ def _project_receipts(session, agents: list[dict], specs: list, sources
                 continue
             payload, revision = sources.load(binding)
             agent = agent_rows.get(agent_id)
-            rows = [receipt_fields(binding, {**item, 'messageSequence': sequence,
-                    **({'state': 'unconfirmed'} if agent is not None
-                       and agent['status'] in ('done', 'failed', 'aborted')
-                       and item['state'] == 'submitted' else {})})
-                    for sequence, item in enumerate(payload['messages'], 1)]
-            task_ids = {row['inputTaskId'] for row in rows
-                        if isinstance(row.get('inputTaskId'), str) and row['inputTaskId']}
-            if spec is None:
-                task_ids = {session.task_id}
-            else:
-                # This session's live invocation of the assignment is the proof;
-                # its execution parent may be a later caller, not the run root.
+            child_task_id = None
+            if spec is not None:
                 child = getattr(session._agents.get(agent_id), '_child', None)
                 if (isinstance(child, dict) and child.get('_swarmMessageBinding') == binding
                         and task_user_id(child) == binding['owner']
                         and str(child.get('_tenant_id') or '') == binding['tenant']
                         and isinstance(child.get('id'), str) and child['id']):
-                    task_ids.add(child['id'])
-            participants.extend({'id': agent_id, 'label': label, 'taskId': task_id}
-                                for task_id in sorted(task_ids))
-            if not task_ids:
-                participants.append({'id': agent_id, 'label': label})
+                    child_task_id = child['id']
+            proj = _msgs(
+                "project_mailbox_receipts",
+                binding=binding,
+                messages=payload['messages'],
+                agent_id=agent_id,
+                label=label,
+                agent_status=agent['status'] if agent is not None else None,
+                is_coordinator=spec is None,
+                session_task_id=str(session.task_id),
+                child_task_id=child_task_id,
+                limits=LIMITS,
+            )
+            if not proj.get("ok"):
+                raise ValueError(proj.get("message") or 'Invalid bounded receipt content')
+            data = proj["data"]
+            rows = data["rows"]
+            participants.extend(data["participants"])
             receipts.extend(rows)
             versions[agent_id] = revision
             if agent is not None:

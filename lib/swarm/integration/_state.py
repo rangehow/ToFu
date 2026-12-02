@@ -1,23 +1,4 @@
-"""lib/swarm/integration/_state.py — process-wide swarm session registry.
-
-**#1 shared-state module.** Every module-level session-registry dict/lock lives
-HERE and is shared BY REFERENCE (re-exported from ``__init__``) so there is
-exactly ONE ``_active_sessions`` in the process — a divergent copy would strand
-live swarm sessions. Functions that rebind these module vars via ``global``
-(``_cleanup_stale_sessions`` → ``_last_cleanup``; cleanup lifecycle functions
-→ ``_cleanup_timer``) MUST live in this same module, so they're here too.
-
-The two ``global``-rebound SCALARS (``_last_cleanup`` / ``_cleanup_timer``)
-cannot be shared with the facade by reference the way the dicts/locks are —
-rebinding here would leave the facade's re-exported name pointing at the old
-value. So the cleanup functions read/write those scalars THROUGH the facade
-package (``lib.swarm.integration``) as well, keeping ``integ._last_cleanup`` (a
-seam the swarm tests reset) authoritative.
-
-Also holds the auto-continue in-flight latch (``_autocontinue_inflight`` /
-``_autocontinue_lock``) — the ``_autocontinue`` submodule imports these BY
-REFERENCE and never rebinds the containers.
-"""
+"""lib/swarm/integration/_state.py — process-wide swarm session registry."""
 
 from __future__ import annotations
 
@@ -53,12 +34,6 @@ _autocontinue_lock = threading.Lock()
 # ═══════════════════════════════════════════════════════════
 
 #: Swarm sessions are keyed by a STABLE *swarm key* — the conversation id
-#: when available, else the spawning task id. This is what lets a swarm
-#: outlive the single task-turn that spawned it: a later "continue" turn in
-#: the same conversation (which has a fresh task_id) still resolves to the
-#: same live session. ``_key_aliases`` maps every task_id that has touched a
-#: session → its swarm key, so route callers that only know a task_id (the
-#: /api/v1/swarm/* endpoints) keep working unchanged.
 _active_sessions: dict[str, MasterOrchestrator] = {}
 
 _session_reservations: set[str] = set()
@@ -84,9 +59,6 @@ _RETIRED_ALIAS_CAPACITY = max(8, MAX_SESSIONS * 4)
 # missing address by following a conversation key or task alias.
 _stop_addresses: dict[tuple[int, str], dict] = {}
 #: Keys whose TTL teardown (inbox clear, durable delete, abort) runs on a
-#: retirement worker after the session left the registry. A re-registration
-#: of the same key waits for that key's event: a late delete would otherwise
-#: remove the durable rows the new session persists right after registering.
 _retiring_sessions: dict[str, threading.Event] = {}
 _retirement_workers: set[threading.Thread] = set()
 
@@ -103,18 +75,7 @@ def _resolve_key(arg: str) -> str:
 # ── Cleanup ──────────────────────────────────────────────
 
 def _key_is_live(swarm_key: str) -> bool:
-    """True if ANY non-terminal task belongs to this swarm key's conversation.
-
-    A swarm session is now conversation-scoped (see ``swarm_key_for``), so
-    its lifetime is bounded by the *conversation*, not a single task-turn.
-    TTL eviction exists only to reap sessions whose conversation has gone
-    quiet — it must NOT kill a swarm just because the turn that spawned it
-    ended (the whole point of Option A). We scan the chat task registry for
-    any live task whose ``convId`` (or ``id``) matches the key. The registry
-    read is a plain dict iteration (GIL-safe for a best-effort heuristic).
-    Import is lazy + guarded so a missing/renamed registry never breaks
-    cleanup.
-    """
+    """True if ANY non-terminal task belongs to this swarm key's conversation."""
     if not swarm_key:
         return False
     try:
@@ -136,48 +97,18 @@ def _key_is_live(swarm_key: str) -> bool:
 
 
 def _session_is_producing(swarm_key: str) -> bool:
-    """True while this session's agents are still emitting progress.
-
-    THE second shield for TTL eviction, and the one that was missing.
-    ``_session_timestamps[key]`` is written exactly once — in ``_set_session``
-    at spawn — and never refreshed, so ``now - ts`` measures the session's AGE,
-    not its idleness. A swarm working hard for 40 minutes therefore looked
-    identical to one abandoned 40 minutes ago, and the sweep called
-    ``session.abort()`` on it (105 occurrences in this deployment's logs).
-
-    ``_key_is_live`` did not cover the gap: it searches the chat-task registry
-    for a non-terminal task in the conversation, which a fire-and-forget swarm
-    — whose spawning turn has already finished, the exact case TTL is supposed
-    to serve — does not have.
-
-    So consult the same ``ProgressBeacon`` the driver reads
-    (``lib/swarm/liveness.py``; bound agents follow the shared judge in
-    ``lib/tasks_pkg/liveness.py``): a session whose agents are still
-    producing or waiting on an explained owner is NOT stale at any age. Failure is treated as "producing"
-    because wrongly aborting live work costs far more than reaping late.
-    """
+    """True while this session's agents are still emitting progress."""
     try:
         session = _active_sessions.get(swarm_key)
         if session is None:
             return False
         # A TERMINATED swarm is BY DEFINITION not producing — check this FIRST.
-        # Without it, a beacon entry left behind by an agent that never reached
-        # the scheduler's ``forget`` (a crash, or a settle racing this sweep)
-        # would keep a finished session alive forever: a memory leak traded for
-        # the premature-abort bug. Termination is an authoritative fact and
-        # outranks the liveness heuristic.
         if getattr(session, 'is_terminated', False):
             return False
         beacon = getattr(session, 'progress_beacon', None)
         if beacon is None:
             return False
         # An EMPTY beacon must NOT read as "producing". ``is_making_progress``
-        # deliberately fails OPEN on an unknown/absent agent so the driver is
-        # never tricked into quitting during the launch window before the first
-        # token — but "no agents are tracked" is a different question, and for
-        # TTL it means every agent has settled or died. Answering it with the
-        # fail-open default would make a genuinely dead session immortal, i.e.
-        # trade a premature-abort bug for a leak. Require real tracked agents.
         tracked = beacon.tracked_agents()
         if not tracked:
             return False
@@ -193,18 +124,9 @@ def _session_is_producing(swarm_key: str) -> bool:
 
 
 def _cleanup_stale_sessions():
-    """Retire inactive memory by TTL; capacity targets never revoke live work.
-
-    Caller holds ``_sessions_lock``. Expired sessions leave the registry here;
-    their storage teardown runs on a retirement worker, never under the lock
-    that Stop, await_agents, poll/kill and the status routes all take.
-    """
+    """Retire inactive memory by TTL; capacity targets never revoke live work."""
     global _last_cleanup
     # ``_last_cleanup`` is a scalar rebound via ``global`` — unlike the registry
-    # dicts it cannot be shared with the facade by reference. Route the throttle
-    # read/write through the facade package so a caller (or test) that resets
-    # ``lib.swarm.integration._last_cleanup`` actually affects the throttle this
-    # function checks. This module's own binding is kept in sync too.
     import lib.swarm.integration as _pkg
     now = time.time()
     _throttle = getattr(_pkg, '_last_cleanup', _last_cleanup)
@@ -217,21 +139,43 @@ def _cleanup_stale_sessions():
         for alias in [a for a, k in _key_aliases.items() if k == key]:
             _key_aliases.pop(alias, None)
 
-    stale_ids = [
-        key for key, ts in _session_timestamps.items()
-        if now - ts > SESSION_TTL_SECONDS
-        # Progress can be silent while a provider call or settlement owns
-        # the session. Only the driver judges whether its work has stalled.
-        and not getattr(_active_sessions.get(key), 'has_live_driver', False)
-        and getattr(_active_sessions.get(key), 'has_live_work', False) is not True
-        and not _key_is_live(key)
-        and not _session_is_producing(key)
-    ]
+    all_keys = list(dict.fromkeys([*_session_timestamps.keys(), *_active_sessions.keys()]))
+    entries = []
+    for key in all_keys:
+        sess = _active_sessions.get(key)
+        ts = _session_timestamps.get(key, 0.0)
+        has_live_driver = bool(getattr(sess, 'has_live_driver', False))
+        has_live_work = getattr(sess, 'has_live_work', False) is True
+        past_ttl = (key in _session_timestamps) and (now - ts > SESSION_TTL_SECONDS)
+        key_live = False
+        producing = False
+        if past_ttl and not has_live_driver and not has_live_work:
+            key_live = bool(_key_is_live(key))
+            if not key_live:
+                producing = bool(_session_is_producing(key))
+        entries.append({
+            "key": key,
+            "timestamp": float(ts) if key in _session_timestamps else now,
+            "has_live_driver": has_live_driver,
+            "has_live_work": has_live_work,
+            "key_is_live": key_live,
+            "is_producing": producing,
+            "is_restart_suspended": getattr(sess, 'is_restart_suspended', False) is True,
+            "is_terminated": bool(getattr(sess, 'is_terminated', False)),
+            "in_active_sessions": key in _active_sessions,
+        })
+    from lib.swarm._rust_bridge import op as _rust_op
+    plan = _rust_op("execution")(
+        "plan_stale_session_cleanup",
+        entries=entries,
+        now=float(now),
+        ttl_seconds=float(SESSION_TTL_SECONDS),
+        max_sessions=int(MAX_SESSIONS),
+    )
+    for key in plan["retire_suspended"]:
+        _retire_terminal_session_locked(key)
     expired = []
-    for key in stale_ids:
-        if getattr(_active_sessions.get(key), 'is_restart_suspended', False) is True:
-            _retire_terminal_session_locked(key)
-            continue
+    for key in plan["expire_keys"]:
         session = _active_sessions.pop(key, None)
         _session_timestamps.pop(key, None)
         _purge_aliases(key)
@@ -239,14 +183,8 @@ def _cleanup_stale_sessions():
         expired.append((key, session))
     if expired:
         _start_retirement_worker_locked(expired)
-
-    excess = len(_active_sessions) - MAX_SESSIONS
-    if excess > 0:
-        terminal_keys = [key for key, session in _active_sessions.items()
-                         if bool(getattr(session, 'is_terminated', False))]
-        terminal_keys.sort(key=lambda key: _session_timestamps.get(key, 0))
-        for key in terminal_keys[:excess]:
-            _retire_terminal_session_locked(key)
+    for key in plan["evict_terminal_excess"]:
+        _retire_terminal_session_locked(key)
 
 
 def _start_retirement_worker_locked(expired: list[tuple[str, object]]) -> None:
@@ -270,11 +208,7 @@ def _start_retirement_worker_locked(expired: list[tuple[str, object]]) -> None:
 
 
 def _retire_expired_sessions(expired: list[tuple[str, object]]) -> None:
-    """Tear down TTL-expired sessions without holding the registry lock.
-
-    Each key's retiring event is set once its teardown ends, whatever the
-    outcome, so a same-key registration waiting on it always proceeds.
-    """
+    """Tear down TTL-expired sessions without holding the registry lock."""
     try:
         for key, session in expired:
             try:
@@ -292,14 +226,7 @@ def _retire_expired_sessions(expired: list[tuple[str, object]]) -> None:
 def _record_results_then_delete(key: str, session, *, correlation=None,
                                 disposition='ordinary_retirement', identity=None,
                                 checkpoint_writer_epoch=None, observation=None) -> bool:
-    """Reclaim a retired session's resumable rows once its results are durable.
-
-    The conversation-keyed session/agent rows are resumable state; each agent
-    outcome is user state recorded under its ``swarm_run_id``. If any settled
-    result cannot be recorded, the rows stay (status, recovery and
-    ``get_agent_result`` keep reading them) instead of deleting it silently.
-    Returns True when the rows were handed to the delete.
-    """
+    """Reclaim a retired session's resumable rows once its results are durable."""
     from lib.swarm import persistence
     try:
         if session is not None and getattr(session, '_transient_runtime', False) is True:
@@ -350,15 +277,7 @@ def _record_results_then_delete(key: str, session, *, correlation=None,
 
 
 def retire_previous_run_rows(swarm_key: str, swarm_run_id: str, *, identity=None) -> bool:
-    """Record and reclaim rows an earlier run left under this conversation key.
-
-    A run's rows can outlive its in-memory session (a restart that did not
-    rehydrate a terminated run, or a teardown that kept unrecorded results).
-    Before a new run claims the key, those rows are recorded under their own
-    ``swarm_run_id``; left in place they would be re-attributed to the new
-    run and deleted, unrecorded, at its teardown. One header read when none
-    remain.
-    """
+    """Record and reclaim rows an earlier run left under this conversation key."""
     from lib.swarm import persistence
     try:
         header = persistence.load_session(
@@ -386,11 +305,7 @@ def retire_previous_run_rows(swarm_key: str, swarm_run_id: str, *, identity=None
 
 
 def reconcile_unenqueued_run(identity: dict) -> bool:
-    """Retire only the generation whose pre-enqueue callback failed locally.
-
-    A historical Stop/replacement is not permission to change that outcome,
-    and absence of a resident session alone is not evidence of no enqueue.
-    """
+    """Retire only the generation whose pre-enqueue callback failed locally."""
     from lib.swarm import persistence
 
     key = identity['swarm_key']
@@ -526,11 +441,7 @@ def _start_cleanup_timer() -> bool:
 
 
 def stop_swarm_cleanup_timer(timeout: float = 2.0) -> bool:
-    """Cancel the timer; bounded-join it and in-flight TTL teardown.
-
-    Sessions are not deleted. False means a timer or teardown worker was
-    still running when the deadline passed.
-    """
+    """Cancel the timer; bounded-join it and in-flight TTL teardown."""
     with _sessions_lock:
         timer = _retire_cleanup_timer_locked()
         workers = list(_retirement_workers)
@@ -586,9 +497,6 @@ def _retire_terminal_session_locked(key: str) -> None:
     _active_sessions.pop(key, None)
     _session_timestamps.pop(key, None)
     # Keep recent task-id aliases pointing at the durable swarm key so a
-    # status route that only knows the spawning task id still resolves
-    # after terminal memory retires. Bound aliases independently; active
-    # session aliases are never candidates for this pruning.
     retired_aliases = [
         alias for alias, target in _key_aliases.items()
         if target not in _active_sessions
@@ -604,13 +512,7 @@ def _retire_terminal_session_locked(key: str) -> None:
 
 @contextmanager
 def reserve_session(swarm_key: str):
-    """Identity reservation for recovery; no registry lock over storage.
-
-    A published key remains reserved until activation exits this context.
-    Reservation protects that identity; unrelated sessions can enter freely.
-    A key still being torn down after TTL expiry is waited out first, so its
-    durable delete always precedes the recovered session's writes.
-    """
+    """Identity reservation for recovery; no registry lock over storage."""
     while True:
         with _sessions_lock:
             retiring = _retiring_sessions.get(swarm_key)
@@ -629,14 +531,7 @@ def reserve_session(swarm_key: str):
 
 def _set_session(swarm_key: str, session: MasterOrchestrator, *,
                  task_id: str = '', reserved: bool = False, require_empty: bool = False):
-    """Register *session* under its stable swarm key.
-
-    ``task_id`` (when distinct) is recorded as an alias so route callers and
-    the orchestrator teardown — which only know the task id — still resolve
-    to this session. A same-key session still being torn down after TTL
-    expiry is waited out first: the spawn persists this session right after
-    registering, and the old teardown's durable delete must not follow it.
-    """
+    """Register *session* under its stable swarm key."""
     while True:
         with _sessions_lock:
             _cleanup_stale_sessions()
@@ -689,13 +584,7 @@ def _register_session_locked(swarm_key: str, session: MasterOrchestrator, *,
 
 def _remove_session(task_id: str, *, preserve_durable: bool = False,
                     expected=None, disposition='ordinary_retirement'):
-    """Remove the session resolved from *task_id* (task id or swarm key).
-
-    Also reclaims the resumable DB rows — ``_remove_session`` is only called
-    on genuine teardown (explicit abort, launch rollback, or a terminated
-    swarm replaced by a new wave), never on DETACH. Every settled result is
-    first recorded under its ``swarm_run_id`` (``_record_results_then_delete``).
-    """
+    """Remove the session resolved from *task_id* (task id or swarm key)."""
     retirement = None
     with _sessions_lock:
         key = _resolve_key(task_id)
@@ -711,10 +600,6 @@ def _remove_session(task_id: str, *, preserve_durable: bool = False,
     if preserve_durable:
         return
     # Only the swarm lane is being torn down here. The conversation-keyed
-    # inbox is shared with background-command / user-steer / peer-msg items
-    # whose delivery owners are still live — clearing them mid-turn would
-    # strand their durable rows until settlement (the stuck "result
-    # delivered-unconfirmed" banner).
     try:
         agent_inbox.clear(key, modes=['swarm-update'])
         return _record_results_then_delete(key, session, disposition=disposition)
@@ -726,12 +611,7 @@ def _remove_session(task_id: str, *, preserve_durable: bool = False,
 
 
 def add_session_alias(task_id: str, swarm_key: str):
-    """Map a later turn's task_id onto an existing conv-scoped session.
-
-    Called when a fresh task in the same conversation wants to reach the
-    live swarm (e.g. ``await_agents`` from a "continue" turn) but isn't the
-    task that spawned it.
-    """
+    """Map a later turn's task_id onto an existing conv-scoped session."""
     if not task_id or not swarm_key or task_id == swarm_key:
         return
     with _sessions_lock:
@@ -754,36 +634,12 @@ def sessions_holding_parent(task_id: str) -> list[MasterOrchestrator]:
 
 def _agent_status_counts(agents: list[dict]) -> dict[str, int]:
     """Fold the returned roster, never independently sampled pool occupancy."""
-    return {
-        'running': sum(a.get('status') in ('running', 'retrying') for a in agents),
-        'pending': sum(a.get('status') == 'pending' for a in agents),
-        'completed': sum(a.get('status') in ('completed', 'failed', 'cancelled', 'aborted')
-                         for a in agents),
-    }
+    from lib.swarm._rust_bridge import op as _rust_op
+    return _rust_op("snapshot")("agent_status_counts", agents=agents)
 
 
 def get_swarm_status(task_id: str, *, user_id: int) -> dict | None:
-    """Return swarm status for a task — THREE states, never a bare "no".
-
-    The frontend reconciler settles a stuck panel on this answer, so the
-    answer must distinguish:
-
-      * ``active: True``            — live in memory, still working.
-      * ``active: False, known: True, terminated: True`` — definitively over;
-        ``agents`` carries real per-agent outcomes (in-memory session, or the
-        durable row after a restart/eviction). Safe to settle from.
-      * ``active: None, known: False`` — no record anywhere (or a persisted
-        'running' row the process lost track of: pre-rehydrate window, failed
-        rehydrate). NOT a settle signal — the caller must keep probing.
-
-    Returns None only when there is genuinely no trace of a swarm; the routes
-    translate that into the ``active: None / known: False`` envelope.
-
-    Process-local: only the process holding the session can answer it live.
-    The HTTP routes use ``command_control_runtime.swarm_status``, which asks
-    the execution incarnation for its resident session before the durable
-    row, so a split API never reports a live swarm as an unknown row.
-    """
+    """Return swarm status for a task — THREE states, never a bare "no"."""
     status = resident_swarm_status(task_id, user_id=user_id)
     if status is not None:
         return status
@@ -791,11 +647,7 @@ def get_swarm_status(task_id: str, *, user_id: int) -> dict | None:
 
 
 def resident_swarm_status(task_id: str, *, user_id: int) -> dict | None:
-    """Status of the owner's session held in THIS process's memory, else None.
-
-    None says only that this process holds no such session: the swarm may
-    be resident in another process or recorded durably.
-    """
+    """Status of the owner's session held in THIS process's memory, else None."""
     from lib.identity import require_user_id
 
     owner_user_id = require_user_id(user_id, context='swarm status')
@@ -803,22 +655,17 @@ def resident_swarm_status(task_id: str, *, user_id: int) -> dict | None:
     if session is None or int(session.user_id) != owner_user_id:
         return None
     try:
-        agents_info = []
-        for sid, info in session.get_status(include_tool_timeline=True).items():
-            agents_info.append({'id': sid, **info})
-        draining = getattr(session, 'is_draining_handoff', False) is True
-        return {
-            'active':     draining or (not session.is_terminated and not session.is_restart_suspended),
-            'known':      True,
-            'terminated': session.is_terminated and not session.is_restart_suspended,
-            'awaitingContinue': session.is_restart_suspended and not draining,
-            'task_id':    task_id,
-            'swarm_run_id': str(session.task_id or ''),
-            'agents':     agents_info,
-            'agent_count': len(agents_info),
-            **_agent_status_counts(agents_info),
-            'created_at': _session_timestamps.get(_resolve_key(task_id), 0),
-        }
+        from lib.swarm._rust_bridge import op as _rust_op
+        return _rust_op("snapshot")(
+            "build_resident_swarm_status",
+            task_id=task_id,
+            swarm_run_id=str(session.task_id or ''),
+            status_map=session.get_status(include_tool_timeline=True),
+            is_terminated=bool(session.is_terminated),
+            is_restart_suspended=bool(session.is_restart_suspended),
+            is_draining_handoff=getattr(session, 'is_draining_handoff', False) is True,
+            created_at=_session_timestamps.get(_resolve_key(task_id), 0),
+        )
     except Exception as e:
         logger.warning('[swarm] Error getting status for %s: %s',
                        task_id, e, exc_info=True)
@@ -827,14 +674,7 @@ def resident_swarm_status(task_id: str, *, user_id: int) -> dict | None:
 
 
 def persisted_swarm_status(task_id: str, *, user_id: int) -> dict | None:
-    """Answer a status probe from the durable record when no process holds the session.
-
-    A terminated row is a definitive answer (settle with its agents' real
-    statuses). A 'running' row with nothing in memory is AMBIGUOUS — the
-    process may be mid-rehydrate after a restart — so it maps to the
-    ``known: False`` envelope (keep probing), with the persisted agent rows
-    attached for display context.
-    """
+    """Answer a status probe from the durable record when no process holds the session."""
     from lib.identity import require_user_id
 
     user_id = require_user_id(user_id, context='swarm status')
@@ -856,23 +696,7 @@ def persisted_swarm_status(task_id: str, *, user_id: int) -> dict | None:
         return None
     if persisted_owner_user_id != int(user_id):
         return None
-    agents: list[dict] = []
-    for a in (row.get('agents') or []):
-        if not isinstance(a, dict):
-            continue
-        result = a.get('result') or {}
-        status = a.get('status') or 'pending'
-        error = ((result.get('error_message') or '')
-                 if isinstance(result, dict) else '')
-        if status == 'completed' and error:
-            status = 'failed'
-        agents.append({
-            'id':        a.get('agent_id'),
-            'role':      a.get('role') or '',
-            'objective': (a.get('objective') or '')[:120],
-            'status':    status,
-            'error':     error,
-        })
+    interrupted = False
     if row.get('status') == 'running':
         try:
             from lib.swarm.restart_recovery import restart_source_attempt
@@ -881,99 +705,39 @@ def persisted_swarm_status(task_id: str, *, user_id: int) -> dict | None:
             logger.warning('[Swarm:%s] restart provenance unavailable; retaining unknown status',
                            key, exc_info=True)
             interrupted = False
-        if interrupted:
-            for agent in agents:
-                if agent['status'] in ('pending', 'running', 'retrying'):
-                    agent['status'] = 'interrupted'
-            return {
-                'active': False, 'known': True, 'terminated': False,
-                'awaitingContinue': True, 'recoveryReason': 'server_restart',
-                'source': 'persisted', 'task_id': task_id,
-                'swarm_key': key, 'swarm_run_id': str(row.get('task_id') or ''),
-                'agents': agents, 'agent_count': len(agents),
-                'created_at': row.get('created_at', 0),
-                **_agent_status_counts(agents),
-            }
-    if row.get('status') in SWARM_SESSION_TERMINAL_STATUSES:
-        return {
-            'active':     False,
-            'known':      True,
-            'terminated': True,
-            'source':     'persisted',
-            'task_id':    task_id,
-            'swarm_run_id': str(row.get('task_id') or ''),
-            'agents':     agents,
-            'agent_count': len(agents),
-            'created_at': row.get('created_at', 0),
-        }
-    return {
-        'active':           None,
-        'known':            False,
-        'persisted_status': row.get('status'),
-        'task_id':          task_id,
-        'swarm_run_id':     str(row.get('task_id') or ''),
-        'agents':           agents,
-        'agent_count':      len(agents),
-    }
+    from lib.swarm._rust_bridge import op as _rust_op
+    return _rust_op("snapshot")(
+        "project_persisted_swarm_status",
+        row=row,
+        task_id=task_id,
+        key=key,
+        interrupted=interrupted,
+    )
 
 
 def recorded_run_status(task_id: str, *, swarm_run_id: str, agent_ids,
                         user_id: int) -> dict | None:
-    """Status of an ended run from its agents' durable run results, else None.
-
-    A run's resumable session rows are reclaimed once its session ends or a
-    later wave of the conversation replaces it; each settled outcome outlives
-    them as a run result keyed by (owner, swarm_run_id, agent_id)
-    (``persistence.save_run_result``). The panel names the run and its launch
-    roster, so exactly those agents are read. A record answers only for the
-    probed conversation (``task_id`` is its swarm key, or an alias of it), and
-    an agent without a recorded terminal outcome is left out, so the caller
-    marks it unknown instead of inferring one. Storage failures propagate: an
-    unavailable authority is not absence.
-    """
+    """Status of an ended run from its agents' durable run results, else None."""
     owner = require_user_id(user_id, context='swarm run status')
     from lib.swarm import persistence
-    conversation = {task_id, _resolve_key(task_id)}
-    agents: list[dict] = []
+    from lib.swarm._rust_bridge import op as _rust_op
+    records = []
     for agent_id in agent_ids:
         record = persistence.load_run_result(
             owner_id=owner, swarm_run_id=swarm_run_id, agent_id=agent_id)
-        if record is None or not conversation & {record.get('swarmKey'),
-                                                 record.get('conversationId')}:
-            continue
-        result = record['result']
-        status = _checkpoint_outcome({'status': record.get('status'), 'result': result})
-        if status == 'unknown':
-            continue
-        error = result.get('error_message')
-        agents.append({
-            'id':        agent_id,
-            'role':      record.get('role') or '',
-            'objective': (record.get('objective') or '')[:120],
-            'status':    status,
-            'error':     error if isinstance(error, str) else '',
-        })
-    if not agents:
-        return None
-    return {
-        'active': False, 'known': True, 'terminated': True, 'source': 'run_record',
-        'task_id': task_id, 'swarm_run_id': swarm_run_id,
-        'agents': agents, 'agent_count': len(agents), **_agent_status_counts(agents),
-    }
+        if record is not None:
+            records.append([str(agent_id), record])
+    return _rust_op("snapshot")(
+        "project_recorded_run_status",
+        records=records,
+        task_id=task_id,
+        resolved_key=_resolve_key(task_id),
+        swarm_run_id=swarm_run_id,
+    )
 
 
 def list_active_swarms(*, user_id: int) -> list[dict]:
-    """Bounded summaries of this owner's LIVE (non-terminated) swarm sessions.
-
-    Powers the background-activity surface: the spawning turn has usually
-    ended by the time anyone reads this, so nothing here depends on a task
-    id — the stable swarm key and the conversation id are what the client
-    needs to deep-link. Per-agent status is sampled OUTSIDE the registry
-    lock (``get_status`` takes the session's own lock) so a busy session
-    never stalls session registry readers. Run messages come from each
-    session's resident receipts (``message_receipts.resident_snapshot``): no
-    storage read, so the execution control answers within its deadline.
-    """
+    """Bounded summaries of this owner's LIVE (non-terminated) swarm sessions."""
     owner_user_id = require_user_id(user_id, context='swarm activity list')
     with _sessions_lock:
         live = [
@@ -1027,11 +791,7 @@ def suspend_swarms_for_restart() -> int:
 
 
 def abort_swarm(task_id: str, *, user_id: int) -> dict:
-    """Abort this process's swarm session; ``outcome`` is not_found, aborted or failed.
-
-    Routes reach it through ``command_controls.abort_swarm_session`` in the
-    process that runs the conversation (``command_control_runtime``).
-    """
+    """Abort this process's swarm session; ``outcome`` is not_found, aborted or failed."""
     from lib.identity import require_user_id
 
     from lib.swarm import persistence
@@ -1081,19 +841,7 @@ _STOPPABLE_AGENT_STATUSES = frozenset({'running', 'retrying'})
 
 
 def stop_swarm_agent(swarm_id: str, agent_id: str, *, user_id: int) -> dict:
-    """Stop one running agent of the owner's live run; siblings keep running.
-
-    Sends the ``kill`` tool's signal (``MasterOrchestrator.kill_agent``): the
-    worker settles ``cancelled`` through its ordinary abort checkpoints and its
-    coordinator receives that settlement. ``swarm_id`` is the run identity that
-    ``list_active_swarms`` publishes (``session.task_id``), never a session key
-    or task alias: a later run that reuses the conversation key or the agent ID
-    is not reachable from an older row. A pending agent has no live invocation
-    to signal.
-
-    Returns ``{'outcome': 'stopped' | 'not_running' | 'not_found', 'status'}``
-    where ``status`` is the agent status the decision was made on.
-    """
+    """Stop one running agent of the owner's live run; siblings keep running."""
     owner_user_id = require_user_id(user_id, context='swarm agent stop')
     with _sessions_lock:
         session = next((candidate for candidate in _active_sessions.values()

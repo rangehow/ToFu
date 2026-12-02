@@ -1,6 +1,9 @@
-"""SQL Swarm runtime adapter: exact durable evidence before scheduler admission."""
+"""SQL Swarm runtime adapter: exact durable evidence before scheduler admission (Rust-checked)."""
 from lib.storage.errors import StorageError
 from lib.swarm import persistence
+from lib.swarm._rust_bridge import op as _rust_op
+
+_rec = _rust_op("recovery")
 
 
 def require_current_attempt(task, *, owner, allow_completion=False):
@@ -11,17 +14,18 @@ def require_current_attempt(task, *, owner, allow_completion=False):
     if task.get('aborted'):
         raise StorageError('database_conflict', 'Swarm caller stopped')
     if not attempt and not turn_id and not task_id.startswith('conversation-attempt:'):
-        return  # Legacy callers that have no Turn/Attempt binding.
+        return
     from lib.turn_lifecycle import get_attempt, get_turn
     conv = task.get('convId')
-    states = ('pending', 'running', 'completed') if allow_completion else ('pending', 'running')
     if attempt and turn_id and conv:
         accepted = get_attempt(attempt, user_id=owner)
         current = get_turn(conv, turn_id, user_id=owner, include_projection=False)
-        if (accepted.get('attemptId') == attempt and accepted.get('taskId') == task_id
-                and accepted.get('turnId') == turn_id and accepted.get('conversationId') == conv
-                and accepted.get('status') in states and current.get('status') in states
-                and current.get('currentAttemptId') == attempt and not task.get('aborted')):
+        if _rec(
+            "check_sql_current_attempt",
+            attempt=str(attempt), turn_id=str(turn_id), task_id=str(task_id),
+            conv_id=str(conv), aborted=bool(task.get('aborted')),
+            allow_completion=bool(allow_completion), accepted=accepted, current=current,
+        ):
             return
     raise StorageError('database_conflict', 'Swarm caller is not the current accepted attempt')
 
@@ -42,13 +46,11 @@ def require_current_run(identity, *, managed=True, checkpoint_writer_epoch=None)
     row = persistence.load_session(identity['swarm_key'], required=True, include_agents=False,
                                    identity=identity)
     receipt = persistence.read_lifecycle(identity)
-    if (row is None or row.get('status') != 'running'
-            or (receipt is None and managed)
-            or (receipt is not None and (receipt.get('identity') != identity
-                                         or receipt.get('disposition') is not None))
-            or (checkpoint_writer_epoch is not None and
-                (row.get('checkpoint_writer_epoch', 0) != checkpoint_writer_epoch or
-                 (receipt or {}).get('checkpoint_writer_epoch', 0) != checkpoint_writer_epoch))):
+    if not _rec(
+        "check_sql_current_run",
+        row=row, receipt=receipt, identity=identity,
+        managed=bool(managed), checkpoint_writer_epoch=checkpoint_writer_epoch,
+    ):
         raise StorageError('database_conflict', 'Swarm run is not current and runnable')
     return row
 
@@ -109,34 +111,22 @@ def continue_source_snapshot(snapshot, task):
     """Recover the same predecessor proof after an acknowledged-or-lost rebind."""
     if not isinstance(snapshot, persistence.SqlSessionSnapshot):
         return snapshot
-    config = snapshot['config']
-    parent = config.get('parent_cfg') or {}
     identity = persistence.run_identity(snapshot['swarm_key'], snapshot)
     receipt = persistence.read_lifecycle(identity) or {}
-    if receipt.get('disposition') is not None:
-        return snapshot
     attempt = (task.get('config') or {}).get('_attemptId')
-    failed = receipt.get('activation_failed')
-    if failed and failed['attempt_id'] == attempt:
-        return {**snapshot, 'status': 'not_runnable'}
-    if parent.get('_swarmParentAttemptId') == attempt and not failed:
-        source, failed_source = receipt.get('continue_source'), receipt.get('continue_source_failed')
-    elif failed or receipt.get('worker_admitted') is False:
+    res = _rec(
+        "project_continue_source_snapshot",
+        snapshot=dict(snapshot), receipt=receipt, attempt=attempt, observed_status=None,
+    )
+    if res["action"] == "need_attempt":
         from lib.turn_lifecycle import get_attempt
-        source = failed or receipt.get('continue_parent')
-        if not source:
-            return snapshot
-        observed = get_attempt(source['attempt_id'], user_id=identity['owner_id'])
-        failed_source = observed.get('status') == 'failed'
-    else:
-        return snapshot
-    if not source:
-        return snapshot
-    parent = {**parent, '_swarmParentTurnId': source['turn_id'],
-              '_swarmParentAttemptId': source['attempt_id'], '_swarmParentTaskId': source['task_id']}
-    if failed_source:
-        parent['_swarmRecoveryFailedAttempt'] = {'attemptId': source['attempt_id'], 'taskId': source['task_id']}
-    return {**snapshot, 'config': {**config, 'parent_cfg': parent}}
+        observed = get_attempt(res["attempt_id"], user_id=identity['owner_id'])
+        res = _rec(
+            "project_continue_source_snapshot",
+            snapshot=dict(snapshot), receipt=receipt, attempt=attempt,
+            observed_status=str(observed.get('status') or ''),
+        )
+    return res["snapshot"] if res["action"] == "replace" else snapshot
 
 
 def admit_continue(identity, task, stage, epoch):

@@ -40,6 +40,7 @@ from lib.tool_input_repair._repair import (
     validate_then_repair,
 )
 from lib.tool_input_repair._schema import RepairLog, _schemas
+from lib.tool_results import _rust_bridge as _bridge
 from lib.tools.project import run_command_directory_error
 from lib.tools.contracts import (
     ToolContractError,
@@ -54,31 +55,15 @@ ARGUMENT_WARNINGS_KEY = 'argument_warnings'
 
 
 def with_argument_warnings(content: Any, warnings: Any) -> Any:
-    """Tell the model which of its arguments the input boundary changed.
-
-    A JSON object result gains one ``argument_warnings`` key and keeps every
-    original byte, so readers that parse the result (the channel progress
-    relay, receipt renderers) are unaffected; other text is prefixed.
-    """
+    """Tell the model which of its arguments the input boundary changed."""
     if not warnings or not isinstance(content, str):
         return content
-    warnings = [str(warning) for warning in warnings]
-    try:
-        value = json.loads(content)
-    except (TypeError, ValueError, RecursionError):
-        value = None
-    if not isinstance(value, dict):
-        return ''.join(f'Warning: {warning}\n' for warning in warnings) + '\n' + content
-    if ARGUMENT_WARNINGS_KEY in value:
-        prior = value[ARGUMENT_WARNINGS_KEY]
-        value[ARGUMENT_WARNINGS_KEY] = [
-            *(prior if isinstance(prior, list) else [prior]), *warnings]
-        return json.dumps(value, ensure_ascii=False)
-    body = content.rstrip()
-    entry = (f'"{ARGUMENT_WARNINGS_KEY}": '
-             + json.dumps(warnings, ensure_ascii=False))
-    return (body[:-1] + (', ' if value else '') + entry + '}'
-            + content[len(body):])
+    return str(
+        _bridge.call(
+            'tir_with_argument_warnings',
+            {'content': content, 'warnings': [str(w) for w in warnings]},
+        )
+    )
 
 
 def contract_rejection_text(fn_name: str, exc: ToolContractError,
@@ -108,47 +93,25 @@ _LEGACY_INSERT_TOOL_NAMES = frozenset({'insert', 'insert_content', 'insert_conte
 
 
 def _with_legacy_insert_position(fn_args: dict[str, Any]) -> dict[str, Any]:
-    def positioned(item):
-        if (isinstance(item, dict) and 'anchor' in item
-                and not item.get('operation') and 'position' not in item):
-            return {**item, 'position': 'after'}
-        return item
+    return dict(
+        _bridge.call(
+            'tir_with_legacy_insert_position',
+            {'fn_args': fn_args},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
-    if isinstance(fn_args.get('edits'), list):
-        return {**fn_args, 'edits': [positioned(item) for item in fn_args['edits']]}
-    return positioned(fn_args)
 
-
-# Canary payloads of known UPSTREAM canned probes — fixed byte-identical
-# blobs the gateway / Anthropic-native layer injects into the tool-call
-# stream (measured: ``print('HELLO_CHECK')`` on Opus-5 wire ids, 2026-07,
-# 21 sightings across 9 unrelated tasks in 2 days). They always hit the
-# drop guard (empty/artefact name); recognising them there turns silent
-# pollution into a greppable count. Adding the next canary is a one-liner.
 _UPSTREAM_PROBE_MARKERS = ('HELLO_CHECK',)
 
 
-# Names to DROP outright (never a real tool call): proxy artefacts like
-# ``antml:thinking`` / ``__internal`` and XML-corrupted names. Mirrors the
-# guards at the top of ``parse_tool_calls``. A dropped call must be skipped by
-# the caller, NOT executed and NOT rejected-as-hallucination (it's a streaming
-# artefact, not a model decision).
 def _tool_name_drop_reason(name: str) -> str | None:
-    """Return why a tool name must be dropped, or None if it's dispatchable.
-
-    * ``''`` / non-str → 'missing'
-    * contains ``:`` or leading ``__`` → 'internal_artifact' (proxy leak, e.g.
-      ``antml:thinking``)
-    * not ``[A-Za-z0-9_-]+`` → 'malformed' (XML/HTML corruption, e.g.
-      ``list_dir">.</parameter>``)
-    """
-    if not name or not isinstance(name, str):
-        return 'missing'
-    if ':' in name or name.startswith('__'):
-        return 'internal_artifact'
-    if not name.replace('_', '').replace('-', '').isalnum():
-        return 'malformed'
-    return None
+    res = _bridge.call(
+        'tir_tool_name_drop_reason',
+        {'name': name if isinstance(name, str) else None},
+    )
+    return str(res) if res is not None else None
 
 
 class IngestedToolCall:

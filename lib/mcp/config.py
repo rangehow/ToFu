@@ -33,6 +33,7 @@ from lib.json_store import JsonStoreReadError, read_json, update_json_atomic
 from lib.log import get_logger
 from lib.identity import require_user_id
 from lib.mcp.types import MCP_CONFIG_FILENAME, MCPServerConfig
+from lib.tool_results import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -172,88 +173,22 @@ def load_mcp_config(*, user_id) -> dict[str, MCPServerConfig]:
         return data
 
 
-# Known stale entries from earlier versions that must be rewritten to use an
-# auto-installing runner (otherwise a FileNotFoundError is raised when the
-# bare executable is not on PATH). Preserves user-supplied env/credentials.
-#
-# Each entry is a list of rules (matched in order). A rule is keyed by the
-# server-config 'name' and matches if either:
-#   - the config's 'command' field equals rule['match_command'], OR
-#   - the full 'args' list equals rule['match_args'] (when present).
-# If the rule's 'new_args' list differs from the current 'args', it is
-# applied (so we can evolve the args when the upstream package changes).
-# Only exact shipped stdio forms migrate; custom commands and arguments stay owned by the user.
-_OVERLEAF_SHIPPED_COMMANDS = [{'match_command': 'overleaf-mcp', 'match_args': None},
- {'match_command': 'overleaf-mcp', 'match_args': []},
- {'match_command': 'uvx',
-  'match_args': ['--from',
-                 'overleaf-mcp-plus[compile]>=0.1.3',
-                 '--with',
-                 'mcp<2',
-                 'overleaf-mcp']},
- {'match_command': 'uvx', 'match_args': ['--from', 'overleaf-mcp-plus[compile]', 'overleaf-mcp']},
- {'match_command': 'uvx',
-  'match_args': ['--from', 'overleaf-mcp-plus[compile]>=0.1.3', 'overleaf-mcp']},
- {'match_command': 'uvx',
-  'match_args': ['--from', 'overleaf-mcp-plus[compile]==0.3.0', 'overleaf-mcp']},
- {'match_command': 'uvx',
-  'match_args': ['--exclude-newer',
-                 '2026-08-02T00:00:00Z',
-                 '--from',
-                 'overleaf-mcp-plus[compile]==0.3.0',
-                 'overleaf-mcp']},
- {'match_command': 'uvx',
-  'match_args': ['--exclude-newer',
-                 '2026-08-14T00:00:00Z',
-                 '--from',
-                 'overleaf-mcp-plus[compile]==0.3.1',
-                 'overleaf-mcp']},
- {'match_command': 'uvx',
-  'match_args': ['--from', 'overleaf-mcp-plus[compile]==0.3.1', 'overleaf-mcp']}]
-
-_STALE_COMMAND_MIGRATIONS: dict[str, list[dict[str, Any]]] = {
-    'overleaf': [
-        {**match, 'new_command': 'tofu-overleaf-mcp', 'new_args': []}
-        for match in _OVERLEAF_SHIPPED_COMMANDS
-    ],
-}
-
-
-def _rule_matches(entry: dict[str, Any], rule: dict[str, Any]) -> bool:
-    if 'match_command' in rule and entry.get('command') != rule['match_command']:
-        return False
-    if 'match_args' in rule and entry.get('args') != rule['match_args']:
-        return False
-    return True
-
-
 def _migrate_stale_entries(config: dict[str, Any]) -> bool:
     """Rewrite any known-stale server entries in-place. Returns True if mutated."""
-    changed = False
-    for name, rules in _STALE_COMMAND_MIGRATIONS.items():
-        entry = config.get(name)
-        if (not isinstance(entry, dict) or entry.get('url')
-                or entry.get('transport', 'stdio') != 'stdio'):
-            continue
-        for rule in rules:
-            if not _rule_matches(entry, rule):
-                continue
-            new_cmd = rule['new_command']
-            new_args = list(rule['new_args'])
-            # Skip if already up-to-date
-            if entry.get('command') == new_cmd and entry.get('args') == new_args:
-                continue
-            old_cmd = entry.get('command')
-            old_args = entry.get('args')
-            entry['command'] = new_cmd
-            entry['args'] = new_args
-            logger.info(
-                '[MCP:Config] Migrated %r: %r %s -> %r %s (env preserved)',
-                name, old_cmd, old_args, new_cmd, new_args,
-            )
-            changed = True
-            break  # only apply one rule per entry per run
-    return changed
+    res = _rust_bridge.call('mcp_migrate_stale_entries', {'config': config}, strict=False)
+    if not res.get('changed'):
+        return False
+    migrated = res.get('config') or {}
+    for m in res.get('migrations') or ():
+        name = m['name']
+        if name in migrated and isinstance(config.get(name), dict):
+            config[name]['command'] = migrated[name]['command']
+            config[name]['args'] = migrated[name]['args']
+        logger.info(
+            '[MCP:Config] Migrated %r: %r %s -> %r %s (env preserved)',
+            name, m['old_cmd'], m['old_args'], m['new_cmd'], m['new_args'],
+        )
+    return True
 
 
 def save_mcp_config(config: dict[str, MCPServerConfig], *, user_id) -> bool:

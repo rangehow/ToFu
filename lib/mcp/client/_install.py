@@ -24,11 +24,9 @@ import time
 
 from lib.log import get_logger
 from lib.mcp.client._state import _pkg
+from lib.tool_results._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
-
-
-# ── Launcher install hints ───────────────────────────────
 
 _LAUNCHER_HINTS = {
     'uvx': (
@@ -36,20 +34,10 @@ _LAUNCHER_HINTS = {
         '`curl -LsSf https://astral.sh/uv/install.sh | sh` '
         '(or install uv in a project .venv). Tofu discovers ~/.local/bin on the next call.'
     ),
-    'npx': (
-        'Install Node.js (provides npx): '
-        'https://nodejs.org/ (LTS recommended). After install, restart Tofu.'
-    ),
-    'pipx': (
-        'Install pipx: `python3 -m pip install --user pipx && pipx ensurepath`. '
-        'After install, restart Tofu.'
-    ),
-    'node': (
-        'Install Node.js: https://nodejs.org/ (LTS recommended).'
-    ),
-    'python3': (
-        'Python 3 is missing from PATH — very unusual. Check your shell PATH.'
-    ),
+    'npx': 'Install Node.js (provides npx): https://nodejs.org/ (LTS recommended). After install, restart Tofu.',
+    'pipx': 'Install pipx: `python3 -m pip install --user pipx && pipx ensurepath`. After install, restart Tofu.',
+    'node': 'Install Node.js: https://nodejs.org/ (LTS recommended).',
+    'python3': 'Python 3 is missing from PATH — very unusual. Check your shell PATH.',
 }
 
 
@@ -201,59 +189,30 @@ def _prepend_interpreter_bin_to_path(env: dict[str, str]) -> None:
 
 
 def _launcher_install_hint(command: str) -> str:
-    """Return an actionable install hint for a missing launcher binary.
-
-    If the project ships a sibling source tree under ``vendor/<base>/``
-    (e.g. internal exports bundle ``vendor/xuecheng-mcp/``), prefer a
-    ``pip install`` hint that points straight at it instead of the
-    generic "install via your package manager" fallback. The bundled
-    repos are usually private and not publishable on PyPI, so users have
-    no other source.
-    """
+    """Return an actionable install hint for a missing launcher binary."""
     pkg = _pkg()
     base = command.rsplit('/', 1)[-1]
+    vendored_src = ''
+    why = ''
+    vendor_path = ''
 
-    # Vendored internal MCP servers (registered in lib/mcp/vendored.py) launch
-    # isolated via `uv run --with-editable`. If we're showing a hint for one,
-    # the source resolution or the uv warm failed — surface the captured
-    # reason and the exact manual warm command.
     src_info = pkg._find_vendored_source(base)
     if src_info is not None:
-        src, _editable = src_info
+        vendored_src, _editable = src_info
         with pkg._install_lock:
             why = pkg._install_last_error.get(base, '')
-        warm_cmd = (
-            f'uv run --no-project --with-editable {src} '
-            f"python -c 'import {base.replace('-', '_')}'"
-        )
-        msg = (
-            f'{base!r} is a bundled MCP server launched isolated from {src!r} '
-            f'via `uv run --with-editable`, but the env could not be resolved. '
-        )
-        if why:
-            msg += f'Reason: {why}. '
-        msg += (
-            f'Verify the source is intact and the warm succeeds manually:\n'
-            f'    {warm_cmd}\n'
-            'Also check that `uv` itself is on PATH, then click Reinstall.'
-        )
-        return msg
+    else:
+        try:
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+            candidate = os.path.join(repo_root, 'vendor', base)
+            if os.path.isfile(os.path.join(candidate, 'pyproject.toml')):
+                vendor_path = candidate
+        except Exception as e:
+            logger.debug('[MCP] vendor/ probe for %s failed: %s', base, e)
 
-    # Project-bundled MCP servers shipped as a source tree under
-    # ``vendor/<base>/`` (internal exports) but NOT in the vendored registry.
-    try:
-        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-        vendor_path = os.path.join(repo_root, 'vendor', base)
-        if os.path.isfile(os.path.join(vendor_path, 'pyproject.toml')):
-            return (
-                f'This project bundles {base!r} under {vendor_path!r}. It '
-                f'launches isolated via `uv run --no-project --with-editable '
-                f'{vendor_path} {base}`; check that `uv` is on PATH and that '
-                f'the source tree is intact, then restart Tofu.'
-            )
-    except Exception as e:
-        logger.debug('[MCP] vendor/ probe for %s failed: %s', base, e)
-
-    return _LAUNCHER_HINTS.get(base,
-        f'Install {command!r} via your package manager, or make sure it is on PATH.'
-    )
+    return str(_rust_call('mcp_launcher_install_hint', {
+        'command': command,
+        'vendored_src': vendored_src,
+        'why': why,
+        'vendor_path': vendor_path,
+    }))

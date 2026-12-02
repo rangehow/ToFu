@@ -13,8 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from lib.storage import get_storage_client
-
-
+from lib.tool_results import _rust_bridge as _bridge
 from lib.tool_results.tool_result_artifact_writer import ToolResultArtifactWriter
 
 DEFAULT_TTL_MS = 24 * 60 * 60 * 1000
@@ -130,9 +129,7 @@ _ORIGIN_NAMESPACE = 'tool_result_artifact_origin'
 
 def _origin_key(artifact_ref) -> str:
     """Content-digest record key for a ``tool-result:<sha256>`` pointer."""
-    ref = str(artifact_ref or '').strip()
-    prefix = 'tool-result:'
-    return ref[len(prefix):] if ref.startswith(prefix) else ref
+    return str(_bridge.call('tr_origin_key', {'artifact_ref': str(artifact_ref or '')}))
 
 
 def persist_artifact_origin(user_id, artifact_ref, *, tool_name, display,
@@ -258,12 +255,12 @@ _ALIAS_SLUG_MAX = 24
 
 def _alias_slug(tool_name, display) -> str:
     """ASCII handle for an alias, preferring the richer display label."""
-    for raw in (display, tool_name):
-        slug = re.sub(r'[^a-z0-9]+', '-', str(raw or '').lower()).strip('-')
-        slug = slug[:_ALIAS_SLUG_MAX].strip('-')
-        if slug:
-            return slug
-    return 'result'
+    return str(
+        _bridge.call(
+            'tr_alias_slug',
+            {'tool_name': str(tool_name or ''), 'display': str(display or '')},
+        )
+    )
 
 
 def _remember_bounded(task, key, alias, value) -> None:
@@ -491,96 +488,29 @@ def artifact_provenance(task, artifact_ref, *, user_id=None):
     return load_artifact_origin(user_id, artifact_ref)
 
 
-def _search_queries(fn_args) -> list[str]:
-    """Normalized search patterns from the single or batch form, in order.
-
-    The v2 contract accepts either a top-level ``query`` or a ``searches``
-    batch (max 16 items, each with its own ``query``); both are bounded by
-    schema, so the collected list is bounded too. Duplicates collapse so a
-    repeated pattern is rendered once.
-    """
-    args = fn_args if isinstance(fn_args, dict) else {}
-    raw: list[str] = []
-    top = args.get('query')
-    if isinstance(top, str):
-        raw.append(top)
-    searches = args.get('searches')
-    if isinstance(searches, list):
-        raw.extend(
-            item['query'] for item in searches
-            if isinstance(item, dict) and isinstance(item.get('query'), str))
-    queries: list[str] = []
-    seen: set[str] = set()
-    for value in raw:
-        normalized = ' '.join(value.split())
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            queries.append(normalized)
-    return queries
-
-
 def continuation_origin_meta(fn_name, fn_args, provenance):
-    """Structured origin of a continuation row, for chip-style rendering.
-
-    The flat label stacks two verbs (``Read compacted result of R54 · Read 1
-    file: panel.ts``); a frontend that renders this meta instead shows an
-    origin chip (``R54 compacted``) in front of the source call's own label,
-    so the read-back action and the original call stay visually distinct.
-    ``sourceRound`` is 1-based, matching the ``R`` anchor on every tool row.
-    """
+    """Structured origin of a continuation row, for chip-style rendering."""
     if not isinstance(provenance, dict):
         return None
-    source = str(provenance.get('display') or '').strip()
-    if not source:
-        source = str(provenance.get('toolName') or '').strip()
-    if len(source) > 96:
-        source = source[:95].rstrip() + '…'
-    llm_round = provenance.get('llmRound')
-    meta = {
-        'kind': 'read' if fn_name == 'read_tool_artifact' else 'search',
-        'sourceRound': llm_round + 1 if isinstance(llm_round, int) else None,
-        'source': source,
-    }
-    if provenance.get('toolCallId'):
-        meta['sourceToolCallId'] = str(provenance['toolCallId'])
-    if fn_name == 'search_tool_artifact':
-        # The row must show WHAT is being searched, not just where: without
-        # the patterns the chip answers "R10 compacted" but the model's
-        # actual query stays invisible (batch form especially — it has no
-        # top-level ``query`` at all).
-        queries = _search_queries(fn_args)
-        if queries:
-            meta['queries'] = queries
-            meta['query'] = queries[0]
-    return meta
+    res = _bridge.call(
+        'tr_continuation_origin_meta',
+        {'fn_name': str(fn_name or ''), 'fn_args': fn_args, 'provenance': provenance},
+        sanitize=True,
+        strict=False,
+    )
+    return dict(res) if isinstance(res, dict) else None
 
 
 def continuation_display_label(fn_name, fn_args, provenance):
-    """Human label for a continuation row: name the SOURCE, not the digest.
-
-    ``Read compacted result of R10 · web_search: citadel`` answers the two
-    questions the bare ``Read tool result: tool-result:657e`` could not —
-    WHICH round (``R10`` matches the round anchor rendered on every tool
-    row) and WHICH call's spilled result is being read. Built from
-    ``continuation_origin_meta`` so the flat string and the structured chip
-    meta never drift.
-    """
-    meta = continuation_origin_meta(fn_name, fn_args, provenance) or {}
-    label = ('Read compacted result' if fn_name == 'read_tool_artifact'
-             else 'Search compacted result')
-    if isinstance(meta.get('sourceRound'), int):
-        label += f" of R{meta['sourceRound']}"
-    if meta.get('source'):
-        label += f" · {meta['source']}"
-    if fn_name == 'search_tool_artifact':
-        queries = meta.get('queries') or []
-        if queries:
-            shown = [q if len(q) <= 48 else q[:47].rstrip() + '…'
-                     for q in queries[:3]]
-            label += ': ' + ' · '.join(shown)
-            if len(queries) > 3:
-                label += f" · +{len(queries) - 3}"
-    return label
+    """Human label for a continuation row: name the SOURCE, not the digest."""
+    return str(
+        _bridge.call(
+            'tr_continuation_display_label',
+            {'fn_name': str(fn_name or ''), 'fn_args': fn_args, 'provenance': provenance},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 __all__ = [

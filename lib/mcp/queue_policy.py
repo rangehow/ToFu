@@ -1,15 +1,4 @@
-"""Owner off-limits queues shared by MCP and the run_command CLI guard.
-
-This module supplies the tool-declared capability binding: only an MCP tool
-that declares ``tofu/queue-policy`` receives the calling project in its request
-metadata. It never lets model arguments choose the policy location or project.
-
-``submission_refusal`` is the MCP submission check: the Rust MCP bridge
-(``packages/tofu-mcp/src/bridge.rs``) runs the same contract before every call,
-so the task handler, the execution-host relay and the compute provider all pass
-it. hope-mcp has no policy reader of its own.
-It reads the owner's policy with the CLI shims' loader on every call.
-"""
+"""Owner off-limits queues shared by MCP and the run_command CLI guard."""
 from __future__ import annotations
 
 import os
@@ -17,6 +6,7 @@ import shlex
 from typing import Any, Optional
 
 from lib.log import get_logger
+from lib.tool_results import _rust_bridge
 from lib.tools.hope_queue_policy import (
     CAPABILITY, PROJECT_META, _QUEUE_KEYS, _conf_request, _overrides, load_policy,
     queues_in_conf, refusal,
@@ -26,9 +16,7 @@ logger = get_logger(__name__)
 
 _HOPE_SERVER_NAME = 'hope'
 _HOPE_LAUNCHER = 'hope-mcp'
-# hope-mcp job-creating catalog operations that carry a ``hopeConf`` body.
 _CATALOG_SUBMISSIONS = frozenset({'job_clone', 'job_rerun'})
-# A CodeLab container names its queue directly; without one the platform picks.
 _CATALOG_QUEUE_BODIES = frozenset({'codelab_create'})
 
 
@@ -53,12 +41,10 @@ def project_meta_for_tool(info: Optional[dict], task: dict[str, Any]) -> Optiona
 
 def is_hope_server(server_name: str, config: Optional[dict]) -> bool:
     """Catalog id ``hope``, or any server launched through ``hope-mcp``."""
-    if server_name == _HOPE_SERVER_NAME:
-        return True
-    config = config or {}
-    argv = [config.get('command'), *(config.get('args') or [])]
-    return any(isinstance(part, str) and os.path.basename(part) == _HOPE_LAUNCHER
-               for part in argv)
+    return bool(_rust_bridge.call('mcp_queue_policy_is_hope', {
+        'server_name': str(server_name or ''),
+        'config': config or {},
+    }, strict=False))
 
 
 def _argument_overrides(value: Any) -> list[str]:
@@ -91,25 +77,20 @@ def _submit_job_request(arguments: dict) -> tuple[list[str], bool]:
     return queues, unknown and not any(str(q).strip() for q in queues)
 
 
-def _conf_body_request(body: Any) -> tuple[list[str], bool]:
-    body = body if isinstance(body, str) else ''
-    return queues_in_conf(body), not body.strip()
-
-
 def _submission_request(tool_name: str, arguments: dict) -> Optional[tuple[list[str], bool]]:
     """(queue candidates, conf_unknown) for a job-creating hope-mcp tool, else None."""
-    if tool_name == 'submit_job':
+    classified = _rust_bridge.call('mcp_queue_policy_classify_tool', {
+        'tool_name': str(tool_name or ''),
+        'arguments': arguments,
+    }, strict=False)
+    kind = classified.get('kind')
+    if kind == 'submit_job':
         return _submit_job_request(arguments)
-    if tool_name == 'confirm_rerun':
-        return _conf_body_request(arguments.get('hope_conf'))
-    if tool_name == 'catalog_write':
-        operation = arguments.get('operation')
-        body = arguments.get('body') if isinstance(arguments.get('body'), dict) else {}
-        if operation in _CATALOG_SUBMISSIONS:
-            return _conf_body_request(body.get('hopeConf'))
-        if operation in _CATALOG_QUEUE_BODIES:
-            queue = body.get('queue')
-            return ([str(queue)] if queue is not None else []), False
+    if kind == 'conf_body':
+        body = str(classified.get('body') or '')
+        return queues_in_conf(body), not body.strip()
+    if kind == 'direct':
+        return list(classified.get('queues') or ()), bool(classified.get('unknown'))
     return None
 
 

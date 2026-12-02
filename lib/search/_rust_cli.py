@@ -1,0 +1,348 @@
+"""Stdlib-only fork-safe & GC-safe JSONL bridge to pure-Rust `tofu-search-cli`.
+
+Used by `lib/search/**` so host search helpers execute directly against the
+standalone pure-Rust `tofu-search-cli` binary WITHOUT cold-importing the
+optional `tofu_search` Python package (preserving the lazy-activation boundary
+checked by `tests/search/test_search_runtime_boundary.py`).
+
+When `tofu_search._rust_bridge` is already resident in `sys.modules` and no
+explicit override is active here, calls share its persistent daemon process.
+
+Lock-safety invariants:
+  * `_lock` is held STRICTLY around pipe `write`/`flush`/`readline` and daemon
+    lifecycle ONLY — NEVER across `_JSON_DUMPS` or `_JSON_LOADS`.
+  * Fork-safe via `os.register_at_fork(after_in_child=_reset_after_fork)` and
+    PID checks.
+  * Zero `__del__` bridge calls.
+  * Stdlib JSON codecs and subprocess Popen bound at import time.
+  * Fail-closed `RuntimeError` when the binary is absent/unexecutable — zero
+    Python fallback implementations.
+"""
+
+from __future__ import annotations
+
+import atexit
+from collections.abc import Mapping
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-search' / 'rust'
+_BIN_NAME = 'tofu-search-cli.exe' if sys.platform == 'win32' else 'tofu-search-cli'
+_PKG_BIN = _REPO_ROOT / 'packages' / 'tofu-search' / 'tofu_search' / '_bin' / _BIN_NAME
+
+# Bind stdlib codecs and subprocess Popen at import time so caller monkeypatches
+# cannot interfere with the internal pure-Rust RPC daemon.
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
+
+_REQ_COUNTER = itertools.count(1)
+_lock = threading.Lock()
+_explicit_bin: str = ''
+_initial_path_bin: str = shutil.which('tofu-search-cli') or ''
+_cached_auto_bin: str = ''
+_daemon_bin: str = ''
+_daemon_pid: int = 0
+_daemon_gen: int = 0
+_daemon_proc: subprocess.Popen | None = None
+
+
+def daemon_generation() -> int:
+    """Monotonic generation counter bumped every time the Rust daemon starts."""
+    return _daemon_gen
+
+
+def _is_exec(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / 'src'
+    if src_dir.is_dir():
+        for path in src_dir.rglob('*.rs'):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
+    """Override the `tofu-search-cli` executable path programmatically."""
+    global _explicit_bin
+    with _lock:
+        _explicit_bin = os.fspath(path).strip() if path else ''
+        _close_daemon_locked()
+
+
+def _auto_build_cli() -> str:
+    global _cached_auto_bin
+    sources_mtime = _rust_sources_mtime()
+    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
+        if Path(_cached_auto_bin).stat().st_mtime >= sources_mtime:
+            return _cached_auto_bin
+        _cached_auto_bin = ''
+    cargo = shutil.which('cargo')
+    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
+        return ''
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-search-cli-cache-{repo_hash}'
+    candidate = cache_dir / 'debug' / _BIN_NAME
+    if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    proc = subprocess.run(
+        [
+            cargo,
+            'build',
+            '--locked',
+            '--offline',
+            '--no-default-features',
+            '--target-dir',
+            str(cache_dir),
+            '--bin',
+            'tofu-search-cli',
+        ],
+        cwd=str(_RUST_DIR),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and _is_exec(candidate):
+        _cached_auto_bin = str(candidate)
+        return _cached_auto_bin
+    return ''
+
+
+def resolve_cli_bin() -> str:
+    """Resolve the pure-Rust `tofu-search-cli` binary or fail closed."""
+    if _explicit_bin:
+        p = Path(_explicit_bin).expanduser()
+        if _is_exec(p):
+            return str(p)
+        raise RuntimeError(
+            f'Explicit tofu-search-cli binary is not executable: {_explicit_bin!r}'
+        )
+    on_path = shutil.which('tofu-search-cli')
+    if on_path and _is_exec(Path(on_path)):
+        return on_path
+    if _is_exec(_PKG_BIN):
+        return str(_PKG_BIN)
+    sources_mtime = _rust_sources_mtime()
+    for candidate in (
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+    ):
+        if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
+            return str(candidate)
+    if _initial_path_bin and _is_exec(Path(_initial_path_bin)):
+        return _initial_path_bin
+    built = _auto_build_cli()
+    if built:
+        return built
+    raise RuntimeError(
+        'Rust tofu-search-cli binary not found on PATH or in '
+        'packages/tofu-search/rust/target'
+    )
+
+
+def _close_daemon_locked() -> None:
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc = _daemon_proc
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+    if proc is not None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and pipe references in forked children."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
+@atexit.register
+def _shutdown_daemon() -> None:
+    with _lock:
+        _close_daemon_locked()
+
+
+def _ensure_daemon_locked() -> subprocess.Popen:
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    pid = os.getpid()
+    binary = resolve_cli_bin()
+    if (
+        _daemon_proc is not None
+        and _daemon_pid == pid
+        and _daemon_proc.poll() is None
+        and _daemon_bin == binary
+    ):
+        return _daemon_proc
+    if _daemon_proc is not None and _daemon_pid != pid:
+        _daemon_proc = None
+        _daemon_bin = ''
+        _daemon_pid = 0
+    _close_daemon_locked()
+    _daemon_proc = _SUBPROCESS_POPEN(
+        [binary, 'jsonl'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        bufsize=1,
+    )
+    _daemon_bin = binary
+    _daemon_pid = pid
+    _daemon_gen += 1
+    return _daemon_proc
+
+
+def sanitize_json(value: Any, _seen: set[int] | None = None) -> Any:
+    """Convert non-JSON Python values cleanly into finite UTF-8 JSON values."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value.encode('utf-8', 'replace').decode('utf-8')
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            return None
+        seen.add(obj_id)
+        try:
+            return [sanitize_json(item, seen) for item in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            return None
+        seen.add(obj_id)
+        try:
+            return {
+                (
+                    k.encode('utf-8', 'replace').decode('utf-8')
+                    if isinstance(k, str)
+                    else str(k)
+                ): sanitize_json(v, seen)
+                for k, v in value.items()
+            }
+        finally:
+            seen.discard(obj_id)
+    return None
+
+
+def _encode_request(
+    op: str,
+    payload: dict[str, Any] | None,
+    *,
+    sanitize: bool,
+    strict: bool,
+) -> str:
+    """Encode JSON-lines request OUTSIDE `_lock`."""
+    body = (
+        sanitize_json(payload)
+        if sanitize and payload is not None
+        else (payload or {})
+    )
+    frame = {'id': next(_REQ_COUNTER), 'op': op, 'payload': body}
+    try:
+        line = _JSON_DUMPS(frame, ensure_ascii=False, allow_nan=False)
+        line.encode('utf-8')
+        return line
+    except (TypeError, ValueError, UnicodeEncodeError):
+        if strict:
+            raise
+        return _JSON_DUMPS(
+            sanitize_json(frame), ensure_ascii=False, allow_nan=False
+        )
+
+
+def call(
+    op: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    sanitize: bool = False,
+    strict: bool = True,
+) -> Any:
+    """Execute one pure-Rust `tofu-search-cli jsonl` operation."""
+    if not _explicit_bin:
+        loaded = sys.modules.get('tofu_search._rust_bridge')
+        if loaded is not None:
+            if _daemon_proc is not None:
+                with _lock:
+                    _close_daemon_locked()
+            return loaded.call(op, payload, sanitize=sanitize, strict=strict)
+
+    line = _encode_request(op, payload, sanitize=sanitize, strict=strict)
+    wire = line + '\n'
+    raw = ''
+    with _lock:
+        for attempt in range(2):
+            proc = _ensure_daemon_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                raw = proc.stdout.readline()
+            except (BrokenPipeError, OSError):
+                _close_daemon_locked()
+                if attempt == 0:
+                    continue
+                raise
+            if not raw:
+                _close_daemon_locked()
+                if attempt == 0:
+                    continue
+                raise RuntimeError(
+                    f'tofu-search-cli exited while executing op={op}'
+                )
+            break
+    if not raw:
+        raise RuntimeError(f'tofu-search-cli failed for op={op}')
+    resp = _JSON_LOADS(raw)
+    if not resp.get('ok'):
+        error_type = resp.get('error_type') or 'ValueError'
+        message = str(resp.get('error') or f'Rust op {op} failed')
+        if error_type == 'TypeError':
+            raise TypeError(message)
+        if error_type == 'KeyError':
+            raise KeyError(message)
+        if error_type == 'RuntimeError':
+            raise RuntimeError(message)
+        raise ValueError(message)
+    return resp.get('result')

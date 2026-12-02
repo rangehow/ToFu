@@ -28,9 +28,9 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from tofu_search import __version__
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.fetch.core import fetch_page_content, get_fetch_cache_stats
-from tofu_search.fetch.diagnostics import fetch_failure_observation
 from tofu_search.log import get_logger
 from tofu_search.mcp_server._bridge import bridge_snapshot, run_blocking
 from tofu_search.search.format import format_search_for_tool_response
@@ -57,12 +57,14 @@ _READ_ONLY_OPEN_WORLD = {
 
 def _fetch_failure_note(url: str, diagnostics: dict) -> str:
     """Project stable fetch categories, never private exception/header details."""
-    observation = fetch_failure_observation(diagnostics)
-    note = observation['message']
-    if observation.get('reason'):
-        note = f"{note} (reason: {observation['reason']})"
-    return (f'Could not read {url}. {note} This says nothing about whether the '
-            'information exists; try web_search, or another URL.')
+    cause = diagnostics.get('reason') if diagnostics is not None else None
+    payload: dict[str, object] = {
+        'action': 'format_mcp_fetch_failure_note',
+        'url': url,
+    }
+    if isinstance(cause, str):
+        payload['reason'] = cause
+    return _rb.call('engine_ops', payload)
 
 
 SERVER_INSTRUCTIONS = """\
@@ -78,57 +80,11 @@ identifier. Reach for `fetch_page` to read one specific URL in depth, and for
 
 
 def _vertical_description() -> str:
-    """Build the search_vertical description from the live domain registry.
-
-    ★ Generated, never hand-written. The registry is the only place that knows
-    which domains exist and which of their handlers can actually run right now
-    (some need a credential). A hand-maintained description in this file would
-    have gone stale the moment a vertical was added -- and one was added while
-    this server was being written. Generating it also lets the description tell
-    the model the truth about UNAVAILABLE sub-handlers, so it does not spend a
-    call on a domain that is guaranteed to come back empty.
-    """
-    lines = [
-        'Look up a structured identifier in its authoritative source, '
-        'bypassing web search. Supported domains:',
-        '',
-    ]
-    for meta in describe_domains():
-        domain = meta.get('domain', '')
-        purpose = (meta.get('purpose') or '').rstrip('.')
-        when = meta.get('when_to_use') or ''
-        examples = ', '.join(meta.get('examples') or [])
-
-        line = f'- `{domain}` — {purpose}. {when}'
-        if examples:
-            line += f' Examples: {examples}.'
-
-        unavailable = meta.get('unavailable_types') or []
-        if unavailable:
-            # Each entry is {'type': ..., 'credential_env': ...} -- the env var
-            # is per-handler, not per-domain, so a domain can have one handler
-            # gated on a key while its siblings work fine.
-            parts = []
-            for item in unavailable:
-                name = item.get('type', '?')
-                env = item.get('credential_env') or meta.get('credential_env') or ''
-                parts.append(f'{name} (needs {env})' if env else name)
-            line += (f' NOTE: currently UNAVAILABLE here: {", ".join(parts)} '
-                     '— do not expect results from those sub-lookups.')
-        lines.append(line)
-
-    lines += [
-        '',
-        'You usually do NOT need this tool: `web_search` auto-detects these '
-        'identifiers and folds the same authoritative data into its results. '
-        'Use `search_vertical` only when you want the specialist record ALONE, '
-        'without web results, or when you want to force a specific domain.',
-        '',
-        'With `domain` set you may also pass a free-text topic rather than an '
-        'identifier (e.g. domain="academic", query="state space models") to get '
-        'a domain-scoped lookup.',
-    ]
-    return '\n'.join(lines)
+    """Build the search_vertical description from the live domain registry via Rust."""
+    return _rb.call('engine_ops', {
+        'action': 'format_mcp_vertical_description',
+        'domains': describe_domains(),
+    }, sanitize=True, strict=False)
 
 
 def build_server() -> MCPServer:

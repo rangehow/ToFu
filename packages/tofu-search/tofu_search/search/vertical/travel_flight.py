@@ -1,26 +1,13 @@
-"""Flight vertical — provider chain: RollingGo (道旅) keyed, FlyAI (飞猪) anonymous.
+"""Flight vertical — RollingGo (keyed) & FlyAI (anonymous), Rust-backed."""
 
-RollingGo path (``ROLLINGGO_API_KEY`` configured): two-hop lookup —
-``searchAirports`` resolves free-text city names to IATA codes, then
-``searchFlights`` returns the priced itinerary list. Its anonymous era ended
-2026-08-04 (the endpoint now answers 401 to keyless calls), so it is only
-attempted when a key is configured.
-
-FlyAI path (travel_flyai.py): zero-config fallback — and the only path when no
-key is configured — via the bundled trial credential of the public flyai-cli.
-
-Both share one wall-clock budget so a slow upstream cannot blow the caller's
-search deadline.
-"""
-
-import re
+from dataclasses import asdict
 from datetime import date
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.search.vertical.base import logger
 
-# Leaf imports, not via the package: see base.py.
 _mcp = import_module('tofu_search.search.vertical._mcp')
 travel_flyai = import_module('tofu_search.search.vertical.travel_flyai')
 travel_slots = import_module('tofu_search.search.vertical.travel_slots')
@@ -40,28 +27,14 @@ META = {
     'credential_env': 'ROLLINGGO_API_KEY',
 }
 
-_CABIN_LABEL = {'ECONOMY': '经济舱', 'PREMIUM_ECONOMY': '超级经济舱',
-                'BUSINESS': '商务舱', 'FIRST': '头等舱'}
-
 
 def _today():
-    """The current local date, isolated so tests can pin the calendar.
-
-    travel_slots is deliberately clock-free (``today`` is injected); the
-    handler is the caller that reads the clock. Keeping that read behind a
-    one-line function is what stops handler-level tests rotting as the
-    calendar moves past their literal query dates.
-    """
+    """The current local date, isolated so tests can pin the calendar."""
     return date.today()
 
 
 def is_available(cfg=None):
-    """True while at least one provider can serve a flight request.
-
-    RollingGo only serves callers holding ``ROLLINGGO_API_KEY``; FlyAI ships a
-    bundled trial credential and is the keyless path, so the type is available
-    in a zero-config deployment unless FlyAI's credential has been rejected.
-    """
+    """True while at least one provider can serve a flight request."""
     cfg = cfg or get_config()
     if bool(cfg.rollinggo_api_key):
         return True
@@ -90,89 +63,34 @@ def _call(tool, arguments, *, cfg, timeout):
 
 
 def _normalize_place(text):
-    """Lowercase and strip separators so 'Hong Kong' matches 'hongkong'."""
-    return re.sub(r'[\s\-_.,/()]+', '', (text or '').lower())
+    return _rb.call('travel', {'action': 'normalize_place', 'text': text or ''})
 
 
 def _candidate_matches(cand, place):
-    """True when an ``airPortInformationList`` entry really is ``place``.
-
-    ``searchAirports`` is a FUZZY supplier-side search: asking for 上海 can come
-    back with a list whose first entry is a different city's transport node. The
-    provider documents this explicitly and tells clients to re-filter on
-    cityCode / airportCode / countryCode. Skipping that check does not merely
-    mislabel the result — an unnoticed wrong endpoint still returns bookable
-    priced itineraries, i.e. a real quote for a route the user never asked for.
-    """
-    want = _normalize_place(place)
-    if not want:
-        return False
-    # An explicit 3-letter IATA code in the query matches either code exactly.
-    if len(want) == 3:
-        for key in ('cityCode', 'airportCode'):
-            if _normalize_place(cand.get(key)) == want:
-                return True
-    for key in ('cityName', 'airportName', 'cityCode', 'airportCode'):
-        got = _normalize_place(cand.get(key))
-        if not got:
-            continue
-        if got == want or want in got or got in want:
-            return True
-    return False
+    return bool(_rb.call('travel', {
+        'action': 'candidate_matches',
+        'cand': cand if isinstance(cand, dict) else {},
+        'place': place or '',
+    }, sanitize=True, strict=False))
 
 
 def _resolve_code(place, *, cfg, timeout):
-    """Map free text to (city_code, airport_code, display_name), or None.
-
-    Returns None rather than guessing when no candidate corroborates ``place``:
-    a wrong code produces a plausible-looking quote for the wrong route, which
-    neither the model nor the user can detect downstream.
-    """
+    """Map free text to (city_code, airport_code, display_name), or None."""
     data = _call('searchAirports', {'keyword': place}, cfg=cfg, timeout=timeout)
     if not isinstance(data, dict):
         return None
-    airports = [a for a in (data.get('airPortInformationList') or [])
-                if isinstance(a, dict)]
-    if not airports:
+    matched = _rb.call('travel', {
+        'action': 'resolve_airport_match',
+        'data': data,
+        'place': place,
+    }, sanitize=True, strict=False)
+    if not matched:
         return None
-
-    match = next((a for a in airports if _candidate_matches(a, place)), None)
-    if match is None:
-        logger.info('[Vertical] flight: %d airport candidate(s) for %r, none '
-                    'corroborating it (first was %r) — refusing to guess',
-                    len(airports), place,
-                    airports[0].get('cityName') or airports[0].get('airportName'))
-        return None
-    return (match.get('cityCode') or '', match.get('airportCode') or '',
-            match.get('cityName') or match.get('airportName') or place)
-
-
-def _format_segments(segments):
-    lines = []
-    for seg in segments or []:
-        if not isinstance(seg, dict):
-            continue
-        dep = (seg.get('depTime') or '').replace('T', ' ')
-        arr = (seg.get('arrTime') or '').replace('T', ' ')
-        dur = seg.get('duration')
-        piece = (f"  {seg.get('flightNumber', '')} "
-                 f"{seg.get('depAirport', '')} {dep} → "
-                 f"{seg.get('arrAirport', '')} {arr}")
-        if dur:
-            piece += f'  ({dur} min)'
-        if seg.get('stopCities'):
-            piece += f"  经停 {seg['stopCities']}"
-        lines.append(piece)
-    return lines
+    return (matched[0], matched[1], matched[2])
 
 
 def search(identifier, params):
-    """Look up flights for a natural-language query.
-
-    Provider chain: RollingGo first when ``ROLLINGGO_API_KEY`` is configured
-    (paid quota, richer arguments), FlyAI as the anonymous fallback — and the
-    only path when no key is configured.
-    """
+    """Look up flights for a natural-language query."""
     cfg = get_config()
     if not is_available(cfg):
         return None
@@ -183,8 +101,7 @@ def search(identifier, params):
         out = _search_rollinggo(slots, cfg)
         if out is not None:
             return out
-        logger.info('[Vertical] flight: RollingGo path failed, falling back '
-                    'to FlyAI')
+        logger.info('[Vertical] flight: RollingGo path failed, falling back to FlyAI')
     return travel_flyai.search_flights(slots, cfg=cfg)
 
 
@@ -198,8 +115,6 @@ def _search_rollinggo(slots, cfg):
             logger.info('[Vertical] flight: could not resolve route %r → %r',
                         slots.from_text, slots.to_text)
             return None
-        # Both endpoints resolving to one code means at least one lookup latched
-        # onto the wrong candidate; querying it would price a nonexistent route.
         if (origin[0] or origin[1]) == (dest[0] or dest[1]):
             logger.info('[Vertical] flight: %r and %r both resolved to %s — '
                         'ambiguous route, refusing to query',
@@ -215,8 +130,6 @@ def _search_rollinggo(slots, cfg):
         }
         if slots.trip_type == 'ROUND_TRIP' and slots.ret_date:
             args['retDate'] = slots.ret_date
-        # City codes cover every airport in a metro area; fall back to the
-        # airport code only when the provider gave no city code.
         if origin[0]:
             args['fromCity'] = origin[0]
         else:
@@ -229,60 +142,17 @@ def _search_rollinggo(slots, cfg):
         data = _call('searchFlights', args, cfg=cfg, timeout=timeout)
         if not isinstance(data, dict):
             return None
-        flights = data.get('flightInformationList') or []
-        if not flights:
+        formatted = _rb.call('travel', {
+            'action': 'format_rollinggo_flights',
+            'slots': asdict(slots),
+            'origin_name': origin[2],
+            'dest_name': dest[2],
+            'data': data,
+        }, sanitize=True, strict=False)
+        if formatted is None:
             logger.info('[Vertical] flight: no itineraries for %s→%s on %s',
                         origin[2], dest[2], slots.from_date)
-            return None
-
-        trip_label = '往返' if slots.trip_type == 'ROUND_TRIP' else '单程'
-        header = (f'## 航班 {origin[2]} → {dest[2]}  {slots.from_date}'
-                  f'{" ~ " + slots.ret_date if slots.ret_date else ""}')
-        parts = [header,
-                 f'**行程**: {trip_label}  |  **舱位**: '
-                 f'{_CABIN_LABEL.get(slots.cabin, slots.cabin)}  |  '
-                 f'**乘客**: {slots.adults} 成人'
-                 + (f' + {slots.children} 儿童' if slots.children else ''),
-                 f'**共 {len(flights)} 条结果**（价格与库存实时变动，下单前请复核）',
-                 '_仅支持查询，不可直接预订；需出票请自行前往航空公司或代理渠道。_']
-        for note in slots.notes:
-            parts.append(f'> {note}')
-
-        items = []
-        for fl in flights[:10]:
-            if not isinstance(fl, dict):
-                continue
-            price = fl.get('totalAdultPrice')
-            currency = fl.get('currency') or 'CNY'
-            carrier = fl.get('validatingCarrier') or ''
-            out_segs = fl.get('fromSegments') or []
-            first_seg = out_segs[0] if out_segs and isinstance(out_segs[0], dict) else {}
-            title = (f"{first_seg.get('flightNumber', carrier)} "
-                     f"{first_seg.get('depAirport', '')}→{first_seg.get('arrAirport', '')}")
-            price_txt = f'{price:,.0f} {currency}' if isinstance(price, (int, float)) else '—'
-            parts.append(f'\n### {title}  {price_txt}')
-            if carrier:
-                parts.append(f'**承运**: {carrier}')
-            parts.extend(_format_segments(out_segs))
-            ret_segs = fl.get('retSegments') or []
-            if ret_segs:
-                parts.append('**返程**:')
-                parts.extend(_format_segments(ret_segs))
-            items.append({
-                'title': title,
-                'snippet': f'{price_txt} · {first_seg.get("depTime", "")}',
-                'url': '',
-                'type': TYPE,
-                # The provider returns no booking link for flights (the endpoint
-                # is query-only). Say so explicitly so a renderer can style the
-                # row as non-clickable instead of emitting a dead link.
-                'bookable': False,
-            })
-
-        return {'domain': DOMAIN, 'type': TYPE,
-                'identifier': f'{origin[2]}→{dest[2]}@{slots.from_date}',
-                'content': '\n'.join(parts), 'items': items,
-                'source': 'RollingGo 机票'}
+        return formatted
     except Exception as e:
         logger.warning('[Vertical] RollingGo flight lookup failed for %r→%r: %s',
                        slots.from_text, slots.to_text, e)

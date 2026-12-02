@@ -24,6 +24,7 @@ from concurrent.futures import CancelledError, Future, as_completed
 from functools import partial
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import bind_call_config, get_config
 from tofu_search.fetch import fetch_page_content
@@ -296,14 +297,10 @@ def _deferred_wave_label(deferred_engines):
 
 
 def _build_engine_breakdown(all_results):
-    breakdown = {}
-    for row in all_results:
-        eng = row.get('source', 'Unknown')
-        breakdown.setdefault(eng, []).append({
-            'url': row['url'],
-            'title': row.get('title', '')[:100],
-        })
-    return breakdown
+    return _rb.call('engine_ops', {
+        'action': 'build_engine_breakdown',
+        'results': list(all_results),
+    }, sanitize=True, strict=False)
 
 
 def _log_pipeline_summary(query, step_timings, url_timings, *, raw_count,

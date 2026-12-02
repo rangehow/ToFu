@@ -42,8 +42,8 @@ The ``proxies_kwarg`` values are passed straight to ``requests``:
 import os
 import threading
 import time
-from urllib.parse import urlsplit
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
@@ -115,54 +115,27 @@ class ProxyModeManager:
     # ── plan ──────────────────────────────────────────────────────
 
     def attempt_plan(self, engine: str, config=None) -> list[tuple]:
-        """Return the ordered ``[(label, proxies_kwarg), ...]`` to try.
-
-        * No proxy configured → ``[(DIRECT, None)]`` — one attempt, identical
-          to the historical env-only behaviour.
-        * Proxy configured but dual-attempt disabled → the single primary
-          ``[(PROXY, kwarg)]`` (fallback URLs are deliberately ignored — the
-          operator asked for exactly one proxied attempt).
-        * Dual-attempt (default) → the proxy failover chain
-          ``[PROXY, proxy#1, …]`` followed by ``DIRECT``, with the
-          sticky-preferred path (any label) moved to the front.
-
-        Labels: the primary proxy keeps the historical ``PROXY`` label;
-        fallback URLs are ``proxy#1``, ``proxy#2`` … by chain position —
-        stable across calls (so learning sticks) and credential-free (a
-        resolved URL may carry userinfo and is never logged).
-        """
+        """Return the ordered ``[(label, proxies_kwarg), ...]`` to try via Rust."""
         urls = detect_proxy_urls(config)
         dual = getattr(config, 'proxy_dual_attempt', True) if config is not None else True
-
-        if not urls:
-            return [(DIRECT, None)]
-
         explicit_primary = bool(
             getattr(config, 'proxy_url', '') if config is not None else '')
-        attempts = []
-        for i, url in enumerate(urls):
-            label = PROXY if i == 0 else f'{PROXY}#{i}'
-            # Explicit URL → forced proxies dict; an env-derived primary →
-            # None so ``requests`` applies the ambient env proxy itself.
-            kwarg = ({'http': url, 'https': url}
-                     if (explicit_primary or i > 0) else None)
-            attempts.append((label, kwarg))
-
-        if not dual:
-            return attempts[:1]
-
-        attempts.append((DIRECT, dict(_DIRECT_PROXIES)))
-        preferred = self._preferred(engine)
-        if preferred:
-            for j, (mode, _) in enumerate(attempts):
-                if mode == preferred:
-                    attempts.insert(0, attempts.pop(j))
-                    break
-        return attempts
+        preferred = self._preferred(engine) if urls and dual else None
+        rows = _rb.call('engine_ops', {
+            'action': 'build_proxy_attempt_plan',
+            'urls': urls,
+            'explicit_primary': explicit_primary,
+            'dual': bool(dual),
+            'preferred': preferred,
+        })
+        return [(mode, kwarg) for mode, kwarg in rows]
 
     def fetch_attempt_plan(self, url, config=None):
         """One host identity/order shared by HTTP and anonymous browser reads."""
-        host_key = 'fetch:' + (urlsplit(url).hostname or '')[:60]
+        host_key = _rb.call('engine_ops', {
+            'action': 'fetch_host_key',
+            'url': str(url or ''),
+        })
         return host_key, self.attempt_plan(host_key, config)
 
     # ── learning ──────────────────────────────────────────────────

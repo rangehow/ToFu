@@ -28,6 +28,8 @@ class SearchConfig:
     requests_transport: Optional[Callable] = None
     httpx_client_factory: Optional[Callable] = None
     browser_proxy_resolver: Optional[Callable] = None
+    # Optional explicit path to the compiled pure-Rust `tofu-search-cli` binary.
+    cli_bin: str = ''
 
     # ── Request context ──
     # The caller's UI language (frontend/src/i18n/languages.json code). Engines

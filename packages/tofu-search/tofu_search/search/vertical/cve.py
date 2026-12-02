@@ -1,11 +1,13 @@
-"""CVE vertical — NVD (NIST) lookup."""
+"""CVE vertical — NVD (NIST) lookup (Rust JSON parser & markdown formatter)."""
 
+import json
 import re
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.search.vertical.base import _FETCH_FAILED, logger
 
-base = import_module('tofu_search.search.vertical.base')  # leaf, not via package: base.py
+base = import_module('tofu_search.search.vertical.base')
 
 TYPE = 'cve'
 DOMAIN = 'security'
@@ -24,42 +26,19 @@ def search(identifier, params):
     try:
         data = base._fetch_json(
             'https://services.nvd.nist.gov/rest/json/cves/2.0',
-            params={'cveId': identifier}, label='CVE',
+            params={'cveId': identifier},
+            label='CVE',
         )
         if data is _FETCH_FAILED:
             return None
-        vulns = data.get('vulnerabilities', [])
-        if not vulns:
-            return None
-
-        cve = vulns[0].get('cve', {})
-        desc_list = cve.get('descriptions', [])
-        desc = next((d['value'] for d in desc_list if d.get('lang') == 'en'), '')
-
-        cvss_score, severity = '', ''
-        for vk in ('cvssMetricV31', 'cvssMetricV30', 'cvssMetricV2'):
-            metrics_list = cve.get('metrics', {}).get(vk, [])
-            if metrics_list:
-                cd = metrics_list[0].get('cvssData', {})
-                cvss_score = str(cd.get('baseScore', ''))
-                severity = cd.get('baseSeverity', '')
-                break
-
-        refs = [r['url'] for r in cve.get('references', [])[:5]]
-        published = cve.get('published', '')[:10]
-        modified = cve.get('lastModified', '')[:10]
-
-        parts = [f'## {identifier}']
-        if severity and cvss_score:
-            parts.append(f'**CVSS Score**: {cvss_score} ({severity})')
-        if published:
-            parts.append(f'**Published**: {published}  |  **Modified**: {modified}')
-        parts.append(f'\n**Description**: {desc}')
-        if refs:
-            parts.append('\n**References**:\n' + '\n'.join(f'- {u}' for u in refs))
-
-        return {'domain': DOMAIN, 'type': TYPE, 'identifier': identifier,
-                'content': '\n'.join(parts), 'source': 'NVD (NIST)'}
+        return _rb.call(
+            'parse-vertical',
+            {
+                'kind': 'cve',
+                'identifier': str(identifier),
+                'body': json.dumps(data, ensure_ascii=False),
+            },
+        )
     except Exception as e:
         logger.warning('[Vertical] CVE lookup failed for %s: %s', identifier, e)
         return None

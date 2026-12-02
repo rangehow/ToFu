@@ -18,6 +18,7 @@ import time
 from urllib.parse import quote
 
 from tofu_search._provider_scope import auth_source_scope, browser_scope
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.log import get_logger
 from tofu_search.providers import (
@@ -92,15 +93,11 @@ _EXTRACTOR_JS = _CARD_EXTRACT_JS
 
 
 def _probed_extractor(list_extractor_js: str) -> str:
-    """Wrap a LIST-form extractor with the drift probe (dict result)."""
-    return (
-        '(() => { const items = ' + list_extractor_js + ';'
-        ' const anchors = document.querySelectorAll('
-        '  \'a[href*="/explore/"], a[href*="/search_result/"]\').length;'
-        ' return {items: (Array.isArray(items) ? items : []),'
-        '  probe: {anchors: anchors, title: document.title || \'\','
-        '          url: location.href}}; })()'
-    )
+    """Wrap a LIST-form extractor with the drift probe via pure Rust."""
+    return _rb.call('engine_ops', {
+        'action': 'xhs_probed_extractor',
+        'js': list_extractor_js,
+    })
 
 
 def _split_extraction(raw):
@@ -369,22 +366,11 @@ def _finish_search(items, probe, *, url, query, max_results, via, started,
         logger.info('[Search] XHS: 0 results in %.1fs query=%r', time.time() - started, query[:60])
         return []
 
-    results = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        u = (it.get('url') or '').strip()
-        title = clean_text(it.get('title') or '')
-        if not u or not title or not u.startswith('http'):
-            continue
-        results.append({
-            'title': title[:200],
-            'snippet': clean_text(it.get('snippet') or '')[:300],
-            'url': u,
-            'source': 'Xiaohongshu',
-        })
-        if len(results) >= max_results:
-            break
+    results = _rb.call('engine_ops', {
+        'action': 'xhs_normalize_items',
+        'items': list(items),
+        'max_results': int(max_results),
+    }, sanitize=True, strict=False)
 
     if legacy_guard is not None:
         legacy_guard.report_outcome(

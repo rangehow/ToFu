@@ -24,8 +24,13 @@ pub use crate::fusion::{
     FusePipelineOutput, SearchCandidate, SimilarSnippet,
 };
 pub use crate::html;
+pub use crate::http_fetch::{
+    self, EndpointOverrides, FetchOptions, FetchPageResult, RuntimeConfig, SearchRequest,
+    SearchResponse, SearchRuntime,
+};
 pub use crate::json_lite::{self, JsonValue};
 pub use crate::lexical;
+pub use crate::mcp_server;
 pub use crate::passages;
 pub use crate::providers_api;
 pub use crate::quality::{
@@ -39,7 +44,22 @@ pub use crate::query_plan::{
     matches_site_constraints, plan_domain_subtypes, plan_query, site_scopes, QueryPlan, SiteScope,
     VerticalIntent, VerticalPlan, MAX_QUERY_CHARS,
 };
+pub use crate::readability::{
+    self, decode_html_bytes, extract_html_publish_date, extract_metadata,
+    extract_readability_markdown, extract_readable_document, fragment_identifier, needs_rendering,
+    parse_bing_html, parse_brave_html, parse_ddg_html, restore_completed_streams,
+    select_fragment_from_html, try_extract_code_blob, try_extract_github_blob, ContentQuality,
+    PageMetadata, ReadableDocument,
+};
 pub use crate::rerank;
+pub use crate::safety::{
+    self, blocked_url, blocklist_entry_error, check_host_safe_async, check_host_safe_sync,
+    fetch_skip_entry, host_is_allowlisted, ip_is_blocked, ip_str_is_blocked, is_binary_media_url,
+    is_bot_extracted_text, is_bot_protection_html, is_known_spa_domain, is_teredo_address,
+    is_teredo_str, is_text_asset_ct, looks_like_login_wall, looks_like_text_asset,
+    normalize_code_hosting_url, same_blocklist_entry, url_is_blocked, valid_blocklist_entry,
+    DomainCircuitBreaker, FetchRefusal, SafetyPolicy,
+};
 pub use crate::structured;
 pub use crate::urlkey;
 pub use crate::vertical_parsers::{
@@ -519,20 +539,52 @@ fn intent_to_json(v: &VerticalIntent) -> JsonValue {
     ])
 }
 
-/// Dispatch one pure-Rust search-pipeline JSON operation (`query-plan`, `quality`,
-/// `fuse-rank`, `format-results`, `parse-vertical`, `parse-provider`,
-/// `extract-html`, `citations`).
+/// Dispatch one pure-Rust search-pipeline JSON operation (`query-plan`/`plan`,
+/// `quality`, `fuse-rank`/`fuse`, `format-results`/`format`, `parse-vertical`,
+/// `parse-provider`, `extract-html`/`extract`, `citations`, `safety`, `lexical`,
+/// `authority`, `dedup`, `rerank`).
 pub fn dispatch_op(op: &str, payload: &JsonValue) -> Result<JsonValue, String> {
     match op {
-        "query-plan" => dispatch_query_plan(payload),
+        "query-plan" | "plan" => dispatch_query_plan(payload),
         "quality" => dispatch_quality(payload),
-        "fuse-rank" => dispatch_fuse_rank(payload),
-        "format-results" => dispatch_format_results(payload),
+        "fuse-rank" | "fuse" => dispatch_fuse_rank(payload),
+        "format-results" | "format" => dispatch_format_results(payload),
         "parse-vertical" => dispatch_parse_vertical(payload),
         "parse-provider" => dispatch_parse_provider(payload),
-        "extract-html" => dispatch_extract_html(payload),
+        "extract-html" | "extract" => dispatch_extract_html(payload),
         "citations" => dispatch_citations(payload),
+        "safety" => dispatch_safety(payload),
+        "lexical" => dispatch_lexical(payload),
+        "authority" => dispatch_authority(payload),
+        "dedup" => dispatch_dedup(payload),
+        "rerank" => dispatch_rerank(payload),
+        "travel" => dispatch_travel(payload),
+        "readers" => dispatch_readers(payload),
+        "engine-ops" | "engine_ops" => dispatch_engine_ops(payload),
+        "host-search" | "host_search" => dispatch_host_search(payload),
         other => Err(format!("unknown operation: {other}")),
+    }
+}
+
+/// Returns true if `op` requires the async HTTP runtime (`search`, `fetch`, `vertical`, `verify`).
+pub fn is_async_op(op: &str) -> bool {
+    matches!(op, "search" | "fetch" | "vertical" | "verify")
+}
+
+/// Dispatch an async HTTP search/fetch/vertical/citation-verification operation.
+pub async fn dispatch_async_op(
+    op: &str,
+    payload: &JsonValue,
+    default_runtime: &SearchRuntime,
+) -> Result<JsonValue, String> {
+    let custom_rt = build_runtime_override(payload)?;
+    let rt = custom_rt.as_ref().unwrap_or(default_runtime);
+    match op {
+        "fetch" => dispatch_async_fetch(payload, rt).await,
+        "search" => dispatch_async_search(payload, rt).await,
+        "vertical" => dispatch_async_vertical(payload, rt).await,
+        "verify" => dispatch_async_verify(payload, rt).await,
+        other => dispatch_op(other, payload),
     }
 }
 
@@ -610,6 +662,23 @@ fn dispatch_query_plan(payload: &JsonValue) -> Result<JsonValue, String> {
             Ok(JsonValue::Object(vec![
                 ("query".into(), j_str(q)),
                 ("mode".into(), j_str(mode)),
+            ]))
+        }
+        "arxiv_sanitize_terms" => {
+            let terms = json_str_list(payload.get("terms"));
+            Ok(j_str_vec(&arxiv_sanitize_terms(&terms)))
+        }
+        "bing_market" => {
+            let query = payload.get_str("query").unwrap_or("");
+            let language = payload.get_str("language").unwrap_or("");
+            let (mkt, setlang) = bing_market_for_query(query, language);
+            Ok(JsonValue::Object(vec![
+                ("mkt".into(), j_str(mkt)),
+                ("setlang".into(), j_str(setlang)),
+                (
+                    "accept_language".into(),
+                    j_str(bing_accept_language(mkt, setlang)),
+                ),
             ]))
         }
         "domain_subtypes" => {
@@ -724,8 +793,17 @@ fn dispatch_quality(payload: &JsonValue) -> Result<JsonValue, String> {
         }
         "matches_site_constraints" => {
             let url = payload.get_str("url").unwrap_or("");
-            let query = payload.get_str("query").unwrap_or("");
-            let scopes = site_scopes(query);
+            let scopes = if let Some(arr) = payload.get_array("scopes") {
+                arr.iter()
+                    .map(|s| SiteScope {
+                        excluded: s.get_bool("excluded").unwrap_or(false),
+                        scope: s.get_str("scope").unwrap_or("").to_string(),
+                    })
+                    .collect()
+            } else {
+                let query = payload.get_str("query").unwrap_or("");
+                site_scopes(query)
+            };
             Ok(j_bool(matches_site_constraints(url, &scopes)))
         }
         "query_identifiers" => {
@@ -761,6 +839,40 @@ fn dispatch_quality(payload: &JsonValue) -> Result<JsonValue, String> {
                     })
                     .collect(),
             ))
+        }
+        "score_deepen_candidate" => {
+            let q_terms: HashSet<String> = json_str_list(payload.get("query_terms"))
+                .into_iter()
+                .collect();
+            let anchor = payload.get_str("anchor").unwrap_or("");
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_f64(score_deepen_candidate(&q_terms, anchor, url)))
+        }
+        "should_fetch_result" => {
+            let q_terms: HashSet<String> = json_str_list(payload.get("query_terms"))
+                .into_iter()
+                .collect();
+            let title = payload.get_str("title").unwrap_or("");
+            let snippet = payload.get_str("snippet").unwrap_or("");
+            Ok(j_bool(should_fetch_result(title, snippet, &q_terms)))
+        }
+        "is_established_evidence" => {
+            let status = payload.get_str("status").unwrap_or("");
+            let query = payload.get_str("query").unwrap_or("");
+            let full_content = payload.get_str("full_content").unwrap_or_else(|| {
+                if payload.get_bool("has_full_content").unwrap_or(false) {
+                    " "
+                } else {
+                    ""
+                }
+            });
+            let cross_language = payload.get_bool("cross_language").unwrap_or(false);
+            Ok(j_bool(is_established_evidence(
+                status,
+                query,
+                full_content,
+                cross_language,
+            )))
         }
         other => Err(format!("unknown quality action: {other}")),
     }
@@ -1238,6 +1350,27 @@ fn dispatch_parse_provider(payload: &JsonValue) -> Result<JsonValue, String> {
             let url = payload.get_str("url").unwrap_or("");
             Ok(unwrap_ddg_url(url).map_or(JsonValue::Null, JsonValue::Str))
         }
+        "bing_html" => {
+            let source = payload.get_str("source").unwrap_or("Bing");
+            let rows = parse_bing_html(body, max_results, source);
+            Ok(JsonValue::Array(
+                rows.iter().map(engine_row_to_json).collect(),
+            ))
+        }
+        "ddg_html" => {
+            let source = payload.get_str("source").unwrap_or("DuckDuckGo");
+            let cap = payload.get_i64("max_results").map(|n| n.max(0) as usize);
+            let rows = parse_ddg_html(body, cap, source);
+            Ok(JsonValue::Array(
+                rows.iter().map(engine_row_to_json).collect(),
+            ))
+        }
+        "brave_html" => {
+            let rows = parse_brave_html(body, max_results);
+            Ok(JsonValue::Array(
+                rows.iter().map(engine_row_to_json).collect(),
+            ))
+        }
         other => Err(format!("unknown provider: {other}")),
     }
 }
@@ -1277,6 +1410,114 @@ fn dispatch_extract_html(payload: &JsonValue) -> Result<JsonValue, String> {
                 ("rendering".into(), rendering),
             ]))
         }
+        "extract_readable" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            let url = payload.get_str("url").unwrap_or("");
+            let max_chars = payload.get_i64("max_chars");
+            let want_rendering = payload.get_bool("want_rendering").unwrap_or(true);
+            let doc = extract_readable_document(html_text, url, max_chars, want_rendering);
+            let rendering = doc.rendering.map_or(JsonValue::Null, |sig| {
+                JsonValue::Object(vec![
+                    ("application_root".into(), j_bool(sig.application_root)),
+                    ("primary_region".into(), j_bool(sig.primary_region)),
+                    ("readable_primary".into(), j_bool(sig.readable_primary)),
+                    (
+                        "requires_javascript".into(),
+                        j_bool(sig.requires_javascript),
+                    ),
+                ])
+            });
+            Ok(JsonValue::Object(vec![
+                (
+                    "text".into(),
+                    doc.text.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+                (
+                    "metadata".into(),
+                    JsonValue::Object(vec![
+                        ("title".into(), j_str(doc.metadata.title)),
+                        ("description".into(), j_str(doc.metadata.description)),
+                        ("canonical_url".into(), j_str(doc.metadata.canonical_url)),
+                        ("author".into(), j_str(doc.metadata.author)),
+                        ("publish_date".into(), j_str(doc.metadata.publish_date)),
+                    ]),
+                ),
+                (
+                    "quality".into(),
+                    JsonValue::Object(vec![
+                        ("char_count".into(), j_usize(doc.quality.char_count)),
+                        ("word_count".into(), j_usize(doc.quality.word_count)),
+                        ("link_density".into(), j_f64(doc.quality.link_density)),
+                        (
+                            "text_to_html_ratio".into(),
+                            j_f64(doc.quality.text_to_html_ratio),
+                        ),
+                        ("score".into(), j_f64(doc.quality.score)),
+                        (
+                            "is_bot_challenge".into(),
+                            j_bool(doc.quality.is_bot_challenge),
+                        ),
+                        ("is_login_wall".into(), j_bool(doc.quality.is_login_wall)),
+                        (
+                            "needs_js_rendering".into(),
+                            j_bool(doc.quality.needs_js_rendering),
+                        ),
+                    ]),
+                ),
+                ("rendering".into(), rendering),
+                (
+                    "fragment_matched".into(),
+                    doc.fragment_matched.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+            ]))
+        }
+        "extract_publish_date" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            Ok(j_str(extract_html_publish_date(html_text)))
+        }
+        "extract_code_blob" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(try_extract_code_blob(html_text, url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "extract_github_blob" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            Ok(try_extract_github_blob(html_text).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "restore_streams" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            Ok(j_str(restore_completed_streams(html_text)))
+        }
+        "fragment_identifier" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(fragment_identifier(url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "select_fragment" => {
+            let html_text = payload.get_str("html").unwrap_or("");
+            let id = payload.get_str("identifier").unwrap_or("");
+            let (scoped, doc_text) = select_fragment_from_html(html_text, id);
+            Ok(JsonValue::Object(vec![
+                (
+                    "html".into(),
+                    scoped.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+                ("document_text".into(), j_str(doc_text)),
+            ]))
+        }
+        "needs_rendering" => {
+            let html_len = payload.get_i64("html_length").unwrap_or(0).max(0) as usize;
+            let text = payload.get_str("extracted_text").unwrap_or("");
+            let sig = payload.get("signals").and_then(|s| {
+                s.as_object()?;
+                Some(html::extract::Rendering {
+                    application_root: s.get_bool("application_root").unwrap_or(false),
+                    primary_region: s.get_bool("primary_region").unwrap_or(false),
+                    readable_primary: s.get_bool("readable_primary").unwrap_or(false),
+                    requires_javascript: s.get_bool("requires_javascript").unwrap_or(false),
+                })
+            });
+            Ok(j_bool(needs_rendering(html_len, text, sig)))
+        }
         "html_fragment_to_text" => {
             let html_text = payload.get_str("html").unwrap_or("");
             Ok(j_str(structured::html_fragment_to_text(html_text)))
@@ -1296,6 +1537,13 @@ fn dispatch_extract_html(payload: &JsonValue) -> Result<JsonValue, String> {
                 include_lead,
                 fallback_edges,
             )))
+        }
+        "decode_bytes" => {
+            let b64 = payload.get_str("raw_b64").unwrap_or("");
+            let raw = readability::decode_base64_std(b64)?;
+            let hint = payload.get_str("hint").filter(|s| !s.is_empty());
+            let (text, _enc) = decode_html_bytes(&raw, hint);
+            Ok(j_str(text))
         }
         other => Err(format!("unknown extract-html action: {other}")),
     }
@@ -1337,6 +1585,16 @@ fn dispatch_citations(payload: &JsonValue) -> Result<JsonValue, String> {
             let a = payload.get_str("a").unwrap_or("");
             let b = payload.get_str("b").unwrap_or("");
             Ok(j_f64(title_similarity(a, b)))
+        }
+        "normalize_title" => {
+            let t = payload.get_str("title").unwrap_or("");
+            Ok(j_str(normalize_title(t)))
+        }
+        "author_surnames" => {
+            let authors = json_str_list(payload.get("authors"));
+            let mut names: Vec<String> = author_surnames(&authors).into_iter().collect();
+            names.sort();
+            Ok(j_str_vec(&names))
         }
         "verify_doi" => {
             let cit = citation_from_json(payload.get("citation").unwrap_or(payload));
@@ -1400,6 +1658,1212 @@ fn dispatch_citations(payload: &JsonValue) -> Result<JsonValue, String> {
         }
         other => Err(format!("unknown citations action: {other}")),
     }
+}
+
+fn dispatch_safety(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("blocked_url");
+    match action {
+        "blocked_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let entries = json_str_list(payload.get("entries"));
+            Ok(blocked_url(url, &entries).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "url_is_blocked" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let entries = json_str_list(payload.get("entries"));
+            Ok(j_bool(url_is_blocked(url, &entries)))
+        }
+        "valid_blocklist_entry" => {
+            let entry = payload.get_str("entry").unwrap_or("");
+            Ok(j_bool(valid_blocklist_entry(entry)))
+        }
+        "blocklist_entry_error" => {
+            let entry = payload.get_str("entry").unwrap_or("");
+            Ok(blocklist_entry_error(entry).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "same_blocklist_entry" => {
+            let first = payload.get_str("first").unwrap_or("");
+            let second = payload.get_str("second").unwrap_or("");
+            Ok(j_bool(same_blocklist_entry(first, second)))
+        }
+        "ip_is_blocked" => {
+            let ip = payload.get_str("ip").unwrap_or("");
+            Ok(j_bool(ip_str_is_blocked(ip)))
+        }
+        "is_teredo" => {
+            let ip = payload.get_str("ip").unwrap_or("");
+            Ok(j_bool(is_teredo_str(ip)))
+        }
+        "host_is_allowlisted" => {
+            let host = payload.get_str("host").unwrap_or("");
+            let allow = json_str_list(payload.get("allow_private_hosts"));
+            Ok(j_bool(host_is_allowlisted(host, &allow)))
+        }
+        "check_host_safe" => {
+            let host = payload.get_str("host").unwrap_or("");
+            let allow = json_str_list(payload.get("allow_private_hosts"));
+            Ok(j_bool(check_host_safe_sync(host, &allow)))
+        }
+        "fetch_skip_entry" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let extra = json_str_list(payload.get("extra_skip"));
+            Ok(fetch_skip_entry(url, &extra).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "is_text_asset_ct" => {
+            let ct = payload.get_str("content_type").unwrap_or("");
+            Ok(j_bool(is_text_asset_ct(ct)))
+        }
+        "looks_like_text_asset" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_bool(looks_like_text_asset(url)))
+        }
+        "is_binary_media_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_bool(is_binary_media_url(url)))
+        }
+        "is_known_spa_domain" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_bool(is_known_spa_domain(url)))
+        }
+        "normalize_code_hosting_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_str(normalize_code_hosting_url(url)))
+        }
+        "is_bot_protection_html" => {
+            let html = payload.get_str("html").unwrap_or("");
+            Ok(j_bool(is_bot_protection_html(html)))
+        }
+        "is_bot_extracted_text" => {
+            let text = payload.get_str("text").unwrap_or("");
+            Ok(j_bool(is_bot_extracted_text(text)))
+        }
+        "looks_like_login_wall" => {
+            let text = payload.get_str("text").unwrap_or("");
+            Ok(j_bool(looks_like_login_wall(text)))
+        }
+        other => Err(format!("unknown safety action: {other}")),
+    }
+}
+
+fn dispatch_lexical(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("tokenize");
+    let text = payload.get_str("text").unwrap_or("");
+    match action {
+        "tokenize" => Ok(j_str_vec(&lexical::tokenize(text))),
+        "matching_text" => Ok(j_str(lexical::matching_text(text))),
+        "query_subject" => Ok(j_str(lexical::query_subject(text))),
+        "subject_terms" => {
+            let mut terms: Vec<String> = lexical::subject_terms(text).into_iter().collect();
+            terms.sort();
+            Ok(j_str_vec(&terms))
+        }
+        other => Err(format!("unknown lexical action: {other}")),
+    }
+}
+
+fn dispatch_authority(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("classify_authority");
+    match action {
+        "brand_tokens" => {
+            let text = payload.get_str("text").unwrap_or("");
+            let tokens: Vec<String> = authority::brand_tokens(text).into_iter().collect();
+            Ok(j_str_vec(&tokens))
+        }
+        "host_brand_labels" => {
+            let url = payload.get_str("url").unwrap_or("");
+            match authority::host_brand_labels(url) {
+                Some(set) => {
+                    let labels: Vec<String> = set.into_iter().collect();
+                    Ok(j_str_vec(&labels))
+                }
+                None => Ok(JsonValue::Null),
+            }
+        }
+        "classify_authority" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let query = payload.get_str("query").unwrap_or("");
+            match authority::classify_authority(url, query) {
+                Some(hint) => Ok(j_str(hint)),
+                None => Ok(JsonValue::Null),
+            }
+        }
+        "authority_label" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let query = payload.get_str("query").unwrap_or("");
+            Ok(j_str(authority_label(url, query)))
+        }
+        other => Err(format!("unknown authority action: {other}")),
+    }
+}
+
+fn dispatch_dedup(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("canonical_url_key");
+    match action {
+        "canonical_url_key" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_str(urlkey::canonical_url_key(url)))
+        }
+        "text_shingles" => {
+            let text = payload.get_str("text").unwrap_or("");
+            let mut s: Vec<String> = dedup::text_shingles(text).into_iter().collect();
+            s.sort();
+            Ok(j_str_vec(&s))
+        }
+        "full_text_shingles" => {
+            let text = payload.get_str("text").unwrap_or("");
+            let mut s: Vec<String> = dedup::full_text_shingles(text).into_iter().collect();
+            s.sort();
+            Ok(j_str_vec(&s))
+        }
+        "group_indices" => {
+            let texts = json_str_list(payload.get("texts"));
+            let threshold = payload.get_f64("threshold").unwrap_or(0.45);
+            let groups = dedup::group_indices(&texts, threshold);
+            Ok(JsonValue::Array(
+                groups
+                    .into_iter()
+                    .map(|g| JsonValue::Array(g.into_iter().map(j_usize).collect()))
+                    .collect(),
+            ))
+        }
+        "full_content_duplicates" => {
+            let texts = json_str_list(payload.get("texts"));
+            let threshold = payload.get_f64("threshold").unwrap_or(0.78);
+            let decisions = dedup::full_content_duplicates(&texts, threshold);
+            Ok(JsonValue::Array(
+                decisions
+                    .into_iter()
+                    .map(|d| d.map_or(JsonValue::Null, j_usize))
+                    .collect(),
+            ))
+        }
+        other => Err(format!("unknown dedup action: {other}")),
+    }
+}
+
+fn dispatch_rerank(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("bm25_scores");
+    match action {
+        "bm25_scores" => {
+            let query_terms = json_str_list(payload.get("query_terms"));
+            let doc_texts = json_str_list(payload.get("doc_texts"));
+            let scores = bm25::bm25_scores(&query_terms, &doc_texts);
+            Ok(JsonValue::Array(scores.into_iter().map(j_f64).collect()))
+        }
+        "build_doc_text" => {
+            let full = payload.get_str("full_content");
+            let title = payload.get_str("title");
+            let snippet = payload.get_str("snippet");
+            let query = payload.get_str("query").unwrap_or("");
+            Ok(j_str(rerank::build_doc_text(full, title, snippet, query)))
+        }
+        "build_scoring_texts" => {
+            let query = payload.get_str("query").unwrap_or("");
+            let rows: Vec<(Option<String>, Option<String>, Option<String>)> = payload
+                .get_array("rows")
+                .unwrap_or(&[])
+                .iter()
+                .map(|r| {
+                    let full = r
+                        .get_str("full_content")
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let title = r.get_str("title").map(String::from);
+                    let snippet = r.get_str("snippet").map(String::from);
+                    (full, title, snippet)
+                })
+                .collect();
+            Ok(j_str_vec(&rerank::build_scoring_texts(query, &rows)))
+        }
+        "domain_key" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(j_str(rerank::domain_key(url)))
+        }
+        "diversify_by_domain" => {
+            let query = payload.get_str("query").unwrap_or("");
+            let scores: Vec<f64> = payload
+                .get_array("scores")
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0))
+                .collect();
+            let urls = json_str_list(payload.get("urls"));
+            let top_k = payload.get_i64("top_k").unwrap_or(6);
+            let max_per_domain = payload.get_i64("max_per_domain").unwrap_or(2);
+            let idx = rerank::diversify_by_domain(query, &scores, &urls, top_k, max_per_domain);
+            Ok(JsonValue::Array(idx.into_iter().map(j_usize).collect()))
+        }
+        "diversify_by_entity" => {
+            let query = payload.get_str("query").unwrap_or("");
+            let scores: Vec<f64> = payload
+                .get_array("scores")
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0))
+                .collect();
+            let urls = json_str_list(payload.get("urls"));
+            let top_k = payload.get_i64("top_k").unwrap_or(6);
+            match rerank::diversify_by_entity(query, &scores, &urls, top_k) {
+                rerank::EntityOutcome::Deferred => Ok(JsonValue::Object(vec![
+                    ("status".into(), j_str("deferred")),
+                    ("indices".into(), JsonValue::Null),
+                ])),
+                rerank::EntityOutcome::NoDiversify => Ok(JsonValue::Object(vec![
+                    ("status".into(), j_str("no_diversify")),
+                    ("indices".into(), JsonValue::Null),
+                ])),
+                rerank::EntityOutcome::Ranks(ranks) => Ok(JsonValue::Object(vec![
+                    ("status".into(), j_str("ranks")),
+                    (
+                        "indices".into(),
+                        JsonValue::Array(ranks.into_iter().map(j_usize).collect()),
+                    ),
+                ])),
+            }
+        }
+        other => Err(format!("unknown rerank action: {other}")),
+    }
+}
+
+fn parse_today_or_now(payload: &JsonValue) -> chrono::NaiveDate {
+    if let Some(s) = payload.get_str("today").filter(|s| !s.is_empty()) {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            return d;
+        }
+    }
+    chrono::Utc::now().date_naive()
+}
+
+fn dispatch_travel(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("");
+    match action {
+        "looks_like_flight" => {
+            let q = payload.get_str("query").unwrap_or("");
+            Ok(j_bool(crate::travel::looks_like_flight(q)))
+        }
+        "looks_like_hotel" => {
+            let q = payload.get_str("query").unwrap_or("");
+            Ok(j_bool(crate::travel::looks_like_hotel(q)))
+        }
+        "parse_flight_query" => {
+            let q = payload.get_str("query").unwrap_or("");
+            let today = parse_today_or_now(payload);
+            Ok(match crate::travel::parse_flight_query(q, today) {
+                None => JsonValue::Null,
+                Some(s) => JsonValue::Object(vec![
+                    ("from_text".into(), j_str(s.from_text)),
+                    ("to_text".into(), j_str(s.to_text)),
+                    ("from_date".into(), j_str(s.from_date)),
+                    ("trip_type".into(), j_str(s.trip_type)),
+                    ("ret_date".into(), j_str(s.ret_date)),
+                    ("adults".into(), j_int(s.adults)),
+                    ("children".into(), j_int(s.children)),
+                    ("cabin".into(), j_str(s.cabin)),
+                    ("notes".into(), j_str_vec(&s.notes)),
+                ]),
+            })
+        }
+        "parse_hotel_query" => {
+            let q = payload.get_str("query").unwrap_or("");
+            let today = parse_today_or_now(payload);
+            Ok(match crate::travel::parse_hotel_query(q, today) {
+                None => JsonValue::Null,
+                Some(s) => JsonValue::Object(vec![
+                    ("place".into(), j_str(s.place)),
+                    ("check_in_date".into(), j_str(s.check_in_date)),
+                    ("place_type".into(), j_str(s.place_type)),
+                    ("stay_nights".into(), j_int(s.stay_nights)),
+                    (
+                        "star_ratings".into(),
+                        JsonValue::Array(s.star_ratings.into_iter().map(j_f64).collect()),
+                    ),
+                    ("origin_query".into(), j_str(s.origin_query)),
+                    ("notes".into(), j_str_vec(&s.notes)),
+                ]),
+            })
+        }
+        "sign_flyai_headers" => {
+            let body_text = payload.get_str("body_text").unwrap_or("");
+            let key = payload.get_str("key").unwrap_or("");
+            let secret = payload.get_str("secret").unwrap_or("");
+            let pathname = payload.get_str("pathname").unwrap_or("/");
+            let method = payload.get_str("method").unwrap_or("POST");
+            let ts = payload.get_str("ts").unwrap_or("");
+            let nonce = payload.get_str("nonce").unwrap_or("");
+            let hdrs = crate::travel::sign_flyai_headers(
+                body_text, key, secret, pathname, method, ts, nonce,
+            );
+            Ok(JsonValue::Object(
+                hdrs.into_iter().map(|(k, v)| (k, j_str(v))).collect(),
+            ))
+        }
+        "format_flyai_flights" => {
+            let empty = JsonValue::Object(Vec::new());
+            let slots = payload.get("slots").unwrap_or(&empty);
+            let data = payload.get("data").unwrap_or(&empty);
+            Ok(crate::travel::format_flyai_flights(slots, data).unwrap_or(JsonValue::Null))
+        }
+        "format_flyai_hotels" => {
+            let empty = JsonValue::Object(Vec::new());
+            let slots = payload.get("slots").unwrap_or(&empty);
+            let data = payload.get("data").unwrap_or(&empty);
+            Ok(crate::travel::format_flyai_hotels(slots, data).unwrap_or(JsonValue::Null))
+        }
+        "normalize_place" => {
+            let text = payload.get_str("text").unwrap_or("");
+            Ok(j_str(crate::travel::normalize_place(text)))
+        }
+        "candidate_matches" => {
+            let empty = JsonValue::Object(Vec::new());
+            let cand = payload.get("cand").unwrap_or(&empty);
+            let place = payload.get_str("place").unwrap_or("");
+            Ok(j_bool(crate::travel::candidate_matches(cand, place)))
+        }
+        "resolve_airport_match" => {
+            let empty = JsonValue::Object(Vec::new());
+            let data = payload.get("data").unwrap_or(&empty);
+            let place = payload.get_str("place").unwrap_or("");
+            Ok(match crate::travel::resolve_airport_match(data, place) {
+                None => JsonValue::Null,
+                Some((city, airport, display)) => {
+                    JsonValue::Array(vec![j_str(city), j_str(airport), j_str(display)])
+                }
+            })
+        }
+        "format_rollinggo_flights" => {
+            let empty = JsonValue::Object(Vec::new());
+            let slots = payload.get("slots").unwrap_or(&empty);
+            let origin = payload.get_str("origin_name").unwrap_or("");
+            let dest = payload.get_str("dest_name").unwrap_or("");
+            let data = payload.get("data").unwrap_or(&empty);
+            Ok(
+                crate::travel::format_rollinggo_flights(slots, origin, dest, data)
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "format_rollinggo_hotels" => {
+            let empty = JsonValue::Object(Vec::new());
+            let slots = payload.get("slots").unwrap_or(&empty);
+            let data = payload.get("data").unwrap_or(&empty);
+            Ok(crate::travel::format_rollinggo_hotels(slots, data).unwrap_or(JsonValue::Null))
+        }
+        "parse_sse_frames" => {
+            let text = payload.get_str("text").unwrap_or("");
+            Ok(crate::travel::parse_sse_frames(text).unwrap_or(JsonValue::Null))
+        }
+        "unwrap_mcp_tool_result" => {
+            let empty = JsonValue::Object(Vec::new());
+            let env = payload.get("envelope").unwrap_or(&empty);
+            Ok(crate::travel::unwrap_mcp_tool_result(env).unwrap_or(JsonValue::Null))
+        }
+        "mcp_headers" => {
+            let api_key = payload.get_str("api_key").unwrap_or("");
+            let session_id = payload.get_str("session_id").unwrap_or("");
+            let method = payload.get_str("method").unwrap_or("");
+            let name = payload.get_str("name").unwrap_or("");
+            let hdrs = crate::travel::mcp_headers(api_key, session_id, method, name);
+            Ok(JsonValue::Object(
+                hdrs.into_iter().map(|(k, v)| (k, j_str(v))).collect(),
+            ))
+        }
+        other => Err(format!("unknown travel action: {other}")),
+    }
+}
+
+fn dispatch_readers(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("");
+    match action {
+        "extract_tweet_id" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(crate::readers::extract_tweet_id(url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "js_number_to_string" => {
+            let val = payload.get_f64("val").unwrap_or(0.0);
+            let radix = payload.get_i64("radix").unwrap_or(36).clamp(2, 36) as u32;
+            Ok(j_str(crate::readers::js_number_to_string(val, radix)))
+        }
+        "syndication_token" => {
+            let tid = payload.get_str("tweet_id").unwrap_or("");
+            Ok(j_str(crate::readers::syndication_token(tid)))
+        }
+        "parse_tweet_result" => {
+            let empty = JsonValue::Object(Vec::new());
+            let data = payload.get("data").unwrap_or(&empty);
+            Ok(crate::readers::parse_tweet_result(data).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "parse_wikipedia_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(match crate::readers::parse_wikipedia_url(url) {
+                None => JsonValue::Null,
+                Some((lang, title)) => JsonValue::Array(vec![j_str(lang), j_str(title)]),
+            })
+        }
+        "parse_stackexchange_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(match crate::readers::parse_stackexchange_url(url) {
+                None => JsonValue::Null,
+                Some((site, qid)) => JsonValue::Array(vec![j_str(site), j_str(qid)]),
+            })
+        }
+        "extract_hn_id" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(crate::readers::extract_hn_id(url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "parse_github_api_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(match crate::readers::parse_github_api_url(url) {
+                None => JsonValue::Null,
+                Some((owner, repo, kind, r)) => {
+                    JsonValue::Array(vec![j_str(owner), j_str(repo), j_str(kind), j_str(r)])
+                }
+            })
+        }
+        "openalex_paper_api_url" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(crate::readers::openalex_paper_api_url(url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "is_text_alternate_type" => {
+            let mt = payload.get_str("media_type").unwrap_or("");
+            Ok(j_bool(crate::readers::is_text_alternate_type(mt)))
+        }
+        "declared_text_alternate" => {
+            let doc_url = payload.get_str("document_url").unwrap_or("");
+            let link_hdr = payload.get_str("link_header").unwrap_or("");
+            let html = payload.get_str("html").unwrap_or("");
+            Ok(
+                crate::readers::declared_text_alternate(doc_url, link_hdr, html)
+                    .map_or(JsonValue::Null, JsonValue::Str),
+            )
+        }
+        "fetch_failure_observation" => {
+            let cause = payload.get_str("reason");
+            let (reason, message, status) = crate::readers::fetch_failure_observation(cause);
+            let mut fields = vec![("message".into(), j_str(message))];
+            if let Some(r) = reason {
+                fields.push(("reason".into(), j_str(r)));
+            }
+            if let Some(st) = status {
+                fields.push(("http_status".into(), j_int(st as i64)));
+            }
+            Ok(JsonValue::Object(fields))
+        }
+        "browser_proxy_options" => {
+            let value = payload.get_str("value").unwrap_or("");
+            crate::readers::browser_proxy_options(value)
+        }
+        "is_browser_skip_domain" => {
+            let url = payload.get_str("url").unwrap_or("");
+            Ok(crate::readers::is_browser_skip_domain(url).map_or(JsonValue::Null, JsonValue::Str))
+        }
+        "build_filter_messages" => {
+            let raw_text = payload.get_str("raw_text").unwrap_or("");
+            let mode = payload.get_str("mode").unwrap_or("gate");
+            let url = payload.get_str("url").unwrap_or("");
+            let query = payload.get_str("query").unwrap_or("");
+            let user_question = payload.get_str("user_question").unwrap_or("");
+            let gate_max = payload
+                .get_i64("gate_input_max_chars")
+                .unwrap_or(12_000)
+                .max(0) as usize;
+            let (msgs, sent_chars) = crate::readers::build_filter_messages(
+                raw_text,
+                mode,
+                url,
+                query,
+                user_question,
+                gate_max,
+            );
+            let msg_arr = msgs
+                .into_iter()
+                .map(|(role, content)| {
+                    JsonValue::Object(vec![
+                        ("role".into(), j_str(role)),
+                        ("content".into(), j_str(content)),
+                    ])
+                })
+                .collect();
+            Ok(JsonValue::Object(vec![
+                ("messages".into(), JsonValue::Array(msg_arr)),
+                ("sent_chars".into(), j_usize(sent_chars)),
+            ]))
+        }
+        "evaluate_filter_reply" => {
+            let mode = payload.get_str("mode").unwrap_or("gate");
+            let reply = payload.get_str("reply").unwrap_or("");
+            let raw_text = payload.get_str("raw_text").unwrap_or("");
+            let (act, output, cache_val) =
+                crate::readers::evaluate_filter_reply(mode, reply, raw_text);
+            Ok(JsonValue::Object(vec![
+                ("action".into(), j_str(act)),
+                ("output".into(), j_str(output)),
+                (
+                    "cache_value".into(),
+                    cache_val.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+            ]))
+        }
+        "parse_cache_control" => {
+            let hdr = payload.get_str("header").unwrap_or("");
+            let map = crate::readers::parse_cache_control_directives(hdr);
+            Ok(JsonValue::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, v.map_or(JsonValue::Null, JsonValue::Str)))
+                    .collect(),
+            ))
+        }
+        "valid_head_range" => {
+            let r = payload.get_str("range").unwrap_or("");
+            let cr = payload.get_str("content_range").unwrap_or("");
+            let cl = payload.get_str("content_length").unwrap_or("");
+            let wb = payload.get_i64("wire_bytes").unwrap_or(-1);
+            Ok(j_bool(crate::readers::valid_head_range(r, cr, cl, wb)))
+        }
+        "evaluate_http_freshness" => {
+            let cc = payload.get_str("cache_control").unwrap_or("");
+            let has_sc = payload.get_bool("has_set_cookie").unwrap_or(false);
+            let has_vary = payload.get_bool("has_vary").unwrap_or(false);
+            let age = payload.get_str("age");
+            let date = payload.get_str("date");
+            let expires = payload.get_str("expires");
+            let received_at = payload.get_f64("received_at").unwrap_or(0.0);
+            let (admitted, expiry) = crate::readers::evaluate_http_freshness(
+                cc,
+                has_sc,
+                has_vary,
+                age,
+                date,
+                expires,
+                received_at,
+            );
+            Ok(JsonValue::Object(vec![
+                ("admitted".into(), j_bool(admitted)),
+                ("expiry".into(), expiry.map_or(JsonValue::Null, j_f64)),
+            ]))
+        }
+        other => Err(format!("unknown readers action: {other}")),
+    }
+}
+
+fn dispatch_engine_ops(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("");
+    match action {
+        "clean_text" => Ok(j_str(crate::engine_ops::clean_text(
+            payload.get_str("text").unwrap_or(""),
+        ))),
+        "make_result" => Ok(crate::engine_ops::make_result(
+            payload.get_str("title").unwrap_or(""),
+            payload.get_str("snippet").unwrap_or(""),
+            payload.get_str("url").unwrap_or(""),
+            payload.get_str("source").unwrap_or(""),
+            payload.get_i64("title_max").unwrap_or(200).max(0) as usize,
+            payload.get_i64("snippet_max").unwrap_or(500).max(0) as usize,
+        )),
+        "stock_detect" => Ok(crate::engine_ops::stock_detect(
+            payload.get_str("query").unwrap_or(""),
+        )
+        .map_or(JsonValue::Null, JsonValue::Str)),
+        "parse_yahoo_chart" => {
+            let empty = JsonValue::Object(Vec::new());
+            let data = payload.get("data").unwrap_or(&empty);
+            let ident = payload.get_str("identifier").unwrap_or("");
+            Ok(crate::engine_ops::parse_yahoo_chart_json(data, ident).unwrap_or(JsonValue::Null))
+        }
+        "parse_google_finance_html" => {
+            let html = payload.get_str("html").unwrap_or("");
+            let ident = payload.get_str("identifier").unwrap_or("");
+            Ok(
+                crate::engine_ops::parse_google_finance_html(html, ident)
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "gateway_cooldown_key" => {
+            let (u, h, s) = crate::engine_ops::gateway_cooldown_key(
+                payload.get_str("url").unwrap_or(""),
+                payload.get_str("api_key").unwrap_or(""),
+                payload.get_str("source_id").unwrap_or(""),
+            );
+            Ok(JsonValue::Array(vec![j_str(u), j_str(h), j_str(s)]))
+        }
+        "gateway_safe_message" => Ok(j_str(crate::engine_ops::gateway_safe_message(
+            payload.get_str("value").unwrap_or(""),
+            payload.get_str("api_key").unwrap_or(""),
+            payload.get_i64("limit").unwrap_or(160).max(0) as usize,
+        ))),
+        "gateway_published_date" => Ok(j_str(crate::engine_ops::gateway_published_date(
+            payload.get_str("value").unwrap_or(""),
+        ))),
+        "gateway_source_url" => Ok(j_str(crate::engine_ops::gateway_source_url(
+            payload.get_str("url").unwrap_or(""),
+        ))),
+        "gateway_clean_body" => Ok(j_str(crate::engine_ops::gateway_clean_body(
+            payload.get_str("text").unwrap_or(""),
+        ))),
+        "parse_gateway_payload" => {
+            let empty = JsonValue::Object(Vec::new());
+            let data = payload.get("payload").unwrap_or(&empty);
+            let source_id = payload.get_str("source_id").unwrap_or("");
+            let tag = payload.get_str("tag").unwrap_or("");
+            let api_key = payload.get_str("api_key").unwrap_or("");
+            let full_content = payload.get_bool("full_content").unwrap_or(false);
+            let freshness = payload.get_str("freshness").unwrap_or("");
+            let today = parse_today_or_now(payload);
+            match crate::engine_ops::parse_gateway_payload(
+                data,
+                source_id,
+                tag,
+                api_key,
+                full_content,
+                freshness,
+                today,
+            ) {
+                Ok(Some(rows)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("rate_limited".into(), j_bool(false)),
+                    ("results".into(), JsonValue::Array(rows)),
+                ])),
+                Ok(None) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("rate_limited".into(), j_bool(true)),
+                    ("results".into(), JsonValue::Null),
+                ])),
+                Err(msg) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(false)),
+                    ("error".into(), j_str(msg)),
+                ])),
+            }
+        }
+        "searxng_valid_url" => Ok(j_bool(crate::engine_ops::searxng_valid_url(
+            payload.get_str("url").unwrap_or(""),
+        ))),
+        "searxng_is_bot_wall" => Ok(j_bool(crate::engine_ops::searxng_is_bot_wall(
+            payload.get_str("html").unwrap_or(""),
+        ))),
+        "searxng_parse_html" => {
+            let html = payload.get_str("html").unwrap_or("");
+            let max_r = payload.get_i64("max_results").unwrap_or(6).max(0) as usize;
+            Ok(JsonValue::Array(crate::engine_ops::searxng_parse_html(
+                html, max_r,
+            )))
+        }
+        "searxng_evaluate_outcome" => {
+            let empty = JsonValue::Object(Vec::new());
+            let status = payload.get_i64("status").unwrap_or(0);
+            let headers = payload.get("headers").unwrap_or(&empty);
+            let text = payload.get_str("text").unwrap_or("");
+            let max_r = payload.get_i64("max_results").unwrap_or(6).max(0) as usize;
+            match crate::engine_ops::searxng_evaluate_outcome(status, headers, text, max_r) {
+                Ok((rows, warnings)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("rows".into(), JsonValue::Array(rows)),
+                    ("warnings".into(), j_str_vec(&warnings)),
+                ])),
+                Err(code) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(false)),
+                    ("code".into(), j_str(code)),
+                ])),
+            }
+        }
+        "xhs_probed_extractor" => Ok(j_str(crate::engine_ops::xhs_probed_extractor(
+            payload.get_str("js").unwrap_or("[]"),
+        ))),
+        "xhs_normalize_items" => {
+            let items = payload.get_array("items").unwrap_or(&[]);
+            let max_r = payload.get_i64("max_results").unwrap_or(10).max(0) as usize;
+            Ok(JsonValue::Array(crate::engine_ops::xhs_normalize_items(
+                items, max_r,
+            )))
+        }
+        "build_proxy_attempt_plan" => {
+            let urls = json_str_list(payload.get("urls"));
+            let explicit_primary = payload.get_bool("explicit_primary").unwrap_or(false);
+            let dual = payload.get_bool("dual").unwrap_or(true);
+            let preferred = payload.get_str("preferred");
+            let plan = crate::engine_ops::build_proxy_attempt_plan(
+                &urls,
+                explicit_primary,
+                dual,
+                preferred,
+            );
+            Ok(JsonValue::Array(
+                plan.into_iter()
+                    .map(|(mode, kw)| {
+                        JsonValue::Array(vec![j_str(mode), kw.unwrap_or(JsonValue::Null)])
+                    })
+                    .collect(),
+            ))
+        }
+        "fetch_host_key" => Ok(j_str(crate::engine_ops::fetch_host_key(
+            payload.get_str("url").unwrap_or(""),
+        ))),
+        "plan_engine_selection" => {
+            let query = payload.get_str("query").unwrap_or("");
+            let requested = payload.get("requested").and_then(|v| {
+                if matches!(v, JsonValue::Null) {
+                    None
+                } else {
+                    Some(json_str_list(Some(v)))
+                }
+            });
+            let freshness = payload.get_str("freshness").unwrap_or("");
+            let free = json_str_list(payload.get("free_engine_names"));
+            let gw = json_str_list(payload.get("gateway_tags"));
+            let sites = json_str_list(payload.get("site_tags"));
+            let xhs_ok = payload.get_bool("xhs_available").unwrap_or(false);
+            let free_policy = payload.get_str("free_policy").unwrap_or("fallback");
+            match crate::engine_ops::plan_engine_selection(
+                query,
+                requested.as_deref(),
+                freshness,
+                &free,
+                &gw,
+                &sites,
+                xhs_ok,
+                free_policy,
+            ) {
+                Ok((allow, deferred, allow_rec, warn)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("allow".into(), j_str_vec(&allow)),
+                    ("deferred".into(), j_str_vec(&deferred)),
+                    ("allow_free_recovery".into(), j_bool(allow_rec)),
+                    ("unknown_policy_warn".into(), j_bool(warn)),
+                ])),
+                Err((reason, detail)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(false)),
+                    ("reason".into(), j_str(reason)),
+                    ("detail".into(), j_str(detail)),
+                ])),
+            }
+        }
+        "build_search_diagnostics" => Ok(crate::engine_ops::build_search_diagnostics(payload)),
+        "format_news_rss" => {
+            let q = payload.get_str("query").unwrap_or("");
+            let rows = payload.get_array("rows").unwrap_or(&[]);
+            Ok(crate::engine_ops::format_news_rss_results(q, rows).unwrap_or(JsonValue::Null))
+        }
+        "format_wikipedia_search" => {
+            let q = payload.get_str("query").unwrap_or("");
+            let lang = payload.get_str("lang").unwrap_or("en");
+            let lead = payload.get_str("lead");
+            let hits = payload.get_array("hits").unwrap_or(&[]);
+            Ok(
+                crate::engine_ops::format_wikipedia_search_results(q, lang, lead, hits)
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "merge_vertical_domain_records" => {
+            let domain = payload.get_str("domain").unwrap_or("");
+            let sources = payload.get_array("sources").unwrap_or(&[]);
+            Ok(
+                crate::engine_ops::merge_vertical_domain_records(domain, sources)
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "format_mcp_vertical_description" => {
+            let domains = payload.get_array("domains").unwrap_or(&[]);
+            Ok(j_str(crate::engine_ops::format_mcp_vertical_description(
+                domains,
+            )))
+        }
+        "format_mcp_fetch_failure_note" => {
+            let url = payload.get_str("url").unwrap_or("");
+            let cause = payload.get_str("reason");
+            Ok(j_str(crate::engine_ops::format_mcp_fetch_failure_note(
+                url, cause,
+            )))
+        }
+        "build_engine_breakdown" => {
+            let rows = payload.get_array("results").unwrap_or(&[]);
+            Ok(crate::engine_ops::build_engine_breakdown(rows))
+        }
+        other => Err(format!("unknown engine_ops action: {other}")),
+    }
+}
+
+fn dispatch_host_search(payload: &JsonValue) -> Result<JsonValue, String> {
+    let action = payload.get_str("action").unwrap_or("");
+    match action {
+        "saved_skip_domains" => Ok(j_str_vec(&crate::host_search::saved_skip_domains(
+            payload.get("search_section"),
+        ))),
+        "saved_fetch_skip_domains" => Ok(j_str_vec(&crate::host_search::saved_fetch_skip_domains(
+            payload.get("search_section"),
+        ))),
+        "strict_saved_skip_domains" => {
+            let empty = JsonValue::Null;
+            let settings = payload.get("settings").unwrap_or(&empty);
+            match crate::host_search::strict_saved_skip_domains(settings) {
+                Ok(entries) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("entries".into(), j_str_vec(&entries)),
+                ])),
+                Err(msg) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(false)),
+                    ("error".into(), j_str(msg)),
+                ])),
+            }
+        }
+        "normalise_domain" => Ok(j_str(crate::host_search::normalise_domain(
+            payload.get_str("domain").unwrap_or(""),
+        ))),
+        "plan_settings_updates" => {
+            let empty = JsonValue::Object(Vec::new());
+            Ok(crate::host_search::plan_settings_updates(
+                payload.get("changes").unwrap_or(&empty),
+            ))
+        }
+        "mutate_skip_domains" => {
+            let current = json_str_list(payload.get("current"));
+            let to_block = json_str_list(payload.get("to_block"));
+            let to_unblock = json_str_list(payload.get("to_unblock"));
+            Ok(j_str_vec(&crate::host_search::mutate_skip_domains(
+                &current,
+                &to_block,
+                &to_unblock,
+            )))
+        }
+        "gateway_valid_endpoint" => {
+            let val = payload.get_str("value").unwrap_or("");
+            crate::host_search::gateway_valid_endpoint(val).map(JsonValue::Str)
+        }
+        "gateway_normalize_catalog_entry" => {
+            let empty = JsonValue::Null;
+            let raw = payload.get("raw").unwrap_or(&empty);
+            crate::host_search::gateway_normalize_catalog_entry(raw)
+        }
+        "gateway_prepare_update" => {
+            let empty = JsonValue::Null;
+            let incoming = payload.get("incoming").unwrap_or(&empty);
+            let catalog_ids = json_str_list(payload.get("catalog_ids"));
+            match crate::host_search::gateway_prepare_update(incoming, &catalog_ids) {
+                Ok((persisted, key)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(true)),
+                    ("persisted".into(), persisted),
+                    ("api_key".into(), j_str(key)),
+                ])),
+                Err((msg, field)) => Ok(JsonValue::Object(vec![
+                    ("ok".into(), j_bool(false)),
+                    ("error".into(), j_str(msg)),
+                    (
+                        "field".into(),
+                        field.map_or(JsonValue::Null, JsonValue::Str),
+                    ),
+                ])),
+            }
+        }
+        "gateway_public_settings" => {
+            let hint = payload.get_str("hint").unwrap_or("");
+            Ok(crate::host_search::gateway_public_settings(
+                payload.get("saved_search"),
+                hint,
+            ))
+        }
+        "gateway_engine_settings" => {
+            let ep = payload.get_str("catalog_endpoint");
+            let key = payload.get_str("vault_key").unwrap_or("");
+            let (settings, inactive_reason) =
+                crate::host_search::gateway_engine_settings(payload.get("saved_search"), ep, key);
+            Ok(JsonValue::Object(vec![
+                ("settings".into(), settings),
+                (
+                    "inactive_reason".into(),
+                    inactive_reason.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+            ]))
+        }
+        "project_extraction" => {
+            let reply = payload.get_str("reply").unwrap_or("");
+            let source = payload.get_str("source").unwrap_or("");
+            let excerpt = payload.get_str("excerpt").unwrap_or("");
+            let exhaustive = payload.get_bool("exhaustive").unwrap_or(true);
+            crate::host_search::project_extraction(reply, source, excerpt, exhaustive)
+                .map(JsonValue::Str)
+        }
+        "find_first_blocked_url" => {
+            let text = payload.get_str("text").unwrap_or("");
+            let entries = json_str_list(payload.get("entries"));
+            Ok(
+                match crate::host_search::find_first_blocked_url(text, &entries) {
+                    None => JsonValue::Null,
+                    Some((u, e)) => JsonValue::Array(vec![j_str(u), j_str(e)]),
+                },
+            )
+        }
+        "withheld_browser_reason" => Ok(j_str(crate::host_search::withheld_browser_reason(
+            payload.get_str("refusal").unwrap_or(""),
+        ))),
+        "select_browser_client" => {
+            let clients = payload.get_array("clients").unwrap_or(&[]);
+            let cid = payload.get_str("client_id").unwrap_or("");
+            let req = json_str_list(payload.get("required_capabilities"));
+            let (sel_id, sel_prof) = crate::host_search::select_browser_client(clients, cid, &req);
+            Ok(JsonValue::Array(vec![j_str(sel_id), j_str(sel_prof)]))
+        }
+        "is_browser_unrenderable" => Ok(j_bool(crate::host_search::is_browser_unrenderable(
+            payload.get_str("url").unwrap_or(""),
+        ))),
+        "parse_env_csv" => Ok(j_str_vec(&crate::host_search::parse_env_csv(
+            payload.get_str("raw").unwrap_or(""),
+        ))),
+        "extract_450_placeholder" => {
+            let msgs = payload.get_array("messages").unwrap_or(&[]);
+            let (url, text) = crate::host_search::extract_450_placeholder(msgs);
+            Ok(JsonValue::Object(vec![
+                ("url".into(), j_str(url)),
+                ("text".into(), j_str(text)),
+            ]))
+        }
+        other => Err(format!("unknown host_search action: {other}")),
+    }
+}
+
+fn build_runtime_override(payload: &JsonValue) -> Result<Option<SearchRuntime>, String> {
+    let has_override = payload.get("config").is_some()
+        || payload.get("block_private_addresses").is_some()
+        || payload.get("skip_domains").is_some()
+        || payload.get("allow_private_hosts").is_some()
+        || payload.get("proxy_url").is_some()
+        || payload.get("searxng_url").is_some()
+        || payload.get("endpoints").is_some();
+    if !has_override {
+        return Ok(None);
+    }
+    let src = payload.get("config").unwrap_or(payload);
+    let mut cfg = RuntimeConfig::from_env();
+    if let Some(t) = src.get_i64("timeout_secs") {
+        cfg.timeout_secs = t.max(1) as u64;
+    }
+    if let Some(d) = src.get_i64("search_deadline_secs") {
+        cfg.search_deadline_secs = d.max(1) as u64;
+    }
+    if let Some(b) = src.get_i64("max_bytes") {
+        cfg.max_bytes = b.max(1024) as usize;
+    }
+    if let Some(c) = src.get_i64("max_chars") {
+        cfg.max_chars = c.max(0) as usize;
+    }
+    if let Some(ua) = src.get_str("user_agent") {
+        cfg.user_agent = ua.to_string();
+    }
+    if let Some(p) = src.get_str("proxy_url") {
+        cfg.proxy_url = if p.is_empty() {
+            None
+        } else {
+            Some(p.to_string())
+        };
+    }
+    if let Some(v) = src.get_bool("allow_insecure_ssl") {
+        cfg.allow_insecure_ssl = v;
+    }
+    if let Some(v) = src.get_bool("block_private_addresses") {
+        cfg.safety.block_private_addresses = v;
+    }
+    if src.get("skip_domains").is_some() {
+        cfg.safety.skip_domains = json_str_list(src.get("skip_domains"));
+    }
+    if src.get("fetch_skip_domains").is_some() {
+        cfg.safety.fetch_skip_domains = json_str_list(src.get("fetch_skip_domains"));
+    }
+    if src.get("allow_private_hosts").is_some() {
+        cfg.safety.allow_private_hosts = json_str_list(src.get("allow_private_hosts"));
+    }
+    if let Some(v) = src.get_str("searxng_url") {
+        cfg.searxng_url = if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        };
+    }
+    if let Some(v) = src.get_str("language") {
+        cfg.language = v.to_string();
+    }
+    if let Some(ep) = src.get("endpoints") {
+        cfg.endpoints.bing_url = ep.get_str("bing_url").map(String::from);
+        cfg.endpoints.brave_url = ep.get_str("brave_url").map(String::from);
+        cfg.endpoints.ddg_html_url = ep.get_str("ddg_html_url").map(String::from);
+        cfg.endpoints.ddg_api_url = ep.get_str("ddg_api_url").map(String::from);
+        cfg.endpoints.marginalia_url = ep.get_str("marginalia_url").map(String::from);
+        cfg.endpoints.arxiv_url = ep.get_str("arxiv_url").map(String::from);
+        cfg.endpoints.github_api_url = ep.get_str("github_api_url").map(String::from);
+        cfg.endpoints.wikipedia_base_url = ep.get_str("wikipedia_base_url").map(String::from);
+        cfg.endpoints.hn_algolia_url = ep.get_str("hn_algolia_url").map(String::from);
+        cfg.endpoints.pubmed_base_url = ep.get_str("pubmed_base_url").map(String::from);
+        cfg.endpoints.crossref_url = ep.get_str("crossref_url").map(String::from);
+        cfg.endpoints.s2_url = ep.get_str("s2_url").map(String::from);
+        cfg.endpoints.pypi_url = ep.get_str("pypi_url").map(String::from);
+        cfg.endpoints.npm_url = ep.get_str("npm_url").map(String::from);
+        cfg.endpoints.crates_url = ep.get_str("crates_url").map(String::from);
+        cfg.endpoints.nvd_url = ep.get_str("nvd_url").map(String::from);
+        cfg.endpoints.ipinfo_url = ep.get_str("ipinfo_url").map(String::from);
+        cfg.endpoints.hf_papers_url = ep.get_str("hf_papers_url").map(String::from);
+    }
+    Ok(Some(SearchRuntime::new(cfg)?))
+}
+
+async fn dispatch_async_fetch(
+    payload: &JsonValue,
+    rt: &SearchRuntime,
+) -> Result<JsonValue, String> {
+    let url = payload
+        .get_str("url")
+        .ok_or_else(|| "fetch requires 'url'".to_string())?;
+    let opts = FetchOptions {
+        max_chars: payload.get_i64("max_chars").unwrap_or(200_000).max(0) as usize,
+        query: payload.get_str("query").unwrap_or("").to_string(),
+        timeout_secs: payload.get_i64("timeout_secs").map(|n| n.max(1) as u64),
+        bypass_cache: payload.get_bool("bypass_cache").unwrap_or(false),
+    };
+    let res = rt.fetch_page(url, &opts).await;
+    let quality = res.quality.map_or(JsonValue::Null, |q| {
+        JsonValue::Object(vec![
+            ("char_count".into(), j_usize(q.char_count)),
+            ("word_count".into(), j_usize(q.word_count)),
+            ("score".into(), j_f64(q.score)),
+            ("is_bot_challenge".into(), j_bool(q.is_bot_challenge)),
+            ("is_login_wall".into(), j_bool(q.is_login_wall)),
+            ("needs_js_rendering".into(), j_bool(q.needs_js_rendering)),
+        ])
+    });
+    Ok(JsonValue::Object(vec![
+        ("ok".into(), j_bool(res.ok)),
+        ("url".into(), j_str(res.url)),
+        ("final_url".into(), j_str(res.final_url)),
+        (
+            "status_code".into(),
+            res.status_code.map_or(JsonValue::Null, |s| j_int(s as i64)),
+        ),
+        ("content_type".into(), j_str(res.content_type)),
+        ("charset".into(), j_str(res.charset)),
+        ("title".into(), j_str(res.title)),
+        ("publish_date".into(), j_str(res.publish_date)),
+        (
+            "content".into(),
+            res.content.map_or(JsonValue::Null, JsonValue::Str),
+        ),
+        ("quality".into(), quality),
+        ("reason".into(), j_str(res.reason)),
+        ("detail".into(), j_str(res.detail)),
+        ("cached".into(), j_bool(res.cached)),
+    ]))
+}
+
+async fn dispatch_async_search(
+    payload: &JsonValue,
+    rt: &SearchRuntime,
+) -> Result<JsonValue, String> {
+    let query = payload.get_str("query").unwrap_or("").to_string();
+    let req = SearchRequest {
+        query,
+        max_results: payload.get_i64("max_results").unwrap_or(6).clamp(1, 20) as usize,
+        freshness: payload.get_str("freshness").unwrap_or("").to_string(),
+        fetch_pages: payload.get_bool("fetch_pages").unwrap_or(true),
+        content_budget_chars: payload
+            .get_i64("content_budget_chars")
+            .map(|n| n.max(0) as usize),
+        fetch_tool_name: payload
+            .get_str("fetch_tool_name")
+            .unwrap_or("fetch_page")
+            .to_string(),
+        engines: json_str_list(payload.get("engines")),
+    };
+    let resp = rt.web_search(&req).await;
+    Ok(JsonValue::Object(vec![
+        (
+            "results".into(),
+            JsonValue::Array(resp.results.iter().map(candidate_to_json).collect()),
+        ),
+        (
+            "diagnostics".into(),
+            JsonValue::Object(vec![
+                ("reason".into(), j_str(resp.diagnostics.reason)),
+                (
+                    "reason_detail".into(),
+                    j_str(resp.diagnostics.reason_detail),
+                ),
+                ("engine_ok".into(), j_str_vec(&resp.diagnostics.engine_ok)),
+                (
+                    "engine_empty".into(),
+                    j_str_vec(&resp.diagnostics.engine_empty),
+                ),
+                (
+                    "constraint_rejected".into(),
+                    j_usize(resp.diagnostics.constraint_rejected),
+                ),
+            ]),
+        ),
+        ("formatted".into(), j_str(resp.formatted)),
+    ]))
+}
+
+async fn dispatch_async_vertical(
+    payload: &JsonValue,
+    rt: &SearchRuntime,
+) -> Result<JsonValue, String> {
+    if let Some(domain) = payload
+        .get_str("domain")
+        .filter(|d| !d.is_empty() && *d != "auto")
+    {
+        let query = payload.get_str("query").unwrap_or("");
+        return Ok(rt
+            .search_vertical_domain(domain, query)
+            .await
+            .as_ref()
+            .map_or(JsonValue::Null, vertical_record_to_json));
+    }
+    let kind = payload.get_str("kind").unwrap_or("");
+    let identifier = payload
+        .get_str("identifier")
+        .or_else(|| payload.get_str("query"))
+        .unwrap_or("");
+    let mut params = Vec::new();
+    if let Some(pairs) = payload.get_object("params") {
+        for (k, v) in pairs {
+            if let Some(s) = v.as_str() {
+                params.push((k.clone(), s.to_string()));
+            }
+        }
+    }
+    let rec = if !kind.is_empty() {
+        rt.fetch_vertical(kind, identifier, &params).await?
+    } else if let Some(intent) = detect_vertical_intent(identifier) {
+        rt.fetch_vertical(&intent.kind, &intent.identifier, &intent.params)
+            .await?
+    } else {
+        None
+    };
+    Ok(rec
+        .as_ref()
+        .map_or(JsonValue::Null, vertical_record_to_json))
+}
+
+async fn dispatch_async_verify(
+    payload: &JsonValue,
+    rt: &SearchRuntime,
+) -> Result<JsonValue, String> {
+    let text = payload.get_str("text").unwrap_or("");
+    let format = payload.get_str("format").unwrap_or("auto");
+    let (parsed_format, verdicts, summary) = rt.verify_bibliography(text, format).await;
+    Ok(JsonValue::Object(vec![
+        ("parsed_format".into(), j_str(parsed_format)),
+        (
+            "summary".into(),
+            JsonValue::Object(vec![
+                ("total".into(), j_usize(summary.total)),
+                (
+                    "counts".into(),
+                    JsonValue::Object(vec![
+                        ("verified".into(), j_usize(summary.verified)),
+                        ("suspicious".into(), j_usize(summary.suspicious)),
+                        ("unverifiable".into(), j_usize(summary.unverifiable)),
+                    ]),
+                ),
+                ("has_suspicious".into(), j_bool(summary.has_suspicious)),
+            ]),
+        ),
+        (
+            "results".into(),
+            JsonValue::Array(verdicts.iter().map(verdict_to_json).collect()),
+        ),
+    ]))
 }
 
 #[cfg(test)]

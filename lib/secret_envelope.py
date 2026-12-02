@@ -1,17 +1,4 @@
-"""Authenticated encryption for secrets persisted by application domains.
-
-Responsibilities
-----------------
-* Load one deployment master key from ``TOFU_SECRET_ENCRYPTION_KEY``.
-* Generate a mode-0600 personal-installation key when no environment key is
-  configured.
-* Bind every ciphertext to its purpose, numeric owner, and record identifier.
-
-Domain repositories store only the returned ciphertext.  They must never log
-the plaintext, ciphertext, or master key.  Distributed deployments must inject
-the same environment key into every application replica; the generated file is
-the zero-configuration personal-installation path only.
-"""
+"""Authenticated encryption for secrets persisted by application domains (pure-Rust backed)."""
 
 from __future__ import annotations
 
@@ -22,8 +9,8 @@ from pathlib import Path
 import threading
 from typing import Protocol
 
+from lib._core_lib_rust_bridge import RustRpcError, call as _rust_call
 from lib.config_dir import config_path
-from lib.identity import require_user_id
 from lib.log import get_logger
 
 
@@ -35,15 +22,11 @@ _ENVELOPE_VERSION = 1
 _STORAGE_PAYLOAD_VERSION = 1
 _lock = threading.RLock()
 _cached_key_fingerprint = ""
-# (key path, key-file identity, key bytes) of the last personal-key read.
 _cached_personal_key: tuple[Path, tuple[int, ...], bytes] | None = None
 
 
 class _FernetCipher(Protocol):
-    """Narrow structural port implemented by cryptography's Fernet codec."""
-
     def encrypt(self, data: bytes) -> bytes: ...
-
     def decrypt(self, token: bytes) -> bytes: ...
 
 
@@ -54,20 +37,17 @@ class SecretEnvelopeError(RuntimeError):
     """The deployment key or an authenticated ciphertext is invalid."""
 
 
-def secret_hint(value: str) -> str:
-    """Return a recognition hint that is insufficient to use as a secret.
+def _se_call(op: str, payload: dict):
+    try:
+        return _rust_call(op, payload, sanitize=True, strict=False)
+    except RustRpcError as exc:
+        if exc.error_type == 'SecretEnvelopeError':
+            raise SecretEnvelopeError(exc.message) from None
+        raise
 
-    The hidden middle keeps the real character count (capped at 40 so the
-    hint stays inside the 64-character contract ceiling) — a row of masks
-    then reflects the actual key lengths.
-    """
-    normalized = str(value or "").strip()
-    if not normalized:
-        return ""
-    if len(normalized) <= 8:
-        return "****"
-    hidden = min(len(normalized) - 8, 40)
-    return f"{normalized[:4]}{'*' * hidden}{normalized[-4:]}"
+
+def secret_hint(value: str) -> str:
+    return str(_se_call('secret_env.hint', {'value': str(value or '')}))
 
 
 def _read_or_create_personal_key() -> bytes:
@@ -91,14 +71,12 @@ def _read_or_create_personal_key() -> bytes:
     try:
         key = _KEY_PATH.read_bytes().strip()
     except OSError as exc:
-        raise SecretEnvelopeError(
-            "secret encryption key could not be read") from exc
+        raise SecretEnvelopeError("secret encryption key could not be read") from exc
     try:
         mode = _KEY_PATH.stat().st_mode & 0o777
         if mode & 0o077:
             os.chmod(_KEY_PATH, 0o600)
-            logger.warning(
-                "[SecretEnvelope] tightened personal key permissions to 0600")
+            logger.warning("[SecretEnvelope] tightened personal key permissions to 0600")
     except OSError as exc:
         raise SecretEnvelopeError(
             "secret encryption key permissions could not be secured") from exc
@@ -111,15 +89,6 @@ def _key_file_identity(path: Path) -> tuple[int, ...]:
 
 
 def _personal_key() -> bytes:
-    """Read the personal key once per key-file identity.
-
-    Every seal/open used to repeat the directory creation, an exclusive-create
-    attempt, the read and a permission stat on the data volume: several FUSE
-    round trips per credential while a task registers its route. Cached bytes
-    stay valid only while one stat reports the identity observed around their
-    read, so replacing, rewriting, re-permissioning or deleting the file reads
-    (or creates) it again.
-    """
     global _cached_personal_key
     path = _KEY_PATH
     with _lock:
@@ -171,29 +140,16 @@ def _fernet() -> _FernetCipher:
 
 
 def _binding(*, purpose: str, owner_user_id: int, record_id: str) -> dict[str, object]:
-    normalized_purpose = str(purpose or "").strip()
-    normalized_record_id = str(record_id or "").strip()
-    if not normalized_purpose or len(normalized_purpose) > 128:
-        raise ValueError("secret purpose must be 1-128 characters")
-    if not normalized_record_id or len(normalized_record_id) > 256:
-        raise ValueError("secret record_id must be 1-256 characters")
-    return {
-        "version": _ENVELOPE_VERSION,
-        "purpose": normalized_purpose,
-        "owner_user_id": require_user_id(
-            owner_user_id, context="secret owner"),
-        "record_id": normalized_record_id,
-    }
+    return dict(_se_call('secret_env.binding', {
+        'purpose': str(purpose or ''),
+        'owner_user_id': owner_user_id,
+        'record_id': str(record_id or ''),
+    }))
 
 
 def seal_secret(
-    value: str,
-    *,
-    purpose: str,
-    owner_user_id: int,
-    record_id: str,
+    value: str, *, purpose: str, owner_user_id: int, record_id: str,
 ) -> str:
-    """Encrypt a secret and authenticate its domain ownership binding."""
     envelope = _binding(
         purpose=purpose, owner_user_id=owner_user_id, record_id=record_id)
     envelope["value"] = str(value or "")
@@ -204,13 +160,8 @@ def seal_secret(
 
 
 def open_secret(
-    ciphertext: str,
-    *,
-    purpose: str,
-    owner_user_id: int,
-    record_id: str,
+    ciphertext: str, *, purpose: str, owner_user_id: int, record_id: str,
 ) -> str:
-    """Decrypt only when the authenticated domain binding matches exactly."""
     from cryptography.fernet import InvalidToken
 
     expected = _binding(
@@ -220,24 +171,13 @@ def open_secret(
         envelope = json.loads(raw.decode("utf-8"))
     except (InvalidToken, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise SecretEnvelopeError("stored secret could not be decrypted") from exc
-    if not isinstance(envelope, dict) or any(
-        envelope.get(key) != value for key, value in expected.items()
-    ):
-        raise SecretEnvelopeError("stored secret ownership binding is invalid")
-    value = envelope.get("value")
-    if not isinstance(value, str):
-        raise SecretEnvelopeError("stored secret payload is invalid")
-    return value
+    return str(_se_call('secret_env.verify', {
+        'envelope': envelope, 'expected': expected, 'kind': 'secret',
+    }))
 
 
 class BoundPayloadCipher:
-    """Reusable authenticated codec for potentially sensitive documents.
-
-    The full document is confidential, while its binding keeps ciphertext from
-    being transplanted between a logical stream event or owner boundary. One
-    instance retains only the already-constructed Fernet object so hot storage
-    transactions never reread the deployment key file.
-    """
+    """Reusable authenticated codec for potentially sensitive documents."""
 
     __slots__ = ("_cipher", "key_id")
 
@@ -249,95 +189,48 @@ class BoundPayloadCipher:
     def _binding(
         *, purpose: str, tenant_id: str, owner_user_id: int, record_id: str,
     ) -> dict[str, object]:
-        normalized_purpose = str(purpose or "").strip()
-        normalized_tenant = str(tenant_id or "").strip()
-        normalized_record_id = str(record_id or "").strip()
-        if not normalized_purpose or len(normalized_purpose) > 128:
-            raise ValueError("payload purpose must be 1-128 characters")
-        if not normalized_tenant or len(normalized_tenant) > 128:
-            raise ValueError("payload tenant_id must be 1-128 characters")
-        if (
-            not isinstance(owner_user_id, int)
-            or isinstance(owner_user_id, bool)
-            or owner_user_id < 0
-        ):
-            raise ValueError("payload owner_user_id must be non-negative")
-        if not normalized_record_id or len(normalized_record_id) > 256:
-            raise ValueError("payload record_id must be 1-256 characters")
-        return {
-            "version": _STORAGE_PAYLOAD_VERSION,
-            "purpose": normalized_purpose,
-            "tenant_id": normalized_tenant,
-            "owner_user_id": owner_user_id,
-            "record_id": normalized_record_id,
-        }
+        return dict(_se_call('secret_env.bound_binding', {
+            'purpose': str(purpose or ''),
+            'tenant_id': str(tenant_id or ''),
+            'owner_user_id': owner_user_id,
+            'record_id': str(record_id or ''),
+        }))
 
     def seal(
-        self,
-        value: str,
-        *,
-        purpose: str,
-        tenant_id: str,
-        owner_user_id: int,
-        record_id: str,
+        self, value: str, *, purpose: str, tenant_id: str,
+        owner_user_id: int, record_id: str,
     ) -> str:
         envelope = self._binding(
-            purpose=purpose,
-            tenant_id=tenant_id,
-            owner_user_id=owner_user_id,
-            record_id=record_id,
+            purpose=purpose, tenant_id=tenant_id,
+            owner_user_id=owner_user_id, record_id=record_id,
         )
         envelope["value"] = str(value)
         plaintext = json.dumps(
-            envelope,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
+            envelope, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
         ).encode("utf-8")
         return self._cipher.encrypt(plaintext).decode("ascii")
 
     def open(
-        self,
-        ciphertext: str,
-        *,
-        purpose: str,
-        tenant_id: str,
-        owner_user_id: int,
-        record_id: str,
+        self, ciphertext: str, *, purpose: str, tenant_id: str,
+        owner_user_id: int, record_id: str,
     ) -> str:
         from cryptography.fernet import InvalidToken
 
         expected = self._binding(
-            purpose=purpose,
-            tenant_id=tenant_id,
-            owner_user_id=owner_user_id,
-            record_id=record_id,
+            purpose=purpose, tenant_id=tenant_id,
+            owner_user_id=owner_user_id, record_id=record_id,
         )
         try:
             raw = self._cipher.decrypt(str(ciphertext or "").encode("ascii"))
             envelope = json.loads(raw.decode("utf-8"))
-        except (
-            InvalidToken,
-            UnicodeError,
-            ValueError,
-            TypeError,
-            json.JSONDecodeError,
-        ) as exc:
-            raise SecretEnvelopeError(
-                "stored payload could not be decrypted") from exc
-        if not isinstance(envelope, dict) or any(
-            envelope.get(key) != value for key, value in expected.items()
-        ):
-            raise SecretEnvelopeError(
-                "stored payload ownership binding is invalid")
-        value = envelope.get("value")
-        if not isinstance(value, str):
-            raise SecretEnvelopeError("stored payload value is invalid")
-        return value
+        except (InvalidToken, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise SecretEnvelopeError("stored payload could not be decrypted") from exc
+        return str(_se_call('secret_env.verify', {
+            'envelope': envelope, 'expected': expected, 'kind': 'payload',
+        }))
 
 
 def bound_payload_cipher() -> BoundPayloadCipher:
-    """Load one reusable codec bound to the deployment master key."""
     cipher = _fernet()
     with _lock:
         key_id = _cached_key_fingerprint[:16]
@@ -347,7 +240,6 @@ def bound_payload_cipher() -> BoundPayloadCipher:
 
 
 def reset_secret_envelope_for_test() -> None:
-    """Clear process key state after an isolated test changes configuration."""
     global _cached_fernet, _cached_key_fingerprint, _cached_personal_key
     with _lock:
         _cached_fernet = None

@@ -30,6 +30,7 @@ vanish from the served page.
 import os
 import re
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -69,37 +70,25 @@ def is_opensource_build() -> bool:
 
 
 def _strip_nav_button(html, tab):
-    """Remove the settings nav ``<button>`` for ``tab`` (opensource builds).
-
-    Loud on drift: if the button is not found exactly once, index.html was
-    restructured and the strip would silently leak the tab — log an error so
-    the failure is visible (and the parity/opensource-strip tests go red).
-    """
-    rx = re.compile(
-        r'^[ \t]*<button class="settings-tab" data-tab="%s"[^>]*>.*?</button>\n?'
-        % re.escape(tab),
-        re.S | re.M,
-    )
-    html, n = rx.subn('', html, count=1)
-    if n != 1:
+    res = _rust_call('settings_panels.strip_tab', {
+        'html': str(html), 'tab': str(tab), 'kind': 'nav',
+    })
+    if int(res['count']) != 1:
         logger.error('[SettingsPanels] opensource strip: nav button for '
                      'maintainer-only tab=%s matched %d times (expected 1) — '
-                     'index.html drifted?', tab, n)
-    return html
+                     'index.html drifted?', tab, int(res['count']))
+    return str(res['html'])
 
 
 def _strip_panel_marker(html, tab):
-    """Remove the ``<!-- SETTINGS_PANEL:tab -->`` marker line for ``tab``."""
-    rx = re.compile(
-        r'^[ \t]*<!--\s*SETTINGS_PANEL:%s\s*-->[ \t]*\n?' % re.escape(tab),
-        re.M,
-    )
-    html, n = rx.subn('', html, count=1)
-    if n != 1:
+    res = _rust_call('settings_panels.strip_tab', {
+        'html': str(html), 'tab': str(tab), 'kind': 'marker',
+    })
+    if int(res['count']) != 1:
         logger.error('[SettingsPanels] opensource strip: panel marker for '
                      'maintainer-only tab=%s matched %d times (expected 1) — '
-                     'index.html drifted?', tab, n)
-    return html
+                     'index.html drifted?', tab, int(res['count']))
+    return str(res['html'])
 
 
 def strip_maintainer_only_tabs(html):
@@ -142,7 +131,7 @@ def list_fragment_tabs():
 
 def find_markers(html):
     """Return the list of tab ids referenced by markers in ``html`` (in order)."""
-    return _MARKER_RE.findall(html or '')
+    return list(_rust_call('settings_panels.find_markers', {'html': str(html or '')}))
 
 
 def panels_signature():

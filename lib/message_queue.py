@@ -48,6 +48,7 @@ import time
 import uuid
 from collections.abc import Mapping
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger, task_log_tag
 from lib.storage.errors import StorageError
 from lib.turn_source_queue_contract import (
@@ -1237,33 +1238,10 @@ def _dispatch_queued_turn(
         logger.info('[Queue] retired stored background batch wake %s conv=%s',
                     str(item['queueId'])[:8], conv_id)
         return None
-    if pre_built_user_msg:
-        user_msg = dict(pre_built_user_msg)
-    else:
-        # Engine-built peer rows carry no _user_msg.
-        # The manual-enqueue API that once needed dispatch-time translation
-        # was deleted 2026-05-29, so every row arriving here has final text.
-        user_msg = {
-            "role": "user",
-            "content": payload.get("text", "") or "",
-            "timestamp": payload.get("timestamp", int(time.time() * 1000)),
-        }
-        for key in (
-            "images",
-            "attachments",
-            "videos",
-            "pdfTexts",
-            "replyQuotes",
-            "convRefs",
-            "convRefTexts",
-            "originalContent",
-            "_peerMessage",
-            "_fromConv",
-            "_peerHuman",
-            "_msgId",
-        ):
-            if payload.get(key):
-                user_msg[key] = payload[key]
+    user_msg = dict(_rust_call('mq.build_user_msg', {
+        'payload': payload, 'pre_built': pre_built_user_msg,
+        'now_ms': int(time.time() * 1000),
+    }, sanitize=True, strict=False))
     _stamp_queued_turn_initiator(user_msg, payload)
 
     command_body = {
@@ -1577,14 +1555,7 @@ def get_queue_depth(conv_id: str, *, user_id: int) -> int:
 
 
 def _dispatchable_rows(conv_id: str, *, user_id: int) -> list[dict]:
-    """Queued rows that would REALLY be dispatched, in dispatch order.
-
-    Mirrors ``dequeue_next``'s non-autopilot selection without taking a lease,
-    so it is safe to ask from a decision gate: rows whose Turn pair already
-    exists come first, then Turn-less sources in priority order.
-
-    Returns a list of ``{'queueId', 'kind', 'isHuman'}``.
-    """
+    """Queued rows that would REALLY be dispatched, in dispatch order."""
     rows = (
         _queue_client().query(
             "queue.list", {"conv_id": conv_id, "user_id": int(user_id),
@@ -1592,17 +1563,7 @@ def _dispatchable_rows(conv_id: str, *, user_id: int) -> list[dict]:
         )
         or []
     )
-    paired: list[dict] = []
-    sources: list[dict] = []
-    for row in rows:
-        kind = row.get("kind") or KIND_REAL
-        if (kind in (KIND_AUTOPILOT, KIND_BACKGROUND_RECEIPT)
-                or row.get('backgroundCommand')):
-            continue
-        (paired if row.get("attemptId") else sources).append(
-            {"queueId": row["queueId"], "kind": kind, "isHuman": kind == KIND_REAL}
-        )
-    return paired + sources
+    return list(_rust_call('mq.dispatchable_rows', {'rows': rows}, sanitize=True, strict=False))
 
 
 def next_dispatchable_turn(conv_id: str, *, user_id: int) -> dict | None:

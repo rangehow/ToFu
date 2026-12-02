@@ -125,6 +125,7 @@ def project_read_cache_generation() -> object:
 from collections import OrderedDict
 
 from dataclasses import dataclass
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -377,27 +378,11 @@ def stamp_turn_observations(round_entry: dict, turn_id: str | None, observed, *,
 
 
 def turn_fingerprints(task: dict) -> dict:
-    """``{abs_path: fingerprint}`` this Turn observed, across all its attempts.
-
-    Earlier attempts' durable rounds precede this attempt's own. Only settled
-    rounds of the task's own Turn count; a later observation of a path
-    replaces an earlier one.
-    """
-    turn_id = task.get('_turnId') if isinstance(task, dict) else None
-    fingerprints: dict = {}
-    if not turn_id:
-        return fingerprints
-    for row in (*(task.get('_checkpointToolRounds') or ()), *(task.get('toolRounds') or ())):
-        if not isinstance(row, dict) or row.get('status') != 'done':
-            continue
-        for item in row.get(TURN_OBSERVATIONS_KEY) or ():
-            if not isinstance(item, dict) or item.get('turnId') != turn_id:
-                continue
-            path, fingerprint = item.get('path'), item.get('fingerprint')
-            if (isinstance(path, str) and isinstance(fingerprint, list)
-                    and fingerprint and fingerprint[0] in ('s', 'c')):
-                fingerprints[path] = tuple(fingerprint)
-    return fingerprints
+    """``{abs_path: fingerprint}`` this Turn observed, across all its attempts."""
+    if not isinstance(task, dict) or not task.get('_turnId'):
+        return {}
+    raw = _rust_call('wf.turn_fingerprints', {'task': task}, sanitize=True, strict=False)
+    return {path: tuple(fp) for path, fp in raw.items()}
 
 
 # ── Restart persistence ──────────────────────────────────────────────
@@ -457,25 +442,15 @@ def load_snapshot() -> int:
     try:
         from lib.json_store import read_json
         data = read_json(_snapshot_path(), default=None)
-        if not isinstance(data, dict) or data.get('version') != _SNAPSHOT_VERSION:
-            return 0
-        items = data.get('tokens')
-        if not isinstance(items, list):
+        parsed = _rust_call('wf.parse_snapshot', {
+            'data': data, 'expected_version': _SNAPSHOT_VERSION, 'max_entries': _MAX_ENTRIES,
+        }, sanitize=True, strict=False)
+        if not parsed:
             return 0
         loaded = 0
         with _lock:
-            for it in items[-_MAX_ENTRIES:]:
-                try:
-                    ck = str(it['conv'])
-                    ap = str(it['path'])
-                    fp = tuple(it['fp'])
-                    ts = float(it.get('ts') or 0)
-                except (KeyError, TypeError, ValueError) as _e:
-                    logger.debug('load snapshot: missing key/unexpected type/unparseable (%s)', _e)
-                    continue
-                if not ck or not ap:
-                    continue
-                _tokens[(ck, ap)] = (fp, ts)
+            for it in parsed:
+                _tokens[(it['conv'], it['path'])] = (tuple(it['fp']), float(it['ts']))
                 loaded += 1
             while len(_tokens) > _MAX_ENTRIES:
                 _tokens.popitem(last=False)

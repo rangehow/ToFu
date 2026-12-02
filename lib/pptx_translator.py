@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -226,42 +227,16 @@ def _rebuild_text_frame(text_frame, translated_paragraphs: List[dict]):
 
 
 def _distribute_text_across_runs(paragraph, translated_text: str, original_runs: List[dict]):
-    """Distribute translated text proportionally across multiple formatted runs.
-
-    When the original had runs like:
-        [bold:"Hello "][normal:"world"][italic:"!"]
-    We distribute the translated text proportionally to maintain formatting
-    boundaries approximately.
-    """
-    total_orig_len = sum(len(r['text']) for r in original_runs)
-    if total_orig_len == 0:
-        # All empty runs — just put text in first run
+    """Distribute translated text proportionally across multiple formatted runs."""
+    chunks = list(_rust_call('pptx.distribute_runs', {
+        'translated_text': str(translated_text),
+        'orig_lengths': [len(r['text']) for r in original_runs],
+    }))
+    for idx, piece in enumerate(chunks):
         run = paragraph.add_run()
-        run.text = translated_text
-        if original_runs:
-            _apply_run_props(run, original_runs[0]['props'])
-        return
-
-    # Calculate proportional lengths
-    remaining = translated_text
-    for idx, orig_run in enumerate(original_runs):
-        run = paragraph.add_run()
-        if idx == len(original_runs) - 1:
-            # Last run gets all remaining text
-            run.text = remaining
-        else:
-            proportion = len(orig_run['text']) / total_orig_len
-            chars = max(1, round(len(translated_text) * proportion))
-            # Try to break at a space boundary
-            cut_point = min(chars, len(remaining))
-            # Look for a space near the cut point
-            if cut_point < len(remaining):
-                space_pos = remaining.rfind(' ', max(0, cut_point - 10), cut_point + 10)
-                if space_pos > 0:
-                    cut_point = space_pos + 1
-            run.text = remaining[:cut_point]
-            remaining = remaining[cut_point:]
-        _apply_run_props(run, orig_run['props'])
+        run.text = piece
+        if idx < len(original_runs):
+            _apply_run_props(run, original_runs[idx]['props'])
 
 
 # ═══════════════════════════════════════════════════════

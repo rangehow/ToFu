@@ -14,7 +14,6 @@ import atexit
 import base64
 from collections import deque
 from collections.abc import Mapping, Sequence
-import hashlib
 import os
 import shutil
 import tempfile
@@ -22,10 +21,10 @@ import threading
 from typing import Any
 import time
 import uuid
-import zlib
 
 import orjson
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.conversation_sync.settled_rows import is_exact_json, is_settled
 from lib.log import get_logger
 from lib.logging_pkg.log_record_values import text_value
@@ -60,38 +59,19 @@ def _json_bytes(value: Any) -> bytes:
     return orjson.dumps(_capture_value(value), option=orjson.OPT_SORT_KEYS)
 
 
-def _compressed_prefix(raw: bytes, budget: int) -> bytes:
-    """Return the longest deterministic prefix whose zlib body fits budget."""
-    if budget <= 0 or not raw:
-        return zlib.compress(b"", level=1) if budget >= 8 else b""
-    encoded = zlib.compress(raw, level=1)
-    if len(encoded) <= budget:
-        return encoded
-    low = 0
-    high = len(raw)
-    best = zlib.compress(b"", level=1)
-    while low <= high:
-        midpoint = (low + high) // 2
-        candidate = zlib.compress(raw[:midpoint], level=1)
-        if len(candidate) <= budget:
-            best = candidate
-            low = midpoint + 1
-        else:
-            high = midpoint - 1
-    return best
-
-
 def _compressed_parts(request: bytes, response: bytes) -> tuple[bytes, bytes, bool]:
-    request_blob = zlib.compress(request, level=1)
-    response_blob = zlib.compress(response, level=1)
-    if len(request_blob) + len(response_blob) <= RAW_ARCHIVE_STORED_LIMIT_BYTES:
-        return request_blob, response_blob, False
-    request_budget = RAW_ARCHIVE_STORED_LIMIT_BYTES // 2
-    request_blob = _compressed_prefix(request, request_budget)
-    response_blob = _compressed_prefix(
-        response, RAW_ARCHIVE_STORED_LIMIT_BYTES - len(request_blob)
+    packed = _rust_call('raw_archive.pack', {
+        'request_b64': base64.b64encode(request).decode('ascii'),
+        'response_b64': base64.b64encode(response).decode('ascii'),
+        'stored_limit_bytes': int(RAW_ARCHIVE_STORED_LIMIT_BYTES),
+        'response_complete': True,
+        'capture_truncated': False,
+    }, sanitize=True, strict=False)
+    return (
+        base64.b64decode(packed['request_blob_b64']),
+        base64.b64decode(packed['response_blob_b64']),
+        bool(packed['compressed_truncated']),
     )
-    return request_blob, response_blob, True
 
 
 def _configured_bytes(name: str, fallback_mib: int, maximum_mib: int) -> int:
@@ -468,28 +448,24 @@ class RawArchiveCapture:
             if not _shed_pause.admit():
                 return
             self._response_file.seek(0)
-            retained_response = self._response_file.read()
-            response_bytes = retained_response
-            request_blob, response_blob, compressed_truncated = _compressed_parts(
-                self.request_bytes, response_bytes
-            )
+            response_bytes = self._response_file.read()
             capture_truncated = (
                 self._response_total_bytes > self._response_retained_bytes
             )
-            integrity = "complete"
-            truncation_reason = ""
-            if not response_complete:
-                integrity = "partial"
-                truncation_reason = "transport_interrupted"
-            if capture_truncated or compressed_truncated:
-                integrity = "partial"
-                truncation_reason = "attempt_limit"
-
-            request_sha256 = hashlib.sha256(self.request_bytes).hexdigest()
-            response_sha256 = hashlib.sha256(response_bytes).hexdigest()
-            combined_sha256 = hashlib.sha256(
-                bytes.fromhex(request_sha256) + bytes.fromhex(response_sha256)
-            ).hexdigest()
+            packed = _rust_call('raw_archive.pack', {
+                'request_b64': base64.b64encode(self.request_bytes).decode('ascii'),
+                'response_b64': base64.b64encode(response_bytes).decode('ascii'),
+                'stored_limit_bytes': int(RAW_ARCHIVE_STORED_LIMIT_BYTES),
+                'response_complete': bool(response_complete),
+                'capture_truncated': bool(capture_truncated),
+            }, sanitize=True, strict=False)
+            integrity = packed['integrity']
+            truncation_reason = packed['truncation_reason']
+            request_sha256 = packed['request_sha256']
+            response_sha256 = packed['response_sha256']
+            combined_sha256 = packed['combined_sha256']
+            request_blob_b64 = packed['request_blob_b64']
+            response_blob_b64 = packed['response_blob_b64']
             budget_bytes = _configured_bytes(
                 "TOFU_RAW_ARCHIVE_BUDGET_MIB",
                 _RAW_ARCHIVE_FALLBACK_BUDGET_MIB,
@@ -520,8 +496,8 @@ class RawArchiveCapture:
                     "task_id": str(self.context["taskId"]),
                     "round_num": int(self.context["roundNum"]),
                     "transport_attempt": self.transport_attempt,
-                    "request_blob_b64": base64.b64encode(request_blob).decode("ascii"),
-                    "response_blob_b64": base64.b64encode(response_blob).decode("ascii"),
+                    "request_blob_b64": request_blob_b64,
+                    "response_blob_b64": response_blob_b64,
                     "request_bytes": len(self.request_bytes),
                     "response_bytes": self._response_total_bytes,
                     "request_sha256": request_sha256,

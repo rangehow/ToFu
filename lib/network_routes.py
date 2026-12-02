@@ -1,23 +1,18 @@
-"""Shared outbound network reachability and route recovery (docs/NETWORK.md).
-
-Concurrent probes, per-origin/per-route health and connect-only failure evidence
-are shared by HTTP, subscription and command transports. Only harmless probes
-race: application requests are never hedged. Configuration remains in lib.proxy;
-request preparation, cancellation and response lifecycle belong to transports.
-"""
+"""Shared outbound network reachability and route recovery (pure-Rust backed)."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 import concurrent.futures
-from lib.observability import InstrumentedThreadPoolExecutor
 import random
 import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
+from lib.observability import InstrumentedThreadPoolExecutor
 
 logger = get_logger(__name__)
 
@@ -27,7 +22,6 @@ __all__ = [
     'export_fabric_observations',
 ]
 
-# Reuse the former netpath cache retention contract; never limit active work.
 HEALTH_CACHE_ORIGINS = 64
 HEALTH_CACHE_TTL_S = 24 * 3600
 
@@ -39,21 +33,11 @@ _NETWORK_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 _POLICY_BACKOFF_S = 300.0
 _EWMA_ALPHA = 0.3
 _PREFERRED_HYSTERESIS = 1.25
-# Proxy pool allows 16 entries; 32 workers let direct + env + every pool row
-# for one cold host truly race at once while still bounding cross-host bursts.
 _PROBE_IDLE_REUSE_HINT = 32
 
 
 @dataclass(frozen=True, repr=False)
 class Route:
-    """One concrete server-side path.
-
-    ``proxy_url`` can contain credentials and is therefore deliberately
-    omitted from ``repr``.  ``mode`` is one of ``direct``, ``proxy``, or
-    ``env``.  Priority is only a deterministic tie-breaker; measured latency
-    and the current preferred route lead normal selection.
-    """
-
     route_id: str
     label: str
     mode: str
@@ -79,10 +63,6 @@ class ProbeResult:
     verdict: str
     latency_ms: 'float | None' = None
     status_code: int = 0
-    # Higher means the route reached a more useful protocol boundary. Generic
-    # subscription probes leave the default unchanged; Git command probes can
-    # rank a real smart-HTTP response above an SSO-login redirect while still
-    # retaining the redirect as a reachable fallback.
     quality: int = 1
 
     @property
@@ -91,30 +71,20 @@ class ProbeResult:
 
 
 def is_safe_connect_failure(error: BaseException) -> bool:
-    """Whether retrying another route cannot replay an accepted request.
-
-    Proxy negotiation, DNS/TCP connect, TLS handshake, and connect timeout
-    failures happen before the provider can accept the HTTP request.  A plain
-    post-send connection reset is intentionally excluded: no response headers
-    does not prove the provider failed to receive the body.
-    """
+    """Whether retrying another route cannot replay an accepted request."""
     try:
         import requests
-        safe_requests = (
-            requests.exceptions.ConnectTimeout,
-            requests.exceptions.ProxyError,
-        )
         from lib.http_transport.connection_setup import NetworkRoutesExhausted
         if isinstance(error, NetworkRoutesExhausted):
             return True
         if isinstance(error, (requests.exceptions.ReadTimeout,
                               requests.exceptions.ChunkedEncodingError)):
             return False
-        if isinstance(error, safe_requests):
+        if isinstance(error, (requests.exceptions.ConnectTimeout,
+                              requests.exceptions.ProxyError)):
             return True
-    except Exception as error:
-        logger.debug('[NetworkRoute] requests error types unavailable: %s',
-                     type(error).__name__)
+    except Exception as exc:
+        logger.debug('[NetworkRoute] requests error types unavailable: %s', type(exc).__name__)
     try:
         from urllib3 import exceptions as urllib3_errors
         from lib.http_transport.connection_setup import TLSConnectionSetupError
@@ -126,9 +96,8 @@ def is_safe_connect_failure(error: BaseException) -> bool:
                 getattr(urllib3_errors, 'ProxyError', None),
                 TLSConnectionSetupError,
             ) if cls is not None)
-    except Exception as error:
-        logger.debug('[NetworkRoute] urllib3 error types unavailable: %s',
-                     type(error).__name__)
+    except Exception as exc:
+        logger.debug('[NetworkRoute] urllib3 error types unavailable: %s', type(exc).__name__)
         safe_urllib3 = ()
     seen = set()
     stack = [error]
@@ -158,36 +127,19 @@ class _Health:
     last_failure: float = 0.0
     last_probe: float = 0.0
     circuit_until: float = 0.0
-    # Probe reachability can reopen admission, but only a successful real
-    # request forgives the backoff debt from failed connections.
     backoff_step: int = 0
     failure_kind: str = ''
     quality: int = 0
-    # Order actual request outcomes even when monotonic timestamps are equal.
     request_revision: int = 0
 
 
 def origin_key(url: str) -> str:
     """Credential-free network identity, including scheme and effective port."""
-    parts = urlsplit(url)
-    scheme = {'ws': 'http', 'wss': 'https'}.get(parts.scheme, parts.scheme)
-    host = (parts.hostname or '').lower()
-    if not host or scheme not in ('http', 'https'):
-        return ''
-    authority = f'[{host}]' if ':' in host else host
-    port = parts.port or (443 if scheme == 'https' else 80)
-    return f'{scheme}://{authority}:{port}'
+    return str(_rust_call('net_routes.origin_key', {'url': str(url or '')}, sanitize=True, strict=False))
 
 
 def probe_route(url: str, route: Route) -> ProbeResult:
-    """Reach the real endpoint without auth over exactly ``route``.
-
-    A normal application response (including provider 5xx) proves the network
-    path.  Policy/geo blocks and proxy-auth challenges do not.  A
-    dedicated session with ``trust_env=False`` makes direct and pool probes
-    immune to ambient proxy variables; only the explicit ``env`` route uses
-    them.
-    """
+    """Reach the real endpoint without auth over exactly ``route``."""
     import requests
     from lib.proxy import is_subscription_host
 
@@ -196,16 +148,13 @@ def probe_route(url: str, route: Route) -> ProbeResult:
     session.trust_env = route.mode == 'env'
     try:
         parts = urlsplit(url)
-        # A WebSocket origin is reached over its HTTP(S) TLS origin; probing
-        # the ws/wss scheme itself is not an HTTP operation.
         scheme = {'ws': 'http', 'wss': 'https'}.get(parts.scheme, parts.scheme)
         subscription = is_subscription_host((parts.hostname or '').lower())
         host = parts.hostname or ''
         authority = f'[{host}]' if ':' in host else host
         if parts.port:
             authority += f':{parts.port}'
-        probe_url = urlunsplit((scheme, authority,
-                               parts.path if subscription else '/', '', ''))
+        probe_url = urlunsplit((scheme, authority, parts.path if subscription else '/', '', ''))
         response = session.request(
             'POST' if subscription else 'HEAD',
             probe_url,
@@ -224,42 +173,23 @@ def probe_route(url: str, route: Route) -> ProbeResult:
             return ProbeResult('proxy_auth', latency, status)
         if status <= 0:
             return ProbeResult('network_fail', latency, status)
-        # A 5xx may be generated by the provider itself.  It still proves
-        # that this network route reached the application layer; provider
-        # availability is the dispatcher's concern, not route health.
         return ProbeResult('ok', latency, status)
     except Exception as error:
-        logger.debug('[NetworkRoute] probe via %s failed (%s)',
-                     route.label, type(error).__name__)
+        logger.debug('[NetworkRoute] probe via %s failed (%s)', route.label, type(error).__name__)
         return ProbeResult('network_fail')
     finally:
         session.close()
 
 
 class RouteManager:
-    """Concurrent probe race plus per-host circuit breaker.
-
-    Unknown or half-open routes are probed concurrently.  With no known-good
-    path, callers wait only until the first successful probe.  If a healthy
-    path already exists, it is returned immediately while stale and recovered
-    routes are refreshed in the background.  Per-route singleflight prevents
-    a burst of requests from multiplying probes.  Probe workers exist only
-
-    Probe success reopens admission without clearing connection backoff debt;
-    only a successful real request proves recovery from those setup failures.
-    while a batch is in flight; the executor is rebuilt lazily for the next
-    network race so one cold request does not leave idle threads resident.
-    """
+    """Concurrent probe race plus per-host circuit breaker."""
 
     def __init__(self, *, probe=probe_route, clock=time.monotonic,
                  jitter=None, max_workers: int = _PROBE_IDLE_REUSE_HINT,
                  target_key=None):
         self._probe = probe
         self._clock = clock
-        self._jitter = jitter or (lambda seconds: seconds * random.uniform(
-            0.8, 1.2))
-        # HTTP health is isolated by origin. Command transports can supply
-        # their protocol-specific target identity (for example SSH ports).
+        self._jitter = jitter or (lambda seconds: seconds * random.uniform(0.8, 1.2))
         self._target_key = target_key or self._default_target_key
         self._lock = threading.RLock()
         self._health: dict[tuple[str, str], _Health] = {}
@@ -279,9 +209,7 @@ class RouteManager:
         try:
             return str(self._target_key(url) or '').lower()
         except Exception as error:
-            logger.debug(
-                '[NetworkRoute] target-key resolver failed (%s)',
-                type(error).__name__)
+            logger.debug('[NetworkRoute] target-key resolver failed (%s)', type(error).__name__)
             return ''
 
     @staticmethod
@@ -289,14 +217,12 @@ class RouteManager:
         seen = set()
         out = []
         for route in routes:
-            if route.route_id in seen:
-                continue
-            seen.add(route.route_id)
-            out.append(route)
+            if route.route_id not in seen:
+                seen.add(route.route_id)
+                out.append(route)
         return out
 
     def reset(self) -> None:
-        """Forget all route measurements after a topology change."""
         with self._lock:
             self._generation += 1
             futures = list(self._inflight.values())
@@ -312,7 +238,6 @@ class RouteManager:
             executor.shutdown(wait=False, cancel_futures=True)
 
     def close(self) -> None:
-        """Release worker threads (primarily for isolated tests)."""
         with self._lock:
             if self._closed:
                 return
@@ -340,12 +265,11 @@ class RouteManager:
         for target, touched in list(self._touched.items()):
             if target == host or target in protected:
                 continue
-            if (len(self._touched) <= HEALTH_CACHE_ORIGINS
-                    and now - touched < HEALTH_CACHE_TTL_S):
+            if len(self._touched) <= HEALTH_CACHE_ORIGINS and now - touched < HEALTH_CACHE_TTL_S:
                 continue
             del self._touched[target]
             self._preferred.pop(target, None)
-            for key in [key for key in self._health if key[0] == target]:
+            for key in [k for k in self._health if k[0] == target]:
                 del self._health[key]
 
     def _record(self, host: str, route: Route, result: ProbeResult, *,
@@ -362,9 +286,6 @@ class RouteManager:
             if source == 'probe':
                 request_revision = state.request_revision if state else 0
                 if probe_snapshot != (self._generation, request_revision):
-                    # A topology change or a real request superseded this
-                    # probe. Check and publish under the same lock so neither
-                    # success nor failure can resurrect stale evidence.
                     return
             self._touch_locked(host, now)
             if state is None:
@@ -382,118 +303,79 @@ class RouteManager:
                 state.failure_kind = ''
                 state.last_success = now
                 observed_quality = max(0, int(result.quality or 0))
-                if source == 'probe' or state.quality <= 0:
-                    state.quality = observed_quality
-                else:
-                    # Actual request reports do not know which application
-                    # boundary the lightweight probe reached.  Preserve that
-                    # evidence instead of silently degrading it to generic
-                    # reachability after a successful command/request.
-                    state.quality = max(state.quality, observed_quality)
+                state.quality = (observed_quality if source == 'probe' or state.quality <= 0
+                                 else max(state.quality, observed_quality))
                 if result.latency_ms is not None and result.latency_ms > 0:
                     state.samples += 1
-                    if state.ewma_ms is None:
-                        state.ewma_ms = float(result.latency_ms)
-                    else:
-                        state.ewma_ms = (
-                            _EWMA_ALPHA * float(result.latency_ms)
-                            + (1.0 - _EWMA_ALPHA) * state.ewma_ms)
+                    state.ewma_ms = (float(result.latency_ms) if state.ewma_ms is None
+                                     else _EWMA_ALPHA * float(result.latency_ms) + (1.0 - _EWMA_ALPHA) * state.ewma_ms)
             else:
                 state.consecutive_failures += 1
                 state.last_failure = now
                 state.failure_kind = result.verdict or 'network_fail'
                 state.has_success = False
                 if source == 'request' and state.failure_kind in ('midstream_io', 'midstream_close'):
-                    # A disconnected response is evidence to revalidate the
-                    # route, not proof that all connections through it failed.
-                    # Next demand joins one immediate probe; only a failed
-                    # probe/connection opens the shared backoff circuit.
                     opened_for = 0.0
                 elif state.failure_kind in ('policy_blocked', 'proxy_auth'):
                     opened_for = _POLICY_BACKOFF_S
                 else:
-                    idx = min(state.backoff_step,
-                              len(_NETWORK_BACKOFF_S) - 1)
+                    idx = min(state.backoff_step, len(_NETWORK_BACKOFF_S) - 1)
                     opened_for = self._jitter(_NETWORK_BACKOFF_S[idx])
-                    state.backoff_step = min(
-                        state.backoff_step + 1,
-                        len(_NETWORK_BACKOFF_S) - 1)
+                    state.backoff_step = min(state.backoff_step + 1, len(_NETWORK_BACKOFF_S) - 1)
                 state.circuit_until = now + max(0.0, opened_for)
                 if self._preferred.get(host) == route.route_id:
                     self._preferred.pop(host, None)
         if result.ok and recovered:
-            logger.info('[NetworkRoute] %s via %s recovered',
-                        host, route.label)
+            logger.info('[NetworkRoute] %s via %s recovered', host, route.label)
         elif not result.ok and source == 'probe':
-            # A background reachability race is expected to reject unavailable
-            # alternatives; the circuit opening is the successful outcome.
-            # Real request failures still warn through ``report`` below.
-            logger.debug(
-                '[NetworkRoute] probe: %s via %s unavailable (%s) — '
-                'circuit open %.1fs',
-                host, route.label, result.verdict, opened_for)
+            logger.debug('[NetworkRoute] probe: %s via %s unavailable (%s) — circuit open %.1fs',
+                         host, route.label, result.verdict, opened_for)
         elif not result.ok and opened_for == 0.0:
-            logger.info(
-                '[NetworkRoute] %s via %s response interrupted (%s) — '
-                'revalidating shared route', host, route.label, result.verdict)
+            logger.info('[NetworkRoute] %s via %s response interrupted (%s) — revalidating shared route',
+                        host, route.label, result.verdict)
         elif not result.ok:
-            logger.warning(
-                '[NetworkRoute] %s via %s unavailable (%s) — '
-                'circuit open %.1fs',
-                host, route.label, result.verdict, opened_for)
+            logger.warning('[NetworkRoute] %s via %s unavailable (%s) — circuit open %.1fs',
+                           host, route.label, result.verdict, opened_for)
 
     def report(self, url: str, route: Route, ok: bool,
                latency_ms: 'float | None' = None,
                failure_kind: str = 'network_fail') -> None:
-        """Feed an actual request's connection outcome to the scorer."""
         host = self._host(url)
         if not host:
             return
-        self._record(
-            host, route,
-            ProbeResult('ok' if ok else failure_kind, latency_ms))
+        self._record(host, route, ProbeResult('ok' if ok else failure_kind, latency_ms))
 
-    def _run_probe(self, url: str, host: str, route: Route,
-                   snapshot: tuple[int, int]) -> ProbeResult:
+    def _run_probe(self, url: str, host: str, route: Route, snapshot: tuple[int, int]) -> ProbeResult:
         try:
             result = self._probe(url, route)
             if not isinstance(result, ProbeResult):
                 result = ProbeResult('network_fail')
         except Exception as error:
-            logger.debug('[NetworkRoute] probe worker via %s raised (%s)',
-                         route.label, type(error).__name__)
+            logger.debug('[NetworkRoute] probe worker via %s raised (%s)', route.label, type(error).__name__)
             result = ProbeResult('network_fail')
-        self._record(host, route, result, source='probe',
-                     probe_snapshot=snapshot)
+        self._record(host, route, result, source='probe', probe_snapshot=snapshot)
         return result
 
-    def _probe_done(
-            self, key: tuple[str, str],
-            future: concurrent.futures.Future,
-            executor: concurrent.futures.ThreadPoolExecutor) -> None:
+    def _probe_done(self, key: tuple[str, str], future: concurrent.futures.Future,
+                    executor: concurrent.futures.ThreadPoolExecutor) -> None:
         executor_to_shutdown = None
         with self._lock:
-            current = self._inflight.get(key)
-            if current is future:
+            if self._inflight.get(key) is future:
                 self._inflight.pop(key, None)
                 if not self._inflight and self._executor is executor:
                     self._executor = None
                     executor_to_shutdown = executor
         if executor_to_shutdown is not None:
-            # This callback can run on the executor's final worker. A
-            # non-waiting shutdown lets that worker return normally.
             executor_to_shutdown.shutdown(wait=False, cancel_futures=False)
 
     def _executor_locked(self) -> concurrent.futures.ThreadPoolExecutor:
         if self._closed:
             raise RuntimeError('subscription route manager is closed')
-        executor = self._executor
-        if executor is None:
-            executor = InstrumentedThreadPoolExecutor(
+        if self._executor is None:
+            self._executor = InstrumentedThreadPoolExecutor(
                 max_workers=self._max_workers, metric_pool='subscription-probe',
                 thread_name_prefix='subscription-probe')
-            self._executor = executor
-        return executor
+        return self._executor
 
     def _ensure_probe(self, url: str, host: str, route: Route):
         key = (host, route.route_id)
@@ -505,12 +387,10 @@ class RouteManager:
                 if existing is not None:
                     return existing
                 state = self._health.get(key)
-                snapshot = (self._generation,
-                            state.request_revision if state else 0)
+                snapshot = (self._generation, state.request_revision if state else 0)
                 executor = self._executor_locked()
                 try:
-                    future = executor.submit(
-                        self._run_probe, url, host, route, snapshot)
+                    future = executor.submit(self._run_probe, url, host, route, snapshot)
                 except BaseException:
                     submission_failed = True
                     if not self._inflight and self._executor is executor:
@@ -520,33 +400,25 @@ class RouteManager:
                 self._inflight[key] = future
         except BaseException as error:
             if executor_to_shutdown is not None:
-                executor_to_shutdown.shutdown(
-                    wait=False, cancel_futures=True)
+                executor_to_shutdown.shutdown(wait=False, cancel_futures=True)
             if submission_failed and isinstance(error, Exception):
-                # Shared publication failure is unstarted. Let the ordinary
-                # failed-future lane retain attribution without suppressing
-                # independent route probes or changing route health.
                 future = concurrent.futures.Future()
                 future.set_exception(error)
                 return future
             raise
-        future.add_done_callback(
-            lambda done: self._probe_done(key, done, executor))
+        future.add_done_callback(lambda done: self._probe_done(key, done, executor))
         return future
 
     def _healthy(self, host: str, routes: list[Route], now: float) -> list[Route]:
         with self._lock:
             return [
                 route for route in routes
-                if ((state := self._health.get((host, route.route_id)))
-                    is not None
-                    and state.has_success
-                    and state.consecutive_failures == 0
+                if ((state := self._health.get((host, route.route_id))) is not None
+                    and state.has_success and state.consecutive_failures == 0
                     and now >= state.circuit_until)
             ]
 
-    def _due(self, host: str, route: Route, now: float,
-             *, force: bool = False) -> bool:
+    def _due(self, host: str, route: Route, now: float, *, force: bool = False) -> bool:
         with self._lock:
             if (host, route.route_id) in self._inflight:
                 return True
@@ -561,52 +433,29 @@ class RouteManager:
 
     def _rank(self, host: str, routes: list[Route]) -> list[Route]:
         with self._lock:
-            health = {
-                route.route_id: self._health.get((host, route.route_id))
-                for route in routes
-            }
+            route_specs = [{'route_id': r.route_id, 'priority': int(r.priority)} for r in routes]
+            health_map = {}
+            for r in routes:
+                st = self._health.get((host, r.route_id))
+                if st is not None:
+                    health_map[r.route_id] = {'quality': int(st.quality), 'ewma_ms': st.ewma_ms}
             preferred = self._preferred.get(host, '')
-
-            def score(route: Route):
-                state = health[route.route_id]
-                latency = (state.ewma_ms if state and state.ewma_ms is not None
-                           else float('inf'))
-                quality = state.quality if state else 0
-                return -quality, latency, route.priority, route.route_id
-
-            ordered = sorted(routes, key=score)
-            best = ordered[0]
-            by_id = {route.route_id: route for route in ordered}
-            incumbent = by_id.get(preferred)
-            if incumbent is not None:
-                best_state = health[best.route_id]
-                incumbent_state = health[incumbent.route_id]
-                best_quality = best_state.quality if best_state else 0
-                incumbent_quality = (
-                    incumbent_state.quality if incumbent_state else 0)
-                best_ms = best_state.ewma_ms if best_state else None
-                incumbent_ms = incumbent_state.ewma_ms if incumbent_state else None
-                if (incumbent_quality == best_quality
-                        and (best_ms is None or incumbent_ms is None
-                             or incumbent_ms
-                             <= best_ms * _PREFERRED_HYSTERESIS)):
-                    best = incumbent
-            self._preferred[host] = best.route_id
-        return [best] + [r for r in ordered if r.route_id != best.route_id]
+            ranked = _rust_call(
+                'net_routes.rank_route_ids',
+                {'routes': route_specs, 'health': health_map, 'preferred': preferred},
+                sanitize=True,
+                strict=False,
+            )
+            if ranked.get('preferred'):
+                self._preferred[host] = ranked['preferred']
+            by_id = {r.route_id: r for r in routes}
+            return [by_id[rid] for rid in ranked['ordered'] if rid in by_id]
 
     def candidates(self, url: str, routes: list[Route], *,
                    wait_timeout: float = _COLD_RACE_TIMEOUT_S,
                    force_probe: bool = False, cancelled=None,
                    wait_for_all: bool = False,
                    minimum_quality: 'int | None' = None) -> list[Route]:
-        """Return healthy routes, fastest stable route first.
-
-        Cold start waits for the first successful concurrent probe.  A known
-        healthy route returns without waiting; any stale/half-open alternatives
-        continue probing in the executor.  ``wait_for_all`` lets a specialized
-        caller compare every bounded cold probe; ``minimum_quality`` ends that
-        wait early once any reachable route supplies sufficient evidence.
-        """
         host = self._host(url)
         routes = self._dedupe(routes)
         if not host or not routes:
@@ -615,13 +464,10 @@ class RouteManager:
         with self._lock:
             self._touch_locked(host, now)
         healthy = self._healthy(host, routes, now)
-        futures = []
-        for route in routes:
-            if self._due(host, route, now, force=force_probe):
-                futures.append(self._ensure_probe(url, host, route))
+        futures = [self._ensure_probe(url, host, route)
+                   for route in routes if self._due(host, route, now, force=force_probe)]
         if healthy:
             return self._rank(host, healthy)
-
         pending = set(futures)
         deadline = time.monotonic() + max(0.0, wait_timeout)
         while pending:
@@ -630,11 +476,9 @@ class RouteManager:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            wait_slice = (min(0.1, remaining)
-                          if cancelled is not None else remaining)
+            wait_slice = min(0.1, remaining) if cancelled is not None else remaining
             done, pending = concurrent.futures.wait(
-                pending, timeout=wait_slice,
-                return_when=concurrent.futures.FIRST_COMPLETED)
+                pending, timeout=wait_slice, return_when=concurrent.futures.FIRST_COMPLETED)
             if not done:
                 if cancelled is not None:
                     continue
@@ -647,8 +491,7 @@ class RouteManager:
                     with self._lock:
                         reached_quality = max(
                             (state.quality for route in healthy
-                             if (state := self._health.get(
-                                 (host, route.route_id))) is not None),
+                             if (state := self._health.get((host, route.route_id))) is not None),
                             default=0)
                     if reached_quality >= minimum_quality:
                         return self._rank(host, healthy)
@@ -656,7 +499,6 @@ class RouteManager:
         return self._rank(host, healthy) if healthy else []
 
     def cached_candidates(self, url: str, routes: list[Route]) -> list[Route]:
-        """Return the current healthy plan without probing or waiting."""
         host = self._host(url)
         routes = self._dedupe(routes)
         if not host or not routes:
@@ -665,7 +507,6 @@ class RouteManager:
         return self._rank(host, healthy) if healthy else []
 
     def verdict(self, url: str, routes: list[Route]) -> str:
-        """Summarize cached route health without initiating network I/O."""
         host = self._host(url)
         routes = self._dedupe(routes)
         if not host or not routes:
@@ -674,8 +515,7 @@ class RouteManager:
         if self._healthy(host, routes, now):
             return 'ok'
         with self._lock:
-            states = [self._health.get((host, route.route_id))
-                      for route in routes]
+            states = [self._health.get((host, route.route_id)) for route in routes]
         if any(state is None for state in states):
             return 'unknown'
         kinds = {state.failure_kind for state in states if state}
@@ -684,11 +524,6 @@ class RouteManager:
         return 'network_fail'
 
     def recovery_delay(self, url: str, routes: list[Route]) -> float | None:
-        """Seconds until a transient route can be retried; no I/O or mutation.
-
-        A circuit is shared transport state, not a fresh provider failure.
-        Policy/auth failures are never made waitable by this method.
-        """
         host = self._host(url)
         routes = self._dedupe(routes)
         now = self._clock()
@@ -706,12 +541,6 @@ class RouteManager:
             return min(delays) if delays else None
 
     def circuit_delay(self, url: str, route: Route) -> float:
-        """Seconds until this route's shared circuit admits it again; 0 if open.
-
-        Unlike ``recovery_delay`` this includes policy/auth circuits: a
-        long-lived connector waits out the shared circuit rather than failing
-        a caller fast. No I/O or mutation.
-        """
         host = self._host(url)
         with self._lock:
             state = self._health.get((host, route.route_id))
@@ -720,18 +549,13 @@ class RouteManager:
             return max(0.0, state.circuit_until - self._clock())
 
     def status(self) -> dict:
-        """Credential-free diagnostics for tests and status surfaces."""
         now = self._clock()
         with self._lock:
             routes = {}
             for (host, route_id), state in self._health.items():
                 routes.setdefault(host, {})[route_id] = {
-                    'healthy': bool(
-                        state.has_success
-                        and state.consecutive_failures == 0
-                        and now >= state.circuit_until),
-                    'ewma_ms': (None if state.ewma_ms is None
-                                else round(state.ewma_ms, 1)),
+                    'healthy': bool(state.has_success and state.consecutive_failures == 0 and now >= state.circuit_until),
+                    'ewma_ms': None if state.ewma_ms is None else round(state.ewma_ms, 1),
                     'failures': state.consecutive_failures,
                     'failure_kind': state.failure_kind,
                     'quality': state.quality,
@@ -744,25 +568,14 @@ manager = RouteManager()
 
 
 def status_summary() -> dict:
-    """Keep the Settings network projection backed by the active authority."""
-    status = manager.status()
-    hosts = {}
-    for origin, routes in status['routes'].items():
-        direct = routes.get('direct', {})
-        proxies = [value for key, value in routes.items() if key != 'direct']
-        best_proxy = min(proxies, key=lambda value: (
-            not value['healthy'], value['ewma_ms'] is None,
-            value['ewma_ms'] or 0), default={})
-        preferred = status['preferred'].get(origin)
-        hosts[origin] = {
-            'decision': ('direct' if preferred == 'direct' else
-                         'proxy' if preferred else 'default'),
-            'direct_ms': direct.get('ewma_ms'),
-            'proxy_ms': best_proxy.get('ewma_ms'),
-            'direct_fails': direct.get('failures', 0),
-            'proxy_fails': best_proxy.get('failures', 0),
-        }
-    return {'enabled': True, 'hosts': hosts}
+    return dict(
+        _rust_call(
+            'net_routes.status_summary',
+            {'status': manager.status()},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def export_fabric_observations(
@@ -771,53 +584,38 @@ def export_fabric_observations(
     ttl_seconds: float = 300.0,
     route_manager: RouteManager | None = None,
 ) -> list[dict]:
-    """Project live RouteManager per-origin health as `NetworkObservation` records.
-
-    Single source of truth: reads `RouteManager`'s health table without
-    duplicating backoff timers, circuit breakers or EWMA calculations.
-    """
     rm = route_manager or manager
     now_mono = rm._clock()
     now_wall = time.time()
-    by_origin: dict[str, dict] = {}
+    rows = []
     with rm._lock:
         for (origin, _route_id), state in rm._health.items():
             if not origin:
                 continue
-            if state.has_success and state.consecutive_failures == 0 and now_mono >= state.circuit_until:
-                obs_state = 'reachable'
-            elif state.failure_kind == 'policy_blocked':
-                obs_state = 'policy_denied'
-            elif state.failure_kind == 'proxy_auth':
-                obs_state = 'auth_required'
-            elif state.has_success and state.consecutive_failures > 0:
-                obs_state = 'degraded'
-            elif state.consecutive_failures > 0:
-                obs_state = 'unavailable'
-            else:
-                obs_state = 'unknown'
-            observed_mono = max(state.last_success, state.last_failure, state.last_probe)
-            age_s = max(0.0, now_mono - observed_mono) if observed_mono > 0 else 0.0
-            observed_at = max(0.0, now_wall - age_s)
-            evidence_source = 'real_request' if state.samples > 0 else 'probe'
-            protocol = 'https' if origin.startswith('https://') else 'http'
-            candidate = {
-                'source_node_id': str(home_node_id),
-                'target': str(origin),
-                'access_kind': 'local',
-                'protocol': protocol,
-                'state': obs_state,
-                'evidence_source': evidence_source,
-                'observed_at': observed_at,
-                'ttl_seconds': float(max(1.0, ttl_seconds)),
-                'revision': int(state.request_revision),
-                **({'latency_ms': round(float(state.ewma_ms), 1)}
-                   if state.ewma_ms is not None else {}),
-            }
-            prev = by_origin.get(origin)
-            if prev is None or (
-                (obs_state == 'reachable' and prev['state'] != 'reachable')
-                or candidate['observed_at'] > prev['observed_at']
-            ):
-                by_origin[origin] = candidate
-    return list(by_origin.values())
+            rows.append({
+                'origin': origin,
+                'has_success': state.has_success,
+                'consecutive_failures': state.consecutive_failures,
+                'circuit_until': state.circuit_until,
+                'failure_kind': state.failure_kind,
+                'last_success': state.last_success,
+                'last_failure': state.last_failure,
+                'last_probe': state.last_probe,
+                'samples': state.samples,
+                'request_revision': state.request_revision,
+                'ewma_ms': state.ewma_ms,
+            })
+    return list(
+        _rust_call(
+            'net_routes.export_fabric_observations',
+            {
+                'health_rows': rows,
+                'home_node_id': str(home_node_id),
+                'ttl_seconds': float(ttl_seconds),
+                'now_mono': float(now_mono),
+                'now_wall': float(now_wall),
+            },
+            sanitize=True,
+            strict=False,
+        )
+    )

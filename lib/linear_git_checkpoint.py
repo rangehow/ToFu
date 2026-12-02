@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from lib._core_lib_rust_bridge import RustRpcError, call as _rust_call
 from lib.git_checkpoint_policy import (
     forbidden_checkpoint_paths,
     semantic_gate_paths,
@@ -292,12 +293,7 @@ def resolve_publication_mode(project_path: str | Path) -> dict[str, Any]:
 
 
 def _valid_source_ref(value: str) -> bool:
-    if value == 'HEAD' or re.fullmatch(r'[0-9a-fA-F]{40,64}', value):
-        return True
-    if not value.startswith('refs/') or not _SAFE_REF_RE.fullmatch(value):
-        return False
-    return not any(token in value for token in ('..', '@{', '//')) \
-        and not value.endswith(('/', '.lock', '.'))
+    return bool(_rust_call('lgc.valid_source_ref', {'value': str(value)}))
 
 
 def preferred_export_ref(project_path: str | Path) -> str:
@@ -609,20 +605,10 @@ def _changed_paths(root: Path, old_sha: str, target_sha: str) -> list[str]:
         'diff', '--name-status', '--find-renames',
         '--diff-filter=ACMRD', '-z', old_sha, target_sha,
     ], check=True)
-    tokens = [token for token in process.stdout.split('\0') if token]
-    paths: list[str] = []
-    index = 0
-    while index < len(tokens):
-        status = tokens[index]
-        index += 1
-        count = 2 if status[:1] in {'R', 'C'} else 1
-        entry_paths = tokens[index:index + count]
-        if len(entry_paths) != count:
-            raise LinearCheckpointError(
-                'Git returned malformed name-status data')
-        paths.extend(entry_paths)
-        index += count
-    return paths
+    try:
+        return list(_rust_call('lgc.parse_changed_paths_z', {'stdout': process.stdout}))
+    except (RustRpcError, ValueError) as exc:
+        raise LinearCheckpointError(str(exc)) from None
 
 
 def _worktree_matches_index(root: Path, env: dict[str, str],
@@ -1224,15 +1210,14 @@ def _own_paths_retry(task: dict[str, Any], root: Path, whole: dict[str, Any],
 
 
 def _tree_changes(root: Path, old_sha: str, new_sha: str):
-    tokens = _git(root, ['diff-tree', '-r', '-z', '--no-renames', '--no-abbrev',
-                         old_sha, new_sha], check=True).stdout.split('\0')
-    changes = []
-    for meta, path in zip(tokens[0::2], tokens[1::2]):
-        old_mode, new_mode, old_oid, new_oid, _status = meta.lstrip(':').split(' ')
-        changes.append((path,
-                        None if not old_mode.strip('0') else (old_mode, old_oid),
-                        None if not new_mode.strip('0') else (new_mode, new_oid)))
-    return changes
+    stdout = _git(root, ['diff-tree', '-r', '-z', '--no-renames', '--no-abbrev',
+                         old_sha, new_sha], check=True).stdout
+    raw = _rust_call('lgc.parse_tree_changes_z', {'stdout': stdout})
+    return [
+        (item[0], tuple(item[1]) if item[1] is not None else None,
+         tuple(item[2]) if item[2] is not None else None)
+        for item in raw
+    ]
 
 
 def _index_entries(root: Path, paths: list[str]) -> dict[str, list[list[str]]]:
@@ -1256,17 +1241,7 @@ def _operation_in_progress(root: Path) -> bool:
 
 @contextlib.contextmanager
 def _prepared_index_publication(root, base_sha, target_sha):
-    """Hold Git's index.lock and prepare only the entries this publication moves.
-
-    For each path base->target changes, an entry still holding the base version
-    moves to the target and one already at the target stays. An entry another
-    writer staged differently, flagged assume-unchanged/skip-worktree or left
-    unmerged is preserved, so their staged work survives and never blocks
-    publication. The prepared index is installed only after the caller moved
-    the refs and HEAD is the target; a refused CAS removes only our lock. A
-    busy index or an operation in progress raises ``_PublicationDeferred``.
-    Yields whether every changed path's entry now matches the target.
-    """
+    """Hold Git's index.lock and prepare only the entries this publication moves."""
     raw = _git(root, ['rev-parse', '--git-path', 'index'], check=True).stdout.strip()
     index_path = (root / raw).resolve()
     lock_path = Path(str(index_path) + '.lock')
@@ -1283,38 +1258,37 @@ def _prepared_index_publication(root, base_sha, target_sha):
         with os.fdopen(descriptor, 'wb') as stream:
             if _operation_in_progress(root):
                 raise _PublicationDeferred('A Git operation is in progress in the checkout')
-            changes = _tree_changes(root, base_sha, target_sha)
-            entries = (_index_entries(root, [path for path, _old, _new in changes])
-                       if index_path.is_file() else None)
-            moves, preserved = [], []
-            for path, old, new in changes:
-                records = [] if entries is None else entries.get(path, [])
-                actual = None
-                if records:
-                    tag, mode, oid, stage = records[0]
-                    if len(records) > 1 or tag != 'H' or stage != '0':
-                        preserved.append(path)
-                        continue
-                    actual = (mode, oid)
-                if entries is not None and actual == new:
-                    continue
-                if entries is not None and actual == old:
-                    moves.append((path, new))
-                else:
-                    preserved.append(path)
-            if moves:
+            diff_stdout = _git(
+                root, ['diff-tree', '-r', '-z', '--no-renames', '--no-abbrev',
+                       base_sha, target_sha], check=True).stdout
+            changed_paths = [
+                item[0] for item in _rust_call('lgc.parse_tree_changes_z', {'stdout': diff_stdout})
+            ]
+            ls_stdout = None
+            if index_path.is_file():
+                ls_stdout = (
+                    _git(root, ['--literal-pathspecs', 'ls-files', '-s', '-v', '-z',
+                                '--', *changed_paths], check=True).stdout
+                    if changed_paths else ''
+                )
+            plan = _rust_call('lgc.plan_index_publication', {
+                'diff_tree_stdout': diff_stdout,
+                'ls_files_stdout': ls_stdout,
+                'oid_length': len(base_sha),
+            })
+            if plan['has_moves']:
                 fd, temporary = tempfile.mkstemp(prefix='tofu-linear-index-')
                 os.close(fd)
                 shutil.copyfile(index_path, temporary)
                 _git(root, ['update-index', '-z', '--index-info'],
-                     input_text=_index_info(moves, len(base_sha)),
+                     input_text=plan['index_info'],
                      env={'GIT_INDEX_FILE': temporary}, check=True)
                 with open(temporary, 'rb') as prepared:
                     shutil.copyfileobj(prepared, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
                 install = True
-        yield not preserved
+        yield bool(plan['synchronized'])
         if install and _revision(root, 'HEAD') == target_sha:
             os.replace(lock_path, index_path)
             lock_owned = False
@@ -1531,17 +1505,7 @@ def settle_task_checkpoint(
             }
         results.append(row)
 
-    statuses = {str(row.get('status') or '') for row in results}
-    if statuses == {'no_changes'}:
-        status = 'no_changes'
-    elif statuses == {'deferred'}:
-        status = 'deferred'
-    elif statuses == {'error'}:
-        status = 'error'
-    elif 'error' in statuses or 'deferred' in statuses:
-        status = 'partial'
-    else:
-        status = 'committed'
+    status = str(_rust_call('lgc.aggregate_settlement_status', {'results': results}))
     payload = {
         'schema': 'tofu.linear-git-checkpoint/v2',
         'status': status, 'repositories': results,

@@ -60,6 +60,7 @@ from typing import Any
 import orjson
 from quart import Response, jsonify, request
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.error_envelope import BadRequest, from_exception, make_envelope
 from lib.http_transport.json_response import owned_json_response
 from lib.log import get_logger
@@ -199,80 +200,19 @@ def _v4_error_response(error: Any, *, status: int,
     )
     if not is_api_v4_path(path) or request_uses_native_response_contract():
         return None
-
-    titles = {
-        400: 'Bad request',
-        401: 'Authentication required',
-        403: 'Permission denied',
-        404: 'Resource not found',
-        405: 'Method not allowed',
-        409: 'Conflict',
-        413: 'Payload too large',
-        426: 'API client upgrade required',
-        429: 'Rate limit exceeded',
-        500: 'Internal server error',
-        503: 'Service unavailable',
-    }
-    codes = {
-        400: 'bad_request',
-        401: 'unauthorized',
-        403: 'permission_denied',
-        404: 'not_found',
-        405: 'method_not_allowed',
-        409: 'conflict',
-        413: 'payload_too_large',
-        426: 'api_version_upgrade_required',
-        429: 'rate_limited',
-        500: 'internal_error',
-        503: 'service_unavailable',
-    }
-    detail = titles.get(status, 'The API v4 request failed.')
-    code = codes.get(status, 'http_error')
-    if status == 500 and public_500_detail:
-        # A route must explicitly attest that this detail is safe to publish.
-        # Never infer disclosure safety from an arbitrary error envelope.
-        detail = public_500_detail
-    elif status != 500 and isinstance(error, str) and error.strip():
-        detail = error.strip()
-    elif status != 500 and isinstance(error, dict):
-        # A typed envelope carries the occurrence-specific text in ``detail``
-        # and a generic bilingual title in ``message``; RFC 7807 ``detail``
-        # is the occurrence-specific member, so prefer it (the generic title
-        # already rides in the problem ``title``).
-        message = error.get('detail') or error.get('message')
-        if isinstance(message, str) and message.strip():
-            detail = message.strip()
-        kind = error.get('kind')
-        if isinstance(kind, str):
-            candidate = kind.lower().replace('-', '_')
-            if (candidate and candidate[0].isalpha()
-                    and candidate.replace('_', '').isalnum()):
-                code = candidate
-    # An explicit ``error_code`` extra is the route's deliberate wire
-    # contract (docs/contracts/API_CONTRACT.md promises e.g. ``paper_source_required``
-    # on the 400 body, and the frontend retry classifier reads
-    # ``problem.code``). Dropping it at the v4 boundary silently disabled
-    # those client flows, so it outranks the status-table/kind fallback.
-    explicit_code = (extras or {}).get('error_code')
-    if status != 500 and isinstance(explicit_code, str):
-        candidate = explicit_code.strip().lower().replace('-', '_')
-        if (candidate and candidate[0].isalpha()
-                and candidate.replace('_', '').isalnum()):
-            code = candidate
-    receipt_members = None
-    if status != 500 and extras:
-        receipt_members = {
-            key: extras[key]
-            for key in _V4_PROBLEM_RECEIPT_KEYS
-            if key in extras
-        } or None
+    spec = _rust_call('api_resp.v4_problem_spec', {
+        'error': error,
+        'status': int(status),
+        'extras': extras or {},
+        'public_500_detail': public_500_detail,
+    }, sanitize=True, strict=False)
     return problem_response(
         status=status,
-        code=code,
-        title=titles.get(status, 'HTTP error'),
-        detail=detail,
+        code=str(spec['code']),
+        title=str(spec['title']),
+        detail=str(spec['detail']),
         instance=path,
-        extra_members=receipt_members,
+        extra_members=spec.get('receipt_members'),
     )
 
 

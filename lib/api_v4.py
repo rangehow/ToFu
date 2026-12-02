@@ -18,6 +18,7 @@ from typing import Any, TypeVar, cast
 
 from quart import Blueprint, Response, current_app, has_request_context, request
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.generated_api_v4_constants import (
     API_MAJOR,
     API_RELEASE_STAGE,
@@ -129,12 +130,12 @@ def active_api_major(app: Any) -> int:
 
 def legacy_api_requires_upgrade(path: str, *, active_major: int) -> bool:
     """Return whether a path belongs to a retired native API major."""
-    if active_major < API_MAJOR:
-        return False
-    return any(
-        path == prefix or path.startswith(prefix + '/')
-        for prefix in LEGACY_API_PREFIXES
-    )
+    return bool(_rust_call('api_v4.legacy_requires_upgrade', {
+        'path': str(path),
+        'active_major': int(active_major),
+        'api_major': int(API_MAJOR),
+        'legacy_prefixes': list(LEGACY_API_PREFIXES),
+    }))
 
 
 def problem_response(
@@ -233,11 +234,7 @@ _ROUTE_LAMBDA_CELLS = 5
 
 def _rewrite_path(rule: str) -> str:
     """Swap a leading ``/api/v1`` prefix for ``/api/v4`` (anchored)."""
-    if rule == V1_PATH_PREFIX:
-        return V4_PATH_PREFIX
-    if rule.startswith(V1_PATH_PREFIX + '/'):
-        return V4_PATH_PREFIX + rule[len(V1_PATH_PREFIX):]
-    return rule
+    return str(_rust_call('api_v4.rewrite_path', {'rule': str(rule)}))
 
 
 def _is_route_lambda(func: Any) -> bool:
@@ -356,15 +353,11 @@ def success_envelope(
     data: Any, *, request_id: str, server_time_ms: int,
 ) -> dict[str, Any]:
     """Project one domain JSON value without inventing a domain wrapper."""
-    body: Any = dict(cast(Mapping[str, Any], data)) if isinstance(data, dict) else data
-    if isinstance(body, dict):
-        envelope_body = cast(dict[str, Any], body)
-        if envelope_body.get('ok') is True:
-            envelope_body.pop('ok')
-    return {
-        'data': body,
-        'meta': {'requestId': request_id, 'serverTimeMs': server_time_ms},
-    }
+    return cast(dict[str, Any], _rust_call('api_v4.success_envelope', {
+        'data': data,
+        'request_id': str(request_id),
+        'server_time_ms': int(server_time_ms),
+    }, sanitize=True, strict=False))
 
 
 def _is_product_json_success(response: Any) -> bool:

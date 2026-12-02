@@ -10,10 +10,10 @@ CompletionOwnerAbsent; the command registry decides whether that is final.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 import time
 from typing import Any, Callable
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 from lib.storage.errors import StorageError
 from lib.project_dispatch.admission import KEY as DISPATCH_ADMISSION_KEY
@@ -114,46 +114,11 @@ _COMPLETION_ATTEMPT_FIELDS = frozenset({
 
 
 def completion_delivery_config(config: dict | None) -> dict:
-    """Keep execution policy/preferences without copying a settled attempt."""
-    original = config or {}
-    cleaned = {key: value for key, value in original.items()
-               if (key == DISPATCH_ADMISSION_KEY
-                   or not str(key).startswith(('_', 'checkpoint')))
-               and key not in _COMPLETION_ATTEMPT_FIELDS
-               and key not in {'canonicalProjectPath', 'canonicalProjectPaths',
-                               'workspaceRuntimeRoots'}}
-    # A new task cannot inherit the settled task's registered checkout. Use
-    # only the canonical roots recorded by admission, never inspect/adopt peers.
-    mappings = []
-    primary, canonical = original.get('projectPath'), original.get('canonicalProjectPath')
-    if isinstance(primary, str) and isinstance(canonical, str) and canonical:
-        mappings.append((primary, canonical))
-    extras, canonical_extras = original.get('projectPaths'), original.get('canonicalProjectPaths')
-    if (isinstance(extras, list) and isinstance(canonical_extras, list)
-            and len(extras) == len(canonical_extras)):
-        mappings.extend((source, target) for source, target in zip(extras, canonical_extras)
-                        if isinstance(source, str) and isinstance(target, str) and target)
-    mappings.sort(key=lambda pair: -len(pair[0]))
-
-    def canonical_path(value):
-        if not isinstance(value, str) or not Path(value).is_absolute():
-            return value
-        for source, target in mappings:
-            if not Path(source).is_absolute() or not Path(target).is_absolute():
-                continue
-            try:
-                suffix = Path(value).relative_to(source)
-            except ValueError:
-                continue
-            return str(Path(target) / suffix)
-        return value
-
-    if 'projectPath' in cleaned:
-        cleaned['projectPath'] = canonical_path(cleaned['projectPath'])
-    for key in ('projectPaths', 'readOnlyPaths'):
-        if isinstance(cleaned.get(key), list):
-            cleaned[key] = [canonical_path(path) for path in cleaned[key]]
-    return cleaned
+    """Keep execution policy/preferences without copying a settled attempt (pure-Rust backed)."""
+    return dict(_rust_call('bg_deliv.completion_config', {
+        'config': config or {},
+        'dispatch_admission_key': DISPATCH_ADMISSION_KEY,
+    }, sanitize=True, strict=False))
 
 
 def _settled(turn, attempt) -> bool:
@@ -263,25 +228,15 @@ def settle_closed_dispatch_completion(config, receipts, *, conv_id, user_id):
     if not isinstance(attempt, dict) or attempt.get('status') in {'pending', 'running'}:
         return True
 
-    deliveries = [{
-        'queueId': row['queueId'],
-        'commandId': (row.get('payload') or {}).get('_backgroundCommand'),
-        'value': (row.get('payload') or {}).get('text') or '',
-        'backgroundCommand': row.get('backgroundCommand'),
-    } for row in receipts if isinstance(row.get('queueId'), str)
-            and isinstance((row.get('payload') or {}).get('_backgroundCommand'), str)
-            and (row.get('payload') or {}).get('text')]
+    extracted = _rust_call('bg_deliv.extract_deliveries', {'receipts': list(receipts)},
+                           sanitize=True, strict=False)
+    deliveries = extracted['deliveries']
     if not deliveries:
         remember(turn, None)
         return True
     receipt = background_command_injection_record({
         'roundNum': 0,
-        'previews': [{
-            'queueId': item['queueId'], 'commandId': item['commandId'],
-            'text': item['value'][:1200], 'textTruncated': len(item['value']) > 1200,
-            **({'backgroundCommand': item['backgroundCommand']}
-               if isinstance(item.get('backgroundCommand'), dict) else {}),
-        } for item in deliveries],
+        'previews': extracted['previews'],
     }, attempt_id=execution['attemptId'])
     if (remembered is not None and remembered.turn_id == execution['turnId']
             and remembered.block_id == receipt['blockId']

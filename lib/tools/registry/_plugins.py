@@ -16,11 +16,11 @@ mirroring the monolith's import-time side-effect order.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import replace
 from typing import Any
 
 from lib.log import get_logger
+from lib.tools import _rust_bridge as _bridge
 
 from lib.tools.registry._spec import (
     ToolSpec,
@@ -146,63 +146,17 @@ _DEFAULT_PLUGINS_ENV = 'TOFU_DEFAULT_TOOL_PLUGINS'
 
 
 def _parse_plugin_spec(value: Any) -> set[str] | None:
-    """Normalise a raw plugins value into an allow-list set (or ``None``).
-
-    Accepts:
-      * ``'*'`` / ``['*']`` / ``'all'`` → ``None`` (gate fully open, ALL
-        plugins visible).
-      * a comma/space-separated string  → set of names.
-      * a list/tuple/set of names       → set of names.
-      * ``None`` / ``''`` / ``[]``      → empty set (NO plugins visible).
-
-    The ``'*'`` sentinel maps to ``None`` because that is exactly the
-    ``ToolContext.enabled_plugins`` value meaning "allow everything".
-    """
-    if value is None:
-        return set()
-    if isinstance(value, str):
-        v = value.strip()
-        if v in ('*', 'all'):
-            return None
-        if not v:
-            return set()
-        return {tok for tok in re.split(r'[,\s]+', v) if tok}
-    if isinstance(value, (list, tuple, set)):
-        items = {str(x).strip() for x in value if str(x).strip()}
-        if '*' in items or 'all' in items:
-            return None
-        return items
-    logger.debug('[ToolRegistry] ignoring unrecognised plugins value: %r', value)
-    return set()
+    """Normalise a raw plugins value into an allow-list set (or ``None``)."""
+    res = _bridge.call('parse_plugin_spec', {'value': value}, sanitize=True)
+    return None if res is None else set(res)
 
 
 def resolve_enabled_plugins(cfg: dict[str, Any]) -> set[str] | None:
-    """Resolve the per-request plugin allow-list for :class:`ToolContext`.
-
-    Resolution order (first non-absent wins):
-
-    1. ``cfg['plugins']`` — request-scoped. A headless caller sets this via
-       ``config.plugins`` on ``/api/v1/agent/run`` (or any orchestrator cfg).
-    2. ``TOFU_DEFAULT_TOOL_PLUGINS`` env var — deployment-wide default. A
-       dedicated single-tenant install (e.g. liantong's ``app/`` copy) sets
-       this once so it never has to pass ``plugins`` per request.
-    3. Neither set → **fail-closed**: empty set → NO third-party plugins.
-
-    Each level accepts the :func:`_parse_plugin_spec` vocabulary, including the
-    ``'*'`` wildcard (→ ``None`` = all plugins visible).
-
-    Returns:
-        ``None`` (all plugins), ``set()`` (none), or a set of plugin names.
-    """
-    if 'plugins' in cfg:
-        return _parse_plugin_spec(cfg.get('plugins'))
+    """Resolve the per-request plugin allow-list for :class:`ToolContext`."""
     env = os.environ.get(_DEFAULT_PLUGINS_ENV)
-    selected = _parse_plugin_spec(env) if env is not None else set()
-    if selected is not None:
-        for flag, plugin in {'imageGenEnabled': 'image_generation',
-                             'paperEnabled': 'papers',
-                             'productionEnabled': 'production',
-                             'localServeEnabled': 'local_models'}.items():
-            if cfg.get(flag) is True:
-                selected.add(plugin)
-    return selected
+    res = _bridge.call(
+        'resolve_enabled_plugins',
+        {'cfg': dict(cfg) if isinstance(cfg, dict) else {}, 'default_env': env},
+        sanitize=True,
+    )
+    return None if res is None else set(res)

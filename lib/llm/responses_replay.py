@@ -1,30 +1,12 @@
-"""Derived Responses replay-order witnesses; no execution or storage authority.
+"""Derived Responses replay-order witnesses; no execution or storage authority (Rust-backed)."""
 
-capture_replay_order appends bounded position references to the existing private
-native sidecar, never another copy of function arguments. ordered_replay verifies
-canonical projection and native-item digests before interleaving current calls.
-A witness detects local changes; it cannot certify decryptability or portability.
-Depends only on the stdlib and the stdlib-only state-origin marker owner, so
-checked cross-protocol conversion can recognize the internal markers without
-importing a provider package.
-"""
-
-from collections import defaultdict, deque
-from copy import deepcopy
-import hashlib
-import json
-
+from lib.llm._rust_bridge import RustRpcError, call as _rust_call
 from lib.llm.responses_state_origin import STATE_ORIGIN_TYPE
 
 REPLAY_ORDER_TYPE = 'tofu_replay_order'
 CUSTOM_CALLS_TYPE = 'tofu_custom_call_projection'
-
-
-def custom_arguments(raw):
-    """Represent a Responses freeform string in the canonical JSON-object IR."""
-    return json.dumps({'input': raw}, ensure_ascii=False, separators=(',', ':'))
-MAX_REPLAY_ORDER_ENTRIES = 4096  # The existing Responses output-index vocabulary.
-MAX_REPLAY_MESSAGE_TEXT_BYTES = 256 * 1024  # Existing phase replay text boundary.
+MAX_REPLAY_ORDER_ENTRIES = 4096
+MAX_REPLAY_MESSAGE_TEXT_BYTES = 256 * 1024
 
 
 class ReplayOrderError(ValueError):
@@ -35,378 +17,99 @@ class ReplayOrderError(ValueError):
         super().__init__(code)
 
 
-def _digest(value):
+def _call_replay(op, payload, *, strict_json=False):
     try:
-        encoded = json.dumps(value, sort_keys=True, separators=(',', ':'),
-                             ensure_ascii=False, allow_nan=False).encode('utf-8')
+        return _rust_call(op, payload, strict_json=strict_json)
+    except RustRpcError as exc:
+        raise ReplayOrderError(exc.code or 'native_replay_projection_mismatch') from None
     except (TypeError, ValueError, RecursionError, UnicodeError):
         raise ReplayOrderError() from None
-    return hashlib.sha256(encoded).hexdigest()
 
 
-def _call_projection(call):
-    function = call.get('function') or {}
-    projected = {'id': call.get('id', ''), 'type': call.get('type', 'function'),
-                 'name': function.get('name', ''),
-                 'arguments': function.get('arguments', '')}
-    if call.get('caller') is not None:
-        projected['caller'] = call['caller']
-    return projected
+def custom_arguments(raw):
+    """Represent a Responses freeform string in the canonical JSON-object IR."""
+    return _rust_call("replay_custom_arguments", {"raw": raw})
 
 
-def _projection(message):
-    # The outbound adapter gives native blocks precedence over projected prose.
-    # Binding only `content` would let a later redaction override replay stale
-    # Responses text. A different effective carrier invalidates the witness.
-    content = message.get('_anthropic_content_blocks') or message.get('content') or ''
-    # Tool-round reconstruction strips outer prose whitespace. This known
-    # projection is not permission to normalize arguments or opaque values.
-    if isinstance(content, str):
-        content = content.strip()
-    return {'content': content,
-            'calls': [_call_projection(call)
-                      for call in message.get('tool_calls') or []]}
-
-
-def _native_call_projection(item, reverse):
-    projected = {'id': item.get('call_id', ''), 'type': 'function',
-                 'name': reverse.get(item.get('name', ''), item.get('name', '')),
-                 'arguments': (custom_arguments(item.get('input', ''))
-                               if item.get('type') == 'custom_tool_call'
-                               else item.get('arguments') or '')}
-    caller = deepcopy(item.get('caller'))
-    agent = item.get('agent')
-    if isinstance(agent, dict) and agent.get('agent_name'):
-        if caller is None:
-            caller = {'type': 'multi_agent'}
-        if isinstance(caller, dict):
-            caller['agent_name'] = agent['agent_name']
-    if caller is not None:
-        projected['caller'] = caller
-    return projected
+def _digest(value):
+    return _call_replay("replay_canonical_digest", {"value": value}, strict_json=True)
 
 
 def capture_custom_calls(output, message, *, tool_name_reverse=None):
     """Bind only occurrence indices to canonical calls, never retain executable input."""
-    native = [item for item in output or ()
-              if isinstance(item, dict) and item.get('type') in
-              ('function_call', 'custom_tool_call')]
-    indices = [index for index, item in enumerate(native)
-               if item.get('type') == 'custom_tool_call']
-    if not indices:
-        return None
-    calls = message.get('tool_calls') or []
-    reverse = tool_name_reverse or {}
-    try:
-        if (len(native) != len(calls) or any(
-                _native_call_projection(item, reverse) != _call_projection(call)
-                for item, call in zip(native, calls))):
-            raise ReplayOrderError()
-        return {'type': CUSTOM_CALLS_TYPE, 'version': 1, 'indices': indices,
-                'indices_digest': _digest(indices),
-                'projection_digest': _digest([_call_projection(call) for call in calls])}
-    except (ReplayOrderError, AttributeError, TypeError):
-        return {'type': CUSTOM_CALLS_TYPE, 'version': 1, 'error': True}
+    return _rust_call("replay_capture_custom_calls", {
+        "output": list(output or ()),
+        "message": message if isinstance(message, dict) else {},
+        "reverse": dict(tool_name_reverse or {}),
+    })
 
 
 def custom_call_indices(message):
     """Validate the occurrence witness against the current canonical calls."""
-    markers = [item for item in message.get('_responses_items') or ()
-               if isinstance(item, dict) and item.get('type') == CUSTOM_CALLS_TYPE]
-    if not markers:
+    if not isinstance(message, dict):
         return frozenset()
-    if len(markers) != 1:
-        raise ReplayOrderError()
-    marker = markers[0]
-    indices = marker.get('indices')
-    calls = message.get('tool_calls') or []
-    if (marker.get('version') != 1 or marker.get('error')
-            or not isinstance(indices, list) or not indices
-            or any(type(i) is not int or i < 0 or i >= len(calls) for i in indices)
-            or len(set(indices)) != len(indices)
-            or marker.get('indices_digest') != _digest(indices)
-            or marker.get('projection_digest') != _digest([_call_projection(call) for call in calls])):
-        raise ReplayOrderError()
+    indices = _call_replay("replay_custom_call_indices", {"message": message})
     return frozenset(indices)
 
 
-def _message_item(item):
-    if item.get('role', 'assistant') != 'assistant' or item.get('agent') is not None:
-        raise ReplayOrderError('native_replay_unrepresentable')
-    parts = item.get('content') or []
-    if not isinstance(parts, list):
-        raise ReplayOrderError('native_replay_unrepresentable')
-    saved_parts = []
-    for part in parts:
-        field = ({'output_text': 'text', 'refusal': 'refusal'}.get(part.get('type'))
-                 if isinstance(part, dict) else None)
-        if field is None or not isinstance(part.get(field), str):
-            raise ReplayOrderError('native_replay_unrepresentable')
-        saved_parts.append({'type': part['type'], field: part[field]})
-    saved = {'type': 'message', 'role': 'assistant', 'content': saved_parts}
-    if 'phase' in item:
-        if item['phase'] not in ('commentary', 'final_answer', None):
-            raise ReplayOrderError('native_replay_unrepresentable')
-        saved['phase'] = item['phase']
-    return saved
-
-
 def capture_replay_order(output, message, native_items, *, tool_name_reverse=None):
-    """Retain an order witness only when native state meets prose or calls.
-
-    Optional phase-only replay keeps its existing representation and overflow
-    behavior. Unrepresentable mandatory interleaving retains a fixed refusal
-    marker, not a truncated apparently-valid native sequence.
-    """
-    saved = list(native_items or [])
-    opaque_indices = [index for index, item in enumerate(saved)
-                      if item.get('type') != 'message']
-    if not opaque_indices and not any(
-            item.get('type') == 'custom_tool_call' for item in output or ()):
-        return saved
-    # Canonical opaque -> prose -> calls already preserves the native order.
-    # Historical sidecars need no new marker or duplicated phase text there.
-    kinds = [item.get('type') for item in output or []]
-    ranks = [2 if kind in ('function_call', 'custom_tool_call') else 1 if kind == 'message' else 0
-             for kind in kinds]
-    if ranks == sorted(ranks):
-        return saved
-    marker = {'type': REPLAY_ORDER_TYPE, 'version': 1}
-    try:
-        if len(output) > MAX_REPLAY_ORDER_ENTRIES:
-            raise ReplayOrderError('native_replay_unrepresentable')
-        call_positions = defaultdict(deque)
-        for index, call in enumerate(message.get('tool_calls') or []):
-            call_positions[_digest(_call_projection(call))].append(index)
-        opaque_queue = deque(opaque_indices)
-        phase_positions = defaultdict(deque)
-        for index, item in enumerate(saved):
-            if item.get('type') == 'message':
-                phase_positions[_digest(item)].append(index)
-        sequence = []
-        text_parts = []
-        text_bytes = 0
-        reverse = tool_name_reverse or {}
-        for item in output:
-            kind = item.get('type')
-            if kind in ('function_call', 'custom_tool_call'):
-                positions = call_positions[_digest(_native_call_projection(item, reverse))]
-                if not positions:
-                    raise ReplayOrderError()
-                sequence.append(['call', positions.popleft()])
-            elif kind == 'message':
-                projected = _message_item(item)
-                for part in projected['content']:
-                    text = part.get('text', part.get('refusal', ''))
-                    text_bytes += len(text.encode('utf-8'))
-                    if text_bytes > MAX_REPLAY_MESSAGE_TEXT_BYTES:
-                        raise ReplayOrderError('native_replay_unrepresentable')
-                    text_parts.append(text)
-                positions = phase_positions[_digest(projected)]
-                if positions:
-                    index = positions.popleft()
-                else:
-                    index = len(saved)
-                    saved.append(projected)
-                sequence.append(['item', index])
-            elif opaque_queue and saved[opaque_queue[0]] == item:
-                sequence.append(['item', opaque_queue.popleft()])
-        if opaque_queue or any(call_positions.values()):
-            raise ReplayOrderError()
-        content = message.get('content') or ''
-        if not isinstance(content, str) or not any(
-                content.strip() == separator.join(text for text in text_parts if text).strip()
-                for separator in ('', '\n')):
-            raise ReplayOrderError()
-        marker.update(sequence=sequence, sequence_digest=_digest(sequence),
-                      projection_digest=_digest(_projection(message)), native_digest=_digest(saved))
-    except (ReplayOrderError, AttributeError, TypeError, UnicodeError):
-        # Keep the original native values. Nothing from a partial projection
-        # may be mistaken for an executable replay plan.
-        saved = list(native_items or [])
-        marker['error'] = 'native_replay_unrepresentable'
-    return [*saved, marker]
+    """Retain an order witness only when native state meets prose or calls."""
+    return _rust_call("replay_capture_order", {
+        "output": list(output or ()),
+        "message": message if isinstance(message, dict) else {},
+        "native_items": list(native_items or ()),
+        "reverse": dict(tool_name_reverse or {}),
+        "max_entries": int(MAX_REPLAY_ORDER_ENTRIES),
+        "max_text_bytes": int(MAX_REPLAY_MESSAGE_TEXT_BYTES),
+    })
 
 
 def ordered_replay(message, function_calls, *, allowed_types,
                    omit_unencrypted_reasoning=False):
-    """Return proven order, or None for historical sidecars without a witness.
-
-    Function references select current, already-validated canonical wire calls;
-    they can never resurrect captured arguments, approvals, or removed calls.
-    """
-    stored = message.get('_responses_items') or []
-    markers = [item for item in stored
-               if isinstance(item, dict) and item.get('type') == REPLAY_ORDER_TYPE]
-    if not markers:
-        return None
-    if len(markers) != 1:
-        raise ReplayOrderError()
-    marker = markers[0]
-    # Dispatch appends the state-origin marker after this witness was
-    # captured; it is provenance, not native output, so the digests skip it.
-    native = [item for item in stored
-              if item.get('type') not in (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE, CUSTOM_CALLS_TYPE)]
-    if len(native) > MAX_REPLAY_ORDER_ENTRIES:
-        raise ReplayOrderError()
-    if marker.get('error'):
-        raise ReplayOrderError('native_replay_unrepresentable')
-    sequence = marker.get('sequence')
-    if (marker.get('version') != 1 or not isinstance(sequence, list)
-            or len(sequence) > MAX_REPLAY_ORDER_ENTRIES
-            or marker.get('sequence_digest') != _digest(sequence)
-            or marker.get('projection_digest') != _digest(_projection(message))
-            or marker.get('native_digest') != _digest(native)):
-        raise ReplayOrderError()
-    seen_items = set()
-    seen_calls = set()
-    out = []
-    for reference in sequence:
-        if (not isinstance(reference, list) or len(reference) != 2
-                or not isinstance(reference[1], int) or isinstance(reference[1], bool)
-                or reference[1] < 0):
-            raise ReplayOrderError()
-        lane, index = reference
-        if lane == 'call':
-            if index >= len(function_calls) or index in seen_calls:
-                raise ReplayOrderError()
-            seen_calls.add(index)
-            out.append(function_calls[index])
-        elif lane == 'item':
-            if index >= len(native) or index in seen_items:
-                raise ReplayOrderError()
-            seen_items.add(index)
-            item = native[index]
-            kind = item.get('type')
-            if (omit_unencrypted_reasoning and kind == 'reasoning'
-                    and not item.get('encrypted_content')):
-                continue
-            if kind != 'message' and kind not in allowed_types:
-                raise ReplayOrderError('mandatory_continuity_unrepresentable')
-            correlation = item.get('call_id') if 'call_id' in item else item.get('id')
-            if kind in ('program', 'program_output') and not str(correlation or '').strip():
-                continue  # Existing orphan omission; no parent is fabricated.
-            out.append(deepcopy(item))
-        else:
-            raise ReplayOrderError()
-    if (seen_items != set(range(len(native)))
-            or seen_calls != set(range(len(function_calls)))):
-        raise ReplayOrderError()
-    return out
+    """Return proven order, or None for historical sidecars without a witness."""
+    res = _call_replay("replay_ordered", {
+        "message": message if isinstance(message, dict) else {},
+        "function_calls": list(function_calls or ()),
+        "allowed_types": sorted(allowed_types),
+        "omit_unencrypted_reasoning": bool(omit_unencrypted_reasoning),
+        "max_entries": int(MAX_REPLAY_ORDER_ENTRIES),
+    }, strict_json=True)
+    return res["items"] if res.get("matched") else None
 
 
-def _retired_custom_order(message, kept):
-    """Filter a proven custom ordering witness when optional reasoning retires.
-
-    Invalid witnesses are retained unchanged so the next checked conversion
-    refuses; retirement may never launder changed canonical arguments or text.
-    """
-    stored = message.get('_responses_items') or []
-    markers = [item for item in stored if isinstance(item, dict)
-               and item.get('type') == REPLAY_ORDER_TYPE]
-    if not markers or not any(isinstance(item, dict) and item.get('type') == CUSTOM_CALLS_TYPE
-                              for item in stored):
-        return []
-    if len(markers) != 1:
-        return markers
-    marker = markers[0]
-    native = [item for item in stored if item.get('type') not in
-              (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE, CUSTOM_CALLS_TYPE)]
-    try:
-        custom_call_indices(message)
-        ordered_replay(message, [{} for _ in message.get('tool_calls') or ()],
-                       allowed_types={item.get('type') for item in native})
-        kept_ids = {id(item) for item in kept}
-        indices = {}
-        for index, item in enumerate(native):
-            if id(item) in kept_ids:
-                indices[index] = len(indices)
-        sequence = []
-        for lane, index in marker['sequence']:
-            if lane == 'call':
-                sequence.append([lane, index])
-            elif index in indices:
-                sequence.append([lane, indices[index]])
-        remaining = [item for index, item in enumerate(native) if index in indices]
-        replacement = dict(marker, sequence=sequence, sequence_digest=_digest(sequence),
-                           native_digest=_digest(remaining))
-        return [replacement]
-    except (ReplayOrderError, AttributeError, TypeError, KeyError):
-        return markers
+def _sync_retired_messages(messages, updated_messages):
+    for orig, upd in zip(messages, updated_messages):
+        if not isinstance(orig, dict) or not isinstance(upd, dict):
+            continue
+        if '_responses_items' in upd:
+            if orig.get('_responses_items') != upd['_responses_items']:
+                orig['_responses_items'] = upd['_responses_items']
+        elif '_responses_items' in orig:
+            orig.pop('_responses_items', None)
 
 
 def retire_foreign_lineage_state(messages, lineage: str) -> int:
-    """Retire reasoning whose ciphertext belongs to another affinity lineage.
-
-    A lineage is the gateway's per-request account selector (the
-    ``Mt-Session-Id`` value), so state minted under another one is exactly
-    what a provider rejects as ``invalid_encrypted_content``. Rows without a
-    lineage marker keep their existing contract: unmarked history is never
-    silently dropped, and a Deployment-only route stamps none. Mutates each
-    affected message's sidecar (rebuilt as a new list) and returns how many
-    reasoning items were retired. The order witness goes with the retired
-    item; a message left with no encrypted state loses its origin marker.
-    """
-    from lib.llm.responses_state_origin import _carries_encrypted_state, _is_marker
-
-    retired = 0
-    for message in messages or ():
-        items = message.get('_responses_items') if isinstance(message, dict) else None
-        if not isinstance(items, list) or not lineage:
-            continue
-        markers = [item for item in items if _is_marker(item) and item.get('version') == 1]
-        minted_lineage = markers[-1].get('lineage') if markers else None
-        if not isinstance(minted_lineage, str) or not minted_lineage or minted_lineage == lineage:
-            continue
-        kept = [item for item in items
-                if not (isinstance(item, dict) and item.get('type') == 'reasoning'
-                        and item.get('encrypted_content'))]
-        if len(kept) == len(items):
-            continue
-        retired += len(items) - len(kept)
-        retained_order = _retired_custom_order(message, kept)
-        kept = [item for item in kept
-                if not (isinstance(item, dict) and item.get('type') == REPLAY_ORDER_TYPE)]
-        kept.extend(retained_order)
-        if not _carries_encrypted_state(kept):
-            kept = [item for item in kept if not _is_marker(item)]
-        if kept:
-            message['_responses_items'] = kept
-        else:
-            message.pop('_responses_items', None)
-    return retired
+    """Retire reasoning whose ciphertext belongs to another affinity lineage."""
+    if not messages or not lineage:
+        return 0
+    msg_list = list(messages)
+    res = _rust_call("replay_retire_foreign_lineage_state", {
+        "messages": msg_list,
+        "lineage": str(lineage),
+    })
+    count = int(res.get("count", 0))
+    if count:
+        _sync_retired_messages(msg_list, res["messages"])
+    return count
 
 
 def retire_rejected_reasoning_state(messages) -> int:
-    """Drop encrypted ``reasoning`` items a provider refused to decrypt.
-
-    Mutates each affected message's sidecar (rebuilt as a new list) and returns
-    how many items were retired. Reasoning is optional stateless replay input:
-    the model re-reasons without it. ``compaction`` state is retained because
-    it stands in for history the transcript no longer holds. The order witness
-    describes the original native sequence, so it goes too (default order then
-    applies); the origin marker goes once no ciphertext remains.
-    """
-    retired = 0
-    for message in messages or ():
-        items = message.get('_responses_items') if isinstance(message, dict) else None
-        if not isinstance(items, list):
-            continue
-        kept = [item for item in items
-                if not (isinstance(item, dict) and item.get('type') == 'reasoning'
-                        and item.get('encrypted_content'))]
-        if len(kept) == len(items):
-            continue
-        retired += len(items) - len(kept)
-        retained_order = _retired_custom_order(message, kept)
-        kept = [item for item in kept
-                if not (isinstance(item, dict) and item.get('type') == REPLAY_ORDER_TYPE)]
-        kept.extend(retained_order)
-        if not any(isinstance(item, dict) and item.get('encrypted_content') for item in kept):
-            kept = [item for item in kept
-                    if not (isinstance(item, dict) and item.get('type') == STATE_ORIGIN_TYPE)]
-        if kept:
-            message['_responses_items'] = kept
-        else:
-            message.pop('_responses_items', None)
-    return retired
+    """Drop encrypted ``reasoning`` items a provider refused to decrypt."""
+    if not messages:
+        return 0
+    msg_list = list(messages)
+    res = _rust_call("replay_retire_rejected_reasoning_state", {"messages": msg_list})
+    count = int(res.get("count", 0))
+    if count:
+        _sync_retired_messages(msg_list, res["messages"])
+    return count

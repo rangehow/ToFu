@@ -49,8 +49,12 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 import lib as _lib
+from lib.llm._rust_bridge import (
+    call as _rust_call,
+    daemon_generation as _daemon_generation,
+    queue_drop as _queue_drop,
+)
 from lib.llm._sse_framer import SSEEvent
-from lib.llm._stream_text import StreamTextBuffer
 from lib.llm.llm_errors import ProviderToolCallFloodError as ProviderToolCallFloodError
 from lib.llm._transport import StreamProgress, chat_url, headers
 from lib.llm.cache import add_cache_breakpoints
@@ -110,22 +114,10 @@ _ANTHROPIC_MODEL_EVENT_TYPES = frozenset({
 
 
 def _foreign_chat_payload_protocol(payload):
-    """Bounded protocol evidence for an otherwise unrecognized Chat payload.
-
-    Valid Chat shape and typed provider errors retain their existing parser.
-    Never log an arbitrary provider-supplied type suffix as diagnostic evidence.
-    """
-    if (not isinstance(payload, dict) or 'choices' in payload
-            or payload.get('error') is not None):
+    """Bounded protocol evidence for an otherwise unrecognized Chat payload."""
+    if not isinstance(payload, dict):
         return ''
-    kind = payload.get('type')
-    if not isinstance(kind, str):
-        return ''
-    if kind in _ANTHROPIC_MODEL_EVENT_TYPES:
-        return 'anthropic'
-    if kind.startswith('response.'):
-        return 'responses'
-    return ''
+    return _rust_call("sse_foreign_chat_payload_protocol", {"payload": payload})
 
 
 # Tool-call indices are response-local positions, not sparse storage keys. A
@@ -1051,23 +1043,106 @@ def _sent_tool_names(body) -> set[str] | frozenset[str]:
     return wire_tool_names(body.get('tools') or [])
 
 
+
+def _raise_classified_sse_error(res: dict, *, model: str, max_tokens: int,
+                                route_limit_key: str, log_prefix: str) -> None:
+    """Instantiate and raise the typed exception decided by pure-Rust `sse_classify_error`."""
+    from lib.llm.llm_errors import (
+        ContentFilterError,
+        InvalidEncryptedContentError,
+        InvalidImageError,
+        MissingRequestHeaderError,
+        ModelRefusalError,
+        ModelRouteMissingError,
+        ModelRouteUnavailableError,
+        PermissionError_,
+        ProviderInputPolicyError,
+        RequestScopedError,
+        StreamOnlyError,
+        ThinkingBlockBindingError,
+        UnsupportedRequestParameterError,
+    )
+
+    exc_class = res["exception_class"]
+    display_msg = res.get("display_msg") or ""
+    code = int(res.get("status_code") or 0)
+
+    if exc_class == "InvalidEncryptedContentError":
+        logger.warning('%s Responses encrypted state rejected — stopping without replay', log_prefix)
+        raise InvalidEncryptedContentError(param=res.get("param"))
+    if exc_class == "RateLimitError":
+        logger.warning('%s SSE rate-limit/quota detected — escalating to dispatch layer: %s',
+                       log_prefix, display_msg[:_ERR_BODY_LIMIT])
+        raise RateLimitError(
+            display_msg,
+            is_quota=bool(res.get("is_quota")),
+            is_gateway=bool(res.get("is_gateway")),
+            reason=res.get("reason") or "",
+            status_code=code,
+            is_shared_contention=bool(res.get("is_shared_contention")),
+            is_subscription_quota=bool(res.get("is_subscription_quota")),
+            retry_after_s=res.get("retry_after_s"),
+            is_credential_delivery_anomaly=bool(res.get("is_credential_delivery_anomaly")),
+        )
+    if exc_class == "ContentFilterError":
+        raise ContentFilterError(display_msg)
+    if exc_class == "PermissionError_":
+        raise PermissionError_(display_msg, status_code=code)
+    if exc_class == "PromptTooLongError":
+        logger.warning('%s Prompt too long detected in SSE error: %s',
+                       log_prefix, display_msg[:_ERR_BODY_LIMIT])
+        raise PromptTooLongError(display_msg)
+    if exc_class == "ProviderInputPolicyError":
+        raise ProviderInputPolicyError(display_msg, model=model, status_code=code or 400)
+    if exc_class == "ModelRouteMissingError":
+        raise ModelRouteMissingError(display_msg, model, status_code=code)
+    if exc_class == "ModelLimitError":
+        lim = int(res.get("detected_limit") or 0)
+        if lim:
+            _learn_model_limit(model, lim, route_key=route_limit_key)
+        raise ModelLimitError(display_msg, model, lim, max_tokens)
+    if exc_class == "ThinkingBlockBindingError":
+        raise ThinkingBlockBindingError(display_msg)
+    if exc_class == "UnsupportedRequestParameterError":
+        raise UnsupportedRequestParameterError(
+            display_msg, param=res.get("param") or "", error_code=res.get("error_code") or "",
+        )
+    if exc_class == "MissingRequestHeaderError":
+        raise MissingRequestHeaderError(
+            display_msg, header=res.get("header") or "", error_code=res.get("error_code") or "",
+        )
+    if exc_class == "InvalidImageError":
+        raise InvalidImageError(display_msg)
+    if exc_class == "StreamOnlyError":
+        raise StreamOnlyError(display_msg, model)
+    if exc_class == "RetryableAPIError":
+        logger.warning('%s SSE server error (retryable): %s',
+                       log_prefix, display_msg[:_ERR_BODY_LIMIT])
+        raise RetryableAPIError(display_msg, status_code=code)
+    if exc_class == "BadRequestError":
+        raise BadRequestError(display_msg)
+    if exc_class == "ModelRefusalError":
+        raise ModelRefusalError(model, {
+            'category': res.get("refusal_category"),
+            'explanation': res.get("refusal_explanation"),
+        })
+    if exc_class == "ModelRouteUnavailableError":
+        raise ModelRouteUnavailableError(
+            display_msg,
+            model=model,
+            status_code=code or 503,
+            error_code=res.get("error_code") or "",
+            gateway_message=res.get("gateway_message") or "",
+        )
+    if exc_class == "RequestScopedError":
+        raise RequestScopedError(display_msg, status_code=code)
+    if exc_class == "ProviderStreamError":
+        raise ProviderStreamError(display_msg)
+    raise Exception(display_msg)
+
+
 class SSEAccumulator:
-    """Transport-agnostic SSE chunk parser + assistant-message builder.
-
-    Usage::
-
-        acc = SSEAccumulator(body, trace_id, raw_dumper, wire_translator,
-                             t0, log_prefix=..., on_thinking=..., ...)
-        byte_stream = SSEByteStream(acc)
-        for raw_chunk in transport_bytes():
-            if abort_check and abort_check():
-                acc.mark_aborted(); break
-            if byte_stream.feed(raw_chunk):  # terminal or fail-fast rejection
-                break
-        byte_stream.finalize(interrupted=acc.aborted_by_client)
-        acc.fire_final_tool_callback()
-        msg, finish_reason, usage = acc.finalize(resp_trace=...)
-    """
+    """Transport-agnostic SSE chunk parser + assistant-message builder (Rust-backed)."""
 
     def __init__(self, body, trace_id, raw_dumper, wire_translator, t0, *,
                  url='', log_prefix='', on_thinking=None, on_content=None,
@@ -1096,96 +1171,154 @@ class SSEAccumulator:
         self.on_thinking = on_thinking
         self.on_content = on_content
         self.on_tool_call_ready = on_tool_call_ready
-        # Transport-liveness callbacks consume only normalized semantic
-        # events. Provider comments, signatures, and metadata never reach
-        # these seams, so all wire protocols share one timeout meaning.
         self.on_reasoning_progress = on_reasoning_progress
         self.on_actionable_output = on_actionable_output
         self.progress = progress or StreamProgress(0)
-
-        self.content = ''
-        self.thinking_text = ''
-        self.thinking_signature = ''
-        self.tool_calls_acc: dict = {}
-        # No provider finish reason exists until a terminal choice frame says
-        # so.  The historical tuple adapter still exposes ``stop`` to callers
-        # that unpack the result, but semantic completion never comes from a
-        # constructor default again.
-        self.finish_reason: str | None = None
-        self.usage: Optional[dict] = None
-        self.saw_done = False
-        self.saw_finish_reason = False
-        self.chunk_count = 0
-        self.aborted_by_client = False
-        self._protocol_mismatch_stop = False
         self.semantic_progress_timeout_s = 0.0
         self.semantic_progress_diagnostics: dict = {}
-
         self._mm_mode = is_minimax(body.get('model', ''))
-        self._mm_in_think = False
-        self._mm_buf = ''
-        self._consecutive_parse_errors = 0
-        self._malformed_frame_count = 0
-        self._progress_tool_slots: set[str] = set()
-        # ── tool_calls wire-shape OBSERVATION counters (pure diagnostics) ──
-        # These exist to settle a 2026-07-27 open question: a concatenated
-        # tool name (``read_filesrun_command``) reached tool_dispatch, and two
-        # explanations were equally consistent — (a) a slot collision in the
-        # accumulator below (``index`` defaulting to 0 for two distinct
-        # calls), or (b) the model/gateway emitting the concatenated name
-        # itself. The existing raw_sse_anomaly.log could NOT decide it: its
-        # tool_calls samples are 100% ``toolu_bdrk_`` (bedrock line), zero
-        # frames from the sankuai OpenAI-compat line where the incident
-        # happened. So sample the shape here, on whatever line is live.
-        # These counters change NO behaviour.
-        self._tc_obs_index_absent = 0
-        self._tc_obs_name_reissue = 0
-        # Slot the unindexed deltas of the CURRENT call accumulate into.
-        # ``None`` = no unindexed call open yet.
-        self._tc_unindexed_slot = None
-        # Upstream ``index`` → the internal slot its deltas currently belong to.
-        # These diverge the moment an upstream reuses one index for two calls:
-        # the second call gets a fresh internal slot, and EVERY later delta
-        # bearing that upstream index — arguments included — must follow it.
-        # Routing only the NAME would leave the second call's arguments piling
-        # into the first slot, producing two dispatchable calls with swapped /
-        # missing arguments (silently wrong, unlike a fused name).
-        self._tc_index_map: dict = {}
-        # How many times a second tool name forced a new slot instead of being
-        # concatenated onto the previous one (the 2026-07-27 root cause).
-        self._tc_obs_slot_split = 0
+        try:
+            self._sent_names_cached = set(_sent_tool_names(body))
+        except Exception:
+            self._sent_names_cached = set()
+        res = _rust_call("sse_acc_new", {
+            "model": str(body.get('model', '') or ''),
+            "trace_id": str(trace_id or ''),
+            "mm_mode": bool(self._mm_mode),
+            "sent_tool_names": sorted(self._sent_names_cached),
+        })
+        self._handle: int = int(res["handle"])
+        self._gen: int = _daemon_generation()
+        self._cached_snapshot: dict | None = None
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if handle:
+            _queue_drop("sse_acc_drop", handle, getattr(self, "_gen", 0))
+            self._handle = 0
+
+    def _snapshot(self) -> dict:
+        if self._cached_snapshot is None:
+            self._cached_snapshot = _rust_call("sse_acc_snapshot", {"handle": self._handle})
+        return self._cached_snapshot
+
+    def _set_flag(self, **kwargs) -> None:
+        self._cached_snapshot = None
+        payload = {"handle": self._handle}
+        payload.update(kwargs)
+        _rust_call("sse_acc_set_flags", payload)
 
     @property
     def content(self) -> str:
-        return self._content_buffer.getvalue()
+        return self._snapshot().get("content", "")
 
     @content.setter
     def content(self, value: str) -> None:
-        self._content_buffer = StreamTextBuffer(value)
+        self._set_flag(content=str(value or ""))
 
     @property
     def thinking_text(self) -> str:
-        return self._thinking_buffer.getvalue()
+        return self._snapshot().get("thinking_text", "")
 
     @thinking_text.setter
     def thinking_text(self, value: str) -> None:
-        self._thinking_buffer = StreamTextBuffer(value)
+        self._set_flag(thinking_text=str(value or ""))
 
     @property
     def thinking_signature(self) -> str:
-        return self._signature_buffer.getvalue()
+        return self._snapshot().get("thinking_signature", "")
 
     @thinking_signature.setter
     def thinking_signature(self, value: str) -> None:
-        self._signature_buffer = StreamTextBuffer(value)
+        self._set_flag(thinking_signature=str(value or ""))
+
+    @property
+    def tool_calls_acc(self) -> dict:
+        raw = self._snapshot().get("tool_calls_acc") or {}
+        return {int(k): v for k, v in raw.items()}
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self._snapshot().get("finish_reason")
+
+    @finish_reason.setter
+    def finish_reason(self, value: str | None) -> None:
+        self._set_flag(finish_reason=value)
+
+    @property
+    def usage(self) -> Optional[dict]:
+        return self._snapshot().get("usage")
+
+    @usage.setter
+    def usage(self, value: Optional[dict]) -> None:
+        self._set_flag(usage=value)
+
+    @property
+    def saw_done(self) -> bool:
+        return bool(self._snapshot().get("saw_done"))
+
+    @saw_done.setter
+    def saw_done(self, value: bool) -> None:
+        self._set_flag(saw_done=bool(value))
+
+    @property
+    def saw_finish_reason(self) -> bool:
+        return bool(self._snapshot().get("saw_finish_reason"))
+
+    @saw_finish_reason.setter
+    def saw_finish_reason(self, value: bool) -> None:
+        self._set_flag(saw_finish_reason=bool(value))
+
+    @property
+    def chunk_count(self) -> int:
+        return int(self._snapshot().get("chunk_count", 0))
+
+    @chunk_count.setter
+    def chunk_count(self, value: int) -> None:
+        self._set_flag(chunk_count=int(value))
+
+    @property
+    def aborted_by_client(self) -> bool:
+        return bool(self._snapshot().get("aborted_by_client"))
+
+    @aborted_by_client.setter
+    def aborted_by_client(self, value: bool) -> None:
+        self._set_flag(aborted_by_client=bool(value))
+
+    @property
+    def _protocol_mismatch_stop(self) -> bool:
+        return bool(self._snapshot().get("protocol_mismatch_stop"))
+
+    @_protocol_mismatch_stop.setter
+    def _protocol_mismatch_stop(self, value: bool) -> None:
+        self._set_flag(protocol_mismatch_stop=bool(value))
+
+    @property
+    def _malformed_frame_count(self) -> int:
+        return int(self._snapshot().get("malformed_frame_count", 0))
+
+    @_malformed_frame_count.setter
+    def _malformed_frame_count(self, value: int) -> None:
+        self._set_flag(malformed_frame_count=int(value))
+
+    @property
+    def _tc_obs_index_absent(self) -> int:
+        return int(self._snapshot().get("tc_obs_index_absent", 0))
+
+    @property
+    def _tc_obs_name_reissue(self) -> int:
+        return int(self._snapshot().get("tc_obs_name_reissue", 0))
+
+    @property
+    def _tc_obs_slot_split(self) -> int:
+        return int(self._snapshot().get("tc_obs_slot_split", 0))
 
     def produced_output(self) -> bool:
         """Whether this attempt already received model output of any kind."""
-        return bool(self._content_buffer or self._thinking_buffer or self._signature_buffer
-                    or self.tool_calls_acc or self._mm_buf)
+        return bool(self._snapshot().get("produced_output"))
 
     def mark_aborted(self):
-        self.aborted_by_client = True
+        self._set_flag(aborted_by_client=True)
         self.progress.mark_client_aborted()
         logger.debug('%s Stream aborted by client after %d chunks',
                      self.log_prefix, self.chunk_count)
@@ -1194,19 +1327,12 @@ class SSEAccumulator:
             self, timeout_s: float, *, diagnostics=None) -> None:
         """Record a semantic stall and its bounded monotonic diagnostics."""
         try:
-            self.semantic_progress_timeout_s = max(
-                0.0, float(timeout_s or 0))
+            self.semantic_progress_timeout_s = max(0.0, float(timeout_s or 0))
         except (TypeError, ValueError, OverflowError):
             self.semantic_progress_timeout_s = 0.0
         source = diagnostics if isinstance(diagnostics, dict) else {}
-        numeric_keys = (
-            'request_elapsed_s',
-            'last_progress_age_s',
-            'reasoning_chars',
-            'reasoning_chunks',
-        )
         bounded = {}
-        for key in numeric_keys:
+        for key in ('request_elapsed_s', 'last_progress_age_s', 'reasoning_chars', 'reasoning_chunks'):
             if key not in source:
                 continue
             try:
@@ -1216,7 +1342,6 @@ class SSEAccumulator:
         self.semantic_progress_diagnostics = bounded
         self.progress.mark_semantic_timeout()
 
-    # Historical internal spelling retained while callers migrate.
     mark_no_actionable_timeout = mark_semantic_progress_timeout
 
     def record_malformed_frames(self, count=1, diagnostics=()) -> None:
@@ -1225,13 +1350,11 @@ class SSEAccumulator:
             normalized_count = max(0, int(count or 0))
         except (TypeError, ValueError, OverflowError):
             normalized_count = 1
-        self._malformed_frame_count += normalized_count
+        self._set_flag(add_malformed_frames=normalized_count)
         self.progress.mark_malformed(normalized_count, diagnostics)
 
     def _notify_reasoning_progress(self, text) -> None:
-        """Forward only non-blank normalized reasoning to transport policy."""
-        if (not isinstance(text, str) or not text.strip()
-                ):
+        if not isinstance(text, str) or not text.strip():
             return
         self.progress.mark_reasoning(text)
         if self.on_reasoning_progress is None:
@@ -1239,26 +1362,64 @@ class SSEAccumulator:
         try:
             self.on_reasoning_progress(text)
         except Exception as error:
-            logger.debug('%s reasoning-progress callback error: %s',
-                         self.log_prefix, error)
+            logger.debug('%s reasoning-progress callback error: %s', self.log_prefix, error)
 
     def _notify_actionable_output(self) -> None:
-        """Notify the transitional actionable-output callback."""
         if self.on_actionable_output is None:
             return
         try:
             self.on_actionable_output()
         except Exception as error:
-            logger.debug('%s actionable-output callback error: %s',
-                         self.log_prefix, error)
+            logger.debug('%s actionable-output callback error: %s', self.log_prefix, error)
+
+    def _apply_effects(self, eff: dict) -> bool:
+        self._cached_snapshot = None
+        for entry in eff.get("malformed") or ():
+            self.progress.mark_malformed(
+                int(entry.get("count", 1)),
+                tuple(entry.get("diagnostics") or ()),
+            )
+        for anom in eff.get("anomalies") or ():
+            reason = str(anom.get("reason") or "anomaly")
+            extra = {k: v for k, v in anom.items() if k != "reason"}
+            if reason == "protocol_mismatch":
+                extra["diagnostics"] = self.progress.evidence().diagnostics
+            self.raw_dumper.dump_anomaly(reason, **extra)
+        if eff.get("parse_error_abort"):
+            raise RetryableAPIError(str(eff["parse_error_abort"]))
+        for text in eff.get("thinking_deltas") or ():
+            self._notify_reasoning_progress(text)
+            if self.on_thinking:
+                self.on_thinking(text)
+        for text in eff.get("content_deltas") or ():
+            if self.progress.mark_content(text):
+                self._notify_actionable_output()
+            if self.on_content:
+                self.on_content(text)
+        for ev in eff.get("tool_progress_events") or ():
+            if self.progress.mark_tool_delta(
+                recognized=bool(ev.get("recognized")),
+                argument_delta=ev.get("argument_delta") or "",
+                name=ev.get("name"),
+                call_id=ev.get("call_id"),
+            ):
+                self._notify_actionable_output()
+        for call in eff.get("ready_tool_calls") or ():
+            if self.on_tool_call_ready and (call.get("function") or {}).get("name"):
+                try:
+                    self.on_tool_call_ready(call)
+                except Exception as error:
+                    logger.debug('%s on_tool_call_ready callback error: %s', self.log_prefix, error)
+        if eff.get("provider_finish"):
+            self.progress.mark_provider_finish()
+        if eff.get("done"):
+            self.progress.mark_done()
+        if eff.get("sse_error") is not None:
+            self._handle_sse_error(eff["sse_error"])
+        return bool(eff.get("stop"))
 
     def feed_line(self, line) -> bool:
-        """Process one raw SSE line. Returns True when the stream should stop.
-
-        Mirrors the inline per-line handling exactly: dumps the raw line,
-        skips non-``data:`` lines, detects ``[DONE]``, and dispatches the
-        JSON chunk. Raises the same typed exceptions on SSE error objects.
-        """
+        """Process one raw SSE line. Returns True when the stream should stop."""
         self.raw_dumper.line(line if line is not None else '')
         if not line or not line.startswith('data:'):
             return False
@@ -1271,19 +1432,28 @@ class SSEAccumulator:
         """Consume one complete event produced by the shared byte framer."""
         if not isinstance(event, SSEEvent):
             raise TypeError('feed_event requires SSEEvent')
-        self.raw_dumper.line(
-            f'event: {event.event}' if event.event else 'event: message')
+        self.raw_dumper.line(f'event: {event.event}' if event.event else 'event: message')
         return self.feed_payload(event.data, count_event=True, dump_raw=True)
+
+    def _can_fast_translate(self) -> str:
+        tr = self.wire_translator
+        kind = getattr(tr, '_RUST_TRANSLATOR_KIND', '')
+        if not kind or not getattr(tr, '_handle', 0):
+            return ''
+        if kind == 'anthropic':
+            from lib.llm.anthropic_outbound._sse import AnthropicSSETranslator
+            if type(tr).translate is AnthropicSSETranslator.translate:
+                return 'anthropic'
+        elif kind == 'responses':
+            from lib.llm.responses_outbound._sse import ResponsesSSETranslator
+            if type(tr).translate is ResponsesSSETranslator.translate:
+                return 'responses'
+        return ''
 
     def feed_payload(
             self, data_str: str, *, count_event: bool = True,
             dump_raw: bool = True) -> bool:
-        """Consume one already-decoded provider payload.
-
-        WebSocket providers call this directly; HTTP providers arrive through
-        ``SSEFramer`` + ``feed_event``. No transport fabricates a ``data:``
-        line merely to reach the provider translator.
-        """
+        """Consume one already-decoded provider payload."""
         if self._protocol_mismatch_stop:
             return True
         if not isinstance(data_str, str):
@@ -1296,1085 +1466,227 @@ class SSEAccumulator:
             except Exception:
                 self._payload_capture.failed()
         if dump_raw:
-            # The dumper alone measures and redacts decoded data before any
-            # retention; opt-in capture still omits unsafe/tool-input fragments.
             self.raw_dumper.payload(data_str)
         if count_event:
             self.progress.mark_sse_event()
+
+        if self.wire_translator is None:
+            eff = _rust_call("sse_acc_feed_openai", {
+                "handle": self._handle,
+                "data_str": data_str,
+            })
+            return self._apply_effects(eff)
+
+        fast_kind = self._can_fast_translate()
+        if fast_kind == 'anthropic':
+            self.wire_translator._sync_reverse()
+            eff = _rust_call("sse_acc_feed_anthropic_handle", {
+                "acc_handle": self._handle,
+                "translator_handle": self.wire_translator._handle,
+                "data_str": data_str,
+            })
+            return self._apply_effects(eff)
+        if fast_kind == 'responses':
+            self.wire_translator._sync_reverse()
+            self.wire_translator._invalidate_snapshot()
+            eff = _rust_call("sse_acc_feed_responses_handle", {
+                "acc_handle": self._handle,
+                "translator_handle": self.wire_translator._handle,
+                "data_str": data_str,
+            })
+            return self._apply_effects(eff)
+
         if data_str == '[DONE]':
-            self.saw_done = True
+            self._set_flag(saw_done=True)
             self.progress.mark_done()
             return True
         if not data_str.strip():
             return False
-        self.chunk_count += 1
-
-        # Non-OpenAI wire protocols (responses / anthropic) — translate
-        # the payload into OpenAI chunks first, then accumulate sharedly.
-        if self.wire_translator is not None:
-            return self._feed_translated(data_str)
-
-        try:
-            chunk = json.loads(data_str)
-        except Exception as e:
-            self._consecutive_parse_errors += 1
-            self.record_malformed_frames(
-                1,
-                (f'invalid_json: chunk={self.chunk_count} '
-                 f'error={type(e).__name__}',),
-            )
-            logger.warning('%s ⚠ SSE event JSON parse error (chunk #%d, consecutive=%d) '
-                           'model=%s trace=%s chars=%d error=%s',
-                           self.log_prefix, self.chunk_count, self._consecutive_parse_errors,
-                           self.body.get('model', '?'), self.trace_id,
-                           len(data_str), type(e).__name__,
-                           exc_info=True)
-            if self._consecutive_parse_errors >= _MAX_CONSECUTIVE_PARSE_ERRORS:
-                self.raw_dumper.dump_anomaly(
-                    'parse_error',
-                    consecutive_errors=self._consecutive_parse_errors,
-                    chunk_count=self.chunk_count,
-                    model=self.body.get('model', '?'),
-                )
-                raise RetryableAPIError(
-                    f'{self._consecutive_parse_errors} consecutive SSE parse errors '
-                    f'— stream appears corrupt') from e
-            return False
-
-        self._consecutive_parse_errors = 0
-        foreign = _foreign_chat_payload_protocol(chunk)
-        if foreign:
-            self._protocol_mismatch_stop = True
-            diagnostic = (f'protocol_mismatch: {foreign} model payload '
-                          'received on an OpenAI Chat stream')
-            self.record_malformed_frames(1, (diagnostic,))
-            logger.warning('%s %s; stopping on first foreign payload. '
-                           'M-TraceId=%s model=%s', self.log_prefix,
-                           diagnostic, self.trace_id, self.body.get('model', '?'))
-            self.raw_dumper.dump_anomaly(
-                'protocol_mismatch', foreign_protocol=foreign,
-                diagnostics=self.progress.evidence().diagnostics,
-                model=self.body.get('model', ''))
-            # A consumer stop is not DONE, success, or a client abort. Earlier
-            # corruption and this mismatch remain in the typed final result.
-            return True
-        self._process_openai_chunk(chunk)
-        return False
+        return self._feed_translated(data_str)
 
     def _process_openai_chunk(self, chunk):
         """Accumulate one OpenAI-shaped chat.completion chunk dict."""
-        if not isinstance(chunk, dict):
-            self.record_malformed_frames(
-                1, ('invalid_json_shape: provider event was not an object',))
-            return
-        if chunk.get('error') is not None:
-            self._handle_sse_error(chunk['error'])
-
-        if chunk.get('usage'):
-            if isinstance(chunk['usage'], dict):
-                self.usage = chunk['usage']
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_usage: expected an object',))
-
-        choices = chunk.get('choices', [])
-        if not isinstance(choices, list):
-            self.record_malformed_frames(
-                1, ('invalid_choices: expected an array',))
-            return
-        if not choices:
-            return
-        choice = choices[0]
-        if not isinstance(choice, dict):
-            self.record_malformed_frames(
-                1, ('invalid_choice: expected an object',))
-            return
-
-        if 'message' in choice and 'delta' not in choice:
-            # An SSE snapshot is not an empty delta. Do not silently discard
-            # possible text/tools or invent snapshot accumulation semantics.
-            self.record_malformed_frames(
-                1, ('unexpected_message_snapshot: SSE choice lacks delta',))
-        delta = choice.get('delta', {})
-        if delta is None:
-            delta = {}
-        elif not isinstance(delta, dict):
-            self.record_malformed_frames(
-                1, ('invalid_delta: expected an object',))
-            delta = {}
-        fr = choice.get('finish_reason')
-        if fr:
-            if isinstance(fr, str):
-                self.finish_reason = fr
-                self.saw_finish_reason = True
-                self.progress.mark_provider_finish()
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_finish_reason: expected a string',))
-        if choice.get('usage'):
-            if isinstance(choice['usage'], dict):
-                self.usage = choice['usage']
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_choice_usage: expected an object',))
-
-        self._handle_delta(delta)
+        eff = _rust_call("sse_acc_process_chunk", {
+            "handle": self._handle,
+            "chunk": chunk,
+        })
+        self._apply_effects(eff)
 
     def _feed_translated(self, data_str) -> bool:
-        """Translate one non-OpenAI SSE payload via the wire translator.
-
-        Handles both dict-emitting translators (ResponsesSSETranslator,
-        AnthropicSSETranslator) and legacy JSON-string emitters, routing
-        every translated chunk through the SAME ``_process_openai_chunk``
-        path the main OpenAI path uses. Sharing that one accumulator keeps
-        content / thinking / tool-call-delta accumulation,
-        ``on_tool_call_ready`` firing, and ``usage`` handling byte-identical
-        across every provider — the Codex path previously re-implemented
-        the accumulation and, in doing so, (1) never fired
-        ``on_tool_call_ready`` (no incremental multi-tool prefetch) and
-        (2) gated content/thinking *accumulation* on the callback being
-        present (``if _c and self.on_content``), silently dropping the
-        whole response for a caller with no streaming callback.
-
-        Returns True when the translator emits the ``[DONE]`` sentinel.
-        """
+        """Translate one non-OpenAI SSE payload via a custom Python translator."""
+        self._set_flag(inc_chunk_count=True)
         try:
             provider_event = json.loads(data_str)
         except (json.JSONDecodeError, TypeError) as error:
             self.record_malformed_frames(
-                1,
-                (f'invalid_json: translated provider event '
-                 f'error={type(error).__name__}',),
-            )
+                1, (f'invalid_json: translated provider event error={type(error).__name__}',))
             return False
         if not isinstance(provider_event, dict):
             self.record_malformed_frames(
-                1,
-                ('invalid_json_shape: translated provider event was not an '
-                 'object',),
-            )
+                1, ('invalid_json_shape: translated provider event was not an object',))
             return False
-
-        for item in self.wire_translator.translate(data_str):
-            if item == '[DONE]':
-                self.saw_done = True
-                self.progress.mark_done()
-                return True
-            if isinstance(item, str):
-                try:
-                    item = json.loads(item)
-                except Exception as e:
-                    self.record_malformed_frames(
-                        1,
-                        (f'invalid_translated_json: '
-                         f'error={type(e).__name__}',),
-                    )
-                    logger.debug('[LLM] translated SSE chunk parse failed: %s', e)
-                    continue
-            self._process_openai_chunk(item)
-        return False
+        items = list(self.wire_translator.translate(data_str))
+        eff = _rust_call("sse_acc_process_translated", {
+            "handle": self._handle,
+            "items": items,
+        })
+        return self._apply_effects(eff)
 
     def _handle_sse_error(self, eo):
-        """Classify an SSE-embedded error object; always raises."""
-        err_text = eo.get('message', '') if isinstance(eo, dict) else str(eo)
-        if not isinstance(err_text, str):
-            err_text = ''
-        # This text is parsed straight from the SSE error JSON — unlike the
-        # non-200 path it never passes through decode_error_body, so the
-        # UPSTREAM_VENDOR double-encoding (2026-07-26) would sail through into
-        # logs, the raised exception, AND the Chinese pattern matchers below
-        # (which would then miss '稍后重试'/'负载较高'). Repair FIRST so both
-        # display and classification see the intended text. Idempotent on
-        # already-clean CJK (repair only fires when it GAINS CJK).
-        err_text = repair_mojibake(err_text)
-        _err_lower = err_text.lower()
-        _model_id = self.body.get('model', '')
-        structured_status = provider_error_http_status(eo)
-        if structured_status is not None:
-            # Preserve codes, billing/reset details and explicit gateway
-            # status. Message-only classification loses quota vs throttling
-            # and turns deterministic request/auth errors into network faults.
-            try:
-                _classify_http_error(
-                    structured_status,
-                    repair_mojibake(json.dumps({'error': eo}, ensure_ascii=False)),
-                    _model_id, self.log_prefix,
-                    max_tokens=self.body.get('max_tokens', 0),
-                    route_limit_key=self.route_output_limit_key,
-                    credential_present=self.credential_present,
-                )
-            except REQUEST_REPAIR_ERRORS as error:
-                if not self.produced_output():
-                    raise
-                # The provider already generated for this attempt, so this is
-                # not an up-front request rejection: a repair/restart would
-                # discard delivered output and learn a false fact.
-                raise BadRequestError(str(error)) from error
-        _detected_limit = _parse_token_limit_from_error(err_text, _model_id)
-        if _detected_limit:
-            _learn_model_limit(
-                _model_id, _detected_limit,
-                route_key=self.route_output_limit_key)
-            raise ModelLimitError(
-                f'SSE error (token limit): {err_text}',
-                _model_id, _detected_limit,
-                self.body.get('max_tokens', 0))
-        if _is_prompt_too_long(err_text):
-            logger.warning('%s Prompt too long detected in SSE error: %s',
-                           self.log_prefix, err_text[:_ERR_BODY_LIMIT])
-            raise PromptTooLongError(f'SSE error: {err_text}')
-        _sse_err_type = eo.get('type', '') if isinstance(eo, dict) else ''
-        _sse_http_code = str(eo.get('http_code', '')) if isinstance(eo, dict) else ''
-        # Some upstream gateways (AWS Bedrock, GCP Vertex) embed the HTTP
-        #   status inside the message text instead of a structured field,
-        #   e.g. "(Service: BedrockRuntime, Status Code: 429, …)".
-        if not _sse_http_code:
-            _m = re.search(r'status code[:\s]+(\d{3})', _err_lower)
-            if _m:
-                _sse_http_code = _m.group(1)
-        _sse_quota_patterns = [
-            'too many tokens', 'too many requests',
-            'quota exceeded', 'rate exceeded',
-            'tokens per day', 'tokens per minute',
-            'requests per day', 'requests per minute',
-            'throttling', 'throttled',
-        ]
-        _sse_retryable_patterns = [
-            '负载较高', 'server overload', 'service overload',
-            'capacity', 'try again later', '稍后重试',
-            'temporarily unavailable',
-        ]
-        _sse_non_retryable_patterns = [
-            'not support model', 'invalid api key',
-            'unauthorized', 'forbidden', 'not found',
-            'plan not support', 'permission denied',
-        ]
-        _is_sse_non_retryable = any(p in _err_lower for p in _sse_non_retryable_patterns)
-        _is_sse_quota = (
-            not _is_sse_non_retryable
-            and (
-                _sse_http_code == '429'
-                or any(p in _err_lower for p in _sse_quota_patterns)
-            )
+        """Classify an SSE-embedded error object in pure-Rust; always raises."""
+        model_id = str(self.body.get('model', '') or '')
+        max_tokens = int(self.body.get('max_tokens', 0) or 0)
+        raw_text = (
+            repair_mojibake(json.dumps({'error': eo}, ensure_ascii=False))
+            if isinstance(eo, dict)
+            else repair_mojibake(str(eo))
         )
-        _is_sse_retryable = (
-            not _is_sse_non_retryable
-            and not _is_sse_quota
-            and (
-                _sse_err_type == 'server_error'
-                or _sse_http_code.startswith('5')
-                or any(p in _err_lower for p in _sse_retryable_patterns)
-            )
+        detected_limit = _parse_token_limit_from_error(raw_text, model_id)
+        res = _rust_call("sse_classify_error", {
+            "eo": eo,
+            "model": model_id,
+            "max_tokens": max_tokens,
+            "credential_present": self.credential_present,
+            "produced_output": self.produced_output(),
+            "detected_token_limit": int(detected_limit) if detected_limit else None,
+            "trace_id": str(self.trace_id or ''),
+            "now": time.time(),
+        })
+        _raise_classified_sse_error(
+            res,
+            model=model_id,
+            max_tokens=max_tokens,
+            route_limit_key=self.route_output_limit_key,
+            log_prefix=self.log_prefix,
         )
-        if _is_sse_quota:
-            logger.warning('%s SSE rate-limit/quota detected — escalating to '
-                           'dispatch layer: %s', self.log_prefix, err_text[:_ERR_BODY_LIMIT])
-            raise RateLimitError(
-                f'SSE error: {err_text}',
-                reason=f'HTTP 429: {err_text[:180]}')
-        if _is_sse_retryable:
-            # isdigit also accepts superscripts that int() cannot parse.
-            try:
-                _sse_status = int(_sse_http_code) if _sse_http_code.isdecimal() else 500
-            except ValueError:
-                _sse_status = 500
-            if _sse_status in _GATEWAY_THROTTLE_STATUS:
-                logger.warning('%s SSE gateway throttle (HTTP %d) — escalating to '
-                               'dispatch layer: %s', self.log_prefix, _sse_status,
-                               err_text[:_ERR_BODY_LIMIT])
-                raise RateLimitError(
-                    f'SSE error: {err_text}', is_gateway=True,
-                    reason=f'HTTP {_sse_status}: {err_text[:180]}')
-            logger.warning('%s SSE server error (retryable): %s',
-                           self.log_prefix, err_text[:_ERR_BODY_LIMIT])
-            raise RetryableAPIError(
-                f'SSE error: {err_text}',
-                status_code=_sse_status)
-        if not err_text:
-            err_text = (f'<empty error body> sse_type={_sse_err_type or "?"} '
-                        f'http_code={_sse_http_code or "?"} '
-                        f'model={self.body.get("model", "?")} '
-                        f'trace={self.trace_id}')
-        raise ProviderStreamError(f'SSE error: {err_text}')
-
-    def _handle_delta(self, delta):
-        """Accumulate thinking / content / tool-call deltas from one chunk."""
-        # Thinking / reasoning delta
-        td = ''
-        for reasoning_key in ('thinking', 'reasoning_content', 'reasoning'):
-            reasoning_value = delta.get(reasoning_key)
-            if reasoning_value is None:
-                continue
-            if isinstance(reasoning_value, str):
-                if reasoning_value:
-                    td = reasoning_value
-                    break
-            else:
-                self.record_malformed_frames(
-                    1, (f'invalid_{reasoning_key}: expected a string',))
-        if not td and delta.get('role') == 'thinking':
-            thinking_content = delta.get('content')
-            if thinking_content is None:
-                pass
-            elif isinstance(thinking_content, str):
-                td = thinking_content
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_thinking_content: expected a string',))
-        # OpenRouter-style ``reasoning_details`` carry both the thinking text
-        # and the opaque Claude signature, in separate chunks:
-        #   [{"type":"thinking","thinking":"…"}]    ← text delta
-        #   [{"type":"thinking","signature":"…"}]   ← signature (once per turn)
-        # The Meituan/sankuai OpenAI-compat gateway uses exactly this shape
-        # for Claude models, so harvest both keys here.
-        rd_parts = delta.get('reasoning_details')
-        if isinstance(rd_parts, list):
-            if not td:
-                reasoning_text_parts = []
-                for detail in rd_parts:
-                    if not isinstance(detail, dict):
-                        self.record_malformed_frames(
-                            1, ('invalid_reasoning_detail: expected an object',))
-                        continue
-                    detail_text = detail.get('thinking') or detail.get('text')
-                    if detail_text is None:
-                        continue
-                    if isinstance(detail_text, str):
-                        reasoning_text_parts.append(detail_text)
-                    else:
-                        self.record_malformed_frames(
-                            1, ('invalid_reasoning_text: expected a string',))
-                td = ''.join(reasoning_text_parts)
-            for d in rd_parts:
-                if not isinstance(d, dict) or not d.get('signature'):
-                    continue
-                if isinstance(d['signature'], str):
-                    self._signature_buffer.append(d['signature'])
-                else:
-                    self.record_malformed_frames(
-                        1, ('invalid_reasoning_signature: expected a string',))
-        elif rd_parts is not None:
-            self.record_malformed_frames(
-                1, ('invalid_reasoning_details: expected an array',))
-        if td:
-            self._thinking_buffer.append(td)
-            self._notify_reasoning_progress(td)
-            if self.on_thinking:
-                self.on_thinking(td)
-
-        # Opaque thinking-block signature (Anthropic Messages API path).
-        # Surfaced by the AnthropicSSETranslator as a synthetic delta field;
-        # needed to replay the thinking block on a later tool-use turn.
-        _tsig = delta.get('thinking_signature')
-        if _tsig:
-            if isinstance(_tsig, str):
-                self._signature_buffer.append(_tsig)
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_thinking_signature: expected a string',))
-
-        # Content delta
-        if 'content' in delta and delta.get('role') != 'thinking':
-            raw_content = delta['content']
-            if raw_content is None:
-                cd = ''
-            elif isinstance(raw_content, str):
-                cd = raw_content
-            else:
-                self.record_malformed_frames(
-                    1, ('invalid_content_delta: expected a string',))
-                cd = ''
-            if cd:
-                if self._mm_mode:
-                    self._feed_minimax(cd)
-                else:
-                    self._content_buffer.append(cd)
-                    if self.progress.mark_content(cd):
-                        self._notify_actionable_output()
-                    if self.on_content:
-                        self.on_content(cd)
-
-        # Tool call deltas
-        _raw_tc_list = delta.get('tool_calls')
-        if _raw_tc_list is None:
-            _tc_list = []
-        elif isinstance(_raw_tc_list, list):
-            _tc_list = _raw_tc_list
-        else:
-            self.record_malformed_frames(
-                1, ('invalid_tool_calls: expected an array',))
-            _tc_list = []
-        if _tc_list:
-            for tc in _tc_list:
-                if not isinstance(tc, dict):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_delta: tool delta was not an object',))
-                    continue
-                _raw_incoming_id = tc.get('id')
-                if (_raw_incoming_id is not None
-                        and not isinstance(_raw_incoming_id, str)):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_id: expected a string, got '
-                            f'{type(_raw_incoming_id).__name__}',))
-                    tc = dict(tc)
-                    tc['id'] = ''
-                elif (isinstance(_raw_incoming_id, str)
-                      and len(_raw_incoming_id) > _MAX_TOOL_CALL_ID_CHARS):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_id: identifier exceeded '
-                            f'{_MAX_TOOL_CALL_ID_CHARS} characters',))
-                    tc = dict(tc)
-                    tc['id'] = ''
-                _incoming_id = tc.get('id') or ''
-
-                _raw_progress_fn = tc.get('function')
-                if _raw_progress_fn is None:
-                    _progress_fn = {}
-                elif not isinstance(_raw_progress_fn, dict):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_function: expected an object, got '
-                            f'{type(_raw_progress_fn).__name__}',))
-                    _progress_fn = {}
-                else:
-                    _progress_fn = _raw_progress_fn
-                _caller_present = 'caller' in tc
-                _raw_caller = tc.get('caller')
-                if (_caller_present and _raw_caller is not None
-                        and not isinstance(_raw_caller, dict)):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_caller: expected an object, got '
-                            f'{type(_raw_caller).__name__}',))
-                _caller_value = (
-                    dict(_raw_caller)
-                    if isinstance(_raw_caller, dict) else _raw_caller
-                )
-                _raw_progress_name = _progress_fn.get('name')
-                _raw_progress_arguments = _progress_fn.get('arguments')
-                if (_raw_progress_name is not None
-                        and not isinstance(_raw_progress_name, str)):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_name: expected a string, got '
-                            f'{type(_raw_progress_name).__name__}',))
-                    _progress_fn = dict(_progress_fn)
-                    _progress_fn['name'] = ''
-                if (_raw_progress_arguments is not None
-                        and not isinstance(_raw_progress_arguments, str)):
-                    self.record_malformed_frames(
-                        1, ('invalid_tool_arguments_delta: expected a string, '
-                            f'got {type(_raw_progress_arguments).__name__}',))
-                    _progress_fn = dict(_progress_fn)
-                    _progress_fn['arguments'] = None
-                if _incoming_id:
-                    _progress_key = _incoming_id
-                else:
-                    _raw_progress_index = tc.get('index', 'missing')
-                    if isinstance(_raw_progress_index, (str, int)):
-                        _progress_index = str(_raw_progress_index)[
-                            :_MAX_TOOL_PROGRESS_KEY_CHARS]
-                    else:
-                        _progress_index = (
-                            f'<{type(_raw_progress_index).__name__}>')
-                    _progress_key = f'index:{_progress_index}'
-                _progress_key = _progress_key[:_MAX_TOOL_PROGRESS_KEY_CHARS]
-                # An id-only/empty function shell is protocol scaffolding, not
-                # semantic progress. A non-blank function name opens the tool;
-                # subsequent non-empty argument deltas renew the same clock.
-                _recognized = bool(
-                    str(_progress_fn.get('name') or '').strip())
-                _new_recognized = bool(
-                    _recognized and _progress_key not in self._progress_tool_slots)
-                if _new_recognized:
-                    self._progress_tool_slots.add(_progress_key)
-                _argument_delta = _progress_fn.get('arguments')
-                if not isinstance(_argument_delta, str):
-                    _argument_delta = ''
-                if self.progress.mark_tool_delta(
-                        recognized=_new_recognized,
-                        argument_delta=_argument_delta,
-                        name=_progress_fn.get('name'),
-                        call_id=_incoming_id):
-                    self._notify_actionable_output()
-                # OBSERVATION: an absent ``index`` silently lands in slot 0,
-                # which would merge two distinct tool calls. Never observed on
-                # the bedrock line; unmeasured elsewhere. Log once per stream.
-                if 'index' not in tc:
-                    self._tc_obs_index_absent += 1
-                    if self._tc_obs_index_absent == 1:
-                        logger.warning(
-                            '%s [tool_calls-shape] delta without "index" field '
-                            '— routing through one active unindexed slot: '
-                            'has_id=%s name=%r model=%s trace=%s',
-                            self.log_prefix, bool(_incoming_id),
-                            _progress_fn.get('name'),
-                            self.body.get('model', ''), self.trace_id)
-                        self.raw_dumper.dump_anomaly(
-                            'tool_call_index_absent',
-                            model=self.body.get('model', ''),
-                            trace=self.trace_id,
-                            chunks=self.chunk_count)
-                # An absent ``index`` must NOT blindly default every frame to
-                # slot 0. Retain one active unindexed slot; the id/name state
-                # machine below opens a new slot only on positive evidence.
-                _raw_upstream_idx = tc.get('index') if 'index' in tc else None
-                _valid_upstream_idx = False
-                if (isinstance(_raw_upstream_idx, int)
-                        and not isinstance(_raw_upstream_idx, bool)
-                        and 0 <= _raw_upstream_idx <= _MAX_TOOL_CALL_INDEX):
-                    _upstream_idx = _raw_upstream_idx
-                    _valid_upstream_idx = True
-                elif (isinstance(_raw_upstream_idx, str)
-                        and _raw_upstream_idx.strip().isdecimal()):
-                    _index_digits = (
-                        _raw_upstream_idx.strip().lstrip('0') or '0'
-                    )
-                    if len(_index_digits) <= len(str(_MAX_TOOL_CALL_INDEX)):
-                        _candidate_index = int(_index_digits)
-                        if _candidate_index <= _MAX_TOOL_CALL_INDEX:
-                            _upstream_idx = _candidate_index
-                            _valid_upstream_idx = True
-                else:
-                    _upstream_idx = None
-                if not _valid_upstream_idx:
-                    _upstream_idx = None
-                    if 'index' in tc:
-                        self.record_malformed_frames(
-                            1,
-                            ('invalid_tool_index: expected an integer between '
-                             f'0 and {_MAX_TOOL_CALL_INDEX}, got '
-                             f'{type(_raw_upstream_idx).__name__}',),
-                        )
-                        _index_preview = repr(_raw_upstream_idx)
-                        if len(_index_preview) > 120:
-                            _index_preview = _index_preview[:117] + '...'
-                        logger.warning(
-                            '%s [tool_calls-shape] invalid index=%s; '
-                            'routing diagnostically through the unindexed '
-                            'state machine and marking the stream malformed '
-                            '(model=%s trace=%s)',
-                            self.log_prefix, _index_preview,
-                            self.body.get('model', ''), self.trace_id)
-                if _valid_upstream_idx:
-                    idx = self._tc_index_map.get(_upstream_idx, _upstream_idx)
-                else:
-                    _upstream_idx = None
-                    idx = self._tc_unindexed_slot
-                    if idx is None:
-                        idx = (max(self.tool_calls_acc) + 1
-                               if self.tool_calls_acc else 0)
-                    # Do not open a slot merely because another frame repeats
-                    # a name.  The name/id state machine below can distinguish
-                    # a new id, a different complete name, and a real name
-                    # fragment.  Pre-splitting here bypassed that logic and
-                    # turned a retransmitted unindexed full frame into N exact
-                    # tool calls.  Two same-name/no-id calls are inherently
-                    # ambiguous, so retaining one active slot fails closed
-                    # instead of authorizing duplicate physical execution.
-                    self._tc_unindexed_slot = idx
-                if idx not in self.tool_calls_acc:
-                    if idx > 0 and (idx - 1) in self.tool_calls_acc:
-                        self._notify_tool_call_ready(idx - 1)
-                    self.tool_calls_acc[idx] = {
-                        'id': '', 'type': 'function',
-                        'function': {'name': '', 'arguments': ''},
-                    }
-                # Capture the slot's id BEFORE it is overwritten below — a
-                # differing incoming id is how a second call in this slot is
-                # told apart from an upstream re-issue of the same call, and
-                # the overwrite would erase that evidence.
-                _slot_id_before = self.tool_calls_acc[idx].get('id')
-                # Some broken compatibility gateways reuse/omit ``index`` and
-                # emit the next call's id in an id-only frame, with its name in
-                # a later frame. Splitting only inside the name branch loses
-                # that evidence: the id overwrites the old slot first, then the
-                # later same-name frame looks like a retransmit and its args
-                # are appended to the previous call. A differing non-blank id
-                # is already conclusive identity, so open its slot NOW.
-                if (_incoming_id and _slot_id_before
-                        and _incoming_id != _slot_id_before):
-                    self._tc_obs_slot_split += 1
-                    logger.warning(
-                        '%s [tool_calls-shape] second tool id in slot %s '
-                        '— opening a NEW slot before name/arguments: '
-                        'prev_id=%r incoming_id=%r model=%s trace=%s chunk=%d',
-                        self.log_prefix, idx, _slot_id_before, _incoming_id,
-                        self.body.get('model', ''), self.trace_id,
-                        self.chunk_count)
-                    self.raw_dumper.dump_anomaly(
-                        'tool_call_slot_split',
-                        model=self.body.get('model', ''),
-                        trace=self.trace_id,
-                        slot=idx,
-                        previous_id=_slot_id_before,
-                        incoming_id=_incoming_id,
-                        chunks=self.chunk_count)
-                    idx = max(self.tool_calls_acc) + 1
-                    self._tc_unindexed_slot = idx
-                    if _upstream_idx is not None:
-                        self._tc_index_map[_upstream_idx] = idx
-                    self.tool_calls_acc[idx] = {
-                        'id': _incoming_id, 'type': 'function',
-                        'function': {'name': '', 'arguments': ''},
-                    }
-                    _slot_id_before = ''
-                elif _incoming_id:
-                    self.tool_calls_acc[idx]['id'] = _incoming_id
-                if tc.get('extra_content'):
-                    self.tool_calls_acc[idx]['extra_content'] = tc['extra_content']
-                if _caller_present:
-                    # Preserve invalid attribution too. Silently dropping a
-                    # non-object caller would make the downstream authority
-                    # gate see an unattributed direct/root call.
-                    self.tool_calls_acc[idx]['caller'] = _caller_value
-                fn = _progress_fn
-                _ignore_reissued_arguments = False
-                if fn.get('name'):
-                    _prev_name = self.tool_calls_acc[idx]['function']['name']
-                    # A tool NAME is a one-shot identifier, not an incremental
-                    # text field. Appending it (the pre-2026-07-27 behaviour)
-                    # fused two calls that shared a slot into one
-                    # undispatchable name like ``read_filesrun_command``.
-                    #
-                    # Three shapes arrive here and only the first is a genuine
-                    # continuation:
-                    #   * fragment of the CURRENT name (``read_`` → ``files``)
-                    #     — the assembled string must stay one name;
-                    #   * the SAME full name re-sent (non-incremental upstream)
-                    #     — idempotent, keep one call;
-                    #   * a DIFFERENT full name — a second call landed in this
-                    #     slot; it gets its own slot instead of being appended.
-                    _incoming = fn['name']
-                    _new_id = bool(_incoming_id) and bool(_slot_id_before) \
-                        and _incoming_id != _slot_id_before
-                    if not _prev_name:
-                        self.tool_calls_acc[idx]['function']['name'] = _incoming
-                    elif _prev_name == _incoming and not _new_id:
-                        # Upstream re-issued the whole name for the SAME call
-                        # (non-incremental semantics) — idempotent.  When that
-                        # frame also repeats the complete arguments accumulated
-                        # so far, suppress those bytes too; otherwise an exact
-                        # SSE retransmission turns one valid JSON object into
-                        # ``{...}{...}`` and rejects a call that was already
-                        # fully known.
-                        _incoming_arguments = fn.get('arguments')
-                        if (isinstance(_incoming_arguments, str)
-                                and _incoming_arguments
-                                and _incoming_arguments ==
-                                self.tool_calls_acc[idx]['function'].get(
-                                    'arguments', '')):
-                            _ignore_reissued_arguments = True
-                        pass
-                    elif not _new_id and self._tc_is_name_fragment(
-                            _prev_name, _incoming, tc, idx):
-                        self.tool_calls_acc[idx]['function']['name'] = _prev_name + _incoming
-                    else:
-                        self._tc_obs_slot_split += 1
-                        logger.warning(
-                            '%s [tool_calls-shape] second tool name in slot %s '
-                            '— opening a NEW slot instead of concatenating: '
-                            'prev=%r incoming=%r incoming_id=%r model=%s '
-                            'trace=%s chunk=%d',
-                            self.log_prefix, idx, _prev_name, _incoming,
-                            _incoming_id, self.body.get('model', ''),
-                            self.trace_id, self.chunk_count)
-                        self.raw_dumper.dump_anomaly(
-                            'tool_call_slot_split',
-                            model=self.body.get('model', ''),
-                            trace=self.trace_id,
-                            slot=idx, prev_name=_prev_name,
-                            incoming_name=_incoming,
-                            chunks=self.chunk_count)
-                        # The overwrite above put the NEW call's id on the old
-                        # slot; give it back its own id before moving on.
-                        if _slot_id_before:
-                            self.tool_calls_acc[idx]['id'] = _slot_id_before
-                        elif _incoming_id:
-                            # The old slot had no id; assigning the incoming
-                            # call's id before the name-based split must not
-                            # leave the same correlation token on both calls.
-                            self.tool_calls_acc[idx]['id'] = ''
-                        idx = max(self.tool_calls_acc) + 1
-                        self._tc_unindexed_slot = idx
-                        if _upstream_idx is not None:
-                            # Re-point this upstream index at the new slot so
-                            # the call's own argument deltas follow it.
-                            self._tc_index_map[_upstream_idx] = idx
-                        self.tool_calls_acc[idx] = {
-                            'id': _incoming_id, 'type': 'function',
-                            'function': {'name': _incoming, 'arguments': ''},
-                        }
-                        if tc.get('extra_content'):
-                            self.tool_calls_acc[idx]['extra_content'] = tc['extra_content']
-                        if _caller_present:
-                            self.tool_calls_acc[idx]['caller'] = _caller_value
-                if (fn.get('arguments') is not None
-                        and not _ignore_reissued_arguments):
-                    self.tool_calls_acc[idx]['function']['arguments'] += fn.get('arguments', '')
-
-    def _tc_is_name_fragment(self, prev_name, incoming, tc, idx):
-        """Is ``incoming`` the CONTINUATION of ``prev_name``, not a new call?
-
-        Distinguishing a streamed name fragment from a second call that landed
-        in the same slot decides whether the two strings may be joined. The
-        dispatched toolset is the oracle: joining is right only when the joined
-        string is a real tool name (or a prefix of one) while ``prev_name``
-        alone is not yet complete. A new ``id`` arriving with the delta always
-        means a new call, whatever the strings look like.
-        """
-        _slot = self.tool_calls_acc.get(idx) or {}
-        _incoming_id = tc.get('id')
-        if _incoming_id and _slot.get('id') and _incoming_id != _slot['id']:
-            return False
-        if _slot.get('function', {}).get('arguments'):
-            # Arguments already started for this call — a name arriving now
-            # cannot be part of its identifier.
-            return False
-        try:
-            _sent = _sent_tool_names(self.body)
-        except Exception as _e:
-            logger.debug('%s toolset read failed in fragment check: %s',
-                         self.log_prefix, _e)
-            _sent = set()
-        if not _sent:
-            # No oracle available. Arguments-not-started was already checked
-            # above, which is the only safe structural cue we have; treat the
-            # delta as a fragment so a genuinely chunked name still assembles.
-            return True
-        joined = prev_name + incoming
-        prev_complete = prev_name in _sent
-        joined_plausible = joined in _sent or any(
-            n.startswith(joined) for n in _sent)
-        return joined_plausible and not prev_complete
-
-    def _feed_minimax(self, cd):
-        """MiniMax inline ``<think>…</think>`` demux into thinking vs content."""
-        self._mm_buf += cd
-        while self._mm_buf:
-            if self._mm_in_think:
-                end_idx = self._mm_buf.find('</think>')
-                if end_idx == -1:
-                    self._thinking_buffer.append(self._mm_buf)
-                    self._notify_reasoning_progress(self._mm_buf)
-                    if self.on_thinking:
-                        self.on_thinking(self._mm_buf)
-                    self._mm_buf = ''
-                else:
-                    think_part = self._mm_buf[:end_idx]
-                    if think_part:
-                        self._thinking_buffer.append(think_part)
-                        self._notify_reasoning_progress(think_part)
-                        if self.on_thinking:
-                            self.on_thinking(think_part)
-                    self._mm_buf = self._mm_buf[end_idx + len('</think>'):]
-                    self._mm_in_think = False
-            else:
-                start_idx = self._mm_buf.find('<think>')
-                if start_idx == -1:
-                    if len(self._mm_buf) > 7 and '<' in self._mm_buf[-7:]:
-                        safe = self._mm_buf[:self._mm_buf.rfind('<', max(0, len(self._mm_buf) - 7))]
-                        if safe:
-                            self._content_buffer.append(safe)
-                            if self.progress.mark_content(safe):
-                                self._notify_actionable_output()
-                            if self.on_content:
-                                self.on_content(safe)
-                        self._mm_buf = self._mm_buf[len(safe):]
-                    else:
-                        self._content_buffer.append(self._mm_buf)
-                        if self.progress.mark_content(self._mm_buf):
-                            self._notify_actionable_output()
-                        if self.on_content:
-                            self.on_content(self._mm_buf)
-                        self._mm_buf = ''
-                else:
-                    before = self._mm_buf[:start_idx]
-                    if before:
-                        self._content_buffer.append(before)
-                        if self.progress.mark_content(before):
-                            self._notify_actionable_output()
-                        if self.on_content:
-                            self.on_content(before)
-                    self._mm_buf = self._mm_buf[start_idx + len('<think>'):]
-                    self._mm_in_think = True
-
-    def _notify_tool_call_ready(self, index):
-        call = self.tool_calls_acc[index]
-        if self.on_tool_call_ready and call['function']['name']:
-            try:
-                self.on_tool_call_ready(call)
-            except Exception as error:
-                logger.debug('%s on_tool_call_ready callback error: %s',
-                             self.log_prefix, error)
 
     def fire_final_tool_callback(self):
         """Fire on_tool_call_ready for the LAST accumulated tool call."""
-        if self.tool_calls_acc:
-            self._notify_tool_call_ready(max(self.tool_calls_acc))
+        if not self.on_tool_call_ready:
+            return
+        call = _rust_call("sse_acc_last_tool_call", {"handle": self._handle})
+        if isinstance(call, dict) and (call.get("function") or {}).get("name"):
+            try:
+                self.on_tool_call_ready(call)
+            except Exception as error:
+                logger.debug('%s on_tool_call_ready callback error: %s', self.log_prefix, error)
 
     def finalize(self, *, resp_trace='', websocket_frame=None, sent_frame=None):
-        """Flush buffers, build the assistant msg, emit diagnostics + usage.
+        """Flush buffers, build the assistant msg, emit diagnostics + usage."""
+        self._cached_snapshot = None
+        fin = _rust_call("sse_acc_finalize_core", {
+            "handle": self._handle,
+            "semantic_progress_timeout_s": float(self.semantic_progress_timeout_s),
+        })
+        for chunk in fin.get("flush_thinking") or ():
+            self._notify_reasoning_progress(chunk)
+            if self.on_thinking:
+                self.on_thinking(chunk)
+        for chunk in fin.get("flush_content") or ():
+            if self.progress.mark_content(chunk):
+                self._notify_actionable_output()
+            if self.on_content:
+                self.on_content(chunk)
 
-        Returns a typed, tuple-compatible ``ProviderStreamResult`` with the
-        former message/finish/usage projection and one closed semantic state.
-        """
-        # Slots represent provider occurrences, including equal arguments and
-        # recycled IDs. Only the assembly layer can recognize retransmission
-        # within the same stable slot; content equality cannot erase actions.
-
-        # Flush MiniMax buffer
-        if self._mm_mode and self._mm_buf:
-            if self._mm_in_think:
-                self._thinking_buffer.append(self._mm_buf)
-                self._notify_reasoning_progress(self._mm_buf)
-                if self.on_thinking:
-                    self.on_thinking(self._mm_buf)
-            else:
-                self._content_buffer.append(self._mm_buf)
-                if self.progress.mark_content(self._mm_buf):
-                    self._notify_actionable_output()
-                if self.on_content:
-                    self.on_content(self._mm_buf)
-            self._mm_buf = ''
-
-        # MiniMax: normalize reasoning_tokens into usage
-        if self._mm_mode and self.usage and self.thinking_text:
-            ctd = self.usage.get('completion_tokens_details', {})
-            rt = ctd.get('reasoning_tokens', 0) if isinstance(ctd, dict) else 0
-            # Preserve raw provider usage, but only promote real numeric counts.
-            if (isinstance(rt, (int, float)) and not isinstance(rt, bool)
-                    and rt > 0 and 'reasoning_tokens' not in self.usage):
-                self.usage['reasoning_tokens'] = rt
-
-        # Pre-filter count — the tool_calls_no_payload anomaly check below
-        # uses this to tell "the GATEWAY never sent any tool_call delta" (0)
-        # apart from "every accumulated entry was a proven internal transport
-        # artefact" (>0 — its per-entry diagnostics then exist in the log).
-        _tool_calls_seen = len(self.tool_calls_acc)
-
-        # Filter only proven internal transport artefacts. A distinct provider
-        # id with empty arguments is still a real call occurrence: it may be a
-        # legal no-arg invocation or an invalid call that deserves the normal
-        # schema receipt. Inferring a "phantom duplicate" merely because a
-        # same-named sibling has arguments discards model intent and makes the
-        # transport layer a second, lossy execution authority.
-        if self.tool_calls_acc:
-            _filtered = {}
-            for idx, tc_entry in self.tool_calls_acc.items():
-                fn_name = tc_entry['function']['name']
-                fn_args_str = tc_entry['function'].get('arguments', '')
-                if any(fn_name.startswith(p) for p in _INTERNAL_TOOL_PREFIXES):
-                    logger.debug('%s Filtering spurious internal tool call: %s',
-                                 self.log_prefix, fn_name)
-                    continue
-                # ── Normalize empty/whitespace arguments to '{}' ──
-                # A genuine no-arg tool call (or one whose args delta never
-                # arrived) reaches the contract validator with arguments=''.
-                # OpenAI/Anthropic tolerate that (the executor does
-                # ``json.loads(args or '{}')``), but Gemini's OpenAI-compat
-                # proxy REJECTS a replayed assistant tool_call with empty
-                # arguments — HTTP 400 "Expected function 'arguments' in a(n)
-                # 'assistant' message to be populated." — killing the whole
-                # follow-up turn. We emit '{}' (valid empty JSON object) so the
-                # message replays cleanly across every provider. Equivalent to
-                # the empty→'{}' coercion the DB-history replay builders already
-                # apply (conv_message_builder / message_builder).
-                if not fn_args_str.strip():
-                    tc_entry['function']['arguments'] = '{}'
-                _filtered[idx] = tc_entry
-            self.tool_calls_acc = _filtered
-
-        # ── OBSERVATION 3: final tool name not in the dispatched toolset ──
-        # The two per-delta observations above only fire when a name arrives
-        # into an already-named slot. A model that emits an already-concatenated
-        # name in its FIRST frame trips NEITHER of them — so their silence is
-        # indistinguishable from "this code never ran". That makes silence
-        # useless as evidence. This check gives that case a POSITIVE signature:
-        # compare the finished name against the tool whitelist we actually sent
-        # upstream, and report it together with both counters.
-        #
-        #   name_reissue>0 & identical=False → two distinct calls, one slot (our bug)
-        #   name_reissue>0 & identical=True  → upstream re-issued the name (our bug)
-        #   unknown_name  & both counters 0  → model emitted it whole (model side)
-        if self.tool_calls_acc:
-            try:
-                # Two dispatched-tool shapes exist on the wire and BOTH must be
-                # understood here, or this check silently no-ops on one line —
-                # the exact failure mode it was written to eliminate:
-                #   OpenAI-compat : {'type':'function','function':{'name':…}}
-                #   Anthropic     : {'name':…,'description':…,'input_schema':…}
-                # (see lib/llm/anthropic_outbound/_to_anthropic.py). Reading
-                # only the nested form yields an EMPTY whitelist on the
-                # Anthropic line, which would skip the loop entirely.
-                _sent_names = _sent_tool_names(self.body)
-                if _sent_names:
-                    for _idx, _tc in self.tool_calls_acc.items():
-                        _nm = _tc['function']['name']
-                        if not _nm or _nm in _sent_names:
-                            continue
-                        _args = _tc['function'].get('arguments', '') or ''
-                        try:
-                            json.loads(_args or '{}')
-                            _args_valid = True
-                        except Exception as _e:
-                            logger.debug('finalize: failed (%s)', _e)
-                            _args_valid = False
-                        logger.warning(
-                            '%s [tool_calls-shape] final tool name NOT in '
-                            'dispatched toolset: name=%r slot=%s tc_id=%r '
-                            'slots=%d args_valid_json=%s args_len=%d '
-                            'obs_name_reissue=%d obs_index_absent=%d '
-                            'tools_sent=%d model=%s trace=%s',
-                            self.log_prefix, _nm, _idx,
-                            _tc.get('id'), len(self.tool_calls_acc),
-                            _args_valid, len(_args),
-                            self._tc_obs_name_reissue,
-                            self._tc_obs_index_absent,
-                            len(_sent_names),
-                            self.body.get('model', ''), self.trace_id)
-                        self.raw_dumper.dump_anomaly(
-                            'tool_name_unknown',
-                            model=self.body.get('model', ''),
-                            trace=self.trace_id,
-                            name=_nm,
-                            slot=_idx,
-                            args_valid_json=_args_valid,
-                            obs_name_reissue=self._tc_obs_name_reissue,
-                            obs_index_absent=self._tc_obs_index_absent,
-                        )
-                else:
-                    # The model returned tool calls but we could not build a
-                    # whitelist — so this check CANNOT vet the names, and its
-                    # silence would otherwise read as "names were fine". Say so
-                    # out loud, or the observation acquires a third
-                    # indistinguishable-silence mode of its own.
+        tool_calls_count = int(fin.get("tool_calls_count", 0))
+        tool_calls_seen = int(fin.get("tool_calls_seen", 0))
+        if tool_calls_count:
+            if self._sent_names_cached:
+                for anom in fin.get("unknown_tool_anomalies") or ():
                     logger.warning(
-                        '%s [tool_calls-shape] %d tool call(s) returned but the '
-                        'dispatched toolset could not be resolved (tools field '
-                        'empty/unrecognized shape) — name check SKIPPED, not '
-                        'passed: names=%r tools_raw_len=%d model=%s trace=%s',
-                        self.log_prefix, len(self.tool_calls_acc),
-                        [t['function']['name']
-                         for t in self.tool_calls_acc.values()],
-                        len(self.body.get('tools') or []),
-                        self.body.get('model', ''), self.trace_id)
-            except Exception as _unk_err:
-                logger.debug('%s tool-name whitelist check failed: %s',
-                             self.log_prefix, _unk_err)
+                        '%s [tool_calls-shape] final tool name NOT in dispatched toolset: '
+                        'name=%r slot=%s tc_id=%r slots=%d args_valid_json=%s args_len=%d '
+                        'obs_name_reissue=%d obs_index_absent=%d tools_sent=%d model=%s trace=%s',
+                        self.log_prefix, anom["name"], anom["slot"], anom.get("tc_id"),
+                        tool_calls_count, anom["args_valid_json"], anom["args_len"],
+                        anom["obs_name_reissue"], anom["obs_index_absent"],
+                        len(self._sent_names_cached), self.body.get('model', ''), self.trace_id,
+                    )
+                    self.raw_dumper.dump_anomaly(
+                        'tool_name_unknown',
+                        model=self.body.get('model', ''),
+                        trace=self.trace_id,
+                        name=anom["name"],
+                        slot=anom["slot"],
+                        args_valid_json=anom["args_valid_json"],
+                        obs_name_reissue=anom["obs_name_reissue"],
+                        obs_index_absent=anom["obs_index_absent"],
+                    )
+            else:
+                logger.warning(
+                    '%s [tool_calls-shape] %d tool call(s) returned but the dispatched '
+                    'toolset could not be resolved — name check SKIPPED: tools_raw_len=%d '
+                    'model=%s trace=%s',
+                    self.log_prefix, tool_calls_count,
+                    len(self.body.get('tools') or []),
+                    self.body.get('model', ''), self.trace_id,
+                )
 
-        content = self.content
-        thinking_text = self.thinking_text
-        tool_calls_acc = self.tool_calls_acc
-        provider_finish_reason = self.finish_reason
-        # Tuple compatibility only.  All semantic decisions below use
-        # ``provider_finish_reason`` / ``saw_finish_reason`` instead.
-        finish_reason = provider_finish_reason or 'stop'
-        usage = self.usage
-
-        # Build assistant message
-        msg = {'role': 'assistant'}
-        _responses_items = getattr(
-            self.wire_translator, 'response_items', None)
+        msg = dict(fin["message"])
+        _responses_items = getattr(self.wire_translator, 'response_items', None)
         if _responses_items:
-            # Private canonical sidecar: protocol converters replay it, while
-            # Chat-Completions/Anthropic allowlists never put it on their wire.
-            msg['_responses_items'] = [dict(item)
-                                       for item in _responses_items
-                                       if isinstance(item, dict)]
-        _anthropic_blocks = getattr(
-            self.wire_translator, 'anthropic_content_blocks', None)
+            msg['_responses_items'] = [dict(item) for item in _responses_items if isinstance(item, dict)]
+        _anthropic_blocks = getattr(self.wire_translator, 'anthropic_content_blocks', None)
         if _anthropic_blocks:
-            # Same protocol-private replay sidecar pattern as Responses output
-            # items.  It never reaches an OpenAI-compatible message wire.
-            msg['_anthropic_content_blocks'] = [dict(block)
-                                                for block in _anthropic_blocks
-                                                if isinstance(block, dict)]
-        if thinking_text:
-            msg['reasoning_content'] = thinking_text
-        if self.thinking_signature:
-            msg['thinking_signature'] = self.thinking_signature
-        if tool_calls_acc:
-            msg['tool_calls'] = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
-            if content:
-                msg['content'] = content
-        else:
-            msg['content'] = content
-        finalize_native_items = getattr(
-            self.wire_translator, 'finalized_response_items', None)
+            msg['_anthropic_content_blocks'] = [dict(b) for b in _anthropic_blocks if isinstance(b, dict)]
+        finalize_native_items = getattr(self.wire_translator, 'finalized_response_items', None)
         if callable(finalize_native_items):
             finalized_items = finalize_native_items(msg)
             if finalized_items:
                 msg['_responses_items'] = finalized_items
-        # Log cache info. Stamp the canonical cache keys onto the raw usage
-        # dict FIRST so every downstream raw-dict consumer (api_rounds, the
-        # SSE usage payload, persisted metadata, the frontend popover) sees
-        # cache hits regardless of the provider's spelling (kimi reports hits
-        # as cached_tokens while pinning cache_read_tokens=0). The log line
-        # itself reads via normalize_usage so unstamped paths stay covered.
+
+        provider_finish_reason = fin.get("provider_finish_reason")
+        finish_reason = fin.get("finish_reason") or "stop"
+        usage = fin.get("usage")
+        saw_done = bool(fin.get("saw_done"))
+        saw_finish_reason = bool(fin.get("saw_finish_reason"))
+        malformed_count = int(fin.get("malformed_frame_count", 0))
+        chunk_count = int(fin.get("chunk_count", 0))
+        content_len = int(fin.get("content_len", 0))
+        thinking_len = int(fin.get("thinking_len", 0))
+        aborted = self.aborted_by_client
+
         cache_info = ''
         if usage:
             canonicalize_usage_cache_keys(usage)
             _nu = normalize_usage(usage)
-            cw = _nu['cache_write']
-            cr = _nu['cache_read']
+            cw, cr = _nu['cache_write'], _nu['cache_read']
             if cw or cr:
                 cache_info = f' cache_w={cw} cache_r={cr}'
                 if cr > 0:
                     inp = usage.get('prompt_tokens', usage.get('input_tokens', 0))
                     cache_info += f' (saved ~{round(cr / max(inp, 1) * 100)}%)'
-
         if self.log_prefix:
             logger.debug('%s Done: finish=%s content=%d think=%d%s', self.log_prefix,
-                         finish_reason, len(content), len(thinking_text), cache_info)
+                         finish_reason, content_len, thinking_len, cache_info)
 
         _stream_evidence = self.progress.evidence()
         _stream_elapsed_s = _stream_evidence.request_elapsed_ms / 1000
-        aborted = self.aborted_by_client
-        chunk_count = self.chunk_count
 
-        # Diagnostics: detect premature stream close
-        if not aborted and not self.saw_done and not self.saw_finish_reason:
+        if not aborted and not saw_done and not saw_finish_reason:
             logger.warning(
-                '%s ⚠ PREMATURE STREAM CLOSE: Server never sent [DONE] marker. '
-                'M-TraceId=%s resp_trace=%s elapsed=%.1fs chunks_received=%d '
-                'saw_finish_reason=%s finish_reason=%s content_len=%d thinking_len=%d '
-                'tool_calls=%d model=%s url=%s',
-                self.log_prefix, self.trace_id, resp_trace or 'none',
-                _stream_elapsed_s, chunk_count,
-                self.saw_finish_reason, finish_reason,
-                len(content), len(thinking_text),
-                len(tool_calls_acc), self.body.get('model', '?'), self.url)
+                '%s ⚠ PREMATURE STREAM CLOSE: M-TraceId=%s resp_trace=%s elapsed=%.1fs '
+                'chunks=%d finish_reason=%s content_len=%d thinking_len=%d tool_calls=%d model=%s',
+                self.log_prefix, self.trace_id, resp_trace or 'none', _stream_elapsed_s,
+                chunk_count, finish_reason, content_len, thinking_len,
+                tool_calls_count, self.body.get('model', '?'),
+            )
             if self.semantic_progress_timeout_s > 0:
-                _stall_diag = self.semantic_progress_diagnostics
-                _request_elapsed = _stall_diag.get(
-                    'request_elapsed_s', _stream_elapsed_s)
-                _last_progress_age = _stall_diag.get(
-                    'last_progress_age_s',
-                    self.semantic_progress_timeout_s)
-                _reasoning_chunks = int(_stall_diag.get(
-                    'reasoning_chunks', 0))
-                logger.warning(
-                    '%s NO SEMANTIC PROGRESS: no new reasoning, assistant '
-                    'content, or tool action for %.1fs (window=%.1fs); '
-                    'request_elapsed=%.1fs reasoning=%d chars/%d semantic '
-                    'chunks sse_chunks=%d model=%s recovery policy will decide.',
-                    self.log_prefix, _last_progress_age,
-                    self.semantic_progress_timeout_s, _request_elapsed,
-                    len(thinking_text), _reasoning_chunks, chunk_count,
-                    self.body.get('model', '?'))
+                _sd = self.semantic_progress_diagnostics
                 self.raw_dumper.dump_anomaly(
                     'semantic_progress_timeout',
                     diagnostics=_stream_evidence.diagnostics,
-                    timeout_s=round(
-                        self.semantic_progress_timeout_s, 2),
+                    timeout_s=round(self.semantic_progress_timeout_s, 2),
                     elapsed_s=round(_stream_elapsed_s, 2),
-                    request_elapsed_s=round(_request_elapsed, 2),
-                    last_progress_age_s=round(_last_progress_age, 2),
+                    request_elapsed_s=round(_sd.get('request_elapsed_s', _stream_elapsed_s), 2),
+                    last_progress_age_s=round(_sd.get('last_progress_age_s', self.semantic_progress_timeout_s), 2),
                     chunks=chunk_count,
-                    reasoning_chunks=_reasoning_chunks,
-                    saw_finish_reason=self.saw_finish_reason,
+                    reasoning_chunks=int(_sd.get('reasoning_chunks', 0)),
+                    saw_finish_reason=saw_finish_reason,
                     finish_reason=finish_reason,
-                    content_len=len(content),
-                    thinking_len=len(thinking_text),
-                    tool_calls=len(tool_calls_acc),
+                    content_len=content_len,
+                    thinking_len=thinking_len,
+                    tool_calls=tool_calls_count,
                     resp_trace=resp_trace or 'none',
                     model=self.body.get('model', ''),
                 )
@@ -2384,155 +1696,95 @@ class SSEAccumulator:
                     diagnostics=_stream_evidence.diagnostics,
                     elapsed_s=round(_stream_elapsed_s, 2),
                     chunks=chunk_count,
-                    saw_finish_reason=self.saw_finish_reason,
+                    saw_finish_reason=saw_finish_reason,
                     finish_reason=finish_reason,
-                    content_len=len(content),
-                    thinking_len=len(thinking_text),
-                    tool_calls=len(tool_calls_acc),
+                    content_len=content_len,
+                    thinking_len=thinking_len,
+                    tool_calls=tool_calls_count,
                     resp_trace=resp_trace or 'none',
                 )
-        elif not aborted and not self.saw_finish_reason:
-            logger.warning(
-                '%s ⚠ MISSING FINISH_REASON: stream closed without an '
-                'authoritative finish_reason (saw_done=%s). M-TraceId=%s '
-                'elapsed=%.1fs compatibility_default=%s chunks=%d '
-                'content_len=%d model=%s',
-                self.log_prefix, self.saw_done, self.trace_id, _stream_elapsed_s,
-                finish_reason, chunk_count, len(content), self.body.get('model', '?'))
+        elif not aborted and not saw_finish_reason:
+            logger.warning('%s ⚠ MISSING FINISH_REASON: M-TraceId=%s chunks=%d model=%s',
+                           self.log_prefix, self.trace_id, chunk_count, self.body.get('model', '?'))
             self.raw_dumper.dump_anomaly(
                 'missing_finish_reason',
                 diagnostics=_stream_evidence.diagnostics,
                 elapsed_s=round(_stream_elapsed_s, 2),
                 chunks=chunk_count,
-                content_len=len(content),
-                thinking_len=len(thinking_text),
-                tool_calls=len(tool_calls_acc),
+                content_len=content_len,
+                thinking_len=thinking_len,
+                tool_calls=tool_calls_count,
             )
 
-        # Diagnostics: detect empty responses
-        _empty_response = bool(
-            not aborted
-            and self.saw_finish_reason
-            and provider_finish_reason == 'stop'
-            and not content.strip()
-            and not tool_calls_acc
-        )
+        _empty_response = bool(fin.get("empty_response"))
         if _empty_response:
-            logger.warning(
-                '%s ⚠ EMPTY STOP RESPONSE: finish=stop but no content and no tool_calls. '
-                'M-TraceId=%s elapsed=%.1fs chunks=%d thinking_len=%d model=%s',
-                self.log_prefix, self.trace_id, _stream_elapsed_s,
-                chunk_count, len(thinking_text), self.body.get('model', '?'))
+            logger.warning('%s ⚠ EMPTY STOP RESPONSE: M-TraceId=%s chunks=%d model=%s',
+                           self.log_prefix, self.trace_id, chunk_count, self.body.get('model', '?'))
             self.raw_dumper.dump_anomaly(
                 'empty_stop',
                 diagnostics=_stream_evidence.diagnostics,
                 elapsed_s=round(_stream_elapsed_s, 2),
                 chunks=chunk_count,
-                thinking_len=len(thinking_text),
+                thinking_len=thinking_len,
                 finish_reason=finish_reason,
                 resp_trace=resp_trace or 'none',
             )
 
-        # Diagnostics: a gateway throttle notice returned as a normal
-        # ``finish=stop`` completion (CatPaw mcli hourly limit). Short,
-        # tool-call-free, and matches a known limit phrase — classify it as a
-        # failure so the slot cools down and rotates instead of counting it a
-        # verified success (which kept a broken endpoint sticky, conv mtxxaf2l).
-        _gateway_limit_response = bool(
-            not aborted
-            and self.saw_finish_reason
-            and not tool_calls_acc
-            and is_gateway_limit_response(
-                content, provider_finish_reason, len(tool_calls_acc))
-        )
+        _gateway_limit_response = bool(fin.get("gateway_limit_response"))
         if _gateway_limit_response:
-            logger.warning(
-                '%s ⚠ GATEWAY LIMIT RESPONSE: gateway returned a throttle '
-                'notice as a normal stop completion (content=%.120r). '
-                'M-TraceId=%s elapsed=%.1fs model=%s',
-                self.log_prefix, content, self.trace_id, _stream_elapsed_s,
-                self.body.get('model', '?'))
+            logger.warning('%s ⚠ GATEWAY LIMIT RESPONSE: M-TraceId=%s model=%s',
+                           self.log_prefix, self.trace_id, self.body.get('model', '?'))
             self.raw_dumper.dump_anomaly(
                 'gateway_limit_response',
                 diagnostics=_stream_evidence.diagnostics,
                 elapsed_s=round(_stream_elapsed_s, 2),
                 chunks=chunk_count,
-                content_len=len(content),
+                content_len=content_len,
                 finish_reason=provider_finish_reason,
                 model=self.body.get('model', ''),
             )
 
-        # Diagnostics: tool_calls finish reason with ZERO payload
-        # (2026-08-06 kimi-k3/sankuai incident, conv msh3qeplzneph5 R3).
-        # The gateway closed the stream cleanly reporting
-        # finish_reason=tool_calls, yet not one tool_call delta accumulated
-        # — the model's tool calls were lost UPSTREAM. Downstream this used
-        # to normalize to a fake "stop" and end the turn mid-work with a
-        # preamble as the deliverable. None of the four anomaly classes
-        # above covers this shape, so dump the raw frames here and stamp
-        # usage for the loop classifier (its retry bucket reads
-        # ``_tool_calls_void``). ``cause`` separates the two worlds:
-        #   'gateway_no_payload' — pre-filter count 0: the wire itself
-        #     carried no tool_call deltas (upstream loss);
-        #   'filtered' — pre-filter count >0: every entry was a proven internal
-        #     transport artefact (its diagnostics are then in the log).
-        _tool_calls_void = None
-        if (not aborted and provider_finish_reason in ('tool_calls', 'tool_use')
-                and not tool_calls_acc and chunk_count > 0):
-            _tool_calls_void = ('filtered' if _tool_calls_seen
-                                else 'gateway_no_payload')
-            logger.warning(
-                '%s ⚠ TOOL_CALLS FINISH WITHOUT PAYLOAD: finish_reason=%s '
-                'but 0 tool call(s) assembled (cause=%s pre_filter=%d). '
-                'M-TraceId=%s elapsed=%.1fs chunks=%d content_len=%d '
-                'thinking_len=%d model=%s',
-                self.log_prefix, finish_reason, _tool_calls_void,
-                _tool_calls_seen, self.trace_id, _stream_elapsed_s,
-                chunk_count, len(content), len(thinking_text),
-                self.body.get('model', '?'))
+        _tool_calls_void = fin.get("tool_calls_void")
+        if _tool_calls_void:
+            logger.warning('%s ⚠ TOOL_CALLS FINISH WITHOUT PAYLOAD: cause=%s pre_filter=%d model=%s',
+                           self.log_prefix, _tool_calls_void, tool_calls_seen, self.body.get('model', '?'))
             self.raw_dumper.dump_anomaly(
                 'tool_calls_no_payload',
                 diagnostics=_stream_evidence.diagnostics,
                 cause=_tool_calls_void,
-                pre_filter_count=_tool_calls_seen,
+                pre_filter_count=tool_calls_seen,
                 elapsed_s=round(_stream_elapsed_s, 2),
                 chunks=chunk_count,
-                content_len=len(content),
-                thinking_len=len(thinking_text),
+                content_len=content_len,
+                thinking_len=thinking_len,
                 finish_reason=finish_reason,
                 mm_mode=self._mm_mode,
                 resp_trace=resp_trace or 'none',
             )
 
-        if not aborted and self._malformed_frame_count:
-            logger.warning(
-                '%s ⚠ MALFORMED STREAM: %d provider frame(s) could not be '
-                'decoded; the response is incomplete even if a later finish '
-                'frame arrived. M-TraceId=%s model=%s',
-                self.log_prefix, self._malformed_frame_count, self.trace_id,
-                self.body.get('model', '?'))
+        if not aborted and malformed_count:
+            logger.warning('%s ⚠ MALFORMED STREAM: %d frame(s) M-TraceId=%s model=%s',
+                           self.log_prefix, malformed_count, self.trace_id, self.body.get('model', '?'))
             self.raw_dumper.dump_anomaly(
                 'malformed_stream',
-                malformed_frames=self._malformed_frame_count,
+                malformed_frames=malformed_count,
                 chunks=chunk_count,
                 diagnostics=_stream_evidence.diagnostics,
-                saw_done=self.saw_done,
-                saw_finish_reason=self.saw_finish_reason,
+                saw_done=saw_done,
+                saw_finish_reason=saw_finish_reason,
                 finish_reason=provider_finish_reason,
                 model=self.body.get('model', ''),
             )
 
         stream_state = classify_provider_stream_state(
             aborted=aborted,
-            saw_finish_reason=self.saw_finish_reason,
-            malformed_frame_count=self._malformed_frame_count,
+            saw_finish_reason=saw_finish_reason,
+            malformed_frame_count=malformed_count,
             empty_response=_empty_response,
             tool_payload_missing=bool(_tool_calls_void),
-            semantic_progress_timeout=(
-                self.semantic_progress_timeout_s > 0),
+            semantic_progress_timeout=(self.semantic_progress_timeout_s > 0),
             gateway_limit_response=_gateway_limit_response,
         )
-        # A throttle notice usually arrives without a usage frame.
         if usage is None:
             usage = {}
         if _gateway_limit_response:
@@ -2544,7 +1796,6 @@ class SSEAccumulator:
             tool_payload_missing_cause=_tool_calls_void or '',
         )
 
-        # Inject metadata into usage
         from lib.llm.request_receipt import request_parameter_receipt
         usage['_request_parameters'] = request_parameter_receipt(self.body)
         usage['trace_id'] = self.trace_id
@@ -2557,10 +1808,6 @@ class SSEAccumulator:
         if isinstance(_responses_input_usage, dict):
             usage[RESPONSES_INPUT_USAGE_KEY] = dict(_responses_input_usage)
         from lib.llm.cache_exchange import CACHE_EXCHANGE_KEY, cache_exchange_receipt
-        # The exact frame this transport sent. Shells pass the frame built at
-        # the send boundary; a WebSocket turn replaces it with its socket
-        # bytes. Without one the receipt reports frame evidence as unknown:
-        # this accumulator never claims bytes it did not hand to a transport.
         _frame = sent_frame if sent_frame is not None else self.sent_frame
         exchange = cache_exchange_receipt(
             self.body, usage,
@@ -2569,17 +1816,14 @@ class SSEAccumulator:
             frame=_frame, **(websocket_frame or {}))
         if exchange is not None:
             usage[CACHE_EXCHANGE_KEY] = exchange
-        # ── Relay the post-translation wire fingerprint into `usage` ──
-        # Captured in prepare_request (the only point seeing the final wire
-        # bytes) and carried on the RawSSEDumper. The detector can name a
-        # changed client-side field; equality alone cannot attest upstream
-        # reuse, routing, or a provider-side miss.
-        resolution = getattr(self.raw_dumper, 'reasoning_resolution', None)
-        if resolution:
-            usage['_reasoning_resolution'] = dict(resolution)
-        _request_identity = getattr(self.raw_dumper, 'request_identity', None)
-        if _request_identity:
-            usage['_request_identity'] = dict(_request_identity)
+
+        for attr, key in (
+            ('reasoning_resolution', '_reasoning_resolution'),
+            ('request_identity', '_request_identity'),
+        ):
+            val = getattr(self.raw_dumper, attr, None)
+            if val:
+                usage[key] = dict(val)
         _context_lineage = getattr(self.raw_dumper, 'context_lineage', None)
         if _context_lineage:
             usage['_wire_context_lineage'] = _context_lineage
@@ -2587,56 +1831,43 @@ class SSEAccumulator:
         if _wfp is not None:
             usage['_wire_fp'] = _wfp
             usage['_wire_static'] = getattr(self.raw_dumper, 'wire_static', '')
-            _wsys = getattr(self.raw_dumper, 'wire_system', None)
-            if _wsys is not None:
-                usage['_wire_system'] = _wsys
-            _wmk = getattr(self.raw_dumper, 'wire_markers', None)
-            if _wmk is not None:
-                usage['_wire_markers'] = _wmk
-            _wbytes = getattr(self.raw_dumper, 'wire_bytes', None)
-            if _wbytes is not None:
-                usage['_wire_bytes'] = _wbytes
-            _wfbytes = getattr(self.raw_dumper, 'wire_field_bytes', None)
-            if _wfbytes is not None:
-                usage['_wire_field_bytes'] = _wfbytes
-            _wregion = getattr(self.raw_dumper, 'wire_region', None)
-            if _wregion is not None:
-                usage['_wire_region'] = _wregion
-            _wcontrols = getattr(self.raw_dumper, 'wire_controls', None)
-            if _wcontrols is not None:
-                usage['_wire_controls'] = _wcontrols
-
-        # Cache-namespace routing fingerprint — relayed on its OWN guard (not
-        # nested under _wfp), because routing is captured independently of the
-        # body fingerprint in prepare_request, so it can be present even when
-        # the message-fingerprint capture failed. detect_cache_break diffs it to
-        # name a client cache-namespace switch (key/beta/endpoint flip) instead
-        # of laundering a byte-identical miss into "server-side".
-        _wrouting = getattr(self.raw_dumper, 'wire_routing', None)
-        if _wrouting is not None:
-            usage['_wire_routing'] = _wrouting
-        _wtools = getattr(self.raw_dumper, 'wire_tool_surface', None)
-        if _wtools is not None:
-            usage['_wire_tool_surface'] = _wtools
+            for attr, key in (
+                ('wire_system', '_wire_system'),
+                ('wire_markers', '_wire_markers'),
+                ('wire_bytes', '_wire_bytes'),
+                ('wire_field_bytes', '_wire_field_bytes'),
+                ('wire_region', '_wire_region'),
+                ('wire_controls', '_wire_controls'),
+            ):
+                val = getattr(self.raw_dumper, attr, None)
+                if val is not None:
+                    usage[key] = val
+        for attr, key in (
+            ('wire_routing', '_wire_routing'),
+            ('wire_tool_surface', '_wire_tool_surface'),
+        ):
+            val = getattr(self.raw_dumper, attr, None)
+            if val is not None:
+                usage[key] = val
 
         self.raw_dumper.line(
             'terminal: ' + json.dumps({
                 'state': stream_state.value,
                 'finish_reason': provider_finish_reason,
-                'saw_finish_reason': self.saw_finish_reason,
-                'saw_done': self.saw_done,
-                'malformed_frames': self._malformed_frame_count,
-                'content_chars': len(content),
-                'reasoning_chars': len(thinking_text),
-                'tool_calls': len(tool_calls_acc),
+                'saw_finish_reason': saw_finish_reason,
+                'saw_done': saw_done,
+                'malformed_frames': malformed_count,
+                'content_chars': content_len,
+                'reasoning_chars': thinking_len,
+                'tool_calls': tool_calls_count,
             }))
         self.raw_dumper.finish(
             finish_reason=finish_reason,
-            content_len=len(content),
-            thinking_len=len(thinking_text),
-            tool_calls=len(tool_calls_acc),
-            saw_done=self.saw_done,
-            saw_finish_reason=self.saw_finish_reason,
+            content_len=content_len,
+            thinking_len=thinking_len,
+            tool_calls=tool_calls_count,
+            saw_done=saw_done,
+            saw_finish_reason=saw_finish_reason,
         )
 
         result = ProviderStreamResult(
@@ -2645,15 +1876,15 @@ class SSEAccumulator:
             usage=usage,
             state=stream_state,
             provider_finish_reason=provider_finish_reason,
-            saw_done=self.saw_done,
-            saw_finish_reason=self.saw_finish_reason,
-            malformed_frame_count=self._malformed_frame_count,
+            saw_done=saw_done,
+            saw_finish_reason=saw_finish_reason,
+            malformed_frame_count=malformed_count,
             evidence=_stream_evidence,
         )
         if self._payload_capture is not None:
             try:
                 self._payload_capture.finish(self._payload_capture_stream, stream_state.value,
-                                             self._malformed_frame_count)
+                                             malformed_count)
             except Exception:
                 self._payload_capture.failed()
         return result.with_usage(usage)

@@ -54,6 +54,17 @@ impl RpcError {
         }))
     }
 
+    pub fn key_error(message: impl Into<String>) -> Self {
+        Self(Box::new(RpcErrorInner {
+            error_type: "KeyError".to_string(),
+            message: message.into(),
+            code: None,
+            path: None,
+            retryable: None,
+            next_action: None,
+        }))
+    }
+
     pub fn runtime_error(message: impl Into<String>) -> Self {
         Self(Box::new(RpcErrorInner {
             error_type: "RuntimeError".to_string(),

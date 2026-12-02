@@ -87,6 +87,62 @@ impl RpcError {
         }))
     }
 
+    pub fn native_configuration_error(message: impl Into<String>) -> Self {
+        Self::custom("NativeConfigurationError", message)
+    }
+
+    pub fn native_pricing_error(message: impl Into<String>) -> Self {
+        Self::custom("NativePricingError", message)
+    }
+
+    pub fn event_durability_error(message: impl Into<String>) -> Self {
+        Self::custom("EventDurabilityError", message)
+    }
+
+    pub fn workspace_binding_error(message: impl Into<String>) -> Self {
+        Self::custom("WorkspaceBindingError", message)
+    }
+
+    pub fn timeout_error(message: impl Into<String>) -> Self {
+        Self::custom("TimeoutError", message)
+    }
+
+    pub fn external_runtime_error(
+        message: impl Into<String>,
+        code: impl Into<String>,
+        retryable: bool,
+        next_action: impl Into<String>,
+    ) -> Self {
+        Self(Box::new(RpcErrorInner {
+            error_type: "ExternalRuntimeError".to_string(),
+            message: message.into(),
+            code: Some(code.into()),
+            path: None,
+            retryable: Some(retryable),
+            next_action: Some(next_action.into()),
+        }))
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.0.code = Some(code.into());
+        self
+    }
+
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.0.path = Some(path.into());
+        self
+    }
+
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.0.retryable = Some(retryable);
+        self
+    }
+
+    pub fn with_next_action(mut self, next_action: impl Into<String>) -> Self {
+        self.0.next_action = Some(next_action.into());
+        self
+    }
+
     pub fn to_response_map(&self) -> Map<String, Value> {
         let mut obj = Map::new();
         obj.insert("ok".to_string(), Value::Bool(false));

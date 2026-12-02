@@ -24,9 +24,11 @@ _REPO_ROOT = _MOD_DIR.parent.parent.parent
 _RUST_DIR = _REPO_ROOT / "packages" / "tofu-compaction"
 _BIN_NAME = "tofu-compaction-cli.exe" if sys.platform == "win32" else "tofu-compaction-cli"
 _JSON_DUMPS, _JSON_LOADS = json.dumps, json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
 
 _lock = threading.Lock()
 _explicit_bin = _cached_auto_bin = _daemon_bin = ""
+_daemon_mtime: float = 0.0
 _daemon_pid = _daemon_generation = _next_req_id = 0
 _daemon_proc: subprocess.Popen | None = None
 
@@ -87,6 +89,12 @@ def daemon_generation() -> int:
     """Monotonic generation counter incremented whenever the daemon restarts."""
     with _lock:
         return _daemon_generation
+
+
+def reset_daemon() -> None:
+    """Terminate the current persistent daemon so the next call respawns it."""
+    with _lock:
+        _close_daemon_locked()
 
 
 def _auto_build_cli() -> str:
@@ -184,9 +192,9 @@ def resolve_cli_bin() -> str:
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin, _daemon_pid
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
     proc, pid = _daemon_proc, _daemon_pid
-    _daemon_proc, _daemon_bin, _daemon_pid = None, "", 0
+    _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid = None, "", 0.0, 0
     if proc is not None and pid == os.getpid():
         try:
             if proc.stdin:
@@ -199,6 +207,17 @@ def _close_daemon_locked() -> None:
                 pass
 
 
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and daemon pipes in forked child processes."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid = None, "", 0.0, 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -206,16 +225,26 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_generation
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid, _daemon_generation
     binary, cur_pid = resolve_cli_bin(), os.getpid()
-    if _daemon_proc is not None and _daemon_pid == cur_pid and _daemon_proc.poll() is None and _daemon_bin == binary:
+    try:
+        bin_mtime = Path(binary).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
+    if (
+        _daemon_proc is not None
+        and _daemon_pid == cur_pid
+        and _daemon_proc.poll() is None
+        and _daemon_bin == binary
+        and _daemon_mtime == bin_mtime
+    ):
         return _daemon_proc
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, "jsonl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
     )
-    _daemon_bin, _daemon_pid = binary, cur_pid
+    _daemon_bin, _daemon_mtime, _daemon_pid = binary, bin_mtime, cur_pid
     _daemon_generation += 1
     return _daemon_proc
 
@@ -256,10 +285,15 @@ def _dumps_request(req_id: int, op: str, payload: dict[str, Any], *, strict_json
 def call(op: str, payload: dict[str, Any] | None = None, *, strict_json: bool = False) -> Any:
     """Execute one pure-Rust `tofu-compaction-cli jsonl` operation."""
     global _next_req_id
-    with _lock:
-        _next_req_id += 1
-        line = _dumps_request(_next_req_id, op, payload if payload is not None else {}, strict_json=strict_json)
-        for attempt in range(2):
+    body = payload if payload is not None else {}
+    raw = ""
+    for attempt in range(2):
+        with _lock:
+            _next_req_id += 1
+            req_id = _next_req_id
+        # Serialize OUTSIDE _lock so cyclic GC never deadlocks `_lock`.
+        line = _dumps_request(req_id, op, body, strict_json=strict_json)
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
@@ -276,16 +310,17 @@ def call(op: str, payload: dict[str, Any] | None = None, *, strict_json: bool = 
                 if attempt == 0:
                     continue
                 raise RuntimeError(f"tofu-compaction-cli exited while executing op={op}")
-            resp = _JSON_LOADS(raw)
-            if not resp.get("ok"):
-                err_msg = str(resp.get("error") or f"Rust op {op} failed")
-                err_type = str(resp.get("error_type") or "ValueError")
-                if err_type == "RuntimeError":
-                    raise RuntimeError(err_msg)
-                if err_type == "TypeError":
-                    raise TypeError(err_msg)
-                raise RustRpcError(err_msg, error_type=err_type, code=str(resp.get("code") or ""))
-            return resp.get("result")
+        # Deserialize OUTSIDE _lock so cyclic GC never deadlocks `_lock`.
+        resp = _JSON_LOADS(raw)
+        if not resp.get("ok"):
+            err_msg = str(resp.get("error") or f"Rust op {op} failed")
+            err_type = str(resp.get("error_type") or "ValueError")
+            if err_type == "RuntimeError":
+                raise RuntimeError(err_msg)
+            if err_type == "TypeError":
+                raise TypeError(err_msg)
+            raise RustRpcError(err_msg, error_type=err_type, code=str(resp.get("code") or ""))
+        return resp.get("result")
     raise RuntimeError(f"tofu-compaction-cli failed for op={op}")
 
 

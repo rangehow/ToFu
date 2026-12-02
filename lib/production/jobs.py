@@ -1,108 +1,63 @@
-"""Minimal job manifests and startup recovery for production capabilities.
-
-A manifest contains only the parameters needed to reconstruct a running task.
-Startup respawns running manifests; the stage checkpoint decides what work is
-still valid. Scans isolate malformed jobs so one entry cannot break startup.
-"""
+"""Minimal job manifests and startup recovery for production capabilities (Rust-backed)."""
 
 from __future__ import annotations
 
-import os
-from typing import Any, Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from lib.log import get_logger
+from lib.runtime._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
-__all__ = ['MANIFEST_NAME', 'write_manifest', 'read_manifest',
-           'resume_running_jobs']
+__all__ = ['MANIFEST_NAME', 'write_manifest', 'read_manifest', 'resume_running_jobs']
 
 MANIFEST_NAME = 'job.json'
 
 
 def write_manifest(workdir: str, task: dict, *, fields: Iterable[str],
                    kind: str, state: str, log_label: str = 'Production') -> bool:
-    """Write ``<workdir>/job.json`` with the params needed to re-spawn.
-
-    Args:
-        workdir: the job's directory. A falsy workdir is a no-op (returns False).
-        task: the live task dict to harvest ``fields`` from.
-        fields: task keys to persist. ``None`` values are skipped so a missing
-            optional param doesn't overwrite a default with null on resume.
-        kind: capability kind, recorded for diagnostics + the resume scanner.
-        state: ``'running'`` | ``'done'`` | ``'error'`` | ``'aborted'`` — only ``running`` is
-            re-spawned.
-        log_label: log prefix.
-
-    Returns True when the manifest was written.
-    """
     if not workdir:
         return False
-    from lib.json_store import write_json_atomic
-    payload: dict[str, Any] = {k: task.get(k) for k in fields
-                               if task.get(k) is not None}
-    payload['kind'] = kind
-    payload['state'] = state
+    fields_data = {k: task.get(k) for k in fields if task.get(k) is not None}
     try:
-        os.makedirs(workdir, exist_ok=True)
-        write_json_atomic(os.path.join(workdir, MANIFEST_NAME), payload)
-        return True
+        res = _rust_call('production.jobs.write_manifest', {
+            'workdir': workdir, 'fields_data': fields_data,
+            'kind': kind, 'state': state,
+        }, sanitize=True)
     except Exception as e:
-        logger.warning('[%s] job manifest write failed (%s): %s', log_label,
-                       task.get('task_id') or '?', e)
+        logger.warning('[%s] job manifest write failed (%s): %s',
+                       log_label, task.get('task_id') or '?', e)
         return False
+    if not res['ok'] and res.get('error'):
+        logger.warning('[%s] job manifest write failed (%s): %s',
+                       log_label, task.get('task_id') or '?', res['error'])
+    return bool(res['ok'])
 
 
 def read_manifest(workdir: str) -> Optional[dict]:
-    """Read ``<workdir>/job.json``; None when absent or malformed."""
-    from lib.json_store import read_json
-    m = read_json(os.path.join(workdir, MANIFEST_NAME), default=None)
-    return m if isinstance(m, dict) else None
+    return _rust_call('production.jobs.read_manifest', {'workdir': workdir})
 
 
 def resume_running_jobs(jobs_dir: str, *, is_live: Callable[[str], bool],
                         respawn: Callable[[str, str, dict], None],
                         log_label: str = 'Production') -> int:
-    """Re-spawn every job under ``jobs_dir`` whose manifest says ``running``.
-
-    Args:
-        jobs_dir: directory holding one sub-directory per job.
-        is_live: ``fn(task_id) -> bool``; True means the task is already in the
-            registry, so it must NOT be double-spawned (this makes the scan
-            idempotent — safe to call more than once).
-        respawn: ``fn(task_id, workdir, manifest) -> None``; the capability
-            re-creates its task from the manifest and spawns its worker.
-        log_label: log prefix.
-
-    Returns the number of jobs re-spawned. Never raises — a single bad job is
-    logged and skipped so the rest still resume.
-    """
-    if not os.path.isdir(jobs_dir):
+    scan = _rust_call('production.jobs.scan_running_manifests', {'jobs_dir': jobs_dir})
+    if scan.get('error'):
+        logger.warning('[%s] cannot scan jobs dir %s: %s', log_label, jobs_dir, scan['error'])
         return 0
     resumed = 0
-    try:
-        names = sorted(os.listdir(jobs_dir))
-    except OSError as e:
-        logger.warning('[%s] cannot scan jobs dir %s: %s', log_label,
-                       jobs_dir, e)
-        return 0
-    for name in names:
-        workdir = os.path.join(jobs_dir, name)
-        m = read_manifest(workdir)
-        if not m or m.get('state') != 'running':
-            continue
-        task_id = m.get('task_id') or name
+    for entry in scan['entries']:
+        task_id, workdir, manifest = entry['task_id'], entry['workdir'], entry['manifest']
         try:
             if is_live(task_id):
                 continue
-            respawn(task_id, workdir, m)
+            respawn(task_id, workdir, manifest)
             resumed += 1
-            logger.info('[%s] resumed interrupted job %s (kind=%s)', log_label,
-                        task_id, m.get('kind'))
+            logger.info('[%s] resumed interrupted job %s (kind=%s)',
+                        log_label, task_id, manifest.get('kind'))
         except Exception as e:
-            logger.warning('[%s] failed to resume job %s: %s', log_label,
-                           task_id, e, exc_info=True)
+            logger.warning('[%s] failed to resume job %s: %s',
+                           log_label, task_id, e, exc_info=True)
     if resumed:
-        logger.info('[%s] resumed %d interrupted job(s) on startup', log_label,
-                    resumed)
+        logger.info('[%s] resumed %d interrupted job(s) on startup', log_label, resumed)
     return resumed

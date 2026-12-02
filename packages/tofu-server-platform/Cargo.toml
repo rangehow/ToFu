@@ -1,0 +1,41 @@
+[package]
+name = "tofu-server-platform"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust server platform domain engine (server, http_transport, logging_pkg, production, local_serve, runtime) and JSONL CLI daemon for Tofu (Phase 5 Wave 13B)"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_server_platform"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-server-platform-cli"
+path = "src/bin/tofu_server_platform_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+fs2 = "0.4"
+getrandom = "0.2"
+hex = "0.4"
+ipnet = "2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha1 = "0.10"
+sha2 = "0.10"
+toml = "0.9"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

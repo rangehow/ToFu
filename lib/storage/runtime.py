@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Callable
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.client import StorageClient
 from lib.storage.errors import StorageError, StorageStartDeferred, StorageStartRefused
 from lib.storage.supervisor import StorageSupervisor
@@ -68,39 +69,15 @@ _DEGRADED_MESSAGE = (
 _REFUSAL_RECHECK_SECONDS = 30.0
 
 
-def _bounded_knob(raw: str, name: str, default: float,
-                  lo: float, hi: float) -> float:
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            '[Storage] invalid %s=%r; using %s', name, raw, default)
-        return default
-    if not lo <= value <= hi:
-        logger.warning(
-            '[Storage] %s=%r outside [%s, %s]; clamping', name, raw, lo, hi)
-    return max(lo, min(hi, value))
-
-
 def _restart_breaker_config() -> tuple[float, int]:
-    """Sliding-window crash budget before the restart loop gives up.
-
-    Env-tunable and hard-bounded like the liveness knobs in
-    ``lib/storage/supervisor.py``: a longer window or higher limit only
-    delays the degraded verdict, it cannot revive a dead authority. Reads
-    stay literal so contracts/config_knobs_v1.json tracks the knobs.
-    """
-    window = _bounded_knob(
-        os.environ.get('TOFU_STORAGE_RESTART_CRASH_WINDOW_SECONDS', '').strip(),
-        'TOFU_STORAGE_RESTART_CRASH_WINDOW_SECONDS',
-        _DEFAULT_CRASH_WINDOW_S, 60.0, 86400.0)
-    limit = int(_bounded_knob(
-        os.environ.get('TOFU_STORAGE_RESTART_CRASH_LIMIT', '').strip(),
-        'TOFU_STORAGE_RESTART_CRASH_LIMIT',
-        _DEFAULT_CRASH_LIMIT, 1, 100))
-    return window, limit
+    """Sliding-window crash budget before the restart loop gives up."""
+    res = _ops_call('storage.runtime.breaker_config', {
+        'window': os.environ.get('TOFU_STORAGE_RESTART_CRASH_WINDOW_SECONDS', ''),
+        'limit': os.environ.get('TOFU_STORAGE_RESTART_CRASH_LIMIT', ''),
+    })
+    for msg in res.get('warnings') or ():
+        logger.warning('%s', msg)
+    return float(res['window']), int(res['limit'])
 
 
 def _client_wait_cancelled():
@@ -307,12 +284,12 @@ class StorageRuntime:
                 _REFUSAL_RECHECK_SECONDS)
 
     def _next_restart_delay(self, delay: float, after_trip: bool) -> float:
-        """Doubling backoff; after a trip it starts at the ordinary ceiling and
-        doubles up to one attempt per breaker window."""
-        if after_trip:
-            return min(self._crash_window_seconds,
-                       max(_RESTART_MAX_DELAY_SECONDS, delay * 2))
-        return min(_RESTART_MAX_DELAY_SECONDS, delay * 2)
+        return float(_ops_call('storage.runtime.next_restart_delay', {
+            'delay': delay,
+            'after_trip': after_trip,
+            'max_delay': _RESTART_MAX_DELAY_SECONDS,
+            'window': self._crash_window_seconds,
+        }))
 
     def _restart_loop(self) -> None:
         delay = 0.1
@@ -437,43 +414,19 @@ class StorageRuntime:
         """Return the process-wide readiness state without probing storage."""
         supervisor = self._supervisor.status()
         with self._lock:
-            ready = self._ready and bool(supervisor['ready'])
-            restarting = bool(
-                self._restart_thread is not None
-                and self._restart_thread.is_alive()
-            )
-            if ready:
-                state = 'ready'
-            elif self._degraded:
-                state = 'degraded'
-            elif self._refusal is not None and not self._stopping.is_set():
-                state = 'refused'
-            elif (self._stopping.is_set()
-                    and supervisor['state'] == 'stopped'
-                    and not restarting):
-                state = 'stopped'
-            elif self._stopping.is_set():
-                state = 'stopping'
-            elif restarting:
-                state = 'restarting'
-            else:
-                state = str(supervisor['state'])
-            return {
-                **supervisor,
-                'ready': ready,
-                'state': state,
+            payload = {
+                'supervisor': supervisor,
+                'rt_ready': self._ready,
                 'degraded': self._degraded,
-                'refusal': None if ready or self._refusal is None else dict(self._refusal),
-                'restarting': restarting,
+                'refusal': None if self._refusal is None else dict(self._refusal),
+                'stopping': self._stopping.is_set(),
+                'restarting': bool(self._restart_thread is not None and self._restart_thread.is_alive()),
                 'restart_attempts': self._restart_attempts,
-                'last_exit_code': (
-                    self._last_exit_code
-                    if self._last_exit_code is not None
-                    else supervisor['last_exit_code']
-                ),
+                'last_exit_code': self._last_exit_code,
                 'last_error': self._last_error,
                 'unavailable_since': self._unavailable_since,
             }
+        return _ops_call('storage.runtime.status_snapshot', payload)
 
     def add_fence_recovery_callback(self, callback: Callable[[dict], None]) -> None:
         """Hand every closed fence episode to ``callback``, once per callable.
@@ -793,23 +746,10 @@ class StorageRuntime:
         return self._supervisor.client
 
     def _unavailable_state(self, *, write: bool) -> tuple[str, bool]:
-        """Describe why the authority is unavailable, in operator terms.
-
-        Returns ``(message, degraded)``. A degraded runtime tripped the
-        crash-loop breaker: the authority stays fenced while the start is
-        retried on a slow backoff (minutes apart). Reporting that as a
-        generic "sidecar is unavailable" made a multi-hour fenced outage look
-        like transient pressure, and the operator kept retrying instead of
-        restarting. The degraded message names the recovery action; the
-        detailed cause stays in the logs and in ``status()`` (``last_error``)
-        so the error text keeps carrying no host paths.
-        """
         with self._lock:
             degraded = self._degraded
-        if degraded:
-            return (_DEGRADED_MESSAGE, True)
-        return ('Storage writes are fenced while the sidecar is unavailable'
-                if write else 'Storage sidecar is unavailable', False)
+        res = _ops_call('storage.runtime.unavailable_state', {'degraded': degraded, 'write': write})
+        return str(res['message']), bool(res['degraded'])
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop for good: the owner discards this runtime (process shutdown).

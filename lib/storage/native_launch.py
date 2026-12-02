@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.preflight import ProjectLease
 from lib.storage.projection_paths import (
     prepare_search_projection_paths,
@@ -97,41 +98,11 @@ def _bootstrap_fresh_authority(binary: str, authority: Path) -> None:
 
 
 def _durability_args() -> list:
-    """Explicit WAL durability selection for the exec'd daemon.
-
-    Unset leaves the engine's automatic tier (strict on local volumes,
-    normal on network/fuse ones). An explicit value always wins and is
-    passed through, ``strict`` included: omitting it would let a fuse
-    volume silently serve ``normal``. Anything but the two documented
-    values fails closed, and a flush interval without ``normal`` is a
-    configuration error, not something to silently ignore.  On
-    network-mounted authorities (FUSE), strict-mode barrier waits add the
-    mount's fsync latency to every command response; ``normal`` acknowledges
-    after the in-memory commit and lets the background flusher own fdatasync
-    (2026-09-18 FUSE-storm postmortem).
-    """
-    durability = os.environ.get('TOFU_DB_DURABILITY', '').strip().lower()
-    if durability not in ('', 'strict', 'normal'):
-        raise RuntimeError(
-            'TOFU_DB_DURABILITY must be strict or normal')
-    interval = os.environ.get('TOFU_DB_WAL_FLUSH_INTERVAL_MS', '').strip()
-    args = ['--durability', durability] if durability else []
-    if durability == 'normal':
-        if interval:
-            try:
-                value = int(interval)
-            except ValueError as exc:
-                raise RuntimeError(
-                    'TOFU_DB_WAL_FLUSH_INTERVAL_MS must be an integer'
-                ) from exc
-            if not 1 <= value <= 1000:
-                raise RuntimeError(
-                    'TOFU_DB_WAL_FLUSH_INTERVAL_MS must be within 1..1000')
-            args.extend(['--wal-flush-interval-ms', str(value)])
-    elif interval:
-        raise RuntimeError(
-            'TOFU_DB_WAL_FLUSH_INTERVAL_MS requires TOFU_DB_DURABILITY=normal')
-    return args
+    """Explicit WAL durability selection for the exec'd daemon."""
+    return list(_ops_call('storage.native_launch.durability', {
+        'durability': os.environ.get('TOFU_DB_DURABILITY', ''),
+        'wal_flush_interval_ms': os.environ.get('TOFU_DB_WAL_FLUSH_INTERVAL_MS', ''),
+    }))
 
 
 def _run_windows_engine(command: list[str]) -> int:
@@ -203,32 +174,18 @@ def main() -> None:
     command.extend(_durability_args())
     native_fastpath = os.environ.get('TOFU_DB_FASTPATH_DIR', '').strip()
     native_interval = os.environ.get('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS', '').strip()
-    # Only the supervisor's automatic selection sets ``auto``: a typed
-    # pre-relocation refusal then serves the classic authority.
     native_admission = os.environ.get('TOFU_DB_FASTPATH_ADMISSION', '').strip().lower()
-    if native_admission not in ('', 'required', 'auto'):
-        raise RuntimeError('TOFU_DB_FASTPATH_ADMISSION must be required or auto')
-    if native_admission and not native_fastpath:
-        raise RuntimeError('TOFU_DB_FASTPATH_ADMISSION requires TOFU_DB_FASTPATH_DIR')
-    if native_fastpath:
-        if not Path(native_fastpath).is_absolute():
-            raise RuntimeError('TOFU_DB_FASTPATH_DIR must be an absolute existing local base')
-        command.extend(['--fastpath-dir', native_fastpath])
-        if native_admission:
-            command.extend(['--fastpath-admission', native_admission])
-        if native_interval:
-            try:
-                interval = int(native_interval)
-            except ValueError as exc:
-                raise RuntimeError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS must be an integer') from exc
-            from lib.storage.generated_v2_semantics import (
-                MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS, MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
-            )
-            if not MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS <= interval <= MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS:
-                raise RuntimeError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS must be within 1000..3600000')
-            command.extend(['--fastpath-sync-interval-ms', str(interval)])
-    elif native_interval:
-        raise RuntimeError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS requires TOFU_DB_FASTPATH_DIR')
+    from lib.storage.generated_v2_semantics import (
+        MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+        MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+    )
+    command.extend(_ops_call('storage.native_launch.fastpath_args', {
+        'fastpath_dir': native_fastpath,
+        'sync_interval_ms': native_interval,
+        'admission': native_admission,
+        'min_sync_ms': MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+        'max_sync_ms': MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+    }))
     if int(tenant):
         command.extend(['--tenant-id', tenant])
     parent_pid = int(os.environ['TOFU_STORAGE_PARENT_PID'])

@@ -1,10 +1,8 @@
 """Read-only source-table coverage gate for the explicit native import CLI.
 
-The import plan is the sole mapping inventory. This gate never infers that an
-unmapped table is disposable from its name or that empty tables prove cutover
-readiness. Domain fidelity, namespace ownership and target verification remain
-separate gates. SQL and bounded presence probes belong to migration_source.
+Coverage verdict assembly runs in pure Rust (`packages/tofu-storage-ops`).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -12,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource
 
 
@@ -19,7 +18,7 @@ def source_table_coverage(
     source: SQLiteMigrationSource, plan: Mapping[str, Any],
 ) -> dict[str, Any]:
     mapped = {table['name'] for domain in plan['domains'] for table in domain['tables']}
-    mirrors = {}
+    mirrors: dict[str, Any] = {}
     mirror_error = False
     if (plan.get('retiredTradingMirrorPolicy') == 'exact-current-plugin-rows'
             and {'storage_plugin_manifests', 'storage_plugin_rows'}.issubset(mapped)):
@@ -27,7 +26,6 @@ def source_table_coverage(
         try:
             mirrors = verified_trading_mirrors(source)
         except (ValueError, TypeError, KeyError, AttributeError):
-            # An unreadable proof never turns a populated table into coverage.
             mirror_error = True
     observations = [
         {'table': name, 'mapped': name in mapped, 'populated': source.table_has_rows(name)}
@@ -49,40 +47,25 @@ def source_table_coverage(
         rebuilds.update(verified_reconstructible_projections(source, plan))
     except (ValueError, TypeError, KeyError, AttributeError):
         rebuild_error = True
-    # Retired Project Brain authorities are covered only when the plan declares
-    # the legacy-cutover fold and that fold verifiably owns every populated one.
-    # The fold's ownership proof is separate from mirror/rebuild verification:
-    # it enumerates the watch intent it will carry and fails closed on error.
     legacy_fold, legacy_fold_error = _verified_legacy_project_brain_fold(source, plan)
-    blockers = [row['table'] for row in observations
-                if row['populated'] and not row['mapped']
-                and row['table'] not in mirrors and row['table'] not in rebuilds
-                and row['table'] not in legacy_fold]
-    return {
-        'planId': plan['id'],
-        'scope': 'source-table-coverage-only',
-        'sourceTableCoverageComplete': not blockers,
-        'unmappedPopulatedTables': blockers,
-        'verifiedMirrors': mirrors,
-        'mirrorVerificationFailed': mirror_error,
-        'verifiedRebuilds': rebuilds,
-        'rebuildVerificationFailed': rebuild_error,
-        'verifiedLegacyCutover': legacy_fold,
-        'legacyCutoverVerificationFailed': legacy_fold_error,
-        'tables': observations,
-    }
+    return _ops_call(
+        'migration.coverage.verdict',
+        {
+            'plan_id': plan['id'],
+            'observations': observations,
+            'mirrors': mirrors,
+            'mirror_error': mirror_error,
+            'rebuilds': rebuilds,
+            'rebuild_error': rebuild_error,
+            'legacy_fold': legacy_fold,
+            'legacy_fold_error': legacy_fold_error,
+        },
+    )
 
 
 def _verified_legacy_project_brain_fold(
     source: SQLiteMigrationSource, plan: Mapping[str, Any],
 ) -> tuple[dict[str, Any], bool]:
-    """Name the retired Project Brain tables the declared fold verifiably owns.
-
-    Returns ``({}, True)`` when the plan does not declare the fold policy or
-    the fold cannot prove ownership, so a populated retired table still blocks
-    coverage. The fold proves it can enumerate the watch intent it will carry;
-    it never claims an empty or absent table as migrated data.
-    """
     policy = plan.get('legacyProjectBrainCutoverPolicy')
     if not isinstance(policy, Mapping):
         return {}, False
@@ -94,25 +77,20 @@ def _verified_legacy_project_brain_fold(
         from lib.storage.tofudb_migration import tofudb_migration_project_brain as fold
         if tuple(consumed) != tuple(fold.CONSUMED_TABLES):
             return {}, True
-        # Force the fold to enumerate what it owns. Any read/shape error means
-        # the fold cannot prove coverage, so the populated table stays a
-        # blocker rather than being silently forgiven.
         documents = list(fold.fold_legacy_projections(source))
         owned = fold.consumed_populated_tables(source)
     except (ValueError, TypeError, KeyError, AttributeError):
         return {}, True
-    # Watch-bearing tables must have carried every populated watch item into a
-    # projection; execution-history tables are consumed-and-dropped by design.
     watch_bearing = {'storage_watch_items', 'storage_watch_responses'}
     carried_watch = sum(len(doc['projection']['watch']) for doc in documents)
-    proof: dict[str, Any] = {}
-    for name in owned:
-        if name in watch_bearing:
-            proof[name] = {'carriedWatchItems': carried_watch,
-                           'foldedProjections': len(documents)}
-        else:
-            proof[name] = {'disposition': 'execution-history-dropped-by-cutover'}
-    return proof, False
+    return {
+        name: (
+            {'carriedWatchItems': carried_watch, 'foldedProjections': len(documents)}
+            if name in watch_bearing
+            else {'disposition': 'execution-history-dropped-by-cutover'}
+        )
+        for name in owned
+    }, False
 
 
 def main(argv: list[str] | None = None) -> int:

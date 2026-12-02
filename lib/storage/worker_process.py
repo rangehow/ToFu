@@ -1,33 +1,29 @@
 """Process-bound worker identity codec and local death evidence.
 
-The lifecycle contract owns the existing claimOwner encoding. Kernel evidence
-only prevents timeout takeover; the job's epoch/token still own every write.
-No process lookup is cached across authority requests.
+Worker identity parsing executes in pure Rust (`packages/tofu-storage-ops`).
 """
+
 import errno
 import os
-import re
+from pathlib import Path
 import select
 import socket
 
-from lib.process_owner import process_owner, _process_stat
+from lib.process_owner import _process_stat, process_owner
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.generated_worker_job_contract import WORKER_PROCESS_OWNER_PREFIX
-
-_IDENTITY = re.compile(
-    re.escape(WORKER_PROCESS_OWNER_PREFIX)
-    + r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
-    + r':([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):([0-9a-f]{32})\Z')
 
 
 def parse_worker_process(worker_id):
-    match = _IDENTITY.fullmatch(worker_id) if isinstance(worker_id, str) else None
-    if match is None or len(worker_id) > 256:
+    if not isinstance(worker_id, str):
         return None
-    boot, namespace, pid, started, _ = match.groups()
-    if int(pid) > 2**31 - 1 or max(int(namespace), int(started)) > 2**64 - 1:
+    parsed = _ops_call('storage.worker_process.parse', {
+        'prefix': WORKER_PROCESS_OWNER_PREFIX,
+        'worker_id': worker_id,
+    })
+    if parsed is None:
         return None
-    return dict(host=socket.gethostname(), boot=boot, pid_namespace=namespace,
-                pid=int(pid), started=started)
+    return {'host': socket.gethostname(), **parsed}
 
 
 def worker_process_id(instance, *, legacy_prefix):
@@ -41,12 +37,7 @@ def worker_process_id(instance, *, legacy_prefix):
 
 
 def process_claim_protected(worker_id):
-    """No elapsed deadline can replace a captured, not-proved-dead process.
-
-    pidfd/kill prove existence independently of procfs hidepid. Missing procfs
-    files alone cannot prove exit. Namespace mismatch conservatively retains
-    ownership; only the current storage epoch can invalidate that evidence.
-    """
+    """No elapsed deadline can replace a captured, not-proved-dead process."""
     process = parse_worker_process(worker_id)
     if process is None:
         return False
@@ -54,7 +45,6 @@ def process_claim_protected(worker_id):
     if current is None or any(process[key] != current[key] for key in ('boot', 'pid_namespace')):
         return True
     try:
-        from pathlib import Path
         pids = next(line.split()[1:] for line in Path('/proc/self/status').read_text().splitlines()
                     if line.startswith('NSpid:'))
         if pids != [str(os.getpid())]:
@@ -73,8 +63,6 @@ def process_claim_protected(worker_id):
                     return False
             finally:
                 os.close(fd)
-        # A differing start time proves PID reuse. A missing stat can be hidden
-        # by procfs permissions, so ask the kernel again before trusting death.
         started, state, threads = _process_stat(process['pid'])
         return not (started != process['started'] or (state in {'Z', 'X', 'x'} and threads == 1))
     except ProcessLookupError:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
-import hmac
 import json
 import logging
 import os
@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Callable, Sequence
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.client import StorageClient
 from lib.storage.errors import StorageError, StorageStartDeferred, StorageStartRefused
 from lib.storage.connection_file import (
@@ -119,47 +120,19 @@ def _forward_raw_stderr_line(raw_line: str) -> None:
 
 
 def _mirror_engine_stderr_line(line: str, *, pid: int) -> None:
-    """Route one bounded child stderr line into the app log pipeline.
-
-    Engine JSON lines map onto tofu.storage.engine at matching severity:
-    warn and above cross, except authority_hold latency warnings; the
-    integrity_fence target crosses at any level because fence evidence is
-    exactly what an operator needs when the authority refuses writes. Info
-    lines and human/stat lines stay at DEBUG so routine engine output and an
-    opt-in stats dump never read as incidents.
-    """
-    text = line.rstrip('\r\n')
-    if not text:
+    """Route one bounded child stderr line into the app log pipeline."""
+    res = _ops_call('storage.supervisor.classify_stderr', {'line': line})
+    action = res['action']
+    if action == 'skip':
         return
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict) and parsed.get('source') == _ENGINE_JSON_SOURCE:
-        level = str(parsed.get('level') or '').lower()
-        target = str(parsed.get('target') or '')[:128]
-        message = str(parsed.get('message') or '')
-        # The mirror's own record time is when this drainer got the line.
-        emitted_at = str(parsed.get('timestamp') or '-')[:64]
-        log_level = _ENGINE_LEVEL_TO_LOG.get(level, 20)
-        crosses = log_level >= 40 or (
-            log_level >= 30 and target not in _ENGINE_LATENCY_RECORD_TARGETS)
-        if crosses or target == _ENGINE_ALWAYS_MIRROR_TARGET:
-            engine_logger.log(
-                log_level, 'tofu-db engine pid=%d at=%s [%s] %s',
-                pid, emitted_at, target, message)
-        else:
-            engine_logger.debug(
-                'tofu-db engine pid=%d at=%s [%s] %s',
-                pid, emitted_at, target, message)
-        return
-    if text.startswith(_ENGINE_DEBUG_LINE_PREFIXES):
-        engine_logger.debug('storage child pid=%d stderr: %s', pid, text)
-        return
-    # Non-JSON lines (the Python sidecar's own stderr, engine panics,
-    # tracebacks) carry no reliable severity; forward at INFO so they are
-    # visible in app.log without crying wolf in error.log.
-    engine_logger.info('storage child pid=%d stderr: %s', pid, text)
+    if action == 'engine':
+        engine_logger.log(
+            int(res['level']), 'tofu-db engine pid=%d at=%s [%s] %s',
+            pid, res['emitted_at'], res['target'], res['message'])
+    elif action == 'debug':
+        engine_logger.debug('storage child pid=%d stderr: %s', pid, res['text'])
+    else:
+        engine_logger.info('storage child pid=%d stderr: %s', pid, res['text'])
 
 
 def _drain_child_stderr(stream, *, pid: int,
@@ -203,32 +176,13 @@ def _drain_child_stderr(stream, *, pid: int,
 
 
 def rpc_deadline_seconds() -> float:
-    """Default per-attempt storage RPC deadline in seconds (env-tunable).
-
-    The 5 s product default is generous on a healthy local volume and keeps
-    a wedged authority failing fast. On a network-mounted data root (FUSE),
-    fsync storms legitimately exceed it — every request then 503s behind the
-    single authority mutex (2026-09-18 incident). ``TOFU_STORAGE_RPC_DEADLINE_S``
-    raises the floor for such deployments; it is clamped to [1, 120] because
-    a larger value only delays the failure signal, it cannot revive a dead
-    authority. Explicit per-call deadlines (health, maintenance) are
-    unaffected.
-    """
-    raw = os.environ.get('TOFU_STORAGE_RPC_DEADLINE_S', '').strip()
-    if not raw:
-        return _DEFAULT_RPC_DEADLINE_S
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            '[Storage] invalid TOFU_STORAGE_RPC_DEADLINE_S=%r; using %.1f',
-            raw, _DEFAULT_RPC_DEADLINE_S)
-        return _DEFAULT_RPC_DEADLINE_S
-    if not 1.0 <= value <= _MAX_RPC_DEADLINE_S:
-        logger.warning(
-            '[Storage] TOFU_STORAGE_RPC_DEADLINE_S=%r outside [1, %.0f]; '
-            'clamping', raw, _MAX_RPC_DEADLINE_S)
-    return max(1.0, min(_MAX_RPC_DEADLINE_S, value))
+    """Default per-attempt storage RPC deadline in seconds (env-tunable)."""
+    res = _ops_call('storage.supervisor.liveness_config', {
+        'rpc_deadline': os.environ.get('TOFU_STORAGE_RPC_DEADLINE_S', ''),
+    })
+    for msg in res.get('warnings') or ():
+        logger.warning('%s', msg)
+    return float(res['rpc_deadline'])
 
 
 _DEFAULT_LIVENESS_INTERVAL_S = 1.0
@@ -273,66 +227,25 @@ _EMBEDDED_WEDGED_CLOSE_BUDGET_SECONDS = 5.0
 
 
 def _liveness_probe_config(env) -> tuple[float, float, int]:
-    """Managed-child liveness probe cadence (env-tunable, hard-bounded).
-
-    Defaults mirror the external co-container monitor (1 s loop, 1.5 s probe
-    deadline) and require three consecutive failures before recycling a
-    child, so one slow probe under a momentarily saturated session pool can
-    never kill a busy-but-healthy daemon. Bounds keep overrides inside the
-    fail-fast intent: a longer cadence only delays recovery, it cannot
-    revive a dead child.
-    """
-    def _bounded(name: str, default: float, lo: float, hi: float) -> float:
-        raw = env.get(name, '').strip()
-        if not raw:
-            return default
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            logger.warning(
-                '[Storage] invalid %s=%r; using %s', name, raw, default)
-            return default
-        if not lo <= value <= hi:
-            logger.warning(
-                '[Storage] %s=%r outside [%s, %s]; clamping',
-                name, raw, lo, hi)
-        return max(lo, min(hi, value))
-
-    interval = _bounded(
-        'TOFU_STORAGE_LIVENESS_INTERVAL_SECONDS',
-        _DEFAULT_LIVENESS_INTERVAL_S, 0.2, 10.0)
-    deadline = _bounded(
-        'TOFU_STORAGE_LIVENESS_PROBE_DEADLINE_SECONDS',
-        _DEFAULT_LIVENESS_PROBE_DEADLINE_S, 0.2, 10.0)
-    threshold = int(_bounded(
-        'TOFU_STORAGE_LIVENESS_FAILURE_THRESHOLD',
-        _DEFAULT_LIVENESS_FAILURE_THRESHOLD, 1, 10))
-    return interval, deadline, threshold
+    """Managed-child liveness probe cadence (env-tunable, hard-bounded)."""
+    res = _ops_call('storage.supervisor.liveness_config', {
+        'interval': env.get('TOFU_STORAGE_LIVENESS_INTERVAL_SECONDS', ''),
+        'deadline': env.get('TOFU_STORAGE_LIVENESS_PROBE_DEADLINE_SECONDS', ''),
+        'threshold': env.get('TOFU_STORAGE_LIVENESS_FAILURE_THRESHOLD', ''),
+    })
+    for msg in res.get('warnings') or ():
+        logger.warning('%s', msg)
+    return float(res['interval']), float(res['deadline']), int(res['threshold'])
 
 
 def _liveness_unresponsive_budget(env) -> float:
-    """Seconds a live engine may answer nothing before it is given up.
-
-    ``TOFU_STORAGE_LIVENESS_UNRESPONSIVE_SECONDS`` (default 120, bounded to
-    10..3600): see ``_DEFAULT_LIVENESS_UNRESPONSIVE_S``. Both the failure
-    threshold and this budget must be exceeded, and an engine the kernel
-    holds in a filesystem call is kept beyond it (``_engine_kernel_wait``).
-    """
-    raw = env.get('TOFU_STORAGE_LIVENESS_UNRESPONSIVE_SECONDS', '').strip()
-    if not raw:
-        return _DEFAULT_LIVENESS_UNRESPONSIVE_S
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            '[Storage] invalid TOFU_STORAGE_LIVENESS_UNRESPONSIVE_SECONDS=%r; '
-            'using %s', raw, _DEFAULT_LIVENESS_UNRESPONSIVE_S)
-        return _DEFAULT_LIVENESS_UNRESPONSIVE_S
-    if not 10.0 <= value <= 3600.0:
-        logger.warning(
-            '[Storage] TOFU_STORAGE_LIVENESS_UNRESPONSIVE_SECONDS=%r outside '
-            '[10, 3600]; clamping', raw)
-    return max(10.0, min(3600.0, value))
+    """Seconds a live engine may answer nothing before it is given up."""
+    res = _ops_call('storage.supervisor.liveness_config', {
+        'unresponsive': env.get('TOFU_STORAGE_LIVENESS_UNRESPONSIVE_SECONDS', ''),
+    })
+    for msg in res.get('warnings') or ():
+        logger.warning('%s', msg)
+    return float(res['unresponsive'])
 
 
 class _LivenessStreak:
@@ -490,84 +403,36 @@ class _LivenessProbe:
         return now - self.started
 
 
-# Per-architecture syscall numbers (kernel ABI) of the calls whose first
-# argument is a file descriptor and that wait on the filesystem behind it, and
-# of the path-based calls that are filesystem operations whatever their path.
-_FD_FILESYSTEM_SYSCALLS = {
-    'x86_64': {0: 'read', 1: 'write', 3: 'close', 17: 'pread64', 18: 'pwrite64',
-               19: 'readv', 20: 'writev', 74: 'fsync', 75: 'fdatasync',
-               77: 'ftruncate', 217: 'getdents64', 277: 'sync_file_range',
-               285: 'fallocate', 295: 'preadv', 296: 'pwritev', 306: 'syncfs',
-               326: 'copy_file_range', 327: 'preadv2', 328: 'pwritev2'},
-    'aarch64': {46: 'ftruncate', 47: 'fallocate', 57: 'close', 61: 'getdents64',
-                63: 'read', 64: 'write', 65: 'readv', 66: 'writev', 67: 'pread64',
-                68: 'pwrite64', 69: 'preadv', 70: 'pwritev', 82: 'fsync',
-                83: 'fdatasync', 84: 'sync_file_range', 267: 'syncfs',
-                285: 'copy_file_range', 286: 'preadv2', 287: 'pwritev2'},
-}
-_PATH_FILESYSTEM_SYSCALLS = {
-    'x86_64': {2: 'open', 4: 'stat', 6: 'lstat', 76: 'truncate', 82: 'rename',
-               83: 'mkdir', 84: 'rmdir', 87: 'unlink', 162: 'sync', 257: 'openat',
-               258: 'mkdirat', 262: 'newfstatat', 263: 'unlinkat', 264: 'renameat',
-               316: 'renameat2', 332: 'statx'},
-    'aarch64': {34: 'mkdirat', 35: 'unlinkat', 38: 'renameat', 45: 'truncate',
-                56: 'openat', 79: 'newfstatat', 81: 'sync', 276: 'renameat2',
-                291: 'statx'},
-}
-
-
 def _engine_kernel_wait(pid: int) -> str | None:
-    """Name an engine thread the kernel holds in a filesystem call, else None.
-
-    Evidence for the liveness verdict, read from ``/proc`` without the
-    engine's cooperation and without touching its data volume: a thread in
-    uninterruptible sleep (state D), or inside a filesystem system call — an
-    I/O call on a descriptor that names a file (``/proc/<pid>/fd`` link, never
-    the file itself), or a path-based filesystem call. On a FUSE volume a
-    stalled request first waits interruptibly, so the state alone misses it.
-    No signal can recycle such a thread before its call returns: SIGTERM
-    interrupts the request and the kernel then waits uninterruptibly for one
-    already sent to the filesystem daemon, so SIGKILL leaves an unreapable
-    process that still holds the project lease (2026-11-11 19:54). Unreadable
-    or vanished threads contribute nothing.
-    """
-    machine = os.uname().machine
-    fd_calls = _FD_FILESYSTEM_SYSCALLS.get(machine, {})
-    path_calls = _PATH_FILESYSTEM_SYSCALLS.get(machine, {})
+    """Name an engine thread the kernel holds in a filesystem call, else None."""
     try:
-        threads = os.listdir(f'/proc/{pid}/task')
+        tids = os.listdir(f'/proc/{pid}/task')
     except OSError:
         return None
-    for tid in threads:
+    threads: list[dict[str, object]] = []
+    for tid in tids:
         base = f'/proc/{pid}/task/{tid}'
         try:
             with open(f'{base}/stat', encoding='ascii', errors='replace') as handle:
-                state = handle.read().rsplit(')', 1)[1].split()[0]
-        except (OSError, IndexError):
+                stat_text = handle.read()
+        except OSError:
             continue
-        if state == 'D':
-            return f'thread {tid} is in uninterruptible kernel wait'
-        if state in ('T', 't', 'Z', 'X'):
-            # Stopped by a signal or exiting: nothing in the kernel holds it.
-            continue
+        sc_text = ''
+        fd_targets: dict[str, str] = {}
         try:
             with open(f'{base}/syscall', encoding='ascii') as handle:
-                fields = handle.read().split()
-            number = int(fields[0])
-        except (OSError, ValueError, IndexError):
-            continue
-        if number in path_calls:
-            return f'thread {tid} is inside {path_calls[number]}()'
-        if number not in fd_calls or len(fields) < 2:
-            continue
-        try:
-            descriptor = int(fields[1], 16)
-            target = os.readlink(f'/proc/{pid}/fd/{descriptor}')
+                sc_text = handle.read()
+            parts = sc_text.split()
+            if len(parts) >= 2:
+                desc = int(parts[1], 16)
+                if desc > 2:
+                    fd_targets[str(desc)] = os.readlink(f'/proc/{pid}/fd/{desc}')
         except (OSError, ValueError):
-            continue
-        if descriptor > 2 and target.startswith('/'):
-            return f'thread {tid} is inside {fd_calls[number]}() on {target}'
-    return None
+            pass
+        threads.append({'tid': tid, 'stat': stat_text, 'syscall': sc_text, 'fd_targets': fd_targets})
+    return _ops_call('storage.supervisor.engine_kernel_wait', {
+        'arch': os.uname().machine, 'threads': threads,
+    })
 
 
 def _exit_signal_note(return_code: int | None) -> str:
@@ -578,65 +443,26 @@ def _exit_signal_note(return_code: int | None) -> str:
 
 
 def _native_crash_hint(return_code: int | None) -> str:
-    """Post-mortem pointer for a signal-terminated storage engine.
-
-    A native crash (SIGSEGV/SIGABRT/…) leaves no Rust panic and no stack in
-    the app log: the engine's stderr is mirrored, but a fault prints nothing.
-    The only durable evidence is the exit signal plus whatever the host's
-    core collector kept, so the crash line names the inspection command
-    instead of leaving the operator with a bare signal number.
-    """
-    if return_code is None or return_code >= 0:
-        return ''
-    try:
-        core_pattern = ''
-        with open('/proc/sys/kernel/core_pattern', encoding='ascii') as handle:
-            core_pattern = handle.read(256).strip()
-    except OSError:
-        core_pattern = ''
-    collector = core_pattern.split('|', 1)[0] if core_pattern.startswith('|') else ''
-    return (
-        ' — the engine died from a native signal, not a clean exit; no panic '
-        'text is expected. Its stderr (if any) is mirrored as '
-        '"storage child pid=<pid> stderr:" in logs/app.log.'
-        + (f' The host core collector ({collector}) may have kept a core; '
-           'inspect it with `python3 scripts/inspect_native_crash.py --core '
-           '<path> --executable <engine>`.'
-           if collector else
-           ' If the host keeps cores, inspect one with `python3 '
-           'scripts/inspect_native_crash.py --core <path> --executable '
-           '<engine>`.')
-    )
+    """Post-mortem pointer for a signal-terminated storage engine."""
+    return str(_ops_call('storage.supervisor.native_crash_hint', {'return_code': return_code}))
 
 
 def _kernel_wait_evidence(pid: int) -> str:
-    """Best-effort procfs facts for a child that SIGKILL could not reap.
-
-    state, wchan and the kernel stack tell a network-filesystem stall from
-    memory-cgroup reclaim; the liveness verdict's own reader
-    (``_engine_kernel_wait``) names the held thread and the file it waits
-    on. These procfs reads never wait on the child; one this process may not
-    read is reported instead of failing the log line.
-    """
-    def read(name: str) -> str | None:
+    """Best-effort procfs facts for a child that SIGKILL could not reap."""
+    def _read(name: str) -> str:
         try:
             with open(f'/proc/{pid}/{name}', 'rb') as handle:
                 return handle.read().decode('utf-8', 'replace')
         except OSError as exc:
-            return None if exc.errno is None else f'unavailable:{exc.strerror}'
+            return 'unavailable' if exc.errno is None else f'unavailable:{exc.strerror}'
 
-    stat = read('stat') or 'unavailable'
-    state = (stat.rsplit(')', 1)[1].split()[0]
-             if ')' in stat and not stat.startswith('unavailable')
-             and stat.rsplit(')', 1)[1].split() else stat)
-    wchan = (read('wchan') or 'unavailable').strip() or '0'
-    stack = read('stack') or 'unavailable'
-    if not stack.startswith('unavailable'):
-        stack = ' < '.join(line.split(' ', 1)[-1].split('+', 1)[0]
-                           for line in stack.splitlines() if line.strip()) or 'empty'
-    evidence = f'state={state} wchan={wchan} stack={stack}'
-    held = _engine_kernel_wait(pid)
-    return f'{evidence} held={held}' if held else evidence
+    return str(_ops_call('storage.supervisor.kernel_wait_evidence', {
+        'pid': int(pid),
+        'stat': _read('stat'),
+        'wchan': _read('wchan'),
+        'stack': _read('stack'),
+        'held_override': _engine_kernel_wait(pid),
+    }))
 
 
 def _tofudb_env_pin() -> str | None:
@@ -650,53 +476,13 @@ def _tofudb_env_pin() -> str | None:
 
 
 def _tofudb_sidecar_pin(path: str) -> str | None:
-    """The artifact-traveling pin in ``<binary>.sha256``, or ``None`` when absent.
-
-    ``scripts/deploy_tofudb_engine.py`` writes the sidecar atomically with the
-    artifact it pins, so an upgrade cannot desynchronize the two the way a
-    hand-maintained pin stored elsewhere can. A present but unreadable or
-    malformed sidecar is drift evidence and therefore fails closed.
-    """
-    sidecar = path + TOFUDB_PIN_SIDECAR_SUFFIX
-    try:
-        with open(sidecar, 'rb') as handle:
-            raw = handle.read(MAX_TOFUDB_PIN_SIDECAR_BYTES + 1)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise RuntimeError(f'unable to read tofu-db pin sidecar {sidecar}') from exc
-    if len(raw) > MAX_TOFUDB_PIN_SIDECAR_BYTES:
-        raise RuntimeError(f'tofu-db pin sidecar {sidecar} exceeds the 4 KiB budget')
-    try:
-        text = raw.decode('ascii')
-    except UnicodeDecodeError as exc:
-        raise RuntimeError(
-            f'tofu-db pin sidecar {sidecar} must be ASCII sha256sum-format text') from exc
-    fields = text.split()
-    expected = fields[0].lower() if fields else ''
-    if len(expected) != 64 or any(ch not in '0123456789abcdef' for ch in expected):
-        raise RuntimeError(
-            f'tofu-db pin sidecar {sidecar} must start with exactly 64 hexadecimal characters')
-    return expected
+    """The artifact-traveling pin in ``<binary>.sha256``, or ``None`` when absent."""
+    return _ops_call('storage.supervisor.sidecar_pin', {'path': path})
 
 
 def _tofudb_deployment_record(path: str) -> dict:
-    """The deployment's ``build.json`` beside the artifact, or ``{}``.
-
-    Written by ``scripts/deploy_tofudb_engine.py`` next to the engine. Reading
-    it is optional provenance, never an admission input: a source checkout or a
-    hand copy has none, and the admitted bytes' own digest stays authoritative
-    for what is running.
-    """
-    record = Path(path).parent / 'build.json'
-    try:
-        raw = record.read_bytes()
-        if len(raw) > MAX_TOFUDB_PROVENANCE_BYTES:
-            return {}
-        fields = json.loads(raw.decode('utf-8'))
-    except (OSError, ValueError):
-        return {}
-    return fields if isinstance(fields, dict) else {}
+    """The deployment's ``build.json`` beside the artifact, or ``{}``."""
+    return dict(_ops_call('storage.supervisor.deployment_record', {'path': path})['record'])
 
 
 #: Build-identity fields published in storage status; all strings, all optional.
@@ -707,26 +493,13 @@ TOFUDB_BUILD_IDENTITY_FIELDS = (
 
 
 def _tofudb_build_identity(path: str) -> dict[str, str]:
-    """The serving engine's recorded build identity, taken once at admission.
-
-    ``status()`` never reads a file: this runs where the artifact is admitted
-    (after its content pin and source checks), so every later status call
-    answers from memory and can report which engine bytes serve.
-    """
-    fields = _tofudb_deployment_record(path)
-    return {key: fields[key] for key in TOFUDB_BUILD_IDENTITY_FIELDS
-            if isinstance(fields.get(key), str) and fields[key]}
+    """The serving engine's recorded build identity, taken once at admission."""
+    return dict(_ops_call('storage.supervisor.deployment_record', {'path': path})['build_identity'])
 
 
 def _tofudb_provenance_note(path: str) -> str:
     """Best-effort deployment provenance recorded beside the binary, for remedies."""
-    fields = _tofudb_deployment_record(path)
-    parts = [f'{key}={fields[key]}'
-             for key in ('source_head', 'deployment_utc', 'certification')
-             if isinstance(fields.get(key), str)]
-    if not parts:
-        return ''
-    return f'; provenance ({Path(path).parent / "build.json"}): ' + ', '.join(parts)
+    return str(_ops_call('storage.supervisor.deployment_record', {'path': path})['provenance_note'])
 
 
 TOFUDB_ENGINE_SOURCE_SUBPATH = 'packages/tofu-db'
@@ -936,32 +709,9 @@ def _verify_tofudb_binary(path: str, *, admitted_sha256: str | None = None,
 
 
 def _artifact_sample_digest(path: str) -> tuple[int, str] | None:
-    """Bounded fingerprint of an engine artifact, or ``None`` when it is gone.
-
-    Reading the whole engine on every check is wasteful on a network volume,
-    and a stat-only fingerprint races the filesystem's timestamp granularity
-    (a replacement inside the same tick is invisible). The size plus a
-    head+tail sample is deterministic, cheap, and differs between builds —
-    the ELF header alone carries the build identity. The full-file pin
-    verification still runs whenever this fingerprint changes, so the sample
-    is a detector, never the authority.
-    """
-    try:
-        size = os.path.getsize(path)
-        with open(path, 'rb') as handle:
-            head = handle.read(_ARTIFACT_SAMPLE_BYTES)
-            if size > _ARTIFACT_SAMPLE_BYTES * 2:
-                handle.seek(-_ARTIFACT_SAMPLE_BYTES, os.SEEK_END)
-                tail = handle.read(_ARTIFACT_SAMPLE_BYTES)
-            else:
-                tail = b''
-    except OSError:
-        return None
-    digest = hashlib.sha256()
-    digest.update(str(size).encode('ascii'))
-    digest.update(head)
-    digest.update(tail)
-    return size, digest.hexdigest()
+    """Bounded fingerprint of an engine artifact, or ``None`` when it is gone."""
+    res = _ops_call('storage.supervisor.artifact_sample_digest', {'path': path})
+    return None if res is None else (int(res[0]), str(res[1]))
 
 
 def _resolve_tofudb_binary() -> str:
@@ -1406,10 +1156,13 @@ class StorageSupervisor:
         with self._lock:
             if not self._external_attached or not self.ready or not self._token:
                 raise RuntimeError('No authenticated external storage attachment')
-            epoch = str(self._external_process_start).encode('ascii')
-            return hmac.new(self._token.encode('ascii'),
-                            b'tofu.attached-confirmation.v1\0' + epoch + b'\0' + context,
-                            hashlib.sha256).hexdigest()
+            token = self._token
+            epoch = str(self._external_process_start)
+        return str(_ops_call('storage.supervisor.attached_confirmation', {
+            'token': token,
+            'epoch': epoch,
+            'context_b64': base64.b64encode(context).decode('ascii'),
+        }))
 
     def status(self) -> dict[str, object]:
         """Return an in-memory snapshot; never performs an RPC or disk read."""
@@ -1680,33 +1433,13 @@ class StorageSupervisor:
             self._startup_timeout, self._launch_startup_timeout or 0.0)
         try:
             ready = self._read_startup_envelope(process)
-            if isinstance(ready, dict) and ready.get('type') == STARTUP_ERROR_TYPE:
-                code = str(ready.get('code') or 'database_unavailable')[:80]
-                diagnostic = str(
-                    ready.get('diagnostic') or 'startup was refused')[:500]
-                if code == 'storage_full':
-                    # A full volume or exhausted quota: starting again cannot
-                    # succeed until space returns, and it is not crash pressure.
-                    raise StorageStartRefused(
-                        'storage_full',
-                        f'storage startup refused (storage_full): {diagnostic}',
-                        'free space or raise the quota on the storage volume; '
-                        'storage rechecks and starts on its own')
-                if isinstance(ready.get('retryable'), bool):
-                    from lib.storage.errors import StorageError
-                    raise StorageError(
-                        code, f'storage sidecar startup refused ({code}): {diagnostic}',
-                        retryable=ready['retryable'])
-                raise RuntimeError(
-                    f'storage sidecar startup refused ({code}): {diagnostic}')
-            if not isinstance(ready, dict):
-                raise ValueError('invalid ready envelope')
-            if (ready.get('type') != STARTUP_READY_TYPE
-                    or ready.get('protocol') != expected_protocol
-                    or not isinstance(ready.get('port'), int)
-                    or not 0 < ready['port'] < 65536
-                    or ready.get('backend') not in {'sqlite', 'postgres', 'tofudb'}):
-                raise ValueError('invalid ready envelope')
+            verdict = _ops_call('storage.supervisor.validate_startup_envelope', {
+                'ready': ready, 'expected_protocol': expected_protocol,
+            })
+            if verdict['kind'] == 'refused':
+                raise StorageStartRefused(verdict['reason'], verdict['detail'], verdict['remedy'])
+            if verdict['kind'] == 'storage_error':
+                raise StorageError(verdict['code'], verdict['message'], retryable=bool(verdict['retryable']))
             if self._backend is not None:
                 expected_backend = self._backend
             else:
@@ -1826,24 +1559,10 @@ class StorageSupervisor:
         if remaining <= 0:
             raise TimeoutError('storage startup budget expired before its health handshake')
         health = client.health(deadline=remaining)
-        if health.get('ready') and health.get('backend') == backend:
-            return
-        # Do not log arbitrary response text, scope, credentials or paths.
-        code = health.get('probe_error')
-        if not isinstance(code, str) or code not in {
-                        'database_timeout', 'database_unavailable', 'protocol_error',
-                        'schema_mismatch', 'authentication_failed', 'unknown_operation'}:
-            code = 'unclassified'
-        components = health.get('components')
-        unhealthy = []
-        if isinstance(components, dict):
-            for name in ('listener', 'maintenance', 'backgroundPacker',
-                         'onlineGarbageCollector', 'onlineBackup', 'authority'):
-                state = components.get(name)
-                if isinstance(state, dict) and state.get('healthy') is False:
-                    unhealthy.append(name)
-        raise RuntimeError('sidecar health preflight did not pass '
-                           f'(probe_error={code}; unhealthy={",".join(unhealthy) or "none"})')
+        _ops_call('storage.supervisor.verify_startup_health', {
+            'health': health if isinstance(health, dict) else None,
+            'backend': backend,
+        })
 
     def _validate_startup_envelope(
         self,

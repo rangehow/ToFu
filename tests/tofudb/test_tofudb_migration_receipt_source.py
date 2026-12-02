@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.receipt_codec import command_receipt_key_v2, encode_receipt_response
+from lib.storage.tofudb_migration.codecs import command_receipt_key_v2, encode_receipt_response
 from lib.storage.tofudb_migration.tofudb_migration_receipt_source import audit_receipt_source
 from lib.storage.tofudb_migration.tofudb_migration_source import SQLiteMigrationSource, MigrationSourceError
 

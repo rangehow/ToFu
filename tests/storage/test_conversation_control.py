@@ -91,38 +91,6 @@ def test_conversation_watch_tracks_commit_without_worker_queue_noise(semantic_au
     assert not source._thread.is_alive()
 
 
-
-@pytest.mark.unit
-def test_conversation_wait_coalesces_scopes_and_ignores_worker_changes():
-    from lib.storage_authority_sql.worker_control import WorkerControl
-    control = WorkerControl()
-    conversation = control.conversations
-    before = conversation.watch({'cursor': None}, time.monotonic())
-    control.publish(True, {'worker'})
-    assert conversation.watch({'cursor': before['cursor']}, time.monotonic()) == {
-        **before, 'conversations': [],
-    }
-    waiting = threading.Event()
-    # Synchronize enrollment rather than relying on the scheduler.
-    condition = conversation._condition
-    original_wait = condition.wait
-    def enrolled(timeout=None):
-        waiting.set()
-        return original_wait(timeout)
-    condition.wait = enrolled
-    with ThreadPoolExecutor() as pool:
-        pending = pool.submit(conversation.watch, {'cursor': before['cursor']}, time.monotonic() + 5)
-        assert waiting.wait(5)
-        control.publish(False, set(), {(41, 'one'), (42, 'one'), (41, 'one')})
-        result = pending.result(5)
-    assert result['conversations'] == [
-        {'userId': 41, 'conversationId': 'one'},
-        {'userId': 42, 'conversationId': 'one'},
-    ]
-    assert conversation._waiters == {}
-    control.close()
-
-
 def test_conversation_watch_close_leaves_other_requests_live(semantic_authority):
     from tofu_db._request_cancellation import RequestCancellation
     factory, _owner, _engine = semantic_authority

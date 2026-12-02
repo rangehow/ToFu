@@ -1,10 +1,4 @@
-"""No-server SQLite child exit followed by one authorized synthetic successor.
-
-TransactionClient is the existing SQL transaction test seam, not a transport
-qualification. Its local test starts no server; the private service-restart
-spec imports the same assertions with a real storage.v1 transport. Neither
-starts a model, real tool command or native helper.
-"""
+"""SQLite child exit followed by one authorized synthetic successor."""
 from copy import deepcopy
 import json
 import multiprocessing
@@ -14,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.conversation.test_coordinator_session_control import tool_checkpoint_session as tool_checkpoint_session
-from tests.storage_authority_sql.test_native_checkpoint_handoff import TransactionClient
-from tests.storage_authority_sql.test_sqlite_read_pool import _config
+from tests.support.rust_sql_authority import rust_sql_authority
 
 pytestmark = pytest.mark.unit
 
@@ -23,19 +16,31 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def storage(tmp_path, monkeypatch):
     from lib import storage as storage_module, turn_lifecycle as turns
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
 
     monkeypatch.setenv('TOFU_STORAGE_FASTPATH', 'off')
-    config = _config(tmp_path)
-    backend = SQLiteBackend(config)
-    backend.start()
-    slot = SimpleNamespace(client=TransactionClient(backend), backend=backend, config=config)
+    root = tmp_path / 'authority'
+    slot = SimpleNamespace(config=None)
+
+    def start():
+        ctx = rust_sql_authority(root)
+        supervisor = ctx.__enter__()
+        slot._ctx = ctx
+        slot.supervisor = supervisor
+        slot.client = supervisor.client
+        slot.endpoint = (*supervisor.client.endpoint, supervisor._token)
+
+    def restart():
+        slot._ctx.__exit__(None, None, None)
+        start()
+
+    slot.restart = restart
+    start()
     monkeypatch.setattr(turns, '_turn_client', lambda **kw: slot.client)
     monkeypatch.setattr(storage_module, 'get_storage_client', lambda **kw: slot.client)
     try:
         yield slot
     finally:
-        slot.backend.close()
+        slot._ctx.__exit__(None, None, None)
 
 
 def _exit_after_checkpoint(config, task, claim_path, effect_path, endpoint=None):
@@ -46,15 +51,10 @@ def _exit_after_checkpoint(config, task, claim_path, effect_path, endpoint=None)
     from lib import storage as storage_module, turn_lifecycle as turns
     from lib.durable_worker import WorkerExecutionContext, WorkerJobClaim
     from lib.process_owner import process_owner
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
+    from lib.storage.client import StorageClient
 
-    if endpoint is None:
-        backend = SQLiteBackend(config)
-        backend.start()
-        client = TransactionClient(backend)
-    else:
-        from lib.storage.client import StorageClient
-        client = StorageClient(*endpoint, timeout=30)
+    assert endpoint is not None
+    client = StorageClient(*endpoint, timeout=30)
     turns._turn_client = lambda **kw: client
     storage_module.get_storage_client = lambda **kw: client
     from lib.durable_worker import StorageWorkerJobStore
@@ -74,6 +74,7 @@ def _exit_after_checkpoint(config, task, claim_path, effect_path, endpoint=None)
         effect.write(task['_attemptId'] + '\n')
     task.update(status='running', content='Source synthetic effect committed')
     turns.record_task_event(task, {'type': 'delta', 'content': task['content']})
+    client.close()
     os._exit(23)
 
 
@@ -86,7 +87,6 @@ def _assert_exited_checkpoint_successor(
     from lib.durable_worker import StorageWorkerJobStore, SynchronousWorkerRunner, WorkerExecutionContext, WorkerJobClaim
     from lib.storage.errors import StorageError
     from lib.storage.generated_worker_job_contract import WORKER_EXECUTION_EXIT_KEY
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
     from lib.task_replay.task_result_checkpoint_contract import TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
     from lib.tasks_pkg.manager import append_event, persist_task_result, stamp_chat_task_terminal
     from lib.tasks_pkg.manager.runtime import chat_task_runtime
@@ -106,9 +106,7 @@ def _assert_exited_checkpoint_successor(
         _attemptId=source_id, _userId=1, config={}, model='target-model', content='', thinking='')
     effect_path = tmp_path / 'attempt-effects.txt'
     claim_path = tmp_path / 'source-claim.json'
-    endpoint = getattr(s.storage, 'endpoint', None)
-    if endpoint is None:
-        s.storage.backend.close()
+    endpoint = s.storage.endpoint
     process = multiprocessing.get_context('spawn').Process(target=_exit_after_checkpoint,
         args=(s.storage.config, source_task, str(claim_path), str(effect_path), endpoint))
     process.start()
@@ -123,12 +121,7 @@ def _assert_exited_checkpoint_successor(
     document = json.loads(claim_path.read_text())
     context = WorkerExecutionContext(WorkerJobClaim.from_document(document, expected_worker_id='exit-fixture'))
     assert context.claim.task_id == source_task_id
-    if endpoint is None:
-        s.storage.backend = SQLiteBackend(s.storage.config)
-        s.storage.backend.start()
-        s.storage.client = TransactionClient(s.storage.backend)
-    else:
-        s.storage.restart()
+    s.storage.restart()
     frozen = s.turns.get_turn('session', s.args['turn_id'], user_id=1)
     assert frozen['currentAttemptId'] == source_id
     assert frozen['projection']['toolRounds'] == retained

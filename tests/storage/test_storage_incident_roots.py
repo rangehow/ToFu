@@ -102,12 +102,6 @@ def test_task_result_checkpoint_replays_from_authority_without_receipt():
     assert stale.value.code == 'database_conflict'
 
 
-def test_clean_none_command_result_is_not_a_permanent_receipt():
-    from lib.storage_authority_sql.adapters.base import receipt_cacheable
-
-    assert receipt_cacheable(None) is False
-
-
 def test_watch_updates_can_cycle_back_to_an_earlier_value():
     from lib.conversations.project_brain import (
         add_watch_item,
@@ -140,77 +134,3 @@ def test_watch_updates_can_cycle_back_to_an_earlier_value():
         row for row in watch_projection(project, user_id=1)['items']
         if row['id'] == item_id)
     assert current['status'] == 'resolved'
-
-
-def test_oversized_response_encoding_returns_a_classified_error(monkeypatch):
-    from lib.storage.frame_admission import FrameByteAdmission
-    from lib.storage_authority_sql import server as sidecar_server
-
-    handler = object.__new__(sidecar_server._StorageHandler)
-    handler.request = object()
-    handler.server = type('Server', (), {
-        '_frame_byte_admission': FrameByteAdmission(
-            capacity_bytes=128 * 1024 * 1024),
-    })()
-    sent = []
-
-    def fake_send_frame(_socket, message, **kwargs):
-        sent.append(message)
-        if len(sent) == 1:
-            raise StorageError(
-                'database_protocol_error',
-                'Storage frame exceeds the size limit',
-            )
-
-    monkeypatch.setattr(sidecar_server, 'send_frame', fake_send_frame)
-    handler._send_response(
-        {'protocol': 'storage.v1', 'request_id': 'req-1', 'ok': True,
-         'result': {'oversized': True}},
-        'req-1', 'record.list')
-
-    assert len(sent) == 2
-    fallback = sent[1]
-    assert fallback['request_id'] == 'req-1'
-    assert fallback['ok'] is False
-    assert fallback['error']['code'] == 'database_protocol_error'
-    assert fallback['error']['message'] == 'Storage frame exceeds the size limit'
-    assert handler.server._frame_byte_admission.metrics()[
-        'frame_bytes_inflight'] == 0
-
-
-def test_reclaim_checks_wall_budget_between_single_page_units(monkeypatch):
-    from lib.storage_authority_sql.operations_pkg import _common
-
-    class FakeSession:
-        backend = 'sqlite'
-
-        def __init__(self):
-            self.free = 10
-            self.statements = []
-
-        def fetch_one(self, statement, _params=()):
-            if statement == 'PRAGMA auto_vacuum':
-                return {'auto_vacuum': 2}
-            if statement == 'PRAGMA freelist_count':
-                return {'freelist_count': self.free}
-            if statement == 'PRAGMA page_count':
-                return {'page_count': 100}
-            if statement == 'PRAGMA page_size':
-                return {'page_size': 4096}
-            raise AssertionError(statement)
-
-        def execute(self, statement, _params=()):
-            self.statements.append(statement)
-            assert statement == 'PRAGMA incremental_vacuum(1)'
-            self.free -= 1
-            return 1
-
-    ticks = iter((0.0, 0.0, 0.2))
-    monkeypatch.setattr(_common.time, 'monotonic', lambda: next(ticks))
-    session = FakeSession()
-
-    result = _common._system_reclaim(
-        session, {'max_pages': 10, 'min_free_pages': 1, 'budget_ms': 100})
-
-    assert result['reclaimed'] == 1
-    assert session.statements == ['PRAGMA incremental_vacuum(1)']

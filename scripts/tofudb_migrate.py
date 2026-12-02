@@ -46,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib.storage.authority_discovery import (  # noqa: E402
     resolve_readonly_sqlite_authority,
 )
-from lib.storage_authority_sql.offline_maintenance import (  # noqa: E402
+from lib.storage.tofudb_migration.offline_maintenance import (  # noqa: E402
     open_readonly_sqlite_authority,
 )
 from tofu_db.wire import (  # noqa: E402
@@ -458,7 +458,7 @@ _RECORD_COLUMNS = ("namespace", "record_key", "value_json", "version")
 
 
 def _record_scan(connection: Any) -> Iterator[dict[str, Any]]:
-    from lib.storage_authority_sql.operations_pkg._records import _load_record_value
+    from lib.storage.tofudb_migration.codecs import load_record_value as _load_record_value
 
     rows = _paged_rows(
         connection, "storage_records", _RECORD_COLUMNS,

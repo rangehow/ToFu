@@ -59,15 +59,12 @@ def test_builtin_reconciliation_runs_on_owned_scheduler_before_claims(
     assert claimed.is_set() is (not stop_during_bootstrap)
 
 
-def test_ensure_adopts_legacy_builtin_and_retires_new_duplicate():
-    from lib.storage_authority_sql import schema
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.operations_pkg._timers import _scheduler_ensure
+def test_ensure_adopts_legacy_builtin_and_retires_new_duplicate(tmp_path):
+    from tests.support.rust_sql_authority import init_sqlite_db, rust_sql_authority
 
-    connection = sqlite3.connect(':memory:')
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    schema.initialize_schema(session)
+    db_path = tmp_path / 'data' / 'tofu.db'
+    init_sqlite_db(db_path)
+    connection = sqlite3.connect(db_path)
     connection.execute(
         "INSERT INTO storage_scheduled_tasks("
         "id,user_id,system_key,name,schedule,task_type,command,created_at,"
@@ -92,26 +89,29 @@ def test_ensure_adopts_legacy_builtin_and_retires_new_duplicate():
         ),
     )
     connection.commit()
+    connection.close()
 
-    result = _scheduler_ensure(session, {
-        'system_key': 'billing-reserve-reclaim',
-        'task_id': 'system-7-billing-reserve-reclaim',
-        'user_id': 7,
-        'name': 'Billing Reserve Reclaim',
-        'schedule': '*/5 * * * *',
-        'task_type': 'reserve_reclaim',
-        'command': 'lib.billing.wallet_janitor.sweep_stale_reserves()',
-        'description': 'Money-correctness safety net.',
-        'enabled': False,
-        'reconcile_enabled': True,
-        'notify_on_failure': True,
-        'notify_on_success': False,
-        'max_runtime': 300,
-        'created_at': '2026-08-25T00:00:00',
-        'updated_at': '2026-08-25T00:00:00',
-        'tools_config': {},
-        'condition_kind': 'llm',
-    })
+    with rust_sql_authority(tmp_path) as authority:
+        result = authority.client.command('scheduler.task.ensure', {
+            'system_key': 'billing-reserve-reclaim',
+            'task_id': 'system-7-billing-reserve-reclaim',
+            'user_id': 7,
+            'name': 'Billing Reserve Reclaim',
+            'schedule': '*/5 * * * *',
+            'task_type': 'reserve_reclaim',
+            'command': 'lib.billing.wallet_janitor.sweep_stale_reserves()',
+            'description': 'Money-correctness safety net.',
+            'enabled': False,
+            'reconcile_enabled': True,
+            'notify_on_failure': True,
+            'notify_on_success': False,
+            'max_runtime': 300,
+            'created_at': '2026-08-25T00:00:00',
+            'updated_at': '2026-08-25T00:00:00',
+            'tools_config': {},
+            'condition_kind': 'llm',
+        }, 'test-scheduler-adopt')
+    connection = sqlite3.connect(db_path)
     rows = connection.execute(
         "SELECT id,system_key,command,run_count,enabled "
         "FROM storage_scheduled_tasks "
@@ -131,15 +131,12 @@ def test_ensure_adopts_legacy_builtin_and_retires_new_duplicate():
     )]
 
 
-def test_ensure_does_not_adopt_same_name_with_different_task_type():
-    from lib.storage_authority_sql import schema
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.operations_pkg._timers import _scheduler_ensure
+def test_ensure_does_not_adopt_same_name_with_different_task_type(tmp_path):
+    from tests.support.rust_sql_authority import init_sqlite_db, rust_sql_authority
 
-    connection = sqlite3.connect(':memory:')
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    schema.initialize_schema(session)
+    db_path = tmp_path / 'data' / 'tofu.db'
+    init_sqlite_db(db_path)
+    connection = sqlite3.connect(db_path)
     connection.execute(
         "INSERT INTO storage_scheduled_tasks("
         "id,user_id,name,schedule,task_type,command) VALUES(?,?,?,?,?,?)",
@@ -149,17 +146,20 @@ def test_ensure_does_not_adopt_same_name_with_different_task_type():
         ),
     )
     connection.commit()
+    connection.close()
 
-    result = _scheduler_ensure(session, {
-        'system_key': 'billing-reserve-reclaim',
-        'task_id': 'system-9-billing-reserve-reclaim',
-        'user_id': 9,
-        'name': 'Billing Reserve Reclaim',
-        'schedule': '*/5 * * * *',
-        'task_type': 'reserve_reclaim',
-        'command': 'lib.billing.wallet_janitor.sweep_stale_reserves()',
-        'tools_config': {},
-    })
+    with rust_sql_authority(tmp_path) as authority:
+        result = authority.client.command('scheduler.task.ensure', {
+            'system_key': 'billing-reserve-reclaim',
+            'task_id': 'system-9-billing-reserve-reclaim',
+            'user_id': 9,
+            'name': 'Billing Reserve Reclaim',
+            'schedule': '*/5 * * * *',
+            'task_type': 'reserve_reclaim',
+            'command': 'lib.billing.wallet_janitor.sweep_stale_reserves()',
+            'tools_config': {},
+        }, 'test-scheduler-distinct')
+    connection = sqlite3.connect(db_path)
     rows = connection.execute(
         "SELECT id,task_type,system_key FROM storage_scheduled_tasks "
         "WHERE user_id=9 ORDER BY id",

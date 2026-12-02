@@ -52,8 +52,8 @@ def test_approved_exceptions_are_registered_with_a_reason():
         assert isinstance(allowed, frozenset), edge
         assert all(isinstance(module, str) and module for module in allowed), edge
     assert (
-        "lib.storage_authority_sql.operations_pkg._archives",
-        "lib.storage_authority_sql.operations_pkg._invocations",
+        "lib.storage.client",
+        "lib.observability",
     ) in architecture._STORAGE_RUNTIME_APPROVED_EDGES
 
 

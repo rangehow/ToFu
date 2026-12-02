@@ -19,7 +19,7 @@ import stat
 from typing import Any
 from uuid import UUID
 
-from lib.storage_authority_sql.durability import write_json_durable
+from lib.storage.tofudb_migration.durability import write_json_durable
 from lib.storage.generated_tofudb_migration import (
     CHECKPOINT_FORMAT,
     MAX_CHECKPOINT_BYTES,

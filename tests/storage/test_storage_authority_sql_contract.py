@@ -472,56 +472,6 @@ def test_supervisor_surfaces_sidecar_startup_diagnostic(tmp_path, monkeypatch):
         lease.release()
 
 
-def test_parent_watch_requests_stop_after_supervisor_disappears(monkeypatch):
-    import lib.storage_authority_sql.__main__ as sidecar_main
-
-    requested = threading.Event()
-    monkeypatch.setattr(sidecar_main.os, 'getppid', lambda: 456)
-    watcher = sidecar_main._start_parent_watch(
-        123, requested.set, interval=0.01)
-    assert watcher is not None
-    try:
-        assert requested.wait(1.0)
-    finally:
-        watcher.set()
-
-
-@pytest.mark.skipif(os.name == 'nt', reason='POSIX pipe descriptor contract')
-def test_parent_watch_requests_stop_when_owner_image_channel_closes():
-    import lib.storage_authority_sql.__main__ as sidecar_main
-
-    requested = threading.Event()
-    read_descriptor, write_descriptor = os.pipe()
-    ownership_stream = os.fdopen(read_descriptor, 'rb', buffering=0)
-    watcher = sidecar_main._start_parent_watch(
-        os.getpid(),
-        requested.set,
-        ownership_stream=ownership_stream,
-    )
-    assert watcher is not None
-    try:
-        os.close(write_descriptor)
-        assert requested.wait(1.0)
-    finally:
-        watcher.set()
-        ownership_stream.close()
-
-
-def test_parent_watch_fails_closed_without_a_valid_owner_channel():
-    import lib.storage_authority_sql.__main__ as sidecar_main
-
-    class BrokenOwnershipStream:
-        def fileno(self):
-            raise OSError('descriptor unavailable')
-
-    with pytest.raises(RuntimeError, match='ownership channel is unavailable'):
-        sidecar_main._start_parent_watch(
-            os.getpid(),
-            lambda: None,
-            ownership_stream=BrokenOwnershipStream(),
-        )
-
-
 def test_close_on_exec_owner_channel_releases_sidecar_with_same_parent_pid(
         tmp_path, monkeypatch):
     """The lease follows one process image, not merely a reusable PID."""
@@ -550,16 +500,6 @@ def test_close_on_exec_owner_channel_releases_sidecar_with_same_parent_pid(
         if lease is not None:
             lease.release()
         supervisor.stop()
-
-
-def test_sqlite_boot_path_does_not_run_an_unbounded_full_integrity_scan():
-    import inspect
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
-
-    startup_source = inspect.getsource(SQLiteBackend.start)
-    maintenance_source = inspect.getsource(SQLiteBackend.integrity_check)
-    assert "writer_connection.execute('PRAGMA integrity_check')" not in startup_source
-    assert 'PRAGMA integrity_check' in maintenance_source
 
 
 def test_process_service_reports_ready_and_releases_owner(tmp_path, monkeypatch):
@@ -639,7 +579,7 @@ def test_command_receipt_replay_and_conflict(storage, tmp_path):
     if storage.client.health()['backend'] == 'sqlite':
         import sqlite3
 
-        from lib.storage_authority_sql.receipt_codec import command_receipt_key_v2
+        from lib.storage.tofudb_migration.codecs import command_receipt_key_v2
 
         connection = sqlite3.connect(
             f'file:{tmp_path / "data" / "tofu.db"}?mode=ro', uri=True)
@@ -1620,62 +1560,6 @@ def test_turn_lifecycle_sidecar_recovery_settles_pending_attempt(storage, monkey
     assert recover_running_attempts() == 0
 
 
-@pytest.mark.parametrize("settlement", [
-    {"resumeOptions": {}},
-    {"resumeOptions": [None]},
-    {"resumeOptions": [{"operation": "continue", "anchor": []}]},
-    {"resumeOptions": [{"operation": "", "anchor": {}}]},
-    {"resumeOptions": [
-        {"operation": "continue", "anchor": {}},
-        {"operation": "continue", "anchor": {"type": "other"}},
-    ]},
-])
-def test_stored_resume_options_reject_malformed_or_ambiguous_authority(
-        settlement):
-    from lib.storage_authority_sql.operations_pkg._turns import (
-        _validated_resume_option_anchors,
-    )
-
-    with pytest.raises(StorageError) as raised:
-        _validated_resume_option_anchors(settlement)
-
-    assert raised.value.code == "database_protocol_error"
-
-
-def test_stored_resume_options_keep_legacy_strings_and_exact_anchors():
-    from lib.storage_authority_sql.operations_pkg._turns import (
-        _validated_resume_option_anchors,
-    )
-
-    options, anchors = _validated_resume_option_anchors({
-        "resumeOptions": [
-            "continue",
-            {"operation": "checkpoint_resume", "anchor": {
-                "type": "tool_checkpoint", "keptToolRounds": 2,
-            }},
-        ],
-    })
-
-    assert options == {"continue", "checkpoint_resume"}
-    assert anchors == {
-        "continue": {},
-        "checkpoint_resume": {
-            "type": "tool_checkpoint", "keptToolRounds": 2,
-        },
-    }
-
-
-@pytest.mark.parametrize("stored_value", [None, [], "[]", 0, False])
-def test_object_valued_turn_authority_never_truthiness_repairs_corruption(
-        stored_value):
-    from lib.storage_authority_sql.operations_pkg._turns import _stored_object
-
-    with pytest.raises(StorageError) as raised:
-        _stored_object(stored_value, "test field")
-
-    assert raised.value.code == "database_integrity"
-
-
 def test_turn_recovery_sidecar_chunked_and_liveness_guards(storage, monkeypatch):
     """2026-08-19 "回答中/重连中" zombie-turn incident contracts:
 
@@ -1822,65 +1706,6 @@ def test_conversation_list_project_filter_precedes_limit_and_owner(storage):
         assert raised.value.code == 'database_protocol_error'
 
 
-def test_conversation_list_title_filter_is_exact_bounded_and_owner_scoped(
-    storage, monkeypatch
-):
-    from lib.storage_authority_sql.operations_pkg import _conversations
-
-    monkeypatch.setattr(_conversations, '_TITLE_FILTER_SCAN_PAGE_SIZE', 2)
-    client = storage.client
-    conversations = [
-        ('title-filter-newest-miss', 1, 'Unrelated', '/projects/alpha', 50),
-        ('title-filter-second-miss', 1, 'Still unrelated', '/projects/alpha', 40),
-        ('title-filter-unicode', 1, 'KEY 100%_plan', '/projects/alpha', 30),
-        ('title-filter-older', 1, 'key older', '/projects/alpha', 20),
-        ('title-filter-other-project', 1, 'key elsewhere', '/projects/beta', 60),
-        ('title-filter-foreign', 2, 'key foreign', '/projects/alpha', 70),
-    ]
-    for conversation_id, user_id, title, project_path, updated_at in conversations:
-        _import_conversation(
-            client,
-            conversation_id,
-            user_id=user_id,
-            title=title,
-            settings={'projectPath': project_path},
-            updated_at=updated_at,
-        )
-
-    listed = client.query('conversation.list', {
-        'user_id': 1,
-        'project_path': '/projects/alpha',
-        'title_contains': 'key',
-        'order_by': 'updated_at_desc',
-        'limit': 1,
-        'include_messages': False,
-        'settings_keys': [],
-    })
-    assert [row['metadata']['id'] for row in listed] == [
-        'title-filter-unicode'
-    ]
-
-    literal = client.query('conversation.list', {
-        'user_id': 1,
-        'title_contains': '100%_',
-        'order_by': 'id_asc',
-        'limit': 10,
-        'include_messages': False,
-    })
-    assert [row['metadata']['id'] for row in literal] == [
-        'title-filter-unicode'
-    ]
-
-    for invalid in ('', 7, True, [], 'x' * 513):
-        with pytest.raises(StorageError) as raised:
-            client.query('conversation.list', {
-                'user_id': 1,
-                'title_contains': invalid,
-                'include_messages': False,
-            })
-        assert raised.value.code == 'database_protocol_error'
-
-
 def test_turn_only_header_and_settled_ingestion_are_idempotent(storage):
     client = storage.client
     client.command('conversation.create', {
@@ -1984,7 +1809,7 @@ def test_turn_projection_storage_codec_is_private_and_lossless(
                 'WHERE conversation_id=? AND user_id=?',
                 ('projection-codec-conv', 1),
             ).fetchone()
-            from lib.storage_authority_sql.receipt_codec import command_receipt_key_v2
+            from lib.storage.tofudb_migration.codecs import command_receipt_key_v2
             receipt_row = connection.execute(
                 'SELECT response_json FROM storage_command_receipts_v2 '
                 'WHERE command_key=?',
@@ -1996,7 +1821,7 @@ def test_turn_projection_storage_codec_is_private_and_lossless(
         assert '_tofuStorageProjectionCodec' in stored_projection
         assert 'input' not in stored_projection['segments'][0]
         assert 'content' not in stored_projection['segments'][0]['result']
-        from lib.storage_authority_sql.receipt_codec import COMPRESSED_RECEIPT_MAGIC
+        from lib.storage.tofudb_migration.codecs import COMPRESSED_RECEIPT_MAGIC
         assert receipt_row[0].startswith(COMPRESSED_RECEIPT_MAGIC)
         assert len(receipt_row[0]) <= 64 * 1024
 
@@ -2410,82 +2235,6 @@ def test_related_announce_bridges_externalized_projection_checkpoint(
     # bind +1, two streams +2, announce bridge +1.
     assert refreshed['projectionRevision'] == (
         created['turn']['projectionRevision'] + 4)
-
-def test_visible_turn_shape_projects_orchestration_header_facts():
-    from lib.storage_authority_sql.operations_pkg._turns import _visible_shape
-
-    actor, kind, projection = _visible_shape({
-        'role': 'user',
-        'content': 'revise the plan',
-        '_isFlowReview': True,
-        '_flowIteration': 3,
-        '_flowApproved': False,
-        '_flowNextPhase': 'planner',
-        '_isStuck': True,
-        'model': 'deepseek-v4-pro',
-        'orchestration': {'modelRoute': {
-            'selectedModel': 'kimi-k3',
-            'resolvedModel': 'deepseek-v4-pro',
-            'role': 'worker',
-            'tier': 'heavy',
-            'kind': 'role_tier',
-        }},
-    }, 'flow_node')
-
-    assert (actor, kind) == ('critic', 'flow_node')
-    assert projection['orchestration'] == {
-        'iteration': 3,
-        'approved': False,
-        'nextPhase': 'planner',
-        'stuck': True,
-        'modelRoute': {
-            'selectedModel': 'kimi-k3',
-            'resolvedModel': 'deepseek-v4-pro',
-            'role': 'worker',
-            'tier': 'heavy',
-            'kind': 'role_tier',
-        },
-    }
-    assert projection['model'] == 'deepseek-v4-pro'
-    assert not any(key.startswith('_ep') or key == '_isStuck'
-                   for key in projection)
-
-
-def test_visible_turn_shape_assembles_durable_segments_and_file_block():
-    """A visible-sync message arrives with toolRounds but no segments: the
-    write must persist the assembled timeline (tools inline, terminal text
-    last) plus the derived file-changes block. The settled surface renders
-    from durable segments — a serve-time repair cannot fix a browser that
-    consumed the raw sync event."""
-    from lib.storage_authority_sql.operations_pkg._turns import _visible_shape
-
-    actor, kind, projection = _visible_shape({
-        'role': 'assistant',
-        'content': 'final answer',
-        'thinking': '',
-        '_flowIteration': 2,
-        'toolRounds': [{
-            'roundNum': 1, 'toolCallId': 'flow-tool-x',
-            'toolName': 'run_command', 'query': 'make test',
-            'status': 'done',
-            'results': [{'toolName': 'run_command', 'command': 'make test',
-                         'exitCode': 0, 'fetched': True}],
-        }],
-        'modifiedFileList': [{'action': 'patched', 'path': 'lib/a.py'}],
-        'modifiedFiles': 1,
-    }, 'flow_node')
-
-    assert (actor, kind) == ('assistant', 'flow_node')
-    kinds = [segment.get('type') for segment in projection['segments']]
-    assert kinds == ['tool_use', 'text'], kinds
-    assert projection['segments'][0]['name'] == 'run_command'
-    assert projection['segments'][-1]['text'] == 'final answer'
-    assert projection['modifiedFileList'] == [
-        {'action': 'patched', 'path': 'lib/a.py'}]
-    assert projection['modifiedFiles'] == 1
-    block = projection['fileChanges']
-    assert block['blockId'] == 'file-changes'
-    assert block['count'] == 1
 
 
 def test_recent_projects_are_atomic_and_owner_scoped(storage):
@@ -3081,127 +2830,6 @@ def test_turn_native_search_projection_end_to_end(storage, monkeypatch):
     assert backfill['scheduled'] is True
 
 
-def test_conversation_list_keeps_metadata_light_and_reads_legacy_archive():
-    """Full reads retain pre-turn history without taxing metadata pages."""
-    from lib.storage_authority_sql import operations
-
-    captured = []
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_all(self, sql, params=()):
-            captured.append(sql)
-            if 'count(*) AS n' in sql:
-                return [{'cid': 'conv-1', 'user_id': 1, 'n': 3}]
-            if 'SELECT * FROM storage_conversation_turns' in sql:
-                return []
-            row = {
-                'id': 'conv-1', 'user_id': 1, 'title': 'T',
-                'created_at_ms': 1, 'updated_at_ms': 2,
-                'settings_json': '{"folderId": "f"}', 'msg_count': 3,
-                'rev': 7,
-            }
-            if 'messages_json' in sql:
-                row['messages_json'] = json.dumps([
-                    {'role': 'user', 'content': 'archived question'},
-                    {'role': 'assistant', 'content': 'archived answer'},
-                ])
-            if 'search_text' in sql:
-                row['search_text'] = 'hello'
-            return [row]
-
-    documents = operations._conversation_list(
-        _FakeSession(), {'user_id': 1, 'include_messages': False})
-    assert captured and 'messages_json' not in captured[0]
-    assert 'search_text' not in captured[0]
-    assert 'LIMIT ?' in captured[0]
-    assert documents[0]['messages'] == []
-    assert documents[0]['metadata']['msg_count'] == 3
-    assert documents[0]['metadata']['settings'] == {'folderId': 'f'}
-    assert documents[0]['metadata']['search_text'] == ''
-
-    captured.clear()
-    documents = operations._conversation_list(
-        _FakeSession(), {'user_id': 1, 'include_messages': True})
-    assert captured and 'messages_json' in captured[0]
-    assert 'search_text' not in captured[0]
-    assert [message['content'] for message in documents[0]['messages']] == [
-        'archived question', 'archived answer']
-    assert documents[0]['metadata']['search_text'] == ''
-
-
-def test_conversation_get_falls_back_to_frozen_archive_and_preserves_count():
-    """A pre-turn conversation is durable history, not an empty placeholder."""
-    from lib.storage_authority_sql import operations
-
-    captured = []
-    header = {
-        'id': 'legacy-conv', 'user_id': 7, 'title': 'Legacy',
-        'created_at_ms': 1, 'updated_at_ms': 2,
-        'settings_json': '{}', 'msg_count': 2, 'search_text': 'legacy',
-        'rev': 4,
-    }
-    archived = [
-        {'role': 'user', 'content': 'old question'},
-        {'role': 'assistant', 'content': 'old answer'},
-    ]
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_one(self, sql, params=()):
-            captured.append(('one', sql, params))
-            if 'COUNT(*) AS c' in sql:
-                return {'c': 0}
-            if 'messages_json' in sql:
-                return {'messages_json': json.dumps(archived)}
-            return dict(header)
-
-        def fetch_all(self, sql, params=()):
-            captured.append(('all', sql, params))
-            return []
-
-    document = operations._conversation_get(_FakeSession(), {
-        'conv_id': 'legacy-conv', 'user_id': 7, 'derive_messages': True,
-    })
-
-    assert document['messages'] == archived
-    assert document['metadata']['msg_count'] == 2
-    assert 'messages_json' not in captured[0][1]
-    assert 'search_text' not in captured[0][1]
-    assert 'conversation_id=? AND user_id=?' in captured[1][1]
-    assert 'messages_json' in captured[2][1]
-
-    captured.clear()
-    page = operations._conversation_get(_FakeSession(), {
-        'conv_id': 'legacy-conv', 'user_id': 7, 'derive_messages': True,
-        'message_window': 1, 'before_sequence': 1,
-    })
-    assert page['messages'] == archived[:1]
-    assert page['metadata']['msg_count'] == 2
-    assert page['message_page'] == {
-        'total_count': 2, 'start': 0, 'end': 1,
-    }
-    assert page['metadata']['search_text'] == ''
-    assert 'messages_json' not in captured[0][1]
-    assert 'search_text' not in captured[0][1]
-    assert 'COUNT(*) AS c' in captured[1][1]
-    assert 'messages_json' in captured[2][1]
-
-    captured.clear()
-    metadata = operations._conversation_get(_FakeSession(), {
-        'conv_id': 'legacy-conv', 'user_id': 7, 'derive_messages': False,
-    })
-    assert metadata['messages'] == []
-    assert metadata['metadata']['search_text'] == ''
-    assert 'search_text' not in captured[0][1]
-
-    row = dict(header)
-    operations._backfill_turn_message_counts(_FakeSession(), [row])
-    assert row['msg_count'] == 2
-
-
 def test_conversation_get_turn_window_is_bounded_and_cursor_addressable(storage):
     """Turn-native detail reads page in SQL and expose absolute cursors."""
     messages = [
@@ -3333,310 +2961,6 @@ def test_bounded_scan_windows_refused_transcript_back_to_its_time_bound(storage)
     assert snapshots['oversized-conv']['msg_count'] == 7
     assert [message['content'] for message
             in snapshots['ordinary-conv'].messages] == ['message-0']
-
-def test_conversation_list_settings_keys_projection_bounds_sidebar_payload():
-    """The 37.6 MB ?meta=1 regression: the metadata-only ``conversation.list``
-    projected the WHOLE ``settings_json`` blob per row, and per-conversation
-    settings can carry ``autopilotSummaries`` / ``autopilotObjective`` (tens to
-    hundreds of KiB each). The sidebar only needs a small whitelist of shell
-    facts. Pin: ``settings_keys`` projects the settings dict in the storage
-    operation (so the heavy blobs never cross the RPC frame) and leaves
-    unspecified rows at their full settings for other callers.
-    """
-    from lib.storage_authority_sql import operations
-    from lib.storage.errors import StorageError
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def __init__(self):
-            self.statements = []
-
-        def fetch_all(self, sql, params=()):
-            self.statements.append(sql)
-            if 'count(*) AS n' in sql:
-                return [{'cid': 'conv-1', 'user_id': 1, 'n': 3}]
-            return [{
-                'id': 'conv-1', 'user_id': 1, 'title': 'T',
-                'created_at_ms': 1, 'updated_at_ms': 2,
-                'settings_json': json.dumps({
-                    'folderId': 'f',
-                    'lastMsgRole': 'assistant',
-                    'autopilotSummaries': {'run-1': {'content': 'x' * 100000}},
-                    'model': 'm',
-                }),
-                'msg_count': 3, 'rev': 7,
-            }]
-
-    projected_session = _FakeSession()
-    projected = operations._conversation_list(
-        projected_session,
-        {'user_id': 1, 'include_messages': False,
-         'settings_keys': ['folderId', 'lastMsgRole']})
-    assert projected[0]['metadata']['settings'] == {
-        'folderId': 'f', 'lastMsgRole': 'assistant'}
-    assert 'autopilotSummaries' not in projected[0]['metadata']['settings']
-    assert 'model' not in projected[0]['metadata']['settings']
-
-    empty_session = _FakeSession()
-    empty = operations._conversation_list(
-        empty_session,
-        {'user_id': 1, 'include_messages': False, 'settings_keys': []},
-    )
-    assert empty[0]['metadata']['settings'] == {}
-    assert any(
-        "'{}' AS settings_json" in statement
-        for statement in empty_session.statements
-    ), 'an empty whitelist must not read or decode the stored settings blob'
-
-    # Without a projection the settings blob passes through unchanged for
-    # non-sidebar callers (project summaries, project dispatch, …).
-    full = operations._conversation_list(
-        _FakeSession(), {'user_id': 1, 'include_messages': False})
-    assert 'autopilotSummaries' in full[0]['metadata']['settings']
-
-    # Malformed projections are rejected as a protocol error.
-    for bad in ('folderId', [1, 2], ['']):
-        with pytest.raises(StorageError) as raised:
-            operations._conversation_list(
-                _FakeSession(),
-                {'user_id': 1, 'include_messages': False, 'settings_keys': bad})
-        assert raised.value.code == 'database_protocol_error'
-
-
-@pytest.mark.parametrize(
-    ('backend', 'folder_expression'),
-    [
-        ('sqlite', "json_extract(settings_json, '$.folderId') = ?"),
-        ('postgres', "settings_json ->> 'folderId' = ?"),
-    ],
-)
-def test_conversation_catalog_page_pushes_owner_filter_cursor_and_limit_to_sql(
-    backend, folder_expression
-):
-    """The sidebar page must not materialize an owner's complete archive."""
-    from lib.storage_authority_sql import operations
-
-    captured = []
-
-    class _FakeSession:
-        def __init__(self):
-            self.backend = backend
-
-        def fetch_one(self, sql, params=()):
-            captured.append(('one', sql, params))
-            return {'c': 9}
-
-        def fetch_all(self, sql, params=()):
-            captured.append(('all', sql, params))
-            if 'count(*) AS n' in sql:
-                return [
-                    {'cid': 'c3', 'user_id': 7, 'n': 4},
-                    {'cid': 'c2', 'user_id': 7, 'n': 2},
-                ]
-            return [
-                {
-                    'id': cid,
-                    'user_id': 7,
-                    'title': cid.upper(),
-                    'created_at_ms': updated_at - 1,
-                    'updated_at_ms': updated_at,
-                    'settings_json': json.dumps({
-                        'folderId': 'folder-a',
-                        'lastMsgRole': 'assistant',
-                        'large': 'x' * 1000,
-                    }),
-                    'msg_count': 0,
-                    'rev': 1,
-                }
-                for cid, updated_at in [('c3', 499), ('c2', 498), ('c1', 497)]
-            ]
-
-    result = operations._conversation_list(_FakeSession(), {
-        'catalog_page': True,
-        'user_id': 7,
-        'include_messages': False,
-        'order_by': 'updated_at_desc',
-        'folder_id': 'folder-a',
-        'before_updated_at': 500,
-        'before_id': 'c4',
-        'limit': 2,
-        'settings_keys': ['folderId', 'lastMsgRole'],
-    })
-
-    assert result['total_count'] == 9
-    assert result['has_more'] is True
-    assert [item['metadata']['id'] for item in result['items']] == ['c3', 'c2']
-    assert [item['metadata']['msg_count'] for item in result['items']] == [4, 2]
-    assert result['items'][0]['metadata']['settings'] == {
-        'folderId': 'folder-a', 'lastMsgRole': 'assistant'}
-
-    _, count_sql, count_params = captured[0]
-    _, page_sql, page_params = captured[1]
-    assert 'user_id = ?' in count_sql and folder_expression in count_sql
-    assert count_params == (7, 'folder-a')
-    assert 'user_id = ?' in page_sql and folder_expression in page_sql
-    assert page_sql.index('user_id = ?') < page_sql.index('ORDER BY')
-    assert page_sql.index('ORDER BY') < page_sql.index('LIMIT ?')
-    assert page_params == (7, 'folder-a', 500, 500, 'c4', 3)
-    assert all('messages_json' not in sql for _, sql, _ in captured)
-
-
-@pytest.mark.parametrize(
-    ('backend', 'project_expression'),
-    [
-        ('sqlite', "json_extract(settings_json, '$.projectPath') = ?"),
-        ('postgres', "settings_json ->> 'projectPath' = ?"),
-    ],
-)
-def test_conversation_list_project_filter_has_backend_parity(
-    backend, project_expression
-):
-    from lib.storage_authority_sql import operations
-
-    captured = []
-
-    class _FakeSession:
-        def __init__(self):
-            self.backend = backend
-
-        def fetch_all(self, sql, params=()):
-            captured.append((sql, params))
-            return []
-
-    assert operations._conversation_list(
-        _FakeSession(),
-        {
-            'user_id': 7,
-            'project_path': '/projects/alpha',
-            'include_messages': False,
-            'settings_keys': [],
-            'limit': 24,
-        },
-    ) == []
-    sql, params = captured[0]
-    assert 'user_id = ?' in sql
-    assert project_expression in sql
-    assert sql.index('user_id = ?') < sql.index(project_expression)
-    assert sql.index(project_expression) < sql.index('ORDER BY')
-    assert sql.index('ORDER BY') < sql.index('LIMIT ?')
-    assert params == (7, '/projects/alpha', 24)
-
-
-def test_conversation_count_returns_authoritative_total_without_blobs():
-    """The sidebar's X-Total-Count must be a real COUNT(*), not the bounded
-    window length, so the browser can tell a recent page from a complete list
-    before pruning locally-cached conversations.
-    """
-    from lib.storage_authority_sql import operations
-
-    captured = []
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_one(self, sql, params=()):
-            captured.append(sql)
-            assert 'messages_json' not in sql and 'settings_json' not in sql
-            return {'c': 1234}
-
-    result = operations._conversation_count(_FakeSession(), {'user_id': 1})
-    assert result == {'count': 1234}
-    assert captured and 'COUNT(*)' in captured[0]
-
-
-@pytest.mark.parametrize(
-    ('backend', 'timestamp_expression'),
-    [
-        (
-            'sqlite',
-            "json_extract(COALESCE(cp.projection_json,t.projection_json), "
-            "'$.timestamp')",
-        ),
-        (
-            'postgres',
-            "COALESCE(cp.projection_json,t.projection_json) -> 'timestamp'",
-        ),
-    ],
-)
-def test_conversation_activity_dates_projects_only_timestamp_scalars(
-        backend, timestamp_expression):
-    """Turn and legacy content stay behind backend JSON scalar projections."""
-    from lib.storage_authority_sql import operations
-
-    calls = []
-
-    class _FakeSession:
-        def __init__(self):
-            self.backend = backend
-
-        def fetch_all(self, sql, params=()):
-            calls.append(('all', sql, params))
-            if 'FROM storage_conversation_turns' in sql:
-                return [
-                    {
-                        'cid': 'turn-backed',
-                        'turn_created_at': 150,
-                        'projection_timestamp': None,
-                    },
-                    {
-                        'cid': 'turn-backed',
-                        'turn_created_at': 160,
-                        'projection_timestamp': 'malformed',
-                    },
-                ]
-            if 'SELECT id,messages_json' in sql:
-                return [
-                    {
-                        'id': 'legacy',
-                        'messages_json': json.dumps([
-                            {
-                                'role': 'user',
-                                'timestamp': 150,
-                                'content': 'private',
-                            },
-                            {
-                                'role': 'assistant',
-                                'content': 'fallback private',
-                            },
-                        ]),
-                    },
-                ]
-            assert 'messages_json' not in sql
-            return [
-                {
-                    'id': 'turn-backed',
-                    'created_at_ms': 100,
-                    'updated_at_ms': 250,
-                },
-                {
-                    'id': 'legacy',
-                    'created_at_ms': 100,
-                    'updated_at_ms': 250,
-                },
-            ]
-
-    result = operations._conversation_activity_dates(_FakeSession(), {
-        'user_id': 7,
-        'updated_at_gte': 100,
-        'created_at_lt': 300,
-        'day_boundaries_ms': [100, 200, 300],
-        'limit': 50,
-    })
-
-    assert result == {'candidate_count': 2, 'counts': [2, 2]}
-    _, candidate_sql, candidate_params = calls[0]
-    assert 'messages_json' not in candidate_sql
-    assert candidate_params == (7, 100, 300, 50)
-    _, turn_sql, turn_params = calls[1]
-    assert timestamp_expression in turn_sql
-    assert 'LEFT JOIN storage_turn_projection_checkpoints AS cp' in turn_sql
-    assert 'content' not in turn_sql and 'projection_json AS' not in turn_sql
-    assert turn_params == (7, 'turn-backed', 'legacy')
-    _, legacy_sql, legacy_params = calls[2]
-    assert 'SELECT id,messages_json' in legacy_sql
-    assert legacy_params == (7, 'legacy')
-    assert [kind for kind, _, _ in calls] == ['all', 'all', 'all']
 
 
 def test_conversation_activity_dates_roundtrip_is_distinct_and_owner_scoped(
@@ -3857,51 +3181,6 @@ def test_conversation_turn_usage_myday_counts_clone_history_once_per_owner_and_d
     assert projected == ['b-myday-clone']
 
 
-def test_conversation_turn_usage_keeps_unplaced_frozen_archive_rows():
-    """An archive row is dropped only when its integer time is outside."""
-    from lib.storage_authority_sql.operations_pkg._conversation_usage import (
-        _conversation_turn_usage,
-    )
-
-    archived = [
-        {'role': 'user', 'content': 'imported question', 'timestamp': 0},
-        {'role': 'assistant', 'content': 'untimed', 'usage': {'p': 1}},
-        {'role': 'assistant', 'timestamp': 0, 'usage': {'p': 2}},
-        {'role': 'assistant', 'timestamp': 9_000, 'usage': {'p': 3}},
-        {'role': 'assistant', 'timestamp': 150, 'usage': {'p': 4},
-         'model': 'm'},
-        {'role': 'assistant', 'timestamp': '160', 'usage': {'p': 5}},
-    ]
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_one(self, sql, params=()):
-            if 'messages_json' in sql:
-                return {'messages_json': json.dumps(archived)}
-            return {'id': 'legacy', 'title': '', 'created_at_ms': 100,
-                    'updated_at_ms': 200, 'settings_json': '{"preset": "q"}'}
-
-        def fetch_all(self, sql, params=()):
-            assert 'FROM storage_conversation_turns' in sql
-            return []
-
-    result = _conversation_turn_usage(_FakeSession(), {
-        'user_id': 7, 'conv_id': 'legacy', 'timestamp_gte': 100,
-        'timestamp_lt': 1_000, 'title_fallback_characters': 8,
-    })
-
-    assert result['message_count'] == 6
-    assert result['title_fallback'] == 'imported'
-    assert result['metadata']['settings'] == {'preset': 'q'}
-    assert result['turns'] == [
-        {'index': 1, 'usage': {'p': 1}},
-        {'index': 2, 'timestamp': 0, 'usage': {'p': 2}},
-        {'index': 4, 'timestamp': 150, 'usage': {'p': 4}, 'model': 'm'},
-        {'index': 5, 'timestamp': '160', 'usage': {'p': 5}},
-    ]
-
-
 def test_conversation_count_op_roundtrip(storage):
     """The registered ``conversation.count`` op answers through the real
     sidecar process (the route calls it for the authoritative sidebar total)."""
@@ -4009,68 +3288,6 @@ def test_conversation_settings_replace_is_snapshot_cas_and_supports_delete(stora
         },
     )
     assert document['metadata']['settings'] == {'counter': 1}
-
-
-def test_conversation_list_derives_turn_counts_and_preserves_archive_counts():
-    """The list projection respects both durable transcript generations.
-
-    Canonical owner-scoped main-lane turns override the stored aggregate. A
-    conversation with no turns may still have its only durable transcript in
-    the frozen pre-turn archive, so its stored count remains authoritative.
-    Branch turns stay excluded because the frontend nests them below a parent
-    rather than projecting them into ``conv.messages``.
-    """
-    from lib.storage_authority_sql import operations
-
-    count_sql = []
-    count_params = []
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_all(self, sql, params=()):
-            if 'FROM storage_conversation_turns' in sql:
-                count_sql.append(sql)
-                count_params.append(params)
-                # Only one conversation has canonical main-lane turns.
-                return [{'cid': 'turn-native-conv', 'user_id': 1, 'n': 2}]
-            # The conversation listing projection.
-            return [
-                {'id': 'turn-native-conv', 'user_id': 1, 'title': 'T',
-                 'created_at_ms': 1, 'updated_at_ms': 2,
-                 'settings_json': '{}', 'msg_count': 0, 'rev': 5},
-                {'id': 'legacy-conv', 'user_id': 1, 'title': 'L',
-                 'created_at_ms': 1, 'updated_at_ms': 2,
-                 'settings_json': '{}', 'msg_count': 7, 'rev': 3},
-            ]
-
-    documents = operations._conversation_list(
-        _FakeSession(), {'user_id': 1, 'include_messages': False})
-    by_id = {d['metadata']['id']: d['metadata'] for d in documents}
-    assert by_id['turn-native-conv']['msg_count'] == 2
-    assert by_id['legacy-conv']['msg_count'] == 7
-    # The derivation counts only the main lane for every owner/id pair.
-    assert count_sql and "lane_id = 'main'" in count_sql[0]
-    assert count_params[0] == (
-        'turn-native-conv', 1, 'legacy-conv', 1)
-
-    # A conversation with zero turns AND zero archive count stays 0 — a
-    # genuinely empty row must not be invented into visibility.
-    class _EmptySession:
-        backend = 'sqlite'
-
-        def fetch_all(self, sql, params=()):
-            if 'FROM storage_conversation_turns' in sql:
-                return []
-            return [
-                {'id': 'ghost-conv', 'user_id': 1, 'title': 'G',
-                 'created_at_ms': 1, 'updated_at_ms': 2,
-                 'settings_json': '{}', 'msg_count': 0, 'rev': 1},
-            ]
-
-    empty = operations._conversation_list(
-        _EmptySession(), {'user_id': 1, 'include_messages': False})
-    assert empty[0]['metadata']['msg_count'] == 0
 
 
 def test_billing_settlement_fault_rolls_back_and_replays_once(
@@ -4356,7 +3573,7 @@ def test_task_result_replay_get_defers_heavy_payload_and_filters_owner(storage):
 
 def test_task_result_field_codec_stays_private_and_round_trips(
         storage, tmp_path):
-    from lib.storage_authority_sql.task_result_field_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         TASK_RESULT_FIELD_CODEC_KEY,
     )
 
@@ -4428,7 +3645,7 @@ def test_task_result_compact_replay_skips_unrequested_corrupt_field(
         storage, tmp_path):
     if storage.client.health()['backend'] != 'sqlite':
         pytest.skip('fault injection uses the SQLite authority')
-    from lib.storage_authority_sql.task_result_field_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         TASK_RESULT_FIELD_CODEC_KEY,
     )
 
@@ -4479,7 +3696,7 @@ def test_task_result_plain_ambiguous_replay_survives_codec_rollout(
         storage, tmp_path):
     if storage.client.health()['backend'] != 'sqlite':
         pytest.skip('mixed-version seed uses the SQLite authority')
-    from lib.storage_authority_sql.task_result_field_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         TASK_RESULT_FIELD_CODEC_KEY,
     )
 
@@ -4574,7 +3791,7 @@ def test_large_task_event_payload_is_privately_compressed_and_replays(
         storage, tmp_path):
     import orjson
 
-    from lib.storage_authority_sql.task_event_codec import COMPRESSED_TASK_EVENT_MAGIC
+    from lib.storage.tofudb_migration.codecs import COMPRESSED_TASK_EVENT_MAGIC
 
     event = {
         'type': 'messages_snapshot',
@@ -4871,7 +4088,7 @@ def test_task_result_abort_is_atomic_idempotent_and_owner_scoped(
         'namespace': 'task_results', 'key': task_id,
     })['value']['segments'] == value['segments']
     if storage.client.health()['backend'] == 'sqlite':
-        from lib.storage_authority_sql.task_result_field_codec import (
+        from lib.storage.tofudb_migration.codecs import (
             TASK_RESULT_FIELD_CODEC_KEY,
         )
         connection = sqlite3.connect(tmp_path / 'data' / 'tofu.db')
@@ -6670,225 +5887,6 @@ def test_postgres_kill_reconnects_external_authority(tmp_path, monkeypatch):
     assert not (tmp_path / 'data' / 'pgdata').exists()
 
 
-def test_private_test_backend_selector_is_strict_and_explicit_sqlite_uses_sql_defaults(
-        tmp_path, monkeypatch):
-    from lib.storage_authority_sql import config as sidecar_config
-
-    SidecarConfig = sidecar_config.SidecarConfig
-
-    monkeypatch.setenv('TOFU_STORAGE_TOKEN', 't' * 48)
-    monkeypatch.setenv('TOFU_STORAGE_PROJECT_ROOT', str(tmp_path))
-    monkeypatch.setenv('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE', '1')
-    monkeypatch.delenv('TOFU_STORAGE_TEST_BACKEND', raising=False)
-    # This case owns SQL-authority pool/projection defaults, so it selects the
-    # SQL backend explicitly. The product default (native) is covered by
-    # tests/deploy/test_storage_authority_selection.py.
-    monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'sqlite')
-    monkeypatch.delenv('TOFU_DEPLOYMENT_MODE', raising=False)
-    monkeypatch.delenv('TOFU_STORAGE_SQLITE_READ_POOL', raising=False)
-    monkeypatch.delenv(
-        'TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY', raising=False)
-    monkeypatch.delenv('TOFU_STORAGE_SQLITE_WRITER_CACHE_MIB', raising=False)
-    monkeypatch.delenv(
-        'TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB', raising=False)
-    monkeypatch.delenv(
-        'TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB', raising=False)
-    monkeypatch.delenv('TOFU_STORAGE_IDLE_TRIM_RSS_MIB', raising=False)
-    monkeypatch.delenv(
-        'TOFU_STORAGE_IDLE_TRIM_COOLDOWN_SECONDS', raising=False)
-    monkeypatch.delenv('TOFU_TURN_SEARCH_PROJECTION_MAX_MIB', raising=False)
-    monkeypatch.delenv('TOFU_STORAGE_RPC_CAPACITY', raising=False)
-    monkeypatch.delenv(
-        'TOFU_STORAGE_RPC_INFLIGHT_MAX_MIB', raising=False)
-    # Probe-sized retention budgets are pinned here; the fixed read pool, RPC
-    # capacity and writer queue come from the real contract, whose values must
-    # fall inside the ranges this config validates.
-    retention = {
-        'TOFU_STORAGE_SQLITE_WRITER_CACHE_MIB': 64,
-        'TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB': 32,
-        'TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB': 1024,
-        'TOFU_TURN_SEARCH_PROJECTION_MAX_MIB': 512,
-        'TOFU_STORAGE_RPC_INFLIGHT_MAX_MIB': 128,
-        'TOFU_LOG_TOTAL_BUDGET_MB': 128,
-    }
-    contract_default = sidecar_config.deployment_resource_default
-    monkeypatch.setattr(
-        sidecar_config, 'deployment_resource_default',
-        lambda name, environment: (
-            retention[name] if name in retention
-            else contract_default(name, environment)))
-    config = SidecarConfig.from_environment()
-    assert config.backend == 'sqlite'
-    assert config.read_pool_size == 16
-    assert config.sqlite_writer_queue_capacity == 128
-    assert config.sqlite_writer_cache_mib == 64
-    assert config.turn_projection_cache_mib == 32
-    assert config.fastpath_wal_rebase_max_mib == 1024
-    assert config.idle_trim_rss_mib == 384
-    assert config.idle_trim_cooldown_s == 60.0
-    assert config.turn_search_projection_max_mib == 0
-    assert config.turn_search_projection_dir == (
-        tmp_path / 'data' / 'projections').resolve()
-    assert config.rpc_capacity == 64
-    assert config.rpc_inflight_max_mib == 128
-    monkeypatch.setenv(
-        'TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB', '999999')
-    with pytest.raises(RuntimeError, match='must be between 64 and 16384'):
-        SidecarConfig.from_environment()
-    monkeypatch.setenv(
-        'TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB', '16384')
-    assert SidecarConfig.from_environment().fastpath_wal_rebase_max_mib \
-        == 16_384
-    monkeypatch.delenv(
-        'TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB', raising=False)
-    monkeypatch.setenv('TOFU_STORAGE_IDLE_TRIM_RSS_MIB', '768')
-    monkeypatch.setenv('TOFU_STORAGE_IDLE_TRIM_COOLDOWN_SECONDS', '90')
-    overridden_trim = SidecarConfig.from_environment()
-    assert overridden_trim.idle_trim_rss_mib == 768
-    assert overridden_trim.idle_trim_cooldown_s == 90.0
-    monkeypatch.setenv('TOFU_STORAGE_RPC_CAPACITY', '12')
-    assert SidecarConfig.from_environment().rpc_capacity == 12
-    monkeypatch.setenv('TOFU_STORAGE_RPC_INFLIGHT_MAX_MIB', '256')
-    assert SidecarConfig.from_environment().rpc_inflight_max_mib == 256
-    monkeypatch.setenv('TOFU_STORAGE_RPC_INFLIGHT_MAX_MIB', '64')
-    with pytest.raises(RuntimeError, match='must be between 128 and 8192'):
-        SidecarConfig.from_environment()
-    monkeypatch.setenv('TOFU_STORAGE_RPC_INFLIGHT_MAX_MIB', '256')
-    monkeypatch.setenv('TOFU_STORAGE_WRITER_STALL_GRACE_S', '60')
-    monkeypatch.setenv('TOFU_STORAGE_WRITER_HARD_KILL_S', '60')
-    with pytest.raises(RuntimeError, match='must be greater'):
-        SidecarConfig.from_environment()
-    monkeypatch.delenv('TOFU_STORAGE_WRITER_STALL_GRACE_S')
-    monkeypatch.delenv('TOFU_STORAGE_WRITER_HARD_KILL_S')
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY', '3')
-    with pytest.raises(RuntimeError, match='must be between 4 and 1024'):
-        SidecarConfig.from_environment()
-    monkeypatch.delenv('TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY')
-    monkeypatch.setenv('TOFU_STORAGE_TEST_BACKEND', 'pg')
-    with pytest.raises(RuntimeError, match='must be sqlite or postgres'):
-        SidecarConfig.from_environment()
-
-
-def test_idle_heap_trim_cooldown_preserves_deployment_profile_boundary():
-    from lib.storage_authority_sql.config import (
-        _default_idle_trim_cooldown_seconds,
-    )
-
-    assert _default_idle_trim_cooldown_seconds('personal') == 60.0
-    assert _default_idle_trim_cooldown_seconds('distributed') == 300.0
-
-
-@pytest.mark.parametrize('representation', ['text', 'bytes', 'jsonb'])
-def test_task_results_cost_experiment_scan_projects_only_outcomes(representation):
-    """A/B report 500 (2026-08-20): the settings report scanned
-    ``conversation.list(include_messages=True)`` — MiB-sized transcripts in
-    one frame, event-loop-stalled, blind to turn-native conversations. The
-    replacement scans the compact per-task outcome that the terminal persist
-    already writes into ``task_results``. Pin: the op returns ONLY the tiny
-    outcome projection (heavy content/thinking never cross the wire),
-    applies the exact completed_at window, and fences rows to conversations
-    the requesting user still owns.
-    """
-    from lib.storage_authority_sql import operations
-
-    now_ms = 1_800_000_000_000
-    outcome = {
-        'experiment_id': 'context_cost-v1', 'arm': 'optimized',
-        'status': 'assigned', 'completedAt': now_ms,
-        'metrics': {'costUsd': 0.1},
-    }
-
-    def _record(task_id, conv_id, completed_at, metadata, **extra):
-        value = {
-            'task_id': task_id, 'conv_id': conv_id,
-            'content': 'x' * 100_000, 'thinking': 'y' * 100_000,
-            'tool_rounds': 'z' * 100_000,
-            'status': 'done', 'created_at': completed_at - 10,
-            'completed_at': completed_at,
-            'metadata': metadata,
-        }
-        value.update(extra)
-        return {
-            'record_key': task_id,
-            'value_json': (value if representation == 'jsonb' else
-                           json.dumps(value).encode() if representation == 'bytes' else
-                           json.dumps(value)),
-            'updated_at_ms': completed_at,
-        }
-
-    rows = [
-        _record('task-keep', 'conv-owned', now_ms,
-                json.dumps({'costExperiment': outcome})),
-        # Outside the exact window even though updated recently.
-        _record('task-old', 'conv-owned', now_ms - 90 * 86_400_000,
-                json.dumps({'costExperiment': outcome})),
-        # No experiment payload.
-        _record('task-plain', 'conv-owned', now_ms,
-                json.dumps({'model': 'm1'})),
-        # Malformed metadata is counted, never fatal.
-        _record('task-broken', 'conv-owned', now_ms,
-                '{broken context_cost-v1'),
-        # Another user's conversation.
-        _record('task-foreign', 'conv-foreign', now_ms,
-                json.dumps({'costExperiment': outcome})),
-        # Orphan recovery row (conversation deleted).
-        _record('task-orphan', 'conv-gone', now_ms,
-                json.dumps({'costExperiment': outcome})),
-    ]
-    queries = []
-    query_params = []
-
-    class _FakeSession:
-        backend = 'postgres' if representation == 'jsonb' else 'sqlite'
-
-        def fetch_all(self, sql, params=()):
-            queries.append(sql)
-            query_params.append(params)
-            if 'FROM storage_records' in sql:
-                return rows
-            if 'FROM storage_conversations' in sql:
-                return [{'id': 'conv-owned'}]
-            raise AssertionError(f'unexpected query: {sql}')
-
-    result = operations._task_results_cost_experiment_scan(
-        _FakeSession(), {'user_id': 1,
-                         'completed_at_gte': now_ms - 14 * 86_400_000,
-                         'experiment_id': 'context_cost-v1',
-                         'limit': 5000})
-    assert result['scanned'] == len(rows)
-    assert result['invalid'] == 1
-    assert result['capped'] is False
-    assert [item['task_id'] for item in result['records']] == ['task-keep']
-    kept = result['records'][0]
-    assert kept['conv_id'] == 'conv-owned'
-    assert kept['completed_at'] == now_ms
-    assert kept['outcome'] == outcome
-    # The heavy payload never leaves the store.
-    assert set(kept) == {'task_id', 'conv_id', 'completed_at', 'outcome'}
-    # The first stage is a bounded primary-key walk with no BLOB JSON/LIKE
-    # expression; owner and exact experiment identity are applied before the
-    # returned record cap by the compact second-stage projection.
-    assert 'LIMIT ?' in queries[0]
-    assert 'record_key > ?' in queries[0]
-    assert 'JOIN ' not in queries[0]
-    assert 'json_extract' not in queries[0]
-    assert ' LIKE ' not in queries[0]
-    assert any('FROM storage_conversations' in query for query in queries[1:])
-    assert query_params[0] == ('task_results', '', 8)
-
-    rows.append(_record(
-        'task-keep-2', 'conv-owned', now_ms,
-        json.dumps({'costExperiment': outcome}),
-    ))
-    capped = operations._task_results_cost_experiment_scan(
-        _FakeSession(), {'user_id': 1,
-                         'completed_at_gte': now_ms - 14 * 86_400_000,
-                         'experiment_id': 'context_cost-v1',
-                         'limit': 1})
-    assert capped['capped'] is True
-    assert len(capped['records']) == 1
-
-
 def test_cost_experiment_scan_filters_owner_id_window_before_real_cap(
         storage, tmp_path):
     """Exercise the semantic query against the real SQLite/optional PG adapter."""
@@ -6953,7 +5951,7 @@ def test_cost_experiment_scan_filters_owner_id_window_before_real_cap(
     assert {row['task_id'] for row in complete['records']} == {
         'relevant-a', 'relevant-b'}
     if storage.client.health()['backend'] == 'sqlite':
-        from lib.storage_authority_sql.task_result_field_codec import (
+        from lib.storage.tofudb_migration.codecs import (
             TASK_RESULT_FIELD_CODEC_KEY,
         )
         connection = sqlite3.connect(tmp_path / 'data' / 'tofu.db')
@@ -6964,74 +5962,6 @@ def test_cost_experiment_scan_filters_owner_id_window_before_real_cap(
         ).fetchone()[0]
         connection.close()
         assert TASK_RESULT_FIELD_CODEC_KEY in json.loads(raw)['metadata']
-
-
-def test_cost_experiment_scan_returns_a_bounded_monotonic_cursor():
-    """Legacy BLOB scans expose progress so a timeout never restarts at zero."""
-    from lib.storage_authority_sql import operations
-
-    now_ms = 1_800_000_000_000
-    outcome = {
-        'experimentId': 'cursor-v1',
-        'experiment_id': 'cursor-v1',
-        'arm': 'control',
-    }
-
-    def row(key):
-        return {
-            'record_key': key,
-            'updated_at_ms': now_ms,
-            'value_json': json.dumps({
-                'conv_id': 'owned-conv',
-                'completed_at': now_ms,
-                'metadata': json.dumps({'costExperiment': outcome}),
-            }),
-        }
-
-    source = [row('task-a'), row('task-b'), row('task-c')]
-
-    class _FakeSession:
-        backend = 'sqlite'
-
-        def fetch_all(self, sql, params=()):
-            if 'FROM storage_records' in sql:
-                after_key = params[1]
-                limit = (1 if 'SELECT record_key FROM' in sql
-                         else params[-1])
-                return [item for item in source
-                        if item['record_key'] > after_key][:limit]
-            if 'FROM storage_conversations' in sql:
-                return [{'id': 'owned-conv'}]
-            raise AssertionError(f'unexpected query: {sql}')
-
-    first = operations._task_results_cost_experiment_scan(
-        _FakeSession(), {
-            'user_id': 1,
-            'completed_at_gte': now_ms - 1,
-            'experiment_id': 'cursor-v1',
-            'limit': 10,
-            'scan_limit': 2,
-            'after_key': '',
-        })
-    assert first['scanned'] == 2
-    assert first['exhausted'] is False
-    assert first['next_cursor'] == 'task-b'
-    assert [item['task_id'] for item in first['records']] == [
-        'task-b', 'task-a']
-
-    second = operations._task_results_cost_experiment_scan(
-        _FakeSession(), {
-            'user_id': 1,
-            'completed_at_gte': now_ms - 1,
-            'experiment_id': 'cursor-v1',
-            'limit': 10,
-            'scan_limit': 2,
-            'after_key': first['next_cursor'],
-        })
-    assert second['scanned'] == 1
-    assert second['exhausted'] is True
-    assert second['next_cursor'] == ''
-    assert [item['task_id'] for item in second['records']] == ['task-c']
 
 
 def test_turn_image_query_is_owner_revision_and_index_scoped(storage):

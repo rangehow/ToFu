@@ -18,7 +18,7 @@ from uuid import uuid4
 import pytest
 
 import lib.storage.tofudb_migration.tofudb_migration_import as importer
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from lib.storage.tofudb_migration.sql_schema import SCHEMA_VERSION
 from lib.storage.tofudb_migration.tofudb_migration_checkpoint import (
     MigrationBinding, MigrationCheckpoint, MigrationCheckpointError,
 )
@@ -6140,7 +6140,7 @@ def test_import_final_batch_resume_rejects_changed_progress(tmp_path):
 
 
 def _seed_compaction_archive(source, *, scope='', owner=_OWNER_ID):
-    from lib.storage_authority_sql.archived_message_codec import encode_archived_message_sequence_with_metrics
+    from lib.storage.tofudb_migration.codecs import encode_archived_message_sequence_with_metrics
     messages = [{'role': 'user', 'content': '保留历史正文' * 8192}]
     post = [{'role': 'assistant', 'content': '恢复摘要'}]
     encoded = encode_archived_message_sequence_with_metrics(messages)
@@ -6212,7 +6212,7 @@ def test_native_compaction_archive_import_preserves_compressed_history_and_resum
 
 
 def test_compaction_archive_converter_refuses_unknown_scope_and_decode_growth(tmp_path):
-    from lib.storage_authority_sql.archived_message_codec import encode_archived_message_sequence_with_metrics
+    from lib.storage.tofudb_migration.codecs import encode_archived_message_sequence_with_metrics
     source = tmp_path / 'source.db'
     _seed_source(source)
     row, _, _ = _seed_compaction_archive(source, scope='child-invocation')
@@ -6764,7 +6764,7 @@ def test_native_tombstones_preserve_deletion_times_and_resume_catalog_pages(tmp_
 
 @pytest.mark.parametrize('native', [False, True])
 def test_turn_import_hydrates_private_storage_references(tmp_path, native):
-    from lib.storage_authority_sql.projection_codec import encode_projection_for_storage, STORAGE_PROJECTION_CODEC_KEY
+    from lib.storage.tofudb_migration.codecs import encode_projection_for_storage, STORAGE_PROJECTION_CODEC_KEY
 
     public = {'content': 'done', 'segments': [{
         'type': 'tool_use', 'id': 'call', 'input': '{"path":"a.py"}',
@@ -7736,7 +7736,7 @@ def test_import_command_receipts_v2_blob_keys_stream_through_digest_path(tmp_pat
     WITHOUT ROWID receipt tables hold raw SHA-256 BLOB keys. The domain driver
     routes them through digest_key_rows and exposes lowercase-hex identities.
     """
-    from lib.storage_authority_sql.receipt_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         command_receipt_identity_v2, encode_receipt_response)
 
     source = tmp_path / 'source.db'
@@ -7838,7 +7838,7 @@ def test_import_storage_events_round_trip_and_resume(tmp_path):
 
 def test_import_storage_events_decodes_compressed_task_payload(tmp_path):
     """The SQL authority's private zlib envelope restores as decoded JSON."""
-    from lib.storage_authority_sql.task_event_codec import (
+    from lib.storage.tofudb_migration.codecs import (
         COMPRESSED_TASK_EVENT_MAGIC,
         encode_task_event_payload,
     )

@@ -17,36 +17,17 @@ _PRODUCTION_ROOTS = ('lib', 'routes', 'server.py')
 _PROJECT_PYTHON_ROOTS = ('lib', 'routes', 'scripts', 'debug', 'server.py')
 _DATA_ACCESS_ROOTS = ('lib', 'routes', 'scripts', 'debug', 'server.py')
 
-# Every SQLite authority belongs to the Sidecar or an explicitly offline
-# migration tool. Application modules never own connections.
+# Every SQLite authority belongs to the Rust SQL authority or an explicitly
+# offline migration tool. Application modules never own connections.
 _SQLITE_CONNECT_ALLOWLIST = {
-    'lib/storage_authority_sql/adapters/sqlite.py',
-    'lib/storage_authority_sql/cli.py',
-    'lib/storage_authority_sql/cutover.py',
-    # The fastpath front's file-level machinery: WAL-shipper online backup
-    # (sqlite3 backup API needs raw handles), the candidate-dir scratch WAL
-    # probe, and the restored-front verification open.  None can ride the
-    # pooled data layer — they operate on the raw front/shadow files.
-    'lib/storage_authority_sql/shipper.py',
-    'lib/storage_authority_sql/fastpath.py',
-    # The bounded turn-search materialization is a disposable, replayable
-    # database with its own writer/read pool.  It must not borrow the durable
-    # authority adapter because that would couple cache latency and failure to
-    # authoritative transactions.
-    'lib/storage_authority_sql/turn_search_projection.py',
     # Launch-time capability discovery opens only a UUID-named scratch
     # database, verifies WAL recovery, then removes every artifact before
     # backend selection.  Keeping the probe stdlib-only is intentional.
     'lib/storage/storage_capabilities.py',
-    # The SQLite adapter's WAL-coalescing VFS loader: loading an extension
-    # into this process's SQLite library and proving the VFS registered both
-    # need a raw in-memory connection; no database file is opened here.
-    'lib/storage_authority_sql/adapters/sqlite_wal_coalesce.py',
-    # Reviewed offline data-layer owners.  The reader hard-enforces mode=ro
-    # plus query_only.  Maintenance writes require a live ProjectLease, and
-    # candidate opens first prove they are not the canonical authority.
-    'lib/storage_authority_sql/offline.py',
-    'lib/storage_authority_sql/offline_maintenance.py',
+    # Reviewed offline maintenance/migration helpers relocated from the retired
+    # Python SQL sidecar; maintenance writes require a live ProjectLease.
+    'lib/storage/tofudb_migration/offline_maintenance.py',
+    'lib/storage/tofudb_migration/tofudb_migration_source.py',
     # Landing-verification impact records are a reconstructible cache beside
     # the warm merge checkout, never the conversation authority: the records
     # DB has its own schema, per-environment keys and a locked read-only
@@ -148,6 +129,8 @@ def _relative(path: Path) -> str:
 _NON_AUTHORITY_LOCAL_SQLITE_PATHS = frozenset({
     'lib/project_mod/impact_cache.py',
     'lib/storage/storage_capabilities.py',
+    'lib/storage/tofudb_migration/offline_maintenance.py',
+    'lib/storage/tofudb_migration/tofudb_migration_source.py',
 })
 
 

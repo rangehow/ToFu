@@ -148,50 +148,6 @@ def test_output_budget_failure_never_publishes_or_builds_prefixes(monkeypatch):
     assert [event['type'] for event in task['events']].count('chunk') == 1
 
 
-def test_translation_storage_enforces_utf8_budget_and_bounds_legacy_reads(
-    monkeypatch,
-):
-    from lib.storage.errors import StorageError
-    import lib.storage_authority_sql.operations_pkg._papers as operations
-
-    class _Session:
-        def __init__(self):
-            self.executed = False
-            self.query = None
-            self.args = None
-
-        def lock_key(self, *_args):
-            return None
-
-        def execute(self, *_args):
-            self.executed = True
-
-        def fetch_one(self, query, args):
-            self.query = query
-            self.args = args
-            return {'bounded_text': '\u8bd1\u8bd1', 'model': 'old', 'created_at': 1}
-
-    monkeypatch.setattr(operations, 'PAPER_TRANSLATION_MAX_OUTPUT_CHARS', 10)
-    monkeypatch.setattr(operations, 'PAPER_TRANSLATION_MAX_OUTPUT_BYTES', 5)
-    session = _Session()
-    payload = {
-        'user_id': TEST_OWNER_USER_ID,
-        'paper_hash': 'paper-storage-budget',
-        'lang': 'zh',
-        'text': '\u8bd1\u8bd1',
-        'model': 'm',
-        'created_at': 1,
-    }
-
-    with pytest.raises(StorageError, match='5 UTF-8 bytes'):
-        operations._paper_translation_upsert(session, payload)
-    assert session.executed is False
-
-    assert operations._paper_translation_get(session, payload) is None
-    assert 'substr(text, 1, ?)' in session.query
-    assert session.args[0] == 11
-
-
 def test_chunk_failure_never_publishes_placeholder_artifact(monkeypatch):
     from lib.translate.errors import TranslationContentRefused
     import lib.paper.translate_engine as engine

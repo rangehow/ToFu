@@ -455,58 +455,68 @@ class SQLAuthorityConversation:
     def __init__(self, tmp_path, contents):
         import sqlite3
         import threading
-        from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-        from lib.storage_authority_sql.operations_pkg._common import _dump
-        from lib.storage_authority_sql.schema import initialize_schema
-        self.connection = sqlite3.connect(tmp_path / 'diagnostic.db', isolation_level=None,
+        from tests.support.rust_sql_authority import (
+            dump_json_doc,
+            init_sqlite_db,
+            rust_sql_authority,
+        )
+        self._root = tmp_path / 'diagnostic-authority'
+        self._db_path = self._root / 'data' / 'tofu.db'
+        init_sqlite_db(self._db_path)
+        self.dump = dump_json_doc
+        self.connection = sqlite3.connect(self._db_path, isolation_level=None,
                                           check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
-        self.session = SQLiteSession(self.connection)
-        initialize_schema(self.session)
+        self.connection.execute('PRAGMA busy_timeout=5000')
         self.lock = threading.Lock()
-        self.dump = _dump
-        self.session.execute(
+        self.connection.execute(
             'INSERT INTO storage_conversations (id,user_id,title,created_at_ms,updated_at_ms,'
             'msg_count,rev,settings_json,messages_json) VALUES (?,?,?,?,?,?,?,?,?)',
-            ('conversation', 1, 'SQL authority', 100, 100, len(contents), 7, _dump({}), _dump([])))
+            ('conversation', 1, 'SQL authority', 100, 100, len(contents), 7,
+             self.dump({}), self.dump([])))
         for index, content in enumerate(contents):
-            self.session.execute(
+            self.connection.execute(
                 'INSERT INTO storage_conversation_turns (turn_id,conversation_id,user_id,'
                 'presentation_id,lane_id,ordinal,actor,status,current_attempt_id,projection_json,'
                 'projection_revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (f'turn-{index}', 'conversation', 1, f'presentation-{index}', 'main', 2 * index + 1,
-                 'assistant', 'completed', f'attempt-{index}', _dump({'content': content}), 1, 100, 100))
+                 'assistant', 'completed', f'attempt-{index}', self.dump({'content': content}),
+                 1, 100, 100))
+        self._ctx = rust_sql_authority(self._root)
+        self._supervisor = self._ctx.__enter__()
         self.served = Counter()
         self.writer = None
 
+    def close(self):
+        try:
+            self._ctx.__exit__(None, None, None)
+        finally:
+            self.connection.close()
+
     def revision(self):
-        return self.session.fetch_one("SELECT rev FROM storage_conversations WHERE id='conversation'")['rev']
+        return self.connection.execute(
+            "SELECT rev FROM storage_conversations WHERE id='conversation'"
+        ).fetchone()['rev']
 
     def content(self, index):
-        row = self.session.fetch_one(
-            'SELECT projection_json FROM storage_conversation_turns WHERE turn_id=?', (f'turn-{index}',))
+        row = self.connection.execute(
+            'SELECT projection_json FROM storage_conversation_turns WHERE turn_id=?',
+            (f'turn-{index}',),
+        ).fetchone()
         return json.loads(bytes(row['projection_json']) if not isinstance(row['projection_json'], str)
                           else row['projection_json'])['content']
 
     def write(self, index=None, content=None):
         if index is not None:
-            self.session.execute(
+            self.connection.execute(
                 'UPDATE storage_conversation_turns SET projection_json=?, '
                 'projection_revision=projection_revision+1, updated_at=updated_at+1 WHERE turn_id=?',
                 (self.dump({'content': content}), f'turn-{index}'))
-        self.session.execute("UPDATE storage_conversations SET rev=rev+1, updated_at_ms=updated_at_ms+1 "
-                             "WHERE id='conversation'")
+        self.connection.execute("UPDATE storage_conversations SET rev=rev+1, updated_at_ms=updated_at_ms+1 "
+                                "WHERE id='conversation'")
 
     def _query(self, payload):
-        from lib.storage_authority_sql.operations_pkg._conversation_diagnostic import (
-            _conversation_diagnostic)
-        self.connection.execute('PRAGMA query_only=ON')
-        self.connection.execute('BEGIN')
-        try:
-            return _conversation_diagnostic(self.session, payload)
-        finally:
-            self.connection.rollback()
-            self.connection.execute('PRAGMA query_only=OFF')
+        return self._supervisor.client.query('conversation.diagnostic', payload)
 
     def serve(self, request):
         from lib.conversations.diagnostic import diagnostic_payload
@@ -550,16 +560,19 @@ def test_real_sql_authority_stays_readable_while_writes_land_between_reads(tmp_p
         if requests <= 40 and requests % 5 == 0:
             authority.write()
     authority.writer = interleave
-    with api_server(authority.serve) as url:
-        code = inspector.main(['conversation', '--api-url', url, '--no-logs', '--raw'])
-    output = capsys.readouterr()
-    assert code == 0, output.err
-    final = authority.revision()
-    assert f'coverage: 3 read, 0 unread; revision {final};' in output.out
-    messages = json.loads(output.out.split('== Transcript ==', 1)[1].split('\n', 1)[1].split('\n  coverage:')[0])
-    assert [message['content'] for message in messages] == [authority.content(index) for index in range(3)]
-    assert ' rewrite ' in authority.content(2)
-    # Revision-independent SQL tokens: settled turns are downloaded exactly once.
-    for index in (0, 1):
-        size = len(authority.dump({'content': body(index)}))
-        assert size <= authority.served[index] <= size + inspector.SNAPSHOT_PASSES
+    try:
+        with api_server(authority.serve) as url:
+            code = inspector.main(['conversation', '--api-url', url, '--no-logs', '--raw'])
+        output = capsys.readouterr()
+        assert code == 0, output.err
+        final = authority.revision()
+        assert f'coverage: 3 read, 0 unread; revision {final};' in output.out
+        messages = json.loads(output.out.split('== Transcript ==', 1)[1].split('\n', 1)[1].split('\n  coverage:')[0])
+        assert [message['content'] for message in messages] == [authority.content(index) for index in range(3)]
+        assert ' rewrite ' in authority.content(2)
+        # Revision-independent SQL tokens: settled turns are downloaded exactly once.
+        for index in (0, 1):
+            size = len(authority.dump({'content': body(index)}))
+            assert size <= authority.served[index] <= size + inspector.SNAPSHOT_PASSES
+    finally:
+        authority.close()

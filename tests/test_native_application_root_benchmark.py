@@ -152,29 +152,6 @@ def test_diagnostic_sidecar_launch_preserves_owned_process_channels():
     assert command==['python','-m','lib.storage_authority_sql','owned-argument']
 
 
-def test_sidecar_diagnostics_preserve_callback_result_and_failure(monkeypatch):
-    from contextlib import ExitStack
-    from lib.storage_authority_sql import server
-    from benchmarks.native_sidecar_stages import install_sidecar_stages
-    value=object();failure=KeyboardInterrupt('fixture')
-    def resolve(operation,kind,payload):
-        def callback(session):
-            assert session is value
-            if payload['fail']:raise failure
-            return value
-        return True,callback,3.0
-    monkeypatch.setattr(server,'resolve_operation_contract',resolve)
-    with ExitStack() as stack:
-        stages=install_sidecar_stages(stack)
-        receipt,callback,timeout=server.resolve_operation_contract('fixture.operation','command',{'fail':False})
-        assert receipt is True and timeout==3.0 and callback(value) is value
-        _,callback,_=server.resolve_operation_contract('fixture.operation','command',{'fail':True})
-        with pytest.raises(KeyboardInterrupt) as caught:callback(value)
-        assert caught.value is failure
-        assert all(set(row)=={'name','start_ns','wall_ns','thread_cpu_ns','outcome'} for row in stages.snapshot())
-    assert server.resolve_operation_contract is resolve
-
-
 @pytest.mark.parametrize('mismatch',['backend','engine','missing'])
 def test_http_comparison_refuses_mixed_storage_authority(observations,mismatch):
     authority={'backend':'tofudb','transport':'daemon','engine_sha256':'a'*64}

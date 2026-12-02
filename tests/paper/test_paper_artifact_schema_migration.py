@@ -6,8 +6,7 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.schema import SCHEMA_VERSION, initialize_schema
+from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
 
 pytestmark = pytest.mark.unit
@@ -30,9 +29,11 @@ _LEGACY_TABLES = (
 
 @pytest.mark.parametrize("published_version", [None, 32, 33])
 def test_legacy_paper_tables_are_owner_scoped_before_schema_is_accepted(
+    tmp_path,
     published_version,
 ):
-    connection = sqlite3.connect(":memory:")
+    db_path = tmp_path / f"paper-legacy-{published_version}.db"
+    connection = sqlite3.connect(db_path)
     connection.row_factory = sqlite3.Row
     for statement in _LEGACY_TABLES:
         connection.execute(statement)
@@ -44,9 +45,13 @@ def test_legacy_paper_tables_are_owner_scoped_before_schema_is_accepted(
             "INSERT INTO storage_meta(meta_key, meta_value) VALUES (?, ?)",
             ("schema_version", str(published_version)),
         )
+    connection.commit()
+    connection.close()
 
-    initialize_schema(SQLiteSession(connection))
+    init_sqlite_db(db_path)
 
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
     for table_name in (
         "paper_reports",
         "paper_translations",
@@ -61,4 +66,5 @@ def test_legacy_paper_tables_are_owner_scoped_before_schema_is_accepted(
     version = connection.execute(
         "SELECT meta_value FROM storage_meta WHERE meta_key = 'schema_version'"
     ).fetchone()[0]
+    connection.close()
     assert int(version) == SCHEMA_VERSION

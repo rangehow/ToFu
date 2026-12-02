@@ -469,21 +469,10 @@ def test_sidecar_protocol_has_no_sql_field_or_transaction_handle():
 
 
 def test_postgres_sidecar_cannot_manage_a_local_database_cluster():
-    """The enterprise adapter owns connections, never PostgreSQL processes."""
-    path = ROOT / 'lib' / 'storage_authority_sql' / 'adapters' / 'postgres.py'
+    """The enterprise Rust backend owns wire connections, never PostgreSQL processes."""
+    path = ROOT / 'packages' / 'tofu-sql-authority' / 'src' / 'pg_backend.rs'
     source = path.read_text(encoding='utf-8')
-    tree = ast.parse(source, filename=str(path))
-    imported_roots = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_roots.update(
-                alias.name.split('.')[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_roots.add(node.module.split('.')[0])
-
-    assert not imported_roots.intersection({'subprocess', 'socket', 'shutil'})
     for removed_cluster_capability in (
             'initdb', 'pg_ctl', 'pg_basebackup', 'pg_verifybackup', 'pgdata'):
         assert removed_cluster_capability not in source
-    assert 'ConnectionPool(' in source
-    assert 'self.config.postgres_dsn' in source
+    assert 'std::process::Command' not in source

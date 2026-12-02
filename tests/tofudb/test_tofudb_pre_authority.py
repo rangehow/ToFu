@@ -10,9 +10,11 @@ import sys
 
 import pytest
 
-from lib.storage_authority_sql.operation_domains import REGISTRY_VERSION
-from lib.storage_authority_sql.operation_registry import build_registry
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from tests.support.rust_sql_authority import (
+    REGISTRY_VERSION,
+    SCHEMA_VERSION,
+    operation_catalog as build_registry,
+)
 from tofu_db.wire import STORAGE_SCHEMA_VERSION as CLIENT_SCHEMA_VERSION
 
 

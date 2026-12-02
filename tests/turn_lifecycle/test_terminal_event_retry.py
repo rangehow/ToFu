@@ -52,15 +52,10 @@ def test_terminal_transport_retry_postgres(tmp_path, monkeypatch):
             install_runtime_for_test(None)
 
 
-@pytest.mark.parametrize('terminal,required', [(True, True), (False, False), (None, False), ('true', False), (1, False)])
-def test_only_a_typed_terminal_flag_selects_a_command_receipt(terminal, required):
-    from lib.storage_authority_sql.operations import resolve_operation_contract
-    receipt, _, _ = resolve_operation_contract('turn.event.record', 'command', {'terminal': terminal})
-    assert receipt is required
-
-
-@pytest.mark.parametrize('kind,field', [('query', 'terminal'), ('command', ''), ('command', True)])
-def test_invalid_conditional_receipt_declarations_fail_closed(kind, field):
-    from lib.storage_authority_sql.operations import OperationSpec
-    with pytest.raises(ValueError, match='Conditional receipts'):
-        OperationSpec(kind, False, lambda *_: None, receipt_when_true=field)
+def test_only_a_typed_terminal_flag_selects_a_command_receipt():
+    from tests.support.rust_sql_authority import resolve_operation_contract
+    spec = resolve_operation_contract('turn.event.record')
+    assert spec is not None
+    assert spec.kind == 'command'
+    assert spec.receipt_required is False
+    assert spec.receipt_when_true == 'terminal'

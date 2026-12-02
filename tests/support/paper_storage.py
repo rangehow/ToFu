@@ -1,53 +1,49 @@
-"""Isolated real SQLite operations with atomic bootstrap for paper tests.
-
-The production SQLite adapter initializes schemas in one startup transaction.
-This fixture preserves that boundary and closes failed constructor resources.
-"""
+"""Isolated real Rust SQLite authority for paper tests."""
 from __future__ import annotations
 
 import contextlib
+from pathlib import Path
+import shutil
 import sqlite3
 import threading
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.operation_registry import build_registry
-from lib.storage_authority_sql.schema import initialize_schema
+from tests.support.rust_sql_authority import rust_sql_authority
 
 
 class TransactionClient:
-    def __init__(self, path):
-        self.connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        try:
-            self.connection.row_factory = sqlite3.Row
-            self.session = SQLiteSession(self.connection)
-            self.connection.execute('BEGIN IMMEDIATE')
-            with self.connection:
-                initialize_schema(self.session)
-                self.registry = build_registry()
-        except BaseException:
-            self.connection.close()
-            raise
+    def __init__(self, root_or_path):
+        target = Path(root_or_path)
+        self._root = target.parent / (target.stem + '-authority')
+        if target.is_file():
+            data_dir = self._root / 'data'
+            data_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, data_dir / 'tofu.db')
+        self._ctx = rust_sql_authority(self._root)
+        self._supervisor = self._ctx.__enter__()
+        self.connection = sqlite3.connect(
+            self._root / 'data' / 'tofu.db', isolation_level=None, check_same_thread=False,
+        )
+        self.connection.row_factory = sqlite3.Row
         self.fail_commit = None
         self.guard = threading.RLock()
 
+    def close(self):
+        try:
+            self.connection.close()
+        finally:
+            self._ctx.__exit__(None, None, None)
+
     def command(self, operation, payload, command_id):
         with self.guard:
-            self.connection.execute('BEGIN IMMEDIATE')
-            try:
-                result = self.registry[operation].handler(self.session, payload)
-                if self.fail_commit == operation:
-                    self.fail_commit = None
-                    raise StorageError('database_unavailable', 'Injected failure before commit')
-                self.connection.commit()
-                return result
-            except BaseException:
-                self.connection.rollback()
-                raise
+            if self.fail_commit == operation:
+                self.fail_commit = None
+                raise StorageError('database_unavailable', 'Injected failure before commit')
+            return self._supervisor.client.command(operation, payload, command_id)
 
     def query(self, operation, payload):
         with self.guard:
-            return self.registry[operation].handler(self.session, payload)
+            return self._supervisor.client.query(operation, payload)
 
 
 @contextlib.contextmanager
@@ -59,4 +55,4 @@ def isolated_paper_storage(tmp_path, monkeypatch):
     try:
         yield client
     finally:
-        client.connection.close()
+        client.close()

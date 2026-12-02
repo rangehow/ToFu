@@ -48,8 +48,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from lib.storage_authority_sql import offline_maintenance as _PG_TOOLING
-from lib.storage_authority_sql import offline_maintenance as _SQLITE_TOOLING
+from lib.storage.tofudb_migration import offline_maintenance as _PG_TOOLING
+from lib.storage.tofudb_migration import offline_maintenance as _SQLITE_TOOLING
+from lib.storage.tofudb_migration.sql_schema import init_sqlite_schema
 
 
 _MODULUS = 1 << 256
@@ -417,60 +418,10 @@ def _initialize_target(target: Path) -> None:
         raise FileExistsError(
             f'target already exists: {target}; choose a new path (never overwrite)')
     target.parent.mkdir(parents=True, exist_ok=True)
-    child_env = os.environ.copy()
-    for name in tuple(child_env):
-        if name.startswith(('TOFU_PG_', 'TOFU_DB_', 'CHATUI_DB_')):
-            child_env.pop(name, None)
-    for name in (
-        'TOFU_REQUIRE_PG', 'TOFU_STORAGE_MODE', 'CHATUI_STORAGE_MODE',
-        'TOFU_DISTRIBUTED_PREVIEW_MODE',
-        'TOFU_POSTGRES_DSN_FILE', 'TOFU_REDIS_URL_FILE', 'TOFU_REPLICA_ID',
-    ):
-        child_env.pop(name, None)
-    child_env['TOFU_DEPLOYMENT_MODE'] = 'personal'
-    child_env['TOFU_PROCESS_ROLE'] = 'all'
-    # Optional schema plugins can transitively import numerical/ONNX stacks.
-    # Their default is one native worker per visible CPU (100+ threads here),
-    # even though schema initialization performs no inference or matrix work.
-    # Keep the one-shot installer lightweight without changing server defaults.
-    for name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-                 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
-                 'ORT_NUM_THREADS', 'TOFU_ONNX_THREADS'):
-        child_env[name] = '1'
-    old_pythonpath = child_env.get('PYTHONPATH', '')
-    child_env['PYTHONPATH'] = str(_PROJECT_ROOT) + (
-        os.pathsep + old_pythonpath if old_pythonpath else '')
-    child_code = """
-import sqlite3
-import sys
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.schema import initialize_schema, validate_schema_version
-
-target = sys.argv[1]
-connection = sqlite3.connect(target, isolation_level=None)
-connection.row_factory = sqlite3.Row
-try:
-    connection.execute('PRAGMA foreign_keys=ON')
-    connection.execute('BEGIN IMMEDIATE')
-    initialize_schema(SQLiteSession(connection))
-    connection.commit()
-    validate_schema_version(SQLiteSession(connection))
-except BaseException:
-    connection.rollback()
-    raise
-finally:
-    connection.close()
-"""
     try:
-        result = subprocess.run(
-            [sys.executable, '-c', child_code, str(target)], cwd=str(_PROJECT_ROOT),
-            env=child_env, capture_output=True, text=True, timeout=600)
+        init_sqlite_schema(target, timeout=600.0)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError('SQLite schema bootstrap timed out after 600s') from exc
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or '').strip()[-4000:]
-        raise RuntimeError(
-            f'SQLite schema bootstrap failed rc={result.returncode}: {detail}')
     if not target.is_file():
         raise RuntimeError('SQLite schema bootstrap returned without target file')
     check = _SQLITE_TOOLING.open_sqlite_candidate_connection(

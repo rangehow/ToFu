@@ -20,7 +20,9 @@ CONTRACT = yaml.safe_load(
 
 
 def test_lifecycle_operations_are_registered_with_the_declared_durability():
-    from lib.storage_authority_sql.operation_domains.conversations import OPERATIONS
+    from tests.support.rust_sql_authority import operations_for_domain
+
+    OPERATIONS = operations_for_domain("conversations")
 
     declared = {
         row["storage"]
@@ -37,14 +39,16 @@ def test_lifecycle_operations_are_registered_with_the_declared_durability():
 def test_schema_and_maintenance_match_the_contract():
     import sqlite3
 
-    from lib.storage_authority_sql import schema
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
     from lib.tasks_pkg import event_log
+    from tests.support.rust_sql_authority import (
+        SCHEMA_VERSION,
+        apply_schema_contract_sqlite,
+    )
 
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
     try:
-        schema.initialize_schema(SQLiteSession(connection))
+        apply_schema_contract_sqlite(connection)
         version = connection.execute(
             "SELECT meta_value FROM storage_meta WHERE meta_key='schema_version'"
         ).fetchone()[0]
@@ -57,7 +61,7 @@ def test_schema_and_maintenance_match_the_contract():
     finally:
         connection.close()
 
-    assert int(version) == schema.SCHEMA_VERSION
+    assert int(version) == SCHEMA_VERSION
     assert {
         "storage_conversation_trash",
         "storage_conversation_trash_turns",

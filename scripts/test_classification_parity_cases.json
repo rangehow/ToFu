@@ -453,7 +453,7 @@
     },
     {
       "area": "Storage",
-      "behaviour": "Replay-safe calls wait out transient errors with no total window while the authority is alive; `request_not_dispatched` must be literal `true`",
+      "behaviour": "Replay-safe calls wait out transient errors while the authority is alive, bounded by the live-authority retry budget (600 s, checked before another replay); `request_not_dispatched` must be literal `true`",
       "tests": [
         {"path": "tests/storage/test_storage_v2_managed_recovery.py", "functions": ["test_live_authority_is_waited_out_past_every_old_window"]},
         {"path": "tests/storage/test_storage_client_retry.py", "functions": ["test_command_retries_only_when_server_proves_request_not_dispatched"]},

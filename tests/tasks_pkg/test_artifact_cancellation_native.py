@@ -12,9 +12,6 @@ from lib.agent_core.native_process import ToolRequest
 from lib.identity import PrincipalContext
 from lib.tasks_pkg.handlers import tool_result_artifacts as handler
 from lib.tasks_pkg.native_gateway import NativeGateway
-from lib.storage_authority_sql.operations_pkg._artifacts import (
-    _tool_result_artifact_read, _tool_result_artifact_search,
-)
 from tests.tasks_pkg.test_tool_outcome_finality import observations as observations, task_for
 from tests.tools.test_artifact_decoded_results import artifact_store as artifact_store, save
 
@@ -41,11 +38,11 @@ def test_native_parent_stop_reaches_query_fit_before_another_source_read(
     principal = PrincipalContext.user(subject_id='artifact-native-stop', owner_user_id=17)
     entered, release, exited = Event(), Event(), Event()
     queries = []
-    source_query = _tool_result_artifact_read if is_read else _tool_result_artifact_search
+    source_query = artifact_store.read if is_read else artifact_store.search
 
     def query(**values):
         queries.append(values)
-        page = source_query(artifact_store, {**values, 'now_ms': 2})
+        page = source_query({**values, 'now_ms': 2})
         entered.set()
         try:
             assert release.wait(5), 'test did not release its owned query'

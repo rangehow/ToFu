@@ -1006,3 +1006,152 @@ pub fn integration_status(data_dir: &Path, user_id: i64, project_root: &str) -> 
     let session = Session::new(&connection, "", None, false);
     map_op(crate::ops::integration::status_documents(&session, user_id, project_root), false)
 }
+
+/// Initialize a fresh SQLite authority database file with the canonical schema
+/// from `contracts/sql_authority_schema_v1.json`.
+pub fn init_sqlite(db_path: &Path) -> Result<Value, StorageError> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(io_err)?;
+        }
+    }
+    let connection =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)
+            .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+    connection
+        .execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+        .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+    let outcome = (|| -> Result<i64, StorageError> {
+        let session = Session::new(&connection, "", None, false);
+        map_op(crate::schema::initialize_schema(&session), false)?;
+        connection.execute_batch("COMMIT;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+        crate::schema::validate_schema_version(&session)
+    })();
+    match outcome {
+        Ok(version) => Ok(json!({
+            "ok": true,
+            "path": db_path.to_string_lossy(),
+            "schema_version": version,
+        })),
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK;");
+            Err(error)
+        }
+    }
+}
+
+fn settlement_counts(connection: &Connection) -> Result<Value, StorageError> {
+    let count = |sql: &str| -> Result<i64, StorageError> {
+        connection
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .map_err(|error| map_failure(Failure::Sqlite(error), false))
+    };
+    Ok(json!({
+        "runningAttempts": count(
+            "SELECT COUNT(*) FROM storage_generation_attempts WHERE status IN ('pending','running')"
+        )?,
+        "runningConversationAttempts": count(
+            "SELECT COUNT(*) FROM storage_generation_attempts \
+             WHERE status IN ('pending','running') \
+             AND COALESCE(task_id,'') LIKE 'conversation-attempt:%'"
+        )?,
+        "runningTurns": count(
+            "SELECT COUNT(*) FROM storage_conversation_turns WHERE status IN ('pending','running')"
+        )?,
+        "projectionCheckpoints": count(
+            "SELECT COUNT(*) FROM storage_turn_projection_checkpoints"
+        )?,
+    }))
+}
+
+/// Settle in-flight Turns in a stopped SQLite authority before offline Tofu-DB
+/// import (`lib/storage/tofudb_migration/source_settlement.py`).
+pub fn settle_source(db_path: &Path, execute: bool, max_rows: i64) -> Result<Value, StorageError> {
+    if !db_path.is_absolute() {
+        return Err(StorageError::new("database_invalid_payload", "--db requires an absolute path"));
+    }
+    if max_rows < 1 {
+        return Err(StorageError::new("database_invalid_payload", "--max-rows must be a positive integer"));
+    }
+    if !db_path.is_file() {
+        return Err(StorageError::new("database_not_found", format!("no SQLite authority at {}", db_path.display())));
+    }
+    if let Some(parent) = db_path.parent() {
+        let server_lock = parent.join(".server.lock");
+        if server_lock.is_file() {
+            return Err(StorageError::new(
+                "database_forbidden",
+                format!("{} exists; stop the server before settling a source", server_lock.display()),
+            ));
+        }
+    }
+    let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+    connection.busy_timeout(Duration::from_secs(2)).map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE;") {
+        return Err(StorageError::new(
+            "database_unavailable",
+            format!("another writer owns {}: {error}", db_path.display()),
+        ));
+    }
+    let mut in_tx = true;
+    let outcome = (|| -> Result<Value, StorageError> {
+        let before = settlement_counts(&connection)?;
+        if !execute {
+            connection.execute_batch("ROLLBACK;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+            in_tx = false;
+            return Ok(json!({
+                "ok": true,
+                "executed": false,
+                "before": before,
+                "after": before,
+                "settled": 0,
+            }));
+        }
+        let mut settled: i64 = 0;
+        let mut previous_remaining: Option<i64> = None;
+        loop {
+            let mut payload = crate::payload::Payload::new();
+            payload.insert("include_conversation_attempts".into(), Value::Bool(true));
+            payload.insert("max_rows".into(), Value::Number(max_rows.into()));
+            payload.insert("max_bytes".into(), Value::Number((8 * 1024 * 1024_i64).into()));
+            let result = {
+                let session = Session::new(&connection, "", None, false);
+                map_op(crate::ops::turns::recover::turn_recover(&session, &payload), false)?
+            };
+            let recovered = result.get("recovered").and_then(Value::as_i64).unwrap_or(0);
+            let remaining = result.get("remaining").and_then(Value::as_i64).unwrap_or(0);
+            connection.execute_batch("COMMIT;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+            in_tx = false;
+            settled += recovered;
+            if remaining <= 0 {
+                break;
+            }
+            if recovered <= 0 || previous_remaining.is_some_and(|prev| remaining >= prev) {
+                return Err(StorageError::new(
+                    "database_unavailable",
+                    format!("no durable progress; {remaining} attempt(s) remain"),
+                ));
+            }
+            previous_remaining = Some(remaining);
+            connection.execute_batch("BEGIN IMMEDIATE;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+            in_tx = true;
+        }
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
+        let after = settlement_counts(&connection)?;
+        let ok = after["runningAttempts"].as_i64() == Some(0) && after["projectionCheckpoints"].as_i64() == Some(0);
+        Ok(json!({
+            "ok": ok,
+            "executed": true,
+            "before": before,
+            "after": after,
+            "settled": settled,
+        }))
+    })();
+    if outcome.is_err() && in_tx {
+        let _ = connection.execute_batch("ROLLBACK;");
+    }
+    outcome
+}

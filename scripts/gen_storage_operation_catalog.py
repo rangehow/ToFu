@@ -3,11 +3,9 @@
 
 Authority: ``contracts/storage_operations_v1.json`` is the self-contained
 authored JSON contract (Rust rewrite Phase 0, docs/RUST_REWRITE_EVIDENCE.md).
-Normal check mode validates ``contracts/storage_operations_v1.json`` directly
-without importing ``lib.storage_authority_sql`` (checking ``operationCount``,
-``operationsSha256``, operation schema, sorting/uniqueness, and the shared
-task-event read-guard contract). Pass ``--check-python-sidecar`` explicitly to
-cross-check the legacy Python PostgreSQL sidecar operation registry as well.
+Validates ``contracts/storage_operations_v1.json`` directly (checking
+``operationCount``, ``operationsSha256``, operation schema, sorting/uniqueness,
+and the shared task-event read-guard contract).
 
 The clients derived from the catalog
 
@@ -134,53 +132,6 @@ def _document() -> dict[str, Any]:
     }
 
 
-def _python_sidecar_document() -> dict[str, Any]:
-    """Optional cross-check against the legacy Python PostgreSQL sidecar registry."""
-    from importlib import import_module
-
-    from lib.storage_authority_sql.operation_domains import REGISTRY_VERSION
-    from lib.storage_authority_sql.operation_registry import _DOMAIN_MODULES
-    from lib.storage_authority_sql.schema import SCHEMA_VERSION
-    from lib.task_replay.task_event_contract import (
-        EVENT_READ_GUARD_CONTRACT, EVENT_READ_GUARD_SCOPED_CONTRACT,
-        EVENT_READ_GUARD_MAX_TYPES,
-    )
-
-    operations: list[dict[str, Any]] = []
-    for domain in _DOMAIN_MODULES:
-        module = import_module(
-            f"lib.storage_authority_sql.operation_domains.{domain}"
-        )
-        for name, spec in module.OPERATIONS.items():
-            operations.append({
-                "name": name,
-                "domain": domain,
-                "kind": spec.kind,
-                "receiptRequired": bool(spec.receipt_required),
-                **({"receiptWhenTrue": spec.receipt_when_true}
-                   if spec.receipt_when_true is not None else {}),
-                "transactionTimeoutSeconds": spec.transaction_timeout_s,
-                "ownerScope": "handler-enforced",
-            })
-    operations.sort(key=lambda item: item["name"])
-    canonical_operations = json.dumps(
-        operations, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
-    return {
-        "format": "tofu.storage-operation-catalog.v1",
-        "generatedBy": "scripts/gen_storage_operation_catalog.py",
-        "sourceProtocol": "storage.v1",
-        "sourceSchemaVersion": SCHEMA_VERSION,
-        "sourceRegistryVersion": REGISTRY_VERSION,
-        "operationCount": len(operations),
-        "operationsSha256": hashlib.sha256(canonical_operations).hexdigest(),
-        "operations": operations,
-        "eventReadGuardContract": EVENT_READ_GUARD_CONTRACT,
-        "eventReadGuardScopedContract": EVENT_READ_GUARD_SCOPED_CONTRACT,
-        "eventReadGuardMaxTypes": EVENT_READ_GUARD_MAX_TYPES,
-    }
-
-
 def _catalog_problems(catalog: dict, registry: dict) -> list[str]:
     problems: list[str] = []
     canonical = json.dumps(
@@ -212,12 +163,7 @@ def _catalog_problems(catalog: dict, registry: dict) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument(
-        "--check-python-sidecar",
-        action="store_true",
-        help="Also cross-check against legacy lib/storage_authority_sql/operation_domains",
-    )
-    args = parser.parse_args(argv)
+    parser.parse_args(argv)
     document = json.loads(CATALOG.read_text(encoding="utf-8"))
     try:
         expected = _document()
@@ -225,8 +171,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"contracts/storage_operations_v1.json is invalid: {exc}")
         return 1
     problems = _catalog_problems(document, expected)
-    if args.check_python_sidecar:
-        problems.extend(_catalog_problems(document, _python_sidecar_document()))
     if problems:
         print("contracts/storage_operations_v1.json validation failed:")
         for problem in problems:

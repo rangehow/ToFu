@@ -2489,7 +2489,7 @@ def _reset_postgres_database(dsn: str) -> None:
                 sql.Identifier(dbname)))
         connection.execute(
             sql.SQL('CREATE DATABASE {}').format(sql.Identifier(dbname)))
-    from lib.storage_authority_sql.migrate import migrate_external_postgres
+    from lib.storage.tofudb_migration.sql_schema import migrate_external_postgres
     migrate_external_postgres(dsn)
 
 

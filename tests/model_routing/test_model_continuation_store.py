@@ -195,7 +195,7 @@ def test_automatic_handoff_survives_durable_restart_and_later_stop(
 
 
 def test_catalog_live_cas_has_no_receipt_payload_history():
-    from lib.storage_authority_sql.operation_registry import build_registry
-    registry = build_registry()
+    from tests.support.rust_sql_authority import operation_catalog
+    registry = operation_catalog()
     for name in ('get', 'put', 'delete'):
         assert not registry[f'model_continuation.{name}'].receipt_required

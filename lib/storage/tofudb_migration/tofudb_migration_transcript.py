@@ -12,11 +12,11 @@ import math
 import re
 from typing import Any
 
-from lib.storage_authority_sql.archived_message_codec import (
+from lib.storage.generated_tofudb_migration import MAX_FROZEN_TRANSCRIPT_SOURCE_BYTES
+from lib.storage.tofudb_migration.codecs import (
+    ProjectionCodecError,
     decode_archived_message_sequence_from_storage,
 )
-from lib.storage.generated_tofudb_migration import MAX_FROZEN_TRANSCRIPT_SOURCE_BYTES
-from lib.storage_authority_sql.projection_codec import ProjectionCodecError
 from lib.storage.tofudb_migration.tofudb_migration_source import MigrationSourceError, SQLiteMigrationSource
 
 

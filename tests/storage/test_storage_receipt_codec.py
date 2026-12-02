@@ -9,7 +9,7 @@ import orjson
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.receipt_codec import (
+from lib.storage.tofudb_migration.codecs import (
     COMMAND_RECEIPT_LOOKUP_SQL,
     COMPRESSED_RECEIPT_MAGIC,
     command_receipt_identity_v2,

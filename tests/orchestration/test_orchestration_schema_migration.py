@@ -6,8 +6,7 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.schema import SCHEMA_VERSION, initialize_schema
+from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
 
 pytestmark = pytest.mark.unit
@@ -16,7 +15,8 @@ pytestmark = pytest.mark.unit
 def test_schema_27_migrates_runs_and_events_without_importing_ownerless_files(
     tmp_path,
 ):
-    connection = sqlite3.connect(tmp_path / 'schema-v27.db')
+    db_path = tmp_path / 'schema-v27.db'
+    connection = sqlite3.connect(db_path)
     connection.row_factory = sqlite3.Row
     connection.execute(
         'CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT)')
@@ -79,7 +79,13 @@ def test_schema_27_migrates_runs_and_events_without_importing_ownerless_files(
         ('legacy-archive', 'missing-conversation', 17, '[]', 20),
     )
 
-    initialize_schema(SQLiteSession(connection))
+    connection.commit()
+    connection.close()
+
+    init_sqlite_db(db_path)
+
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
 
     version = connection.execute(
         "SELECT meta_value FROM storage_meta WHERE meta_key='schema_version'"

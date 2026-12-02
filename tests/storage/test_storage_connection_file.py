@@ -71,11 +71,14 @@ def test_connection_file_rejects_broad_mode_and_symlink(tmp_path):
 
 
 def test_supervisor_attaches_without_owning_external_sidecar_process(tmp_path):
+    from tests.support.rust_sql_authority import rust_authority_binary
+
     connection_file = tmp_path / 'run' / 'storage.json'
     connection_file.parent.mkdir()
     project = tmp_path / 'project'
     (project / 'data').mkdir(parents=True)
     (project / 'logs').mkdir()
+    token = 'external-rust-sql-authority-token-0123456789'
     environment = os.environ.copy()
     environment.update({
         'TOFU_DEPLOYMENT_MODE': 'personal',
@@ -83,12 +86,12 @@ def test_supervisor_attaches_without_owning_external_sidecar_process(tmp_path):
         'TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE': '1',
         'TOFU_STORAGE_PROJECT_ROOT': str(project),
         'TOFU_STORAGE_TEST_BACKEND': 'sqlite',
-        'TOFU_STORAGE_CONNECTION_FILE': str(connection_file),
+        'TOFU_STORAGE_TOKEN': token,
     })
-    environment.pop('TOFU_STORAGE_TOKEN', None)
+    environment.pop('TOFU_STORAGE_CONNECTION_FILE', None)
     environment.pop('TOFU_STORAGE_PARENT_PID', None)
     process = subprocess.Popen(
-        [sys.executable, '-m', 'lib.storage_authority_sql'],
+        [str(rust_authority_binary()), '--root', str(project)],
         cwd=ROOT,
         env=environment,
         stdout=subprocess.PIPE,
@@ -101,6 +104,13 @@ def test_supervisor_attaches_without_owning_external_sidecar_process(tmp_path):
         assert process.stdout is not None
         ready = json.loads(process.stdout.readline())
         assert ready['type'] == 'storage.ready'
+        write_connection_file(
+            connection_file,
+            host='127.0.0.1',
+            port=int(ready['port']),
+            token=token,
+            backend='sqlite',
+        )
         supervisor = StorageSupervisor(
             backend='sqlite',
             connection_file=connection_file,

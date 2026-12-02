@@ -52,20 +52,8 @@ from lib.tasks_pkg.executor._summary import (  # noqa: E402,F401
     _prefetch_user_urls,
 )
 
-# ══════════════════════════════════════════════════════════
-#  Tool handlers — extracted to lib/tasks_pkg/handlers/
-#  Importing the handlers package triggers @tool_registry registration.
-#  This MUST come after tool_registry / _finalize_tool_round / _build_simple_meta
-#  are bound above, since the handler modules import them from this facade.
-# ══════════════════════════════════════════════════════════
 import lib.tasks_pkg.handlers  # noqa: F401, E402 — triggers all handler registrations
 
-# ── Sync handlers attached to ToolSpec plugins into the dispatch registry ──
-# Built-in handlers register above via @tool_registry decorators.  Third-party
-# tools loaded through the ``tofu.tools`` entry point can ship schema + gate +
-# handler from ONE external package by attaching ``handler=`` to their
-# ToolSpec; this call binds those handlers into tool_registry.  Late-loaded
-# plugins (registered after startup) self-sync via register_tool_spec.
 try:
     from lib.tools.registry import sync_spec_handlers as _sync_spec_handlers
     _n_synced = _sync_spec_handlers(tool_registry)
@@ -76,17 +64,11 @@ except Exception as _sync_err:
     logger.error('[Executor] ToolSpec handler sync failed: %s', _sync_err,
                  exc_info=True)
 
-# ── Workspace admission-wait evidence (._admission_wait) ───────────────
-# project_mod owns the wait but may not import this layer; it exposes an
-# explicit observer port that the task layer binds here, once per process.
 from lib.tasks_pkg.executor._admission_wait import (  # noqa: E402
     install_admission_wait_observer as _install_admission_wait_observer,
 )
 _install_admission_wait_observer()
 
-# ── Single-tool dispatch entry (._execute) ────────────────────────────
-# Imported LAST so the handler registrations + spec-sync above are complete
-# before this dispatch entry point becomes reachable.
 from lib.tasks_pkg.executor._execute import (  # noqa: E402,F401
     _execute_tool_one,
 )

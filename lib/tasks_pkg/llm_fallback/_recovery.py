@@ -34,15 +34,17 @@ def _learn_context_limit_from_overflow(task, model, error, tid):
             stated_max=stated_max,
         )
         if learned_info:
+            from lib.tasks_pkg.segments import _rust_bridge
             task_events.append_event(
                 task,
                 build_phase(
                     Phase.RETRYING,
-                    detail=(
-                        f'⚙️ Auto-detected smaller context window for {model}: '
-                        f'{learned_info["new_limit"]:,} tokens '
-                        f'(was {learned_info["old_limit"]:,})'
-                    ),
+                    detail=str(_rust_bridge.call(
+                        'manager.build_limit_learned_detail',
+                        {'kind': 'context_shrink', 'model': str(model or ''),
+                         'old_limit': int(learned_info['old_limit']),
+                         'new_limit': int(learned_info['new_limit'])},
+                        sanitize=True)),
                 ),
             )
     except Exception as learn_error:
@@ -96,9 +98,6 @@ def _prepare_reactive_retry_body(
         )
         return None
 
-    # Required acquisition is outside best-effort compaction recovery. Let its
-    # failure terminate this dispatch; returning None would allow a fallback
-    # model to rebuild the now-compacted messages without current requirements.
     from lib.tasks_pkg.context_composer.turn_requirements import (
         refresh_turn_requirements,
     )
@@ -107,9 +106,6 @@ def _prepare_reactive_retry_body(
     try:
         from lib.tasks_pkg.context_composer.checklist import restore_checklist_context
 
-        # Reactive recovery bypasses ordinary round preparation and can drop
-        # the checklist even during LLM-free head truncation. Restore before
-        # body accounting and selected-route token admission.
         restore_checklist_context(messages, task=task, model=model)
         retry_body = _rebuild_same_request(
             task, body, model, messages, tool_list, preset, thinking_enabled,
@@ -152,9 +148,6 @@ def _rebuild_same_request(task, body, model, messages, tool_list, preset,
         temperature=body.get('temperature', 1.0),
         thinking_enabled=thinking_enabled,
         preset=preset,
-        # Recovery rebuilds the same request, not a new effort choice.
-        # Claude's canonical effort is already resolved; other families
-        # retain the raw user depth rather than re-mapping a wire rung.
         thinking_depth=(
             body.get('effort') or (task.get('config') or {}).get('thinkingDepth')
         ),
@@ -302,9 +295,6 @@ def _attempt_request_payload_recovery(
         )
         return None, retry_error, retry_body
 
-    # A refusal is a content decision, not an overflow: bill and retire the
-    # attempt, then let the ordinary fallback policy switch models instead of
-    # adopting the empty answer or compacting/resending the same model again.
     if _refusal.is_model_refusal(stream_result):
         _refusal._discard_refused_attempt(
             task,

@@ -30,15 +30,6 @@ from lib.agent_core.task_runtime_policy import (
 logger = get_logger(__name__)
 
 
-# ── Backing runtime ──────────────────────────────────────────────
-# kind='chat'. push_channel='chat' (matches the existing /api/push routes
-# and the frontend ``pushSubscribe('chat', taskId)`` consumer).
-# Terminal state survives through owner-scoped task-results + event cold
-# replay, so the hot Python dictionary needs only the launch-derived late
-# poller window. Active tasks are never TTL-evicted by TaskRuntime.
-# TODO(enterprise, R1): live task/event registry is single-process memory —
-# relay per-task frames on the push bus so any replica can serve
-# SSE/poll/abort. docs/ENTERPRISE_EVOLUTION.md
 CHAT_TASK_TERMINAL_TTL_SECONDS = resolve_chat_task_terminal_ttl_seconds()
 chat_task_runtime = TaskRuntime(
     'chat', ttl=CHAT_TASK_TERMINAL_TTL_SECONDS,
@@ -46,51 +37,16 @@ chat_task_runtime = TaskRuntime(
     error_source='lib.tasks_pkg.manager',
 )
 
-# ── Conversation → latest task_id mapping for freshness guard ──
-# When a new task starts for a conv, the old task becomes stale and its
-# stale task events should be rejected by the bound attempt fence.
 _conv_latest_task = {}   # conv_id → task_id
 _conv_latest_task_lock = threading.Lock()
 
-# ── Abort tombstones ( ③-3) ──
-# An abort that arrives while the target task is MISSING from ``tasks`` (the
-# 2026-08-01 evaporation: live carrier/worker unreachable by every abort
-# endpoint — 404 / aborted:0 while the thread kept cycling) is recorded here
-# instead of being dropped. The running task's abort_check
-# (``make_task_abort_check``) consults this set every retry cycle, so the
-# abort signal reaches the worker even when the registry lost it. Ids are
-# uuids — no reuse — and tombstones are only minted on registry-miss aborts,
-# so the set stays tiny; a hard cap guards the pathological case.
 _abort_tombstones = set()   # task_id
 _abort_tombstones_lock = threading.Lock()
 _ABORT_TOMBSTONES_CAP = 1024
 
-# ── Cross-replica supersede index (Epic C §4.3) ──
-# The freshness guard's "newest task for this conv" must be authoritative
-# ACROSS replicas so a stale task on replica A recognises that replica B
-# started a newer task for the same conv. We MIRROR conv->latest_task_id into
-# the shared runtime_state_store: under inproc the local dict stays the fast
-# authoritative path (byte-identical to before); under redis the store is the
-# fleet source of truth. The actual cross-replica ABORT of the superseded task
-# routes to its owning replica via taskId affinity (LB concern) — this index
-# only decides WHO is newest.
 _LATEST_KIND = 'latest'
 _LATEST_TTL = 3600.0  # a conv's latest-task marker; refreshed on each new task
 
-# ── Partial-checkpoint coalescing (§10.1 hyperparameter) ──
-# Minimum content+thinking growth (chars) since the last conversations.messages
-# write before a mid-stream partial checkpoint bothers rewriting that whole
-# O(conv-size) JSON blob again. Small deltas are COALESCED (skipped), not
-# dropped: the delta is measured against the DB row, so a skip leaves the row
-# stale and the NEXT delta's measured growth includes the skipped chars — it is
-# inherently cumulative and always flushes once growth crosses the threshold.
-# The per-task task_results checkpoint (the cheap blob) is written EVERY
-# checkpoint regardless, and the terminal turn event always
-# writes the full final content — so the messages row is a derived mirror that
-# may lag by < this many chars mid-stream and always converges at completion.
-# The reconnect / poll-fallback reload path reads task_results + the task_events
-# log (never this row) so it is unaffected. 0 disables coalescing (write on
-# every delta — the legacy behaviour). Override with CHECKPOINT_MIN_DELTA_CHARS.
 try:
     CHECKPOINT_MIN_DELTA_CHARS = int(os.environ.get('CHECKPOINT_MIN_DELTA_CHARS', '160'))
     if CHECKPOINT_MIN_DELTA_CHARS < 0:
@@ -99,12 +55,6 @@ except (ValueError, TypeError) as _e:
     logger.debug('[Checkpoint] CHECKPOINT_MIN_DELTA_CHARS parse failed, using default: %s', _e)
     CHECKPOINT_MIN_DELTA_CHARS = 160
 
-# Above this stored transcript size, a mid-stream checkpoint persists only the
-# task-result/event-log recovery record; an authoritative Turn owns structural
-# segments for conversation attempts. Rewriting a multi-megabyte
-# conversations.messages JSON value every five seconds creates large Python
-# objects plus PostgreSQL TOAST/WAL churn; terminal sync still writes the full
-# settled conversation once. 0 restores the legacy unlimited behaviour.
 try:
     CHECKPOINT_CONV_BLOB_MAX_BYTES = int(
         os.environ.get('CHECKPOINT_CONV_BLOB_MAX_BYTES', str(2 * 1024 * 1024)))

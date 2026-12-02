@@ -15,6 +15,7 @@ from lib.tasks_pkg.executor import (
     tool_registry,
 )
 from lib.tasks_pkg.manager import append_event
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -25,19 +26,8 @@ except Exception as _e:  # pragma: no cover - defensive: never break run_command
     logger.warning('[code_exec] live QR scanning unavailable: %s', _e)
 
 
-# ── Streaming output coalescing ─────────────────────────────
-# The subprocess can emit chunks faster than the SSE channel can deliver them
-# (especially over VSCode port-forward / nginx — see the SSE proxy buffering
-# memory).  Coalesce chunks into ≤ COALESCE_BYTES OR flush every COALESCE_MS,
-# whichever first.  Tunable knobs (per CLAUDE.md §10.1, hyperparameters need
-# user approval — defaults agreed in chat).
 _COALESCE_MS = 200            # max wall-clock between flushes
 _COALESCE_BYTES = 4096        # flush as soon as buffered output exceeds this
-# Keep very short commands on the terminal-result path only. Persisting a
-# running-round checkpoint is essential for long commands, but doing it before
-# every ``pwd``/``git status``/``echo`` makes storage latency part of command
-# latency. Commands that outlive this grace period retain the existing live
-# output + reconnect durability contract.
 RUN_COMMAND_LIVE_GRACE_MS = 350
 RUN_COMMAND_RECOVERY_OUTPUT_MAX_CHARS = max(1, int(MAX_COMMAND_OUTPUT))
 
@@ -49,14 +39,20 @@ def _command_progress_timing(task, round_entry):
     start = round_entry.get('execStartTs')
     if not isinstance(clock, ExecutionClock) or not isinstance(start, (int, float)):
         return {}
-    now = clock.now_ms()
-    if start < clock.origin_at_ms or start > now:
-        return {}
-    timing = {'execTimingAtMs': now, 'execElapsedMs': now - start}
-    deadline = round_entry.get('deadlineTs')
-    if isinstance(deadline, (int, float)) and deadline >= start:
-        timing['deadlineRemainingMs'] = max(0, deadline - now)
-    round_entry.update(timing)
+    timing = dict(
+        _rust_bridge.call(
+            'handlers.compute_command_progress_timing',
+            {
+                'start': start,
+                'origin': clock.origin_at_ms,
+                'now': clock.now_ms(),
+                'deadline': round_entry.get('deadlineTs'),
+            },
+            sanitize=True,
+        )
+    )
+    if timing:
+        round_entry.update(timing)
     return timing
 
 
@@ -205,9 +201,6 @@ class _RunCommandSpawnLifecycle:
             self._timer = None
             if timer is not None:
                 timer.cancel()
-            # A promoted command must finish its running checkpoint before the
-            # terminal round can be emitted; otherwise an older running
-            # snapshot could race and overwrite the terminal state.
             while self._publishing:
                 self._condition.wait()
             return self._ready
@@ -294,9 +287,6 @@ def _defer_run_command_progress(callback, lifecycle):
                     state['bytes'] = 0
             if active:
                 return finalize_output(complete=complete)
-            # Close without a terminal progress frame. The writer has not
-            # received data on this path, but finalizing it preserves the
-            # artifact API expected by the shared handler.
             if callable(close):
                 close()
             return callback.output_writer.finalize(complete=complete)
@@ -334,20 +324,18 @@ def _remember_bounded_partial_output(state, text):
 
 def _render_bounded_partial_output(state):
     """Render exact output below the cap, otherwise a bounded prefix/tail."""
-    total = state['partial_total_chars']
-    prefix = state['partial_prefix']
-    suffix = state['partial_suffix']
-    limit = RUN_COMMAND_RECOVERY_OUTPUT_MAX_CHARS
-    if total <= limit:
-        return prefix + suffix
-    marker = f'\n\n… [live output truncated: {total:,} chars total] …\n\n'
-    if len(marker) >= limit:
-        return marker[:limit]
-    available = limit - len(marker)
-    prefix_size = min(len(prefix), available * 3 // 4)
-    suffix_size = available - prefix_size
-    tail = suffix[-suffix_size:] if suffix_size else ''
-    return prefix[:prefix_size] + marker + tail
+    return str(
+        _rust_bridge.call(
+            'handlers.render_bounded_partial_output',
+            {
+                'total': int(state['partial_total_chars']),
+                'prefix': state['partial_prefix'],
+                'suffix': state['partial_suffix'],
+                'limit': int(RUN_COMMAND_RECOVERY_OUTPUT_MAX_CHARS),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _make_run_command_progress_cb(
@@ -411,9 +399,6 @@ def _make_run_command_progress_cb(
         'last_flush': time.monotonic(),
         'lock': threading.Lock(),
         'timer': None,
-        # A command can print without bound even though its settled result is
-        # capped by MAX_COMMAND_OUTPUT. Keep the reconnect projection at the
-        # same hard budget instead of repeatedly copying the entire raw log.
         'partial_prefix': '',
         'partial_suffix': '',
         'partial_total_chars': 0,
@@ -422,31 +407,20 @@ def _make_run_command_progress_cb(
         'partial_suffix_limit': max(
             1, RUN_COMMAND_RECOVERY_OUTPUT_MAX_CHARS
             - RUN_COMMAND_RECOVERY_OUTPUT_MAX_CHARS * 3 // 4),
-        # Live QR recovery. A scan-to-login QR is printed while the command
-        #   is STILL RUNNING and blocking for the scan, so recovering it only
-        #   at finalize delivers the image after the authorization window has
-        #   closed. The scanner is stateful (dedup + growth throttle) because
-        #   this callback fires every ~200ms for the whole wait.
         'qr': _LiveQrScanner() if _LiveQrScanner is not None else None,
     }
 
     def _flush_locked():
         if not state['buf']:
             return
-        # Merge consecutive same-stream chunks for compactness
-        merged = []
-        cur_stream = None
-        cur_parts = []
-        for s, t in state['buf']:
-            if s == cur_stream:
-                cur_parts.append(t)
-            else:
-                if cur_stream is not None:
-                    merged.append((cur_stream, ''.join(cur_parts)))
-                cur_stream = s
-                cur_parts = [t]
-        if cur_stream is not None:
-            merged.append((cur_stream, ''.join(cur_parts)))
+        merged = [
+            (item[0], item[1])
+            for item in _rust_bridge.call(
+                'handlers.merge_progress_chunks',
+                {'chunks': [[s, t] for s, t in state['buf']]},
+                sanitize=True,
+            )
+        ]
 
         state['buf'] = []
         state['bytes'] = 0
@@ -480,13 +454,6 @@ def _make_run_command_progress_cb(
                 'toolName': round_entry.get('toolName') or 'run_command',
             })
 
-        # Live QR recovery — the scan-to-login seam.
-        #   Runs AFTER the buffer is updated so the scanner sees the complete
-        #   art block, and emits its own event rather than riding a chunk
-        #   frame: the code becomes visible the moment it is drawable, which
-        #   is the entire point (the command is still blocking for the scan).
-        #   Descriptors are also stamped onto round_entry so a reconnect /
-        #   state-snapshot replay restores them without a re-scan.
         scanner = state.get('qr')
         if scanner is not None:
             try:
@@ -660,43 +627,36 @@ def _project_output_artifact(tool_content, artifact):
         CapturedToolResult, ResultPart, TrustedResultText,
     )
 
-    prefix_match = re.match(r'^(\$ .*?\n)', tool_content)
-    prefix = prefix_match.group(1) if prefix_match else ''
-    terminal_match = re.search(
-        r'(\n\[Command (?:timed out|aborted by user|interrupted by [^\]]+)\])?'
-        r'(\n\[exit code: -?\d+\])\s*$',
-        tool_content,
+    spec = _rust_bridge.call(
+        'handlers.project_output_artifact_spec',
+        {
+            'tool_content': tool_content,
+            'artifact_text': artifact.text,
+            'artifact_ref': artifact.artifact_ref,
+            'size_bytes': int(artifact.size_bytes),
+            'complete': bool(artifact.complete),
+            'degraded': bool(artifact.degraded),
+            'degraded_reason': artifact.degraded_reason,
+        },
+        sanitize=True,
     )
-    terminal = terminal_match.group(0).rstrip() if terminal_match else ''
-    preview = artifact.text
-
-    if artifact.artifact_ref:
-        state = 'complete' if artifact.complete else 'cancellation-partial'
-        notice = (
-            f'\n[Output overflow: {artifact.size_bytes:,} bytes; {state}; '
-            f'artifact_ref={artifact.artifact_ref}]')
-    else:
-        reason = artifact.degraded_reason or 'storage'
-        notice = (
-            f'\n[Output overflow was not retained ({reason}); '
-            f'{artifact.size_bytes:,} bytes observed]')
-    suffix = notice + (f'\n{terminal}' if terminal else '')
-    # Capture the runtime-owned spool relation, never parse a printed ref out
-    # of command output. The bounded preview remains presentation only.
-    parts = [ResultPart('text', prefix)]
+    parts = [ResultPart('text', spec['prefix'])]
     if artifact.artifact_ref and not artifact.degraded:
         parts.append(ResultPart('artifact', reference=artifact.artifact_ref))
     else:
-        parts.append(ResultPart('text', preview))
-    parts.append(ResultPart('text', terminal))
+        parts.append(ResultPart('text', artifact.text))
+    parts.append(ResultPart('text', spec['terminal']))
     result = CapturedToolResult(
         tuple(parts),
         execution_status='ok',
-        source_coverage='complete' if artifact.complete else 'partial',
-        retention_coverage='partial' if artifact.degraded else 'complete',
+        source_coverage=spec['sourceCoverage'],
+        retention_coverage=spec['retentionCoverage'],
     )
-    return TrustedResultText(prefix + preview + suffix, canonical=result,
-                             source_omitted=not artifact.degraded)
+    return TrustedResultText(
+        spec['visibleText'],
+        canonical=result,
+        source_omitted=bool(spec['sourceOmitted']),
+    )
 
 
 def _register_output_artifact_origin(task, round_entry, artifact, *,
@@ -800,9 +760,6 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
         )
         from lib.project_mod.run_command import command_execution_source
         from lib.project_mod.tool_admission import RecordedCommandSource, tool_admission_scope
-        # As in the project lane: the durable wrapper is bound to the prepared
-        # text and the spawn is recorded, so a restart reattaches a command that
-        # outlived its host instead of reporting it dead.
         background_command = command_execution_source(cmd)
         background_args = dict(fn_args)
 
@@ -851,9 +808,6 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
         }
         _finalize_tool_round(task, rn, round_entry, [meta])
         return tc_id, tool_content, False
-    # Background swarm/agent workers have no UI capable of answering a stdin
-    # request. Giving them the interactive callback changes run_command to its
-    # stdin-waiting implementation and can strand a worker indefinitely.
     cb = (None if task.get('_unattended')
           else _make_stdin_callback(task, rn, round_entry, cmd))
     from lib.tasks_pkg.tool_runtime import active_context_for_call
@@ -877,11 +831,6 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
     tool_content = ''
     command_failed = True
     try:
-        # task= (): without it the runner got task=None — the
-        #   subprocess was NEVER registered (_subprocess_pid), so a silent
-        #   >30min code_exec was still whole-task-reaped (the reaper could
-        #   not interrupt it) and even Stop could not kill the process
-        #   (the aborted poll was dead code under task=None).
         tool_content = run_with_steer_handoff(
             task=task,
             config=cfg,
@@ -915,29 +864,21 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             task, round_entry, progress_cb, tool_content,
             runtime_context=runtime_context, command=cmd,
             tool_call_id=tc_id, command_failed=command_failed)
-    # Must anchor to END — command output may itself contain [exit code: N]
-    m_exit = re.search(r'\[exit code: (-?\d+)\]\s*$', tool_content)
-    exit_code = m_exit.group(1) if m_exit else '?'
-    timed_out = '[Command timed out]' in tool_content
-    # Per-command interrupt (user button / stall watchdog) — same contract
-    #   as lib/tools/meta.py::_build_run_command: an amber neutral stop, the
-    #   task CONTINUED, never the red `exit -1` error frame.
-    interrupted = '[Command interrupted by' in tool_content
     backgrounded = is_background_command_result(tool_content)
-    # No marker + not a timeout = the command was REFUSED/BLOCKED before it
-    # ran (read-only root, dangerous pattern, no project path, pre-hook block,
-    # abort, or a start error). Classify it as not-run with the full message
-    # as the reason so the UI shows a clear cause instead of "exit ?".
-    not_run = (m_exit is None) and (not timed_out) and (not backgrounded)
-    prefix = f'$ {cmd}\n'
-    if tool_content.startswith(prefix):
-        output_text = tool_content[len(prefix):]
-    else:
-        output_lines = tool_content.split('\n', 1)
-        output_text = output_lines[1] if len(output_lines) > 1 else ''
-    output_text = re.sub(r'\n?\[exit code: -?\d+\]\s*$', '', output_text).strip()
-    output_text = re.sub(r'\n?\[Command timed out\].*$', '', output_text).strip()
-    output_text = re.sub(r'\n?\[Command interrupted by[^\n]*\].*$', '', output_text).strip()
+    parsed_term = _rust_bridge.call(
+        'handlers.parse_code_exec_terminal',
+        {
+            'cmd': cmd,
+            'tool_content': str(tool_content or ''),
+            'backgrounded': bool(backgrounded),
+        },
+        sanitize=True,
+    )
+    exit_code = parsed_term['exitCode']
+    timed_out = bool(parsed_term['timedOut'])
+    interrupted = bool(parsed_term['interrupted'])
+    not_run = bool(parsed_term['notRun'])
+    output_text = parsed_term['outputText']
     if not_run:
         from lib.project_mod.command_log import command_log_fields
         from lib.tools.meta import _classify_not_run_badge
@@ -999,64 +940,28 @@ def _handle_check_background(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
         wait_s = 0.0
     info = check_background_command(
         command_id, user_id=task.get('_userId'), wait_s=wait_s)
-    if info is None:
-        live = list_background_commands(user_id=task.get('_userId'))
-        if live:
-            ids = ', '.join(f"{c['command_id']} ({c['status']})"
-                            for c in live[:8])
-            tool_content = (
-                f'Unknown background command: {command_id}. '
-                f'This session\'s background commands: {ids}')
-        else:
-            tool_content = (
-                f'Unknown background command: {command_id}. '
-                f'No background commands exist for this session.')
-        meta = _build_simple_meta(
-            fn_name, tool_content, source='BackgroundCommand',
-            title=command_id, snippet='Not found or expired',
-            badge='error',
-        )
-        _finalize_tool_round(task, rn, round_entry, [meta])
-        return tc_id, tool_content, False
-
-    if info['status'] == 'completed':
+    live = list_background_commands(user_id=task.get('_userId')) if info is None else []
+    cap_advice = ''
+    if info is not None and info.get('status') == 'completed':
         from lib.tasks_pkg.background_commands import note_run_result_seen
         note_run_result_seen(command_id, task_id=str(task.get('id') or ''))
-        result_text = info['result'] or '(no output)'
-        tool_content = (
-            f'Background command {command_id} completed '
-            f'(elapsed {info["elapsed_s"]}s):\n\n{result_text}'
-        )
-    else:
-        tool_content = (
-            f'Background command {command_id} is still running '
-            f'(elapsed {info["elapsed_s"]}s). Command: {info["command"][:200]}'
-        )
-        if wait_s:
-            from lib.tasks_pkg.conversation_delivery import polled_command_delivery
-            from lib.tools.background_guidance import background_wait_cap_advice
-            waited = min(wait_s, WAIT_BACKGROUND_COMMAND_MAX_S)
-            clamp = (f' (wait_s clamped to {WAIT_BACKGROUND_COMMAND_MAX_S:g}s)'
-                     if wait_s > WAIT_BACKGROUND_COMMAND_MAX_S else '')
-            tool_content += (
-                f'\n\nWaited {waited:g}s{clamp}. ' + background_wait_cap_advice(
-                    command_id, delivery=polled_command_delivery(task, info)))
-
+    elif info is not None and wait_s:
+        from lib.tasks_pkg.conversation_delivery import polled_command_delivery
+        from lib.tools.background_guidance import background_wait_cap_advice
+        cap_advice = background_wait_cap_advice(
+            command_id, delivery=polled_command_delivery(task, info))
+    res = _rust_bridge.call(
+        'handlers.format_check_background_result',
+        {'command_id': command_id, 'info': info, 'live_commands': live,
+         'wait_s': wait_s, 'wait_cap_s': float(WAIT_BACKGROUND_COMMAND_MAX_S),
+         'cap_advice': cap_advice},
+        sanitize=True)
     meta = _build_simple_meta(
-        fn_name, tool_content, source='BackgroundCommand',
-        title=f'{command_id}: {info["status"]}',
-        snippet=f'elapsed {info["elapsed_s"]}s',
-        badge='done' if info['status'] == 'completed' else 'running',
-        extra={
-            'commandId': command_id,
-            'command': info['command'],
-            'status': info['status'],
-            'elapsedS': info['elapsed_s'],
-            'result': info['result'],
-        },
-    )
+        fn_name, res['tool_content'], source='BackgroundCommand',
+        title=res['title'], snippet=res['snippet'], badge=res['badge'],
+        extra=res.get('extra'))
     _finalize_tool_round(task, rn, round_entry, [meta])
-    return tc_id, tool_content, False
+    return tc_id, res['tool_content'], False
 
 
 @tool_registry.handler('kill_background_command', category='code',

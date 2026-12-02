@@ -24,15 +24,13 @@ from typing import Any, Iterable
 
 from lib.log import get_logger
 from lib.runtime.runtime_state_store import get_store
+from lib.tasks_pkg.segments import _rust_bridge
 
 
 logger = get_logger(__name__)
 
 _STORE_KIND = "conversation_pending_resume"
 _STORE_KEY = "latest"
-# Every boot rewrites the record and the client dismisses it on sight, so only
-# a never-opened UI can age the hint out; a week of idle server time is well
-# past the point where a restart prompt still helps.
 _RECORD_TTL_SECONDS = 7 * 24 * 3600.0
 _MAX_RECORDED_CONVERSATIONS = 100
 
@@ -57,16 +55,13 @@ def record_boot_interrupted_conversations(result: Any) -> None:
     """
     if not isinstance(result, dict):
         return
-    conversation_ids: list[str] = []
-    seen: set[str] = set()
-    for raw_id in result.get("conversationIds") or []:
-        conversation_id = str(raw_id or "").strip()
-        if not conversation_id or conversation_id in seen:
-            continue
-        seen.add(conversation_id)
-        conversation_ids.append(conversation_id)
-        if len(conversation_ids) >= _MAX_RECORDED_CONVERSATIONS:
-            break
+    conversation_ids: list[str] = list(
+        _rust_bridge.call(
+            "manager.normalize_pending_resume_ids",
+            {"raw_ids": list(result.get("conversationIds") or [])},
+            sanitize=True,
+        )
+    )
     store = get_store()
     if not conversation_ids:
         store.delete_value(_STORE_KIND, _STORE_KEY)

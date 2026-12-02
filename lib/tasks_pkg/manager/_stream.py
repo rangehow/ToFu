@@ -37,6 +37,7 @@ from lib.tasks_pkg.manager._registry import (
 from lib.tasks_pkg.manager._sync import refresh_segment_mirror
 from lib.tasks_pkg.persistence_wait import settle_deferred_ready_events
 from lib.tasks_pkg.round_prep_timing import finish_round_prep
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -95,48 +96,30 @@ def _opaque_reasoning_replay_tokens(
     assistant_message,
     normalized_usage,
 ) -> int:
-    """Reserve hidden reasoning tokens that the next request will replay.
-
-    Provider input usage describes the request that just completed. Opaque
-    reasoning is generated afterwards, so it is absent from that number even
-    though persisted-reasoning protocols append it to the next request.
-    """
+    """Reserve hidden reasoning tokens that the next request will replay."""
     if not isinstance(assistant_message, dict):
         return 0
-    has_opaque = any(
-        isinstance(item, dict)
-        and item.get('type') == 'reasoning'
-        and item.get('encrypted_content')
-        for item in assistant_message.get('_responses_items') or ()
-    ) or any(
-        isinstance(block, dict)
-        and block.get('type') == 'redacted_thinking'
-        and block.get('data')
-        for block in assistant_message.get('_anthropic_content_blocks') or ()
+    return int(
+        _rust_bridge.call(
+            'manager.opaque_reasoning_replay_tokens',
+            {
+                'assistant_message': {
+                    '_responses_items': assistant_message.get('_responses_items'),
+                    '_anthropic_content_blocks': assistant_message.get(
+                        '_anthropic_content_blocks'
+                    ),
+                },
+                'thinking_tokens': (
+                    (normalized_usage or {}).get('thinking')
+                    if isinstance(normalized_usage, dict)
+                    else None
+                ),
+            },
+            sanitize=True,
+        )
     )
-    if not has_opaque:
-        return 0
-    try:
-        return max(0, int((normalized_usage or {}).get('thinking') or 0))
-    except (TypeError, ValueError, OverflowError):
-        return 0
 
 
-# The retry-reason mapping lives in lib/llm_dispatch/retry_i18n.py (single
-# source of truth shared with the swarm emitter).
-#
-# The dispatcher (lib/llm_dispatch/api.py) passes short English log tokens as
-# ``reason``; leaking them verbatim into the phase HUD showed raw English
-# jargon mid-generation ("Retrying… Endpoint unreachable (kimi-k3, attempt
-# 1)"). retry_phase_fields maps the known tokens to stable typed reasonKeys
-# so the frontend localizes the cause; unknown tokens fall back to the raw
-# reason (same ruling as an unknown detailKey).
-# ── Provider-boundary observer sampling (seconds) ──
-# Provider callbacks sample the boundary's observer work (the segment mirror
-# the Turn projection copies, and the presence heartbeat) at this cadence. The
-# work is deferred until the provider boundary so neither can stall upstream
-# socket consumption. The boundary writes no task-result row: a task's sampled
-# checkpoint is its round end.
 _PROVIDER_BOUNDARY_SAMPLE_INTERVAL = 5
 
 _RETRY_REASON_CLASSES = frozenset({
@@ -165,16 +148,23 @@ def _append_dispatch_retry_phase(task, event_budget, *, model, attempt,
                                  reason='', status_code=0,
                                  strict_model=True, provider_id=''):
     """Refresh exact liveness and persist only sampled retry phase frames."""
-    # Dispatch invokes this callback on every direct 429 retry (~3/s). Keep the
-    # independent liveness clock exact even when a durable/UI frame is sampled
-    # out; otherwise a legitimate indefinite wait could look wedged.
     task['_dispatch_heartbeat'] = time.time()
-    reason_class = (reason if reason in _RETRY_REASON_CLASSES
-                    else ('other' if reason else ''))
-    signature = ('dispatch_retry', reason_class, int(status_code or 0))
-    if reason == 'Waiting for network recovery':
+    spec = _rust_bridge.call(
+        'manager.dispatch_retry_phase_spec',
+        {
+            'model': str(model or ''),
+            'attempt': int(attempt or 0),
+            'reason': str(reason or ''),
+            'status_code': int(status_code or 0),
+            'strict_model': bool(strict_model),
+        },
+        sanitize=True,
+    )
+    signature = ('dispatch_retry', spec['reasonClass'], int(status_code or 0))
+    mode = spec['budgetMode']
+    if mode == 'wait':
         emit = event_budget.should_emit_wait(signature)
-    elif reason == 'Network recovered':
+    elif mode == 'complete_wait':
         emit = event_budget.complete_wait(
             ('dispatch_retry', 'Waiting for network recovery', 0))
     else:
@@ -182,26 +172,12 @@ def _append_dispatch_retry_phase(task, event_budget, *, model, attempt,
     if not emit:
         return
 
-    if status_code == 429:
-        legacy = (f'⏳ 模型 {model} 限流中，正在排队重试 '
-                  f'(第 {attempt} 次)…')
-    elif reason == _GATEWAY_RETRY_TOKEN:
-        if strict_model:
-            legacy = (f'⚠️ 后端网关暂时不可用，正在等待恢复'
-                      f'（模型保持 {model}，不会自动切换）… 第 {attempt} 次')
-        else:
-            legacy = (f'⚠️ 池救援候选 {model} 的上游暂时不可用，'
-                      f'正在尝试其它可用路由… 第 {attempt} 次')
-    elif reason:
-        legacy = f'Retrying… {reason} ({model}, attempt {attempt})'
-    else:
-        legacy = f'Retrying {model}… (attempt {attempt})'
     fields = retry_phase_fields(
         model=model,
         attempt=attempt,
         reason=reason,
         status_code=status_code,
-        legacy_detail=legacy,
+        legacy_detail=spec['legacyDetail'],
     )
     append_event(task, build_phase(
         Phase.RETRYING,
@@ -212,7 +188,7 @@ def _append_dispatch_retry_phase(task, event_budget, *, model, attempt,
         statusCode=status_code,
         model=model,
         providerId=str(provider_id or '')[:160],
-        dispatchMode='strict_model' if strict_model else 'pool_rescue',
+        dispatchMode=spec['dispatchMode'],
     ))
 
 
@@ -266,117 +242,55 @@ def _model_request_complete_fields(
     error_detail=None,
 ):
     """Project provider diagnostics into the bounded request-complete event."""
-    dispatch_meta = (
-        usage_value.get('_dispatch')
-        if isinstance(usage_value, dict)
-        and isinstance(usage_value.get('_dispatch'), dict)
-        else {}
-    )
-    network_route = (
-        usage_value.get('_network_route')
-        if isinstance(usage_value, dict)
-        and isinstance(usage_value.get('_network_route'), dict)
-        else getattr(error, 'network_route', None)
-    )
-    if not isinstance(network_route, dict):
-        network_route = {}
-    failure_stage = str(
-        (usage_value.get('_failure_stage')
-         if isinstance(usage_value, dict) else '')
-        or getattr(error, 'failure_stage', '') or ''
-    )[:80]
-    fields = {
-        'spanId': span_id,
-        'model': str(dispatch_meta.get('model') or model or '?')[:160],
-        'providerId': str(
-            dispatch_meta.get('provider_id')
-            or task.get('provider_id') or ''
-        )[:160],
-        'status': status,
-        'finishReason': str(finish_reason or '')[:80],
-        'durationMs': max(0, int(time.monotonic() * 1000) - started_ms),
-        'requestLevel': 'logical',
-        'requestTag': str(tag or '')[:80],
-    }
-    key_hint = str(dispatch_meta.get('key_hint') or '')[:64]
-    if key_hint:
-        fields['keyHint'] = key_hint
-    stream_state = str(
-        usage_value.get('_stream_state')
-        if isinstance(usage_value, dict) else ''
-    )[:80]
-    if stream_state:
-        fields['streamState'] = stream_state
-    if round_num is not None:
-        fields['roundNum'] = round_num
-    for event_key, route_key, limit in (
-            ('routeId', 'routeId', 160),
-            ('routeMode', 'routeMode', 24),
-            ('routeDecision', 'decisionReason', 80)):
-        route_value = str(network_route.get(route_key) or '')[:limit]
-        if route_value:
-            fields[event_key] = route_value
-    if failure_stage:
-        fields['failureStage'] = failure_stage
+    error_status_code = 0
+    error_url_text = ''
+    error_detail_text = ''
+    envelope_kind_override = None
+    error_failure_stage = ''
+    error_network_route = None
     if error is not None:
-        fields['errorKind'] = str(
-            error_kind or type(error).__name__)[:160]
-        if status == 'failed':
-            # An authority attribution names its own kind; classifying the
-            # AbortedError that carried it would say 'aborted'.
-            fields['envelopeKind'] = error_kind or _classify_exception(error)
-        fields['errorDetail'] = ' '.join(
-            text_value(
-                error if error_detail is None else error_detail,
-                max_chars=400).split())[:400]
-
-        error_url = getattr(error, 'url', '') or ''
-        if error_url:
-            fields['errorUrl'] = text_value(error_url, max_chars=400)[:400]
-        try:
-            status_code = int(getattr(error, 'status_code', 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            status_code = 0
-        if status_code > 0:
-            fields['statusCode'] = status_code
-    elif status == 'failed':
-        semantic_progress_timeout = bool(
-            isinstance(usage_value, dict)
-            and (usage_value.get('_semantic_progress_timeout')
-                 or usage_value.get('_no_actionable_timeout')))
-        malformed_stream = bool(
-            isinstance(usage_value, dict)
-            and usage_value.get('_malformed_stream'))
-        try:
-            semantic_idle_ms = (
-                usage_value.get('_semantic_progress_idle_ms')
-                if isinstance(usage_value, dict) else None)
-            semantic_stall_s = max(0.0, (
-                float(semantic_idle_ms) / 1000
-                if semantic_idle_ms is not None else float(
-                    usage_value.get('_no_actionable_stall_elapsed_s')
-                    or usage_value.get('_no_actionable_timeout_s')
-                    or (float(usage_value.get('stream_elapsed_ms') or 0) / 1000)
-                    or 0))) if isinstance(usage_value, dict) else 0.0
-        except (TypeError, ValueError, OverflowError):
-            semantic_stall_s = 0.0
-        # Envelope kinds match what stream recovery settles these failures
-        # as once its retries are exhausted.
-        fields['errorKind'], fields['envelopeKind'] = (
-            ('SemanticProgressTimeout', 'abnormal_stop')
-            if semantic_progress_timeout else
-            ('MalformedProviderStream', 'premature_close')
-            if malformed_stream else
-            ('PrematureStreamClose', 'premature_close'))
-        fields['errorDetail'] = (
-            ('No new reasoning progress, assistant text, or tool action for '
-             f'{semantic_stall_s:.1f}s; the rolling semantic-stall window '
-             'expired.') if semantic_progress_timeout else
-            'At least one provider stream frame was malformed and discarded.'
-            if malformed_stream else
-            'The upstream stream ended without a complete terminal frame.'
+        error_detail_text = text_value(
+            error if error_detail is None else error_detail, max_chars=400
         )
-    return fields
+        raw_url = getattr(error, 'url', '') or ''
+        if raw_url:
+            error_url_text = text_value(raw_url, max_chars=400)
+        try:
+            error_status_code = int(getattr(error, 'status_code', 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            error_status_code = 0
+        if status == 'failed' and not error_kind:
+            envelope_kind_override = _classify_exception(error)
+        error_failure_stage = str(getattr(error, 'failure_stage', '') or '')
+        nr = getattr(error, 'network_route', None)
+        if isinstance(nr, dict):
+            error_network_route = nr
+    return dict(
+        _rust_bridge.call(
+            'manager.model_request_complete_fields',
+            {
+                'status': str(status or ''),
+                'finish_reason': str(finish_reason or ''),
+                'usage_value': usage_value if isinstance(usage_value, dict) else None,
+                'span_id': str(span_id or ''),
+                'model': str(model or ''),
+                'task_provider_id': str(task.get('provider_id') or ''),
+                'duration_ms': max(0, int(time.monotonic() * 1000) - started_ms),
+                'tag': str(tag or ''),
+                'round_num': round_num,
+                'has_error': error is not None,
+                'error_type_name': type(error).__name__ if error is not None else '',
+                'error_kind': str(error_kind) if error_kind else None,
+                'envelope_kind_override': envelope_kind_override,
+                'error_detail_text': error_detail_text,
+                'error_url': error_url_text,
+                'error_status_code': error_status_code,
+                'error_failure_stage': error_failure_stage,
+                'error_network_route': error_network_route,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _log_stream_completion(task, *, prefix, model, finish_reason, message, dispatch=None):
@@ -423,23 +337,20 @@ def _record_stream_prompt_usage(task, body, usage, message, *, model, prefix):
         prompt_tokens = 0
         if isinstance(usage, dict):
             normalized = normalize_usage(usage)
-            prompt_tokens = normalized['input']
             opaque_replay_tokens = _opaque_reasoning_replay_tokens(
                 message, normalized)
-            try:
-                effective_prompt_tokens = max(
-                    0, int(usage.get('effective_prompt_tokens') or 0))
-            except (TypeError, ValueError, OverflowError):
-                effective_prompt_tokens = 0
-            cache_write = normalized['cache_write']
-            cache_read = normalized['cache_read']
-            if effective_prompt_tokens > 0:
-                total_prompt_tokens = effective_prompt_tokens
-            elif ((cache_write or cache_read)
-                  and prompt_tokens <= cache_write + cache_read):
-                total_prompt_tokens = prompt_tokens + cache_write + cache_read
-            else:
-                total_prompt_tokens = prompt_tokens
+            total_prompt_tokens = int(
+                _rust_bridge.call(
+                    'manager.compute_total_prompt_tokens',
+                    {
+                        'prompt_tokens': normalized['input'],
+                        'cache_write': normalized['cache_write'],
+                        'cache_read': normalized['cache_read'],
+                        'effective_prompt_tokens': usage.get('effective_prompt_tokens'),
+                    },
+                    sanitize=True,
+                )
+            )
         if conv_id and isinstance(usage, dict) and usage.get('effective_prompt_tokens'):
             # Native compaction measured a different, provider-owned input.
             # The original body is not evidence of that smaller prefix.
@@ -489,11 +400,11 @@ def _learn_expanded_context_limit(task, *, model, prefix,
             return
         append_event(task, build_phase(
             Phase.WORKING,
-            detail=(
-                f'⚙️ Auto-detected larger context window for {model}: '
-                f'{expand_info["new_limit"]:,} tokens '
-                f'(was {expand_info["old_limit"]:,})'
-            ),
+            detail=str(_rust_bridge.call(
+                'manager.build_limit_learned_detail',
+                {'kind': 'context_expand', 'model': str(model or ''),
+                 'old_limit': int(expand_info['old_limit']), 'new_limit': int(expand_info['new_limit'])},
+                sanitize=True)),
         ))
         logger.info(
             '%s ⚙️ Context limit expanded: %s %d → %d (observed prompt=%d)',
@@ -529,97 +440,53 @@ def _publish_wire_projection(task, diagnostic, **identity):
 def _tool_wire_projection_fields(diagnostic, *, model, parent_span_id,
                                  dispatch_seq, turn, round_num):
     """Bounded ``tool_wire_projection`` event fields from one wire diagnostic."""
-    def _names(key):
-        return [str(name)[:160] for name in (diagnostic.get(key) or [])[:128]]
-
-    def _count(key):
-        return max(0, int(diagnostic.get(key) or 0))
-
-    fields = {
-        'model': str(diagnostic.get('model') or model or '?')[:160],
-        'backend': str(diagnostic.get('backend') or '')[:80],
-        'toolNames': _names('toolNames'),
-        'toolCount': _count('toolCount'),
-        'schemaTokens': _count('schemaTokens'),
-        'schemaFingerprint': str(diagnostic.get('schemaFingerprint') or '')[:64],
-        **({'contextLineage': diagnostic['contextLineage']}
-           if isinstance(diagnostic.get('contextLineage'), dict) else {}),
-        'schemaBudgetTokens': _count('schemaBudgetTokens'),
-        'budgetDroppedNames': _names('budgetDroppedNames'),
-        'compactedNames': _names('compactedNames'),
-        'toolNameBytes': _count('toolNameBytes'),
-        'toolNameBudgetBytes': _count('toolNameBudgetBytes'),
-        'executableToolCount': _count('executableToolCount'),
-        'parentSpanId': parent_span_id,
-        'dispatchSeq': dispatch_seq,
-        'turn': turn,
-    }
-    if round_num is not None:
-        fields['roundNum'] = round_num
-    return fields
+    return dict(
+        _rust_bridge.call(
+            'manager.tool_wire_projection_fields',
+            {
+                'diagnostic': diagnostic,
+                'model': str(model or ''),
+                'parent_span_id': str(parent_span_id or ''),
+                'dispatch_seq': int(dispatch_seq or 0),
+                'turn': turn,
+                'round_num': round_num,
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _waiting_phase_fields(status, status_kind, *, label, secs, idle_secs):
     """``(phase, detailKey, detail, detailArgs)`` for one transport-wait beat."""
-    if status_kind == 'preparing_tool_call':
-        tool = str(getattr(status, 'tool_name', '') or '')
-        if tool:
-            elapsed = max(0, int(getattr(status, 'tool_call_elapsed_s', 0) or 0))
-            return (Phase.LLM_THINKING, 'stream.phase.preparingToolCall',
-                    f'{label} is preparing a {tool} call ({elapsed}s)…',
-                    {'model': label, 'tool': tool, 'elapsed': elapsed})
-        return (Phase.LLM_THINKING, 'stream.phase.generatingResponse',
-                f'{label} is preparing a tool call ({secs}s total)…', {})
-    if status_kind == 'stream_stalled':
-        return (Phase.STREAM_STALLED, 'stream.phase.streamStalled',
-                f'No new model progress for {idle_secs}s '
-                f'({secs}s total) — {label} is still connected…',
-                {'model': label, 'elapsed': secs, 'idle': idle_secs})
-    _cooldown_cause = str(getattr(status, 'cooldown_cause', '') or '')
-    _hold_until = float(getattr(status, 'cooldown_until', 0.0) or 0.0)
-    if _cooldown_cause == 'quota' or (
-            _cooldown_cause and _hold_until > time.time()):
-        # Provider-named quota/usage window — the slot is parked for a
-        #   KNOWN reset (often hours). The frame names the reset clock and
-        #   whether the user can shorten the wait; the task keeps waiting and
-        #   continues automatically either way.
-        until = _hold_until
-        if until > time.time():
-            from lib.tasks_pkg.provider_wait import format_reset_clock
-            clock = format_reset_clock(until)
-            needs_action = bool(getattr(status, 'requires_user_action', False))
-            if needs_action:
-                detail = (
-                    f'{label} reached its upstream usage limit — waiting for '
-                    f'the quota window to reset at {clock} ({secs}s so far). '
-                    f'To resume sooner, recharge or upgrade; the task keeps '
-                    f'waiting either way and continues at the reset.'
-                )
-            else:
-                detail = (
-                    f'{label} reached its upstream usage limit — waiting for '
-                    f'the quota window to reset at {clock} ({secs}s so far). '
-                    f'The task continues automatically; no action is needed.'
-                )
-            return (Phase.WAITING_MODEL,
-                    'stream.phase.waitingQuotaResetAction' if needs_action
-                    else 'stream.phase.waitingQuotaReset',
-                    detail,
-                    {'model': label, 'elapsed': secs, 'until': clock})
+    cooldown_cause = str(getattr(status, 'cooldown_cause', '') or '')
+    hold_until = float(getattr(status, 'cooldown_until', 0.0) or 0.0)
+    now_epoch = time.time()
+    reset_clock = ''
+    if (cooldown_cause == 'quota' or cooldown_cause) and hold_until > now_epoch:
+        from lib.tasks_pkg.provider_wait import format_reset_clock
+        reset_clock = format_reset_clock(hold_until)
+    res = _rust_bridge.call(
+        'manager.waiting_phase_fields',
+        {
+            'status_kind': str(status_kind or ''),
+            'tool_name': str(getattr(status, 'tool_name', '') or ''),
+            'tool_call_elapsed_s': int(getattr(status, 'tool_call_elapsed_s', 0) or 0),
+            'cooldown_cause': cooldown_cause,
+            'cooldown_until': hold_until,
+            'requires_user_action': bool(getattr(status, 'requires_user_action', False)),
+            'reset_clock': reset_clock,
+            'now_epoch': now_epoch,
+            'label': str(label or ''),
+            'secs': int(secs or 0),
+            'idle_secs': int(idle_secs or 0),
+        },
+        sanitize=True,
+    )
+    if res.get('useWaitPhaseFields'):
         from lib.tasks_pkg.provider_wait import wait_phase_fields
         detail, key, args = wait_phase_fields({'model': label, 'providerNamed': False})
         return Phase.WAITING_MODEL, key, detail, args
-    if status_kind == 'waiting_headers':
-        # No HTTP response yet: the provider has not answered the request.
-        # Once headers arrive the model is connected but still silent, which
-        # keeps the generic label below.
-        return (Phase.WAITING_MODEL, 'stream.phase.waitingForProviderResponse',
-                f'Request sent {secs}s ago; the {label} model service has not '
-                f'responded yet…',
-                {'model': label, 'elapsed': secs})
-    return (Phase.WAITING_MODEL, 'stream.phase.waitingForResponse',
-            f'Waiting {secs}s for {label} to respond…',
-            {'model': label, 'elapsed': secs})
+    return Phase(res['phase']), res['detailKey'], res['detail'], res['detailArgs']
 
 
 class _TransportWaitBeats:
@@ -742,9 +609,6 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     _model_request_span = f'model:{_attempt_token}:{_model_request_ordinal}'
     _tag_digits = ''.join(character for character in str(tag) if character.isdigit())
     _activity_round_num = int(_tag_digits) if _tag_digits else None
-    # A fresh owner message/Retry is fresh evidence that a subscription quota
-    # may have been topped up since the last 429. Probe once at the turn's
-    # first round; background wakes and internal rounds keep their hold.
     _probe_quota_reset = False
     if _activity_round_num == 1 and task.get('_attended'):
         try:
@@ -798,17 +662,19 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             error_detail=error_detail,
         )
         if _provider_dispatch_ordinal > 0:
-            fields['observerIsolation'] = {
-                'contract': 'tofu.provider-ingress-isolation/v1',
-                'providerDispatches': _provider_dispatch_ordinal,
-                'deferredEvents': _provider_observer_deferred_events,
-                'deferredCheckpoints': (
-                    _provider_observer_deferred_checkpoints),
-                'droppedEvents': _provider_observer_dropped_events,
-                'deliveryFailures': _provider_observer_delivery_failures,
-                'diagnosticFailures': _provider_observer_diagnostic_failures,
-                'flushIncomplete': _provider_observer_flush_incomplete,
-            }
+            fields['observerIsolation'] = dict(_rust_bridge.call(
+                'manager.build_observer_isolation_receipt',
+                {
+                    'dispatches': _provider_dispatch_ordinal,
+                    'deferred_events': _provider_observer_deferred_events,
+                    'deferred_checkpoints': _provider_observer_deferred_checkpoints,
+                    'dropped_events': _provider_observer_dropped_events,
+                    'delivery_failures': _provider_observer_delivery_failures,
+                    'diagnostic_failures': _provider_observer_diagnostic_failures,
+                    'flush_incomplete': _provider_observer_flush_incomplete,
+                },
+                sanitize=True,
+            ))
         try:
             append_event(
                 task,
@@ -827,77 +693,25 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                                      dispatch_seq=_provider_dispatch_ordinal, turn=_activity_turn,
                                      round_num=_activity_round_num)
             return
-        fields = {
-            'toolName': str(diagnostic.get('toolName') or 'unknown tool')[:160],
-            'stage': str(diagnostic.get('stage') or 'wire_preflight')[:80],
-            'reasonCode': str(
-                diagnostic.get('reasonCode') or 'invalid_schema'
-            )[:160],
-            'detail': ' '.join(str(diagnostic.get('detail') or '').split())[:400],
-            'action': 'omitted',
-            'model': str(model or '?')[:160],
-            'parentSpanId': _model_request_span,
-        }
-        if _activity_round_num is not None:
-            fields['roundNum'] = _activity_round_num
-        append_event(
-            task,
-            build_event(EventType.TOOL_SCHEMA_REJECTED, **fields),
-        )
+        fields = _rust_bridge.call(
+            'manager.build_schema_rejected_fields',
+            {'diagnostic': diagnostic, 'model': str(model or ''),
+             'parent_span_id': _model_request_span, 'round_num': _activity_round_num},
+            sanitize=True)
+        append_event(task, build_event(EventType.TOOL_SCHEMA_REJECTED, **fields))
 
-    # SESSION-STABLE TTL LATCH — single chokepoint guarantee. Every
-    #   task-based LLM send flows through here, so stamp the task id on the body
-    #   unconditionally (only when absent — never clobber a call site that set
-    #   its own latch key, e.g. the swarm agent's agent_id). add_cache_breakpoints
-    #   keys the CACHE_EXTENDED_TTL decision on _task_id via latch_extended_ttl();
-    #   a body that reaches the wire WITHOUT it silently falls back to the LIVE
-    #   GLOBAL CACHE_EXTENDED_TTL — which can differ from the value this task
-    #   latched, flipping the stable system/tools cache_control ttl (1h↔5m) and
-    #   re-keying the ENTIRE prefix (the live "<ttl-flip> sole culprit" re-key,
-    #   144 rounds in one log window). The main loop / reactive-compact /
-    #   fallback set it too, but a synthesize-answer / endpoint / future path can
-    #   forget; stamping HERE makes the latch impossible to bypass regardless of
-    #   which call site built the body.
     _tid = task.get('id')
     if _tid and not body.get('_task_id'):
         body['_task_id'] = _tid
-    # Reset the per-round FloorRetry-adoption marker so reconcile_announced_rounds
-    #   (called by _run.py right after this returns) attributes THIS round's
-    #   orphans correctly — a round that adopted then a later round that did not
-    #   must not read a stale True.
     task['_floor_retry_adopted'] = False
-    # Per-round BASE for attempt-restart truncation: a transport/dispatch
-    #   retry discards an in-flight attempt whose deltas already landed in
-    #   task['content']/['thinking'] (and were checkpointed into the conv row).
-    #   Capture the round's starting text so _on_attempt_restart can truncate
-    #   back to exactly it — the re-streamed attempt then never stacks on the
-    #   abandoned one's tail (the "transport-retry 自愈后重复文本落库" latent
-    #   class, ). The shrink-convergent checkpoint path
-    #   then settles the row to the retried attempt's text.
     with task['content_lock']:
         _round_base_content = task['content']
         _round_base_thinking = task['thinking']
-    # Stamp the round base on the task so analyse_stream_result's
-    #   truncated-tool-call guard can reset THIS round's poisoned partial text
-    #   (and only this round's) before the transparent retry re-streams.
     task['_round_base_content'] = _round_base_content
     task['_round_base_thinking'] = _round_base_thinking
-    # Init to 0.0 (epoch) so the FIRST content/thinking delta requests the
-    #   boundary's observer work, then settle into the
-    #   _PROVIDER_BOUNDARY_SAMPLE_INTERVAL cadence.
     _last_boundary_sample = 0.0
 
-    # Timing: measure time-to-first-token (TTFT) for the FIRST LLM round
-    #   of this task only (the "waiting" window the user sees). Anchored to
-    #   '_t_prep_done' (set in run_task once context is assembled) and fired
-    #   once, on the first content/thinking delta. Guarded so tool-round
-    #   re-calls and tasks without the anchor don't re-log.
-    # ``request`` starts at stream entry, after build_body, the event
-    #   durability barrier and receipt checks; [RoundPrepTiming] owns those.
     _t_request_start = time.monotonic()
-    # A retry is allowed to wait forever, but its transient phase history is
-    # not.  The callbacks still refresh liveness on every cycle; this sampler
-    # bounds only duplicate durable/UI frames for the current LLM round.
     _retry_phase_budget = RetryPhaseEventBudget()
 
     def _log_ttft_once():
@@ -926,9 +740,6 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     def _converge_provider_boundary_observers():
         """Refresh the segment mirror and publish presence once upstream consumption ends."""
         refresh_segment_mirror(task)
-        # Presence is an observer too.  It intentionally runs only outside the
-        # provider-ingress guard; a shared-store stall may delay convergence but
-        # can no longer pause the model socket.
         _cfg = task.get('config') or {}
         _pp = _cfg.get('projectPath') or ''
         _cid = task.get('convId') or ''
@@ -1050,14 +861,6 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     from lib.tasks_pkg.provider_wait import provider_wait_publisher
     _begin_provider_wait = provider_wait_publisher(task, model=model)
 
-    # ── Consume unusable-stream force-rotate signal ──
-    # If the previous round returned an empty/truncated stream,
-    # ``analyse_stream_result`` set
-    # ``task['_force_rotate_pair']`` to ``(key_name, model)``.  We pass
-    # it as ``avoid_pairs`` to dispatch so the picker steers away from
-    # the poisoned slot for THIS attempt only — clear immediately after
-    # so a third zero-byte on a different slot doesn't keep the avoid
-    # list stuck on the original.
     _avoid_pairs = None
     _rotate_signal = task.pop('_force_rotate_pair', None)
     if _rotate_signal:
@@ -1065,50 +868,30 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
         logger.info('%s stream-recovery rotate: avoiding %s:%s for this dispatch',
                     pfx, _rotate_signal[0], _rotate_signal[1])
 
-    # Surface the in-flight request as a live phase BEFORE the first token.
-    #   Between a finished tool and the model's next token there is a silent
-    #   gap (prompt prefill / TTFT) during which no content/thinking delta
-    #   fires — and if the next turn is a tool call with no preamble, nothing
-    #   renders until tool_start.  Without this the spinner stays frozen on
-    #   the previous "Analyzing results…" label and the task looks hung.
-    #   Cleared automatically by the first content/thinking delta, or by
-    #   tool_start (hasActiveSearch) on the frontend.
-    _model_label = model
-    # The callable is task-scoped request metadata and is stripped at every
-    # provider serialization boundary. Install it only when the model span is
-    # ready to open, so an earlier setup exception cannot retain the closure on
-    # the caller's canonical body.
     body['_request_activity_sink'] = _request_activity_sink
     task['_activeModelRequestSpan'] = _model_request_span
-    _model_start_fields = {
-        'spanId': _model_request_span,
-
-        'requestLevel': 'logical',
-        'model': str(model or '?')[:160],
-        'providerId': str(task.get('provider_id') or '')[:160],
-        'requestTag': str(tag or '')[:80],
-    }
-    if _activity_round_num is not None:
-        _model_start_fields['roundNum'] = _activity_round_num
+    _model_start_fields = dict(_rust_bridge.call(
+        'manager.build_model_request_start_fields',
+        {
+            'span_id': _model_request_span,
+            'model': str(model or ''),
+            'provider_id': str(task.get('provider_id') or ''),
+            'tag': str(tag or ''),
+            'round_num': _activity_round_num,
+        },
+        sanitize=True,
+    ))
     try:
-        append_event(
-            task,
-            build_event(EventType.MODEL_REQUEST_START, **_model_start_fields),
-        )
+        append_event(task, build_event(EventType.MODEL_REQUEST_START, **_model_start_fields))
         append_event(task, build_phase(
             Phase.WAITING_MODEL,
-            detail=f'Sent to {_model_label}, waiting for it to start replying…',
-            detailKey='stream.phase.waitingForModel',
-            detailArgs={'model': _model_label},
-            model=model))
+            **_rust_bridge.call('manager.build_waiting_model_phase', {'model': str(model or '')}, sanitize=True),
+        ))
     except Exception:
         _clear_request_activity_state()
         raise
     finish_round_prep(task, span_id=_model_request_span, request_tag=tag, tail='request')
 
-    # The normal in-memory Stop/tombstone channels remain immediate.  The
-    # cross-process DB probe is asynchronous in this closure so a degraded
-    # Sidecar cannot become an upstream transport pause.
     _abort_check = _budget_abort_check
     _provider_boundary_observers_pending = False
 
@@ -1132,15 +915,10 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             _attempt_model = fields.get('model') or ''
             if (kind == 'start' and _dispatcher_attempt_ordinal == 1
                     and _attempt_model and _attempt_model != model):
-                # The pre-dispatch frame could only name the logical model.
-                # Later attempts must not overwrite their retrying frame.
                 append_event(task, build_phase(
                     Phase.WAITING_MODEL,
-                    detail=(f'Sent to {_attempt_model}, '
-                            'waiting for it to start replying…'),
-                    detailKey='stream.phase.waitingForModel',
-                    detailArgs={'model': _attempt_model},
-                    model=_attempt_model))
+                    **_rust_bridge.call('manager.build_waiting_model_phase', {'model': str(_attempt_model)}, sanitize=True),
+                ))
         except Exception as exc:
             # The dispatcher isolates observer errors from retry/billing. Make
             # this lost diagnostic explicit even if text convergence succeeds.
@@ -1204,13 +982,6 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                 owner_user_id=task_user_id(task),
                 prefer_model=(pool_prefer_model if pool_wide else model),
                 log_prefix=pfx,
-                # User-facing request: the user explicitly chose this model in
-                #   the frontend preset selector.  429 retries must stay within
-                #   this model's slots (different keys / alias group) — never
-                #   silently fall back to a cheaper/different model.  The pool-wide
-                #   rescue is the ONE sanctioned exception: the requested model's
-                #   keys are already proven unavailable, so holding the pin would
-                #   mean dying while healthy slots sit idle.
                 strict_model=not pool_wide,
                 exclude_models=exclude_models,
                 max_429_attempts=max_429_attempts,
@@ -1278,16 +1049,15 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     if isinstance(_dispatch.get('route_snapshot'), dict):
         task['_route_snapshot'] = dict(_dispatch['route_snapshot'])
 
-    # Notify user if a model token limit was auto-learned during this request
     _limit_info = (usage or {}).get('_model_limit_learned')
     if _limit_info:
-        # Notify via phase event (transient UI status, does NOT pollute
-        # assistantMsg.content).  The limit is persisted automatically.
         append_event(task, build_phase(
             Phase.WORKING,
-            detail=(f'⚙️ Auto-detected model limit: {_limit_info["model"]} '
-                    f'max_tokens={_limit_info["new_limit"]:,} '
-                    f'(was {_limit_info["old_limit"]:,})'),
+            detail=str(_rust_bridge.call(
+                'manager.build_limit_learned_detail',
+                {'kind': 'max_tokens', 'model': str(_limit_info['model']),
+                 'old_limit': int(_limit_info['old_limit']), 'new_limit': int(_limit_info['new_limit'])},
+                sanitize=True)),
         ))
         logger.info('%s ⚙️ Model limit auto-learned and user notified: %s max_tokens=%d',
                     pfx, _limit_info['model'], _limit_info['new_limit'])

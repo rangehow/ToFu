@@ -68,9 +68,6 @@ def _run_profile_consolidation_async(task: dict, messages: list) -> None:
         return
 
     task['_preferencesLearned'] = learned
-    # Best-effort LIVE delivery: append_event fans out over SSE + push to any
-    # still-connected client (and a disconnected client recovers it via the
-    # DB patch below on reload).
     for pref in learned:
         try:
             append_event(task, build_event(

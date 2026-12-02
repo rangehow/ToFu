@@ -1,0 +1,36 @@
+[package]
+name = "tofu-tasks-handlers"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust task handlers, segments, conv message builder, tool display, stream handler, llm fallback, commit round, executor, and manager domain engine and JSONL CLI daemon for Tofu (Phase 5)"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_tasks_handlers"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-tasks-handlers-cli"
+path = "src/bin/tofu_tasks_handlers_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

@@ -41,9 +41,6 @@ def _attempt_pool_rescue(
     failed_models = {m for m in (failed_models or set()) if m}
     rescue_prefer_model = _retry._get_pool_rescue_model(failed_models)
 
-    # ── Gate: is there anything healthy BEYOND the failed models? ──
-    # A probe failure must not suppress the rescue attempt (the attempt is
-    # bounded by dispatch_stream's own max_retries either way).
     try:
         from lib.llm_dispatch.factory import get_dispatcher
 
@@ -132,10 +129,6 @@ def _attempt_pool_rescue(
                 fallback_note=f'The rescue after {original_model} failed also declined.',
                 preset=preset, thinking_enabled=thinking_enabled, round_num=round_num,
             )
-        # Pool dispatch can receive a definitive provider policy verdict too.
-        # Do not replace it with the primary availability failure. When the
-        # provider did not identify its model, leave it unknown rather than
-        # attributing this non-strict dispatch to the original model.
         settled = _errors.settle_content_rejection(
             task, e3, model=str(getattr(e3, 'logical_model', '') or ''),
             round_num=round_num, preset=preset, thinking_enabled=thinking_enabled,
@@ -156,9 +149,6 @@ def _attempt_pool_rescue(
     )
     _rescue_from_model = _rescue_body.get('model') or original_model
 
-    # A refusal is a content decision by the model that actually answered,
-    # never a rescued answer: bill and retire it, then settle typed instead of
-    # delivering an empty round or rotating onto yet another model.
     if _refusal.is_model_refusal(stream_result):
         _refusal._discard_refused_attempt(
             task,
@@ -197,45 +187,34 @@ def _attempt_pool_rescue(
             _rescue_model,
         )
 
-    # Badge: keep the ORIGINAL primary as _fallback_from when an earlier hop
-    # already recorded it (the rescue is the tail of the same chain).
-    if not task.get('_fallback_from'):
-        task['_fallback_from'] = original_model
-    task['_fallback_model'] = _rescue_model
-    task['_fallback_reason'] = (
-        f'{_rk_kind}: {_rk_detail}' if _rk_detail else _rk_kind
-    )[:300]
-    task['_fallback_kind'] = _rk_kind
-    if _rescue_model != _rescue_from_model:
+    from lib.tasks_pkg.segments import _rust_bridge
+    _stamps_plan = _rust_bridge.call(
+        'llm_fallback.build_pool_rescue_stamps',
+        {
+            'existing_from': str(task.get('_fallback_from') or ''),
+            'original_model': str(original_model or ''),
+            'rescue_model': str(_rescue_model or ''),
+            'rescue_from_model': str(_rescue_from_model or ''),
+            'kind': str(_rk_kind or ''),
+            'detail': str(_rk_detail or ''),
+        },
+        sanitize=True,
+    )
+    task.update(_stamps_plan['stamps'])
+    if _stamps_plan.get('emit_event'):
         task_events.append_event(
             task,
-            build_event(
-                EventType.MODEL_FALLBACK,
-                fallbackModel=_rescue_model,
-                fallbackFrom=_rescue_from_model,
-                fallbackKind='pool_rescue',
-                fallbackReason=task['_fallback_reason'],
-            ),
+            build_event(EventType.MODEL_FALLBACK, **_stamps_plan['event_fields']),
         )
 
     _usage.record_attempt_usage(
-        task,
-        usage,
-        _rescue_model,
-        round_num + 1,
-        accumulated_usage,
-        api_rounds,
+        task, usage, _rescue_model, round_num + 1, accumulated_usage, api_rounds,
         tag=f'R{round_num + 1}-RESCUE',
     )
 
     log.audit_log(
-        'model_fallback',
-        old=original_model,
-        new=_rescue_model,
-        reason=f'pool-rescue: {_rk_kind}: {_rk_detail[:160]}',
-        kind=_rk_kind,
-        tid=tid,
-        conv=task.get('convId', ''),
+        'model_fallback', old=original_model, new=_rescue_model,
+        reason=_stamps_plan['audit_reason'], kind=_rk_kind, tid=tid, conv=task.get('convId', ''),
     )
     _transport._log_stream_attempt_outcome(
         task,

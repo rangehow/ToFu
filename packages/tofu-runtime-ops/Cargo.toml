@@ -1,0 +1,43 @@
+[package]
+name = "tofu-runtime-ops"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust runtime operations engine for rootless_vm, serverctl_pkg, lib/desktop, and lib/desktop_dist with CLI and persistent JSONL daemon (Phase 5)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_runtime_ops"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-runtime-ops-cli"
+path = "src/bin/tofu_runtime_ops_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1.5"
+flate2 = "1.1"
+hex = "0.4"
+indexmap = "2"
+percent-encoding = "2"
+png = "0.18"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+tar = "0.4"
+url = "2"
+walkdir = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

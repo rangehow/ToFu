@@ -1,37 +1,9 @@
-"""Home node registry: durable node records, confirmation, revocation, admission.
-
-Responsibility: the Home's single record of which nodes paired with it, in
-which trust state, bound to which credential (contracts/
-desktop_node_registry_v1.schema.json; docs/modules/remote_execution.md,
-"Node registry, confirmation and trust"). Records live in the Home's selected
-storage authority (portable record CAS), so they survive a Home restart and
-both runtime processes read the same rows. Liveness is never stored.
-
-- ``record_pairing`` runs inside ``POST /api/desktop/pair`` after the pairing
-  is consumed and the credential minted: a new node is ``pending``; a pairing
-  for an already active node ID becomes its pending ``replacement``.
-- ``confirm`` / ``reject`` / ``rename`` / ``forget`` are the owner's commands.
-  Rejecting and forgetting revoke credentials and disconnect live nodes.
-- ``admit_poll`` gates every remote poll before the bridge registers it: only
-  an ``active`` node bound to the presented credential reaches the bridge, so
-  a pending, conflicting or unregistered node can never be addressed.
-
-Transport facts of the poll-terminating process (boot IDs, route kind, round
-trip, in-flight count) are kept in memory here: they are reconstructible and
-die with the process, exactly like the bridge's liveness.
-
-Entry points: NodeRegistry, Admission, fingerprint, wait_for_confirmation,
-transport_facts, CONTRACT, NAMESPACES, CREDENTIAL_ORIGIN.
-Dependencies: lib.storage (record.*), lib.api_keys (credential metadata and
-revocation), lib.desktop.bridge (disconnect, liveness window), lib.agent_core
-push (wake hint).
-"""
+"""Home node registry: durable node records, confirmation, revocation, admission."""
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import lru_cache
 import json
 from pathlib import Path
 import threading
@@ -42,6 +14,7 @@ from lib.agent_core.storage_errors import StorageError
 from lib.desktop_wire.node_protocol import fingerprint
 from lib.identity import require_user_id
 from lib.log import audit_log, get_logger
+from serverctl_pkg._rust_bridge import call as _rust_call, sanitize_json
 
 logger = get_logger(__name__)
 
@@ -50,7 +23,6 @@ CONTRACT = json.loads((Path(__file__).resolve().parents[2] / 'contracts' /
 NAMESPACES = CONTRACT['namespaces']
 CREDENTIAL_ORIGIN = CONTRACT['x-credential-origin']
 DEVICES_PUSH_TASK_ID = '__devices__'
-# The storage record.list protocol maximum per page (storage authority _record_list).
 _RECORD_LIST_LIMIT = 1000
 
 
@@ -62,32 +34,23 @@ class NodeStateError(ValueError):
     """The requested transition does not apply to the node's current state."""
 
 
-@lru_cache(maxsize=None)
-def _validator(name: str):
-    from jsonschema import Draft202012Validator
-    return Draft202012Validator({'$schema': CONTRACT['$schema'], '$defs': CONTRACT['$defs'],
-                                 '$ref': '#/$defs/' + name})
-
-
 def validate(value, name: str):
-    error = next(_validator(name).iter_errors(value), None)
-    if error is not None:
-        location = '.'.join(str(part) for part in error.absolute_path) or name
-        raise ValueError(f'Invalid node registry {name} ({location}): {error.message}')
+    _rust_call('desktop_node_validate', {
+        'name': name, 'value': sanitize_json(value, nonjson_as_null=False),
+    })
     return value
 
 
 def valid_node_id(value) -> bool:
-    import re
-    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', value) is not None
+    return _rust_call('desktop_node_valid_id', {
+        'value': sanitize_json(value, nonjson_as_null=False),
+    })
 
-
-# ── Transport facts of this (poll-terminating) process ──────────────────
 
 @dataclass
 class _Presence:
     boot_id: str = ''
-    superseded: dict | None = None  # boot_id -> last seen (monotonic)
+    superseded: dict | None = None
     route: str | None = None
     rtt_ms: int | None = None
     running: int = 0
@@ -105,40 +68,35 @@ def _liveness_window() -> float:
 
 
 def _observe_boot(owner: int, node_id: str, boot_id: str, frame: Mapping) -> str:
-    """Record one poll's boot: ``'same'``, ``'restarted'`` (a new boot superseded
-    the current one) or ``'superseded'`` (an earlier boot polling again).
-
-    A new boot supersedes the current one. Only a superseded boot that polls
-    again within the liveness window is a duplicate; a restarted process
-    whose predecessor fell silent never is.
-    """
     now = time.monotonic()
     window = _liveness_window()
     with _LOCK:
         presence = _PRESENCE.setdefault((owner, node_id), _Presence(superseded={}))
-        presence.superseded = {boot: seen for boot, seen in presence.superseded.items()
-                               if now - seen < window}
-        outcome = 'same'
-        if boot_id:
-            if boot_id in presence.superseded:
-                presence.superseded[boot_id] = now
-                return 'superseded'
-            if presence.boot_id and presence.boot_id != boot_id:
-                presence.superseded[presence.boot_id] = presence.seen
-                outcome = 'restarted'
-            presence.boot_id = boot_id
-        route = frame.get('route')
-        presence.route = route if route in ('direct', 'browser_relay') else None
-        rtt = frame.get('rtt_ms')
-        presence.rtt_ms = rtt if type(rtt) is int and 0 <= rtt < 3_600_000 else presence.rtt_ms
-        active = frame.get('active_command_ids')
-        presence.running = len(active) if isinstance(active, list) else 0
-        presence.seen = now
-        return outcome
+        res = _rust_call('desktop_node_observe_boot', {
+            'presence': {
+                'boot_id': presence.boot_id,
+                'superseded': dict(presence.superseded or {}),
+                'route': presence.route,
+                'rtt_ms': presence.rtt_ms,
+                'running': presence.running,
+                'seen': presence.seen,
+            },
+            'boot_id': boot_id,
+            'frame': sanitize_json(dict(frame), nonjson_as_null=False),
+            'now': now,
+            'window': window,
+        })
+        p = res['presence']
+        presence.boot_id = p['boot_id']
+        presence.superseded = p['superseded']
+        presence.route = p['route']
+        presence.rtt_ms = p['rtt_ms']
+        presence.running = p['running']
+        presence.seen = p['seen']
+        return res['outcome']
 
 
 def transport_facts(owner: int, node_id: str) -> dict:
-    """``{route, rtt_ms, running}`` observed by this process's latest admitted poll."""
     with _LOCK:
         presence = _PRESENCE.get((int(owner), node_id))
         if presence is None:
@@ -157,12 +115,6 @@ def _forget_presence(owner: int, node_id: str) -> None:
 
 
 async def wait_for_confirmation(owner: int, node_id: str, timeout: float) -> None:
-    """Hold a pending node's poll until a transition of that node or ``timeout``.
-
-    Confirm and reject run in this same (poll-terminating) process; with
-    several API workers the hold simply ends at ``timeout`` and the node polls
-    again.
-    """
     loop = asyncio.get_running_loop()
     event = asyncio.Event()
     entry = (loop, event)
@@ -188,12 +140,11 @@ def _wake(owner: int, node_id: str) -> None:
     for loop, event in waiters:
         try:
             loop.call_soon_threadsafe(event.set)
-        except RuntimeError:  # the loop closed: its poll is gone too
+        except RuntimeError:
             continue
 
 
 def notify_devices_changed(owner: int) -> None:
-    """Best-effort owner-scoped wake hint; GET /api/v4/desktop/nodes stays the authority."""
     try:
         from lib.agent_core.events import build_push_frame
         from lib.agent_core.push import push_event
@@ -204,11 +155,8 @@ def notify_devices_changed(owner: int) -> None:
         logger.debug('[NodeRegistry] devices.changed push skipped: %s', exc)
 
 
-# ── Admission ───────────────────────────────────────────────────────────
-
 @dataclass(frozen=True)
 class Admission:
-    """Outcome of one poll. ``state``: active | pending | conflict | unregistered | revoked."""
     state: str
     node_id: str
     fingerprint: str | None = None
@@ -233,12 +181,12 @@ class NodeRegistry:
         self.client = client
         self.prefix = f'{self.owner}:'
 
-    # ── record CAS ──────────────────────────────────────────────────────
     def _checked(self, row, definition):
         try:
-            value = validate(row['value'], definition)
-            if value['owner'] != self.owner or type(row['version']) is not int or row['version'] < 1:
-                raise ValueError('node registry record escaped its owner')
+            _rust_call('desktop_node_checked_row', {
+                'owner': self.owner, 'definition': definition,
+                'row': sanitize_json(row, nonjson_as_null=False),
+            })
         except (KeyError, TypeError, ValueError) as error:
             raise StorageError('database_integrity', 'Invalid node registry record') from error
         return row
@@ -272,23 +220,22 @@ class NodeRegistry:
 
     @staticmethod
     def policy_witness(node_id, row, *, active=False):
-        return {'id': node_id, 'version': row['version'] if row else 0,
-                'credential': row['value']['credentialId'] if row else None, 'active': active}
+        return _rust_call('desktop_node_policy_witness', {
+            'node_id': node_id, 'row': row, 'active': active,
+        }, sanitize=True)
 
     def policy_target(self, node_id):
-        """One snapshot for both route ownership and the durable commit witness."""
         row = self._node_row(node_id) if valid_node_id(node_id) else None
         if row is None or row['value']['state'] != 'active':
             return None
         return row['value'], self.policy_witness(node_id, row, active=True)
 
     def _bind_credential(self, credential_id: str, node_id: str) -> None:
-        """Write the credential index before the record it names (a hint, validated on read)."""
         key = self.prefix + credential_id
+        value = validate({'version': 1, 'owner': self.owner, 'credentialId': credential_id,
+                          'nodeId': node_id}, 'credentialIndex')
         while True:
             row = self._get(NAMESPACES['credentials'], key, 'credentialIndex')
-            value = validate({'version': 1, 'owner': self.owner, 'credentialId': credential_id,
-                              'nodeId': node_id}, 'credentialIndex')
             if row is not None and row['value'] == value:
                 return
             try:
@@ -304,7 +251,6 @@ class NodeRegistry:
             self._delete(NAMESPACES['credentials'], self.prefix + credential_id, row['version'])
 
     def _mutate(self, node_id: str, change, *, reset_policy=False):
-        """CAS-retry ``change(value) -> new value | None`` on one node record."""
         while True:
             row = self._node_row(node_id)
             if row is None:
@@ -329,7 +275,6 @@ class NodeRegistry:
                 if reset_policy:
                     raise NodeStateError('Device changed during confirmation. Refresh before retrying.') from error
 
-    # ── reads ───────────────────────────────────────────────────────────
     def get(self, node_id: str) -> dict | None:
         row = self._node_row(node_id) if valid_node_id(node_id) else None
         return None if row is None else row['value']
@@ -350,88 +295,57 @@ class NodeRegistry:
                 return out
             after = rows[-1]['key']
 
-    # ── pairing ─────────────────────────────────────────────────────────
     def record_pairing(self, *, node_id: str, credential_id: str, name: str, platform: str,
                        kind: str, previous_node_id: str = '') -> dict:
-        """A redeemed pairing: a pending node, or a pending replacement of an active one."""
         now = time.time()
-        pending = {'credentialId': credential_id, 'fingerprint': fingerprint(node_id, credential_id),
-                   'pairedAt': now, 'name': name[:80], 'platform': platform[:40], 'kind': kind}
         self._bind_credential(credential_id, node_id)
         key = self._node_key(node_id)
         superseded = []
         while True:
             row = self._node_row(node_id)
-            if row is not None and row['value']['state'] == 'active':
-                value = dict(row['value'])
-                previous = value.get('replacement')
-                if previous and previous['credentialId'] != credential_id:
-                    superseded.append(previous['credentialId'])
-                value['replacement'] = pending
-            else:
-                if row is not None and row['value']['credentialId'] != credential_id:
-                    superseded.append(row['value']['credentialId'])
-                predecessor = self.get(previous_node_id) if previous_node_id != node_id else None
-                value = {'version': 1, 'owner': self.owner, 'nodeId': node_id, 'state': 'pending',
-                         'credentialId': credential_id, 'fingerprint': pending['fingerprint'],
-                         'name': pending['name'], 'platform': pending['platform'], 'kind': kind,
-                         'origin': 'pairing', 'pairedAt': now, 'confirmedAt': None,
-                         'replacement': None, 'conflict': None,
-                         'predecessor': previous_node_id if predecessor else None}
-                if predecessor:
-                    value['predecessorCredentialId'] = predecessor['credentialId']
-            validate(value, 'nodeRecord')
+            predecessor = (self.get(previous_node_id)
+                           if (row is None or row['value']['state'] != 'active') and previous_node_id != node_id
+                           else None)
+            plan = _rust_call('desktop_node_plan_pairing', {
+                'owner': self.owner, 'node_id': node_id, 'credential_id': credential_id,
+                'name': name, 'platform': platform, 'kind': kind,
+                'previous_node_id': previous_node_id, 'now': now,
+                'row': row, 'predecessor': predecessor,
+            })
+            superseded.extend(plan['superseded'])
+            value = plan['value']
             try:
                 if row is None:
                     self._put(NAMESPACES['nodes'], key, value, 0)
                 else:
                     from lib.desktop import device_policy
-                    witness = dict(self.policy_witness(node_id, row, active=row['value']['state'] == 'active'),
-                                   next=value)
-                    device_policy.commit_node_metadata(self.owner, witness, client=self.client)
+                    device_policy.commit_node_metadata(self.owner, plan['witness'], client=self.client)
                 break
             except StorageError as error:
                 if error.code != 'database_conflict':
                     raise
-        # An unconfirmed earlier pairing of the same node ID is superseded by this one.
         self._revoke(superseded, node_id)
         audit_log('desktop_node_paired', owner_user_id=self.owner, node_id=node_id,
                   credential=credential_id, replacement=value['state'] == 'active')
         notify_devices_changed(self.owner)
         return value
 
-    # ── owner transitions ───────────────────────────────────────────────
     def confirm(self, node_id: str, *, name: str | None = None) -> dict:
         revoked, predecessors = [], []
 
         def change(value):
-            if value.get('predecessor'):
-                predecessors.append((value['predecessor'], value.pop('predecessorCredentialId', None)))
-                value['predecessor'] = None
-            if value['state'] == 'pending':
-                value['state'] = 'active'
-                value['confirmedAt'] = time.time()
-            elif value.get('replacement'):
-                new = value['replacement']
-                revoked.append(value['credentialId'])
-                value.update(credentialId=new['credentialId'], fingerprint=new['fingerprint'],
-                             platform=new['platform'], kind=new['kind'], pairedAt=new['pairedAt'],
-                             confirmedAt=time.time(), origin='pairing', replacement=None)
-                value['name'] = new['name'] or value['name']
-            elif not value.get('conflict') and not name:
-                raise NodeStateError('This node is already confirmed.')
-            value['conflict'] = None
-            if name:
-                value['name'] = name[:80]
-            return value
+            plan = _rust_call('desktop_node_plan_confirm', {
+                'value': value, 'name': name, 'now': time.time(),
+            })
+            revoked.extend(plan['revoked'])
+            predecessors.extend(tuple(p) for p in plan['predecessors'])
+            return plan['value']
 
         value = self._mutate(node_id, change, reset_policy=True)
         disconnected = self._revoke(revoked, node_id)
         for credential in revoked:
             self._unbind_credential(credential)
         for predecessor, credential in predecessors:
-            # Transfer is an intentional re-pair of the exact predecessor. A
-            # live twin or an older record with no binding is never retired here.
             if credential is None or _online(self.owner, predecessor):
                 continue
             try:
@@ -448,7 +362,6 @@ class NodeRegistry:
                 'disconnected': disconnected}
 
     def reject(self, node_id: str) -> dict:
-        """Refuse a pending node (forget it) or a pending replacement (keep the active node)."""
         row = self._node_row(node_id)
         if row is None:
             raise NodeNotFound(node_id)
@@ -457,11 +370,9 @@ class NodeRegistry:
         revoked = []
 
         def change(value):
-            if not value.get('replacement'):
-                raise NodeStateError('This node has no pairing waiting for confirmation.')
-            revoked.append(value['replacement']['credentialId'])
-            value['replacement'] = None
-            return value
+            plan = _rust_call('desktop_node_plan_reject', {'value': value})
+            revoked.extend(plan['revoked'])
+            return plan['value']
 
         value = self._mutate(node_id, change)
         self._revoke(revoked, node_id)
@@ -475,44 +386,30 @@ class NodeRegistry:
 
     def rename(self, node_id: str, name: str) -> dict:
         def change(value):
-            if value['name'] == name[:80]:
-                return None
-            value['name'] = name[:80]
-            return value
+            plan = _rust_call('desktop_node_plan_rename', {'value': value, 'name': name})
+            return plan['value'] if plan['changed'] else None
         value = self._mutate(node_id, change)
         notify_devices_changed(self.owner)
         return {'node_id': node_id, 'state': value['state']}
 
     def forget(self, node_id: str, *, reason: str = 'removed',
                expected_credential=None, transfer_to=None) -> dict:
-        """Revoke every credential of the node, disconnect it and delete its record.
-
-        The single removal path (owner DELETE, reject of a pending node,
-        credential revocation); it also drops the node's Home ceiling and
-        default-device marks (lib/desktop/device_policy.py).
-        """
         row = self._node_row(node_id)
-        if row is None:
-            raise NodeNotFound(node_id)
-        value = row['value']
-        if expected_credential is not None and value['credentialId'] != expected_credential:
-            raise NodeNotFound(node_id)
-        credentials = [value['credentialId']] + (
-            [value['replacement']['credentialId']] if value.get('replacement') else [])
+        target = self.policy_target(transfer_to[0]) if (row is not None and transfer_to) else None
+        plan = _rust_call('desktop_node_plan_forget', {
+            'node_id': node_id, 'row': row, 'expected_credential': expected_credential,
+            'transfer_to': list(transfer_to) if transfer_to else None,
+            'target_record': target[0] if target else None,
+        })
+        credentials = plan['credentials']
         from lib.desktop import device_policy
-        witness = dict(self.policy_witness(node_id, row), next=None)
-        target = self.policy_target(transfer_to[0]) if transfer_to else None
-        if transfer_to and (target is None or target[0]['credentialId'] != transfer_to[1]):
-            raise NodeStateError('Replacement changed. Refresh the device list.')
-        # Revoke before retiring the registry row. Credential cleanup is not
-        # part of the policy transaction and may already have run on conflict.
         disconnected = self._revoke(credentials, node_id)
         try:
             if target is None:
-                device_policy.forget_node(self.owner, node_id, nodes=(witness,), client=self.client)
+                device_policy.forget_node(self.owner, node_id, nodes=(plan['witness'],), client=self.client)
             else:
                 device_policy.transfer_node(self.owner, node_id, transfer_to[0],
-                                            nodes=(witness, target[1]), client=self.client)
+                                            nodes=(plan['witness'], target[1]), client=self.client)
         except StorageError as error:
             if error.code != 'database_conflict':
                 raise
@@ -528,24 +425,20 @@ class NodeRegistry:
                 'disconnected': disconnected}
 
     def forget_credential(self, credential_id: str) -> dict | None:
-        """The registry side of revoking one credential: forget the node it was issued to.
-
-        Revoking a pending replacement drops only the replacement.
-        """
         row = self._get(NAMESPACES['credentials'], self.prefix + credential_id, 'credentialIndex')
         if row is None:
             return None
         node_id = row['value']['nodeId']
         record = self.get(node_id)
-        if record is None:
-            self._unbind_credential(credential_id)
-            return None
-        if record['credentialId'] == credential_id:
+        action = _rust_call('desktop_node_plan_forget_credential', {
+            'credential_id': credential_id, 'record': record,
+        })['action']
+        if action == 'forget':
             try:
                 return self.forget(node_id, reason='credential_revoked', expected_credential=credential_id)
             except NodeNotFound:
                 return None
-        if (record.get('replacement') or {}).get('credentialId') == credential_id:
+        if action == 'reject':
             return self.reject(node_id)
         self._unbind_credential(credential_id)
         return None
@@ -558,65 +451,56 @@ class NodeRegistry:
             try:
                 revoke_key(credential, owner_user_id=self.owner, tenant_id=self.tenant_id)
             except LookupError:
-                pass  # already gone
+                pass
             disconnected.extend(disconnect_credential(credential, str(self.owner)))
         return disconnected
 
-    # ── poll admission ──────────────────────────────────────────────────
     def admit_poll(self, *, credential_id: str, agent_id: str, frame: Mapping) -> Admission:
-        """Decide whether one authenticated remote poll may reach the bridge."""
         if not valid_node_id(agent_id):
             return Admission('conflict', str(agent_id)[:128], reason='invalid_node_id')
         row = self._node_row(agent_id)
         value = row['value'] if row else None
-        if value is not None and value['credentialId'] == credential_id:
-            if value['state'] == 'pending':
-                return Admission('pending', agent_id, value['fingerprint'])
+        bound = None
+        if not (value and (value['credentialId'] == credential_id
+                           or (value.get('replacement') or {}).get('credentialId') == credential_id)):
+            index = self._get(NAMESPACES['credentials'], self.prefix + credential_id, 'credentialIndex')
+            if index is not None:
+                bound = self.get(index['value']['nodeId'])
+        plan = _rust_call('desktop_node_plan_admit_poll', {
+            'credential_id': credential_id, 'agent_id': agent_id,
+            'node_value': value, 'bound_value': bound,
+        })
+        action = plan['action']
+        if action == 'return':
+            return Admission(**plan['admission'])
+        if action == 'observe_boot':
             boot_id = frame.get('boot_id')
             boot = _observe_boot(self.owner, agent_id, boot_id if isinstance(boot_id, str) else '', frame)
             if boot == 'superseded':
                 self._record_conflict(agent_id, 'duplicate_boot', agent_id)
-                return Admission('conflict', agent_id, value['fingerprint'], 'duplicate_boot')
-            return Admission('active', agent_id, value['fingerprint'], restarted=boot == 'restarted',
-                             kind=value['kind'])
-        if value is not None and (value.get('replacement') or {}).get('credentialId') == credential_id:
-            return Admission('pending', agent_id, value['replacement']['fingerprint'])
-        index = self._get(NAMESPACES['credentials'], self.prefix + credential_id, 'credentialIndex')
-        if index is not None:
-            bound = self.get(index['value']['nodeId'])
-            if bound is not None and credential_id in (
-                    bound['credentialId'], (bound.get('replacement') or {}).get('credentialId')):
-                self._record_conflict(bound['nodeId'], 'credential_reused', agent_id)
-                return Admission('conflict', agent_id, None, 'credential_reused')
-        if value is not None:
-            # Another credential owns this node ID: a copied or forged identity.
-            self._record_conflict(agent_id, 'node_id_taken', agent_id)
-            return Admission('conflict', agent_id, None, 'node_id_taken')
+                return Admission('conflict', agent_id, plan['fingerprint'], 'duplicate_boot')
+            return Admission('active', agent_id, plan['fingerprint'], restarted=boot == 'restarted',
+                             kind=plan['kind'])
+        if action == 'conflict':
+            self._record_conflict(plan['conflict_node_id'], plan['reason'], plan['conflict_agent_id'])
+            return Admission(**plan['admission'])
         return self._adopt(credential_id, agent_id, frame)
 
     def _adopt(self, credential_id: str, agent_id: str, frame: Mapping) -> Admission:
         from lib.api_keys import get_key_by_id
         key = get_key_by_id(credential_id, owner_user_id=self.owner, tenant_id=self.tenant_id)
-        if key is None or key.get('revoked_at') or key.get('disabled'):
-            # Revoked after this poll authenticated (a held pending poll the
-            # owner rejected): the same refusal as a revoked credential.
-            return Admission('revoked', agent_id, reason='credential_revoked')
-        if (key.get('metadata') or {}).get('origin') == CREDENTIAL_ORIGIN:
-            return Admission('unregistered', agent_id, reason='node_unregistered')
+        plan = _rust_call('desktop_node_plan_adopt', {
+            'owner': self.owner, 'credential_id': credential_id, 'agent_id': agent_id,
+            'credential_origin': CREDENTIAL_ORIGIN, 'now': time.time(),
+            'frame': sanitize_json(dict(frame), nonjson_as_null=False),
+            'key': sanitize_json(key, nonjson_as_null=False),
+        })
+        if plan['action'] == 'return':
+            return Admission(**plan['admission'])
         self._bind_credential(credential_id, agent_id)
-        value = {'version': 1, 'owner': self.owner, 'nodeId': agent_id, 'state': 'active',
-                 'credentialId': credential_id, 'fingerprint': fingerprint(agent_id, credential_id),
-                 'name': str(frame.get('name') or key.get('name') or agent_id)[:80],
-                 'platform': str(frame.get('platform') or '')[:40],
-                 'kind': 'server' if frame.get('kind') == 'server' else 'computer',
-                 'origin': 'adopted', 'pairedAt': float(key.get('created_at') or time.time()),
-                 'confirmedAt': time.time(), 'replacement': None, 'conflict': None,
-                 'predecessor': None}
-        validate(value, 'nodeRecord')
         try:
             from lib.desktop import device_policy
-            witness = dict(self.policy_witness(agent_id, None), next=value)
-            device_policy.forget_node(self.owner, agent_id, nodes=(witness,), client=self.client)
+            device_policy.forget_node(self.owner, agent_id, nodes=(plan['witness'],), client=self.client)
         except StorageError as error:
             if error.code != 'database_conflict':
                 raise
@@ -630,12 +514,13 @@ class NodeRegistry:
         changed = []
 
         def change(value):
-            current = value.get('conflict') or {}
-            if current.get('reason') == reason and current.get('agentId') == agent_id[:256]:
+            plan = _rust_call('desktop_node_plan_record_conflict', {
+                'value': value, 'reason': reason, 'agent_id': agent_id, 'now': time.time(),
+            })
+            if not plan['changed']:
                 return None
-            value['conflict'] = {'reason': reason, 'agentId': agent_id[:256], 'at': time.time()}
             changed.append(True)
-            return value
+            return plan['value']
 
         try:
             self._mutate(node_id, change)

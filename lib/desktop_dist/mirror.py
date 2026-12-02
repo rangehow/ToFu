@@ -1,63 +1,22 @@
-"""lib/desktop_dist/mirror.py — keep a local copy of the published installers.
-
-The server cannot build Windows/macOS installers itself (PyInstaller cannot
-cross-compile, and this host has no Wine), but it CAN fetch each published
-asset from GitHub once, in the background, and then serve every client from
-local disk. That is the whole user-visible win either way: the install no
-longer depends on the client's route to the public GitHub network.
-
-Refresh policy
---------------
-* ``ensure_fresh`` is called from the status route on every poll. It is
-  cheap (a manifest-age check) and non-blocking: when the store is missing
-  or older than ``_DEFAULT_MAX_AGE_S`` it spawns ONE worker thread (single
-  flight — a second call while the worker runs changes nothing).
-* A store whose release is older than THIS server is known to be behind:
-  it re-checks for a newer release on the short ``_ERROR_RETRY_S`` cadence
-  instead of waiting out the max age. Such a check that finds the release
-  the store already holds stops at the probe (``store.mark_checked``); the
-  full verifying sync keeps its own cadence.
-* The visitor whose poll started a refresh gets their platform's installer
-  first (``prefer``); the other platforms follow.
-* A refresh downloads only what changed: an asset whose filename, size and
-  digest match the local entry is kept (a 115 MB installer is not
-  re-fetched every 6 h). A new release tag brings new filenames, which
-  simply miss and get fetched.
-* Failure is stale-while-revalidate: a failed probe or download keeps the
-  old artifacts servable and records ``last_error``; the next kick retries
-  after a short backoff (``_ERROR_RETRY_S``) rather than every poll.
-* Pruning happens only after a SUCCESSFUL probe, and only for mirrored
-  files absent from the current release — a locally-built artifact is never
-  the mirror's to delete.
-"""
-
+"""lib/desktop_dist/mirror.py — keep a local copy of published installers."""
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import os
 import threading
 import time
 
 from lib.log import get_logger
+from serverctl_pkg._rust_bridge import call as _rust_call
 
 from . import platforms, store
 
 logger = get_logger(__name__)
-
-_DEFAULT_MAX_AGE_S = int(os.environ.get('TOFU_DESKTOP_DIST_MAX_AGE_S',
-                                        6 * 3600))
+_DEFAULT_MAX_AGE_S = int(os.environ.get('TOFU_DESKTOP_DIST_MAX_AGE_S', 6 * 3600))
 _ERROR_RETRY_S = 60.0
-
-# Per-file acquisition ceilings; sequential mirror owns at most one .part.
 _DOWNLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024
 _DOWNLOAD_MAX_SECONDS = 30 * 60
-
-# Where an expected digest comes from: the release's own SHA256SUMS, read by
-# ``platforms.fetch_latest_release`` over HTTPS (integrity, not a publisher
-# signature).
 _RELEASE_DIGEST_SOURCE = 'release-sha256sums'
-
 _worker_lock = threading.Lock()
 _worker: threading.Thread | None = None
 
@@ -68,39 +27,21 @@ def is_running() -> bool:
 
 
 def stale(max_age_s: float = _DEFAULT_MAX_AGE_S) -> bool:
-    """True when a refresh is due, a recent failure cleared for retry, or
-    the store is behind this server and was not checked in the last
-    ``_ERROR_RETRY_S``."""
-    age = store.manifest_age_s()
-    if age is None:
-        return True
-    if age > max_age_s:
-        return True
-    err_age = store.last_error_age_s()
-    if err_age is not None:
-        return err_age > _ERROR_RETRY_S
-    checked_age = store.last_check_age_s()
-    return (store.behind_server() and checked_age is not None
-            and checked_age > _ERROR_RETRY_S)
+    return _rust_call('desktop_dist_mirror_stale', {
+        'store_dir': store._store_dir(), 'behind_server': store.behind_server(),
+        'max_age_s': max_age_s, 'error_retry_s': _ERROR_RETRY_S,
+    })
 
 
-def ensure_fresh(max_age_s: float = _DEFAULT_MAX_AGE_S, *,
-                 force: bool = False,
+def ensure_fresh(max_age_s: float = _DEFAULT_MAX_AGE_S, *, force: bool = False,
                  prefer: tuple[str, str] | None = None) -> bool:
-    """Kick a background refresh if due. Returns True iff a worker is running.
-
-    Never blocks the caller; never spawns a second worker while one runs.
-    ``prefer`` is the ``(os, arch)`` of the visitor whose poll asked; a
-    refresh this call starts downloads that platform first.
-    """
     if not force and not stale(max_age_s):
         return is_running()
     global _worker
     with _worker_lock:
         if _worker and _worker.is_alive():
             return True
-        _worker = threading.Thread(target=_refresh_safe,
-                                   args=(prefer, max_age_s),
+        _worker = threading.Thread(target=_refresh_safe, args=(prefer, max_age_s),
                                    name='desktop-dist-mirror', daemon=True)
         _worker.start()
     return True
@@ -111,180 +52,87 @@ def _refresh_safe(prefer: tuple[str, str] | None = None,
     try:
         refresh_now(prefer=prefer, max_age_s=max_age_s)
     except Exception as e:
-        logger.error('[DesktopDist] mirror refresh crashed: %s', e,
-                     exc_info=True)
+        logger.error('[DesktopDist] mirror refresh crashed: %s', e, exc_info=True)
         store.mark_refresh('', error=f'crash: {e}')
 
 
 def _file_sha256(path: str) -> str:
-    with open(path, 'rb') as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
+    return _rust_call('desktop_dist_mirror_file_sha256', {'path': path})
 
 
 def _release_sha256(asset: dict) -> str:
-    """Validate an optional GitHub release digest; absence is legacy only.
-
-    This verifies bytes against HTTPS release metadata, not a publisher
-    signature, and must never be advertised as signed auto-update trust.
-    """
-    digest = asset.get('digest')
-    if digest is None:
-        return ''
-    import re
-    if not isinstance(digest, str) or not re.fullmatch(
-            r'sha256:[0-9a-fA-F]{64}', digest):
-        raise ValueError('invalid release SHA-256 digest')
-    return digest.split(':', 1)[1].lower()
+    return _rust_call('desktop_dist_mirror_release_sha256', {'asset': asset})
 
 
 def refresh_now(prefer: tuple[str, str] | None = None,
                 max_age_s: float = _DEFAULT_MAX_AGE_S) -> bool:
-    """One synchronous refresh. Returns True on full success.
-
-    Synchronous on purpose: the worker thread wraps it, and tests drive it
-    directly. Per-asset failures degrade that asset only — the others still
-    land, the old file stays servable for the failed one, and the manifest
-    records the error so ``stale`` retries it.
-
-    When the probe finds the release the store already holds and its last
-    full sync is clean and younger than ``max_age_s``, nothing was published
-    since: the check is recorded and the verifying sync (which re-hashes
-    every installer) waits for its own cadence.
-    """
     rel = platforms.fetch_latest_release()
     if not rel:
         store.mark_refresh('', error='release probe failed')
         return False
-    tag = rel.get('tag') or ''
-    assets = rel.get('assets') or []
-    manifest = store.load_manifest()
-    synced_age = store.manifest_age_s()
-    if (tag and tag == manifest.get('tag') and not manifest.get('last_error')
-            and synced_age is not None and synced_age <= max_age_s):
+    tag, store_dir = rel.get('tag') or '', store._store_dir()
+    plan = _rust_call('desktop_dist_mirror_plan_refresh', {
+        'store_dir': store_dir, 'tag': tag, 'assets': rel.get('assets') or [],
+        'max_age_s': max_age_s,
+        'platform_rows': [list(r) for r in platforms._platform_assets()],
+        'prefer_rows': [list(r) for r in platforms._platform_rows_for(*prefer)] if prefer else [],
+    })
+    if plan['action'] == 'checked':
         store.mark_checked()
         return True
-
-    wanted: dict = {}
-    for row in platforms._platform_assets():
-        _os, _arch, label, pattern, _min = row
-        hit = next((a for a in assets
-                    if store.artifact_path(a.get('name', '')) is not None
-                    and fnmatch.fnmatch(a.get('name', ''), pattern)), None)
-        if hit:
-            wanted[hit['name']] = (row, hit)
-    if not wanted:
+    if plan['action'] == 'no_matching_assets':
         store.mark_refresh(tag, error='release carried no matching assets')
         return False
 
-    order = list(wanted.items())
-    if prefer:
-        first = platforms._platform_rows_for(*prefer)
-        order.sort(key=lambda item: item[1][0] not in first)
-
-    existing = store.artifacts()
     ok = True
-    for name, (row, asset) in order:
-        _os, _arch, label, _pattern, _min = row
-        dest = store.artifact_path(name)
-        if dest is None:  # Defensive: wanted is already filtered above.
-            ok = False
-            logger.warning('[DesktopDist] refused unsafe release asset %r',
-                           name)
+    for item in plan['items']:
+        act = item['action']
+        if act in ('skip_built', 'skip_unchanged'):
             continue
-        cur = existing.get(name)
-        if (cur or {}).get('source') == 'built' and os.path.isfile(dest):
-            # The on-server build of this server's own code shares the
-            # release asset's file name; replacing it would silently hand
-            # visitors the published build again.
-            continue
-        try:
-            expected_sha = _release_sha256(asset)
-            expected_size = asset.get('size')
-            if expected_size is not None and (
-                    type(expected_size) is not int or expected_size <= 0):
-                raise ValueError('invalid release asset size')
-            if (cur and os.path.isfile(dest)
-                    and expected_size is not None
-                    and cur.get('size') == expected_size
-                    and os.path.getsize(dest) == expected_size
-                    and (not expected_sha or (
-                        cur.get('sha256') == expected_sha
-                        and _file_sha256(dest) == expected_sha))):
-                if expected_sha:
-                    store.record_artifact(dict(cur, release_sha256=expected_sha,
-                                               integrity_source=_RELEASE_DIGEST_SOURCE))
-                continue
-            size, sha = _download(asset['url'], dest + '.part')
-            if expected_size is not None and size != expected_size:
-                raise ValueError('download size differs from release metadata')
-            if expected_sha and sha != expected_sha:
-                raise ValueError('download SHA-256 differs from release metadata')
-            os.replace(dest + '.part', dest)
-        except Exception as e:
+        name = item['name']
+        if act in ('unsafe', 'error'):
             ok = False
             logger.warning('[DesktopDist] download of %s failed: %s',
-                           name, e)
+                           name, item.get('error') or 'unsafe release asset')
+            continue
+        dest = item['dest']
+        try:
+            if act == 'verify_local' and _file_sha256(dest) == item['expected_sha']:
+                store.record_artifact(dict(item['cur'], release_sha256=item['expected_sha'],
+                                           integrity_source=_RELEASE_DIGEST_SOURCE))
+                continue
+            size, sha = _download(item['url'], dest + '.part')
+            entry = _rust_call('desktop_dist_mirror_finalize_download', {
+                'part_path': dest + '.part', 'dest_path': dest, 'size': size, 'sha': sha,
+                'expected_size': item['expected_size'], 'expected_sha': item['expected_sha'],
+                'os': item['os'], 'arch': item['arch'], 'label': item['label'],
+                'filename': name, 'tag': tag, 'release_digest_source': _RELEASE_DIGEST_SOURCE,
+            })
+        except Exception as e:
+            ok = False
+            logger.warning('[DesktopDist] download of %s failed: %s', name, e)
             try:
                 if os.path.isfile(dest + '.part'):
                     os.remove(dest + '.part')
             except OSError as rm_err:
                 logger.debug('[DesktopDist] .part cleanup failed: %s', rm_err)
             continue
-        store.record_artifact({
-            'os': _os, 'arch': _arch, 'label': label, 'filename': name,
-            'size': size, 'sha256': sha, 'source': 'mirrored',
-            'release_sha256': expected_sha,
-            'integrity_source': (_RELEASE_DIGEST_SOURCE if expected_sha
-                                 else 'computed-only'),
-            'version': tag.lstrip('v'), 'kind': 'full',
-            'fetched_at': time.time(),
-        })
-        logger.info('[DesktopDist] mirrored %s (%d bytes, sha256 %.12s)',
-                    name, size, sha)
+        store.record_artifact(entry)
+        logger.info('[DesktopDist] mirrored %s (%d bytes, sha256 %.12s)', name, size, sha)
 
-    # Only a successful probe may prune, and only files the release no
-    # longer carries — built artifacts are excluded inside remove_not_in.
-    # AND never strand a platform: when the old file's replacement failed to
-    # land, the old file stays servable (stale beats absent).
-    keep = set(wanted)
-    arts = store.artifacts()
-    for name, entry in arts.items():
-        if name in keep or (entry or {}).get('source') != 'mirrored':
-            continue
-        # A mirrored copy of the retired controlled-end artifact strands
-        # nothing: prune it.
-        if (entry or {}).get('kind', 'full') != 'full':
-            continue
-        served = any(
-            n != name and (e or {}).get('os') == (entry or {}).get('os')
-            and (e or {}).get('arch') == (entry or {}).get('arch')
-            and (e or {}).get('kind', 'full') == (entry or {}).get(
-                'kind', 'full')
-            and (store.artifact_path(n) is not None)
-            and os.path.isfile(store.artifact_path(n))
-            and not os.path.islink(store.artifact_path(n))
-            for n, e in arts.items())
-        if not served:
-            keep.add(name)
-            logger.warning('[DesktopDist] keeping stale %s — its replacement '
-                           'never landed, so pruning it would strand the '
-                           'platform', name)
-    store.remove_not_in(keep, sources=('mirrored',))
+    keep_res = _rust_call('desktop_dist_mirror_keep_set', {
+        'store_dir': store_dir, 'wanted_names': plan['wanted_names'],
+    })
+    for stale_name in keep_res['kept_stale']:
+        logger.warning('[DesktopDist] keeping stale %s — replacement missing', stale_name)
+    store.remove_not_in(keep_res['keep'], sources=('mirrored',))
     store.mark_refresh(tag, error=None if ok else 'some assets failed')
     return ok
 
 
 def _download(url: str, dest_part: str) -> tuple:
-    """Stream ``url`` to ``dest_part``; return ``(size, sha256_hex)``.
-
-    Writes ONLY the ``.part`` path — the caller's ``os.replace`` is what
-    makes a completed download visible, so a killed refresh never leaves a
-    truncated file under the final name.
-    """
     from lib.http_transport.client import http_stream
-    h = hashlib.sha256()
-    size = 0
-    deadline = time.monotonic() + _DOWNLOAD_MAX_SECONDS
+    h, size, deadline = hashlib.sha256(), 0, time.monotonic() + _DOWNLOAD_MAX_SECONDS
     with http_stream('GET', url, timeout=60,
                      headers={'Accept': 'application/octet-stream'}) as resp:
         if resp.status_code != 200:

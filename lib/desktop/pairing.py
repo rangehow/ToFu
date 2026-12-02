@@ -1,34 +1,9 @@
 #!/usr/bin/env python3
-"""lib/desktop/pairing.py — pairing-code store + LAN discovery responder.
-
-The pairing-code UX (docs/modules/remote_execution.md): a 6-digit
-one-time code is minted by the panel (POST /api/v1/desktop/pair-code,
-authenticated) and consumed by the agent (POST /api/desktop/pair, NOT
-authenticated — the code IS the credential) to exchange for an
-agents:bridge key.
-
-The PAIRING-STORE is durable in the Home's storage authority
-(contracts/desktop_node_registry_v1.schema.json, ``pairings`` and
-``pairing_index``): a pairing the owner just copied survives a Home restart
-and both runtime processes. Persistence does not widen the attack window:
-the expiry is absolute, redemption is one CAS from ``open`` to
-``redeemed``, and only digests of the code and link secret are stored.
-The per-IP failure budget below is transport state and stays in memory.
-Redemption mints a credential for a *pending* node that the owner confirms
-(lib/desktop/node_registry.py).
-
-The LAN DISCOVERY RESPONDER is the optional rung-B auto-discovery
-(§11.2.1): a UDP responder that advertises `http://<lan-ip>:15000` to a
-broadcast probe. ON by default since 2026-08-04 (set
-TOFU_DESKTOP_LAN_DISCOVERY=0 to disable); it also stays silent when the
-server bound loopback-only, because advertising an unreachable LAN url
-would send every discovering agent to a dead address. mDNS is
-deliberately NOT used — corporate networks filter multicast; a plain UDP
-broadcast with an HMAC'd response is the v1 primitive.
-"""
-
+"""lib/desktop/pairing.py — pairing-code store + LAN discovery responder."""
 from __future__ import annotations
 
+import base64
+from dataclasses import dataclass
 import hashlib
 import hmac
 import os
@@ -37,25 +12,22 @@ import selectors
 import socket
 import threading
 import time
-import uuid
-from dataclasses import dataclass
 from typing import Optional
+import uuid
 
 from lib.identity import require_user_id
 from lib.log import get_logger
+from serverctl_pkg._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
-# The pairing-code alphabet: 6 digits. 1e6 space × 300 s TTL × the per-IP
-# failure budget below = the one-time-code posture; a code is one-shot.
 _CODE_ALPHABET = '0123456789'
 _CODE_LEN = 6
-_CODE_TTL_S = 300  # 5 minutes (contracts/desktop_node_v1 x-pairing.ttl_seconds)
+_CODE_TTL_S = 300
 
-# LAN discovery v1 magic + version. The probe is exactly this many bytes;
-# anything else is dropped (a cheap "is this even our protocol" gate).
-_LAN_MAGIC = b'TOFU-DESKTOP-DISC\x01'  # 16 bytes: magic + version
-_LAN_BIND = ('', 15001)  # adjacent to the app; not a privileged port
+_LAN_MAGIC = b'TOFU-DESKTOP-DISC\x01'
+_LAN_BIND = ('', 15001)
+
 
 @dataclass(frozen=True, slots=True)
 class PairingIdentity:
@@ -75,36 +47,16 @@ class PairingIdentity:
 
 
 _IP_LOCK = threading.Lock()
-
-# ── Per-IP global failure budget ──
-# The per-code 3-attempt lockout is BY DESIGN not enough: an attacker who
-# keeps guessing NEW random codes gets a fresh budget on every attempt, so
-# 1e6 codes × unlimited fresh attempts = brute-forceable. The boundary that
-# actually matters is the attacker's ATTEMPT RATE, not a single code's
-# retry count (owner 2026-08-04, verified gap); this per-IP budget is the
-# boundary.
-# Mechanism: each failed pair-exchange from an IP records a timestamp;
-# N failures inside the window trips a cooldown during which the IP gets
-# 429 BEFORE its code is even looked up. A successful exchange resets the
-# IP's slate (a legit agent retrying after a transient failure is not
-# punished forever).
-_IP_FAIL_WINDOW_S = 60   # sliding window for counting failures
-_IP_FAIL_BUDGET = 10     # failures inside the window that trip the block
-_IP_BLOCK_S = 300        # cooldown once the budget trips
-
-_IP_FAILS: dict[str, list[float]] = {}   # ip -> failure timestamps
-_IP_BLOCKED: dict[str, float] = {}       # ip -> blocked-until epoch
+_IP_FAIL_WINDOW_S = 60
+_IP_FAIL_BUDGET = 10
+_IP_BLOCK_S = 300
+_IP_FAILS: dict[str, list[float]] = {}
+_IP_BLOCKED: dict[str, float] = {}
 
 
 def _now() -> float:
     return time.time()
 
-
-# ── Durable pairings (contracts/desktop_node_registry_v1.schema.json) ──
-# A pairing lives in the Home's storage authority, so a restart neither loses
-# a link the owner just copied nor extends it: ``expiresAt`` is absolute.
-# Neither the code nor the link secret is stored in clear; redemption finds
-# the pairing through a digest index and claims it with one CAS.
 
 def _registry_contract():
     from lib.desktop.node_registry import CONTRACT, NAMESPACES, validate
@@ -117,7 +69,7 @@ def _client(write: bool = False):
 
 
 def _digest(kind: str, secret: str) -> str:
-    return hashlib.sha256(f'tofu-pairing/v1\0{kind}\0{secret}'.encode('utf-8')).hexdigest()
+    return _rust_call('desktop_pairing_digest', {'kind': kind, 'secret': secret})
 
 
 def _get(namespace: str, key: str):
@@ -159,7 +111,6 @@ def _owner_pairings(owner_id: int) -> list[dict]:
 
 
 def _retire(row: dict) -> None:
-    """Delete one finished pairing and the index records that still name it."""
     _contract, namespaces, _validate = _registry_contract()
     value = row['value']
     for kind, digest in (('code', value['codeDigest']), ('link', value['linkDigest'])):
@@ -171,22 +122,25 @@ def _retire(row: dict) -> None:
 
 
 def _sweep(owner_id: int) -> None:
-    """Retire the owner's expired or redeemed pairings (bounded by what they minted)."""
-    now = _now()
-    for row in _owner_pairings(owner_id):
-        if row['value']['state'] != 'open' or row['value']['expiresAt'] <= now:
-            _retire(row)
+    _contract, namespaces, _validate = _registry_contract()
+    to_retire = _rust_call('desktop_pairing_sweep_plan', {
+        'rows': _owner_pairings(owner_id), 'now': _now(),
+    })
+    for item in to_retire:
+        for idx_key in item['index_keys']:
+            index = _get(namespaces['pairing_index'], idx_key)
+            if index is not None and index['value'].get('pairingKey') == item['key']:
+                _delete(namespaces['pairing_index'], idx_key, index['version'])
+        _delete(namespaces['pairings'], item['key'], item['version'])
 
 
 def generate_code() -> str:
-    """A fresh 6-digit pairing code (uniqueness is claimed by its index record)."""
     return ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LEN))
 
 
 def mint_code(
     identity: PairingIdentity, ttl: int | None = None,
 ) -> tuple[str, float]:
-    """Mint a code bound to one complete authenticated identity."""
     if not isinstance(identity, PairingIdentity):
         raise TypeError('desktop pairing requires PairingIdentity')
     code, _link_secret, expires_at = mint_pairing(identity, ttl)
@@ -194,20 +148,19 @@ def mint_code(
 
 
 def _claim_index(namespaces, kind: str, secret: str, pairing_key: str) -> bool:
-    """Point the digest index at this pairing unless an open pairing holds it."""
     from lib.agent_core.storage_errors import StorageError
     key = f'{kind}:{_digest(kind, secret)}'
-    value = {'version': 1, 'pairingKey': pairing_key}
     current = _get(namespaces['pairing_index'], key)
-    version = 0
-    if current is not None:
-        holder = _get(namespaces['pairings'], current['value'].get('pairingKey') or '')
-        if (holder is not None and holder['value']['state'] == 'open'
-                and holder['value']['expiresAt'] > _now()):
-            return False
-        version = current['version']
+    holder = (_get(namespaces['pairings'], current['value'].get('pairingKey') or '')
+              if current is not None else None)
+    plan = _rust_call('desktop_pairing_claim_index_check', {
+        'kind': kind, 'secret': secret, 'pairing_key': pairing_key,
+        'current': current, 'holder': holder, 'now': _now(),
+    })
+    if not plan['can_claim']:
+        return False
     try:
-        _put(namespaces['pairing_index'], key, value, version)
+        _put(namespaces['pairing_index'], plan['key'], plan['value'], plan['version'])
         return True
     except StorageError as error:
         if error.code == 'database_conflict':
@@ -218,13 +171,6 @@ def _claim_index(namespaces, kind: str, secret: str, pairing_key: str) -> bool:
 def mint_pairing(
     identity: PairingIdentity, ttl: int | None = None,
 ) -> tuple[str, str, float]:
-    """Mint one pairing: a typeable 6-digit code and a link secret.
-
-    Both name the SAME one-shot pairing record: redeeming either consumes
-    both. The link secret (``x-pairing.link_secret_bytes`` of entropy) travels
-    inside the pairing link (contracts/desktop_node_v1.schema.json) and is
-    never typed.
-    """
     if not isinstance(identity, PairingIdentity):
         raise TypeError('desktop pairing requires PairingIdentity')
     if ttl is None:
@@ -238,19 +184,19 @@ def mint_pairing(
     pairing_key = f'{identity.owner_user_id}:{pairing_id}'
     expires_at = _now() + ttl
     code = generate_code()
-    record = {
-        'version': 1, 'owner': identity.owner_user_id,
-        'accountUserId': identity.account_user_id, 'tenantId': identity.tenant_id,
-        'pairingId': pairing_id, 'expiresAt': expires_at, 'state': 'open',
-        'codeDigest': _digest('code', code), 'linkDigest': _digest('link', link_secret),
-        'redeemedBy': None,
-    }
-    # The record precedes its index entries: an index always names a record.
-    _put(namespaces['pairings'], pairing_key, validate(record, 'pairingRecord'), 0)
+    record = _rust_call('desktop_pairing_build_record', {
+        'owner': identity.owner_user_id,
+        'account_user_id': identity.account_user_id,
+        'tenant_id': identity.tenant_id,
+        'pairing_id': pairing_id,
+        'expires_at': expires_at,
+        'code': code,
+        'link_secret': link_secret,
+    })
+    _put(namespaces['pairings'], pairing_key, record, 0)
     if not _claim_index(namespaces, 'link', link_secret, pairing_key):
         raise RuntimeError('pairing link secret collided')
     while not _claim_index(namespaces, 'code', code, pairing_key):
-        # Another open pairing holds this 6-digit code: draw again.
         code = generate_code()
         record['codeDigest'] = _digest('code', code)
         row = _get(namespaces['pairings'], pairing_key)
@@ -259,17 +205,11 @@ def mint_pairing(
 
 
 def consume_code(code: str, *, node_id: str = '') -> Optional[PairingIdentity]:
-    """Redeem a code or link secret once; its identity on success, else ``None``.
-
-    The pairing is claimed by one CAS from ``open`` to ``redeemed``: two
-    concurrent redemptions (or a replay after a Home restart) cannot both
-    win. The redeemed record is retired by the owner's next mint.
-    """
     from lib.agent_core.storage_errors import StorageError
     secret = (code or '').strip()
     if not secret:
         return None
-    _contract, namespaces, validate = _registry_contract()
+    _contract, namespaces, _validate = _registry_contract()
     for kind in ('link', 'code'):
         digest = _digest(kind, secret)
         index = _get(namespaces['pairing_index'], f'{kind}:{digest}')
@@ -280,90 +220,74 @@ def consume_code(code: str, *, node_id: str = '') -> Optional[PairingIdentity]:
             row = _get(namespaces['pairings'], pairing_key)
             if row is None:
                 return None
-            value = validate(dict(row['value']), 'pairingRecord')
-            if (value['state'] != 'open' or value['expiresAt'] <= _now()
-                    or value[f'{kind}Digest'] != digest):
+            tx = _rust_call('desktop_pairing_consume_transition', {
+                'kind': kind, 'digest': digest, 'now': _now(),
+                'node_id': node_id, 'value': row['value'],
+            })
+            if not tx['matched']:
                 return None
-            value['state'] = 'redeemed'
-            value['redeemedBy'] = node_id or None
             try:
-                _put(namespaces['pairings'], pairing_key, value, row['version'])
+                _put(namespaces['pairings'], pairing_key, tx['value'], row['version'])
             except StorageError as error:
                 if error.code == 'database_conflict':
                     continue
                 raise
-            return PairingIdentity(owner_user_id=value['owner'],
-                                   account_user_id=value['accountUserId'],
-                                   tenant_id=value['tenantId'])
+            return PairingIdentity(
+                owner_user_id=tx['owner'],
+                account_user_id=tx['account_user_id'],
+                tenant_id=tx['tenant_id'],
+            )
     return None
 
 
 def ip_fail_budget_exceeded(ip: str) -> bool:
-    """True when *ip* is inside a cooldown after exhausting its failure
-    budget. Checked BEFORE the code is consumed — a blocked IP cannot even
-    attempt (that is what makes the rate bound real, not cosmetic)."""
     ip = ip or '<unknown>'
     now = _now()
     with _IP_LOCK:
-        blocked_until = _IP_BLOCKED.get(ip)
-        if blocked_until is not None:
-            if blocked_until > now:
-                return True
-            del _IP_BLOCKED[ip]  # cooldown expired
-        fails = [t for t in _IP_FAILS.get(ip) or []
-                 if now - t < _IP_FAIL_WINDOW_S]
-        _IP_FAILS[ip] = fails
-        return len(fails) >= _IP_FAIL_BUDGET
+        res = _rust_call('desktop_pairing_ip_budget_check', {
+            'blocked_until': _IP_BLOCKED.get(ip),
+            'fails': list(_IP_FAILS.get(ip) or []),
+            'now': now, 'window_s': _IP_FAIL_WINDOW_S, 'budget': _IP_FAIL_BUDGET,
+        })
+        if res['clear_blocked']:
+            _IP_BLOCKED.pop(ip, None)
+        if res['fails'] is not None:
+            _IP_FAILS[ip] = res['fails']
+        return res['exceeded']
 
 
 def record_pair_failure(ip: str) -> None:
-    """Record one failed pair-exchange from *ip*; trip the block at budget."""
     ip = ip or '<unknown>'
     now = _now()
     with _IP_LOCK:
-        fails = [t for t in _IP_FAILS.get(ip) or []
-                 if now - t < _IP_FAIL_WINDOW_S]
-        fails.append(now)
-        _IP_FAILS[ip] = fails
-        if len(fails) >= _IP_FAIL_BUDGET:
-            _IP_BLOCKED[ip] = now + _IP_BLOCK_S
+        res = _rust_call('desktop_pairing_ip_record_failure', {
+            'fails': list(_IP_FAILS.get(ip) or []),
+            'now': now, 'window_s': _IP_FAIL_WINDOW_S,
+            'budget': _IP_FAIL_BUDGET, 'block_s': _IP_BLOCK_S,
+        })
+        _IP_FAILS[ip] = res['fails']
+        if res['tripped']:
+            _IP_BLOCKED[ip] = res['blocked_until']
             logger.warning('[DesktopPairing] IP %s blocked for %ds after '
                            '%d pair-exchange failures in %ds',
-                           ip, _IP_BLOCK_S, len(fails), _IP_FAIL_WINDOW_S)
+                           ip, _IP_BLOCK_S, len(res['fails']), _IP_FAIL_WINDOW_S)
 
 
 def record_pair_success(ip: str) -> None:
-    """A successful exchange clears the IP's failure slate — a legit agent
-    retrying after a transient failure is not punished forever."""
     ip = ip or '<unknown>'
     with _IP_LOCK:
         _IP_FAILS.pop(ip, None)
 
 
 def pending_codes(owner_user_id: int) -> list[dict]:
-    """The caller's still-open pairings (no secrets): the panel's countdown."""
     owner_id = require_user_id(owner_user_id, context='desktop pairing list')
-    now = _now()
-    return [{'pairing_id': row['value']['pairingId'], 'expires_at': row['value']['expiresAt'],
-             'remaining': max(0, int(row['value']['expiresAt'] - now))}
-            for row in _owner_pairings(owner_id)
-            if row['value']['state'] == 'open' and row['value']['expiresAt'] > now]
+    return _rust_call('desktop_pairing_pending_codes', {
+        'rows': _owner_pairings(owner_id), 'now': _now(),
+    })
 
-
-# ═══════════════════════════════════════════════════════════════════
-#  LAN discovery responder (optional rung B, §11.2.1)
-# ═══════════════════════════════════════════════════════════════════
 
 class LanDiscoveryResponder:
-    """UDP broadcast responder for local-network auto-discovery.
-
-    On by default (TOFU_DESKTOP_LAN_DISCOVERY=0 to disable). Listens on
-    UDP 15001 (adjacent to the app); on receiving the exact probe magic
-    replies with the server's LAN url + an HMAC (key = a per-process
-    random, so a non-Tofu box that happens to listen on 15001 cannot be
-    spoofed into advertising a hostile url). Best-effort: start() never
-    raises on a busy port — it just stays silent and logs at warning.
-    """
+    """UDP broadcast responder for local-network auto-discovery."""
 
     def __init__(self, url: str, bind: tuple = _LAN_BIND):
         self.url = url
@@ -380,23 +304,17 @@ class LanDiscoveryResponder:
         return hmac.new(self._secret.encode(), nonce, hashlib.sha256).digest()
 
     def _handle(self, data: bytes, addr) -> None:
-        if data == _LAN_MAGIC:
-            # Reply: HMAC(nonce=url) || url. The agent verifies the HMAC
-            # with the same shared-secret derived from... we can't share a
-            # secret with an unknown agent, so instead the agent TRUSTS the
-            # first responder on the LAN for the short discovery window —
-            # acceptable because the response is a LOOPBACK url the agent
-            # then probes against /api/health (which authenticates). A
-            # hostile LAN responder advertising a loopback url is useless:
-            # the agent would probe its OWN loopback and get nothing.
-            payload = self.url.encode('utf-8')
-            mac = hashlib.sha256(
-                (self._secret + self.url).encode()).digest()[:16]
+        reply_b64 = _rust_call('desktop_pairing_lan_reply', {
+            'data_b64': base64.b64encode(data).decode('ascii'),
+            'magic_b64': base64.b64encode(_LAN_MAGIC).decode('ascii'),
+            'secret': self._secret,
+            'url': self.url,
+        })
+        if reply_b64 is not None:
             try:
-                self._sock.sendto(mac + payload, addr)
+                self._sock.sendto(base64.b64decode(reply_b64), addr)
             except OSError as e:
-                logger.debug('[DesktopPairing] discovery reply to %s '
-                             'failed: %s', addr, e)
+                logger.debug('[DesktopPairing] discovery reply to %s failed: %s', addr, e)
 
     def _loop(self) -> None:
         current_thread = threading.current_thread()
@@ -405,8 +323,6 @@ class LanDiscoveryResponder:
         if sock is None or wake_reader is None:
             return
         try:
-            # A selector has no descriptor-number ceiling; select() rejects
-            # the descriptors above 1024 that a long-lived server reaches.
             with selectors.DefaultSelector() as selector:
                 try:
                     selector.register(sock, selectors.EVENT_READ)
@@ -421,8 +337,7 @@ class LanDiscoveryResponder:
                             data, addr = sock.recvfrom(1024)
                             self._handle(data, addr)
                 except (OSError, ValueError) as exc:
-                    logger.debug(
-                        '[DesktopPairing] discovery wait ended: %s', exc)
+                    logger.debug('[DesktopPairing] discovery wait ended: %s', exc)
                     return
         finally:
             with self._lifecycle_lock:
@@ -438,9 +353,7 @@ class LanDiscoveryResponder:
                 try:
                     endpoint.close()
                 except OSError as exc:
-                    logger.debug(
-                        '[DesktopPairing] discovery socket close failed: %s',
-                        exc)
+                    logger.debug('[DesktopPairing] discovery socket close failed: %s', exc)
 
     def is_running(self) -> bool:
         with self._lifecycle_lock:
@@ -451,9 +364,7 @@ class LanDiscoveryResponder:
             if self._thread is not None and self._thread.is_alive():
                 return True
             self._close_sockets_locked()
-            sock = None
-            wake_reader = None
-            wake_writer = None
+            sock = wake_reader = wake_writer = None
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -464,32 +375,26 @@ class LanDiscoveryResponder:
                     if endpoint is not None:
                         endpoint.close()
                 logger.warning('[DesktopPairing] LAN discovery responder could '
-                               'not bind %s — staying silent: %s', self.bind,
-                               exc)
+                               'not bind %s — staying silent: %s', self.bind, exc)
                 return False
             self._sock = sock
             self._wake_reader = wake_reader
             self._wake_writer = wake_writer
             self._stop.clear()
             thread = threading.Thread(
-                target=self._loop, daemon=True,
-                name='tofu-desktop-lan-discovery')
+                target=self._loop, daemon=True, name='tofu-desktop-lan-discovery')
             self._thread = thread
             try:
                 thread.start()
             except Exception as exc:
                 self._thread = None
                 self._close_sockets_locked()
-                logger.warning(
-                    '[DesktopPairing] LAN discovery thread failed to start: %s',
-                    exc)
+                logger.warning('[DesktopPairing] LAN discovery thread failed to start: %s', exc)
                 return False
-        logger.info('[DesktopPairing] LAN discovery responder listening on '
-                    'UDP %s', self.bind[1])
+        logger.info('[DesktopPairing] LAN discovery responder listening on UDP %s', self.bind[1])
         return True
 
     def stop(self, timeout: float = 2.0) -> bool:
-        """Wake and bounded-join the exact responder owner."""
         with self._lifecycle_lock:
             self._stop.set()
             thread = self._thread
@@ -501,8 +406,7 @@ class LanDiscoveryResponder:
             try:
                 wake_writer.send(b'\x00')
             except OSError as exc:
-                logger.debug(
-                    '[DesktopPairing] discovery wake failed: %s', exc)
+                logger.debug('[DesktopPairing] discovery wake failed: %s', exc)
         try:
             wait_seconds = max(0.0, float(timeout))
         except (TypeError, ValueError, OverflowError):
@@ -519,12 +423,6 @@ class LanDiscoveryResponder:
 
 
 def lan_ip() -> str:
-    """Best-effort primary LAN IPv4 for this host ('' when indeterminate).
-
-    The UDP "connect" trick sends NO traffic — it only makes the kernel
-    pick the outbound interface, whose address is what LAN peers should
-    use to reach us. TEST-NET-1 (192.0.2.1) is deliberately unroutable.
-    """
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -537,51 +435,26 @@ def lan_ip() -> str:
         return ''
 
 
-#: Bind hosts that mean "not reachable from the LAN" — the responder
-#: must stay silent on these or it would advertise a dead address.
 _LOOPBACK_BINDS = frozenset({'127.0.0.1', 'localhost', '::1'})
 
 
 def lan_discovery_refusal(environ, *, bind_host: str = '') -> str | None:
-    """Why LAN discovery is not allowed here, or ``None`` when it is.
-
-    ``'disabled'`` — TOFU_DESKTOP_LAN_DISCOVERY=0; ``'loopback_bind'`` — the
-    server's effective bind is loopback-only, so an advertised LAN url would
-    be unreachable. Policy only: no socket, interface or network probe.
-    """
-    if (environ.get('TOFU_DESKTOP_LAN_DISCOVERY') or '').strip() == '0':
-        return 'disabled'
-    if (bind_host or '').strip().lower() in _LOOPBACK_BINDS:
-        return 'loopback_bind'
-    return None
+    return _rust_call('desktop_pairing_lan_refusal', {
+        'env_val': environ.get('TOFU_DESKTOP_LAN_DISCOVERY') or '',
+        'bind_host': bind_host or '',
+    })
 
 
 def maybe_start_responder(port: int, environ=None,
                           bind: tuple | None = None,
                           bind_host: str = ''):
-    """Start the LAN discovery responder unless explicitly disabled.
-
-    ON by default since 2026-08-04 (owner: LAN pairing is the primary
-    agent-attach flow and must not need an env var); set
-    TOFU_DESKTOP_LAN_DISCOVERY=0 to disable. ``bind_host`` is the server's
-    effective bind — a loopback-only bind makes the advertised LAN url
-    unreachable, so the responder stays silent then.
-
-    Returns the running responder, or ``None`` when disabled / impossible.
-    This is THE wiring the class never had (owner review 2026-08-03: the
-    responder was only ever instantiated in tests, so rung B could never
-    answer in production) — server.py calls this from
-    ``_start_background_workers``. ``bind`` exists for tests (ephemeral
-    port); production keeps ``_LAN_BIND``.
-    """
     env = os.environ if environ is None else environ
     refusal = lan_discovery_refusal(env, bind_host=bind_host)
     if refusal == 'disabled':
         return None
     if refusal == 'loopback_bind':
         logger.debug('[DesktopPairing] LAN discovery skipped — server bound '
-                     'loopback-only (%s), advertising would be a lie',
-                     bind_host)
+                     'loopback-only (%s), advertising would be a lie', bind_host)
         return None
     ip = lan_ip()
     if not ip:
@@ -592,20 +465,14 @@ def maybe_start_responder(port: int, environ=None,
                                       bind=bind or _LAN_BIND)
     if not responder.start():
         return None
-    logger.info('[DesktopPairing] LAN discovery responder advertising %s',
-                responder.url)
+    logger.info('[DesktopPairing] LAN discovery responder advertising %s', responder.url)
     return responder
 
 
-__all__ = ['generate_code', 'mint_code', 'mint_pairing', 'consume_code', 'pending_codes',
-           'LanDiscoveryResponder', 'lan_ip', 'maybe_start_responder',
-           'ip_fail_budget_exceeded', 'record_pair_failure',
-           'record_pair_success',
-           '_CODE_TTL_S', '_LAN_MAGIC', '_LAN_BIND',
-           '_IP_FAIL_BUDGET', '_IP_BLOCK_S']
-__all__ = ['generate_code', 'mint_code', 'mint_pairing', 'consume_code', 'pending_codes',
-           'LanDiscoveryResponder',
-           'ip_fail_budget_exceeded', 'record_pair_failure',
-           'record_pair_success',
-           '_CODE_TTL_S', '_LAN_MAGIC', '_LAN_BIND',
-           '_IP_FAIL_BUDGET', '_IP_BLOCK_S']
+__all__ = [
+    'PairingIdentity', 'generate_code', 'mint_code', 'mint_pairing', 'consume_code',
+    'pending_codes', 'LanDiscoveryResponder', 'lan_ip', 'lan_discovery_refusal',
+    'maybe_start_responder', 'ip_fail_budget_exceeded', 'record_pair_failure',
+    'record_pair_success', '_CODE_TTL_S', '_LAN_MAGIC', '_LAN_BIND',
+    '_IP_FAIL_BUDGET', '_IP_BLOCK_S',
+]

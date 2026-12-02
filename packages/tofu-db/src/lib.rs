@@ -65,6 +65,7 @@ mod embed_job_queue;
 pub mod engine;
 pub mod engine_log;
 pub mod entity;
+pub mod entity_branch;
 pub(crate) mod entity_overlay;
 #[cfg(test)]
 mod entity_overlay_tests;

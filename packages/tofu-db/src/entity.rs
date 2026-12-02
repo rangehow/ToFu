@@ -183,7 +183,7 @@ const PERSISTENT_ROOT_PIN_MAGIC: &[u8; 8] = b"TDBPIN01";
 const PERSISTENT_ROOT_PIN_VERSION: u32 = 1;
 const PERSISTENT_ROOT_PIN_COUNT_MAGIC: &[u8; 8] = b"TDBPCNT1";
 const PERSISTENT_ROOT_PIN_COUNT_VERSION: u32 = 1;
-const AUTHORITY_INTERNAL_ID: u64 = u64::MAX;
+pub(crate) const AUTHORITY_INTERNAL_ID: u64 = u64::MAX;
 const PERSISTENT_ROOT_PIN_KEY_IDENTITY_BYTES: usize = 16;
 const PERSISTENT_ROOT_PIN_VALUE_BYTES: usize = 8 + 4 + 8 + 32;
 const PERSISTENT_ROOT_PIN_COUNT_VALUE_BYTES: usize = 8 + 4 + 8;
@@ -593,12 +593,16 @@ impl EntityKey {
         end.push(0);
         Ok((self, Self(end)))
     }
+
+    pub(crate) fn from_verified_encoded(encoded: Vec<u8>) -> Self {
+        Self(encoded)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct EntityValue {
-    version: u64,
-    value: Option<Vec<u8>>,
+pub(crate) struct EntityValue {
+    pub(crate) version: u64,
+    pub(crate) value: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -622,7 +626,7 @@ struct LeafSlot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct LeafPage {
+pub(crate) struct LeafPage {
     data: Box<[u8]>,
     slots: Box<[LeafSlot]>,
 }
@@ -696,12 +700,12 @@ impl LeafPage {
     }
 
     #[inline]
-    fn key_at(&self, index: usize) -> &[u8] {
+    pub(crate) fn key_at(&self, index: usize) -> &[u8] {
         self.slot_key(&self.slots[index])
     }
 
     #[inline]
-    fn value_at(&self, index: usize) -> Option<&[u8]> {
+    pub(crate) fn value_at(&self, index: usize) -> Option<&[u8]> {
         self.slot_value(&self.slots[index])
     }
 
@@ -743,7 +747,7 @@ impl LeafPage {
     }
 
     /// Returns `[lo..hi)` of entries with `start <= key < end` in O(log N).
-    fn range_bounds(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
+    pub(crate) fn range_bounds(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
         let lo = self.slots.partition_point(|slot| self.slot_key(slot) < start);
         let hi = lo
             + self.slots[lo..]
@@ -789,8 +793,8 @@ struct InternalSlot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct InternalPage {
-    level: u8,
+pub(crate) struct InternalPage {
+    pub(crate) level: u8,
     data: Box<[u8]>,
     slots: Box<[InternalSlot]>,
 }
@@ -822,7 +826,7 @@ impl InternalPage {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
 
@@ -837,12 +841,12 @@ impl InternalPage {
     }
 
     #[inline]
-    fn key_at(&self, index: usize) -> &[u8] {
+    pub(crate) fn key_at(&self, index: usize) -> &[u8] {
         self.slot_key(&self.slots[index])
     }
 
     #[inline]
-    fn block_id_at(&self, index: usize) -> BlockId {
+    pub(crate) fn block_id_at(&self, index: usize) -> BlockId {
         self.slots[index].block_id
     }
 
@@ -870,7 +874,7 @@ impl InternalPage {
     }
 
     /// Returns `[lo..hi)` of child indices overlapping `[start, end)` in O(log M).
-    fn overlap_range(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
+    pub(crate) fn overlap_range(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
         if self.slots.is_empty() {
             return (0, 0);
         }
@@ -892,27 +896,27 @@ impl InternalPage {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Page {
+pub(crate) enum Page {
     Leaf(LeafPage),
     Internal(InternalPage),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RangeMount {
-    start: Vec<u8>,
-    end: Vec<u8>,
-    root: BlockId,
+pub(crate) struct RangeMount {
+    pub(crate) start: Vec<u8>,
+    pub(crate) end: Vec<u8>,
+    pub(crate) root: BlockId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RootDirectory {
-    base_root: Option<BlockId>,
-    mounts: Vec<RangeMount>,
-    materialized: Option<OverlayPosition>,
+pub(crate) struct RootDirectory {
+    pub(crate) base_root: Option<BlockId>,
+    pub(crate) mounts: Vec<RangeMount>,
+    pub(crate) materialized: Option<OverlayPosition>,
 }
 
 #[derive(Clone)]
-enum RootNode {
+pub(crate) enum RootNode {
     Page(Page),
     Directory(RootDirectory),
 }
@@ -959,7 +963,7 @@ struct DecodedPageCacheEntry {
     referenced: std::sync::atomic::AtomicBool,
 }
 
-struct DecodedPageCache {
+pub(crate) struct DecodedPageCache {
     entries: HashMap<BlockId, DecodedPageCacheEntry>,
     clock: VecDeque<BlockId>,
     resident_bytes: usize,
@@ -1283,9 +1287,9 @@ pub(crate) struct EntityCompactionProgress {
 }
 
 #[derive(Clone, Copy)]
-struct TombstoneReclaim<'a> {
-    below: u64,
-    mounts: &'a [RangeMount],
+pub(crate) struct TombstoneReclaim<'a> {
+    pub(crate) below: u64,
+    pub(crate) mounts: &'a [RangeMount],
 }
 
 struct ReclaimBudget {
@@ -1324,30 +1328,36 @@ impl ReachabilityNode {
         self.block_id
     }
 
-    /// Whether this visit's references include pinned roots: a discovery
-    /// walk of a subtree whose key range can hold pin catalog records. Every
-    /// other visit of the same block references the same blocks, so one
-    /// visit, or a closed store's present copy, serves them all.
+    /// Whether this visit's references include pinned roots or writable COW
+    /// branch roots: a discovery walk of a subtree whose key range can hold
+    /// pin catalog/pin or branch catalog records. Every other visit of the
+    /// same block references the same blocks, so one visit, or a closed
+    /// store's present copy, serves them all.
     pub(crate) fn discovers_persistent_roots(&self) -> bool {
         if !self.discover_persistent_roots {
             return false;
         }
-        let (start, end) = EntityKey::prefix_range(
-            AUTHORITY_INTERNAL_ID,
-            AUTHORITY_INTERNAL_ID,
-            PERSISTENT_ENTITY_ROOT_PIN_CATALOG_NAMESPACE,
-            b"",
-        )
-        .expect("the pin catalog namespace has a lexical successor");
-        let below = self
-            .upper_bound
-            .as_deref()
-            .is_some_and(|upper| upper <= start.encoded());
-        let above = self
-            .lower_bound
-            .as_deref()
-            .is_some_and(|lower| lower >= end.encoded());
-        !(below || above)
+        let overlaps_internal_namespace = |namespace: &str| {
+            let (start, end) = EntityKey::prefix_range(
+                AUTHORITY_INTERNAL_ID,
+                AUTHORITY_INTERNAL_ID,
+                namespace,
+                b"",
+            )
+            .expect("internal root-discovery namespace has a lexical successor");
+            let below = self
+                .upper_bound
+                .as_deref()
+                .is_some_and(|upper| upper <= start.encoded());
+            let above = self
+                .lower_bound
+                .as_deref()
+                .is_some_and(|lower| lower >= end.encoded());
+            !(below || above)
+        };
+        overlaps_internal_namespace(PERSISTENT_ENTITY_ROOT_PIN_CATALOG_NAMESPACE)
+            || overlaps_internal_namespace(PERSISTENT_ENTITY_ROOT_PIN_NAMESPACE)
+            || overlaps_internal_namespace(crate::entity_branch::BRANCH_RECORD_NAMESPACE)
     }
 }
 
@@ -1531,12 +1541,12 @@ impl PreparedEntityCommit {
     }
 }
 
-struct Tree<'a> {
-    backend: &'a dyn EntityBlockIo,
-    page_cache: Option<&'a std::sync::RwLock<DecodedPageCache>>,
+pub(crate) struct Tree<'a> {
+    pub(crate) backend: &'a dyn EntityBlockIo,
+    pub(crate) page_cache: Option<&'a std::sync::RwLock<DecodedPageCache>>,
 }
 
-type ScanResult = (Vec<(Vec<u8>, EntityValue)>, Vec<BlockId>);
+pub(crate) type ScanResult = (Vec<(Vec<u8>, EntityValue)>, Vec<BlockId>);
 
 // ── Tombstone compaction hints (L2, docs/TOFUDB_TOMBSTONE_COMPACTION.md) ──
 // A bounded scan that crosses many dead leaves (every in-range entry a
@@ -2151,7 +2161,7 @@ impl Page {
         }
     }
 
-    fn level(&self) -> u8 {
+    pub(crate) fn level(&self) -> u8 {
         match self {
             Self::Leaf(_) => 0,
             Self::Internal(internal) => internal.level,
@@ -2169,7 +2179,7 @@ impl Page {
         }
     }
 
-    fn first_key(&self) -> io::Result<Vec<u8>> {
+    pub(crate) fn first_key(&self) -> io::Result<Vec<u8>> {
         self.first_key_ref().map(<[u8]>::to_vec)
     }
 
@@ -2473,6 +2483,18 @@ pub(crate) fn expand_entity_graph_node(
                 };
                 if key == persistent_pin_count_key.encoded() {
                     tally.declare(encoded_value)?;
+                    continue;
+                }
+                if crate::entity_branch::is_branch_record_key(key)? {
+                    let (base_root, head_root) =
+                        crate::entity_branch::decode_branch_roots_for_reachability(
+                            key,
+                            encoded_value,
+                        )?;
+                    reference(EntityGraphReference::Root(base_root))?;
+                    if head_root != base_root {
+                        reference(EntityGraphReference::Root(head_root))?;
+                    }
                     continue;
                 }
                 if !is_persistent_root_pin_key(key)? {
@@ -2982,7 +3004,7 @@ impl<'a> Tree<'a> {
     /// Loads a root node through the decoded-page cache.  A miss reads and
     /// fully verifies the block through the engine, decodes it, and only then
     /// populates the cache; a failed verify/decode populates nothing.
-    fn load_node(&self, id: BlockId) -> io::Result<Arc<RootNode>> {
+    pub(crate) fn load_node(&self, id: BlockId) -> io::Result<Arc<RootNode>> {
         self.load_version_node(id, &mut None)
     }
 
@@ -3054,11 +3076,11 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn load_root(&self, id: BlockId) -> io::Result<RootNode> {
+    pub(crate) fn load_root(&self, id: BlockId) -> io::Result<RootNode> {
         Ok((*self.load_node(id)?).clone())
     }
 
-    fn store_directory(
+    pub(crate) fn store_directory(
         &self,
         directory: &RootDirectory,
         written_block_ids: &mut Vec<BlockId>,
@@ -3068,7 +3090,7 @@ impl<'a> Tree<'a> {
         Ok(block_id)
     }
 
-    fn split_root(&self, root: Option<BlockId>) -> io::Result<RootDirectory> {
+    pub(crate) fn split_root(&self, root: Option<BlockId>) -> io::Result<RootDirectory> {
         let Some(root) = root else {
             return Ok(RootDirectory {
                 base_root: None,
@@ -3148,7 +3170,7 @@ impl<'a> Tree<'a> {
         })
     }
 
-    fn get(&self, root: Option<BlockId>, key: &[u8]) -> io::Result<Option<EntityValue>> {
+    pub(crate) fn get(&self, root: Option<BlockId>, key: &[u8]) -> io::Result<Option<EntityValue>> {
         let Some(root) = root else {
             return Ok(None);
         };
@@ -3559,7 +3581,7 @@ impl<'a> Tree<'a> {
         Ok(pages)
     }
 
-    fn apply_batch(
+    pub(crate) fn apply_batch(
         &self,
         root: Option<BlockId>,
         writes: Vec<(Vec<u8>, Option<Vec<u8>>, u64)>,
@@ -4298,7 +4320,7 @@ impl<'a> Tree<'a> {
         Ok(true)
     }
 
-    fn scan(
+    pub(crate) fn scan(
         &self,
         root: Option<BlockId>,
         start: &[u8],
@@ -4524,7 +4546,7 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn scan_reverse(
+    pub(crate) fn scan_reverse(
         &self,
         root: Option<BlockId>,
         start: &[u8],
@@ -7455,6 +7477,71 @@ impl EntityDatabase {
 
     pub fn snapshot(&self) -> EntitySnapshot {
         self.current_snapshot()
+    }
+
+    pub(crate) fn cow_tree(&self) -> Tree<'_> {
+        Tree {
+            backend: self.backend(),
+            page_cache: Some(self.page_cache.as_ref()),
+        }
+    }
+
+    pub(crate) fn pin_root_snapshot(&self, root: BlockId) -> io::Result<SnapshotPin> {
+        let sequence = self.current_snapshot().sequence;
+        pin_snapshot(
+            &self.snapshot_pins,
+            EntitySnapshot {
+                sequence,
+                root: Some(root),
+            },
+        )
+    }
+
+    pub(crate) fn overlay_view_at(&self, sequence: u64) -> io::Result<EntityOverlayView> {
+        Ok(self
+            .overlay
+            .read()
+            .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
+            .view(sequence))
+    }
+
+    /// Atomically publishes a tree-synchronous root update and all staged block
+    /// references in one Engine WAL + CONTROL commit, keeping the write overlay
+    /// watermark and published query view synchronized.
+    pub(crate) fn publish_atomic_root_commit(
+        &mut self,
+        next_root: Option<BlockId>,
+        written_block_ids: &[BlockId],
+        expected_sequence: u64,
+    ) -> io::Result<u64> {
+        let root_record = encode_root(expected_sequence, next_root);
+        let committed = self
+            .writer_engine_mut()?
+            .commit_references_with_authority_state(
+                &root_record,
+                written_block_ids,
+                next_root,
+            )?;
+        if committed.sequence != expected_sequence {
+            return Err(invalid_data(
+                "entity sequencer changed during atomic root commit",
+            ));
+        }
+        let publication = self.begin_query_publication();
+        self.root = next_root;
+        self.overlay
+            .write()
+            .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
+            .note_merged(OverlayPosition {
+                sequence: committed.sequence,
+                key: None,
+            });
+        self.overlay_trigger_bytes
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.overlay_trigger_entries
+            .store(0, std::sync::atomic::Ordering::Release);
+        publication.finish(self);
+        Ok(committed.sequence)
     }
 
     /// Distinct snapshots currently pinned by transient reader/writer pins.

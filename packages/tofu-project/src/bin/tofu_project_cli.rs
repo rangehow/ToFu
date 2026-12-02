@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use tofu_project::rpc::{dispatch_op, RpcState};
 
 const USAGE: &str = "\
-tofu-project-cli — pure-Rust project shell analysis, delete/dangerous guards, Git scope/guard, glob/grep translation, network/download intent & conflict resolution engine (zero libpython)
+tofu-project-cli — pure-Rust project shell analysis, workspace/delivery/lanes/tools, and project-dispatch engine (zero libpython)
 
 USAGE:
   tofu-project-cli <COMMAND> [--json <PAYLOAD>]
@@ -33,6 +33,16 @@ COMMANDS:
   download-intent              Detect cookie-authenticated download intent (`parse_authenticated_download_command`)
   network-probe                Harden bounded HTTP probes (`prepare_network_probe`)
   package-registry             Recognize config-proven uv/pip installs (`prepare_package_registry`)
+  compute-diff                 Compute unified diff and stats (`ops_compute_diff`)
+  jsonc-check                  Validate JSON / JSONC syntax (`pec_json_check`)
+  cp-plan                      Plan in-place copy splice (`copy_plan_splice`)
+  ignore-verdict               Evaluate tree-index ignore verdict (`cov_verdict`)
+  journal-inject               Build prompt journal injection (`journal_build_injection`)
+  toolchain-parse              Parse workspace toolchain registry (`tc_parse_registry`)
+  dispatch-acceptance          Evaluate dispatch acceptance verdict (`pd_acc_judged`)
+  dispatch-scope               Evaluate dispatch scope allowance (`pd_scope_relative_allowed`)
+  dispatch-accounting          Compute dispatch holder token consumption (`pd_acct_holder_consumption`)
+  dispatch-continuation        Classify dispatch continuation witness phase (`pd_cont_witness_phase`)
   <op-name>                    Invoke any tofu-project RPC operation directly
 ";
 
@@ -53,6 +63,16 @@ fn resolve_subcommand_alias(cmd: &str) -> &str {
         "download-intent" => "parse_authenticated_download_command",
         "network-probe" => "prepare_network_probe",
         "package-registry" => "prepare_package_registry",
+        "compute-diff" => "ops_compute_diff",
+        "jsonc-check" => "pec_json_check",
+        "cp-plan" => "copy_plan_splice",
+        "ignore-verdict" => "cov_verdict",
+        "journal-inject" => "journal_build_injection",
+        "toolchain-parse" => "tc_parse_registry",
+        "dispatch-acceptance" => "pd_acc_judged",
+        "dispatch-scope" => "pd_scope_relative_allowed",
+        "dispatch-accounting" => "pd_acct_holder_consumption",
+        "dispatch-continuation" => "pd_cont_witness_phase",
         other => other,
     }
 }

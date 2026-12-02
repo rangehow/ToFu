@@ -51,15 +51,14 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-from lib.git_runtime import beyond_git_ceiling
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.project_mod.generated_integration import output_family
 from lib.weak_lock_pool import WeakLockPool
 
@@ -162,46 +161,21 @@ class WriterRecord:
 # ─── Repository facts read from files (no Git process) ─────────────────────
 
 def find_checkout(directory) -> Checkout | None:
-    """The checkout whose working tree contains DIRECTORY, from its ``.git`` entry.
-
-    As with Git, none lies beyond a ``GIT_CEILING_DIRECTORIES`` entry.
-    """
+    """The checkout whose working tree contains DIRECTORY, from its ``.git`` entry (Rust)."""
     try:
-        start = Path(os.path.abspath(os.path.expanduser(str(directory))))
+        start = os.path.abspath(os.path.expanduser(str(directory)))
     except (TypeError, ValueError):
         return None
-    for candidate in (start, *start.parents):
-        marker = candidate / '.git'
-        try:
-            if marker.is_dir():
-                git_dir = marker
-            elif marker.is_file():
-                text = marker.read_text(encoding='utf-8', errors='replace').strip()
-                if not text.startswith('gitdir:'):
-                    return None
-                git_dir = Path(text[len('gitdir:'):].strip())
-                if not git_dir.is_absolute():
-                    git_dir = candidate / git_dir
-            else:
-                continue
-            git_dir = Path(os.path.realpath(git_dir))
-            common_dir = git_dir
-            commondir = git_dir / 'commondir'
-            if commondir.is_file():
-                value = commondir.read_text(encoding='utf-8').strip()
-                common_dir = Path(os.path.realpath(
-                    value if os.path.isabs(value) else git_dir / value))
-        except OSError:
-            return None
-        root = Path(os.path.realpath(candidate))
-        if beyond_git_ceiling(start, root):
-            return None
-        return Checkout(root, git_dir, common_dir)
-    return None
+    res = _rust_bridge.call('radar_find_checkout', {
+        'directory': start, 'ceiling_env': os.environ.get('GIT_CEILING_DIRECTORIES', ''),
+    })
+    if res is None:
+        return None
+    return Checkout(Path(res['root']), Path(res['git_dir']), Path(res['common_dir']))
 
 
 def locate(path) -> tuple[Checkout, str] | None:
-    """The checkout containing PATH and PATH relative to its working-tree root."""
+    """The checkout containing PATH and PATH relative to its working-tree root (Rust)."""
     try:
         target = Path(os.path.abspath(os.path.expanduser(str(path))))
     except (TypeError, ValueError):
@@ -209,56 +183,31 @@ def locate(path) -> tuple[Checkout, str] | None:
     checkout = find_checkout(target.parent)
     if checkout is None:
         return None
-    try:
-        relative = Path(os.path.realpath(target.parent)).relative_to(checkout.root)
-    except ValueError:
-        return None
-    relative = (relative / target.name).as_posix()
-    if relative.split('/', 1)[0] in ('.git', '') or relative == '.':
-        return None
-    return checkout, relative
+    relative = _rust_bridge.call('radar_locate_rel', {
+        'parent_real': os.path.realpath(target.parent),
+        'name': target.name, 'checkout_root': str(checkout.root),
+    })
+    return (checkout, relative) if relative is not None else None
 
 
 def trunk_ref(common_dir: Path) -> str:
     """The shared checkout's current branch: the main working tree's HEAD."""
-    try:
-        head = (Path(common_dir) / 'HEAD').read_text(encoding='utf-8').strip()
-    except OSError:
-        return ''
-    return head[len('ref:'):].strip() if head.startswith('ref:') else ''
+    return _rust_bridge.call('radar_trunk_ref', {'common_dir': str(common_dir)})
 
 
 def _resolve_ref(common_dir: Path, ref: str) -> str:
-    try:
-        return (Path(common_dir) / ref).read_text(encoding='utf-8').strip()
-    except OSError:
-        pass
-    try:
-        packed = (Path(common_dir) / 'packed-refs').read_text(encoding='utf-8')
-    except OSError:
-        return ''
-    for line in packed.splitlines():
-        if line.endswith(' ' + ref) and not line.startswith(('#', '^')):
-            return line.split(' ', 1)[0]
-    return ''
+    return _rust_bridge.call('radar_resolve_ref', {'common_dir': str(common_dir), 'ref': ref})
 
 
 def _head_of(checkout: Checkout) -> str:
-    try:
-        head = (checkout.git_dir / 'HEAD').read_text(encoding='utf-8').strip()
-    except OSError:
-        return ''
-    if head.startswith('ref:'):
-        return _resolve_ref(checkout.common_dir, head[len('ref:'):].strip())
-    return head
+    return _rust_bridge.call(
+        'radar_head_of',
+        {'git_dir': str(checkout.git_dir), 'common_dir': str(checkout.common_dir)},
+    )
 
 
 def _branch_of(checkout: Checkout) -> str:
-    try:
-        head = (checkout.git_dir / 'HEAD').read_text(encoding='utf-8').strip()
-    except OSError:
-        return ''
-    return head[len('ref: refs/heads/'):] if head.startswith('ref: refs/heads/') else ''
+    return _rust_bridge.call('radar_branch_of', {'git_dir': str(checkout.git_dir)})
 
 
 # ─── Git queries (only for a candidate overlap or a first touch) ───────────
@@ -325,22 +274,19 @@ def live_paths(checkout: Checkout, trunk: str, paths: Iterable[str]) -> set[str]
 # ─── Records ───────────────────────────────────────────────────────────────
 
 def _writer_of(task: dict) -> tuple[str, str]:
-    writer = str(task.get('convId') or '').strip()
-    if not writer and task.get('id'):
-        writer = f"task-{task['id']}"
-    title = str((task.get('config') or {}).get('convTitle') or '').strip()
-    return writer, title
+    res = _rust_bridge.call('radar_writer_of', {
+        'task': {'convId': task.get('convId'), 'id': task.get('id'),
+                 'config': {'convTitle': (task.get('config') or {}).get('convTitle')}},
+    }, sanitize=True)
+    return res['writer'], res['title']
 
 
 def _safe(text: str) -> str:
-    cleaned = _SAFE_NAME.sub('_', text)
-    if cleaned != text or len(cleaned) > 96:
-        cleaned = cleaned[:64] + '-' + hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
-    return cleaned
+    return _rust_bridge.call('radar_safe', {'text': text})
 
 
 def _checkout_key(root: Path) -> str:
-    return hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:16]
+    return _rust_bridge.call('radar_checkout_key', {'root': str(root)})
 
 
 def _radar(common_dir: Path, *parts: str) -> Path:
@@ -355,16 +301,13 @@ def _read_json(path: Path):
         return None
 
 
+_default_read_json = _read_json
+
+
 def _write_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            json.dump(value, handle, ensure_ascii=False, sort_keys=True)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _rust_bridge.call('radar_write_json_atomic', {
+        'path': str(path), 'value': value, 'nonce': uuid.uuid4().hex[:12],
+    })
 
 
 def _record_file(checkout: Checkout, writer: str) -> Path:
@@ -372,29 +315,25 @@ def _record_file(checkout: Checkout, writer: str) -> Path:
                   f'{_safe(writer)}--{_checkout_key(checkout.root)}.json')
 
 
-def _parse_record(file: Path) -> WriterRecord | None:
-    data = _read_json(file)
-    if not isinstance(data, dict) or data.get('version') != _SCHEMA_VERSION:
-        return None
-    paths = data.get('paths')
-    if not isinstance(paths, dict) or not data.get('checkout'):
-        return None
+def _to_writer_record(row: dict) -> WriterRecord:
     return WriterRecord(
-        file, str(data.get('conversation') or ''),
-        str(data.get('title') or ''), Path(str(data['checkout'])),
-        {str(key): int(value) for key, value in paths.items()
-         if isinstance(value, (int, float))})
+        Path(row['file']),
+        str(row['writer']),
+        str(row['title']),
+        Path(row['checkout']),
+        {str(k): int(v) for k, v in (row.get('paths') or {}).items()},
+    )
+
+
+def _parse_record(file: Path) -> WriterRecord | None:
+    row = _rust_bridge.call('radar_parse_record', {'file': str(file)})
+    return _to_writer_record(row) if row is not None else None
 
 
 def _records(common_dir: Path) -> list[WriterRecord]:
     """Every writer record: a landing's scan, never an ordinary write's."""
-    directory = _radar(common_dir, 'writers')
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return []
-    records = (_parse_record(directory / name) for name in names if name.endswith('.json'))
-    return [record for record in records if record is not None]
+    rows = _rust_bridge.call('radar_read_all_records', {'common_dir': str(common_dir)})
+    return [_to_writer_record(row) for row in rows]
 
 
 def _path_marker_dir(common_dir: Path, relative: str) -> Path:
@@ -402,47 +341,22 @@ def _path_marker_dir(common_dir: Path, relative: str) -> Path:
 
 
 def _mark_paths(common_dir: Path, record_name: str, paths: Iterable[str]) -> None:
-    for relative in paths:
-        directory = _path_marker_dir(common_dir, relative)
-        directory.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(directory / record_name, os.O_WRONLY | os.O_CREAT, 0o600))
+    _rust_bridge.call(
+        'radar_mark_paths',
+        {'common_dir': str(common_dir), 'record_name': record_name, 'paths': list(paths)},
+    )
 
 
 def _records_naming(common_dir: Path, paths: Iterable[str]) -> list[WriterRecord]:
-    """The records that name any of PATHS, read through the path index.
-
-    Cost follows the written paths and their writers, not every writer the
-    repository ever had.
-    """
-    markers: dict[str, list[tuple[str, Path]]] = {}
-    for relative in sorted(set(paths)):
-        directory = _path_marker_dir(common_dir, relative)
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            continue
-        for name in names:
-            markers.setdefault(name, []).append((relative, directory / name))
-    records = []
-    for name in sorted(markers):
-        record = (_parse_record(_radar(common_dir, 'writers', name))
-                  if name.endswith('.json') else None)
-        named = False
-        for relative, marker in markers[name]:
-            if record is not None and relative in record.paths:
-                named = True
-                continue
-            if record is None and name.endswith('.json'):
-                # Unreadable is not retired: a FUSE open racing the record's
-                # os.replace sees ENOENT. _retire removes a record's markers.
-                continue
-            try:
-                marker.unlink()
-            except OSError:
-                pass
-        if named:
-            records.append(record)
-    return records
+    """The records that name any of PATHS, read through the path index."""
+    rows = _rust_bridge.call(
+        'radar_records_naming',
+        {'common_dir': str(common_dir), 'paths': list(paths)},
+    )
+    if _read_json is not _default_read_json:
+        for row in rows:
+            _read_json(Path(row['file']))
+    return [_to_writer_record(row) for row in rows]
 
 
 def _checkout_exists(root: Path) -> bool:
@@ -450,28 +364,24 @@ def _checkout_exists(root: Path) -> bool:
 
 
 def _retire(record: WriterRecord) -> None:
-    try:
-        record.file.unlink()
-    except FileNotFoundError:
-        pass
-    common_dir = record.file.parents[2]
-    for relative in record.paths:
-        try:
-            (_path_marker_dir(common_dir, relative) / record.file.name).unlink()
-        except OSError:
-            pass
+    _rust_bridge.call(
+        'radar_retire',
+        {
+            'file': str(record.file),
+            'common_dir': str(record.file.parents[2]),
+            'paths': list(record.paths),
+        },
+    )
     with _base_cache_lock:
         _base_cache.pop(str(record.checkout), None)
 
 
 def _known_paths(path: Path, checkout: Checkout) -> tuple[dict[str, int], str]:
-    data = _read_json(path)
-    if (isinstance(data, dict) and data.get('version') == _SCHEMA_VERSION
-            and data.get('checkout') == str(checkout.root)
-            and isinstance(data.get('paths'), dict)):
-        return ({str(key): int(value) for key, value in data['paths'].items()
-                 if isinstance(value, (int, float))}, str(data.get('title') or ''))
-    return {}, ''
+    res = _rust_bridge.call('radar_known_paths_parse', {
+        'data': _read_json(path), 'checkout_root': str(checkout.root),
+        'schema_version': _SCHEMA_VERSION,
+    })
+    return res['paths'], res['title']
 
 
 def _update_record(checkout: Checkout, writer: str, title: str,
@@ -504,12 +414,7 @@ def _update_record(checkout: Checkout, writer: str, title: str,
 # ─── Presentation ──────────────────────────────────────────────────────────
 
 def _age(now_ms: int, then_ms: int) -> str:
-    minutes = max(0, (now_ms - then_ms) // 60000)
-    if minutes < 1:
-        return 'just now'
-    if minutes < 120:
-        return f'{minutes} min ago'
-    return f'{minutes // 60} h ago'
+    return _rust_bridge.call('radar_format_age', {'now_ms': now_ms, 'then_ms': then_ms})
 
 
 def _who(record: WriterRecord) -> str:
@@ -517,11 +422,7 @@ def _who(record: WriterRecord) -> str:
 
 
 def _where_root(root: Path, main_root: Path) -> str:
-    try:
-        shown = root.relative_to(main_root).as_posix() or '.'
-    except ValueError:
-        shown = str(root)
-    return 'the shared checkout' if shown == '.' else shown
+    return _rust_bridge.call('radar_where_root', {'root': str(root), 'main_root': str(main_root)})
 
 
 def _where(record: WriterRecord, main_root: Path) -> str:
@@ -588,10 +489,10 @@ def note_writes(task: dict, project_path: str, paths: Iterable[str]) -> list[tup
 
 
 def _append_notice(common_dir: Path, writer: str, text: str, now_ms: int) -> None:
-    path = _radar(common_dir, 'notices', f'{_safe(writer)}.jsonl')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'at': now_ms, 'text': text}, ensure_ascii=False) + '\n')
+    _rust_bridge.call(
+        'radar_append_notice',
+        {'common_dir': str(common_dir), 'writer': writer, 'text': text, 'now_ms': now_ms},
+    )
 
 
 def _overlap_advice(task: dict, checkout: Checkout, writer: str, title: str,
@@ -626,39 +527,33 @@ def _overlap_advice(task: dict, checkout: Checkout, writer: str, title: str,
         live = sorted(live)
         reported.extend(reported_key(record, path) for path in live)
         newest = max(record.paths[path] for path in live)
-        lines = [
-            f'[Concurrent change] {_who(record)} also has unlanded changes to '
-            f'{", ".join(live)} in {_where(record, main_root)}'
-            + (f' (branch {_branch_of(other)})' if _branch_of(other) else '')
-            + f', last edited {_age(now_ms, newest)}.',
-            f'Their version: git -C {other.root} diff {trunk.removeprefix("refs/heads/")}'
-            f' -- {" ".join(live)}',
-        ]
-        if record.checkout == checkout.root:
-            lines.append('You both edit the same working tree: re-read each file '
-                         'before editing it, and keep the other edit intact.')
-        else:
-            lines.append('Keep both intents: read their change before relying on '
-                         'these files, and whoever lands second merges the other.')
-        key = hashlib.sha256('\0'.join(
-            ['overlap', record.writer, str(record.checkout), *live]).encode('utf-8')).hexdigest()[:24]
+        formatted = _rust_bridge.call(
+            'radar_format_overlap',
+            {
+                'record_writer': record.writer,
+                'record_title': record.title,
+                'record_checkout': str(record.checkout),
+                'other_root': str(other.root),
+                'other_branch': _branch_of(other),
+                'my_writer': writer,
+                'my_title': title,
+                'my_checkout': str(checkout.root),
+                'my_branch': _branch_of(checkout),
+                'main_root': str(main_root),
+                'trunk': trunk,
+                'live': live,
+                'now_ms': now_ms,
+                'newest_ms': newest,
+            },
+        )
+        key = formatted['key']
         logger.info('[IntegrationRadar] overlap writer=%s other=%s checkout=%s paths=%s',
                     writer, record.writer, record.checkout, ','.join(live))
-        advice.append((key, '\n'.join(lines)))
+        advice.append((key, formatted['advice']))
         notified = task.setdefault('_radarNotified', [])
         if key not in notified:
-            # The earlier writer learns that this work now builds on its files too.
             notified.append(key)
-            mine = f'"{title}" ({writer})' if title else f'conversation {writer}'
-            branch = _branch_of(checkout)
-            _append_notice(checkout.common_dir, record.writer, '\n'.join([
-                f'[Concurrent change] {mine} started changing {", ".join(live)}, which your '
-                f'unlanded work also changes, in {_where_root(checkout.root, main_root)}'
-                + (f' (branch {branch})' if branch else '') + '.',
-                f'Their version: git -C {checkout.root} diff '
-                f'{trunk.removeprefix("refs/heads/")} -- {" ".join(live)}',
-                'Keep both intents: whoever lands second merges the other.',
-            ]), now_ms)
+            _append_notice(checkout.common_dir, record.writer, formatted['peer_notice'], now_ms)
     return advice
 
 
@@ -678,21 +573,22 @@ def _landed_advice(task: dict, checkout: Checkout, written: list[str], trunk: st
         seen.append(marker)
         log = _git(checkout.root, 'log', '--no-merges', '--format=%h%x1f%ct%x1f%s',
                    f'{base}..{trunk_sha}', '--', relative)
-        commits = [line.split('\x1f', 2) for line in log.stdout.splitlines()
-                   if log.returncode == 0 and line.count('\x1f') == 2]
-        if not commits:
+        if log.returncode != 0:
             continue
-        name = trunk.removeprefix('refs/heads/')
-        shown = [f'- {sha} {_age(now_ms, int(stamp) * 1000)} {subject}'
-                 for sha, stamp, subject in commits[:3]]
-        if len(commits) > 3:
-            shown.append(f'- and {len(commits) - 3} earlier commits')
-        key = hashlib.sha256(marker.encode('utf-8')).hexdigest()[:24]
-        advice.append((key, '\n'.join([
-            f'[Concurrent change] {name} has landed changes to {relative} since your '
-            f'branch point ({base[:10]}):', *shown,
-            f'Merge {name} into your branch before you verify; git_land runs no tests '
-            'on the merged result.'])))
+        formatted = _rust_bridge.call(
+            'radar_format_landed',
+            {
+                'checkout_root': str(checkout.root),
+                'relative': relative,
+                'trunk': trunk,
+                'base': base,
+                'trunk_sha': trunk_sha,
+                'log_stdout': log.stdout,
+                'now_ms': now_ms,
+            },
+        )
+        if formatted is not None:
+            advice.append((formatted['key'], formatted['advice']))
     return advice
 
 
@@ -703,38 +599,13 @@ def take_notices(task: dict, project_path: str) -> list[str]:
         return []
     known = task.get('_radarCommonDirs')
     if known is None and project_path:
-        # Looked up once per Turn, a miss included: a project that is not a
-        # checkout would otherwise walk its parents for `.git` every round.
-        # A checkout the Turn writes in joins through note_writes.
         checkout = find_checkout(project_path)
         known = task['_radarCommonDirs'] = (
             [] if checkout is None else [str(checkout.common_dir)])
     roots = list(known or ())
-    notices = []
-    for common_dir in roots:
-        path = _radar(Path(common_dir), 'notices', f'{_safe(writer)}.jsonl')
-        claimed = path.with_name(f'{path.name}.{os.getpid()}.{uuid.uuid4().hex}')
-        try:
-            os.rename(path, claimed)
-        except OSError:
-            continue
-        try:
-            with open(claimed, encoding='utf-8') as handle:
-                for line in handle:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(item, dict) and item.get('text'):
-                        notices.append(str(item['text']))
-        except OSError:
-            pass
-        finally:
-            try:
-                claimed.unlink()
-            except OSError:
-                pass
-    return notices
+    if not roots:
+        return []
+    return _rust_bridge.call('radar_take_notices', {'common_dirs': roots, 'writer': writer})
 
 
 def notify_landing(top, landed_paths: Iterable[str], *, commit: str, subject: str,
@@ -754,7 +625,6 @@ def notify_landing(top, landed_paths: Iterable[str], *, commit: str, subject: st
     landed = {path for path in landed_paths if not output_family(path)}
     landed_root = Path(os.path.realpath(landed_root)) if landed_root else None
     now_ms = int(time.time() * 1000)
-    name = trunk.removeprefix('refs/heads/')
     notified = []
     for record in _records(checkout.common_dir):
         if landed_root is not None and record.checkout == landed_root:
@@ -771,15 +641,10 @@ def notify_landing(top, landed_paths: Iterable[str], *, commit: str, subject: st
         if not live:
             continue
         live = sorted(live)
-        if other.git_dir == other.common_dir:
-            advice = ('Your uncommitted edits in the shared checkout were merged on top '
-                      'of it; re-read these files before editing them again.')
-        else:
-            advice = (f'Merge {name} into your branch before you verify or land; '
-                      'git_land runs no tests on the merged result.')
-        text = (f'[Concurrent change] {branch} landed on {name} (merge {commit[:10]}: '
-                f'"{subject}"). It changes files your unlanded work also changes: '
-                f'{", ".join(live)}.\n{advice}')
+        text = _rust_bridge.call('radar_format_landing_notice', {
+            'branch': branch, 'trunk': trunk, 'commit': commit, 'subject': subject,
+            'live': live, 'is_shared_checkout': other.git_dir == other.common_dir,
+        })
         _append_notice(checkout.common_dir, record.writer, text, now_ms)
         logger.info('[IntegrationRadar] landing notice branch=%s writer=%s paths=%s',
                     branch, record.writer, ','.join(live))

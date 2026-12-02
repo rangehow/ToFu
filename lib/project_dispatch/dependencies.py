@@ -12,38 +12,17 @@ from copy import deepcopy
 
 from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
+from . import _rust_bridge
 
 logger = get_logger(__name__)
 
 
 def check_graph(assignments, limit, *, selected=False):
-    """``selected``: a stored selection that may omit a row's prerequisites.
-
-    Its immutable edges were checked complete when the row was granted; a
-    prerequisite outside the selection is skipped, one inside it is checked.
-    """
-    from .repository import ProjectDispatchError
-    if len(assignments) > limit:
-        raise ProjectDispatchError('Dependency graph capacity exceeded')
-    loaded = {row['id'] for row in assignments} if selected else None
-    earlier = {}
-    for row in assignments:
-        references = row['request'].get('dependencies', [])
-        ids = [ref['assignmentId'] for ref in references]
-        if len(ids) != len(set(ids)):
-            raise ProjectDispatchError('Duplicate dependency identity')
-        for ref in references:
-            if loaded is not None and ref['assignmentId'] not in loaded:
-                continue
-            predecessor = earlier.get(ref['assignmentId'])
-            if (predecessor is None or predecessor['grant']['owner'] != row['grant']['owner']
-                    or predecessor['grant']['tenant'] != row['grant']['tenant']
-                    or predecessor['request']['projectPath'] != row['request']['projectPath']):
-                raise ProjectDispatchError('Dependency must be an earlier same owner/project/tenant assignment')
-            files = predecessor['request'].get('profile', {}).get('mode') in ('files', 'project')
-            if files != ('checkpointSha' in ref):
-                raise ProjectDispatchError('File dependency requires checkpointSha; consult forbids it')
-        earlier[row['id']] = row
+    """``selected``: a stored selection that may omit a row's prerequisites."""
+    _rust_bridge.call(
+        'pd_dep_check_graph',
+        {'assignments': assignments, 'limit': limit, 'selected': bool(selected)},
+    )
 
 
 def _evidence(repository, row, value=None):
@@ -64,49 +43,28 @@ def _evidence(repository, row, value=None):
     if association is None:
         return 'invalid', 'result_changed', None, None
     attempt = repository.get_attempt(association['attemptId'])
-    # Identity, actor and revision are the only Turn evidence used here; the
-    # metadata read is the same public normalization without the projection.
     turn = repository.turn_get(row['request']['recipientId'], association['turnId'],
                                user_id=repository.owner, include_projection=False)
-    if not isinstance(attempt, Mapping) or not isinstance(turn, Mapping):
-        return 'unknown', 'evidence_unavailable', None, None
-    if (attempt.get('attemptId') != association['attemptId']
-            or attempt.get('turnId') != association['turnId']
-            or attempt.get('conversationId') != row['request']['recipientId']
-            or not attempt.get('taskId') or attempt.get('status') != 'completed'
-            or turn.get('turnId') != association['turnId']
-            or turn.get('conversationId') != row['request']['recipientId']
-            or turn.get('actor') != 'assistant'
-            or type(turn.get('projectionRevision')) is not int
-            or not all(evidence_owner_matches(item, repository.owner) for item in (turn, attempt))):
-        return 'invalid', 'result_changed', None, None
-    # A settled call with a missing usage receipt is a recorded lower bound;
-    # an in-flight model call or unsettled tool effect leaves the result uncertain.
+    owner_ok = (isinstance(attempt, Mapping) and isinstance(turn, Mapping)
+                and all(evidence_owner_matches(item, repository.owner) for item in (turn, attempt)))
     from .accounting import unsettled_tool_effect
-    if (any(item['phase'] == 'dispatch_intent' for item in row['modelAttempts'])
-            or any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
-                   for item in row.get('toolAttempts', []))):
-        return 'unknown', 'evidence_unavailable', None, None
-    return 'ready', 'ready', attempt, turn
+    unsettled_tool = any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
+                         for item in row.get('toolAttempts', []))
+    status, reason = _rust_bridge.call('pd_dep_check_evidence', {
+        'row': row, 'attempt': dict(attempt) if isinstance(attempt, Mapping) else None,
+        'turn': dict(turn) if isinstance(turn, Mapping) else None,
+        'owner_ok': owner_ok, 'unsettled_tool': unsettled_tool,
+    }, sanitize=True)
+    return (status, reason, attempt, turn) if status == 'ready' else (status, reason, None, None)
 
 
 def _edge(repository, row, reference, evidence):
     status, reason, attempt, turn = evidence
-    if row['grant']['revoked']:
-        return 'invalid', 'revoked'
-    if row['grant']['revision'] != reference['grantRevision']:
-        return 'invalid', 'dependency_changed'
-    if status != 'ready':
-        return status, reason
-    if model_context_revision(turn) != reference['resultRevision']:
-        return 'invalid', 'result_changed'
-    review = row['review']
-    if review is not None and review['resultRevision'] != reference['resultRevision']:
-        return 'invalid', 'result_changed'
-    if review is not None and review['decision'] != 'accept':
-        return 'invalid', 'review_rejected'
     files = row['request'].get('profile', {}).get('mode') in ('files', 'project')
-    if files:
+    delivery = workspace = expected_admission = None
+    admission_key = ''
+    if status == 'ready' and files:
+        from .admission import KEY
         from .publication import delivery_view
         observed = []
         def workspace_get(*args, **kwargs):
@@ -114,42 +72,21 @@ def _edge(repository, row, reference, evidence):
             observed.append(value)
             return value
         delivery = delivery_view(row, attempt, workspace_get)
-        if delivery is None or not observed or not isinstance(observed[0], Mapping):
-            return 'unknown', 'evidence_unavailable'
-        workspace = observed[0]
-
-        if (type(workspace.get('user_id')) is not int
-                or workspace['user_id'] != repository.owner
-                or workspace.get('state') == 'discarded'):
-            return 'invalid', 'dependency_changed'
-        origin = workspace.get('origin') or {}
-        from .admission import KEY
-        if origin.get(KEY) != repository._admission(row):
-            return 'invalid', 'dependency_changed'
-        checkpoint = reference['checkpointSha']
-        if workspace.get('checkpoint_sha') != checkpoint or delivery['checkpointSha'] != checkpoint:
-            return 'invalid', 'checkpoint_changed'
-        publication = row.get('publication')
-        if publication is not None and (publication['grantRevision'] != reference['grantRevision']
-                or publication['resultRevision'] != reference['resultRevision']
-                or publication['checkpointSha'] != checkpoint):
-            return 'invalid', 'checkpoint_changed'
-    if review is None:
-        return 'waiting_review', 'review_required'
-    if files:
-        receipt = origin.get('delivery') or {}
-        if (publication is None or delivery['status'] != 'delivered'
-                or receipt.get('checkpointSha') != checkpoint):
-            return 'waiting_delivery', 'delivery_required'
-    return 'ready', 'ready'
+        workspace = dict(observed[0]) if observed and isinstance(observed[0], Mapping) else None
+        expected_admission, admission_key = repository._admission(row), KEY
+    res = _rust_bridge.call('pd_dep_eval_edge', {
+        'row': row, 'reference': reference, 'ev_status': status, 'ev_reason': reason,
+        'turn_rev': model_context_revision(turn) if turn is not None else None,
+        'files': files, 'delivery': delivery, 'workspace': workspace,
+        'owner': repository.owner, 'expected_admission': expected_admission,
+        'admission_key': admission_key,
+    }, sanitize=True)
+    return res[0], res[1]
 
 
 def _combine(results):
     # Invalid/unknown descendants cannot hide behind an unreviewed direct result.
-    for status in ('invalid', 'unknown', 'waiting_review', 'waiting_delivery'):
-        if any(result[0] == status for result in results):
-            return next(result for result in results if result[0] == status)
-    return 'ready', 'ready'
+    return tuple(_rust_bridge.call('pd_dep_combine', {'results': [list(r) for r in results]}))
 
 
 def states(repository, assignment, value=None):
@@ -168,16 +105,14 @@ def states(repository, assignment, value=None):
         current = rows[assignment['id']]
         if current['request'] != assignment['request'] or current['grant'] != assignment['grant']:
             return project([('invalid', 'dependency_changed')] * len(references))
-        reachable = set()
-        pending = [ref['assignmentId'] for ref in references]
-        while pending:
-            identity = pending.pop()
-            if identity in reachable:
-                continue
-            reachable.add(identity)
-            if len(reachable) > repository.dependency_graph_limit:
-                raise ValueError('Dependency graph capacity exceeded')
-            pending.extend(ref['assignmentId'] for ref in rows[identity]['request'].get('dependencies', []))
+        reachable_ordered = _rust_bridge.call(
+            'pd_dep_reachable',
+            {
+                'assignments': value['assignments'],
+                'start_ids': [ref['assignmentId'] for ref in references],
+                'limit': repository.dependency_graph_limit,
+            },
+        )
         evidence, inherited, edge_cache = {}, {}, {}
         def edge(ref):
             key = (ref['assignmentId'], ref['grantRevision'], ref['resultRevision'], ref.get('checkpointSha'))
@@ -190,15 +125,14 @@ def states(repository, assignment, value=None):
                     local = ('unknown', 'evidence_unavailable')
                 edge_cache[key] = _combine([local, inherited[identity]])
             return edge_cache[key]
-        for row in value['assignments']:
-            if row['id'] not in reachable:
-                continue
+        for row_id in reachable_ordered:
+            row = rows[row_id]
             try:
-                evidence[row['id']] = _evidence(repository, row, value)
+                evidence[row_id] = _evidence(repository, row, value)
             except Exception as diagnostic_error:
                 logger.debug('states failure handled: %s', type(diagnostic_error).__name__)
-                evidence[row['id']] = ('unknown', 'evidence_unavailable', None, None)
-            inherited[row['id']] = _combine([edge(ref) for ref in row['request'].get('dependencies', [])])
+                evidence[row_id] = ('unknown', 'evidence_unavailable', None, None)
+            inherited[row_id] = _combine([edge(ref) for ref in row['request'].get('dependencies', [])])
         return project([edge(ref) for ref in references])
     except Exception as diagnostic_error:
         logger.debug('states failure handled: %s', type(diagnostic_error).__name__)

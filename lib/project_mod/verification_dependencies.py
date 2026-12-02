@@ -7,20 +7,19 @@ Contract: docs/modules/project_integration.md, Merge verification policy.
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
 import ast
 import hashlib
 from pathlib import Path
 import sys
 
+from lib.project_mod import _rust_bridge
 from lib.project_mod.verification_index import (
     _checksum, _publish, _read_cache, _sources, is_test_root_path,
 )
 
 
 def _fixture_scopes(path):
-    parts = path.split('/')[:-1]
-    return ['/'.join([*parts[:end], 'conftest.py']) for end in range(len(parts) + 1)]
+    return _rust_bridge.call('vd_fixture_scopes', {'path': path})
 
 
 def _requested_fixtures(nodes):
@@ -115,9 +114,7 @@ def _dependency_nodes(source, path, selector):
 
 
 def _valid_nodes(entry):
-    nodes = entry.get('nodes')
-    return isinstance(nodes, dict) and all(isinstance(name, str) and isinstance(refs, list)
-        and all(isinstance(ref, str) for ref in refs) for name, refs in nodes.items())
+    return bool(_rust_bridge.call('vd_valid_nodes', {'entry': entry}, sanitize=True))
 
 
 def expand_changes(root, tree, changed, selector, cache_path):
@@ -146,18 +143,8 @@ def expand_changes(root, tree, changed, selector, cache_path):
                                      'checksum': _checksum(entries)})
         if error:
             print(f'[verification] dependency cache unavailable: {error}', file=sys.stderr)
-    importers = defaultdict(set)
-    for entry in entries.values():
-        for node, refs in entry['nodes'].items():
-            for dependency in refs:
-                importers[dependency].add(node)
-    reached = set(changed)
-    unknown_plugin = getattr(selector, 'UNKNOWN_PLUGIN_INPUT', None)
-    if unknown_plugin:
-        reached.add(unknown_plugin)
-    pending = deque(reached)
-    while pending:
-        for importer in importers[pending.popleft()] - reached:
-            reached.add(importer)
-            pending.append(importer)
-    return sorted(reached)
+    return _rust_bridge.call('vd_expand_importers', {
+        'entries': entries,
+        'changed': list(changed),
+        'unknown_plugin': getattr(selector, 'UNKNOWN_PLUGIN_INPUT', None),
+    })

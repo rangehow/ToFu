@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
+
+from lib.project_mod import _rust_bridge
 
 TEST_EXTRA = 'test'
 
@@ -63,19 +64,13 @@ def missing(python: str, root: Path) -> list[str]:
 
 
 def owning_interpreter(python: str) -> str:
-    """The interpreter whose environment holds `python`'s shared packages."""
+    """The interpreter whose environment holds `python`'s shared packages (Rust)."""
     from lib.project_mod.workspace_runtime import SOURCE_PACKAGES_PTH
-    prefix = Path(subprocess.check_output([python, '-c', 'import sys; print(sys.prefix)'],
-                                          text=True, timeout=30).strip())
-    for bridge in [*prefix.glob(f'lib*/python*/site-packages/{SOURCE_PACKAGES_PTH}'),
-                   *prefix.glob(f'Lib/site-packages/{SOURCE_PACKAGES_PTH}')]:
-        match = re.search(r"addsitedir\((['\"])(.+?)\1\)", bridge.read_text(encoding='utf-8'))
-        if match:
-            for parent in Path(match.group(2)).parents:
-                if (parent / 'pyvenv.cfg').is_file():
-                    source = parent / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
-                    return str(source)
-    return python
+    prefix = subprocess.check_output([python, '-c', 'import sys; print(sys.prefix)'],
+                                     text=True, timeout=30).strip()
+    return _rust_bridge.call('sd_resolve_owning_interpreter', {
+        'python': python, 'prefix': prefix, 'pth_name': SOURCE_PACKAGES_PTH, 'is_nt': os.name == 'nt',
+    })
 
 
 def main(argv=None) -> int:

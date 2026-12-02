@@ -21,9 +21,7 @@ if _SCRIPT_MODE:  # pragma: no cover - exercised via helper subprocess
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 import argparse
-import getopt
 import os
-import re
 import selectors
 import shutil
 import signal
@@ -134,22 +132,13 @@ _REMAINDER_DRAIN_S = max(0.05, float(os.environ.get(
 # starts at a known offset: a ':' or '-' run inside a path or the content
 # (log timestamps such as 15:09:55, dated names such as app.log.2026-10-24)
 # can never be mistaken for it.
-_RE_RECORD_LINE_NUMBER = re.compile(rb'(?P<line>\d+)[:-]')
-
-
 def _parse_record_line(line: bytes) -> tuple[Optional[str], Optional[int]]:
-    """Split one match or context record into ``(path, lineno)``.
-
-    ``path`` is '' for the bare single-file shape; ``(None, None)`` means the
-    line carries no parseable line number (e.g. ``-o`` output).
-    """
-    path, nul, rest = line.partition(b'\0')
-    if not nul:
-        path, rest = b'', line
-    match = _RE_RECORD_LINE_NUMBER.match(rest)
-    if not match:
-        return None, None
-    return path.decode('utf-8', errors='replace'), int(match.group('line'))
+    """Split one match or context record into ``(path, lineno)`` (Rust engine)."""
+    from lib.project_mod import _rust_bridge
+    res = _rust_bridge.call('grep_engine_parse_record_line', {
+        'line': line.decode('utf-8', errors='replace'),
+    })
+    return res[0], res[1]
 
 
 def _which_argv(argv: Sequence[str]) -> Optional[list[str]]:
@@ -515,185 +504,27 @@ def _fd_sink(fd: int) -> Callable[[bytes], bool]:
 
 def _inject_safe_excludes(program: str, argv: Sequence[str],
                           exclude_dirs: Sequence[str] = ()) -> list[str]:
-    # These are the same descent guards used by search_files. They are GNU
-    # options, inserted before the user's argv so later user flags and ``--``
-    # continue to be interpreted exactly by GNU grep.
-    command = [program]
-    for dirname in sorted(exclude_dirs or IGNORE_DIRS):
-        command.extend(('--exclude-dir', dirname))
-    command.extend(argv)
-    return command
-
-
-_TEXT_GLOB_RE = re.compile(
-    r'^(?:.*/)?[^/]*\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|css|scss|sass|less|'
-    r'html|htm|vue|svelte|java|kt|kts|c|cc|cpp|cxx|h|hh|hpp|hxx|rs|go|'
-    r'rb|php|swift|scala|sh|bash|zsh|fish|sql|md|rst|txt|json|jsonl|yaml|'
-    r'yml|toml|ini|cfg|conf|xml|svg)$', re.IGNORECASE)
-_BRE_META = frozenset('.[^$*\\')
-_ERE_META = frozenset('.[^$*\\(){}+?|')
+    from lib.project_mod import _rust_bridge
+    return _rust_bridge.call('grep_engine_inject_excludes', {
+        'program': program,
+        'argv': list(argv),
+        'exclude_dirs': list(exclude_dirs or IGNORE_DIRS),
+    })
 
 
 def _raw_grep_rg_argv(program: str, argv: Sequence[str], cwd: str,
                       safe_excludes: Sequence[str]) -> tuple[str, ...]:
-    """Translate a deliberately narrow, byte-compatible GNU subset to rg.
-
-    Eligibility requires a recursive search constrained to known text-file
-    include globs, existing directory operands, and a fixed/literal pattern.
-    That excludes the semantic fault lines where rg visibly differs from GNU
-    (zero counts, binary notices, missing operands, pattern files, PCRE, and
-    device/directory policies). Everything else falls through to GNU.
-    """
+    """Translate a deliberately narrow, byte-compatible GNU subset to rg (Rust engine)."""
     if os.environ.get('TOFU_GREP_EXECUTABLE') or \
             os.environ.get('TOFU_GREP_FORCE_GNU') == '1':
         return ()
-    if os.path.basename(program) not in ('grep', 'fgrep'):
-        return ()
-    short = 'EFGivwnxHhclLoqrsRIayUue:f:m:A:B:C:d:D:'
-    long = [
-        'extended-regexp', 'basic-regexp', 'fixed-strings', 'ignore-case',
-        'invert-match', 'word-regexp', 'line-regexp', 'line-number',
-        'with-filename', 'no-filename', 'count', 'files-with-matches',
-        'files-without-match', 'only-matching', 'quiet', 'silent',
-        'recursive', 'dereference-recursive', 'no-messages', 'text',
-        'regexp=', 'file=', 'max-count=', 'after-context=',
-        'before-context=', 'context=', 'include=', 'exclude=',
-        'exclude-dir=', 'directories=', 'binary-files=', 'color=',
-        'colour=', 'line-buffered', 'unix-byte-offsets',
-    ]
-    try:
-        options, positionals = getopt.gnu_getopt(list(argv), short, long)
-    except getopt.GetoptError as exc:
-        logger.debug('grep argv is not eligible for rg translation: %s', exc)
-        return ()
-
-    mode = 'fixed' if os.path.basename(program) == 'fgrep' else 'bre'
-    patterns = []
-    includes = []
-    excludes = []
-    exclude_dirs = list(safe_excludes)
-    recursive = False
-    follow = False
-    rg_flags = []
-    for opt, value in options:
-        if opt in ('-E', '--extended-regexp'):
-            mode = 'ere'
-        elif opt in ('-G', '--basic-regexp'):
-            mode = 'bre'
-        elif opt in ('-F', '--fixed-strings'):
-            mode = 'fixed'
-        elif opt in ('-e', '--regexp'):
-            patterns.append(value)
-        elif opt in ('-f', '--file', '-c', '--count', '-D'):
-            return ()
-        elif opt in ('-r', '--recursive'):
-            recursive = True
-        elif opt in ('-R', '--dereference-recursive'):
-            recursive = True
-            follow = True
-        elif opt in ('-i', '-y', '--ignore-case'):
-            rg_flags.append('-i')
-        elif opt in ('-v', '--invert-match'):
-            rg_flags.append('-v')
-        elif opt in ('-w', '--word-regexp'):
-            rg_flags.append('-w')
-        elif opt in ('-x', '--line-regexp'):
-            rg_flags.append('-x')
-        elif opt in ('-n', '--line-number'):
-            rg_flags.append('-n')
-        elif opt in ('-H', '--with-filename'):
-            rg_flags.append('--with-filename')
-        elif opt in ('-h', '--no-filename'):
-            rg_flags.append('--no-filename')
-        elif opt in ('-l', '--files-with-matches'):
-            rg_flags.append('--files-with-matches')
-        elif opt in ('-L', '--files-without-match'):
-            rg_flags.append('--files-without-match')
-        elif opt in ('-o', '--only-matching'):
-            rg_flags.append('--only-matching')
-        elif opt in ('-q', '--quiet', '--silent'):
-            rg_flags.append('--quiet')
-        elif opt in ('-s', '--no-messages'):
-            rg_flags.append('--no-messages')
-        elif opt in ('-a', '--text'):
-            rg_flags.append('--text')
-        elif opt == '-I':
-            pass  # rg's default binary policy is GNU --without-match
-        elif opt in ('-U', '-u', '--unix-byte-offsets', '--line-buffered'):
-            pass
-        elif opt in ('-m', '--max-count'):
-            rg_flags.extend(('--max-count', value))
-        elif opt in ('-A', '--after-context'):
-            rg_flags.extend(('--after-context', value))
-        elif opt in ('-B', '--before-context'):
-            rg_flags.extend(('--before-context', value))
-        elif opt in ('-C', '--context'):
-            rg_flags.extend(('--context', value))
-        elif opt == '--include':
-            includes.append(value)
-        elif opt == '--exclude':
-            excludes.append(value)
-        elif opt == '--exclude-dir':
-            exclude_dirs.append(value)
-        elif opt in ('-d', '--directories'):
-            if value != 'recurse':
-                return ()
-            recursive = True
-        elif opt == '--binary-files':
-            if value == 'text':
-                rg_flags.append('--text')
-            elif value != 'without-match':
-                return ()
-        elif opt in ('--color', '--colour'):
-            if value not in ('auto', 'never'):
-                return ()
-        else:
-            return ()
-
-    if patterns:
-        operands = positionals
-    elif positionals:
-        patterns = [positionals[0]]
-        operands = positionals[1:]
-    else:
-        return ()
-    if not recursive or not patterns or not includes:
-        return ()
-    if not all(_TEXT_GLOB_RE.fullmatch(glob) for glob in includes):
-        return ()
-    meta = _BRE_META if mode == 'bre' else _ERE_META
-    if mode != 'fixed' and any(any(ch in meta for ch in pat)
-                               for pat in patterns):
-        return ()
-    # Missing files and explicit file operands have observable diagnostic and
-    # filename-prefix differences. Restrict the fast path to real directories.
-    for operand in operands:
-        resolved = operand if os.path.isabs(operand) else os.path.join(cwd, operand)
-        if not os.path.isdir(resolved):
-            return ()
-
-    # Match search_files' safe traversal contract: ripgrep honors ignore
-    # rules, searches hidden files like GNU grep (--hidden), and explicit
-    # IGNORE_DIRS globs (including .git) cover non-git workspaces. This is the
-    # reason the fast path stays bounded on FUSE projects where native grep
-    # may reach a useful subtree only after walking caches and generated
-    # artifacts for minutes.
-    command = ['rg', '--no-heading', '--color=never', '--hidden']
-    command.extend(rg_flags)
-    if follow:
-        command.append('--follow')
-    command.append('--fixed-strings')
-    for glob in includes:
-        command.extend(('--glob', glob))
-    for glob in excludes:
-        command.extend(('--glob', '!' + glob))
-    for dirname in exclude_dirs:
-        command.extend(('--glob', f'!{dirname}/'))
-    for pattern in patterns:
-        command.extend(('--regexp', pattern))
-    command.append('--')
-    command.extend(operands)
-    return tuple(command)
+    from lib.project_mod import _rust_bridge
+    return tuple(_rust_bridge.call('grep_engine_raw_rg_argv', {
+        'program': program,
+        'argv': list(argv),
+        'cwd': cwd,
+        'safe_excludes': list(safe_excludes),
+    }))
 
 
 def helper_main(argv: Optional[Sequence[str]] = None) -> int:

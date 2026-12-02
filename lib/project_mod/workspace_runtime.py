@@ -14,39 +14,20 @@ import shutil
 from pathlib import Path
 import subprocess
 
-# Caches the frontend toolchain writes inside node_modules/ on every build or
-# test run: Vite's default cacheDir (.vite) and config-bundle directory
-# (.vite-temp), and Vitest's default module cache (.vitest-cache). They are
-# not packages, so they are never linked to the source checkout.
-NODE_TOOL_CACHE_DIRECTORIES = frozenset({'.vite', '.vite-temp', '.vitest-cache'})
+from lib.project_mod import _rust_bridge
 
+NODE_TOOL_CACHE_DIRECTORIES = frozenset({'.vite', '.vite-temp', '.vitest-cache'})
 SOURCE_PACKAGES_PTH = 'tofu-source-packages.pth'
 
 
 def _includes_system_site_packages(environment: Path) -> bool:
-    for line in (environment / 'pyvenv.cfg').read_text(encoding='utf-8').splitlines():
-        key, _, value = line.partition('=')
-        if key.strip() == 'include-system-site-packages':
-            return value.strip().lower() == 'true'
-    return False
+    return bool(_rust_bridge.call('wr_includes_system_site_packages', {'env_path': str(environment)}))
 
 
 def _align_system_site_packages(source_env: Path, task_env: Path) -> None:
-    # A source environment created with --system-site-packages (a venv over a
-    # conda base, where pytest and its plugins often live) resolves packages
-    # its own site-packages lacks; the bridged prefix must see the same set.
-    # Repairs bridges created before the flag was mirrored.
-    if not list(task_env.glob(f'lib*/python*/site-packages/{SOURCE_PACKAGES_PTH}')) \
-            and not (task_env / 'Lib/site-packages' / SOURCE_PACKAGES_PTH).is_file():
-        return
-    wanted = _includes_system_site_packages(source_env)
-    if _includes_system_site_packages(task_env) == wanted:
-        return
-    config = task_env / 'pyvenv.cfg'
-    lines = [line for line in config.read_text(encoding='utf-8').splitlines()
-             if line.partition('=')[0].strip() != 'include-system-site-packages']
-    lines.append(f"include-system-site-packages = {'true' if wanted else 'false'}")
-    config.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    _rust_bridge.call('wr_align_system_site_packages', {
+        'source_env': str(source_env), 'task_env': str(task_env), 'pth_name': SOURCE_PACKAGES_PTH,
+    })
 
 
 def prepare_workspace_runtime(source: str, workspace: str, *, restricted: bool = False) -> list[str]:
@@ -105,17 +86,9 @@ def prepare_workspace_runtime(source: str, workspace: str, *, restricted: bool =
                 raise
     elif source_marked and (task_env / 'pyvenv.cfg').is_file():
         _align_system_site_packages(source_env, task_env)
-    dependencies = source_root / 'node_modules'
-    destination = task_root / 'node_modules'
-    if dependencies.is_dir() and not destination.exists():
-        # Keep the directory real: conventional node_modules/ ignore rules
-        # do not match a root-level symlink. Only installed package entries
-        # are links; task-local installs can replace them without replacing
-        # the source project's node_modules directory, and the toolchain
-        # creates its caches here on first use.
-        destination.mkdir()
-        for entry in dependencies.iterdir():
-            if entry.name not in NODE_TOOL_CACHE_DIRECTORIES:
-                (destination / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    if _rust_bridge.call('wr_link_node_modules', {
+        'source_root': str(source_root), 'task_root': str(task_root),
+        'cache_dirs': sorted(NODE_TOOL_CACHE_DIRECTORIES),
+    }):
         created.append('node_modules')
     return created

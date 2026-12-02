@@ -49,6 +49,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from lib.project_mod import _rust_bridge
+
 WIP_REF_PREFIX = 'refs/tofu/lanes/'
 # Tofu records the input of the isolated checkout it binds a platform Worker to
 # at refs/tofu/inputs/u<owner>/<task>, and places that checkout at
@@ -125,19 +127,14 @@ def _checkpoint_message(branch: str, message: str) -> str:
 
 
 def is_checkpoint_commit(cwd, revision: str) -> bool:
-    """Whether REVISION is a lane checkpoint this module created.
-
-    The trailer identifies new checkpoints; the older message prefixes keep
-    checkpoints written before the trailer recognizable.
-    """
+    """Whether REVISION is a lane checkpoint this module created."""
     result = _git(cwd, 'log', '-1', '--format=%B', revision, check=False)
     if result.returncode:
         return False
-    body = result.stdout.strip()
-    if CHECKPOINT_TRAILER in body:
-        return True
-    subject = body.splitlines()[0] if body else ''
-    return subject.startswith(('Lane submission:', 'Lane checkpoint:'))
+    return _rust_bridge.call(
+        'lanes_is_checkpoint_body',
+        {'body': result.stdout, 'trailer': CHECKPOINT_TRAILER},
+    )
 
 
 def _reflog_trees(cwd, ref: str) -> dict[str, str]:
@@ -145,12 +142,7 @@ def _reflog_trees(cwd, ref: str) -> dict[str, str]:
     result = _git(cwd, 'reflog', 'show', '--format=%H %T', ref, check=False)
     if result.returncode:
         return {}
-    trees: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        commit, _, tree = line.partition(' ')
-        if commit and tree:
-            trees.setdefault(tree, commit)
-    return trees
+    return _rust_bridge.call('lanes_parse_reflog_trees', {'stdout': result.stdout})
 
 
 def replayed_tree(cwd, ref: str, tree: str) -> str | None:
@@ -257,18 +249,11 @@ def is_lane(repo: Repository, path) -> bool:
 
 
 def checkouts(repo: Repository) -> list[Checkout]:
-    found, path, head, branch = [], None, '', ''
-    for line in _git(repo.top, 'worktree', 'list', '--porcelain').stdout.splitlines() + ['']:
-        if line.startswith('worktree '):
-            path = Path(line[len('worktree '):])
-        elif line.startswith('HEAD '):
-            head = line[len('HEAD '):]
-        elif line.startswith('branch '):
-            branch = line[len('branch refs/heads/'):]
-        elif not line and path is not None:
-            found.append(Checkout(path, head, branch))
-            path, head, branch = None, '', ''
-    return found
+    rows = _rust_bridge.call(
+        'lanes_parse_checkouts',
+        {'stdout': _git(repo.top, 'worktree', 'list', '--porcelain').stdout},
+    )
+    return [Checkout(Path(row['path']), row['head'], row['branch']) for row in rows]
 
 
 def _trunk(repo: Repository) -> str:
@@ -279,31 +264,22 @@ def _trunk(repo: Repository) -> str:
 
 
 def move_checkout(old: Path, new: Path) -> bool:
-    """Rename a linked worktree. The rename is atomic, so it is also the claim.
-
-    Returns False when the worktree's registration is gone; the renamed
-    directory is then discarded, since Git no longer knows it.
-    """
-    marker = (old / '.git').read_text(encoding='utf-8').strip()
-    if not marker.startswith('gitdir:'):
-        raise LaneError(f'{old} is not a linked worktree')
-    admin = Path(marker[len('gitdir:'):].strip())
-    if not admin.is_absolute():
+    """Rename a linked worktree atomically (Rust)."""
+    try:
+        res = _rust_bridge.call('ln_move_checkout', {'old': str(old), 'new': str(new)})
+    except RuntimeError as error:
+        raise LaneError(str(error)) from error
+    if res['status'] == 'need_git_move':
         _git(old, 'worktree', 'move', str(old), str(new))
         return True
-    os.rename(old, new)
-    if not admin.is_dir():
-        shutil.rmtree(new, ignore_errors=True)
-        return False
-    (admin / 'gitdir').write_text(f'{new}/.git\n', encoding='utf-8')
-    return True
+    return res['status'] == 'moved'
 
 
 def _take_spare(root: Path, target: Path) -> bool:
     for spare in sorted(root.glob(f'{_SPARE_PREFIX}*')):
         try:
             moved = move_checkout(spare, target)
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:
             continue  # another lane claimed it first
         if moved and _git(target, 'rev-parse', '--git-dir', check=False).returncode == 0:
             return True
@@ -312,21 +288,8 @@ def _take_spare(root: Path, target: Path) -> bool:
 
 
 def _free_path(root: Path, branch: str) -> Path:
-    slug = re.sub(r'[^A-Za-z0-9._-]+', '-', branch).strip('-.') or 'lane'
-    candidate, number = root / slug, 1
-    while os.path.lexists(candidate):
-        if candidate.is_symlink() and not candidate.exists():
-            # A dangling alias is residue, not a checkout: it must not force
-            # the next lane onto a suffixed path that no binding expects.
-            try:
-                candidate.unlink()
-            except OSError:
-                pass
-            else:
-                return candidate
-        number += 1
-        candidate = root / f'{slug}-{number}'
-    return candidate
+    slug = _rust_bridge.call('lanes_branch_slug', {'branch': branch})
+    return Path(_rust_bridge.call('ln_free_path', {'root': str(root), 'slug': slug}))
 
 
 def _bridge(repo: Repository, checkout: Path) -> None:
@@ -403,20 +366,21 @@ def restore_lane(path, branch: str) -> tuple[Path, str]:
         _git(repo.top, 'worktree', 'add', '-q', str(target), branch)
     _bridge(repo, target)
     if not wip:
-        return target, ('recovered the branch from its saved work; no working tree was saved'
-                        if recovered else 'restored; no uncommitted work was saved')
-    if _git(repo.top, 'rev-parse', f'{wip}^').stdout.strip() != tip:
-        return target, (f'restored; the saved uncommitted work ({wip[:12]}) predates the '
-                        f'branch tip, inspect it with `git show {wip[:12]}`')
-    replayed = _replayed_checkpoint(
+        res = _rust_bridge.call('ln_restore_status_message', {
+            'wip': '', 'recovered': recovered, 'wip_parent_matches_tip': False, 'replayed': None,
+        })
+        return target, res['message']
+    matches_tip = _git(repo.top, 'rev-parse', f'{wip}^').stdout.strip() == tip
+    replayed = (_replayed_checkpoint(
         target, branch, _git(repo.top, 'rev-parse', f'{wip}^{{tree}}').stdout.strip())
-    if replayed is not None:
-        return target, (f'restored; the saved work ({wip[:12]}) reproduces the tree of '
-                        f'{replayed[:12]}, a state this lane already left, so it was not applied')
-    _git(target, 'read-tree', '-m', '-u', 'HEAD', wip)
-    _git(target, 'reset', '-q')
-    return target, ('recovered the branch and its saved uncommitted work'
-                    if recovered else 'restored with its saved uncommitted work')
+        if matches_tip else None)
+    res = _rust_bridge.call('ln_restore_status_message', {
+        'wip': wip, 'recovered': recovered, 'wip_parent_matches_tip': matches_tip, 'replayed': replayed,
+    })
+    if res['apply']:
+        _git(target, 'read-tree', '-m', '-u', 'HEAD', wip)
+        _git(target, 'reset', '-q')
+    return target, res['message']
 
 
 def capture_working_tree(checkout) -> tuple[str, str]:
@@ -619,24 +583,19 @@ def remove_lane(path, branch: str) -> tuple[Path, str]:
     repo = repository(path)
     trunk = _trunk(repo)
     tip = _branch_tip(repo, branch)
-    if not tip:
-        raise LaneError(f'branch {branch} does not exist')
-    checkout = next((item.path for item in checkouts(repo) if item.branch == branch), None)
-    if checkout is None:
-        raise LaneError(f'branch {branch} has no lane checkout; give it one with '
-                        f'`python3 scripts/lane.py restore {branch}` first')
-    if not is_lane(repo, checkout):
-        raise LaneError(f'branch {branch} is checked out in {checkout}, which is not a lane')
-    ahead = int(_git(repo.top, 'rev-list', '--count', f'{trunk}..{tip}').stdout)
-    if ahead:
-        raise LaneError(f'lane {branch} has {ahead} commit{"s" if ahead > 1 else ""} '
-                        f'{trunk.removeprefix("refs/heads/")} does not contain; land it with '
-                        f'`python3 scripts/git_land.py {branch}`')
-    saved = _git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + branch,
-                 check=False).stdout.strip()
-    if saved:
-        raise LaneError(f'lane {branch} has saved uncommitted work at {WIP_REF_PREFIX}{branch}; '
-                        f'inspect it with `git show {saved[:12]}`')
+    checkout = next((item.path for item in checkouts(repo) if item.branch == branch), None) if tip else None
+    lane_ok = bool(checkout is not None and is_lane(repo, checkout))
+    ahead = int(_git(repo.top, 'rev-list', '--count', f'{trunk}..{tip}').stdout) if lane_ok else 0
+    saved = (_git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + branch,
+                  check=False).stdout.strip() if lane_ok and not ahead else '')
+    try:
+        _rust_bridge.call('ln_remove_precheck', {
+            'branch': branch, 'trunk': trunk, 'tip': tip,
+            'checkout': str(checkout) if checkout is not None else None,
+            'is_lane': lane_ok, 'ahead': ahead, 'saved': saved,
+        })
+    except RuntimeError as error:
+        raise LaneError(str(error)) from error
     outcome = retire_lane(repo, checkout, tip, release_bindings=True)
     if outcome == 'kept':
         raise LaneError(f'lane {branch} has uncommitted or untracked files in {checkout}')
@@ -756,18 +715,13 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                 continue
             branch = item.branch
             seen.add(branch)
-            checkout = Path(os.path.realpath(item.path))
-            if cwd == checkout or cwd.is_relative_to(checkout):
-                result['kept'].append({'branch': branch, 'checkout': str(item.path),
-                                       'reason': 'current-checkout'})
-                continue
-            if branch in skip_branches:
-                result['kept'].append({'branch': branch, 'checkout': str(item.path),
-                                       'reason': 'requested'})
-                continue
-            if Path(item.path).resolve() in active:
-                result['kept'].append({'branch': branch, 'checkout': str(item.path),
-                                       'reason': 'active-binding'})
+            guard = _rust_bridge.call('ln_cleanup_guard_entry', {
+                'branch': branch, 'checkout': str(item.path),
+                'checkout_real': os.path.realpath(item.path), 'cwd_real': str(cwd),
+                'in_skip': branch in skip_branches, 'in_active': Path(item.path).resolve() in active,
+            })
+            if guard is not None:
+                result['kept'].append(guard)
                 continue
             merged, ahead = _branch_contained(repo, trunk, branch)
             if not merged:
@@ -786,17 +740,11 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                 continue
             dirty = bool(status.stdout.strip())
             if dry_run:
-                if dirty:
-                    result['saved'].append({'branch': branch, 'checkout': str(item.path),
-                                            'wip': (wip or '')[:12], 'kept': True,
-                                            'reason': 'unmerged-working-tree',
-                                            'outcome': 'would-save'})
-                elif bool(wip) and not _wip_contained(repo, trunk, wip):
-                    result['saved'].append({'branch': branch, 'checkout': str(item.path),
-                                            'wip': wip[:12], 'outcome': 'would-save'})
-                else:
-                    result['cleaned'].append({'branch': branch, 'checkout': str(item.path),
-                                              'outcome': 'would-clean'})
+                entry = _rust_bridge.call('ln_cleanup_dry_run_entry', {
+                    'branch': branch, 'checkout': str(item.path), 'dirty': dirty,
+                    'wip': wip or '', 'wip_contained': (not dirty and bool(wip) and _wip_contained(repo, trunk, wip)),
+                })
+                result[entry['bucket']].append(entry['entry'])
                 continue
             saved_wip = ''
             if dirty:
@@ -835,32 +783,24 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                             check=False).returncode == 0
             outcome = retire_lane(repo, item.path, tip, release_bindings=force,
                                   excluding_conversation=active_conversation)
-            if outcome == 'kept':
-                result['kept'].append({'branch': branch, 'checkout': str(item.path),
-                                       'reason': 'retire-kept'})
-                continue
-            try:
-                from lib.project_mod.workspace_binding import clear_path_bindings
-                clear_path_bindings(repo.top, item.path)
-            except Exception:  # binding cleanup is advice; the checkout is already retired
-                pass
-            if wip_unmerged:
-                result['saved'].append({
-                    'branch': branch, 'checkout': str(item.path),
-                    'wip': (saved_wip or wip)[:12], 'outcome': outcome,
-                    'reason': 'unmerged-working-tree' if saved_wip else 'unmerged-wip'})
-                continue
-            deleted = _git(repo.top, 'branch', '-q', '-D' if not ancestor else '-d',
-                           branch, check=False)
-            if deleted.returncode:
-                result['kept'].append({'branch': branch, 'checkout': str(item.path),
-                                       'reason': 'branch-delete-failed',
-                                       'detail': deleted.stderr.strip()[:300]})
-                continue
-            if wip or saved_wip:
+            if outcome != 'kept':
+                try:
+                    from lib.project_mod.workspace_binding import clear_path_bindings
+                    clear_path_bindings(repo.top, item.path)
+                except Exception:
+                    pass
+            deleted = (_git(repo.top, 'branch', '-q', '-D' if not ancestor else '-d',
+                            branch, check=False)
+                       if outcome != 'kept' and not wip_unmerged else None)
+            fin = _rust_bridge.call('ln_cleanup_finalize_entry', {
+                'branch': branch, 'checkout': str(item.path), 'outcome': outcome,
+                'wip_unmerged': wip_unmerged, 'saved_wip': saved_wip, 'wip': wip,
+                'delete_rc': deleted.returncode if deleted is not None else 0,
+                'delete_stderr': deleted.stderr if deleted is not None else '',
+            })
+            if fin['drop_wip']:
                 drop_wip(repo, branch)
-            result['cleaned'].append({'branch': branch, 'checkout': str(item.path),
-                                      'outcome': outcome})
+            result[fin['bucket']].append(fin['entry'])
         for ref in _git(repo.top, 'for-each-ref', '--format=%(refname)',
                         WIP_REF_PREFIX, check=False).stdout.splitlines():
             branch = ref[len(WIP_REF_PREFIX):]
@@ -879,18 +819,12 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
                                            'wip': wip[:12]})
                     continue
             contained = _wip_contained(repo, trunk, wip)
-            if dry_run:
-                result['cleaned' if contained else 'saved'].append(
-                    {'branch': branch, 'checkout': '', 'wip': wip[:12],
-                     'outcome': 'would-drop-wip' if contained else 'would-save'})
-                continue
-            if contained:
+            entry = _rust_bridge.call('ln_cleanup_wip_ref_entry', {
+                'branch': branch, 'wip': wip, 'contained': contained, 'dry_run': dry_run,
+            })
+            if entry['drop_wip']:
                 drop_wip(repo, branch)
-                result['cleaned'].append({'branch': branch, 'checkout': '',
-                                          'outcome': 'wip-dropped'})
-            else:
-                result['saved'].append({'branch': branch, 'checkout': '',
-                                        'wip': wip[:12], 'reason': 'unmerged-wip'})
+            result[entry['bucket']].append(entry['entry'])
     return result
 
 
@@ -939,35 +873,33 @@ def list_lanes(path) -> list[dict]:
         if not is_lane(repo, item.path) or not item.branch:
             continue
         counts = _git(repo.top, 'rev-list', '--left-right', '--count',
-                      f'{trunk}...refs/heads/{item.branch}', check=False).stdout.split()
+                      f'{trunk}...refs/heads/{item.branch}', check=False).stdout
         dirty = _git(item.path, 'status', '--porcelain', '--untracked-files=normal',
                      check=False).stdout.splitlines()
         saved = _git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + item.branch,
                      check=False).stdout.strip()
         record = queued.get(item.branch)
-        lanes.append({'branch': item.branch, 'checkout': str(item.path),
-                      'behind': int(counts[0]) if len(counts) == 2 else None,
-                      'ahead': int(counts[1]) if len(counts) == 2 else None,
-                      'uncommitted': len(dirty), 'savedWork': saved[:12],
-                      'landing': record.state if record is not None else ''})
+        lanes.append(_rust_bridge.call('ln_format_lane_row', {
+            'branch': item.branch, 'checkout': str(item.path), 'counts_stdout': counts,
+            'uncommitted': len(dirty), 'saved': saved,
+            'landing': record.state if record is not None else '',
+        }))
     seen = {lane['branch'] for lane in lanes}
     for ref in _git(repo.top, 'for-each-ref', '--format=%(refname)',
                     WIP_REF_PREFIX, check=False).stdout.splitlines():
         branch = ref[len(WIP_REF_PREFIX):]
         if not branch or branch in seen:
             continue
-        wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', ref,
-                   check=False).stdout.strip()
+        wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', ref, check=False).stdout.strip()
         if not wip:
             continue
-        tip = _branch_tip(repo, branch)
         counts = (_git(repo.top, 'rev-list', '--left-right', '--count',
-                       f'{trunk}...refs/heads/{branch}', check=False).stdout.split()
-                  if tip else [])
-        lanes.append({'branch': branch, 'checkout': '',
-                      'behind': int(counts[0]) if len(counts) == 2 else None,
-                      'ahead': int(counts[1]) if len(counts) == 2 else None,
-                      'uncommitted': 0, 'savedWork': wip[:12]})
+                       f'{trunk}...refs/heads/{branch}', check=False).stdout
+                  if _branch_tip(repo, branch) else '')
+        lanes.append(_rust_bridge.call('ln_format_lane_row', {
+            'branch': branch, 'checkout': '', 'counts_stdout': counts,
+            'uncommitted': 0, 'saved': wip,
+        }))
     return lanes
 
 
@@ -1006,23 +938,14 @@ def _clear_abandoned_preparations(repo: Repository, root: Path) -> None:
 
 
 def _retire_unreachable_spares(repo: Repository, root: Path) -> None:
-    """Remove spares new lanes can no longer take: retention, never work.
-
-    Only ROOT, the directory new lanes come from, hands out spares, so a spare
-    an earlier placement left in another lane directory is a clean landed
-    checkout nothing will reuse. ``git worktree remove`` keeps one with changes.
-    """
-    current = Path(os.path.realpath(root))
-    for parent in _lane_parents(repo):
-        if not parent.is_dir():
-            continue
-        spares = sorted(parent.glob(f'{_SPARE_PREFIX}*'))
-        if parent == current:
-            # One warm checkout is all the next lane can take; extra retired
-            # lanes are removed, never accumulated as registered worktrees.
-            spares = spares[1:]
-        for spare in spares:
-            _git(repo.top, 'worktree', 'remove', str(spare), check=False)
+    """Remove spares new lanes can no longer take: retention, never work (Rust)."""
+    spares = _rust_bridge.call('ln_unreachable_spares', {
+        'parents': [str(p) for p in _lane_parents(repo)],
+        'current_real': os.path.realpath(root),
+        'spare_prefix': _SPARE_PREFIX,
+    })
+    for spare in spares:
+        _git(repo.top, 'worktree', 'remove', spare, check=False)
 
 
 def _preparation_in_progress(root: Path) -> bool:

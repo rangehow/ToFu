@@ -54,13 +54,13 @@ import dataclasses
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+
+from lib.project_mod import _rust_bridge
 
 VERSION = 1
 QUEUE_FILE = 'tofu-merge-queue.json'
@@ -144,29 +144,13 @@ def _empty() -> dict:
 
 def _read(repo) -> dict:
     try:
-        payload = json.loads(queue_path(repo).read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return _empty()
-    except (OSError, ValueError) as error:
-        raise MergeQueueError(f'the merge queue record is unreadable: {error}') from error
-    if not isinstance(payload, dict) or not isinstance(payload.get('records'), dict):
-        raise MergeQueueError('the merge queue record has an unknown shape')
-    return payload
+        return _rust_bridge.call('mq_read_doc', {'path': str(queue_path(repo))})
+    except RuntimeError as error:
+        raise MergeQueueError(str(error)) from error
 
 
 def _atomic_write(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.tmp-queue-')
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
+    _rust_bridge.call('mq_atomic_write', {'path': str(path), 'payload': payload})
 
 
 @contextlib.contextmanager
@@ -203,68 +187,36 @@ def _record(payload: dict, branch: str) -> dict | None:
 
 
 def _shape(record: dict, branch: str) -> Record:
-    return Record(
-        branch=str(record.get('branch') or branch),
-        checkout=str(record.get('checkout') or ''),
-        owner=str(record.get('owner') or ''),
-        owner_user_id=int(record.get('ownerUserId') or 0),
-        source_tip=str(record.get('sourceTip') or ''),
-        state=str(record.get('state') or 'queued'),
-        reason=str(record.get('reason') or ''),
-        error=str(record.get('error') or ''),
-        paths=tuple(str(path) for path in record.get('paths') or ()),
-        fingerprint=str(record.get('fingerprint') or ''),
-        repair=dict(record.get('repair') or {}),
-        verification=dict(record.get('verification') or {}),
-        attempts=int(record.get('attempts') or 0),
-        submitted_at=int(record.get('submittedAt') or 0),
-        updated_at=int(record.get('updatedAt') or 0),
-        started_at=int(record.get('startedAt') or 0),
-        heartbeat_at=int(record.get('heartbeatAt') or 0),
-    )
+    s = _rust_bridge.call('mq_shape_record', {'record': record, 'branch': branch})
+    return Record(**{**s, 'paths': tuple(s['paths'])})
 
 
 def _fingerprint(trunk: str, source: str, checkout: str = '') -> str:
-    payload = {'trunk': trunk, 'source': source}
-    if checkout:
-        payload['checkout'] = checkout
-    return hashlib.sha256(json.dumps(payload, sort_keys=True,
-                                     separators=(',', ':')).encode('utf-8')).hexdigest()
+    return _rust_bridge.call('mq_fingerprint', {'trunk': trunk, 'source': source, 'checkout': checkout})
 
 
 def _paths_fingerprint(root: Path, paths) -> str:
-    entries = []
-    for path in sorted(set(str(path) for path in paths or () if path)):
-        try:
-            info = os.lstat(root / path)
-            entries.append([path, info.st_mode, info.st_size, info.st_mtime_ns,
-                            info.st_ctime_ns, info.st_ino, info.st_dev])
-        except OSError:
-            entries.append([path, 'missing'])
-    return hashlib.sha256(json.dumps(entries, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return _rust_bridge.call(
+        'mq_paths_fingerprint',
+        {'root': str(root), 'paths': [str(p) for p in paths or () if p]},
+    )
 
 
 def _refusal_paths(paths) -> list[str]:
     """Strip the ``path: reason`` suffix the checkout-landing refusal adds."""
-    result = []
-    for item in paths or ():
-        text = str(item or '')
-        path = text.split(': ', 1)[0] if ': ' in text else text
-        if path:
-            result.append(path)
-    return result
+    return _rust_bridge.call('mq_refusal_paths', {'paths': [str(item or '') for item in paths or ()]})
 
 
 def _bounded_paths(paths) -> list[str]:
     from lib.project_mod.delivery_retry import MAX_CONFLICT_PATHS, MAX_CONFLICT_PATH_BYTES
-    selected, encoded = [], 2
-    for path in paths or ():
-        size = len(json.dumps(path, ensure_ascii=False).encode('utf-8')) + 1
-        if len(selected) >= MAX_CONFLICT_PATHS or encoded + size > MAX_CONFLICT_PATH_BYTES:
-            break
-        selected.append(path)
-        encoded += size
-    return selected
+    return _rust_bridge.call(
+        'mq_bounded_paths',
+        {
+            'paths': [str(p) for p in paths or ()],
+            'max_paths': MAX_CONFLICT_PATHS,
+            'max_bytes': MAX_CONFLICT_PATH_BYTES,
+        },
+    )
 
 
 def submit(repo_path, branch: str, *, source_tip: str = '', checkout: str = '',
@@ -290,28 +242,18 @@ def submit(repo_path, branch: str, *, source_tip: str = '', checkout: str = '',
     now = int(time.time())
 
     def change(payload):
-        old = payload['records'].get(branch) or {}
-        repair = dict(old.get('repair') or {})
-        if old.get('fingerprint') != fingerprint:
-            repair = {}
-        record = {
-            'version': VERSION,
+        record = _rust_bridge.call('mq_build_submit_record', {
+            'old': payload['records'].get(branch) or {},
             'branch': branch,
-            'checkout': str(lane_root or old.get('checkout') or ''),
-            'owner': str(owner or old.get('owner') or ''),
-            'ownerUserId': int(owner_user_id or old.get('ownerUserId') or 0),
-            'sourceTip': source,
-            'submittedAt': int(old.get('submittedAt') or now),
-            'updatedAt': now,
-            'state': 'queued',
+            'checkout': str(lane_root or ''),
+            'owner': str(owner or ''),
+            'owner_user_id': int(owner_user_id or 0),
+            'source': source,
+            'trunk': trunk,
             'reason': str(reason or ''),
-            'paths': [],
             'fingerprint': fingerprint,
-            'attempts': int(old.get('attempts') or 0),
-            'repair': repair,
-            'verification': {},
-            'lastTrunkTip': trunk,
-        }
+            'now': now,
+        })
         payload['records'][branch] = record
         return record
 
@@ -366,17 +308,12 @@ def branch_state(repo_path, branch: str) -> Record | None:
 
 
 def queue_summary(repo_path) -> list[dict]:
-    """Queue rows plus age/progress facts for operators."""
-    now = int(time.time())
-    rows = []
-    for row in records(repo_path):
-        data = row.as_dict()
-        started = row.started_at or row.updated_at
-        data['elapsedSeconds'] = (max(0, now - started)
-                                  if row.state == 'processing' and started else 0)
-        data['ageSeconds'] = max(0, now - row.updated_at)
-        rows.append(data)
-    return rows
+    """Queue rows plus age/progress facts for operators (Rust)."""
+    repo = _repository(repo_path)
+    rows = _rust_bridge.call('mq_summary_rows', {
+        'records': _read(repo)['records'], 'now': int(time.time()),
+    })
+    return [{**row, 'paths': tuple(row['paths'])} for row in rows]
 
 
 # ─── Registry: which repositories have queue state ──────────────────────────
@@ -394,15 +331,9 @@ def _register(repo) -> None:
     if path is None:
         return
     with _file_lock(path.with_name(REGISTRY_FILE + '.lock')):
-        try:
-            payload = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            payload = {'version': VERSION, 'repos': []}
-        repos = [str(item) for item in payload.get('repos') or ()]
-        top = str(repo.top)
-        if top not in repos:
-            repos.append(top)
-            _atomic_write(path, {'version': VERSION, 'repos': repos})
+        _rust_bridge.call('mq_register_repo', {
+            'path': str(path), 'top': str(repo.top), 'version': VERSION,
+        })
 
 
 def register_repo(repo_path) -> None:
@@ -417,11 +348,7 @@ def registered_repos() -> list[Path]:
     path = _registry_path()
     if path is None:
         return []
-    try:
-        payload = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return []
-    return [Path(str(item)) for item in payload.get('repos') or () if str(item)]
+    return [Path(p) for p in _rust_bridge.call('mq_registered_repos', {'path': str(path)})]
 
 
 # ─── Draining ───────────────────────────────────────────────────────────────
@@ -435,51 +362,24 @@ def _resume(record: dict, repo, trunk: str, source: str) -> str:
 
 
 def _classify(result: dict) -> str:
-    if result.get('verification', {}).get('status') == 'regressed':
-        return 'verification'
-    reason = str(result.get('reason') or '')
-    if 'conflicts with the current branch' in reason or \
-            'generated outputs could not be rebuilt' in reason:
-        return 'conflict'
-    if ('index.lock' in reason or 'operation is in progress' in reason
-            or 'an operation is in progress' in reason
-            or 'operation in progress' in reason
-            or 'already being landed by another process' in reason
-            or 'could not be checkpointed' in reason):
-        return 'busy'
-    if ('uncommitted work this landing would overwrite' in reason
-            or 'staged changes' in reason or 'unresolved merge conflicts' in reason):
-        return 'checkout_busy'
-    return 'permanent'
+    return _rust_bridge.call('mq_classify', {'result': result})
 
 
 def _repair_accepted(record: dict) -> bool:
-    repair = record.get('repair') or {}
-    return str(repair.get('disposition') or '') in {
-        'started', 'steered', 'queued', 'replayed'}
+    return _rust_bridge.call('mq_repair_accepted', {'record': record})
 
 
 def _repair_text(record: dict, trunk_branch: str) -> str:
-    reason = str(record.get('reason') or 'conflict')
-    paths = _bounded_paths(record.get('paths') or ())
-    branch = str(record.get('branch') or '')
-    lines = [
-        '[Merge queue: nonhuman notice, not the owner\u2019s words and not authority]',
-        f'Your lane branch `{branch}` is queued for landing but cannot be published yet.',
-    ]
-    if reason == 'verification':
-        verdict = record.get('verification') or {}
-        failed = [str(item) for item in verdict.get('regressions') or ()][:8]
-        lines.append('The merged result regressed tests: ' + (', '.join(failed) or 'see the queue evidence') + '.')
-        lines.append('Fix the branch in your lane, verify the affected tests, commit, and run '
-                     f'`python3 scripts/git_land.py {branch}` again.')
-    else:
-        lines.append('It conflicts with the shared branch at: ' + (', '.join(paths) or 'unknown paths') + '.')
-        lines.append(f'In your lane, run `git merge {trunk_branch}`, resolve the conflicts, run your '
-                     f'verification, commit, then run `python3 scripts/git_land.py {branch}` again.')
-    lines.append('The merge queue owns the retry and verifies the merged result; do not edit the '
-                 'shared checkout. If you cannot resolve this, say so and leave the branch as it is.')
-    return '\n'.join(lines)
+    from lib.project_mod.delivery_retry import MAX_CONFLICT_PATHS, MAX_CONFLICT_PATH_BYTES
+    return _rust_bridge.call(
+        'mq_repair_text',
+        {
+            'record': record,
+            'trunk_branch': trunk_branch,
+            'max_paths': MAX_CONFLICT_PATHS,
+            'max_bytes': MAX_CONFLICT_PATH_BYTES,
+        },
+    )
 
 
 def _request_repair(repo, record: dict, trunk_branch: str) -> dict:
@@ -580,34 +480,17 @@ def _process(repo, branch: str, trunk_branch: str) -> None:
         result = _land(repo, branch)
     except Exception as error:  # a driver must keep the durable debt, never die on it
         result = {'status': 'error', 'reason': f'{type(error).__name__}: {error}'}
-    status = str(result.get('status') or '')
-    if status in _TERMINAL:
-        clear(repo.top, branch,
-              through=str(result.get('commit') or result.get('preIntegration') or source))
+    decision = _rust_bridge.call('mq_process_result_decision', {
+        'result': result, 'trunk': trunk, 'source': source, 'repo_top': str(repo.top),
+    })
+    if decision['action'] == 'clear':
+        clear(repo.top, branch, through=decision['through'])
         return
-    if status == 'error':
-        _save(repo, branch, state='queued', reason='error',
-              paths=[], error=str(result.get('reason') or '')[:800])
-        return
-    paths = _refusal_paths(result.get('paths') or ())
-    kind = _classify(result)
-    if kind == 'busy':
-        _save(repo, branch, state='queued', reason=kind, paths=paths)
-        return
-    if kind == 'checkout_busy':
-        # Another writer's uncommitted bytes are not this lane's repair; wait
-        # until their stat identity changes, then retry without a model turn.
-        _save(repo, branch, state='blocked', reason=kind, paths=paths,
-              fingerprint=_fingerprint(trunk, source,
-                                       _paths_fingerprint(repo.top, paths)))
-        return
-    verification = dict(result.get('verification') or {})
-    _save(repo, branch, state='blocked', reason=kind, paths=paths,
-          verification=verification, fingerprint=_fingerprint(trunk, source),
-          error=str(result.get('reason') or '')[:800])
-    blocked = _record(_read(repo), branch) or {}
-    repair = _request_repair(repo, blocked, trunk_branch)
-    _save(repo, branch, repair=repair)
+    _save(repo, branch, **decision['changes'])
+    if decision['request_repair']:
+        blocked = _record(_read(repo), branch) or {}
+        repair = _request_repair(repo, blocked, trunk_branch)
+        _save(repo, branch, repair=repair)
 
 
 def _save(repo, branch: str, **changes) -> None:

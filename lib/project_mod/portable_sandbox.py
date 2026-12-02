@@ -36,12 +36,11 @@ can parse.
 from __future__ import annotations
 
 import os
-import shlex
-import stat
 import subprocess
 import threading
 
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -104,124 +103,43 @@ def _probe_backend() -> str | None:
 
 
 def _which(binary: str) -> str | None:
-    for d in os.environ.get('PATH', '').split(os.pathsep):
-        p = os.path.join(d, binary)
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
-    return None
+    return _rust_bridge.call('ps_which', {'binary': binary, 'path_env': os.environ.get('PATH', '')})
 
 
-# ──────────────────────────────────────────────────────────────────
-#  Layer 2: portable PATH shim (rm/rmdir/unlink/mv refuse to escape ws)
-# ──────────────────────────────────────────────────────────────────
-
-# A tiny POSIX-sh guard, written into <workspace>/.tofu_sandbox/bin/<name>.
-# It rejects any absolute argument whose realpath is outside $TOFU_WS, then
-# delegates to the real binary found via a pinned _REAL_PATH. Relative args
-# (the agent's own files) pass straight through.
-_SHIM_TEMPLATE = r"""#!/bin/sh
-# Auto-generated portable sandbox shim for restricted agent runs. Refuses to
-# {verb} absolute paths outside the workspace ($TOFU_WS). Do not edit.
-ws="${{TOFU_WS:-}}"
-real="{real}"
-if [ -z "$ws" ] || [ -z "$real" ]; then exec "$real" "$@"; fi
-for a in "$@"; do
-  case "$a" in
-    -*) continue ;;          # flags
-    /*|~*) ;;                 # absolute / home — must check
-    *) continue ;;            # relative — inside cwd, allowed
-  esac
-  # strip wildcard tail; resolve symlinks best-effort
-  t=$(readlink -f "$a" 2>/dev/null || printf '%s' "$a")
-  case "$t/" in
-    "$ws"/*) ;;               # inside workspace → ok
-    *) echo "tofu-sandbox: refused to {verb} path outside workspace: $a" >&2
-       exit 13 ;;
-  esac
-done
-exec "$real" "$@"
-"""
-
-_SHIMMED = {
-    'rm': 'remove', 'rmdir': 'remove', 'unlink': 'remove', 'mv': 'move',
-}
+_SHIMMED = {'rm': 'remove', 'rmdir': 'remove', 'unlink': 'remove', 'mv': 'move'}
 
 
 def _ensure_shim_dir(workspace: str) -> str | None:
-    """Create (idempotently) the per-workspace shim bin dir and return it."""
-    try:
-        shim_dir = os.path.join(workspace, '.tofu_sandbox', 'bin')
-        os.makedirs(shim_dir, exist_ok=True)
-        for name, verb in _SHIMMED.items():
-            real = _real_binary(name)
-            if not real:
-                continue
-            path = os.path.join(shim_dir, name)
-            body = _SHIM_TEMPLATE.format(verb=verb, real=real)
-            # Rewrite only if changed (cheap, avoids churn).
-            if not os.path.exists(path) or _read(path) != body:
-                with open(path, 'w') as f:
-                    f.write(body)
-                os.chmod(path, 0o755)
-        return shim_dir
-    except Exception as e:
+    """Create (idempotently) the per-workspace shim bin dir and return it (Rust)."""
+    res = _rust_bridge.call('ps_ensure_shim_dir', {
+        'workspace': workspace, 'path_env': os.environ.get('PATH', ''),
+    })
+    if res.get('error'):
         logger.warning('[portable_sandbox] shim dir setup failed (%s) — '
-                       'falling back to command-guard only', e)
-        return None
+                       'falling back to command-guard only', res['error'])
+    return res.get('shim_dir')
 
 
 def _real_binary(name: str) -> str | None:
-    """Resolve the real system binary, skipping our own shim dir."""
-    for d in os.environ.get('PATH', '').split(os.pathsep):
-        if d.endswith(os.path.join('.tofu_sandbox', 'bin')):
-            continue
-        p = os.path.join(d, name)
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
-    # common fallbacks
-    for p in (f'/bin/{name}', f'/usr/bin/{name}'):
-        if os.path.isfile(p):
-            return p
-    return None
+    """Resolve the real system binary, skipping our own shim dir (Rust)."""
+    return _rust_bridge.call('ps_real_binary', {'name': name, 'path_env': os.environ.get('PATH', '')})
 
-
-def _read(path: str) -> str:
-    try:
-        with open(path) as f:
-            return f.read()
-    except OSError as e:
-        logger.debug('[portable_sandbox] shim read failed for %s: %s', path, e)
-        return ''
-
-
-# ──────────────────────────────────────────────────────────────────
-#  Public API
-# ──────────────────────────────────────────────────────────────────
 
 def prepare_env(env: dict, workspace: str) -> dict:
-    """Mutate *env* in place for a restricted run: jail HOME/TMPDIR inside the
-    workspace and prepend the rm/mv shim dir to PATH. Returns the same dict.
-
-    No-op when disabled. Safe to call repeatedly."""
+    """Mutate *env* in place for a restricted run (Rust)."""
     if not _ENABLED or not workspace:
         return env
-    ws = os.path.realpath(workspace)
-    env['TOFU_WS'] = ws
-    # Jail HOME and temp dirs inside the workspace so ~, pip, pytest scratch
-    # cannot reach the real home / shared tmp.
-    env['HOME'] = ws
-    tmp = os.path.join(ws, '.tmp')
-    try:
-        os.makedirs(tmp, exist_ok=True)
-        env['TMPDIR'] = tmp
-        env['TMP'] = tmp
-        env['TEMP'] = tmp
-    except OSError as e:
+    res = _rust_bridge.call('ps_prepare_env', {
+        'existing_path': env.get('PATH', ''), 'workspace': workspace,
+        'host_path': os.environ.get('PATH', ''),
+    })
+    if res.get('tmp_error'):
         logger.debug('[portable_sandbox] workspace TMPDIR setup failed (%s) — '
-                     'leaving temp env unchanged', e)
-    shim_dir = _ensure_shim_dir(ws)
-    if shim_dir:
-        env['PATH'] = shim_dir + os.pathsep + env.get('PATH', '')
+                     'leaving temp env unchanged', res['tmp_error'])
+    if res.get('shim_error'):
+        logger.warning('[portable_sandbox] shim dir setup failed (%s) — '
+                       'falling back to command-guard only', res['shim_error'])
+    env.update(res.get('updates') or {})
     return env
 
 
@@ -231,46 +149,18 @@ def wrap_command(
     *,
     writable_cache_dir: str | None = None,
 ) -> str:
-    """Wrap *full_command* with a real-isolation backend IF one works on this
-    host; otherwise return it unchanged (Layer-2 env jail already applied via
-    :func:`prepare_env`). Restricted-context callers only."""
+    """Wrap *full_command* with a real-isolation backend IF one works on this host (Rust)."""
     if not _ENABLED or not workspace:
         return full_command
-    backend = _probe_backend()
-    ws = os.path.realpath(workspace)
-    if backend == 'bwrap':
-        # Read-only host, writable workspace + its own /tmp, dev minimal.
-        inner = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev',
-                 '--bind', ws, ws]
-        # CPython's optional local bytecode namespace is the sole writable
-        # path outside the workspace.  It is created and owner-validated by
-        # python_bytecode_cache before this trusted internal seam is called;
-        # bind only that exact namespace, never its multi-owner parent.
-        if writable_cache_dir:
-            cache_dir = os.path.realpath(writable_cache_dir)
-            try:
-                metadata = os.lstat(cache_dir)
-                private = (
-                    os.path.isabs(cache_dir)
-                    and stat.S_ISDIR(metadata.st_mode)
-                    and not stat.S_ISLNK(metadata.st_mode)
-                    and metadata.st_uid == os.getuid()
-                    and stat.S_IMODE(metadata.st_mode) & 0o077 == 0
-                )
-            except OSError:
-                private = False
-            if private:
-                inner.extend(('--bind', cache_dir, cache_dir))
-            else:
-                logger.warning(
-                    '[portable_sandbox] refused unsafe writable cache bind: %s',
-                    writable_cache_dir)
-        inner.extend(('--chdir', ws, '--unshare-all', '--share-net',
-                      'sh', '-c', full_command))
-        return ' '.join(shlex.quote(x) for x in inner)
-    # podman path intentionally conservative: only used if a prebuilt image is
-    # configured, else fall through. (Full podman wiring is a follow-up; the
-    # probe already logs availability.)
+    if _probe_backend() == 'bwrap':
+        res = _rust_bridge.call('ps_wrap_bwrap', {
+            'full_command': full_command, 'workspace': workspace,
+            'writable_cache_dir': writable_cache_dir, 'current_uid': os.getuid(),
+        })
+        if res.get('unsafe_cache_dir'):
+            logger.warning('[portable_sandbox] refused unsafe writable cache bind: %s',
+                           writable_cache_dir)
+        return res['command']
     return full_command
 
 

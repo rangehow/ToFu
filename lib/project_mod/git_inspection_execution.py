@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 
+from . import _rust_bridge
 from .command_analysis import (
     _lease_free_git_segment, command_requires_workspace_runtime, command_rewrite_text,
 )
@@ -42,20 +43,24 @@ _INDEX_INSPECTIONS = frozenset({'status', 'diff', 'ls-files', 'blame'})
 
 
 def _in_command_text(command, scope, text):
-    segment = command[scope.start:scope.end]
-    start = scope.start + len(segment) - len(segment.lstrip())
-    end = scope.start + len(segment.rstrip())
-    return text is not None and any(
-        first <= start and end <= last for first, last in text.ranges)
+    if text is None:
+        return False
+    return bool(_rust_bridge.call('gie_in_command_text', {
+        'command': command, 'start': int(scope.start), 'end': int(scope.end),
+        'ranges': [[int(a), int(b)] for a, b in text.ranges],
+    }))
 
 
 def _observes_index(subcommand, words):
-    return subcommand in _INDEX_INSPECTIONS or (
-        subcommand == 'describe' and any(word.split('=', 1)[0] in {'--dirty', '--broken'} for word in words))
+    return bool(_rust_bridge.call('gie_observes_index', {
+        'subcommand': str(subcommand or ''), 'words': list(words),
+    }))
 
 
 def _refreshes_despite_optional_locks(subcommand, words):
-    return subcommand == 'diff' or (subcommand == 'describe' and _observes_index(subcommand, words))
+    return bool(_rust_bridge.call('gie_refreshes_despite_optional_locks', {
+        'subcommand': str(subcommand or ''), 'words': list(words),
+    }))
 
 
 _OPTIONAL_LOCKS_CAPABILITY = None
@@ -110,20 +115,22 @@ def _optional_locks_supported(executable, environment):
 
 
 def _index_path(cwd, environment):
-    if environment.get('GIT_INDEX_FILE'):
-        return Path(os.path.abspath(os.path.join(cwd, environment['GIT_INDEX_FILE'])))
-    if environment.get('GIT_DIR'):
-        return Path(os.path.abspath(os.path.join(cwd, environment['GIT_DIR']))) / 'index'
-    identity = _checkout_identity(cwd)
-    if identity is None:
-        return None  # No repository/index exists; preserve Git's own error.
-    marker = Path(identity[0]) / '.git'
-    if marker.is_dir():
-        return marker / 'index'
-    pointer = marker.read_text(encoding='utf-8').strip()
-    if not pointer.startswith('gitdir: '):
-        raise GitInspectionPreparationError('Invalid readonly Git directory pointer')
-    return (marker.parent / pointer[8:]).resolve() / 'index'
+    git_index_file = environment.get('GIT_INDEX_FILE') or None
+    git_dir = environment.get('GIT_DIR') or None
+    checkout_root = None
+    if not git_index_file and not git_dir:
+        identity = _checkout_identity(cwd)
+        if identity is None:
+            return None
+        checkout_root = str(identity[0])
+    try:
+        resolved = _rust_bridge.call('gie_resolve_index_path', {
+            'cwd': str(cwd), 'git_index_file': git_index_file,
+            'git_dir': git_dir, 'checkout_root': checkout_root,
+        })
+    except ValueError as error:
+        raise GitInspectionPreparationError(str(error)) from error
+    return Path(resolved) if resolved is not None else None
 
 
 def _private_index_directory(stack):
@@ -208,23 +215,18 @@ def prepare_git_inspections(command, base, *, environment):
     # Lease-free interpreters can still write an index. Reuse the stronger
     # complete readonly proof that also owns dependency-preparation skipping.
     readonly_batch = not command_requires_workspace_runtime(command)
-    replacements = []
+    plans = []
     staging = None
     with ExitStack() as stack:
         for scope in scopes:
             segment = command[scope.start:scope.end].strip()
-            if _lease_free_git_segment(segment) != segment:
-                continue
-            if scope not in protected:
+            if _lease_free_git_segment(segment) != segment or scope not in protected:
                 continue
             words = shlex.split(segment)
             executable = words[0]
-            # These builtins may refresh/query the worktree index. Pure ref,
-            # config and object queries must retain their observable paths.
             source_index = None
             private_index = None
             observes_index = _observes_index(scope.subcommand, words)
-            # After `cd "$X"` only the shell knows the checkout whose index it reads.
             known_cwd = (len(scope.execution_cwds) == 1
                          and scope.execution_cwds[0] != UNRESOLVED_CWD)
             snapshot_at_execution = not readonly_batch or not known_cwd
@@ -236,27 +238,16 @@ def prepare_git_inspections(command, base, *, environment):
             if source_index is not None or (snapshot_at_execution and observes_index):
                 if staging is None:
                     staging = _private_index_directory(stack)
-                private_index = Path(staging) / ('index-' + str(len(replacements)))
+                private_index = Path(staging) / ('index-' + str(len(plans)))
                 if source_index is not None:
                     _copy_read_index(source_index, private_index)
-            # Remove only the known global hardening flag, never an operand.
-            if not supported[executable]:
-                words.remove('--no-optional-locks')
-            source = shlex.join(words)
-            if private_index is not None:
-                if not snapshot_at_execution:
-                    # A proven read-only batch can pin its observation at entry
-                    # without launching an additional interpreter for each read.
-                    source = 'GIT_INDEX_FILE=' + shlex.quote(str(private_index)) + ' ' + source
-                else:
-                    # Mixed bodies and conditional cwd paths must see the
-                    # shell's actual directory, preceding writes and Git env.
-                    # Git itself resolves the index at execution.
-                    # Distinct destinations keep background reads independent.
-                    source = shlex.join([
-                        sys.executable, '-I', '-S', _snapshot_child_path(),
-                        json.dumps(scope.directory_steps), str(private_index), '--', *words])
-            replacements.append((scope.start, scope.end, source))
-        for start, end, source in reversed(replacements):
-            command = command[:start] + ' ' + source + ' ' + command[end:]
-        yield command.strip() if replacements else command
+            plans.append({
+                'start': int(scope.start), 'end': int(scope.end), 'words': words,
+                'remove_optional_locks': not supported[executable],
+                'private_index': str(private_index) if private_index is not None else None,
+                'snapshot_at_execution': bool(snapshot_at_execution),
+                'python_executable': sys.executable if snapshot_at_execution else '',
+                'snapshot_child_path': _snapshot_child_path() if (private_index is not None and snapshot_at_execution) else '',
+                'directory_steps_json': json.dumps(scope.directory_steps) if (private_index is not None and snapshot_at_execution) else '[]',
+            })
+        yield _rust_bridge.call('gie_rewrite_segments', {'command': command, 'plans': plans})

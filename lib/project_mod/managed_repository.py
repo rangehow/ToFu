@@ -64,7 +64,6 @@ activity_supervised_process.
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -73,19 +72,18 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import tempfile
 import time
 
 from lib.agent_loop.agent_artifacts import ARTIFACT_PREFIX, GITIGNORE_PATTERN
 from lib.git_checkpoint_policy import (
-    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, checkpoint_harness_path,
-    checkpoint_metadata_path, git_policy_environment,
+    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, git_policy_environment,
 )
 from lib.git_runtime import GIT_STALL_SECONDS, git_executable
 from lib.json_store import JsonStoreReadError, locked_path, read_json
 from lib.log import get_logger
+from lib.project_mod import _rust_bridge
 from lib.project_mod.activity_supervised_process import (
     ActivitySupervisedExchange, ProcessCancelled, ProcessStalled, run_activity_supervised,
 )
@@ -99,28 +97,12 @@ MANAGED_CONFIG_KEY = 'tofu.managedRepository'
 MANIFEST_NAME = 'tofu-managed.json'
 BASELINE_BRANCH = 'refs/heads/main'
 GUIDANCE_FILE = 'AGENTS.md'
-# The owner's answer for nested projects in a folder that declares no project.
 NESTED_PROJECT_DECISIONS = ('shared', 'versioned')
-# The owner may also name whole folders of read-only run/reference data.
 SHARED_FOLDERS_KEY = 'sharedFolders'
-# Where the owner answers the preparation questions without running Git.
 PREPARE_SCRIPT = 'scripts/prepare_project_folder.py'
 _STAGING_PREFIX = ARTIFACT_PREFIX + '_git_init_'
-_SECTION_BEGIN = '# BEGIN Tofu managed repository (generated; edits here are replaced)'
-_SECTION_END = '# END Tofu managed repository'
-_GLOB_SPECIAL = frozenset('\\*?[]')
-# Text that people and agents edit. A bulky directory mostly made of these is a
-# source tree and stays versioned; any other bulky directory is shared data.
-_SOURCE_SUFFIXES = frozenset({
-    '.py', '.pyi', '.ipynb', '.r', '.jl', '.m', '.mm', '.c', '.cc', '.cpp', '.cxx', '.h', '.hh',
-    '.hpp', '.cs', '.fs', '.java', '.kt', '.kts', '.scala', '.groovy', '.gradle', '.go', '.rs',
-    '.swift', '.rb', '.php', '.pl', '.pm', '.lua', '.sh', '.bash', '.zsh', '.ps1', '.sql',
-    '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.html', '.htm', '.css',
-    '.scss', '.less', '.md', '.markdown', '.rst', '.adoc', '.tex', '.bib', '.toml', '.ini',
-    '.cfg', '.conf', '.yaml', '.yml', '.proto', '.graphql', '.cmake', '.mk',
-})
-_SOURCE_NAMES = frozenset({'makefile', 'gnumakefile', 'dockerfile', 'cmakelists.txt',
-                           'readme', 'license', 'notice', 'changelog'})
+_FORBIDDEN_PARTS_LIST = sorted(FORBIDDEN_CHECKPOINT_PARTS)
+_FORBIDDEN_ROOTS_LIST = sorted(FORBIDDEN_CHECKPOINT_ROOTS)
 _IDENTITY = {
     'GIT_AUTHOR_NAME': 'Tofu Integration', 'GIT_AUTHOR_EMAIL': 'integration@tofu.local',
     'GIT_COMMITTER_NAME': 'Tofu Integration', 'GIT_COMMITTER_EMAIL': 'integration@tofu.local',
@@ -209,22 +191,19 @@ class ManagedRepositoryUnavailable(RuntimeError):
         return f'解决办法 / How to fix:\n• {self.remedy_zh}\n\n• {self.remedy}'
 
 
+def _mr_err(kind: str, root, detail: str = '', step: str = '') -> ManagedRepositoryUnavailable:
+    p = _rust_bridge.call('mr_error_payload', {
+        'kind': kind, 'root': str(root), 'detail': detail, 'step': step,
+    })
+    return ManagedRepositoryUnavailable(p['reason'], p['remedy'], p['remedy_zh'], code=p['code'])
+
+
 def _failure(root, detail: str) -> ManagedRepositoryUnavailable:
-    return ManagedRepositoryUnavailable(
-        f'Tofu could not prepare {root} for isolated workers ({detail}).',
-        'Check that the folder is writable and has free disk space and that Git is installed '
-        'on the Tofu server, then delegate the work again.',
-        '请确认该文件夹可写、磁盘空间充足且 Tofu 服务器已安装 Git，然后重新委派。')
+    return _mr_err('failure', root, detail=detail)
 
 
 def _stalled(root, step: str, error: Exception) -> ManagedRepositoryUnavailable:
-    return ManagedRepositoryUnavailable(
-        f'The storage holding {root} stopped responding while Tofu prepared it for isolated '
-        f'workers ({step}: {error}).',
-        'Check that the project folder is reachable, then delegate the work again; preparation '
-        'resumes the folder walk where it stopped.',
-        '请确认项目文件夹所在存储可以访问，然后重新委派；准备工作会从中断处继续。',
-        code='volume_stalled')
+    return _mr_err('stalled', root, detail=str(error), step=step)
 
 
 def _command(args, *, cwd, git_dir=None) -> list[str]:
@@ -338,144 +317,55 @@ def _paths(output: bytes) -> list[str]:
 
 
 def _ancestors(path: str) -> list[str]:
-    """Shallowest first: 'a/b/c' -> ['a', 'a/b']."""
-    parts = path.split('/')
-    return ['/'.join(parts[:index]) for index in range(1, len(parts))]
+    return _rust_bridge.call('mr_ancestors', {'path': path})
 
 
 def _outermost(paths) -> list[str]:
-    kept: set[str] = set()
-    for path in sorted(set(paths), key=lambda item: (item.count('/'), item)):
-        if not any(ancestor in kept for ancestor in _ancestors(path)):
-            kept.add(path)
-    return sorted(kept)
+    return _rust_bridge.call('mr_outermost', {'paths': list(paths)})
 
 
 def _anchored_pattern(path: str) -> str | None:
-    """Exact repository-relative ignore rule; no trailing slash so a link also matches."""
-    if not path or '\n' in path or '\r' in path:
-        return None
-    escaped = ''.join('\\' + character if character in _GLOB_SPECIAL else character
-                      for character in path)
-    stripped = escaped.rstrip(' ')
-    return '/' + stripped + '\\ ' * (len(escaped) - len(stripped))
+    return _rust_bridge.call('mr_anchored_pattern', {'path': path})
 
 
 def _runtime_patterns() -> list[str]:
-    patterns = [GITIGNORE_PATTERN]
-    patterns += sorted(part for part in FORBIDDEN_CHECKPOINT_PARTS
-                       if part != '.git' and not part.startswith(ARTIFACT_PREFIX))
-    patterns += ['*.pyc', '*.pyo', '/.venv']
-    patterns += ['/' + name for name in sorted(FORBIDDEN_CHECKPOINT_ROOTS)]
-    return patterns
+    return _rust_bridge.call('mr_runtime_patterns', {
+        'artifact_prefix': ARTIFACT_PREFIX, 'gitignore_pattern': GITIGNORE_PATTERN,
+        'forbidden_parts': _FORBIDDEN_PARTS_LIST, 'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    })
 
 
 def _runtime_path(path: str) -> bool:
-    """Whether _runtime_patterns() exclude this repository-relative path."""
-    parts = path.split('/')
-    return (parts[0] == '.venv' or parts[0] in FORBIDDEN_CHECKPOINT_ROOTS
-            or path.endswith(('.pyc', '.pyo'))
-            or any(part.startswith(ARTIFACT_PREFIX) or part in FORBIDDEN_CHECKPOINT_PARTS
-                   for part in parts))
+    return bool(_rust_bridge.call('mr_runtime_path', {
+        'path': path, 'artifact_prefix': ARTIFACT_PREFIX, 'forbidden_parts': _FORBIDDEN_PARTS_LIST,
+        'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    }))
 
 
 def _source_file(path: str) -> bool:
-    name = path.rpartition('/')[2].lower()
-    return name in _SOURCE_NAMES or os.path.splitext(name)[1] in _SOURCE_SUFFIXES
+    return bool(_rust_bridge.call('mr_source_file', {'path': path}))
 
 
 def _safe_relative(path) -> bool:
-    return (isinstance(path, str) and bool(path) and '\0' not in path
-            and not path.startswith('/')
-            and all(part not in ('', '.', '..') for part in path.split('/')))
+    return bool(_rust_bridge.call('mr_safe_relative', {'path': path}))
 
 
 def plan_content(root: Path, untracked: list[str], tracked: list[str],
                  policy: ContentPolicy, nested_projects: str | None = None) -> ContentPlan:
-    """Classify untracked paths; a directory that holds versioned files is never shared.
-
-    With the owner's ``shared`` decision a directory holding its own project
-    manifest is a nested project: shared whole, like a nested repository.
-    """
-    tracked_files = set(tracked)
-    occupied = {ancestor for path in tracked for ancestor in _ancestors(path)}
-
-    def eligible(directory: str) -> bool:
-        return (directory not in occupied and directory not in tracked_files
-                and _anchored_pattern(directory) is not None)
-
-    plan = ContentPlan()
-    shared = plan.shared
-    files = []
-    for entry in untracked:
-        if entry.endswith('/'):
-            if eligible(entry.rstrip('/')):
-                shared[entry.rstrip('/')] = 'nested repository'
-            continue
-        files.append(entry)
-    for path in files:
-        parts = path.split('/')
-        if parts[-1] == 'pyvenv.cfg' and len(parts) > 1:
-            environment = '/'.join(parts[:-1])
-        elif 'conda-meta' in parts[1:-1]:
-            environment = '/'.join(parts[:parts.index('conda-meta', 1)])
-        else:
-            continue
-        if eligible(environment):
-            shared.setdefault(environment, 'virtual environment')
-
-    def covered(path: str) -> bool:
-        return path in shared or any(ancestor in shared for ancestor in _ancestors(path))
-
-    if nested_projects == 'shared':
-        projects = {path.rpartition('/')[0] for path in files
-                    if '/' in path and path.rpartition('/')[2] in PROJECT_MANIFESTS}
-        for directory in _outermost(filter(eligible, projects)):
-            if not covered(directory):
-                shared[directory] = 'nested project'
-
-    remaining = [path for path in files if not covered(path)]
-    totals: Counter = Counter()
-    sources: Counter = Counter()
-    for path in remaining:
-        parent = path.rpartition('/')[0]
-        totals[parent] += 1
-        sources[parent] += _source_file(path)
-    # Deepest first: a shared directory carries nothing into its parent's count.
-    directories = {ancestor for path in remaining for ancestor in _ancestors(path)}
-    for directory in sorted(directories, key=lambda item: item.count('/'), reverse=True):
-        total, source = totals[directory], sources[directory]
-        if eligible(directory) and total >= policy.bulk_directory_files and 2 * source < total:
-            shared[directory] = f'{total:,} data files'
-            continue
-        parent = directory.rpartition('/')[0]
-        totals[parent] += total
-        sources[parent] += source
-
-    for path in remaining:
-        _advanced()
-        if covered(path):
-            continue
-        target = root / path
-        try:
-            info = os.lstat(target)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            plan.skipped.append(path)
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            plan.versioned.append(path)
-            plan.versioned_bytes += info.st_size
-        elif not stat.S_ISREG(info.st_mode) or not os.access(target, os.R_OK):
-            plan.skipped.append(path)
-        elif info.st_size >= policy.large_file_bytes and _anchored_pattern(path) is not None:
-            shared[path] = f'{info.st_size / (1024 * 1024):,.1f} MiB'
-        else:
-            plan.versioned.append(path)
-            plan.versioned_bytes += info.st_size
-    plan.skipped = [path for path in plan.skipped if _anchored_pattern(path) is not None]
-    return plan
+    """Classify untracked paths; a directory that holds versioned files is never shared (Rust)."""
+    res = _rust_bridge.call('mr_plan_content', {
+        'root': str(root), 'untracked': list(untracked), 'tracked': list(tracked),
+        'large_file_bytes': int(policy.large_file_bytes),
+        'bulk_directory_files': int(policy.bulk_directory_files), 'nested_projects': nested_projects,
+        'project_manifests': sorted(PROJECT_MANIFESTS),
+    })
+    _advanced()
+    return ContentPlan(
+        shared=dict(res['shared']),
+        skipped=list(res['skipped']),
+        versioned=list(res['versioned']),
+        versioned_bytes=int(res['versioned_bytes']),
+    )
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
@@ -497,38 +387,15 @@ def _atomic_write(path: Path, payload: bytes) -> None:
 
 
 def _write_exclude(git_dir: Path, shared, skipped) -> None:
-    path = git_dir / 'info' / 'exclude'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        current = path.read_bytes()
-    except FileNotFoundError:
-        current = b''
-    kept, inside = [], False
-    for line in current.splitlines(keepends=True):
-        text = line.rstrip(b'\r\n')
-        if text == _SECTION_BEGIN.encode():
-            inside = True
-        elif text == _SECTION_END.encode():
-            inside = False
-        elif not inside:
-            kept.append(line)
-    if kept and not kept[-1].endswith(b'\n'):
-        kept[-1] += b'\n'
-    lines = [_SECTION_BEGIN, '# Never versioned: runtime, dependency and cache trees.',
-             *_runtime_patterns(), '# Shared with workers through links; never versioned.',
-             *filter(None, map(_anchored_pattern, shared)),
-             '# Unreadable or special files.', *filter(None, map(_anchored_pattern, skipped)),
-             _SECTION_END]
-    _atomic_write(path, b''.join(kept) + b''.join(os.fsencode(line) + b'\n' for line in lines))
+    _rust_bridge.call('mr_write_exclude', {
+        'git_dir': str(git_dir), 'shared': list(shared), 'skipped': list(skipped),
+        'artifact_prefix': ARTIFACT_PREFIX, 'gitignore_pattern': GITIGNORE_PATTERN,
+        'forbidden_parts': _FORBIDDEN_PARTS_LIST, 'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    })
 
 
 def _read_manifest(git_dir: Path) -> dict | None:
-    """The recorded manifest, or None when there is none.
-
-    Absence is decided under the manifest's lock (``read_json``): the folder
-    may sit on a FUSE volume, where an open racing ``_write_manifest``'s
-    ``os.replace`` can see ENOENT.
-    """
+    """The recorded manifest, or None when there is none."""
     absent = object()
     try:
         data = read_json(str(git_dir / MANIFEST_NAME), default=absent, strict=True)
@@ -536,70 +403,51 @@ def _read_manifest(git_dir: Path) -> dict | None:
         raise _failure(git_dir.parent, f'unreadable {MANIFEST_NAME}: {error}') from error
     if data is absent:
         return None
-    if (not isinstance(data, dict) or data.get('version') != 1
-            or not all(isinstance(data.get(key), list) and all(map(_safe_relative, data[key]))
-                       for key in ('shared', 'skipped'))
-            or data.get('nestedProjects', 'shared') not in NESTED_PROJECT_DECISIONS
-            or not isinstance(data.get(SHARED_FOLDERS_KEY, []), list)
-            or not all(map(_safe_relative, data.get(SHARED_FOLDERS_KEY, [])))):
+    if not _rust_bridge.call('mr_validate_manifest', {'data': data}):
         raise _failure(git_dir.parent, f'invalid {MANIFEST_NAME}')
     return data
 
 
 def _write_manifest(git_dir: Path, shared, skipped, baseline: str, policy: ContentPolicy,
                     nested_projects: str | None, shared_folders=()) -> None:
-    data = {'version': 1, 'baseline': baseline, 'shared': list(shared), 'skipped': list(skipped),
-            'policy': {'largeFileBytes': policy.large_file_bytes,
-                       'bulkDirectoryFiles': policy.bulk_directory_files}}
-    if nested_projects is not None:
-        data['nestedProjects'] = nested_projects
-    if shared_folders:
-        data[SHARED_FOLDERS_KEY] = list(shared_folders)
-    # ensure_ascii keeps undecodable (surrogate-escaped) names representable.
+    data = _rust_bridge.call('mr_build_manifest', {
+        'shared': list(shared), 'skipped': list(skipped), 'baseline': baseline,
+        'large_file_bytes': int(policy.large_file_bytes),
+        'bulk_directory_files': int(policy.bulk_directory_files),
+        'nested_projects': nested_projects, 'shared_folders': list(shared_folders),
+    })
     with locked_path(str(git_dir / MANIFEST_NAME)):
         _atomic_write(git_dir / MANIFEST_NAME, json.dumps(data, indent=1).encode('ascii') + b'\n')
 
 
 def _holds_managed_path(root: Path, directory: str, known: set[str]) -> bool:
-    """Whether Tofu's own rules (runtime trees, shared paths) exclude anything inside."""
-    for current, directories, files in os.walk(root / directory):
-        _advanced()
-        relative = Path(current).relative_to(root).as_posix()
-        for name in (*directories, *files):
-            path = f'{relative}/{name}'
-            if _runtime_path(path) or path in known:
-                return True
-    return False
+    return bool(_rust_bridge.call('mr_holds_managed_path', {
+        'root': str(root), 'directory': directory, 'known': sorted(known),
+        'artifact_prefix': ARTIFACT_PREFIX, 'forbidden_parts': _FORBIDDEN_PARTS_LIST,
+        'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    }))
 
 
 def _hidden_shares(root: Path, git_dir: Path, known: set[str]) -> dict[str, str]:
-    """Paths the folder's own ignore files hide; workers still need to read them.
-
-    The ignored listing names matched paths and also untracked directories
-    whose whole content is ignored, by any rule, managed ones included (Git
-    2.34 lists both such a directory and its content). Only a path an ignore
-    rule matches by itself is hidden. An unmatched listed directory is hidden
-    whole only when no managed rule excludes anything inside it, so the parent
-    of a shared environment is never mistaken for user-ignored data, while a
-    directory of thousands of user-ignored files stays one shared path.
-    """
-    entries = sorted({entry.rstrip('/') for entry in _paths(_walk_git(
+    """Paths the folder's own ignore files hide; workers still need to read them."""
+    entries = _paths(_walk_git(
         ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
-        cwd=root, git_dir=git_dir))})
-    candidates = [path for path in entries
-                  if _safe_relative(path) and not _runtime_path(path)
-                  and _anchored_pattern(path) is not None and path not in known
-                  and not any(ancestor in known for ancestor in _ancestors(path))]
+        cwd=root, git_dir=git_dir))
+    known_list = sorted(known)
+    candidates = _rust_bridge.call('mr_hidden_candidates', {
+        'entries': entries, 'known': known_list, 'artifact_prefix': ARTIFACT_PREFIX,
+        'forbidden_parts': _FORBIDDEN_PARTS_LIST, 'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    })
     if not candidates:
         return {}
-    matched = set(_paths(_walk_git(
+    matched = _paths(_walk_git(
         ['check-ignore', '--stdin', '-z'], cwd=root, git_dir=git_dir, accepted=(0, 1),
-        input=b''.join(os.fsencode(path) + b'\0' for path in candidates))))
-    whole = {path for path in candidates if path not in matched
-             and (root / path).is_dir() and not (root / path).is_symlink()
-             and not _holds_managed_path(root, path, known)}
-    return {path: 'ignored by an ignore file in the folder'
-            for path in _outermost(matched | whole)}
+        input=b''.join(os.fsencode(path) + b'\0' for path in candidates)))
+    return _rust_bridge.call('mr_hidden_finalize', {
+        'root': str(root), 'candidates': candidates, 'matched': matched, 'known': known_list,
+        'artifact_prefix': ARTIFACT_PREFIX, 'forbidden_parts': _FORBIDDEN_PARTS_LIST,
+        'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    })
 
 
 def _apply_policy(root: Path, git_dir: Path, policy: ContentPolicy, previous: dict, *,
@@ -684,23 +532,12 @@ def _record_baseline(root: Path, git_dir: Path, index_path: Path) -> str:
 def _local_root(project_path) -> Path:
     if (not isinstance(project_path, str) or not project_path.strip()
             or project_path.startswith('remote:')):
-        raise ManagedRepositoryUnavailable(
-            f'Project root {project_path} is not a local folder.',
-            'Open a local folder as the project.', '请将本地文件夹作为项目打开。',
-            code='not_local_folder')
+        raise _mr_err('not_local_folder', project_path)
     real = os.path.realpath(os.path.expanduser(project_path))
     if not os.path.isdir(real):
-        raise ManagedRepositoryUnavailable(
-            f'Project root {project_path} is not an existing local directory.',
-            'Open an existing local folder as the project.', '请将一个存在的本地文件夹作为项目打开。',
-            code='folder_missing')
-    # Project keys retain the person's path; filesystem work and locks use the
-    # physical root, including when an ancestor of the project is a symlink.
+        raise _mr_err('folder_missing', project_path)
     if not os.access(real, os.W_OK | os.X_OK):
-        raise ManagedRepositoryUnavailable(
-            f'Tofu cannot write to the project folder {real}, so it cannot prepare it for isolated workers.',
-            'Make the folder writable for Tofu, then delegate the work again.',
-            '请让 Tofu 对该文件夹有写权限，然后重新委派。', code='folder_not_writable')
+        raise _mr_err('folder_not_writable', real)
     return Path(real)
 
 
@@ -715,10 +552,7 @@ def _containing_repository(root: Path) -> tuple[Path, Path] | None:
     detail = os.fsdecode(result.stderr).strip()
     if 'not a git repository' in detail.lower() and not os.path.lexists(root / '.git'):
         return None  # Discovery stopped at a filesystem boundary above this folder.
-    raise ManagedRepositoryUnavailable(
-        f'Project root {root} contains Git data that cannot be read ({detail[:300]}).',
-        'Open a folder whose Git data is intact as the project.',
-        '请将 Git 数据完好的文件夹作为项目打开。', code='unreadable_git_data')
+    raise _mr_err('unreadable_git_data', root, detail=detail)
 
 
 def _discard_staging(root: Path) -> None:
@@ -805,44 +639,20 @@ def _discover_folder(root: Path, git_dir: Path | None, nested_projects: str | No
             found.projects = [path for path in found.projects if not ignored(path)]
             found.project_folders = {path: count for path, count in found.project_folders.items()
                                      if not ignored(path)}
-    covered = lambda path: path in named or any(ancestor in named for ancestor in _ancestors(path))
-    boundaries = _Boundaries(shares=dict(found.units), projects=found.projects, journal=journal,
-                             listed=found.listed, resumed=found.resumed)
-    if nested_projects == 'shared':
-        boundaries.shares.update({path: reason for path, reason in found.project_shares().items()
-                                  if not covered(path)})
-    else:
-        boundaries.undecided = [path for path in found.projects if not covered(path)]
-    return boundaries
+    fin = _rust_bridge.call('mr_finalize_boundaries', {
+        'units': dict(found.units), 'projects': list(found.projects),
+        'project_shares': found.project_shares() if nested_projects == 'shared' else {},
+        'named_shared': list(named), 'nested_projects': nested_projects,
+    })
+    return _Boundaries(shares=fin['shares'], projects=found.projects, undecided=fin['undecided'],
+                       journal=journal, listed=found.listed, resumed=found.resumed)
 
 
 def _ambiguous(root: Path, projects: list[str]) -> ManagedRepositoryUnavailable:
-    """The owner's question: Tofu never guesses whether other projects belong to this one."""
-    groups = Counter(path.split('/', 1)[0] for path in projects)
-    listing = '; '.join(f'{name}/ (itself a project)' if name in projects
-                        else f'{name}/ ({count:,} inside)' for name, count in sorted(groups.items()))
-    question = ('Are these folders copies and reference data that workers only read, or part '
-                'of this project that workers change?')
+    """The owner's question: Tofu never guesses whether other projects belong to this one (Rust)."""
+    p = _rust_bridge.call('mr_ambiguous_payload', {'root': str(root), 'projects': list(projects)})
     return ManagedRepositoryUnavailable(
-        f'{root} has no project manifest at its root (pyproject.toml, package.json and the like) '
-        f'but holds {len(projects):,} other projects, folders with a manifest of their own: '
-        f'{listing}. Tofu does not guess whether they belong to this project, so it prepared '
-        'nothing and created no worker.',
-        f'Ask the owner: {question} Recommended: copies and reference data; Tofu then shares them '
-        'in place, never versioned, and versions the rest of the folder. As part of the project '
-        'Tofu versions all of them. Tofu applies the answer when it prepares the folder; opening '
-        'one of these projects itself as the project also works.',
-        '请向负责人确认：这些文件夹是工作者只读的副本和参考数据，还是本项目中工作者要修改的部分？'
-        '推荐视为副本和参考数据：Tofu 会原地共享它们、不纳入版本，并把文件夹其余内容纳入版本；'
-        '若属于本项目，Tofu 会把它们全部纳入版本。Tofu 在准备该文件夹时采用这个答复；'
-        '也可以直接把其中某个项目文件夹作为项目打开。',
-        code='ambiguous_project_root',
-        details={'candidates': dict(sorted(groups.items())), 'nestedProjects': len(projects),
-                 'question': question, 'options': list(NESTED_PROJECT_DECISIONS),
-                 'recommended': 'shared', 'prepareScript': PREPARE_SCRIPT,
-                 'sharedFoldersHint': 'Whole run/reference folders can also be shared by name '
-                                      '(--shared-folder work --shared-folder reference), instead '
-                                      'of versioning their non-project artifacts.'})
+        p['reason'], p['remedy'], p['remedy_zh'], code=p['code'], details=p['details'])
 
 
 def _create(root: Path, policy: ContentPolicy, nested_projects: str | None,
@@ -933,17 +743,15 @@ def _refresh(root: Path, git_dir: Path, baseline: str, policy: ContentPolicy, pr
 
 
 def _recorded_decision(root: Path, manifest: dict, nested_projects: str | None) -> str | None:
-    """The answer recorded at preparation wins; a different explicit one is refused."""
-    recorded = manifest.get('nestedProjects')
-    if nested_projects is not None and recorded is not None and nested_projects != recorded:
+    """The answer recorded at preparation wins; a different explicit one is refused (Rust)."""
+    res = _rust_bridge.call('mr_recorded_decision', {
+        'root': str(root), 'recorded': manifest.get('nestedProjects'),
+        'nested_projects': nested_projects,
+    })
+    if not res['ok']:
         raise ManagedRepositoryUnavailable(
-            f'Tofu prepared {root} with its nested projects {recorded}; preparing it again never '
-            'changes that answer, because worker checkouts were built on it.',
-            'Keep the recorded answer. Changing it means preparing the folder again from scratch, '
-            'which only the owner can approve.',
-            '请保留已记录的答复。若要更改，需要从头重新准备该文件夹，这只能由负责人批准。',
-            code='decision_recorded')
-    return recorded or nested_projects
+            res['reason'], res['remedy'], res['remedy_zh'], code=res['code'])
+    return res['decision']
 
 
 def _decision(nested_projects) -> str | None:
@@ -953,19 +761,14 @@ def _decision(nested_projects) -> str | None:
 
 
 def _shared_folders(root: Path, folders) -> tuple[str, ...]:
-    """Owner-named read-only data folders: existing directories inside the project root."""
-    named = []
-    for value in folders or ():
-        relative = os.fspath(value).strip('/').replace(os.sep, '/')
-        if not _safe_relative(relative):
-            raise ValueError(f'shared folder must be a relative path inside the project: {value!r}')
-        if not (root / relative).is_dir():
-            raise ManagedRepositoryUnavailable(
-                f'The owner named {relative} as shared data, but it is not a directory in {root}.',
-                'Name only folders that exist in the project.',
-                '请只填写项目中存在的文件夹。', code='shared_folder_missing')
-        named.append(relative)
-    return _outermost(named)
+    """Owner-named read-only data folders: existing directories inside the project root (Rust)."""
+    res = _rust_bridge.call('mr_shared_folders', {
+        'root': str(root), 'folders': [os.fspath(value) for value in (folders or ())],
+    })
+    if not res['ok']:
+        raise ManagedRepositoryUnavailable(
+            res['reason'], res['remedy'], res['remedy_zh'], code=res['code'])
+    return res['folders']
 
 
 def prepare_managed_repository(project_path: str, *, refresh: bool = True,
@@ -1082,23 +885,13 @@ def _prepare_locked(root: Path, refresh: bool, policy: ContentPolicy,
         return _create(root, policy, nested_projects, shared_folders)
     toplevel, common = repository
     git_dir = root / '.git'
-    if toplevel != root:
+    layout = _rust_bridge.call('mr_validate_repo_layout', {
+        'root': str(root), 'toplevel': str(toplevel), 'common': str(common),
+        'has_staged_without_commits': False,
+    })
+    if not layout['ok']:
         raise ManagedRepositoryUnavailable(
-            f'Project root {root} is a subdirectory of the Git repository {toplevel}; Tofu '
-            'prepares only whole folders and never changes an enclosing repository.',
-            f'Open {toplevel} as the project, or move this folder outside {toplevel}.',
-            f'请将 {toplevel} 作为项目打开，或把该文件夹移到 {toplevel} 之外。',
-            code='inside_other_repository')
-    if common != git_dir:
-        if common.name == '.git':
-            raise ManagedRepositoryUnavailable(
-                f'Project root {root} is a linked Git worktree of {common.parent}.',
-                f'Open {common.parent} as the project.', f'请将 {common.parent} 作为项目打开。',
-                code='linked_worktree')
-        raise ManagedRepositoryUnavailable(
-            f'Project root {root} keeps its Git data outside the folder ({common}).',
-            'Open a folder that keeps its own Git data as the project.',
-            '请将自带 Git 数据的文件夹作为项目打开。', code='external_git_data')
+            layout['reason'], layout['remedy'], layout['remedy_zh'], code=layout['code'])
     baseline, managed = _repository_state(root, git_dir)
     if baseline and not managed:
         if refresh:
@@ -1112,13 +905,12 @@ def _prepare_locked(root: Path, refresh: bool, policy: ContentPolicy,
         return Preparation('unchanged', str(root), baseline,
                            tuple(previous.get('shared') or ()), (), '')
     if _walk_git(['ls-files', '-z'], cwd=root, git_dir=git_dir).strip(b'\0'):
+        staged_err = _rust_bridge.call('mr_validate_repo_layout', {
+            'root': str(root), 'toplevel': str(toplevel), 'common': str(common),
+            'has_staged_without_commits': True,
+        })
         raise ManagedRepositoryUnavailable(
-            f'The Git repository {root} has staged files but no commits; Tofu does not '
-            'commit what someone else staged.',
-            'Commit the staged files with your Git tool, or ask the person who staged them '
-            'to, then delegate the work again.',
-            '该仓库已有暂存的文件但还没有提交；Tofu 不会替他人提交暂存内容。请先提交这些'
-            '暂存文件，然后重新委派。', code='staged_without_commits')
+            staged_err['reason'], staged_err['remedy'], staged_err['remedy_zh'], code=staged_err['code'])
     return _adopt(root, git_dir, policy, nested_projects, shared_folders)
 
 
@@ -1188,40 +980,18 @@ def preview_preparation(project_path: str, *, scratch: Path, nested_projects: st
 
 
 def link_shared_paths(canonical_root, workspace) -> list[str]:
-    """Link a managed repository's shared paths into one of its worker checkouts.
-
-    Idempotent; returns the repository-relative paths linked by this call.
-    Repositories without a Tofu manifest receive nothing. A path already present
-    in the checkout, or one whose parent resolves outside the checkout, is left
-    alone. Managed ignore rules keep every link out of snapshots and checkpoints.
-    A link that cannot be created is logged and skipped: the data stays readable
-    at its canonical path, so the worker is not refused over it.
-    """
+    """Link a managed repository's shared paths into one of its worker checkouts (Rust)."""
     root, checkout = Path(canonical_root), Path(workspace)
     manifest = _read_manifest(root / '.git')
     if manifest is None:
         return []
-    boundary = os.path.realpath(checkout)
-    linked = []
-    for relative in [*manifest['shared'], *sorted(FORBIDDEN_CHECKPOINT_ROOTS)]:
-        source, destination = root / relative, checkout / relative
-        if not os.path.lexists(source) or os.path.lexists(destination):
-            continue
-        anchor = destination.parent
-        while not os.path.lexists(anchor):
-            anchor = anchor.parent
-        resolved = os.path.realpath(anchor)
-        if resolved != boundary and not resolved.startswith(boundary + os.sep):
-            continue
-        try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(source, destination, target_is_directory=source.is_dir())
-        except OSError as error:
-            logger.warning('[ManagedRepository] shared path %s not linked into %s: %s',
-                           relative, checkout, error)
-            continue
-        linked.append(relative)
-    return linked
+    res = _rust_bridge.call('mr_link_shared_paths', {
+        'canonical_root': str(root), 'workspace': str(checkout), 'shared': list(manifest['shared']),
+        'forbidden_roots': _FORBIDDEN_ROOTS_LIST,
+    })
+    for warn in res['warnings']:
+        logger.warning('[ManagedRepository] shared path not linked into %s: %s', checkout, warn)
+    return list(res['linked'])
 
 
 def unversioned_paths(checkout, git) -> tuple[str, ...]:
@@ -1272,53 +1042,28 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
 
 @contextmanager
 def excludes_file(paths, patterns=()):
-    """Yield a private ignore file holding PATHS as anchored rules, or '' when there are none.
-
-    Given to one Git command as ``core.excludesFile``, it keeps Git from
-    entering, reading or hashing those paths, as the managed section of
-    ``.git/info/exclude`` does, without changing what other checkouts or later
-    commands see. ``patterns`` are Git ignore rules appended after the anchored
-    paths; a later ``!`` negation therefore re-includes a name an earlier
-    pattern would hide.
-    """
-    rules = [rule for rule in patterns if rule and '\n' not in rule and '\r' not in rule]
-    if not paths and not rules:
+    """Yield a private ignore file holding PATHS as anchored rules, or '' when there are none."""
+    text = _rust_bridge.call('mr_excludes_file_text', {
+        'paths': list(paths), 'patterns': list(patterns),
+    })
+    if text is None:
         yield ''
         return
     with tempfile.TemporaryDirectory(prefix='tofu-withheld-') as directory:
         path = os.path.join(directory, 'exclude')
         with open(path, 'wb') as stream:
-            stream.write(b''.join(os.fsencode(_anchored_pattern(item)) + b'\n' for item in paths))
-            stream.write(b''.join(os.fsencode(rule) + b'\n' for rule in rules))
+            stream.write(os.fsencode(text))
         yield path
 
 
-# Names ``project_dispatch.scope`` refuses at any depth for every grant; a
-# checkpoint that carried one could never publish.
 CHECKPOINT_CREDENTIAL_PATTERNS = ('.env', '.env.*')
 
 
 def checkpoint_credential_patterns(git) -> tuple[str, ...]:
-    """Ignore rules that keep untracked credentials out of a task staging.
-
-    ``project_dispatch.scope`` refuses ``.env``/``.env.*`` for every grant, so a
-    task checkpoint that recorded one could never publish. A credential the
-    Worker committed in its own HEAD is content: an anchored ``!`` negation
-    after the name patterns keeps it staged for publication to refuse and
-    report. Committed names come from the HEAD tree, not the working tree, so
-    staging stays one ``add -A`` walk. Harness metadata is handled by
-    ``unversioned_paths`` (root ``.tofu*``) and the checkpoint policy (any
-    depth). ``git(args)`` runs Git against the staging's own index, like
-    ``unversioned_paths``.
-    """
-    def run(args) -> bytes:
-        output = git(args)
-        return output if isinstance(output, bytes) else os.fsencode(output)
-
-    patterns = list(CHECKPOINT_CREDENTIAL_PATTERNS)
-    for path in _paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])):
-        if checkpoint_metadata_path(path) and not checkpoint_harness_path(path):
-            anchored = _anchored_pattern(path)
-            if anchored:
-                patterns.append('!' + anchored)
-    return tuple(patterns)
+    """Ignore rules that keep untracked credentials out of a task staging (Rust)."""
+    output = git(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])
+    raw = output if isinstance(output, bytes) else os.fsencode(output)
+    return tuple(_rust_bridge.call('mr_checkpoint_credential_patterns', {
+        'head_paths': _paths(raw), 'base_patterns': list(CHECKPOINT_CREDENTIAL_PATTERNS),
+        'artifact_prefix': ARTIFACT_PREFIX,
+    }))

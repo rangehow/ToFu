@@ -1,25 +1,21 @@
 """Complete write-ahead evidence for project file replacement.
 
-Entry point: intent_store(session_dir). The caller owns authorization and
-must hold the intent path's file lock (``journal_locks``) from prepare through
-file publication, journal commit and acknowledgement; intents of other paths
-belong to their own live or crashed writers.
-Classification reads only: it never restores, deletes or overwrites user files.
-This module uses the journal durability primitives and descriptor-anchored path
-walker; it does not register a startup hook or implicitly activate recovery.
+Schema validation, relative path checks, RFC 7693 BLAKE2b-256 digests, and
+applied/unpublished/conflict classification live in Rust (`undo_intents_core.rs`);
+Python keeps descriptor-anchored reads and atomic intent directory operations.
 """
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 import base64
-import binascii
-import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import uuid
 
+from lib.project_mod import _rust_bridge
 from lib.project_mod.snapshot_content import anchored_parent
 
 
@@ -31,12 +27,6 @@ class IntentError(OSError):
 def contract():
     return json.loads((Path(__file__).resolve().parents[2]
                        / 'contracts/project_write_intent_v1.schema.json').read_text())
-
-
-@lru_cache(maxsize=1)
-def _validator():
-    from jsonschema import Draft202012Validator
-    return Draft202012Validator(contract())
 
 
 @lru_cache(maxsize=1)
@@ -56,35 +46,22 @@ def _identity(metadata):
 
 
 def validate_relative_path(value):
-
-    """Validate a destination against the same contract used by prepared writes."""
-    if (not isinstance(value, str) or not value or os.path.isabs(value)
-            or '\\' in value or any(part in ('', '.', '..') for part in value.split('/'))):
-        raise IntentError('Invalid write intent relative path')
-    return value
+    """Validate a destination against the same contract used by prepared writes (Rust)."""
+    try:
+        return _rust_bridge.call('wi_validate_relative_path', {'value': value})
+    except OSError as exc:
+        raise IntentError(str(exc)) from exc
 
 
 def _validate(record):
-    if next(_validator().iter_errors(record), None):
-        raise IntentError('Invalid write intent envelope')
-    validate_relative_path(record['path'])
-    if not os.path.isabs(record['basePath']) or not os.path.isabs(record['rootPath']):
-        raise IntentError('Write intent root must be absolute')
-    original = record['original']
-    if original is not None:
-        try:
-            base64.b64decode(original, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise IntentError('Invalid original file encoding') from exc
+    try:
+        _rust_bridge.call('wi_validate_record', {'record': record})
+    except OSError as exc:
+        raise IntentError(str(exc)) from exc
     return record
 
 
 def _read_fingerprint(metadata):
-    # ctime is excluded: DolphinFS FUSE reports a just-renamed file's ctime late,
-    # so fstat and a later stat of the same unchanged inode disagree under
-    # concurrent writes. Every caller verifies the bytes it read (digest, exact
-    # content or a validated envelope) and the inode, which is what proves the
-    # evidence; a metadata-only change cannot alter either.
     return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
 
 
@@ -106,16 +83,13 @@ def _read_regular(parent, name):
 
 
 def _digest(data):
-    return hashlib.blake2b(data, digest_size=32).hexdigest()
+    return _rust_bridge.call('wi_digest_b64', {
+        'data_b64': base64.b64encode(data).decode('ascii'),
+    })
 
 
 def classify(record):
-    """Return applied/unpublished/conflict, with no filesystem mutation.
-
-    An extant matching stage plus unchanged original proves non-publication.
-    Missing stage alone proves nothing. Content equality without staged inode
-    identity also proves nothing; preserve the intent for explicit resolution.
-    """
+    """Return applied/unpublished/conflict, with no filesystem mutation (Rust)."""
     _validate(record)
     root = tuple(record['rootIdentity'])
     if os.path.realpath(record['basePath']) != record['rootPath']:
@@ -126,20 +100,21 @@ def classify(record):
                 current, metadata = _read_regular(parent, name)
             except FileNotFoundError:
                 current, metadata = None, None
-            expected_original = (None if record['original'] is None
-                                 else base64.b64decode(record['original'], validate=True))
-            if (metadata is not None and _identity(metadata) == record['stagedIdentity']
-                    and len(current) == record['postBytes'] and _digest(current) == record['postDigest']):
-                result = 'applied'
-            elif current == expected_original:
+            stage_b64 = None
+            stage_ident = None
+            try:
                 staged, stage_meta = _read_regular(parent, record['stageName'])
-                result = ('unpublished' if _identity(stage_meta) == record['stagedIdentity']
-                          and len(staged) == record['postBytes'] and _digest(staged) == record['postDigest']
-                          else 'conflict')
-            else:
-                result = 'conflict'
-            # Re-resolve the path: a detached parent handle must not become proof
-            # about a replacement directory at the same user-visible location.
+                stage_b64 = base64.b64encode(staged).decode('ascii')
+                stage_ident = _identity(stage_meta)
+            except FileNotFoundError:
+                pass
+            result = _rust_bridge.call('wi_classify_decision', {
+                'record': record,
+                'current_b64': None if current is None else base64.b64encode(current).decode('ascii'),
+                'current_identity': None if metadata is None else _identity(metadata),
+                'stage_b64': stage_b64,
+                'stage_identity': stage_ident,
+            })
             with anchored_parent(record['rootPath'], record['path'], root) as (again, _):
                 if _identity(os.fstat(again)) != _identity(os.fstat(parent)):
                     return 'conflict'
@@ -156,11 +131,6 @@ class IntentStore:
         self.descriptor = descriptor
 
     def read(self):
-        # scandir through a FRESH directory descriptor on every call: some
-        # filesystems (notably DolphinFS FUSE) cache readdir results on an
-        # open dir fd, so records written by prepare() inside this same locked
-        # session would be invisible to the cached descriptor — freshly
-        # recorded crash evidence would be unrecoverable exactly when needed.
         records = []
         descriptor = os.open(
             self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -177,7 +147,6 @@ class IntentStore:
         return records
 
     def reread(self, change_id):
-        """The current intent of ``change_id``; None once it was acknowledged."""
         descriptor = os.open(
             self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -187,11 +156,6 @@ class IntentStore:
 
     @staticmethod
     def _load(descriptor, name):
-        # Other paths' writers hold no lock this reader shares: while listing,
-        # an owner may acknowledge (unlink) or abort (atomic replace) its own
-        # intent. Intents are never rewritten in place, so a change seen on the
-        # same inode is corruption; a vanished name is skipped and a replaced
-        # one is read again as the owner's new intent.
         while True:
             try:
                 listed = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
@@ -216,31 +180,21 @@ class IntentStore:
 
     def prepare(self, *, base_path, path, original, post_content, stage_name,
                 conv_id=None, task_id=None, on_intent=None, change_id=None):
-        """Persist pre-image and stage proof before file publication.
-
-        The caller must finish and fsync the staged file before calling prepare.
-        This method flushes its directory entry before publishing the intent.
-        ``change_id`` lets a caller commit a reference to this change before
-        journal admission; omitted, a fresh one is allocated.
-        """
         from lib.project_mod.modifications import _atomic_json_write
         validate_relative_path(path)
         if original is not None and not isinstance(original, bytes):
             raise IntentError('Original must be exact bytes or explicit absence')
-        self.read()  # Existing evidence must still validate before publication.
+        self.read()
         base_path = os.path.abspath(base_path)
         root_path = os.path.realpath(base_path)
         root = os.stat(root_path, follow_symlinks=False)
         with anchored_parent(root_path, path, tuple(_identity(root))) as (parent, _):
-            # Validate stage name before any lookup, even though record validation
-            # below also enforces its canonical random-name shape.
-            import re
             if not isinstance(stage_name, str) or not re.fullmatch(r'\.tofu_atomic_[0-9a-f]{32}', stage_name):
                 raise IntentError('Invalid write stage name')
             staged, metadata = _read_regular(parent, stage_name)
             if staged != post_content:
                 raise IntentError('Staged content differs from requested write')
-            os.fsync(parent)  # Make the stage name durable before its intent.
+            os.fsync(parent)
         record = _validate({
             'version': 1, 'state': 'prepared', 'changeId': change_id or uuid.uuid4().hex, 'basePath': base_path,
             'path': path, 'rootPath': root_path, 'stageName': stage_name, 'rootIdentity': _identity(root),
@@ -252,19 +206,17 @@ class IntentStore:
         if classify(record) != 'unpublished':
             raise IntentError('Original file changed before write preparation')
         if on_intent is not None:
-            on_intent(dict(record))  # Identity only; durability is confirmed on return.
+            on_intent(dict(record))
         _atomic_json_write(os.path.join(self.directory, record['changeId'] + '.json'), record)
         return record
 
     def abort(self, record):
-        """Caller proved this operation never published; durably record that fact."""
         from lib.project_mod.modifications import _atomic_json_write
         aborted = _validate({**record, 'state': 'aborted'})
         _atomic_json_write(os.path.join(self.directory, record['changeId'] + '.json'), aborted)
         return aborted
 
     def discard_aborted(self, record):
-        """Reclaim only the identified private stage; never touch the target."""
         _validate(record)
         if record['state'] != 'aborted':
             raise IntentError('Write intent has not been aborted')
@@ -282,7 +234,6 @@ class IntentStore:
         self.acknowledge(record)
 
     def acknowledge(self, record):
-        """Caller confirms durable journal commit or proven non-publication first."""
         _validate(record)
         os.unlink(record['changeId'] + '.json', dir_fd=self.descriptor)
         os.fsync(self.descriptor)
@@ -290,7 +241,6 @@ class IntentStore:
 
 @contextmanager
 def intent_store(session_dir):
-    """Open the session's intent directory; takes no lock (see module header)."""
     from lib.project_mod.modifications import _ensure_durable_session_directory
     directory = os.path.join(session_dir, 'write-intents-v1')
     _ensure_durable_session_directory(directory)

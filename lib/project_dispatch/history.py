@@ -18,8 +18,9 @@ import weakref
 
 from lib.storage.errors import StorageError
 from lib.storage.generated_project_dispatch_contract import SPEC
+from . import _rust_bridge
 from .repository import CONTRACT, LIMITS, ProjectDispatchError
-from .segmented import SegmentedDispatch, Snapshot, key, selection
+from .segmented import SegmentedDispatch, Snapshot, selection
 
 PAGE_ROWS = CONTRACT['$defs']['historyPage']['properties']['assignments']['maxItems']
 ID_CHARACTERS = CONTRACT['$defs']['id']['maxLength']
@@ -27,16 +28,8 @@ ID_CHARACTERS = CONTRACT['$defs']['id']['maxLength']
 
 def page(repository, cursor=None):
     prefix = repository.key + ':indexes:assignments:order:'
-    direction, after = 'older', ''
-    if cursor is not None and not isinstance(cursor, str):
-        raise ProjectDispatchError('Invalid history cursor')
-    if cursor:
-        direction, separator, after = cursor.partition('/')
-        number = after.removeprefix(prefix)
-        if (separator != '/' or direction not in ('older', 'newer') or not after.startswith(prefix)
-                or len(number) != 20 or not number.isascii() or not number.isdigit() or int(number) < 1):
-            raise ProjectDispatchError('History cursor differs from this owned project')
-    reverse = direction == 'older'
+    parsed = _rust_bridge.call('pd_hist_parse_cursor', {'cursor': cursor, 'prefix': prefix})
+    after, reverse = parsed['after'], parsed['reverse']
     store = SegmentedDispatch(repository)
     for _ in range(LIMITS['casAttempts']):
         head = store.head() if repository.storage_version == 2 else None
@@ -54,12 +47,10 @@ def page(repository, cursor=None):
                 repository._check_record(value)
             else:
                 value, _ = repository._load()
-            indexed = [{'key': prefix + f'{index + 1:020d}', 'row': row}
-                       for index, row in enumerate(value['assignments'])]
-            indexed = [item for item in indexed if not after or
-                       (item['key'] < after if reverse else item['key'] > after)]
-            indexed.sort(key=lambda item: item['key'], reverse=reverse)
-            rows = indexed[:PAGE_ROWS + 1]
+            rows = _rust_bridge.call('pd_hist_legacy_page', {
+                'assignments': value['assignments'], 'prefix': prefix,
+                'after': after, 'reverse': reverse, 'page_rows': PAGE_ROWS,
+            })
         else:
             rows = store.query('list', collection='indexes', prefix='assignments:order:',
                                reverse=reverse, after_key=after, limit=PAGE_ROWS + 1)
@@ -81,34 +72,34 @@ def page(repository, cursor=None):
         rows = rows[:PAGE_ROWS]
         if not reverse:
             rows.reverse()
-        older_available = has_more if reverse else bool(after)
-        newer_available = bool(after) if reverse else has_more
-        if not rows:
-            # Preserve a route back after following a cursor while history was
-            # concurrently imported, or when an owned page has no visible rows.
-            return {'rows': [], 'olderCursor': None, 'rowOlderCursors': [],
-                    'newerCursor': 'newer/' + after if after and reverse else None, 'snapshot': value}
-        # rowOlderCursors[i] continues with the rows older than rows[i], so a
-        # reader that shows only part of a page can resume exactly after it.
-        return {'rows': [deepcopy(item['row']) for item in rows],
-                'olderCursor': 'older/' + rows[-1]['key'] if older_available else None,
-                'rowOlderCursors': ['older/' + item['key'] for item in rows],
-                'newerCursor': 'newer/' + rows[0]['key'] if newer_available else None,
-                'snapshot': value}
+        cursors = _rust_bridge.call(
+            'pd_hist_page_cursors',
+            {
+                'keys': [item['key'] for item in rows],
+                'reverse': reverse,
+                'after': after,
+                'has_more': has_more,
+            },
+        )
+        return {
+            'rows': [deepcopy(item['row']) for item in rows],
+            'olderCursor': cursors['olderCursor'],
+            'rowOlderCursors': cursors['rowOlderCursors'],
+            'newerCursor': cursors['newerCursor'],
+            'snapshot': value,
+        }
     raise ProjectDispatchError('Concurrent history changes; retry the same page')
 
 
 def _provenance(request):
     """``(recipient, coordinator)`` of a delegated request; None for a Coordinator's own."""
-    profile = request.get('profile', {}) if isinstance(request, dict) else None
-    if not isinstance(profile, dict):
-        raise StorageError('database_integrity', 'Invalid dispatch provenance')
-    if profile.get('mode') == 'coordinator':
-        return None
-    pair = request.get('recipientId'), request.get('coordinatorId')
-    if not all(isinstance(value, str) and 0 < len(value) <= ID_CHARACTERS for value in pair):
-        raise StorageError('database_integrity', 'Invalid dispatch provenance')
-    return pair
+    try:
+        pair = _rust_bridge.call(
+            'pd_hist_provenance', {'request': request, 'max_id_len': ID_CHARACTERS}
+        )
+    except ValueError as error:
+        raise StorageError('database_integrity', str(error)) from error
+    return None if pair is None else (pair[0], pair[1])
 
 
 @dataclass(frozen=True)
@@ -166,18 +157,12 @@ class RecipientOrigins:
         while count < expected:
             rows = store.query('list', collection='indexes', prefix='assignments:order:',
                                after_key=after, limit=SPEC['limits']['pageRows'])
-            if not isinstance(rows, list) or len(rows) > SPEC['limits']['pageRows']:
-                raise StorageError('database_integrity', 'Invalid dispatch page')
-            if not rows:
-                raise StorageError('database_integrity', 'Dispatch history index is incomplete')
-            page = []
-            for row in rows:
-                index = row.get('value') if isinstance(row, dict) else None
-                if (not isinstance(index, dict) or not isinstance(row.get('key'), str)
-                        or row['key'] <= after or not isinstance(index.get('id'), str)
-                        or type(index.get('sequence')) is not int or index['sequence'] < 1):
-                    raise StorageError('database_integrity', 'Invalid dispatch page cursor')
-                page.append((row['key'], index['id'], index['sequence']))
+            try:
+                page = [tuple(item) for item in _rust_bridge.call('pd_hist_validate_index_page', {
+                    'rows': rows, 'after': after, 'max_page_rows': SPEC['limits']['pageRows'],
+                }, sanitize=True)]
+            except ValueError as exc:
+                raise StorageError('database_integrity', str(exc)) from exc
             # One pipelined exchange per page, not one round trip per admission:
             # the cold first read of one project is on the office's page-load
             # path, where N sequential reads across several projects exhausted

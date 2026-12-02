@@ -18,8 +18,6 @@ no-change delivery names HEAD and captures nothing.
 from __future__ import annotations
 
 import contextlib
-import json
-import os
 from pathlib import Path
 import tempfile
 import threading
@@ -27,6 +25,7 @@ import time
 
 from lib.git_runtime import GIT_STALL_SECONDS
 from lib.log import audit_log, get_logger
+from lib.project_mod import _rust_bridge
 from lib.project_mod.workspace_lease import WorkspaceBusyError, workspace_claims_lease
 from lib.project_mod.worktree_registry import is_registered
 from lib.project_mod.delivery_retry import input_fingerprint, retry_evidence, conflicted_paths, pin_receipt
@@ -145,38 +144,19 @@ def checkpoint_contained(row, tip: str = '') -> bool:
 
 
 def retired_workspace_placeholder(root: Path, workspace: Path) -> bool:
-    """Recognize a removed checkout's empty/file-history-bootstrap directory.
-
-    An existing Git identity, registered worktree, symlink, or durable file
-    prevents reclamation. Git discovery must never walk into the parent repo
-    and mistake its HEAD/index for this former checkout's identity.
-    """
+    """Recognize a removed checkout's empty/file-history-bootstrap directory (Rust walk)."""
     from lib import integration_control as ic
-    from lib.file_history.store import readme_path
+    from lib.file_history.store import readme_path, store_dir
 
     marker = workspace / '.git'
     if workspace.is_symlink() or marker.exists() or marker.is_symlink():
         return False
     if is_registered(ic._common_dir(root), workspace):
         return False
-    history_marker = Path(readme_path(str(workspace)))
-    # The store also bootstraps a nested .gitignore (self-ignore rule): it is
-    # reconstructible policy, not durable user content, so an empty store
-    # holding only the marker and that rule is still a removable placeholder.
-    from lib.file_history.store import store_dir
-    history_gitignore = Path(store_dir(str(workspace))) / '.gitignore'
-    allowed = {history_marker, history_gitignore}
-    pending = [workspace]
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                if entry.is_symlink():
-                    return False
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(Path(entry.path))
-                elif not entry.is_file(follow_symlinks=False) or Path(entry.path) not in allowed:
-                    return False
-    return True
+    allowed = [readme_path(str(workspace)), str(Path(store_dir(str(workspace))) / '.gitignore')]
+    return bool(_rust_bridge.call('tdd_retired_placeholder_walk', {
+        'workspace': str(workspace), 'allowed_paths': allowed,
+    }))
 
 
 def _canonical_tree(root, head):
@@ -262,36 +242,20 @@ def _source_with_paths(root, source, observed, paths, head, task_id):
 
 
 def _canonical_path_entries(root, head, paths):
-    """Observe live checkout bytes at ``paths`` alone, as a capture would list them.
-
-    Returns exactly what ``ls-tree -z <_canonical_tree capture> -- <paths>``
-    prints. No tree is written and no other path is read. None when a path
-    holds a directory, which ``ls-tree`` names by a tree this index never writes.
-    """
+    """Observe live checkout bytes at ``paths`` alone, as a capture would list them (Rust parse)."""
     with _canonical_path_index(root, head, paths) as git:
-        wanted, entries = set(paths), []
-        for entry in git('ls-files', '-s', '-z', '--', *paths).stdout.split('\0'):
-            if not entry:
-                continue
-            meta, path = entry.split('\t', 1)
-            if path not in wanted:
-                return None
-            mode, blob, _stage = meta.split(' ')
-            entries.append(f"{mode} {'commit' if mode == '160000' else 'blob'} {blob}\t{path}\0")
-        return ''.join(entries)
+        return _rust_bridge.call('tdd_parse_canonical_path_entries', {
+            'ls_files_stdout': git('ls-files', '-s', '-z', '--', *paths).stdout,
+            'wanted_paths': list(paths),
+        })
 
 
 def _tree_entries(root, rev, paths):
     from lib import integration_control as ic
     listed = ic._git(root, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', rev,
                             '--', *paths], check=True, stall_seconds=GIT_STALL_SECONDS).stdout
-    entries = {}
-    for entry in listed.split('\0'):
-        if '\t' in entry:
-            meta, path = entry.split('\t', 1)
-            mode, _, blob = meta.split(' ')
-            entries[path] = (mode, blob)
-    return entries
+    raw = _rust_bridge.call('tdd_parse_tree_entries', {'ls_tree_stdout': listed})
+    return {k: (v[0], v[1]) for k, v in raw.items()}
 
 
 def _delta_base(root, baseline, checkpoint, source):
@@ -347,27 +311,13 @@ def _pending_task_paths(root, source, baseline, checkpoint):
 
 
 def _held_since(root, baseline, source, paths):
-    """Path -> every blob the branch held for it in ``baseline..source``.
-
-    A file the task created with bytes the branch also held is one file
-    written twice, not two versions: a Worker that copied its job scripts into
-    the shared folder, which the folder snapshot then committed (with another
-    mode), or the same file delivered by an earlier attempt. Taking those bytes
-    as the merge base, the task left the file unchanged and the branch's
-    version stands.
-    """
+    """Path -> every blob the branch held for it in ``baseline..source`` (Rust parse)."""
     from lib import integration_control as ic
     log = ic._git(root, ['--literal-pathspecs', 'log', '--no-renames', '--raw', '--no-abbrev',
                          '--format=', f'{baseline}..{source}', '--', *paths], check=True,
                   stall_seconds=GIT_STALL_SECONDS).stdout
-    held = {}
-    for line in log.splitlines():
-        if not line.startswith(':') or '\t' not in line:
-            continue
-        meta, path = line.split('\t', 1)
-        _old_mode, _new_mode, old_blob, new_blob, _status = meta[1:].split(' ')
-        held.setdefault(path, set()).update((old_blob, new_blob))
-    return held
+    raw = _rust_bridge.call('tdd_parse_held_since', {'log_stdout': log})
+    return {k: set(v) for k, v in raw.items()}
 
 
 def _stageless_conflict_detail(root, pending, baseline, source, checkpoint):
@@ -375,19 +325,17 @@ def _stageless_conflict_detail(root, pending, baseline, source, checkpoint):
 
     before, current, wanted = (_tree_entries(root, rev, pending)
                                for rev in (baseline, source, checkpoint))
-    binary = {record.rsplit('\t', 1)[1] for record in ic._git(root, [
+    numstat = ic._git(root, [
         '--literal-pathspecs', 'diff', '--no-renames', '--numstat', '-z', baseline, checkpoint,
-        '--', *pending], check=True, stall_seconds=GIT_STALL_SECONDS).stdout.split('\0')
-        if record.startswith('-\t-\t')}
-    detail = {}
-    for path in pending:
-        if path in before and path in wanted and path not in current:
-            detail[path] = f"{'binary ' if path in binary else ''}modify/delete: {path}"
-        elif path in binary and path in current and current[path] != before.get(path):
-            detail[path] = f'binary patch conflict: {path}'
-    if not detail:
-        detail = {path: f'unclassified patch failure: {path}' for path in pending}
-    return '; '.join(detail.values()), sorted(detail)
+        '--', *pending], check=True, stall_seconds=GIT_STALL_SECONDS).stdout
+    res = _rust_bridge.call('tdd_stageless_conflict_detail', {
+        'pending': list(pending),
+        'before': {k: list(v) for k, v in before.items()},
+        'current': {k: list(v) for k, v in current.items()},
+        'wanted': {k: list(v) for k, v in wanted.items()},
+        'numstat_stdout': numstat,
+    })
+    return res['detail'], res['paths']
 
 
 def _merge_workspace_delta(root, source, patch_path, task_id, index_path, baseline, checkpoint,
@@ -457,18 +405,11 @@ def _merge_workspace_delta(root, source, patch_path, task_id, index_path, baseli
             return '', str(error), paths
         if rebuilt is None:
             if paths:
-                # Raw `apply --3way` stderr leads with noise for every created
-                # file ("does not exist in index"); the unmerged paths decide.
-                # Generated outputs rebuild once their sources merge, so the
-                # reason names the source paths that actually hold the delivery.
-                sources = [path for path in paths if not conflict_output_family(path)] or paths
-                regenerable = len(paths) - len(sources)
-                named = [f'{path} ({causes[path]})' if causes.get(path) else path
-                         for path in sources[:20]]
-                return '', ('three-way merge conflicts at: ' + ', '.join(named)
-                            + (f' (+{len(sources) - 20} more)' if len(sources) > 20 else '')
-                            + (f'; {regenerable} generated outputs rebuild from the merged '
-                               'sources once these resolve' if regenerable and sources else '')), paths
+                msg = _rust_bridge.call('tdd_format_merge_conflict', {
+                    'paths': list(paths), 'causes': causes,
+                    'output_family_paths': [p for p in paths if conflict_output_family(p)],
+                })
+                return '', msg, paths
             return '', applied.stderr or applied.stdout or f'Git merge failed with exit {applied.returncode}', paths
     tree = ic._git(root, ['write-tree'], env=environment, check=True,
                    stall_seconds=GIT_STALL_SECONDS).stdout.strip()
@@ -502,80 +443,56 @@ def _lineage_parent(root, baseline, checkpoint, head):
 
 
 def _delivered_without_publication(root, row, receipt, head, changed, checkpoint):
-    """Receipt updates when HEAD already holds the delta, else None.
-
-    An empty delta publishes nothing: its receipt names HEAD, never a capture
-    of the checkout, whose files hold other writers' uncommitted bytes.
-    """
+    """Receipt updates when HEAD already holds the delta, else None (Rust decision)."""
     from lib import integration_control as ic
 
     def reaches(revision):
         return ic._git(root, ['merge-base', '--is-ancestor', revision, head],
                        stall_seconds=GIT_STALL_SECONDS).returncode == 0
 
-    if not changed or (head and reaches(checkpoint)):
-        return dict(state='delivered', phase='no_changes', reason='',
-                    checkpointSha=row['checkpoint_sha'], deltaCheckpointSha=checkpoint,
-                    headSha=head, targetSha=head, publicationMode='committed')
+    reaches_cp = bool(changed and head and reaches(checkpoint))
     target = receipt.get('targetSha')
-    if (receipt.get('phase') == 'commit_adoption' and target and head
-            and receipt.get('checkpointSha') == row['checkpoint_sha']
-            and receipt.get('deltaCheckpointSha') == checkpoint and reaches(target)):
-        return dict(state='delivered', reason='', headSha=head, publicationMode='committed')
-    return None
+    reaches_target = bool(
+        not reaches_cp and changed and receipt.get('phase') == 'commit_adoption'
+        and target and head and receipt.get('checkpointSha') == row['checkpoint_sha']
+        and receipt.get('deltaCheckpointSha') == checkpoint and reaches(target)
+    )
+    return _rust_bridge.call('tdd_delivered_without_publication', {
+        'row_checkpoint': row.get('checkpoint_sha'), 'receipt': receipt,
+        'head': head or '', 'has_changed': bool(changed), 'checkpoint': checkpoint or '',
+        'reaches_checkpoint': reaches_cp, 'reaches_target': reaches_target,
+    }, sanitize=True)
 
 
 def _held_conflict(receipt, *, landing):
-    """A conflict hold that only a change of its recorded inputs can lift."""
-    if (receipt.get('retry') or {}).get('condition') != 'conflict_inputs_changed':
-        return False
-    if landing:
-        return receipt.get('state') == 'blocked' and receipt.get('phase') == 'commit_adoption'
-    return (receipt.get('state') in {'blocked', 'failed'}
-            and receipt.get('phase') == 'workspace_adoption')
+    """A conflict hold that only a change of its recorded inputs can lift (Rust)."""
+    return bool(_rust_bridge.call('tdd_held_conflict', {
+        'receipt': receipt, 'landing': bool(landing),
+    }, sanitize=True))
 
 
 def _hold_identity(row, receipt):
-    return json.dumps([{key: value for key, value in receipt.items() if key != 'updatedAt'},
-                       row.get('checkpoint_sha'), (row.get('origin') or {}).get('sourceSnapshot'),
-                       row.get('state')], sort_keys=True, default=str)
+    return _rust_bridge.call('tdd_hold_identity', {
+        'row': row, 'receipt': receipt,
+    }, sanitize=True)
 
 
 def _hold_observation(root, paths, *, landing):
-    """Every input a held conflict's recheck reads, observed without file content.
-
-    HEAD; the stat identity of each delta path and of every ``.gitignore`` and
-    ``info/exclude`` deciding whether an untracked delta path is staged; for a
-    commit landing also the real index entries at those paths and Git's
-    in-progress markers. ``None`` when an observed file changed within the
-    timestamp resolution of now, where a stat cannot order it against a
-    concurrent write: the full recheck decides then.
-    """
+    """Every input a held conflict's recheck reads, observed without file content (Rust lstat batch)."""
     from lib import integration_control as ic
     from lib.project_mod.checkout_landing import _IN_PROGRESS, git_paths
     head = ic._rev(root, 'HEAD')
-    directories = {''}
-    for path in paths:
-        parts = path.split('/')[:-1]
-        directories.update('/'.join(parts[:depth]) for depth in range(1, len(parts) + 1))
-    files = [root / path for path in paths]
-    files += [root / directory / '.gitignore' for directory in sorted(directories)]
-    files += git_paths(root, 'info/exclude', *(_IN_PROGRESS if landing else ()))
+    extra = [str(p) for p in git_paths(root, 'info/exclude', *(_IN_PROGRESS if landing else ()))]
     racy_from = (int(time.time()) - _TIMESTAMP_RESOLUTION_SECONDS) * 1_000_000_000
-    identities = []
-    for path in files:
-        try:
-            info = os.lstat(path)
-        except (FileNotFoundError, NotADirectoryError):
-            identities.append(None)
-            continue
-        if max(info.st_mtime_ns, info.st_ctime_ns) >= racy_from:
-            return None
-        identities.append((info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-                           info.st_ino, info.st_dev))
+    stats = _rust_bridge.call('tdd_hold_observation_stats', {
+        'root': str(root), 'paths': list(paths), 'extra_files': extra, 'racy_from_ns': racy_from,
+    })
+    if stats is None:
+        return None
+    identities = tuple(None if item is None else tuple(item) for item in stats)
     staged = ic._git(root, ['--literal-pathspecs', 'ls-files', '-s', '-z', '--', *paths], check=True,
                      stall_seconds=GIT_STALL_SECONDS).stdout if landing else ''
-    return head, tuple(identities), staged
+    return head, identities, staged
 
 
 def _residue_adjudicator(root, owner):
@@ -773,11 +690,11 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
             head = ic._rev(root, branch)
             fingerprint = _landing_fingerprint(root, branch, head, baseline, checkpoint, changed)
         except checkout_landing.Refused as refusal:
-            held = [path for path in changed if any(
-                item == path or item.startswith(path + ': ') for item in refusal.paths)]
-            advice = f' | {refusal.advice}' if refusal.advice else ''
-            return hold('task_delta_entangled: ' + refusal.reason + ''.join(
-                f'; {item}' for item in refusal.paths[:10]) + advice, held)
+            ref_hold = _rust_bridge.call('tdd_format_refusal_hold', {
+                'changed': changed, 'reason': refusal.reason,
+                'paths': list(refusal.paths), 'advice': refusal.advice or '',
+            })
+            return hold(ref_hold['reason'], ref_hold['held'])
         except checkout_landing.IndexBusy:
             return save(state='blocked', phase='commit_adoption', reason='workspace_busy')
 
@@ -787,16 +704,12 @@ def deliver_task_delta(row, receipt, save_receipt):
 
     root = Path(row['project_root'])
     owner, task_id = int(row['user_id']), row['task_id']
-    baseline = (row.get('origin') or {}).get('sourceSnapshot')
-    checkpoint = row.get('checkpoint_sha')
-    if not baseline or not checkpoint:
-        raise ic.IntegrationError('Task delta is missing its registered immutable baseline')
+    try:
+        br = _rust_bridge.call('tdd_validate_baseline_repair', {'row': row, 'receipt': receipt}, sanitize=True)
+    except ValueError as err:
+        raise ic.IntegrationError(str(err)) from err
+    baseline, checkpoint = br['baseline'], br['checkpoint']
     repair = receipt.get('repair') or {}
-    if repair:
-        if (repair.get('originalBaselineSha') != baseline
-                or repair.get('registeredCheckpointSha') != checkpoint):
-            raise ic.IntegrationError('Conflict repair checkpoint changed; request a new owned retry')
-        baseline, checkpoint = repair['baselineSha'], repair['checkpointSha']
     # A rename's source is a changed path too: the delivery deletes it.
     changed = [path for path in ic._git(root, ['diff', '--no-renames', '--name-only', '-z',
                                              baseline, checkpoint], check=True,
@@ -878,15 +791,13 @@ def deliver_task_delta(row, receipt, save_receipt):
             held = hold(latest, current)
             if held is not None:
                 return latest, held, False
-        if (current.get('taskOutcome') != 'completed'
-                or current.get('state') in {'delivered', 'preserved', 'closed'}):
-            return latest, current, False
-        if ((current.get('repair') or {}) != repair
-                or latest.get('checkpoint_sha') != row['checkpoint_sha']
-                or (latest.get('origin') or {}).get('sourceSnapshot') != (row.get('origin') or {}).get('sourceSnapshot')
-                or latest.get('state') == 'discarded'):
-            raise ic.IntegrationError('checkpoint_changed_during_publication')
-        return latest, current, True
+        try:
+            adm = _rust_bridge.call('tdd_check_admitted', {
+                'latest': latest, 'current': current, 'row': row, 'repair': repair,
+            }, sanitize=True)
+        except ValueError as err:
+            raise ic.IntegrationError(str(err)) from err
+        return latest, current, bool(adm['allowed'])
 
     def same_paths(left, right):
         return ic._git(root, ['--literal-pathspecs', 'diff', '--quiet', left, right,
@@ -1133,12 +1044,10 @@ def _retire_captured_workspace(row, root, workspace, baseline, checkpoint):
     # changes no shared ref or row.
     with ic._repo_lock(str(root)):
         latest = ic._state.get_workspace(str(root), row['task_id'], user_id=int(row['user_id']))
-        origin = latest.get('origin') or {}
-        if (latest['state'] == 'discarded' or not latest.get('managed')
-                or latest['workspace_path'] != row['workspace_path']
-                or latest.get('checkpoint_sha') != checkpoint
-                or origin.get('sourceSnapshot') != baseline
-                or (origin.get('delivery') or {}).get('state') != 'delivered'):
+        if not _rust_bridge.call('tdd_retire_identity_ok', {
+            'latest': latest, 'workspace_path': row['workspace_path'],
+            'checkpoint': checkpoint, 'baseline': baseline,
+        }, sanitize=True):
             return False
     from lib.project_mod import task_spares
     if not task_spares.recycle(root, workspace):
@@ -1188,13 +1097,10 @@ def commit_delivered_task_delta(row) -> dict | None:
             Path(directory) / 'index', baseline, checkpoint,
             message=_delivery_commit_message(root, row, baseline, checkpoint, head))
     if conflict:
-        # The delta needs bytes HEAD lacks (borrowed uncommitted input) or
-        # conflicts with committed history; the delivered bytes stay as they are.
         evidence = retry_evidence('conflict_inputs_changed', '', baseline, checkpoint, head, paths)
-        return {'status': 'entangled', 'branchRef': branch, 'headSha': head,
-                'reason': conflict[:700],
-                **{key: evidence[key] for key in (
-                    'conflictPaths', 'conflictPathCount', 'conflictPathsTruncated')}}
+        return _rust_bridge.call('tdd_commit_entangled_result', {
+            'branch': branch, 'head': head, 'conflict': conflict, 'evidence': evidence,
+        }, sanitize=True)
     if ic._rev(root, commit + '^{tree}') == ic._rev(root, head + '^{tree}'):
         return {'status': 'no_changes', 'branchRef': branch, 'headSha': head}
     from lib.linear_git_checkpoint import LinearCheckpointError, publish_commit
@@ -1222,12 +1128,9 @@ def delivered_paths(row) -> list[str]:
 
 
 def _delivered_delta(row):
-    """The baseline/checkpoint pair whose bytes working-tree delivery published."""
-    origin = row.get('origin') or {}
-    repair = (origin.get('delivery') or {}).get('repair') or {}
-    if repair:
-        return repair.get('baselineSha'), repair.get('checkpointSha')
-    return origin.get('sourceSnapshot'), row.get('checkpoint_sha')
+    """The baseline/checkpoint pair whose bytes working-tree delivery published (Rust)."""
+    pair = _rust_bridge.call('tdd_delivered_delta', {'row': row}, sanitize=True)
+    return pair[0], pair[1]
 
 
 def _contains(root, ancestor, descendant) -> bool:
@@ -1240,37 +1143,12 @@ def _contains(root, ancestor, descendant) -> bool:
 
 
 def _delivery_commit_message(root, row, baseline, checkpoint, head) -> str:
-    """Name the commit after the Worker's own commits; trailers keep provenance.
-
-    Commits the branch at ``head`` already holds are not the Worker's own,
-    even when the Worker merged them into its checkpoint.
-    """
+    """Name the commit after the Worker's own commits; trailers keep provenance (Rust)."""
     from lib import integration_control as ic
     from lib.project_dispatch.admission import KEY
-    subjects = [subject for subject in reversed(ic._git(
+    log_stdout = ic._git(
         root, ['log', '--no-merges', '--format=%s', checkpoint, '--not', baseline, head],
-        check=True, stall_seconds=GIT_STALL_SECONDS).stdout.splitlines())
-        if subject and not subject.startswith('Tofu checkpoint: ')]
-    if len(subjects) == 1:
-        lines = [subjects[0]]
-    else:
-        lines = [f'Deliver reviewed project work {row["task_id"]}']
-        if subjects:
-            lines += [''] + [f'- {subject}' for subject in subjects]
-    assignment = ((row.get('origin') or {}).get(KEY) or {}).get('assignmentId')
-    lines += ['', f'Tofu-Task: {row["task_id"]}', f'Tofu-Checkpoint: {checkpoint}']
-    if assignment:
-        lines.append(f'Tofu-Assignment: {assignment}')
-    origin = row.get('origin') or {}
-    owner_conv = str(
-        row.get('conversation_id')
-        or origin.get('conversationId')
-        or (origin.get(KEY) or {}).get('leadConversationId')
-        or ''
-    ).strip()
-    if owner_conv:
-        lines.append(f'Tofu-Lane-Owner: {owner_conv}')
-    owner_uid = int(row.get('user_id') or 0)
-    if owner_uid > 0:
-        lines.append(f'Tofu-Lane-User-Id: {owner_uid}')
-    return '\n'.join(lines) + '\n'
+        check=True, stall_seconds=GIT_STALL_SECONDS).stdout
+    return _rust_bridge.call('tdd_delivery_commit_message', {
+        'row': row, 'log_stdout': log_stdout, 'checkpoint': checkpoint, 'assignment_key': KEY,
+    }, sanitize=True)

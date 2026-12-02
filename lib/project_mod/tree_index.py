@@ -58,10 +58,11 @@ mode degrades to the pre-index code path (live subprocess walk).
 from __future__ import annotations
 
 import array
+import base64
 import bisect
 import hashlib
 import os
-import struct
+import struct  # noqa: F401 — re-exported for test_tree_index binary header fixtures
 import threading
 import time
 import sys
@@ -70,10 +71,10 @@ from collections import deque
 
 from lib.log import get_logger
 from lib.observability import InstrumentedThreadPoolExecutor
-from lib.project_mod import glob_match
+from lib.project_mod import _rust_bridge
 from lib.project_mod import tree_index_coverage as _coverage
-from lib.project_mod.config import IGNORE_DIRS, SESSIONS_DIR
-from lib.project_mod.tree_index_coverage import IGNORE_RULE_FILES, excluded, verdict
+from lib.project_mod.config import SESSIONS_DIR
+from lib.project_mod.tree_index_coverage import IGNORE_RULE_FILES
 from runtime_guards import resolve_resource_budget
 
 logger = get_logger(__name__)
@@ -285,6 +286,7 @@ def _scan_one_dir(abs_dir, rel_dir, depth, out, contexts):
             rel_dir, rule_entries, tracked_only, gitignore, dot_ignore)
 
     subdirs = []
+    candidates = []
     for entry in rows:
         name = entry.name
         if name == '.git':
@@ -298,12 +300,14 @@ def _scan_one_dir(abs_dir, rel_dir, depth, out, contexts):
         except OSError:
             continue
         rel_e = (rel_dir + '/' + name) if rel_dir else name
-        rel_b, name_b = os.fsencode(rel_e), os.fsencode(name)
-        dot = verdict(dot_ignore, rel_b, name_b, is_dir) if dot_ignore else None
+        candidates.append((entry, name, is_dir, rel_e, os.fsencode(rel_e), os.fsencode(name)))
+    verdicts = _coverage.eval_dir_batch(
+        gitignore, dot_ignore, tracked_only,
+        [(rel_b, name_b, is_dir) for _e, _n, is_dir, _r, rel_b, name_b in candidates],
+    )
+    for (entry, _name, is_dir, rel_e, rel_b, _name_b), (dot, pruned) in zip(candidates, verdicts):
         if dot:
             continue  # .ignore outranks Git, as in ripgrep, and drops tracked files too
-        pruned = tracked_only or (is_dir and name in IGNORE_DIRS) or (
-            dot is None and excluded(gitignore, rel_b, name_b, is_dir))
         if is_dir:
             if pruned:
                 if not policy.has_tracked_below(rel_b):
@@ -402,15 +406,15 @@ def _build_sync(root, *, scan_executor=None):
                 and previous.sizes == sizes
                 and previous.partial_dirs == partial_dirs
             )
-            if unchanged:
-                unchanged_refreshes = previous.unchanged_refreshes + 1
-                refresh_after_s = min(
-                    _stable_refresh_max_s(),
-                    max(_stale_after_s(), previous.refresh_after_s * 2),
-                )
-            else:
-                unchanged_refreshes = 0
-                refresh_after_s = _stale_after_s()
+            sched = _rust_bridge.call('tidx_refresh_schedule', {
+                'unchanged': unchanged,
+                'prev_unchanged_refreshes': previous.unchanged_refreshes if previous is not None else 0,
+                'prev_refresh_after_s': previous.refresh_after_s if previous is not None else _stale_after_s(),
+                'stale_after_s': _stale_after_s(),
+                'stable_refresh_max_s': _stable_refresh_max_s(),
+            })
+            unchanged_refreshes = sched['unchanged_refreshes']
+            refresh_after_s = sched['refresh_after_s']
             entry = TreeIndex(
                 root, paths, sizes, mtimes, time.time(), True,
                 policy,
@@ -661,11 +665,7 @@ def _disk_path(root):
 
 
 def _persist(entry):
-    """Write the index atomically and report success. Little-endian blob:
-
-    magic(8) built_at(d) count(I) root_len(H) root sizes(count×8) mtimes(count×8)
-    paths_len(I) paths partial_len(I) partial_dirs
-    """
+    """Write the index atomically and report success (TFIX003 Rust codec)."""
     tmp = None
     try:
         with _lock:
@@ -674,25 +674,20 @@ def _persist(entry):
             root = entry.root
             built_at = entry.built_at
             mutation_revision = entry.mutation_revision
-            paths = tuple(entry.paths)
-            sizes_blob = entry.sizes.tobytes()
-            mtimes_blob = entry.mtimes.tobytes()
+            paths = list(entry.paths)
+            sizes = list(entry.sizes)
+            mtimes = list(entry.mtimes)
             partial_dirs = sorted(entry.partial_dirs)
-        paths_blob = '\n'.join(paths).encode('utf-8', 'surrogateescape')
-        partial_blob = '\n'.join(partial_dirs).encode('utf-8', 'surrogateescape')
-        root_b = root.encode('utf-8', 'surrogateescape')
-        header = struct.pack(
-            '<8sdIH', _DISK_MAGIC, built_at, len(paths), len(root_b))
-        blob = (header + root_b + sizes_blob + mtimes_blob
-                + struct.pack('<I', len(paths_blob)) + paths_blob
-                + struct.pack('<I', len(partial_blob)) + partial_blob)
+        blob_b64 = _rust_bridge.call('tidx_encode_blob', {
+            'root': root, 'built_at': float(built_at), 'paths': paths,
+            'sizes': sizes, 'mtimes': mtimes, 'partial_dirs': partial_dirs,
+        })
+        blob = base64.b64decode(blob_b64)
         final = _disk_path(root)
         from lib.project_mod.tree_index_storage import prepare_write
-
         if not prepare_write(final, len(blob)):
             return False
-        tmp = (final + f'.tmp.{os.getpid()}.{threading.get_ident()}.'
-               f'{time.monotonic_ns()}')
+        tmp = f'{final}.tmp.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}'
         with open(tmp, 'wb') as f:
             f.write(blob)
         with _lock:
@@ -718,55 +713,19 @@ def _persist(entry):
 
 
 def _load_disk(root):
-    """Load a persisted index for *root* (root-string validated)."""
+    """Load a persisted index for *root* (TFIX003 Rust codec)."""
     try:
-        path = _disk_path(root)
-        with open(path, 'rb') as f:
-            header_size = struct.calcsize('<8sdIH')
-            header = f.read(header_size)
-            magic, built_at, count, root_len = struct.unpack(
-                '<8sdIH', header)
-            if magic != _DISK_MAGIC:
-                return None
-            blob = header + f.read()
-        off = struct.calcsize('<8sdIH')
-        disk_root = blob[off:off + root_len].decode('utf-8', 'surrogateescape')
-        if disk_root != root:
+        data = _rust_bridge.call('tidx_load_disk', {
+            'path': _disk_path(root), 'expected_root': root,
+        })
+        if data is None:
             return None
-        off += root_len
-        nbytes = count * 8
-        if len(blob) < off + 2 * nbytes + 4:
-            return None  # Malformed count, not a source-size admission decision.
-        sizes = array.array('q')
-        sizes.frombytes(blob[off:off + nbytes])
-        off += nbytes
-        mtimes = array.array('q')
-        mtimes.frombytes(blob[off:off + nbytes])
-        off += nbytes
-        (paths_len,) = struct.unpack_from('<I', blob, off)
-        off += 4
-        if off + paths_len + 4 > len(blob):
-            return None
-        paths = (blob[off:off + paths_len].decode('utf-8', 'surrogateescape').split('\n')
-                 if count else [])
-        off += paths_len
-        (partial_len,) = struct.unpack_from('<I', blob, off)
-        off += 4
-        if off + partial_len != len(blob):
-            return None
-        partial_dirs = (blob[off:].decode('utf-8', 'surrogateescape').split('\n')
-                        if partial_len else ())
-        if len(paths) != count:
-            return None
-        if count and (not paths or paths[0] == '' and count > 1):
-            return None
-        # The write hook resolves the ignore rules on its first use.
         return TreeIndex(
-            root, paths, sizes, mtimes, built_at, True,
-            partial_dirs=partial_dirs, persisted_revision=0,
+            root, data['paths'],
+            array.array('q', data['sizes']), array.array('q', data['mtimes']),
+            data['built_at'], True,
+            partial_dirs=data['partial_dirs'], persisted_revision=0,
         )
-    except FileNotFoundError:
-        return None
     except Exception as e:
         logger.debug('[TreeIndex] disk load failed for %s: %s', root, e)
         return None
@@ -841,23 +800,14 @@ def acquire(root, *, wait_for_build=True):
 
 
 def freshness_evidence(entry):
-    """Return visible age evidence once adaptive retention exceeds the base.
-
-    Existing file contents are still read live by rg. The evidence concerns
-    only externally changed candidate paths and display-grade size metadata;
-    Tofu-owned writes update the in-memory candidate list synchronously.
-    """
+    """Return visible age evidence once adaptive retention exceeds the base (Rust)."""
     if entry is None:
         return None
-    age = max(0.0, entry.age())
-    base = _stale_after_s()
-    if age <= base:
-        return None
-    return {
-        'ageSeconds': age,
-        'baseRefreshSeconds': base,
-        'scheduledRefreshSeconds': entry.refresh_after_s,
-    }
+    return _rust_bridge.call('tidx_freshness_evidence', {
+        'age_s': float(entry.age()),
+        'base_s': float(_stale_after_s()),
+        'scheduled_refresh_s': float(entry.refresh_after_s),
+    })
 
 
 # ═══════════════════════════════════════════════════════
@@ -900,25 +850,20 @@ def note_write(abs_path):
     except OSError:
         return
     with _lock:
-        snapshot = list(_mem.values())
-    for entry in snapshot:
-        root = entry.root
-        if ap != root and not ap.startswith(root + os.sep):
-            continue
-        rel = os.path.relpath(ap, root).replace(os.sep, '/')
-        if rel.rsplit('/', 1)[-1] in IGNORE_RULE_FILES \
-                or rel == '.git/info/exclude':
+        snapshot = {entry.root: entry for entry in _mem.values()}
+    actions = _rust_bridge.call('tidx_plan_note_write', {
+        'abs_path': ap, 'roots': list(snapshot.keys()),
+        'ignore_rule_files': sorted(IGNORE_RULE_FILES),
+    })
+    for act in actions:
+        root, rel = act['root'], act['rel']
+        entry = snapshot[root]
+        if act['invalidate']:
             logger.info('[TreeIndex] ignore rules written under %s (%s) — invalidating index',
                         root, rel)
             invalidate(root)
             return
-        try:
-            st = os.stat(ap)
-            size, mtime = int(st.st_size), int(st.st_mtime)
-            remove = False
-        except OSError:
-            size = mtime = 0
-            remove = True
+        size, mtime, remove = act['size'], act['mtime'], act['remove']
         with _lock:
             idx = bisect.bisect_left(entry.paths, rel)
             found = idx < len(entry.paths) and entry.paths[idx] == rel
@@ -963,81 +908,42 @@ def note_write(abs_path):
 # ═══════════════════════════════════════════════════════
 
 def _prefix_bounds(entry, rel_prefix):
-    """Return the [lo, hi) slice of the sorted path list under *rel_prefix*."""
-    if not rel_prefix or rel_prefix == '.':
-        return 0, len(entry.paths)
-    prefix = rel_prefix.rstrip('/') + '/'
-    paths = entry.paths
-    lo = bisect.bisect_left(paths, prefix)
-    hi = bisect.bisect_left(paths, prefix[:-1] + '0')  # '0' == '/' + 1
+    """Return the [lo, hi) slice of the sorted path list under *rel_prefix* (Rust)."""
+    lo, hi = _rust_bridge.call('tidx_prefix_bounds', {
+        'paths': list(entry.paths), 'rel_prefix': rel_prefix or '',
+    })
     return lo, hi
 
 
 def covers(entry, rel_prefix):
-    """True when the snapshot lists every file default discovery admits at or
-    below *rel_prefix*, and at least one exists there.
-
-    An empty slice is not evidence of an empty directory: the target may lie
-    in a subtree the coverage policy prunes (an explicit ``.tofu/worktrees/x``
-    or ``node_modules/pkg`` request) or may postdate the snapshot. A target
-    in a pruned directory listed only for its tracked files (``partial_dirs``)
-    is incomplete. Callers answer such targets from the live walk, which
-    searches explicit roots.
-    """
-    lo, hi = _prefix_bounds(entry, rel_prefix)
-    if hi <= lo:
-        return False
-    if entry.partial_dirs and rel_prefix and rel_prefix != '.':
-        parts = rel_prefix.strip('/').split('/')
-        for depth in range(1, len(parts) + 1):
-            if '/'.join(parts[:depth]) in entry.partial_dirs:
-                return False
-    return True
+    """True when the snapshot covers *rel_prefix* completely (Rust)."""
+    return bool(_rust_bridge.call('tidx_covers', {
+        'paths': list(entry.paths),
+        'partial_dirs': list(entry.partial_dirs),
+        'rel_prefix': rel_prefix or '',
+    }))
 
 
 def find_matching(entry, rel_prefix, pattern, cap, *, case_sensitive=False):
-    """In-memory find_files: ``[(rel, size), ...]`` capped at *cap*.
-
-    *pattern* is a project glob validated by the caller and matched exactly
-    like the live walkers do (``glob_match``): case-insensitive unless
-    *case_sensitive*, against the basename unless it contains '/', in which
-    case against the project-relative path.
-    """
-    lo, hi = _prefix_bounds(entry, rel_prefix)
-    paths, sizes = entry.paths, entry.sizes
-    matches = glob_match.compile_glob(
-        pattern, case_sensitive=case_sensitive).matches
-    out = []
-    for i in range(lo, hi):
-        p = paths[i]
-        if matches(p):
-            out.append((p, sizes[i]))
-            if len(out) >= cap:
-                break
-    return out
+    """In-memory find_files: ``[(rel, size), ...]`` capped at *cap* (Rust)."""
+    rows = _rust_bridge.call('tidx_find_matching', {
+        'paths': list(entry.paths),
+        'sizes': list(entry.sizes),
+        'rel_prefix': rel_prefix or '',
+        'pattern': pattern,
+        'cap': int(cap),
+        'case_sensitive': bool(case_sensitive),
+    })
+    return [(p, s) for p, s in rows]
 
 
 def grep_candidates(entry, rel_prefix, include):
-    """In-memory candidate list for grep: ``(abs_paths, total_bytes)``.
-
-    Applies the caller-validated include glob through ``glob_match``, the
-    same matcher and scope rule every live backend follows. File size is
-    telemetry, never source admission.
-    ``total_bytes`` is the summed candidate size from the snapshot — the
-    chunk runner uses it to tell content-heavy searches (parallelize reads
-    across processes) from metadata-bound ones.
-    """
-    lo, hi = _prefix_bounds(entry, rel_prefix)
-    paths, sizes = entry.paths, entry.sizes
-    root = entry.root
-    matches = glob_match.compile_glob(include).matches if include else None
-    out = []
-    total = 0
-    for i in range(lo, hi):
-        sz = sizes[i]
-        p = paths[i]
-        if matches is not None and not matches(p):
-            continue
-        out.append(root + '/' + p)
-        total += sz
-    return out, total
+    """In-memory candidate list for grep: ``(abs_paths, total_bytes)`` (Rust)."""
+    res = _rust_bridge.call('tidx_grep_candidates', {
+        'root': entry.root,
+        'paths': list(entry.paths),
+        'sizes': list(entry.sizes),
+        'rel_prefix': rel_prefix or '',
+        'include': include or None,
+    })
+    return res['paths'], res['total']

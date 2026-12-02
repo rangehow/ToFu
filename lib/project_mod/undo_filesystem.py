@@ -5,11 +5,11 @@ snapshot path anchor and project read budget. No journal publication here.
 Unsupported platforms fail visibly rather than falling back to racy paths.
 """
 from contextlib import contextmanager
-from functools import lru_cache
 import os
 import stat
 import uuid
 
+from lib.project_mod import _rust_bridge
 from lib.project_mod.write_intents import recovery_file_bytes
 from lib.project_mod.snapshot_content import anchored_parent, file_fingerprint
 
@@ -160,18 +160,9 @@ def fingerprint_file(base, target, *, byte_budget=None, file_byte_limit=None):
         return {'kind': 'unavailable'}
 
 
-@lru_cache(maxsize=1)
-def _postimage_validator():
-    import json
-    from pathlib import Path
-    from jsonschema import Draft202012Validator
-    schema = Path(__file__).resolve().parents[2] / 'contracts/project_undo_postimage_v1.schema.json'
-    return Draft202012Validator(json.loads(schema.read_text()))
-
-
 def valid_postimage(value):
-    """Validate persisted evidence before it can authorize a mutation."""
-    return next(_postimage_validator().iter_errors(value), None) is None
+    """Validate persisted evidence before it can authorize a mutation (Rust)."""
+    return bool(_rust_bridge.call('uf_valid_postimage', {'value': value}, sanitize=True))
 
 
 def stat_file(base, target):

@@ -25,12 +25,13 @@ docs/modules/project_integration.md, "Stale residue never blocks a landing".
 """
 from __future__ import annotations
 
-import contextlib
+import base64
 import os
 from pathlib import Path
 import stat
 
 from lib.log import audit_log
+from lib.project_mod import _rust_bridge
 from lib.project_mod.checkout_landing import git
 
 SUPERSEDED = 'superseded'
@@ -46,17 +47,8 @@ class EvidenceUnavailable(RuntimeError):
     hold: an unreadable store is not evidence about the bytes.
     """
 
-_REGULAR_MODES = frozenset({'100644', '100755'})
-
 
 def superseded(top: Path, head: str, path: str, oid: str) -> dict | None:
-    """Proof the working bytes at PATH are already committed under HEAD.
-
-    Every revision ``HEAD`` reaches that touched PATH is asked for its entry at
-    exactly PATH, and only a ``blob`` entry with that object id proves it. A
-    pathspec alone would not do: ``git log --find-object -- foo`` also matches
-    ``foo/bar``, which says nothing about the file ``foo``.
-    """
     if not oid or not head:
         return None
     revisions = git(top, 'rev-list', head, '--', path, check=False).stdout.split()
@@ -64,12 +56,9 @@ def superseded(top: Path, head: str, path: str, oid: str) -> dict | None:
         return None
     answer = git(top, 'cat-file', '--batch-check', binary=True,
                  stdin=''.join(f'{revision}:{path}\n' for revision in revisions).encode())
-    for revision, line in zip(revisions, answer.stdout.decode().splitlines()):
-        fields = line.split()
-        if len(fields) >= 2 and fields[1] == 'blob' and fields[0] == oid:
-            return {'kind': SUPERSEDED,
-                    'evidence': f'blob {oid[:12]} is committed at {revision[:12]}'}
-    return None
+    return _rust_bridge.call('sr_match_superseded', {
+        'revisions': revisions, 'stdout': answer.stdout.decode(), 'oid': oid,
+    })
 
 
 def prove(top: Path, head: str, candidates: dict[str, str], *,
@@ -92,25 +81,27 @@ def prove(top: Path, head: str, candidates: dict[str, str], *,
 
 
 def _discarded_proofs(top: Path, candidates: dict[str, str], discarded) -> dict[str, dict]:
-    """Blob equality with a delivery that can never publish, at a path it wrote itself."""
+    """Blob equality with a delivery that can never publish, at a path it wrote itself (Rust)."""
+    cand_paths = list(candidates.keys())
     queries = ''.join(f"{entry['checkpoint']}:{path}\n"
-                      for path in candidates for entry in discarded)
+                      for path in cand_paths for entry in discarded)
     answer = git(top, 'cat-file', '--batch-check', stdin=queries.encode(), binary=True)
-    records = [line.split() for line in answer.stdout.decode().splitlines()]
+    matches = _rust_bridge.call('sr_match_discarded_batch', {
+        'candidate_paths': cand_paths,
+        'candidate_oids': dict(candidates),
+        'discarded': list(discarded),
+        'batch_stdout': answer.stdout.decode(),
+    })
     proofs = {}
-    index = 0
-    for path, oid in candidates.items():
-        for entry in discarded:
-            fields = records[index] if index < len(records) else []
-            index += 1
-            if len(fields) < 2 or fields[1] != 'blob' or fields[0] != oid:
-                continue
-            if not _wrote_it(top, entry, path):
-                continue
+    for m in matches:
+        path = m['path']
+        if path in proofs:
+            continue
+        entry = discarded[m['entry_index']]
+        if _wrote_it(top, entry, path):
             proofs[path] = {
                 'kind': DISCARDED_DELIVERY,
                 'evidence': f"{entry['label']} recorded it at {entry['checkpoint'][:12]}"}
-            break
     return proofs
 
 
@@ -201,31 +192,16 @@ def _oid(top: Path, path: str) -> str:
 
 
 def _head_entry(top: Path, head: str, path: str) -> dict | None:
-    for record in git(top, 'ls-tree', '-z', head, '--', path).stdout.split('\0'):
-        if '\t' not in record:
-            continue
-        meta, listed = record.split('\t', 1)
-        if listed != path:
-            continue
-        mode, kind, oid = meta.split()
-        if kind == 'blob' and mode in _REGULAR_MODES:
-            return {'mode': mode, 'oid': oid}
-        return None
-    return None
+    stdout = git(top, 'ls-tree', '-z', head, '--', path).stdout
+    return _rust_bridge.call('sr_parse_head_entry', {'stdout': stdout, 'path': path})
 
 
 def _staged(top: Path, head: str, path: str) -> bool:
     listed = git(top, 'ls-files', '-s', '-z', '--', path).stdout
     entry = _head_entry(top, head, path)
-    for record in listed.split('\0'):
-        if '\t' not in record:
-            continue
-        meta, listed_path = record.split('\t', 1)
-        if listed_path != path:
-            continue
-        mode, oid, stage = meta.split(' ')
-        return stage != '0' or entry is None or (mode, oid) != (entry['mode'], entry['oid'])
-    return False
+    return bool(_rust_bridge.call('sr_is_staged', {
+        'stdout': listed, 'path': path, 'head_entry': entry,
+    }))
 
 
 def _checkout_bytes(top: Path, path: str, oid: str) -> bytes:
@@ -238,14 +214,9 @@ def _stat_key(info: os.stat_result) -> tuple:
 
 
 def _replace(target: Path, data: bytes, *, executable: bool) -> None:
-    temporary = target.with_name(f'.{target.name}.discard-{os.getpid()}')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                         0o777 if executable else 0o666)
-    with os.fdopen(descriptor, 'wb') as stream:
-        stream.write(data)
-    try:
-        os.replace(temporary, target)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
-        raise
+    _rust_bridge.call('sr_replace_file', {
+        'target': str(target),
+        'data_b64': base64.b64encode(data).decode('ascii'),
+        'executable': bool(executable),
+        'pid': os.getpid(),
+    })

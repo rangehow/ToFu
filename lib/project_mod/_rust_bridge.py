@@ -17,6 +17,12 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Mapping
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+import hashlib
+import itertools
 import json
 import math
 import os
@@ -37,21 +43,21 @@ _REPO_ROOT = _PKG_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-project'
 _BIN_NAME = 'tofu-project-cli.exe' if sys.platform == 'win32' else 'tofu-project-cli'
 
-# Capture original Popen/run references at import time so tests that patch
+# Capture original Popen reference at import time so tests that patch
 # subprocess.Popen to verify that a refused user shell command never spawns
 # do not accidentally intercept the internal pure-Rust analysis engine daemon.
 _SUBPROCESS_POPEN = subprocess.Popen
-_SUBPROCESS_RUN = subprocess.run
 
 _lock = threading.Lock()
 _explicit_bin: str = ''
 _initial_path_bin: str = shutil.which('tofu-project-cli') or ''
 _cached_auto_bin: str = ''
 _daemon_bin: str = ''
+_daemon_mtime: float = 0.0
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_req_counter = itertools.count(1)
 
 
 def daemon_generation() -> int:
@@ -61,6 +67,17 @@ def daemon_generation() -> int:
 
 def _is_exec(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
+
+
+def _is_fresh(path: Path, sources_mtime: float) -> bool:
+    if not _is_exec(path):
+        return False
+    if sources_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= sources_mtime
+    except OSError:
+        return False
 
 
 def _rust_sources_mtime() -> float:
@@ -83,43 +100,71 @@ def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
         _close_daemon_locked()
 
 
+def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
+    for profile in ('release', 'debug'):
+        candidate = cache_dir / profile / _BIN_NAME
+        if _is_fresh(candidate, sources_mtime):
+            return str(candidate)
+    return ''
+
+
 def _auto_build_cli() -> str:
     global _cached_auto_bin
-    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
-        return _cached_auto_bin
+    sources_mtime = _rust_sources_mtime()
+    if _cached_auto_bin:
+        if _is_fresh(Path(_cached_auto_bin), sources_mtime):
+            return _cached_auto_bin
+        _cached_auto_bin = ''
     cargo = shutil.which('cargo')
     if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
         return ''
-    cache_dir = Path(tempfile.gettempdir()) / 'tofu-project-cli-rust-cache'
-    candidate = cache_dir / 'debug' / _BIN_NAME
-    if _is_exec(candidate) and candidate.stat().st_mtime >= _rust_sources_mtime():
-        _cached_auto_bin = str(candidate)
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-project-cli-rust-cache-{repo_hash}'
+    fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+    if fresh:
+        _cached_auto_bin = fresh
         return _cached_auto_bin
-    proc = _SUBPROCESS_RUN(
-        [
-            cargo,
-            'build',
-            '--locked',
-            '--offline',
-            '--target-dir',
-            str(cache_dir),
-            '--bin',
-            'tofu-project-cli',
-        ],
-        cwd=str(_RUST_DIR),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0 and _is_exec(candidate):
-        _cached_auto_bin = str(candidate)
-        return _cached_auto_bin
-    logger.warning(
-        '[ProjectRustBridge] cargo build failed (rc=%s): %s',
-        proc.returncode,
-        (proc.stderr or '')[-400:],
-    )
-    return ''
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / '.tofu-project-build.lock'
+    debug_candidate = cache_dir / 'debug' / _BIN_NAME
+    with lock_path.open('a+', encoding='utf-8') as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            # Double-check after acquiring the cross-process lock so parallel
+            # workers in a cold checkout never run duplicate cargo builds.
+            fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+            if fresh:
+                _cached_auto_bin = fresh
+                return _cached_auto_bin
+            proc = subprocess.run(
+                [
+                    cargo,
+                    'build',
+                    '--locked',
+                    '--offline',
+                    '--target-dir',
+                    str(cache_dir),
+                    '--bin',
+                    'tofu-project-cli',
+                ],
+                cwd=str(_RUST_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and _is_exec(debug_candidate):
+                _cached_auto_bin = str(debug_candidate)
+                return _cached_auto_bin
+            logger.warning(
+                '[ProjectRustBridge] cargo build failed (rc=%s): %s',
+                proc.returncode,
+                (proc.stderr or '')[-400:],
+            )
+            return ''
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_cli_bin() -> str:
@@ -131,21 +176,30 @@ def resolve_cli_bin() -> str:
         raise RuntimeError(
             f'Explicit tofu-project-cli binary is not executable: {_explicit_bin!r}'
         )
+    sources_mtime = _rust_sources_mtime()
     on_path = shutil.which('tofu-project-cli')
-    if on_path and _is_exec(Path(on_path)):
+    if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
+    bundled = _PKG_DIR / '_bin' / _BIN_NAME
     for candidate in (
-        _PKG_DIR / '_bin' / _BIN_NAME,
+        bundled,
         _RUST_DIR / 'target' / 'release' / _BIN_NAME,
         _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
     ):
-        if _is_exec(candidate):
+        if _is_fresh(candidate, sources_mtime):
             return str(candidate)
-    if _initial_path_bin and _is_exec(Path(_initial_path_bin)):
+    if _initial_path_bin and _is_fresh(Path(_initial_path_bin), sources_mtime):
         return _initial_path_bin
     built = _auto_build_cli()
     if built:
         return built
+    if shutil.which('cargo') is None:
+        if on_path and _is_exec(Path(on_path)):
+            return on_path
+        if _is_exec(bundled):
+            return str(bundled)
     raise RuntimeError(
         'Rust tofu-project-cli binary not found on PATH or in '
         'packages/tofu-project/target'
@@ -153,12 +207,14 @@ def resolve_cli_bin() -> str:
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin, _daemon_pid
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
     proc = _daemon_proc
+    pid = _daemon_pid
     _daemon_proc = None
     _daemon_bin = ''
+    _daemon_mtime = 0.0
     _daemon_pid = 0
-    if proc is not None:
+    if proc is not None and pid == os.getpid():
         try:
             if proc.stdin:
                 proc.stdin.close()
@@ -171,6 +227,20 @@ def _close_daemon_locked() -> None:
                 logger.debug('[ProjectRustBridge] daemon kill failed: %s', kill_exc)
 
 
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and daemon pipes in forked child processes."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_mtime = 0.0
+    _daemon_pid = 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -178,19 +248,25 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid, _daemon_gen
     pid = os.getpid()
     binary = resolve_cli_bin()
+    try:
+        bin_mtime = Path(binary).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
     if (
         _daemon_proc is not None
         and _daemon_pid == pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
+        and _daemon_mtime == bin_mtime
     ):
         return _daemon_proc
     if _daemon_proc is not None and _daemon_pid != pid:
         _daemon_proc = None
         _daemon_bin = ''
+        _daemon_mtime = 0.0
         _daemon_pid = 0
     _close_daemon_locked()
     _daemon_proc = _SUBPROCESS_POPEN(
@@ -203,6 +279,7 @@ def _ensure_daemon_locked() -> subprocess.Popen:
         bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_mtime = bin_mtime
     _daemon_pid = pid
     _daemon_gen += 1
     return _daemon_proc
@@ -257,6 +334,50 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'WorkspaceBusyError':
         from lib.project_mod.workspace_lease import WorkspaceBusyError
         raise WorkspaceBusyError(message)
+    if error_type == 'ProjectDispatchError':
+        from lib.project_dispatch.repository import ProjectDispatchError
+        raise ProjectDispatchError(message)
+    if error_type == 'AcceptanceRefused':
+        from lib.project_dispatch.acceptance import AcceptanceRefused
+        raise AcceptanceRefused(
+            str(resp.get('code') or ''),
+            message,
+            resp.get('details') if isinstance(resp.get('details'), dict) else {},
+            str(resp.get('recovery') or ''),
+        )
+    if error_type == 'PublicationRefused':
+        from lib.project_dispatch.publication import PublicationRefused
+        raise PublicationRefused(
+            str(resp.get('reason') or message),
+            str(resp.get('recovery') or ''),
+        )
+    if error_type == 'ToolchainRegistryError':
+        from lib.project_mod.toolchains import ToolchainRegistryError
+        raise ToolchainRegistryError(message)
+    if error_type == 'WorkspacePolicyError':
+        from lib.project_mod.workspace_policy import WorkspacePolicyError
+        raise WorkspacePolicyError(message)
+    if error_type == 'IntentError':
+        from lib.project_mod.write_intents import IntentError
+        raise IntentError(message)
+    if error_type == 'FileReceiptError':
+        from lib.project_mod.receipts import FileReceiptError
+        raise FileReceiptError(message)
+    if error_type == 'AbsPathDenied':
+        from lib.project_mod.abs_path_guard import AbsPathDenied
+        raise AbsPathDenied(message)
+    if error_type == 'OutsideWorkspaceError':
+        from lib.project_mod.write_tools._paths import OutsideWorkspaceError
+        raise OutsideWorkspaceError(message, str(resp.get('path') or ''))
+    if error_type == 'AbortedError':
+        from lib.llm.llm_errors import AbortedError
+        raise AbortedError(message)
+    if error_type == 'FileNotFoundError':
+        raise FileNotFoundError(message)
+    if error_type == 'OSError':
+        raise OSError(message)
+    if error_type == 'PermissionError':
+        raise PermissionError(message)
     if error_type == 'TypeError':
         raise TypeError(message)
     if error_type == 'KeyError':
@@ -273,25 +394,30 @@ def call(
     sanitize: bool = False,
     strict: bool = False,
 ) -> Any:
-    """Execute one pure-Rust `tofu-project-cli jsonl` operation."""
-    global _next_req_id
+    """Execute one pure-Rust `tofu-project-cli jsonl` operation.
+
+    GC-safe locking discipline: `_lock` is held strictly around pipe I/O and
+    daemon lifecycle only — never across `sanitize_json`, `json.dumps`,
+    `json.loads`, or exception construction.
+    """
     body = sanitize_json(payload) if sanitize and payload is not None else (payload or {})
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        frame = {'id': req_id, 'op': op, 'payload': body}
-        try:
-            line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
-            line.encode('utf-8')
-        except (TypeError, ValueError, UnicodeEncodeError):
-            if strict:
-                raise
-            line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
-        for attempt in range(2):
+    req_id = next(_req_counter)
+    frame = {'id': req_id, 'op': op, 'payload': body}
+    try:
+        line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
+        line.encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError):
+        if strict:
+            raise
+        line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
+    payload_line = line + '\n'
+    raw = ''
+    for attempt in range(2):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(payload_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -304,11 +430,13 @@ def call(
                 if attempt == 0:
                     continue
                 raise RuntimeError(f'tofu-project-cli exited while executing op={op}')
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(resp, op)
-            return resp.get('result')
-    raise RuntimeError(f'tofu-project-cli failed for op={op}')
+            break
+    if not raw:
+        raise RuntimeError(f'tofu-project-cli failed for op={op}')
+    resp = json.loads(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(resp, op)
+    return resp.get('result')
 
 
 bridge = sys.modules[__name__]

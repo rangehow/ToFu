@@ -383,8 +383,10 @@ async function _submitComposerDraft() {
     return;
   }
 
-  if (_pendingLogClean) {
-    const cleanup = _pendingLogClean;
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
+    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  if (pendingLogClean) {
+    const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
     const applyCleanup = await showConfirm(
       t('send.logNoiseConfirm', {
@@ -402,7 +404,11 @@ async function _submitComposerDraft() {
         'success',
       );
     }
-    hideLogCleanBanner();
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
+      runtimeScope.hideLogCleanBanner();
+    } else if (typeof hideLogCleanBanner === 'function') {
+      hideLogCleanBanner();
+    }
   }
 
   if (pendingVideos.length > 0 && typeof _waitForPendingVideos === 'function') {

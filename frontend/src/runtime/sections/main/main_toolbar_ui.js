@@ -480,12 +480,12 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
        * answer (API key vs subscription) and drives the existing surfaces
        * from there. ?setup=1 forces it past the dismissal flag; the no-keys
        * trigger respects it so a skipped wizard never re-nags. */
-      if (typeof maybeShowOnboarding === 'function') {
+      if (typeof runtimeScope.maybeShowOnboarding === 'function') {
         // The owner exists: either it opened the wizard or the user already
         // dismissed it. Both outcomes are authoritative. Falling through on
         // the latter used to reopen the legacy Settings modal after every
         // reload, contradicting the durable onboarding dismissal.
-        maybeShowOnboarding({ force: fromBootstrap });
+        runtimeScope.maybeShowOnboarding({ force: fromBootstrap });
         return;
       }
       // Wizard module absent (stale bundle) — the old surface still works.

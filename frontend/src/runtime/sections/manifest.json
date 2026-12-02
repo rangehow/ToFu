@@ -1988,6 +1988,58 @@
     "openOrchestration"
    ],
    "runtimeBindings": []
+  },
+  {
+   "name": "artifacts",
+   "output": "frontend/src/runtime/artifacts-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/rich-response/renderer.ts",
+     "bindings": [
+      "renderRichResponse",
+      "disposeRichResponse"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "renderMarkdown",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "_safeClipboardWrite",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "artifacts.js",
+     "path": "artifacts.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
   }
  ],
  "sections": [
@@ -2048,8 +2100,8 @@
    "path": "export-images.js"
   },
   {
-   "source": "artifacts.js",
-   "path": "artifacts.js"
+   "source": "artifacts_proxy.js",
+   "path": "artifacts_proxy.js"
   },
   {
    "source": "ui/conversation_list.js",
@@ -2094,10 +2146,6 @@
   {
    "source": "ui/stream_lifecycle.js",
    "path": "ui/stream_lifecycle.js"
-  },
-  {
-   "source": "log-clean.js",
-   "path": "log-clean.js"
   },
   {
    "source": "translation.js",
@@ -2170,10 +2218,6 @@
   {
    "source": "info-rail.js",
    "path": "info-rail.js"
-  },
-  {
-   "source": "onboarding.js",
-   "path": "onboarding.js"
   },
   {
    "source": "mobile_panels.js",

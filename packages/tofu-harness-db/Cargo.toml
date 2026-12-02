@@ -21,6 +21,10 @@ crate-type = ["rlib", "cdylib"]
 name = "tofu-harness-db"
 path = "src/main.rs"
 
+[features]
+default = ["sql"]
+sql = ["dep:rusqlite"]
+
 [dependencies]
 base64 = "0.22.1"
 blake3 = "1.8.7"
@@ -33,6 +37,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "http1", "server"] }
 parking_lot = "0.12.5"
+rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks", "vtab"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

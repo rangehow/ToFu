@@ -202,9 +202,10 @@ pub unsafe extern "C" fn tofu_harness_exec_json(
             Err(err) => {
                 write_err_cstring(out_err_json, err.error_code(), &err.to_string());
                 match err {
-                    HarnessError::InvalidArgument(_) | HarnessError::Json(_) => {
-                        TOFU_HARNESS_ERR_INVALID_ARG
-                    }
+                    HarnessError::InvalidArgument(_)
+                    | HarnessError::Json(_)
+                    | HarnessError::SqlError(_)
+                    | HarnessError::SqlAuthorizerDenied(_) => TOFU_HARNESS_ERR_INVALID_ARG,
                     _ => TOFU_HARNESS_ERR_ENGINE,
                 }
             }
@@ -444,6 +445,15 @@ struct BackupFfiReq {
     backup_dir: String,
 }
 
+#[cfg(feature = "sql")]
+#[derive(Deserialize)]
+struct SqlQueryFfiReq {
+    scope: Scope,
+    sql: String,
+    #[serde(default)]
+    params: Vec<Value>,
+}
+
 fn dispatch_ffi_op(db: &HarnessDb, op: &str, req_json: &str) -> Result<Value> {
     match op {
         "create_session" => {
@@ -636,6 +646,17 @@ fn dispatch_ffi_op(db: &HarnessDb, op: &str, req_json: &str) -> Result<Value> {
             let r: BackupFfiReq = serde_json::from_str(req_json)?;
             Ok(serde_json::to_value(db.backup_incremental(&r.backup_dir)?)?)
         }
+        #[cfg(feature = "sql")]
+        "sql.query" => {
+            let r: SqlQueryFfiReq = serde_json::from_str(req_json)?;
+            Ok(serde_json::to_value(
+                db.query_sql(r.scope, &r.sql, &r.params)?,
+            )?)
+        }
+        #[cfg(not(feature = "sql"))]
+        "sql.query" => Err(HarnessError::InvalidArgument(
+            "SQL analytics feature is disabled in this build".into(),
+        )),
         unknown => Err(HarnessError::InvalidArgument(format!(
             "unknown FFI operation '{unknown}'"
         ))),

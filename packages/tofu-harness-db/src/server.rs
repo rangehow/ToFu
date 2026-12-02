@@ -534,6 +534,20 @@ async fn dispatch_request(
             json_response(StatusCode::CREATED, &info)
         }
 
+        // ---- Declarative Read-Only Analytical SQL ----
+        #[cfg(feature = "sql")]
+        (Method::POST, ["v1", "sql"]) => {
+            let sql_req: SqlQueryHttpReq = read_json_body(req).await?;
+            let db = Arc::clone(&state.db);
+            let result =
+                run_blocking(move || db.query_sql(scope, &sql_req.sql, &sql_req.params)).await?;
+            json_response(StatusCode::OK, &result)
+        }
+        #[cfg(not(feature = "sql"))]
+        (Method::POST, ["v1", "sql"]) => Err(HarnessError::InvalidArgument(
+            "SQL analytics feature is disabled in this build".into(),
+        )),
+
         // ---- Content-Addressed Artifacts ----
         (Method::POST, ["v1", "artifacts"]) => {
             let body = read_body_bytes(req).await?;
@@ -728,6 +742,14 @@ struct PutArtifactJsonReq {
     mime_type: String,
     #[serde(default)]
     metadata: Value,
+}
+
+#[cfg(feature = "sql")]
+#[derive(Deserialize)]
+struct SqlQueryHttpReq {
+    sql: String,
+    #[serde(default)]
+    params: Vec<Value>,
 }
 
 fn default_octet_stream() -> String {

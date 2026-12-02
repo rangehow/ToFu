@@ -68,6 +68,7 @@ void tofu_harness_close(TofuHarnessHandle *handle);
  *   Memory:      "upsert_memory", "delete_memory", "search_memory"
  *   Checkpoints: "put_checkpoint", "get_checkpoint", "list_checkpoints", "time_travel_fork"
  *   Artifacts:   "put_artifact", "get_artifact"
+ *   Analytics:   "sql.query"
  *   Maintenance: "checkpoint_storage", "collect_garbage", "backup_incremental"
  *
  * On TOFU_HARNESS_OK, `*out_resp_json` receives a NUL-terminated JSON string.

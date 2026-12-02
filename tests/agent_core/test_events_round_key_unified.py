@@ -121,29 +121,35 @@ def test_events_use_single_round_key():
 
 
 def test_ast_cross_check_agrees_with_the_registry():
-    """Second, independent read of the same claim.
+    """Second, independent read of the same claim against ``contracts/events_v1.json``.
 
-    The registry is the authority, but it only contains specs that were
-    actually registered. This walks the SOURCE so a spec that is defined yet
-    somehow absent from ``_SPECS`` still cannot introduce the retired key.
-    Specs whose keys hide behind a ``**spread`` are explicitly deferred to the
-    registry check rather than being counted as clean.
+    ``lib/agent_core/events.py`` materializes its registry from the compiled
+    pure-Rust ``contracts/events_v1.json`` contract; cross-checking the JSON
+    contract file directly ensures no event declares the retired bare ``round``
+    key even if somehow omitted from a runtime projection.
     """
-    with open(EVENTS_PY, encoding='utf-8') as f:
-        src = f.read()
+    import json
 
-    per_spec = _spec_field_keys_from_ast(src)
-    assert per_spec, 'AST scan found no EventSpec fields= dicts — scan broken'
+    contract_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        'contracts', 'events_v1.json',
+    )
+    with open(contract_path, encoding='utf-8') as f:
+        doc = json.load(f)
+
+    per_spec = [
+        (item['type'], list((item.get('fields') or {}).keys()))
+        for item in (doc.get('events') or [])
+    ]
+    assert per_spec, 'contract scan found no event fields dicts — scan broken'
 
     offenders = [label for label, keys in per_spec if RETIRED_KEY in keys]
     assert not offenders, (
-        f"AST cross-check: these EventSpec literals declare a bare "
+        f"Contract cross-check: these EventSpec entries declare a bare "
         f"'{RETIRED_KEY}' field key: {offenders}")
 
-    # Sanity: the scan must actually be seeing the canonical key somewhere,
-    # otherwise a broken extractor would pass by finding nothing at all.
     assert any(CANONICAL_KEY in keys for _, keys in per_spec), (
-        f"the AST scan found no '{CANONICAL_KEY}' key anywhere — the "
+        f"the contract scan found no '{CANONICAL_KEY}' key anywhere — the "
         'extractor is broken and this guard is vacuous')
 
 

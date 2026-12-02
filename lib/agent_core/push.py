@@ -431,19 +431,27 @@ class PushHub:
         every earlier value of the key, so a socket may skip an older one
         that it has not sent yet. The hub takes ownership of the payload.
         """
-        owner_user_id = _require_owner_user_id(user_id)
-        payload = {**payload, '_ownerUserId': owner_user_id}
-        producer_task_id = payload.get('taskId')
-        if producer_task_id is not None and producer_task_id != task_id:
-            payload['executionTaskId'] = producer_task_id
-        if 'taskId' in payload:
-            payload['taskId'] = task_id
-        if 'channel' in payload:
-            payload['channel'] = channel
-        frame = {**payload, 'channel': channel, 'taskId': task_id}
-        frame.pop('_latestValueKey', None)
-        if latest_value_key is not None:
-            frame['_latestValueKey'] = str(latest_value_key)
+        routing_subset = {
+            k: payload[k]
+            for k in ('taskId', 'channel', 'executionTaskId', '_ownerUserId', '_latestValueKey')
+            if k in payload
+        }
+        from lib.agent_core import _rust_bridge
+        prepared = _rust_bridge.call(
+            'push_prepare_publication',
+            {
+                'channel': channel,
+                'task_id': task_id,
+                'payload': routing_subset,
+                'user_id': user_id,
+                'latest_value_key': latest_value_key,
+            },
+            sanitize=True,
+        )
+        payload = {**payload, **prepared['listener_payload']}
+        frame = {**payload, **prepared['frame']}
+        if '_latestValueKey' not in prepared['frame']:
+            frame.pop('_latestValueKey', None)
         with self._lock:
             listeners = list(self._listeners)
         for fn in listeners:
@@ -771,18 +779,9 @@ hub = PushHub()
 
 
 def _require_owner_user_id(user_id: int | str) -> str:
-    """Return one explicit owner identifier or reject the publication.
-
-    Owner identity is routing authority, not optional metadata. Keeping this
-    validator at both the publisher and socket boundaries prevents a future
-    caller from reviving fleet-wide delivery by omission.
-    """
-    if isinstance(user_id, bool) or user_id is None:
-        raise ValueError('push user_id is required')
-    value = str(user_id).strip()
-    if not value or (isinstance(user_id, int) and user_id < 1):
-        raise ValueError('push user_id must identify a positive owner')
-    return value
+    """Return one explicit owner identifier or reject the publication via Rust."""
+    from lib.agent_core import _rust_bridge
+    return str(_rust_bridge.call('push_require_owner_user_id', {'user_id': user_id}))
 
 
 def push_event(

@@ -1,29 +1,16 @@
-"""One resource-owning lifecycle for server-side execution.
-
-``TaskRuntime.status`` remains the durable/user-visible task state.  This
-module owns the orthogonal operational facts that used to be open-coded by
-HTTP routes: route handles, billing reservations, admission leases, upstream
-dispatch, monotonic execution phases, and exactly-once cleanup.
-
-Entry points create or obtain one :class:`ExecutionSession`, register every
-acquired resource immediately, and call :meth:`settle` before publishing a
-terminal success.  Recoverable resources (for example a durable billing hold
-or TTL-backed admission lease) may settle as ``deferred``; all other cleanup
-failures violate the terminal invariant and turn a requested success into an
-execution failure.
-"""
+"""One resource-owning lifecycle for server-side execution (Rust-backed FSM)."""
 
 from __future__ import annotations
 
-import threading
-import time
-import weakref
 from dataclasses import dataclass
 from enum import Enum
+import threading
+import time
 from typing import Any, Callable
+import weakref
 
+from lib.agent_core import _rust_bridge
 from lib.log import get_logger
-
 
 logger = get_logger(__name__)
 
@@ -96,33 +83,36 @@ class ExecutionTerminalReceipt:
     duration_seconds: float
 
 
-@dataclass
-class _OwnedResource:
-    name: str
-    release: Callable[[ExecutionSettlementContext], Any] | None
-    release_order: int
-    recoverable: bool
-    disposition: ResourceDisposition | None = None
-
-
-_active_sessions: weakref.WeakValueDictionary[str, "ExecutionSession"] = (
-    weakref.WeakValueDictionary()
-)
+_active_sessions: weakref.WeakValueDictionary[str, 'ExecutionSession'] = weakref.WeakValueDictionary()
 _active_sessions_lock = threading.Lock()
 
 
-def _record_metric(name: str, *args, **kwargs) -> None:
-    """Keep observability best-effort and acyclic for the execution hot path."""
+def _record_metric(name: str, *args: Any, **kwargs: Any) -> None:
     try:
         from lib import observability
-        callback = getattr(observability, name)
-        callback(*args, **kwargs)
+        getattr(observability, name)(*args, **kwargs)
     except Exception as exc:  # pragma: no cover - metrics never own execution
         logger.debug("execution metric %s skipped: %s", name, exc)
 
 
+def _receipt_from_rust(raw: dict[str, Any]) -> ExecutionTerminalReceipt:
+    return ExecutionTerminalReceipt(
+        execution_id=str(raw["execution_id"]),
+        kind=str(raw["kind"]),
+        requested_outcome=ExecutionPhase(raw["requested_outcome"]),
+        outcome=ExecutionPhase(raw["outcome"]),
+        cause=str(raw["cause"]),
+        invariants_satisfied=bool(raw["invariants_satisfied"]),
+        resource_dispositions=tuple(
+            (str(name), ResourceDisposition(disp))
+            for name, disp in raw["resource_dispositions"]
+        ),
+        duration_seconds=float(raw["duration_seconds"]),
+    )
+
+
 class ExecutionSession:
-    """Thread-safe, monotonic owner of one execution's live resources."""
+    """Thread-safe, monotonic owner of one execution's live resources (Rust-backed)."""
 
     def __init__(
         self,
@@ -133,54 +123,63 @@ class ExecutionSession:
         request_id: str = "",
         deadline_seconds: float | None = None,
     ) -> None:
-        if not str(execution_id or "").strip():
-            raise ValueError("ExecutionSession requires execution_id")
-        if isinstance(owner_user_id, bool) or int(owner_user_id) < 1:
+        if isinstance(owner_user_id, bool):
             raise ValueError("ExecutionSession requires a positive owner_user_id")
-        if deadline_seconds is not None and float(deadline_seconds) <= 0:
-            raise ValueError("deadline_seconds must be positive")
-
-        self.execution_id = str(execution_id)
-        self.kind = str(kind or "execution")[:64]
-        self.owner_user_id = int(owner_user_id)
-        self.request_id = str(request_id or "")[:128]
-        self.created_monotonic = time.monotonic()
-        self.deadline_monotonic = (
-            self.created_monotonic + float(deadline_seconds)
-            if deadline_seconds is not None else None
+        now = time.monotonic()
+        created = _rust_bridge.call(
+            "session_new",
+            {
+                "execution_id": str(execution_id or ""),
+                "kind": str(kind or "execution"),
+                "owner_user_id": int(owner_user_id),
+                "request_id": str(request_id or ""),
+                "deadline_seconds": float(deadline_seconds) if deadline_seconds is not None else None,
+                "now_monotonic": now,
+            },
         )
-        self._phase = ExecutionPhase.CREATED
-        self._phase_changed_monotonic = self.created_monotonic
-        self._heartbeat_monotonic = self.created_monotonic
-        self._dispatch_started = False
-        self._cancel_requested = False
-        self._cancel_reason = ""
-        self._resources: dict[str, _OwnedResource] = {}
+        self._handle: int = int(created["handle"])
+        self.execution_id = str(execution_id)
+        self.kind = str(created["kind"])
+        self.owner_user_id = int(owner_user_id)
+        self.request_id = str(created["request_id"])
+        self.created_monotonic = now
+        self.deadline_monotonic: float | None = created["deadline_monotonic"]
+        self._resources: dict[str, Callable[[ExecutionSettlementContext], Any] | None] = {}
         self._terminal_receipt: ExecutionTerminalReceipt | None = None
         self._lock = threading.RLock()
 
         with _active_sessions_lock:
             if _active_sessions.get(self.execution_id) is not None:
-                raise ValueError(
-                    f"active execution id already exists: {self.execution_id}"
-                )
+                _rust_bridge.queue_drop("session_drop", {"handle": self._handle})
+                self._handle = 0
+                raise ValueError(f"active execution id already exists: {self.execution_id}")
             _active_sessions[self.execution_id] = self
-        _record_metric("record_execution_started", self.kind, self._phase.value)
+        _record_metric("record_execution_started", self.kind, ExecutionPhase.CREATED.value)
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        bridge = globals().get("_rust_bridge")
+        if handle and bridge is not None:
+            self._handle = 0
+            bridge.queue_drop("session_drop", {"handle": handle})
+
+    def _state(self) -> dict[str, Any]:
+        return _rust_bridge.call("session_state", {"handle": self._handle})
 
     @property
     def phase(self) -> ExecutionPhase:
         with self._lock:
-            return self._phase
+            return ExecutionPhase(self._state()["phase"])
 
     @property
     def dispatch_started(self) -> bool:
         with self._lock:
-            return self._dispatch_started
+            return bool(self._state()["dispatch_started"])
 
     @property
     def cancel_requested(self) -> bool:
         with self._lock:
-            return self._cancel_requested
+            return bool(self._state()["cancel_requested"])
 
     @property
     def is_terminal(self) -> bool:
@@ -189,28 +188,14 @@ class ExecutionSession:
 
     def _advance(self, target: ExecutionPhase) -> bool:
         with self._lock:
-            current = self._phase
-            if current in TERMINAL_EXECUTION_PHASES:
-                return False
-            if target in TERMINAL_EXECUTION_PHASES:
-                raise ValueError("terminal transitions must use settle()")
-            if _PRE_TERMINAL_ORDER[target] < _PRE_TERMINAL_ORDER[current]:
-                raise ValueError(
-                    f"execution phase cannot regress {current.value} -> {target.value}"
-                )
-            if target == current:
-                self._heartbeat_monotonic = time.monotonic()
-                return False
-            self._phase = target
-            self._phase_changed_monotonic = time.monotonic()
-            self._heartbeat_monotonic = self._phase_changed_monotonic
-        _record_metric(
-            "record_execution_phase_transition",
-            self.kind,
-            current.value,
-            target.value,
-        )
-        return True
+            res = _rust_bridge.call(
+                "session_advance",
+                {"handle": self._handle, "target": target.value, "now_monotonic": time.monotonic()},
+            )
+        if res["changed"]:
+            _record_metric("record_execution_phase_transition", self.kind, res["from"], res["to"])
+            return True
+        return False
 
     def mark_routed(self) -> bool:
         return self._advance(ExecutionPhase.ROUTED)
@@ -223,45 +208,32 @@ class ExecutionSession:
 
     def mark_dispatch_started(self) -> bool:
         with self._lock:
-            current = self._phase
-            if current in TERMINAL_EXECUTION_PHASES:
-                return False
-            if (_PRE_TERMINAL_ORDER[ExecutionPhase.DISPATCHING]
-                    < _PRE_TERMINAL_ORDER[current]):
-                raise ValueError(
-                    "execution phase cannot regress "
-                    f"{current.value} -> {ExecutionPhase.DISPATCHING.value}"
-                )
-            changed = current != ExecutionPhase.DISPATCHING
-            now = time.monotonic()
-            if changed:
-                self._phase = ExecutionPhase.DISPATCHING
-                self._phase_changed_monotonic = now
-            self._heartbeat_monotonic = now
-            self._dispatch_started = True
-        if changed:
+            res = _rust_bridge.call(
+                "session_mark_dispatch_started",
+                {"handle": self._handle, "now_monotonic": time.monotonic()},
+            )
+        if res["changed"]:
             _record_metric(
                 "record_execution_phase_transition",
                 self.kind,
-                current.value,
+                res["from"],
                 ExecutionPhase.DISPATCHING.value,
             )
-        return changed
+            return True
+        return False
 
     def heartbeat(self) -> None:
         with self._lock:
-            if self._terminal_receipt is None:
-                self._heartbeat_monotonic = time.monotonic()
+            _rust_bridge.call("session_heartbeat", {"handle": self._handle, "now_monotonic": time.monotonic()})
 
     def request_cancel(self, reason: str) -> bool:
         with self._lock:
-            if self._terminal_receipt is not None:
-                return False
-            first = not self._cancel_requested
-            self._cancel_requested = True
-            if first:
-                self._cancel_reason = str(reason or "cancelled")[:96]
-            return first
+            return bool(
+                _rust_bridge.call(
+                    "session_request_cancel",
+                    {"handle": self._handle, "reason": str(reason or "cancelled")},
+                )
+            )
 
     def hold_resource(
         self,
@@ -273,24 +245,20 @@ class ExecutionSession:
     ) -> None:
         resource_name = str(name or "").strip()
         if resource_name not in _ALLOWED_RESOURCE_NAMES:
-            raise ValueError(
-                f"unsupported execution resource name: {resource_name or '<empty>'}"
-            )
+            raise ValueError(f"unsupported execution resource name: {resource_name or '<empty>'}")
         if not callable(release):
             raise TypeError("execution resource release must be callable")
         with self._lock:
-            if self._terminal_receipt is not None or self._phase == ExecutionPhase.SETTLING:
-                raise RuntimeError("cannot acquire a resource while execution is settling")
-            if resource_name in self._resources:
-                raise ValueError(f"execution resource already held: {resource_name}")
-            if len(self._resources) >= _MAX_RESOURCES_PER_EXECUTION:
-                raise RuntimeError("execution resource budget exceeded")
-            self._resources[resource_name] = _OwnedResource(
-                name=resource_name,
-                release=release,
-                release_order=int(release_order),
-                recoverable=bool(recoverable),
+            _rust_bridge.call(
+                "session_hold_resource",
+                {
+                    "handle": self._handle,
+                    "name": resource_name,
+                    "release_order": int(release_order),
+                    "recoverable": bool(recoverable),
+                },
             )
+            self._resources[resource_name] = release
 
     def settle(
         self,
@@ -299,124 +267,100 @@ class ExecutionSession:
         cause: str = "",
         on_completed: Callable[[], None] | None = None,
     ) -> ExecutionTerminalReceipt:
-        """Release resources, run an eligible completion, then freeze the receipt.
-
-        ``on_completed`` runs once only for a clean requested success. Its
-        failure freezes FAILED before the original exception propagates; a
-        sealed session never repeats the callback on settlement retries.
-        """
         if outcome not in TERMINAL_EXECUTION_PHASES:
             raise ValueError("execution outcome must be terminal")
         with self._lock:
             if self._terminal_receipt is not None:
                 return self._terminal_receipt
-            if self._phase == ExecutionPhase.SETTLING:
-                raise RuntimeError("execution settlement is already in progress")
-            previous_phase = self._phase
-            self._phase = ExecutionPhase.SETTLING
-            self._phase_changed_monotonic = time.monotonic()
+            plan = _rust_bridge.call(
+                "session_begin_settle",
+                {
+                    "handle": self._handle,
+                    "outcome": outcome.value,
+                    "cause": str(cause or ""),
+                    "now_monotonic": time.monotonic(),
+                },
+            )
+            if plan["already_settled"]:
+                self._terminal_receipt = _receipt_from_rust(plan["receipt"])
+                return self._terminal_receipt
             context = ExecutionSettlementContext(
                 execution_id=self.execution_id,
                 kind=self.kind,
                 owner_user_id=self.owner_user_id,
                 outcome=outcome,
-                cause=str(cause or "")[:128],
-                dispatch_started=self._dispatch_started,
+                cause=str(plan["cause"]),
+                dispatch_started=bool(plan["dispatch_started"]),
             )
-            resources = sorted(
-                self._resources.values(),
-                key=lambda item: (-item.release_order, item.name),
-            )
-
             _record_metric(
                 "record_execution_phase_transition",
                 self.kind,
-                previous_phase.value,
+                plan["previous_phase"],
                 ExecutionPhase.SETTLING.value,
             )
-
-            interruption = None
-            for resource in resources:
-                if resource.disposition is not None:
-                    continue
+            interruption: BaseException | None = None
+            dispositions: list[list[str]] = []
+            for item in plan["resources"]:
+                res_name = str(item["name"])
+                recoverable = bool(item["recoverable"])
+                release_fn = self._resources.get(res_name)
                 try:
-                    if resource.release is None:
-                        raise RuntimeError('execution resource release is unavailable')
-                    raw_disposition = resource.release(context)
-                    if raw_disposition in (ResourceDisposition.DEFERRED, "deferred"):
-                        resource.disposition = ResourceDisposition.DEFERRED
-                    else:
-                        resource.disposition = ResourceDisposition.RELEASED
+                    if release_fn is None:
+                        raise RuntimeError("execution resource release is unavailable")
+                    raw_disposition = release_fn(context)
+                    disp = (
+                        ResourceDisposition.DEFERRED
+                        if raw_disposition in (ResourceDisposition.DEFERRED, "deferred")
+                        else ResourceDisposition.RELEASED
+                    )
                 except BaseException as exc:
-                    # Cancellation cannot skip later releases or cause this
-                    # potentially non-idempotent release to run a second time.
                     if not isinstance(exc, Exception) and interruption is None:
                         interruption = exc
-                    resource.disposition = (
-                        ResourceDisposition.DEFERRED
-                        if resource.recoverable else ResourceDisposition.FAILED
-                    )
+                    disp = ResourceDisposition.DEFERRED if recoverable else ResourceDisposition.FAILED
                     logger.error(
                         "[ExecutionSession] resource cleanup failed "
                         "execution=%s kind=%s resource=%s recoverable=%s type=%s",
-                        self.execution_id, self.kind, resource.name,
-                        resource.recoverable, type(exc).__name__,
+                        self.execution_id,
+                        self.kind,
+                        res_name,
+                        recoverable,
+                        type(exc).__name__,
                     )
                 finally:
-                    # A propagated exception retains this frame and resource
-                    # list; detach every consumed callback even in that case.
-                    resource.release = None
-                _record_metric(
-                    "record_execution_resource_release",
-                    self.kind,
-                    resource.name,
-                    resource.disposition.value,
-                )
+                    release_fn = None
+                    self._resources[res_name] = None
+                dispositions.append([res_name, disp.value])
+                _record_metric("record_execution_resource_release", self.kind, res_name, disp.value)
 
-            dispositions = tuple(
-                (resource.name, resource.disposition or ResourceDisposition.FAILED)
-                for resource in resources
-            )
-            invariants_satisfied = interruption is None and all(
-                disposition != ResourceDisposition.FAILED
-                for _, disposition in dispositions
-            )
-            final_outcome = outcome
-            final_cause = context.cause
-            if not invariants_satisfied:
-                final_outcome = ExecutionPhase.FAILED
-                final_cause = final_cause or "terminal_resource_invariant_failed"
-            completion_error = None
+            invariants_ok = interruption is None and all(d != "failed" for _, d in dispositions)
+            completion_error: BaseException | None = None
             try:
-                if final_outcome is ExecutionPhase.COMPLETED and on_completed is not None:
+                if invariants_ok and outcome is ExecutionPhase.COMPLETED and on_completed is not None:
                     on_completed()
             except BaseException as exc:
-                # Deferred: the FAILED receipt freezes before this re-raises.
                 logger.debug(
                     "[ExecutionSession] completion failed execution=%s kind=%s type=%s",
-                    self.execution_id, self.kind, type(exc).__name__,
+                    self.execution_id,
+                    self.kind,
+                    type(exc).__name__,
                 )
                 completion_error = exc
-                final_outcome = ExecutionPhase.FAILED
-                final_cause = final_cause or "completion_failed"
             finally:
                 on_completed = None
-            now = time.monotonic()
-            self._phase = final_outcome
-            self._phase_changed_monotonic = now
-            self._heartbeat_monotonic = now
-            self._terminal_receipt = ExecutionTerminalReceipt(
-                execution_id=self.execution_id,
-                kind=self.kind,
-                requested_outcome=outcome,
-                outcome=final_outcome,
-                cause=final_cause,
-                invariants_satisfied=invariants_satisfied,
-                resource_dispositions=dispositions,
-                duration_seconds=max(0.0, now - self.created_monotonic),
+
+            raw_receipt = _rust_bridge.call(
+                "session_finalize_settle",
+                {
+                    "handle": self._handle,
+                    "requested_outcome": outcome.value,
+                    "cause": context.cause,
+                    "dispositions": dispositions,
+                    "interrupted": interruption is not None,
+                    "completion_failed": completion_error is not None,
+                    "now_monotonic": time.monotonic(),
+                },
             )
-            # The immutable receipt retains dispositions. Release closures can
-            # capture whole task/provider environments and serve no retry role.
+            self._terminal_receipt = _receipt_from_rust(raw_receipt)
             self._resources.clear()
 
         with _active_sessions_lock:
@@ -425,8 +369,8 @@ class ExecutionSession:
         _record_metric(
             "record_execution_terminal",
             self.kind,
-            final_outcome.value,
-            invariants_satisfied,
+            self._terminal_receipt.outcome.value,
+            self._terminal_receipt.invariants_satisfied,
             self._terminal_receipt.duration_seconds,
         )
         if interruption is not None:
@@ -436,26 +380,13 @@ class ExecutionSession:
         return self._terminal_receipt
 
     def snapshot(self) -> dict[str, Any]:
-        """Return content-free reconciliation state; never expose owner/request ids."""
         with self._lock:
-            now = time.monotonic()
-            return {
-                "kind": self.kind,
-                "phase": self._phase.value,
-                "age_seconds": max(0.0, now - self.created_monotonic),
-                "phase_age_seconds": max(0.0, now - self._phase_changed_monotonic),
-                "heartbeat_age_seconds": max(0.0, now - self._heartbeat_monotonic),
-                "deadline_remaining_seconds": (
-                    None if self.deadline_monotonic is None
-                    else self.deadline_monotonic - now
-                ),
-                "dispatch_started": self._dispatch_started,
-                "cancel_requested": self._cancel_requested,
-                "held_resources": tuple(sorted(
-                    name for name, resource in self._resources.items()
-                    if resource.disposition is None
-                )),
-            }
+            snap = _rust_bridge.call(
+                "session_snapshot",
+                {"handle": self._handle, "now_monotonic": time.monotonic()},
+            )
+            snap["held_resources"] = tuple(snap["held_resources"])
+            return snap
 
 
 def execution_session_for_task(task: dict) -> ExecutionSession:
@@ -465,18 +396,47 @@ def execution_session_for_task(task: dict) -> ExecutionSession:
     return session
 
 
-def bind_model_route(
+def _bind_acquired_resource(
     session: ExecutionSession,
-    release: Callable[[], Any],
+    *,
+    name: str,
+    release: Callable[[ExecutionSettlementContext], Any],
+    rollback: Callable[[], Any],
+    release_order: int,
+    recoverable: bool = False,
+    mark_phase: Callable[[], Any] | None = None,
 ) -> None:
-    """Bind an already-minted request route to canonical terminal cleanup."""
-    def _release(_context: ExecutionSettlementContext) -> None:
-        release()
+    held = False
+    try:
+        session.hold_resource(name, release, release_order=release_order, recoverable=recoverable)
+        held = True
+        if mark_phase is not None:
+            mark_phase()
+    except BaseException:
+        if held:
+            session.settle(ExecutionPhase.FAILED, cause=f"{name}_bind_failed")
+        else:
+            try:
+                rollback()
+            except Exception as exc:
+                logger.error(
+                    "[ExecutionSession] unbound resource rollback failed "
+                    "execution=%s kind=%s resource=%s type=%s",
+                    session.execution_id,
+                    session.kind,
+                    name,
+                    type(exc).__name__,
+                )
+            finally:
+                session.settle(ExecutionPhase.FAILED, cause=f"{name}_bind_failed")
+        raise
 
+
+def bind_model_route(session: ExecutionSession, release: Callable[[], Any]) -> None:
     _bind_acquired_resource(
         session,
         name="model_route",
-        release=_release,
+        release=lambda _ctx: release(),
         rollback=release,
         release_order=200,
         mark_phase=session.mark_routed,
@@ -490,10 +450,8 @@ def bind_billing_reservation(
     settle: Callable[[], Any],
     release: Callable[[], Any],
 ) -> None:
-    """Bind billing whether it settles actual usage or releases pre-dispatch."""
     def _release(context: ExecutionSettlementContext) -> None:
-        result = settle() if context.dispatch_started else release()
-        if result is False:
+        if (settle() if context.dispatch_started else release()) is False:
             raise RuntimeError("billing operation did not acknowledge settlement")
 
     _bind_acquired_resource(
@@ -503,20 +461,13 @@ def bind_billing_reservation(
         rollback=release,
         release_order=300,
         recoverable=True,
-        mark_phase=(
-            session.mark_reserved if int(reservation_micro or 0) > 0 else None
-        ),
+        mark_phase=(session.mark_reserved if int(reservation_micro or 0) > 0 else None),
     )
 
 
-def bind_admission_lease(
-    session: ExecutionSession,
-    release: Callable[[], Any],
-) -> None:
-    """Bind an explicit TTL-backed admission lease to one execution."""
+def bind_admission_lease(session: ExecutionSession, release: Callable[[], Any]) -> None:
     def _release(_context: ExecutionSettlementContext) -> None:
-        result = release()
-        if result is False:
+        if release() is False:
             raise RuntimeError("admission lease release was not acknowledged")
 
     _bind_acquired_resource(
@@ -530,117 +481,49 @@ def bind_admission_lease(
     )
 
 
-def bind_tool_environment(
-    session: ExecutionSession,
-    release: Callable[[], Any],
-) -> None:
-    """Bind a request-scoped tool environment without an open-coded gap."""
-    def _release(_context: ExecutionSettlementContext) -> None:
-        release()
-
+def bind_tool_environment(session: ExecutionSession, release: Callable[[], Any]) -> None:
     _bind_acquired_resource(
         session,
         name="tool_environment",
-        release=_release,
+        release=lambda _ctx: release(),
         rollback=release,
         release_order=250,
     )
 
 
 def bind_repository_scanner(session: ExecutionSession, release: Callable[[], Any]) -> None:
-    """Own a repository task scope separately from custom tool environments."""
-    def _release(_context: ExecutionSettlementContext) -> None:
-        release()
-    _bind_acquired_resource(session, name="repository_scanner", release=_release,
-                            rollback=release, release_order=250)
+    _bind_acquired_resource(
+        session,
+        name="repository_scanner",
+        release=lambda _ctx: release(),
+        rollback=release,
+        release_order=250,
+    )
 
 
-def _bind_acquired_resource(
-    session: ExecutionSession,
-    *,
-    name: str,
-    release: Callable[[ExecutionSettlementContext], Any],
-    rollback: Callable[[], Any],
-    release_order: int,
-    recoverable: bool = False,
-    mark_phase: Callable[[], Any] | None = None,
-) -> None:
-    """Close the acquire-to-registration gap for every execution resource."""
-    held = False
-    try:
-        session.hold_resource(
-            name,
-            release,
-            release_order=release_order,
-            recoverable=recoverable,
-        )
-        held = True
-        if mark_phase is not None:
-            mark_phase()
-    except BaseException:
-        if held:
-            session.settle(
-                ExecutionPhase.FAILED, cause=f"{name}_bind_failed")
-        else:
-            try:
-                rollback()
-            except Exception as exc:
-                logger.error(
-                    "[ExecutionSession] unbound resource rollback failed "
-                    "execution=%s kind=%s resource=%s type=%s",
-                    session.execution_id, session.kind, name,
-                    type(exc).__name__,
-                )
-            finally:
-                # An unbound rollback can itself be cancelled. Previously
-                # acquired resources still belong to this failed acquisition.
-                session.settle(
-                    ExecutionPhase.FAILED, cause=f"{name}_bind_failed")
-        raise
-
-
-def acquire_and_bind_admission(
-    session: ExecutionSession,
-    controller: Any,
-) -> str:
-    """Acquire one exact ownership lease or settle every earlier resource.
-
-    Execution ownership never refuses accepted work. Store/controller failures
-    settle earlier resources, then propagate for the HTTP error boundary.
-    """
+def acquire_and_bind_admission(session: ExecutionSession, controller: Any) -> str:
     try:
         lease_id = controller.acquire()
     except BaseException:
-        session.settle(
-            ExecutionPhase.FAILED, cause="admission_acquire_failed")
+        session.settle(ExecutionPhase.FAILED, cause="admission_acquire_failed")
         raise
-    bind_admission_lease(
-        session,
-        lambda: controller.release(lease_id),
-    )
+    bind_admission_lease(session, lambda: controller.release(lease_id))
     return str(lease_id)
 
 
 def execution_outcome_for_task(task: dict, event: dict | None = None) -> ExecutionPhase:
-    status = str(task.get("status") or "")
-    finish_reason = str(task.get("finishReason") or "")
-    if status == "error" or (event or {}).get("error"):
-        return ExecutionPhase.FAILED
-    if status in {"aborted", "interrupted"} or finish_reason in {
-        "aborted", "cancelled", "interrupted",
-    }:
-        return ExecutionPhase.CANCELLED
-    if finish_reason in {"timeout", "timed_out"}:
-        return ExecutionPhase.TIMED_OUT
-    return ExecutionPhase.COMPLETED
+    out = _rust_bridge.call(
+        "session_outcome_for_task",
+        {
+            "status": str(task.get("status") or ""),
+            "finish_reason": str(task.get("finishReason") or ""),
+            "has_event_error": bool((event or {}).get("error")),
+        },
+    )
+    return ExecutionPhase(out)
 
 
-def settle_task_execution(
-    task: dict,
-    *,
-    event: dict | None = None,
-    cause: str = "",
-) -> ExecutionTerminalReceipt:
+def settle_task_execution(task: dict, *, event: dict | None = None, cause: str = "") -> ExecutionTerminalReceipt:
     session = execution_session_for_task(task)
     return session.settle(
         execution_outcome_for_task(task, event),
@@ -656,12 +539,6 @@ def active_execution_snapshots(*, limit: int = 256) -> list[dict[str, Any]]:
 
 
 def reconcile_overdue_execution_sessions() -> int:
-    """Request cancellation for deadline-expired work; owners still unwind it.
-
-    The reconciler never releases resources underneath a live provider/tool
-    call.  It raises the shared cancellation flag; the bounded dispatch owner
-    observes that flag and performs the ordinary exactly-once settlement path.
-    """
     now = time.monotonic()
     with _active_sessions_lock:
         sessions = list(_active_sessions.values())

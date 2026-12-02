@@ -1,70 +1,70 @@
-"""Pure result/operation fingerprints shared by Python and native adapters.
+"""Pure result/operation fingerprints shared by Python and native adapters (Rust-backed)."""
 
-Entry points accept already owned call/result facts. No world state, progress
-ledger, authorization, execution, persistence or verification is inferred here.
-"""
 from __future__ import annotations
 
 import hashlib
 import json
 from typing import Any, Iterable, Mapping
 
+from lib.agent_core import _rust_bridge
 from lib.tool_results.tool_round_status import FAILED_TOOL_ROUND_STATUSES
 
-# Round failure verdicts plus the 'failed'/'cancelled' spellings that captured
-# execution statuses use.
 _FAILED_EXECUTION_STATUSES = FAILED_TOOL_ROUND_STATUSES | {'failed', 'cancelled'}
 
 
-def _normalized_call(call: dict) -> dict:
-    function = call.get('function')
-    function = function if isinstance(function, dict) else call
-    arguments = function.get('arguments', call.get('arguments', {}))
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except (TypeError, ValueError):
-            pass
-    return {'name': str(function.get('name') or call.get('name') or ''),
-            'arguments': arguments}
+def _json_default_str(value: Any) -> Any:
+    """Coerce non-JSON leaves with Python's `default=str` before sending to Rust."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_default_str(item) for item in value]
+    if isinstance(value, dict):
+        if any(not isinstance(k, (str, int, float, bool)) and k is not None for k in value):
+            raise TypeError('non-primitive dict key')
+        return {str(k): _json_default_str(v) for k, v in value.items()}
+    return str(value)
 
 
 def tool_calls_signature(tool_calls: Iterable[Any]) -> str:
     """Ordered operation identity; provider correlation IDs carry no progress."""
-    normalized = [_normalized_call(call) for call in tool_calls or ()
-                  if isinstance(call, dict)]
-    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
-                         separators=(',', ':'), default=str)
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    calls = [_json_default_str(c) for c in (tool_calls or ()) if isinstance(c, dict)]
+    return str(_rust_bridge.call('progress_tool_calls_signature', {'tool_calls': calls}))
 
 
-def visible_result_evidence(result) -> str:
+def visible_result_evidence(result: Any) -> str:
     try:
-        payload = json.dumps(result, ensure_ascii=False, sort_keys=True,
-                             separators=(',', ':'), default=str)
+        coerced = _json_default_str(result)
+        return str(_rust_bridge.call('progress_visible_result_evidence', {'result': coerced}, strict=True))
     except (TypeError, ValueError):
-        payload = repr(result)
-    return hashlib.sha256(payload.encode('utf-8', 'replace')).hexdigest()
+        return hashlib.sha256(repr(result).encode('utf-8', 'replace')).hexdigest()
 
 
-def tool_result_evidence(call: dict, result) -> str:
+def tool_result_evidence(call: dict, result: Any) -> str:
     """Bind visible content to its operation, independent of callback order."""
-    return visible_result_evidence([_normalized_call(call), result])
+    try:
+        return str(
+            _rust_bridge.call(
+                'progress_tool_result_evidence',
+                {'call': _json_default_str(call), 'result': _json_default_str(result)},
+                strict=True,
+            )
+        )
+    except (TypeError, ValueError):
+        return visible_result_evidence([call, result])
 
 
 def counted_result_evidence(counts: Mapping[str, int]) -> tuple[str, ...]:
     """Keep repeated outcomes distinct in a ledger that accepts a set of IDs."""
-    return tuple(f'{count}:{digest}' for digest, count in sorted(counts.items()))
+    return tuple(_rust_bridge.call('progress_counted_result_evidence', {'counts': dict(counts)}))
 
 
 def nonretryable_failure_signature(
-        call: dict, result, *, execution_status: str | None = None) -> str | None:
-    """Fingerprint a classified failure only after honoring owned outcome facts.
-
-    Adapters supply the current pipeline occurrence's status (``unknown`` when
-    absent). Direct canonical carriers also preserve their producer's verdict.
-    Detached typed projections remain usable by callers without outcome metadata.
-    """
+    call: dict,
+    result: Any,
+    *,
+    execution_status: str | None = None,
+) -> str | None:
+    """Fingerprint a classified failure via pure-Rust after honoring owned outcome facts."""
     from lib.tools.result_value import CapturedToolResult
     if execution_status is None:
         canonical = result if isinstance(result, CapturedToolResult) else getattr(result, 'canonical', None)
@@ -77,51 +77,43 @@ def nonretryable_failure_signature(
     if not code:
         return None
     function = call.get('function') or {}
+    fn_name = function.get('name')
     arguments = function.get('arguments') or '{}'
     try:
         arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
     except ValueError:
         pass
-    failure_codes = None
     from lib.tools.result_surfaces_generated import CONTRACT
-    batch_field = CONTRACT['batchFailureArguments'].get(function.get('name'))
+    batch_field = CONTRACT['batchFailureArguments'].get(fn_name)
+    payload: Any = None
     if code == 'tool_batch_failed' and batch_field:
-        if function.get('name') == 'execute':
+        if fn_name == 'execute':
             from lib.tools.gateway import normalize_unified_execute_payload
             try:
                 arguments = normalize_unified_execute_payload(arguments)
             except ValueError:
                 return None
-        if not isinstance(arguments, dict) or not isinstance(arguments.get(batch_field), list):
-            return None
         try:
-            payload = (result.to_dict() if isinstance(result, ToolResultEnvelopeV2)
-                       else json.loads(result) if isinstance(result, str) else result)
+            payload = (
+                result.to_dict()
+                if isinstance(result, ToolResultEnvelopeV2)
+                else json.loads(result)
+                if isinstance(result, str)
+                else result
+            )
         except (TypeError, ValueError):
             from lib.tools.result_projection_text import load_text_field
-            from lib.tools.result_surfaces_generated import CONTRACT
             if not isinstance(result, str):
                 return None
             payload = load_text_field(result, CONTRACT['errorProjectionText']['bodyField'])
-        items = payload.get('items') if isinstance(payload, dict) else None
-        if (not isinstance(items, list) or not items or not isinstance(items[0], dict)
-                or set(items[0]) != {'failureCodes'}):
-            return None
-        failure_codes = items[0]['failureCodes']
-        if (not isinstance(failure_codes, list) or not failure_codes
-                or len(failure_codes) != len(arguments[batch_field])
-                or not all(isinstance(value, str) and value.strip() == value
-                           and 0 < len(value) <= 96 for value in failure_codes)):
-            return None
-        # Only this declared receipt-correlation field is transport metadata.
-        # Keep child order and every business argument, including call_id
-        # inside arguments. Never mutate the provider's original call.
-        if function.get('name') in {'execute', 'execute_tools'}:
-            arguments = {**arguments, 'calls': [
-                {key: value for key, value in child.items() if key != 'call_id'}
-                if isinstance(child, dict) else child for child in arguments['calls']]}
-    identity = [function.get('name'), arguments]
-    if failure_codes is not None:
-        identity.append(failure_codes)
-    operation = json.dumps(identity, sort_keys=True, default=str)
-    return f'{code}:{hashlib.sha256(operation.encode()).hexdigest()[:16]}'
+    sig = _rust_bridge.call(
+        'progress_nonretryable_failure_signature',
+        {
+            'code': code,
+            'fn_name': fn_name,
+            'arguments': _json_default_str(arguments),
+            'batch_field': batch_field,
+            'payload': _json_default_str(payload) if payload is not None else None,
+        },
+    )
+    return str(sig) if sig is not None else None

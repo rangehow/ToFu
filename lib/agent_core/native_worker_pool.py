@@ -18,10 +18,21 @@ from lib.agent_core.native_process import (
 )
 
 
-def _wire(kind,owner,sequence,body=None):
-    value={'version':NATIVE_WORKER_CONTRACT,'type':kind,'owner_user_id':owner,'sequence':sequence}
-    if body is not None:value['configuration' if kind=='worker_run' else 'frame']=body
-    return json.dumps(value,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()+b'\n'
+def _wire(kind, owner, sequence, body=None):
+    from lib.agent_core import _rust_bridge
+    return str(
+        _rust_bridge.call(
+            'worker_build_wire_frame',
+            {
+                'worker_contract': NATIVE_WORKER_CONTRACT,
+                'kind': kind,
+                'owner': owner,
+                'sequence': sequence,
+                'body': body,
+            },
+            strict=True,
+        )
+    ).encode('utf-8')
 
 
 class _Input:
@@ -96,16 +107,24 @@ class Invocation:
 class _Worker:
     def __init__(self,pool,key,process,descriptor,owner,budget):
         self.pool=pool;self.key=key;self.process: Any = process;self.descriptor=descriptor
-        self.owner=owner;self.budget=budget;self.sequence=0;self.current=None
+        self.owner=owner;self.budget=budget;self.sequence=0;self.current: Any = None
         self.retired=False;self.started=asyncio.get_running_loop().create_future();self.closing=None
         self.closed_frame=asyncio.get_running_loop().create_future()
         self.pump=asyncio.create_task(self._pump())
-    def _validate(self,value,kind,sequence,extra=()):
-        if (not isinstance(value,dict) or set(value)!={'version','type','owner_user_id','sequence',*extra}
-                or value.get('version')!=NATIVE_WORKER_CONTRACT or value.get('type')!=kind
-                or type(value.get('owner_user_id')) is not int or value['owner_user_id']!=self.owner
-                or type(value.get('sequence')) is not int or value['sequence']!=sequence):
-            raise NativeProcessError('native worker envelope authority differs')
+    def _validate(self, value, kind, sequence, extra=()):
+        from lib.agent_core import _rust_bridge
+        subset = {k: (True if k == 'frame' else value[k]) for k in value} if isinstance(value, dict) else value
+        _rust_bridge.call(
+            'worker_validate_envelope',
+            {
+                'value': subset,
+                'worker_contract': NATIVE_WORKER_CONTRACT,
+                'expected_kind': kind,
+                'expected_owner': self.owner,
+                'expected_sequence': sequence,
+                'extra_keys': list(extra),
+            },
+        )
     async def _pump(self):
         failure=None
         try:

@@ -44,17 +44,12 @@ class ModelDispatch:
 
     @staticmethod
     def _validate(values):
-        from lib.agent_core.native_content_contract import MODEL_DISPATCH_FORBIDDEN_HEADERS
+        from lib.agent_core import _rust_bridge
         if not isinstance(values, dict):
             raise TypeError('native dispatch headers must be an object')
-        names = set()
-        for name, value in values.items():
-            if (not isinstance(name, str) or not name or name.lower() in names
-                    or any(ch not in "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" for ch in name)
-                    or name.lower() in MODEL_DISPATCH_FORBIDDEN_HEADERS
-                    or not isinstance(value, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
-                raise ValueError('native dispatch headers invalid')
-            names.add(name.lower())
+        if any(not isinstance(k, str) for k in values):
+            raise ValueError('native dispatch headers invalid')
+        _rust_bridge.call('native_validate_model_dispatch_headers', {'values': values})
     @classmethod
     def headers(cls, values):
         cls._validate(values)
@@ -78,20 +73,8 @@ class ModelPricing:
 
     @staticmethod
     def _validate(values):
-        import math
-        from lib.agent_core.native_content_contract import MODEL_PRICE_SCHEMA
-        if not isinstance(values,dict) or set(values)!=set(MODEL_PRICE_SCHEMA['required']):
-            raise ValueError('native resolved price invalid')
-        for key,rule in MODEL_PRICE_SCHEMA['properties'].items():
-            value=values[key]
-            if 'enum' in rule:
-                valid=value in rule['enum']
-            elif rule['type']=='integer':
-                valid=type(value) is int and rule['minimum']<=value<=rule['maximum']
-            else:
-                try: valid=type(value) in (int,float) and math.isfinite(value) and value>=rule.get('minimum',0) and value>rule.get('exclusiveMinimum',-1)
-                except OverflowError: valid=False
-            if not valid: raise ValueError('native resolved price invalid')
+        from lib.agent_core import _rust_bridge
+        _rust_bridge.call('native_validate_model_pricing', {'values': values})
 
     @classmethod
     def resolved(cls,values):
@@ -128,35 +111,46 @@ class ModelControl:
         self.settlement: ModelSettlement | None = None
 
     async def handle(self, value, process, *, closing=False):
-        required = {'version','type','request_id','owner_user_id','task_id','attempt_ordinal','action',
-                    'input_tokens','max_output_tokens','minimum_output_tokens','expires_monotonic_ns'}
-        action = value.get('action')
+        from lib.agent_core import _rust_bridge
+        owner = self.client.principal.require_owner(context='native model control')
+        pending_tuple = (
+            [
+                self.pending.attempt_ordinal,
+                self.pending.input_tokens,
+                self.pending.max_output_tokens,
+                self.pending.minimum_output_tokens,
+            ]
+            if self.pending is not None
+            else None
+        )
+        validated = _rust_bridge.call(
+            'native_validate_model_control_request',
+            {
+                'value': value,
+                'protocol_version': self.client.protocol_version,
+                'owner': owner,
+                'task_id': self.task_id,
+                'unbounded_ack': self.unbounded_ack,
+                'pending_tuple': pending_tuple,
+                'next_ordinal': self.next_ordinal,
+            },
+        )
+        action = validated['action']
         expires = value.get('expires_monotonic_ns')
-        expected = required | ({'usage','unsent'} if action == 'settle' else set())
-        if (set(value) != expected or value.get('version') != self.client.protocol_version
-                or value.get('type') != 'model_request' or value.get('task_id') != self.task_id
-                or type(value.get('owner_user_id')) is not int
-                or value['owner_user_id'] != self.client.principal.require_owner(context='native model control')
-                or not isinstance(value.get('request_id'),str) or not value['request_id']
-                or any(type(value.get(key)) is not int or not 0 <= value[key] <= 18446744073709551615
-                       for key in ('attempt_ordinal','input_tokens','max_output_tokens','minimum_output_tokens'))
-                or any(value[key] <= 0 for key in ('attempt_ordinal','max_output_tokens','minimum_output_tokens'))
-                or (expires is None and not self.unbounded_ack)
-                or (expires is not None and (type(expires) is not int or not 0 < expires <= 18446744073709551615))
-                or value['minimum_output_tokens'] > value['max_output_tokens']):
-            raise NativeProcessError('native model control identity differs')
         if action == 'reserve':
-            if self.pending is not None or value['attempt_ordinal'] != self.next_ordinal:
-                raise NativeProcessError('native model reservation order differs')
-            self.pending = ModelRequest(self.client.principal,self.task_id,value['attempt_ordinal'],
-                value['input_tokens'],value['max_output_tokens'],value['minimum_output_tokens'],threading.Event())
+            self.pending = ModelRequest(
+                self.client.principal,
+                self.task_id,
+                value['attempt_ordinal'],
+                value['input_tokens'],
+                value['max_output_tokens'],
+                value['minimum_output_tokens'],
+                threading.Event(),
+            )
             self.next_ordinal += 1
             self.dispatch_attempted = False
         request = self.pending
-        if (request is None or (request.attempt_ordinal,request.input_tokens,request.max_output_tokens,request.minimum_output_tokens)
-                != tuple(value[key] for key in ('attempt_ordinal','input_tokens','max_output_tokens','minimum_output_tokens'))
-                or action not in {'reserve','dispatch','settle'}):
-            raise NativeProcessError('native model lease changed')
+        assert request is not None
         accepted, output = False, None
         headers = None
         price = None

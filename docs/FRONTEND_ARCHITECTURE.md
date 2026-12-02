@@ -23,20 +23,29 @@ fine-grained DOM patching on `update()`, scopes imperative listeners to an
 `AbortController` torn down in `dispose()`, and exposes mounted surfaces through
 `getMountedSurfaces()`. New surfaces stay behind lazy dynamic feature imports
 (never statically imported from `main.ts`) so the startup gzip budget
-(`BUILD_MAIN_MAX_KIB = 628 KiB`) is unaffected. `frontend/src/surfaces/world-empty/`, `frontend/src/surfaces/onboarding/`, and
-`frontend/src/surfaces/log-clean/` are production consumers mounted lazily via
-dynamic `import()` so returning users and short pastes never download `lit-html`
-or surface views on first screen (`onboarding.js` and `log-clean.js` are retired
-from eager `app-runtime.js`; synchronous gates in `application.ts` preserve the
-`.modal-overlay.open` / `_obClose` E2E dismissal contract and `< 5` line fast
-path). In addition, `artifacts.js` (~50 KiB) plus its delivery/review presenters
-are declared as the `artifacts` lazy bundle (`artifacts-runtime.generated.js`)
-behind the lightweight `artifacts_proxy.js` facade: conversations with
-`hasArtifacts === false` skip chunk fetching entirely while epoch fencing
-prevents mid-load hydration races, restoring `frontend/src/main.ts` to ~610 KiB
-gzip (safely below the 628 KiB strict ceiling). Shell landmarks in `index.html`
-also carry `data-surface` / `data-surface-owner` attributes so `designs/ui-lab/audit.py`
-can map any visual finding directly back to its owning source file.
+(`BUILD_MAIN_MAX_KIB = 628 KiB`) is unaffected. Five production surfaces now run
+on this layer: `world-empty`, `onboarding`, `log-clean`, `studio-launchpad`
+(replacing raw `innerHTML` injection in `application.ts` with incremental
+`lit-html` patching on `tofu:language-change`), and `conv-refs` (replacing raw
+HTML string assembly in `ui/popups.js:_renderConvRefChips` on demand when
+conversation references are attached). Returning users and plain prompts never
+download `lit-html` or surface views on first screen (`onboarding.js` and
+`log-clean.js` are retired from eager `app-runtime.js`; synchronous gates in
+`application.ts` preserve the `.modal-overlay.open` / `_obClose` E2E dismissal
+contract and `< 5` line fast path). In addition, four heavy demand-only runtime
+subsystems are declared as lazy bundles behind thin proxy facades:
+- `artifacts` (`artifacts.js` + delivery/review presenters → `artifacts-runtime.generated.js` behind `artifacts_proxy.js`, skipping fetches when `hasArtifacts === false` with epoch fencing);
+- `cost-popover` (`ui/finish_info_rich.js`, 24.4 KiB → `cost-popover-runtime.generated.js` via `frontend/src/features/cost-popover.ts`, loaded only on finish-info hover/click);
+- `translation` (`translation.js`, 15.6 KiB → `translation-runtime.generated.js` behind `translation_proxy.js` with push-frame replay);
+- `upload` (`upload.js`, 55.2 KiB → `upload-runtime.generated.js` behind `upload_proxy.js`, preserving live `pendingImages`/`pendingPdfTexts`/`pendingVideos` array identity via in-place splicing in `main_send_pipeline.js` and `_epilogue.js`).
+
+Together these splits slash eager `app-runtime.js` from ~1,225 KiB to ~1,075 KiB
+and bring `frontend/src/main.ts` down to ~601.5 KiB gzip (26.5 KiB headroom
+below the 628 KiB strict ceiling). `diag_collect.js` deliberately stays eager as
+the wedged Android WebView rollback collector. Shell landmarks in `index.html`
+also carry `data-surface` / `data-surface-owner` attributes so
+`designs/ui-lab/audit.py` can map any visual finding directly back to its owning
+source file.
 
 **Alternatives rejected:** Adopting React/Vue/Svelte would duplicate build
 toolchains, add framework runtime weight to startup bundles, and conflict with
@@ -44,7 +53,9 @@ existing native-first `frontend/src/ui/` controls; continuing to author new
 interactive cards with raw `innerHTML` templates loses fine-grained focus
 preservation and makes provenance ad-hoc; raising `BUILD_MAIN_MAX_KIB` above
 628 KiB would normalize startup bloat instead of splitting demand-loaded
-surfaces (`onboarding`, `log-clean`, `artifacts`) out of eager `app-runtime.js`.
+subsystems (`onboarding`, `log-clean`, `artifacts`, `cost-popover`,
+`translation`, `upload`) out of eager `app-runtime.js`; lazy-splitting
+`diag_collect.js` would break diagnostics when WebView JS execution is wedged.
 
 ## Optional plugin page delivery
 

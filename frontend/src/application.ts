@@ -75,8 +75,9 @@ const diagnosticsPresenterEntries = new Set([
 ]);
 const compactionViewerEntries = new Set(['openCompactionViewer']);
 const slidesEntries = new Set(['openSlidesEditor']);
+const conversationToolsEntries = new Set(['toggleConvToolsPopover']);
 const miscEntries = new Set([
-  'resolveWriteApproval', 'submitStdinInput', 'submitStdinEof',
+  'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
   'undoConvModifications', 'undoAllModifications',
@@ -90,7 +91,7 @@ const routedFeatureEntries = new Set([
   ...projectEntries, ...browserExtensionEntries,
   ...diagnosticsPresenterEntries, ...compactionViewerEntries,
   ...miscEntries, ...paperEntries,
-  ...paperPreviewEntries, ...slidesEntries,
+  ...paperPreviewEntries, ...slidesEntries, ...conversationToolsEntries,
   'openOrchestration', '_wireConvSyncPush',
 ]);
 
@@ -111,6 +112,7 @@ const domainLoaders = Object.freeze({
   compactionViewer: () => import('./features/compaction-viewer'),
   misc: () => import('./features/misc'),
   slides: () => import('./features/slides'),
+  conversationTools: () => import('./features/conversation-tools'),
   orchestration: () => import('./features/orchestration'),
   devices: () => import('./features/devices'),
   infrastructure: () => import('./features/infrastructure'),
@@ -138,6 +140,7 @@ function domainLoader(name: string): () => Promise<DomainModule> {
   }
   if (miscEntries.has(name)) return domainLoaders.misc;
   if (slidesEntries.has(name)) return domainLoaders.slides;
+  if (conversationToolsEntries.has(name)) return domainLoaders.conversationTools;
   if (name === 'openOrchestration') {
     return domainLoaders.orchestration;
   }

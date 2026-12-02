@@ -39,6 +39,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly chatMode?: unknown;
   readonly planMode?: unknown;
   readonly delegateMode?: unknown;
+  readonly disabledTools?: unknown;
   readonly projectPaths?: unknown;
   readonly readOnlyPaths?: unknown;
   readonly autoTranslate?: unknown;
@@ -141,6 +142,9 @@ export function buildConversationSettingsSnapshot(
     chatMode: 'chat',
     planMode: Boolean(source.planMode),
     delegateMode: Boolean(source.delegateMode),
+    disabledTools: Array.isArray(source.disabledTools)
+      ? source.disabledTools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [],
     ...captureConversationProject(source as ProjectConversation),
     autoTranslate: source.autoTranslate,
     uiLang: source.uiLang || uiLanguage,

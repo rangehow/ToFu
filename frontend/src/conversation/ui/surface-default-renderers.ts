@@ -113,6 +113,7 @@ export function renderDefaultBlock(
       block.value.relatedConversations ? 'related' : '',
       block.value.mcpLoginHint ? 'login' : '',
       block.value.mcpToolsDelta ? 'mcp' : '',
+      block.value.toolCatalogDelta ? 'tools' : '',
       block.value.projectPathChange ? 'path' : '',
     ].filter(Boolean);
     node.textContent = labels.join(' · ');

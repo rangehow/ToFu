@@ -242,12 +242,15 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
                 # PTC and multi-agent projection still follow. Reserve any
                 # needed discovery gateway now, but fit exactly once below.
                 apply_schema_budget=False,
-                # Withheld MCP tools have no other path than discovery.
-                keep_discovery=withholds_mcp_tools(
-                    _executable_catalog, _wire_catalog) or _hides_a_name(
-                    _wire_catalog, budget_bytes=_name_budget,
-                    floor=(_required_direct_names | GATEWAY_TOOL_NAMES
-                           | BACKGROUND_TOOL_NAMES)),
+                # Withheld MCP tools (or a frozen conversation wire that already
+                # carried search_tools/execute) have no other path than discovery.
+                keep_discovery=(
+                    bool(body.get('_keep_gateway_on_wire'))
+                    or withholds_mcp_tools(_executable_catalog, _wire_catalog)
+                    or _hides_a_name(
+                        _wire_catalog, budget_bytes=_name_budget,
+                        floor=(_required_direct_names | GATEWAY_TOOL_NAMES
+                               | BACKGROUND_TOOL_NAMES))),
                 on_tool_isolated=_request_activity_sink)
         else:
             # ``off`` gets the full catalog, without a discovery primitive.
@@ -493,6 +496,27 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
         body['tools'] = mark_execute_freeform(
             body['tools'], inference_profile=_route_inference_profile,
             api_protocol=api_protocol, oauth=oauth)
+        # On verified official OpenAI Responses routes, mask soft-revoked frozen
+        # wire tools using native `allowed_tools` so the top-level tools prefix
+        # stays byte-identical while the decoder cannot emit revoked calls.
+        _soft_revoked = body.get('_soft_revoked_wire_tool_names')
+        if _soft_revoked and api_protocol == 'responses':
+            from lib.llm.route_features import route_feature
+            _supports_allowed = (
+                route_feature(_route_inference_profile, 'responses_allowed_tools',
+                              protocol=api_protocol, oauth=oauth or '') is True
+                or (_route_inference_profile is None
+                    and _responses_feature_profile == 'official')
+            )
+            if _supports_allowed:
+                _allowed_choice = _rust_call('tool_wire_compute_allowed_tools_choice', {
+                    'wire_names': [_provider_tool_name(t) for t in body['tools']],
+                    'soft_revoked': list(_soft_revoked),
+                    'existing_choice': body.get('tool_choice'),
+                    'route_supports_allowed_tools': True,
+                })
+                if _allowed_choice is not None:
+                    body['tool_choice'] = _allowed_choice
     _wire_rows = body.get('_wire_tool_rows')
     if not isinstance(_wire_rows, dict):
         _wire_rows = None

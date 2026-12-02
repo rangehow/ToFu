@@ -1202,6 +1202,7 @@ const _SEG_NOTE_REASON_CHIP = {
   task_state_v1: { labelKey: 'systemNote.reasonTaskState', tone: 'info' },
   terminal_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
   todo_incomplete: { labelKey: 'systemNote.reasonTodoIncomplete', tone: 'ok' },
+  tool_catalog_delta: { labelKey: 'systemNote.reasonToolCatalogDelta', tone: 'info' },
   tool_progress: { labelKey: 'systemNote.reasonToolProgress', tone: 'warn' },
   tool_repeat_reminder: { labelKey: 'systemNote.reasonToolRepeat', tone: 'warn' },
   tool_stagnation: { labelKey: 'systemNote.reasonToolStagnation', tone: 'err' },

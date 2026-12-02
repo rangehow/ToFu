@@ -12,6 +12,7 @@ _FEATURE_PROTOCOLS = {
     'responses_compaction': 'responses',
     'responses_websocket': 'responses',
     'responses_custom_tool': 'responses',
+    'responses_allowed_tools': 'responses',
     'responses_prompt_cache': 'responses',
     'responses_cache_breakpoints': 'responses',
     'responses_safety_identifier': 'responses',

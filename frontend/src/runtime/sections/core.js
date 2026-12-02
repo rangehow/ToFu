@@ -168,6 +168,10 @@ let fetchEnabled = true,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
    * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
   delegateMode = false,
+  /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
+   * or namespace:<ns>). Enforced authoritatively on backend with soft wire
+   * revocation so prompt-cache prefixes stay intact. */
+  disabledTools = [],
   debugVisible = false,
   sidebarSearchQuery = "";
 Object.defineProperty(runtimeScope, 'memoryEnabled', {

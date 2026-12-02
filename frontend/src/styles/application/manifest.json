@@ -582,6 +582,10 @@
     {
       "path": "39-shell-polish.css",
       "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
+    },
+    {
+      "path": "38-tool-lifecycle-controls.css",
+      "responsibility": "Always-present inline controls for conversation-scoped tool addition and deletion"
     }
   ],
   "deferredSections": [
@@ -737,6 +741,11 @@
       "path": "34-coordinator-task-history.css",
       "responsibility": "Coordinator task history drawer (历史任务): every task the task board ever showed",
       "featureEntry": "frontend/src/features/coordinator-task-history.ts"
+    },
+    {
+      "path": "38-conversation-tools.css",
+      "responsibility": "Demand-loaded popover for conversation-scoped tool addition and deletion",
+      "featureEntry": "frontend/src/features/conversation-tools.ts"
     }
   ]
 }

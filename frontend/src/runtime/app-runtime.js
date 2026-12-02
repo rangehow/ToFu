@@ -1558,6 +1558,10 @@ let fetchEnabled = true,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
    * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
   delegateMode = false,
+  /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
+   * or namespace:<ns>). Enforced authoritatively on backend with soft wire
+   * revocation so prompt-cache prefixes stay intact. */
+  disabledTools = [],
   debugVisible = false,
   sidebarSearchQuery = "";
 Object.defineProperty(runtimeScope, 'memoryEnabled', {
@@ -2743,6 +2747,11 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   }
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
+  if (settings.disabledTools !== undefined) {
+    conv.disabledTools = Array.isArray(settings.disabledTools)
+      ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
+      : [];
+  }
   if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
   if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
   if (settings._coordinatorSource !== undefined)
@@ -4225,7 +4234,8 @@ const _FEATURE_ENTRY_POINTS = [
   'toggleDebug', 'closeDebug', 'copyDebugContent',
   'openRequestInspectorForTask', 'openToolDebugPanel',
   'openCompactionViewer', 'openSlidesEditor',
-  'resolveWriteApproval', 'submitStdinInput', 'submitStdinEof',
+  'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
+  'toggleConvToolsPopover',
   'submitHumanGuidanceChoice', 'submitHumanGuidanceFreeText',
   'selectBatchChoice', 'submitBatchAnswers',
   'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
@@ -9042,6 +9052,7 @@ const _SEG_NOTE_REASON_CHIP = {
   task_state_v1: { labelKey: 'systemNote.reasonTaskState', tone: 'info' },
   terminal_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
   todo_incomplete: { labelKey: 'systemNote.reasonTodoIncomplete', tone: 'ok' },
+  tool_catalog_delta: { labelKey: 'systemNote.reasonToolCatalogDelta', tone: 'info' },
   tool_progress: { labelKey: 'systemNote.reasonToolProgress', tone: 'warn' },
   tool_repeat_reminder: { labelKey: 'systemNote.reasonToolRepeat', tone: 'warn' },
   tool_stagnation: { labelKey: 'systemNote.reasonToolStagnation', tone: 'err' },
@@ -15098,6 +15109,7 @@ function loadConversation(id) {
       imageGenEnabled: !!imageGenEnabled,
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
+      disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
@@ -15113,10 +15125,14 @@ function loadConversation(id) {
     /* Project bindings change only through explicit selection or send.
      * Compare only the captured fields, before mutating the shell: viewing an
      * unchanged conversation needs neither metadata reconciliation nor a PATCH. */
-    _needsDeferredSave = Object.entries(outgoingSettings).some(
-      ([key, value]) => prevConv[key] !== value,
-    );
-    Object.assign(prevConv, outgoingSettings);
+    _needsDeferredSave = Object.entries(outgoingSettings).some(([key, value]) => {
+      if (Array.isArray(value)) {
+        const prev = Array.isArray(prevConv[key]) ? prevConv[key] : [];
+        return prev.length !== value.length || prev.some((item, idx) => item !== value[idx]);
+      }
+      return prevConv[key] !== value;
+    });
+    if (_needsDeferredSave) Object.assign(prevConv, outgoingSettings);
   }
   activeConvId = id;
   runtimeScope.ConversationSurfacePresentation?.activateConversation?.(id);
@@ -16105,6 +16121,21 @@ async function sendMessage() {
   if (isBootSendBlocked()) {
     showToast(t('boot.sendPaused'), 'info');
     return;
+  }
+  // Local composer slash command: `/tools` opens the conversation tools
+  // manager popover directly without sending a chat message.
+  {
+    const _slashInput = document.getElementById('userInput');
+    const _slashText = (_slashInput?.value || '').trim().toLowerCase();
+    if ((_slashText === '/tools' || _slashText === '/mcp')
+        && pendingImages.length === 0 && pendingVideos.length === 0) {
+      if (_slashInput) {
+        _slashInput.value = '';
+        _slashInput.style.height = 'auto';
+      }
+      runtimeScope.toggleConvToolsPopover?.(null, _slashText === '/mcp' ? 'mcp' : '');
+      return;
+    }
   }
   /* A stale restore can carry both flags. Plan wins so direct artifact
    * generation cannot bypass the backend's read-only authority. */
@@ -19606,6 +19637,97 @@ function toggleImageGenTool() {
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
+const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+function _normalizeDisabledToolRules(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const rule = item.trim();
+    if (!rule || rule.length > 160 || _GATEWAY_TOOLS.has(rule)) continue;
+    seen.add(rule);
+  }
+  return Array.from(seen).sort();
+}
+function _applyDisabledToolsUI(list) {
+  disabledTools = _normalizeDisabledToolRules(list);
+  const count = disabledTools.length;
+  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  const badge = document.getElementById('convToolsDisabledBadge');
+  if (badge) {
+    badge.textContent = count > 0 ? `-${count}` : '';
+    badge.classList.toggle('visible', count > 0);
+    badge.hidden = count === 0;
+  }
+  document.querySelectorAll('.ptool-tool-search-disable-btn[data-tool-name]').forEach((el) => {
+    const off = _isConversationToolDisabled(el.dataset.toolName || '');
+    el.classList.toggle('is-disabled', off);
+    el.setAttribute('aria-pressed', off ? 'true' : 'false');
+    el.textContent = typeof t === 'function'
+      ? t(off ? 'toolSearch.enableInConv' : 'toolSearch.disableInConv')
+      : (off ? 'Disabled' : 'Disable');
+  });
+  runtimeScope._onConversationDisabledToolsChanged?.(disabledTools.slice());
+}
+function _isConversationToolDisabled(name, ns = '') {
+  const clean = String(name || '').trim();
+  if (!clean) return false;
+  if (disabledTools.includes(clean)) return true;
+  if (clean.startsWith('mcp__')) {
+    const srv = clean.split('__')[1];
+    if (srv && (disabledTools.includes(`mcp__${srv}__*`) || disabledTools.includes(`namespace:${srv.toLowerCase()}`))) return true;
+    if (disabledTools.includes('namespace:mcp')) return true;
+  }
+  return Boolean(ns && disabledTools.includes(`namespace:${String(ns).trim().toLowerCase()}`));
+}
+function _persistDisabledTools(nextList) {
+  _applyDisabledToolsUI(nextList);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.disabledTools = disabledTools.slice();
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+}
+function getConversationDisabledTools() { return disabledTools.slice(); }
+function setConversationToolDisabled(rule, disable) {
+  const clean = String(rule || '').trim();
+  if (!clean || _GATEWAY_TOOLS.has(clean)) return false;
+  const next = new Set(disabledTools);
+  if (disable ? next.has(clean) : !next.has(clean)) return false;
+  if (disable) next.add(clean); else next.delete(clean);
+  _persistDisabledTools(Array.from(next));
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t(disable ? 'convTools.toastDisabled' : 'convTools.toastEnabled', { name: clean }), disable ? 'info' : 'success');
+  }
+  return true;
+}
+function toggleConversationToolDisabled(rule, buttonEl) {
+  const clean = String(rule || '').trim();
+  if (!clean) return false;
+  const off = disabledTools.includes(clean);
+  const ok = setConversationToolDisabled(clean, !off);
+  buttonEl?.classList?.toggle('is-disabled', !off);
+  return ok;
+}
+function restoreAllConversationTools() {
+  if (!disabledTools.length) return false;
+  _persistDisabledTools([]);
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t('convTools.toastRestoredAll'), 'success');
+  }
+  return true;
+}
+if (typeof window !== 'undefined') {
+  Object.assign(runtimeScope, {
+    _applyDisabledToolsUI,
+    _getActiveConvId: () => getActiveConv()?.id || '',
+    getConversationDisabledTools,
+    setConversationToolDisabled,
+    toggleConversationToolDisabled,
+    restoreAllConversationTools,
+  });
+}
 function _applyHumanGuidanceUI(enabled) {
   humanGuidanceEnabled = !!enabled;
   const row = document.getElementById("humanGuidanceToggle");
@@ -19688,6 +19810,7 @@ function captureActiveConversationSettings() {
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
+  conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -19768,6 +19891,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -19842,6 +19966,7 @@ function _resetToolsToDefaults() {
    * any single Plan use left it ON for every subsequent new chat. Same
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
@@ -24833,6 +24958,14 @@ async function resolveWriteApproval(approvalId, approved) {
   }
 }
 
+async function rejectAndDisableTool(approvalId, toolName) {
+  const cleanTool = String(toolName || '').trim();
+  await resolveWriteApproval(approvalId, false);
+  if (cleanTool && typeof runtimeScope.setConversationToolDisabled === 'function') {
+    runtimeScope.setConversationToolDisabled(cleanTool, true);
+  }
+}
+
 // ══════════════════════════════════════════════════════
 //  Interactive Stdin — subprocess waiting for keyboard input
 // ══════════════════════════════════════════════════════
@@ -25529,6 +25662,7 @@ const runtimeActions = Object.freeze({
   previewLogClean,
   previewPendingImage,
   previewPendingPdfText,
+  rejectAndDisableTool,
   removeImage,
   removePdfText,
   removeVideo,
@@ -25550,6 +25684,7 @@ const runtimeActions = Object.freeze({
   toggleAutoTranslate,
   toggleChatModeMenu,
   toggleCodeBlock,
+  toggleConversationToolDisabled,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,

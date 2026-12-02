@@ -151,11 +151,12 @@ mod python_api {
         Ok(projected.into_any())
     }
 
-    const PROVENANCE_FIELDS: [(&str, &str); 7] = [
+    const PROVENANCE_FIELDS: [(&str, &str); 8] = [
         ("_memoryPrefetch", "memoryPrefetch"),
         ("_mcpLoginHint", "mcpLoginHint"),
         ("_mcpToolsDelta", "mcpToolsDelta"),
         ("_projectPathChange", "projectPathChange"),
+        ("_toolCatalogDelta", "toolCatalogDelta"),
         ("_preferencesApplied", "preferencesApplied"),
         ("_preferencesLearned", "preferencesLearned"),
         ("_relatedConversations", "relatedConversations"),

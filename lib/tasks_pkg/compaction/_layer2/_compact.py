@@ -671,6 +671,7 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
     _request_tokens_before = int(_measurement_out.get('gate_tokens') or 0)
     if task is not None:
         task.pop('_compactionRequestSize', None)
+        task.pop('_toolLifecycleBaseline', None)
         if _request_tokens_before <= 0:
             from lib.tasks_pkg.compaction._tokens import _count_tokens_authoritative
             _request_tokens_before = _count_tokens_authoritative(messages, task)[0]
@@ -687,6 +688,15 @@ def force_compact_if_needed(messages: list, task: dict | None = None,
         _message_tokens_before=_measurement_out.get('message_tokens') if _measurement_out is not None else None,
         _result_meta=_meta,
     )
+    # Compaction rewrites the prompt prefix, so reset the frozen wire baseline
+    # so the next post-compaction turn can physically GC soft-revoked schemas.
+    if (isinstance(task, dict) and not task.get('_transientRuntime')
+            and not task.get('_inline_messages')):
+        _uid = int(task.get('_userId') or 0)
+        _cid = str(task.get('convId') or '').strip()
+        if _uid > 0 and _cid:
+            from lib.storage.mcp_declarations import save_tool_wire_baseline
+            save_tool_wire_baseline(None, user_id=_uid, conversation_id=_cid, reset=True)
     if _measurement_out is not None:
         _measurement_out.setdefault('message_tokens', int(_meta.get('tokens_before') or 0))
         _measurement_out.setdefault('message_count', int(_meta.get('msgs_before') or len(messages)))

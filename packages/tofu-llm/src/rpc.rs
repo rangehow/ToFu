@@ -1879,6 +1879,23 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 entries, enabled,
             )))
         }
+        "tool_wire_compute_allowed_tools_choice" => {
+            let wire_names: Vec<String> = p_arr(payload, "wire_names")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            let soft_revoked = p_str_set(payload, "soft_revoked");
+            let existing_choice = payload.get("existing_choice");
+            let route_supports = p_bool(payload, "route_supports_allowed_tools", false);
+            Ok(tool_wire::compute_allowed_tools_choice(
+                &wire_names,
+                &soft_revoked,
+                existing_choice,
+                route_supports,
+            )
+            .unwrap_or(Value::Null))
+        }
 
         // ------------------------------------------------------------------
         // Legacy reasoning ladder (`lib/llm/_reasoning_legacy.py`)

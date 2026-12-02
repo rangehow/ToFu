@@ -67,10 +67,34 @@ def _invalid_caller_rejection(
 
 def _unavailable_tool_rejection(
     fn_name: str | None, known: set[str], declared_mcp: set[str],
+    *, task: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Receipt for a real tool this task cannot run; it is not a hallucination."""
     if not isinstance(fn_name, str) or not fn_name or fn_name in known:
         return None
+    if isinstance(task, dict):
+        disabled_rules = task.get('_disabledTools') or ()
+        if disabled_rules:
+            from lib.tools.gateway import matching_disabled_rule
+            ns_map = task.get('_executableToolNamespaceByName') or {}
+            rule = (
+                (task.get('_disabledToolRuleByName') or {}).get(fn_name)
+                or matching_disabled_rule(fn_name, str(ns_map.get(fn_name) or ''), disabled_rules)
+            )
+            if rule:
+                res = _rust_call('dispatch.format_parse_rejection', {
+                    'kind': 'disabled_by_user',
+                    'fn_name': fn_name,
+                    'rule': rule,
+                })
+                return str(res['message']), res['meta']
+        plan_blocked = task.get('_planBlockedToolNames') or ()
+        if fn_name in plan_blocked:
+            res = _rust_call('dispatch.format_parse_rejection', {
+                'kind': 'plan_mode_soft_revoked',
+                'fn_name': fn_name,
+            })
+            return str(res['message']), res['meta']
     from lib.tools.environment_capabilities import environment_unavailable_tool
     refusal = environment_unavailable_tool(fn_name)
     if refusal is not None:
@@ -314,7 +338,8 @@ def parse_tool_calls(
             continue
 
         fn_name = fn_obj.get('name', '')
-        _unavailable = _unavailable_tool_rejection(fn_name, _known, _declared_mcp)
+        _unavailable = _unavailable_tool_rejection(
+            fn_name, _known, _declared_mcp, task=task)
         if _unavailable is not None:
             _unavailable_msg, _unavailable_meta = _unavailable
             _receipt, tool_round_num = _reject_undispatched(

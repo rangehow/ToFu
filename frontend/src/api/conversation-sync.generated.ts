@@ -4950,6 +4950,9 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "relatedConversations": {
         "$ref": "#/components/schemas/JsonObject"
+      },
+      "toolCatalogDelta": {
+        "$ref": "#/components/schemas/JsonObject"
       }
     },
     "required": [
@@ -7061,6 +7064,7 @@ export type TurnProvenance = {
   "mcpLoginHint"?: JsonObject;
   "mcpToolsDelta"?: JsonObject;
   "projectPathChange"?: JsonObject;
+  "toolCatalogDelta"?: JsonObject;
   "preferencesApplied"?: JsonObject;
   "preferencesLearned"?: ReadonlyArray<JsonObject>;
   "relatedConversations"?: JsonObject;

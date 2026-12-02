@@ -336,6 +336,14 @@ pub fn validate_request_envelope(body: &Value, protocol: &str) -> Result<(), Rpc
                     if !ok {
                         return Err(conv_err("tool_name_invalid"));
                     }
+                } else if ct == "allowed_tools" && protocol == "responses" {
+                    let ok = cobj
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                    if !ok {
+                        return Err(conv_err("unsupported_tool_choice"));
+                    }
                 } else if protocol != "anthropic" || !matches!(ct, "auto" | "any" | "none" | "tool")
                 {
                     return Err(conv_err("unsupported_tool_choice"));

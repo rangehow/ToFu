@@ -97819,6 +97819,8 @@ components:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         relatedConversations:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+        toolCatalogDelta:
+          $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
       required:
       - blockId
       type: object

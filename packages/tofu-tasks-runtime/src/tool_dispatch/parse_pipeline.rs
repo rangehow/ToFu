@@ -159,7 +159,10 @@ pub fn format_parse_rejection(payload: &Value) -> Value {
         }
         "disabled_by_user" => {
             let fn_name = payload.get("fn_name").and_then(Value::as_str).unwrap_or("");
-            let rule = payload.get("rule").and_then(Value::as_str).unwrap_or(fn_name);
+            let rule = payload
+                .get("rule")
+                .and_then(Value::as_str)
+                .unwrap_or(fn_name);
             let msg = format!(
                 "Error: `{fn_name}` is disabled in this conversation by the user (matched rule: `{rule}`) and was NOT executed. Its schema may remain declared earlier for prompt-cache stability, but execution authority is revoked. Do not retry calling it or search for workarounds unless the user re-enables it."
             );

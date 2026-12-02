@@ -4196,9 +4196,17 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 .unwrap_or(0)
                 .max(0) as usize,
         )),
-        _ => Err(RpcError::value_error(format!(
-            "unknown runtime_and_workspace op: {op}"
-        ))),
+        _ => {
+            if let Some(res) = crate::deep_runtime_workspace::dispatch(op, payload)? {
+                return Ok(res);
+            }
+            if let Some(res) = crate::deep_costs_lifecycle::dispatch_runtime(op, payload)? {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown runtime_and_workspace op: {op}"
+            )))
+        }
     }
 }
 

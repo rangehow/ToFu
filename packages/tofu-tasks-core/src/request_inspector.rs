@@ -1489,9 +1489,16 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 summary_records,
             )))
         }
-        _ => Err(RpcError::value_error(format!(
-            "unknown request_inspector/snapshot_delta op: {op}"
-        ))),
+        _ => {
+            if let Some(res) =
+                crate::deep_trace_replay_inspector::dispatch_request_inspector(op, payload)?
+            {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown request_inspector/snapshot_delta op: {op}"
+            )))
+        }
     }
 }
 

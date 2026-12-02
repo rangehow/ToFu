@@ -1,7 +1,27 @@
 use crate::error::RpcResult;
+use chrono::{Datelike, Local, TimeZone};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+fn format_reset_clock_local(until: f64, now: f64) -> String {
+    if !until.is_finite() || !now.is_finite() {
+        return String::new();
+    }
+    let until_secs = until.trunc() as i64;
+    let now_secs = now.trunc() as i64;
+    let (Some(u_dt), Some(n_dt)) = (
+        Local.timestamp_opt(until_secs, 0).single(),
+        Local.timestamp_opt(now_secs, 0).single(),
+    ) else {
+        return String::new();
+    };
+    if (u_dt.year(), u_dt.month(), u_dt.day()) != (n_dt.year(), n_dt.month(), n_dt.day()) {
+        u_dt.format("%m-%d %H:%M").to_string()
+    } else {
+        u_dt.format("%H:%M").to_string()
+    }
+}
 
 const TERMINAL_STATUSES: &[&str] = &["done", "error", "aborted", "interrupted"];
 const POST_SETTLEMENT_OBSERVER_EVENTS: &[&str] = &[
@@ -946,13 +966,18 @@ pub fn waiting_phase_fields(
     }
     if cooldown_cause == "quota" || (!cooldown_cause.is_empty() && cooldown_until > now_epoch) {
         if cooldown_until > now_epoch {
+            let effective_clock = if reset_clock.is_empty() {
+                format_reset_clock_local(cooldown_until, now_epoch)
+            } else {
+                reset_clock.to_string()
+            };
             let detail = if requires_user_action {
                 format!(
-                    "{label} reached its upstream usage limit — waiting for the quota window to reset at {reset_clock} ({secs}s so far). To resume sooner, recharge or upgrade; the task keeps waiting either way and continues at the reset."
+                    "{label} reached its upstream usage limit — waiting for the quota window to reset at {effective_clock} ({secs}s so far). To resume sooner, recharge or upgrade; the task keeps waiting either way and continues at the reset."
                 )
             } else {
                 format!(
-                    "{label} reached its upstream usage limit — waiting for the quota window to reset at {reset_clock} ({secs}s so far). The task continues automatically; no action is needed."
+                    "{label} reached its upstream usage limit — waiting for the quota window to reset at {effective_clock} ({secs}s so far). The task continues automatically; no action is needed."
                 )
             };
             return json!({
@@ -963,11 +988,22 @@ pub fn waiting_phase_fields(
                     "stream.phase.waitingQuotaReset"
                 },
                 "detail": detail,
-                "detailArgs": {"model": label, "elapsed": secs, "until": reset_clock},
+                "detailArgs": {"model": label, "elapsed": secs, "until": effective_clock},
             });
         }
+        let recovery_model = if label.is_empty() {
+            "model".to_string()
+        } else {
+            bounded_str(label, 200)
+        };
         return json!({
             "useWaitPhaseFields": true,
+            "phase": "waiting_model",
+            "detailKey": "stream.phase.waitingQuotaRecovery",
+            "detail": format!(
+                "{recovery_model} reached an upstream limit. The provider did not report a reset time; waiting and retrying automatically."
+            ),
+            "detailArgs": {"model": recovery_model},
         });
     }
     if status_kind == "waiting_headers" {
@@ -1398,11 +1434,23 @@ pub fn rpc_tool_wire_projection_fields(payload: &Value) -> RpcResult<Value> {
 }
 
 pub fn rpc_waiting_phase_fields(payload: &Value) -> RpcResult<Value> {
-    Ok(waiting_phase_fields(
-        payload
-            .get("status_kind")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+    let raw_status_kind = payload
+        .get("status_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status_kind = if !raw_status_kind.is_empty() {
+        raw_status_kind
+    } else if payload
+        .get("has_started_output")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "stream_stalled"
+    } else {
+        raw_status_kind
+    };
+    let mut res = waiting_phase_fields(
+        status_kind,
         payload
             .get("tool_name")
             .and_then(Value::as_str)
@@ -1437,43 +1485,143 @@ pub fn rpc_waiting_phase_fields(payload: &Value) -> RpcResult<Value> {
             .get("idle_secs")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-    ))
+    );
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert(
+            "resolvedStatusKind".to_string(),
+            Value::String(if status_kind.is_empty() {
+                "waiting_event".to_string()
+            } else {
+                status_kind.to_string()
+            }),
+        );
+    }
+    Ok(res)
 }
 
 pub fn rpc_evaluate_terminal_stamp(payload: &Value) -> RpcResult<Value> {
-    Ok(evaluate_terminal_stamp(
-        payload
-            .get("current_status")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        payload
-            .get("already_stamped")
+    let current_status = payload
+        .get("current_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let already_stamped = payload
+        .get("already_stamped")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let existing_finish_reason = payload
+        .get("existing_finish_reason")
+        .and_then(Value::as_str);
+    let target_status = payload
+        .get("target_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target_finish_reason = payload
+        .get("target_finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let flow_reason = payload
+        .get("flow_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_flow_mode = payload
+        .get("has_flow_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_flow_phase_key = payload
+        .get("has_flow_phase_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut res = evaluate_terminal_stamp(
+        current_status,
+        already_stamped,
+        existing_finish_reason,
+        target_status,
+        target_finish_reason,
+        flow_reason,
+        has_flow_mode,
+        has_flow_phase_key,
+    );
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("?");
+    if let Some(obj) = res.as_object_mut() {
+        let accepted = obj
+            .get("accepted")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload
-            .get("existing_finish_reason")
-            .and_then(Value::as_str),
-        payload
-            .get("target_status")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        payload
-            .get("target_finish_reason")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        payload
-            .get("flow_reason")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        payload
-            .get("has_flow_mode")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        payload
-            .get("has_flow_phase_key")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    ))
+            .unwrap_or(false);
+        if !accepted {
+            let reject_kind = obj
+                .get("rejectKind")
+                .and_then(Value::as_str)
+                .unwrap_or("finish_reason_rewrite");
+            let log_msg = if reject_kind == "status_rewrite" {
+                format!("[Task {task_id}] rejected terminal rewrite {current_status} -> {target_status}")
+            } else {
+                let ex_str = existing_finish_reason.unwrap_or("None");
+                format!(
+                    "[Task {task_id}] rejected finish-reason rewrite {ex_str} -> {target_finish_reason}"
+                )
+            };
+            obj.insert("rejectLog".to_string(), Value::String(log_msg));
+            obj.insert(
+                "clearPendingPersistence".to_string(),
+                Value::Bool(
+                    payload
+                        .get("persistence_was_pending")
+                        .and_then(Value::as_bool)
+                        == Some(false),
+                ),
+            );
+        } else {
+            let first = obj.get("first").and_then(Value::as_bool).unwrap_or(false);
+            let set_flow = obj.get("setFlow").and_then(Value::as_bool).unwrap_or(false);
+            let flow_stop_reason = obj
+                .get("flowStopReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut updates = Map::new();
+            updates.insert(
+                "status".to_string(),
+                Value::String(target_status.to_string()),
+            );
+            updates.insert(
+                "finishReason".to_string(),
+                Value::String(target_finish_reason.to_string()),
+            );
+            updates.insert("_chat_terminal_stamped".to_string(), Value::Bool(true));
+            let has_finished_at = payload
+                .get("has_finished_at")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_finished_at {
+                if let Some(now) = payload.get("now").filter(|v| v.is_number()) {
+                    updates.insert("finished_at".to_string(), now.clone());
+                }
+            }
+            if set_flow {
+                updates.insert("_flow_phase".to_string(), Value::String("done".to_string()));
+                updates.insert(
+                    "_flow_stop_reason".to_string(),
+                    Value::String(flow_stop_reason),
+                );
+            }
+            obj.insert("taskUpdates".to_string(), Value::Object(updates));
+            obj.insert(
+                "clearPendingPersistence".to_string(),
+                Value::Bool(
+                    !first
+                        && payload
+                            .get("persistence_was_pending")
+                            .and_then(Value::as_bool)
+                            == Some(false),
+                ),
+            );
+        }
+    }
+    Ok(res)
 }
 
 pub fn rpc_interruption_reason(payload: &Value) -> RpcResult<Value> {

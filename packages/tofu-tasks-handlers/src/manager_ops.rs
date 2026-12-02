@@ -256,6 +256,19 @@ pub fn prepare_checkpoint_state(payload: &Value) -> Result<Value, RpcError> {
     let known_version = is_strict_int(payload.get("known_version"));
     let guarded = guard_contract == expected_guard && known_version.is_some_and(|v| v >= 0);
 
+    let admission_checkpoint = payload
+        .get("admission_budget_seconds")
+        .is_some_and(|v| !v.is_null());
+    let nonterminal_checkpoint = matches!(status.as_str(), "pending" | "running");
+    let best_effort_checkpoint = nonterminal_checkpoint && !admission_checkpoint;
+    let running_checkpoint = status == "running";
+    let maximum_attempts = if best_effort_checkpoint { 2 } else { 5 };
+    let command_options = if running_checkpoint {
+        json!({"priority": "maintenance"})
+    } else {
+        json!({})
+    };
+
     Ok(json!({
         "cache_prefix_hwm_candidate": hwm,
         "last_turn_cache_read_candidate": last_read,
@@ -263,6 +276,12 @@ pub fn prepare_checkpoint_state(payload: &Value) -> Result<Value, RpcError> {
         "cache_settings_requested": hwm.is_some() || last_read.is_some(),
         "guarded": guarded,
         "expected_version": known_version.unwrap_or(0),
+        "admission_checkpoint": admission_checkpoint,
+        "nonterminal_checkpoint": nonterminal_checkpoint,
+        "best_effort_checkpoint": best_effort_checkpoint,
+        "running_checkpoint": running_checkpoint,
+        "maximum_attempts": maximum_attempts,
+        "command_options": command_options,
     }))
 }
 
@@ -757,7 +776,182 @@ pub fn compute_coalescer_max_chars(
 
 // ── RPC entry points ────────────────────────────────────────────────────────
 
+fn is_usage_transient_key(key: &str) -> bool {
+    matches!(key, "_wire_fp" | "_wire_static" | "_wire_routing") || key.starts_with("_wire_")
+}
+
+pub fn sanitize_usage_for_persist(usage: &Value) -> Value {
+    let Some(obj) = usage.as_object() else {
+        return usage.clone();
+    };
+    let mut clean = Map::new();
+    for (k, v) in obj {
+        if !is_usage_transient_key(k) {
+            clean.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(clean)
+}
+
+pub fn sanitize_api_rounds_for_persist(api_rounds: &Value) -> Value {
+    let Some(arr) = api_rounds.as_array() else {
+        return api_rounds.clone();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(obj) = item.as_object() {
+            if let Some(u) = obj.get("usage").filter(|v| v.is_object()) {
+                let mut cloned = obj.clone();
+                cloned.insert("usage".to_string(), sanitize_usage_for_persist(u));
+                out.push(Value::Object(cloned));
+                continue;
+            }
+        }
+        out.push(item.clone());
+    }
+    Value::Array(out)
+}
+
+pub fn extract_result_meta_fields_from_task(payload: &Value) -> Value {
+    let task = payload.get("task").unwrap_or(&Value::Null);
+    let t = |k: &str| task.get(k);
+    let mut f = Map::new();
+    let content_epoch = t("_contentEpoch").and_then(Value::as_i64).unwrap_or(0);
+    f.insert("contentEpoch".to_string(), json!(content_epoch));
+    if let Some(v) = payload.get("worker_exit_key") {
+        f.insert("workerExitKey".to_string(), v.clone());
+    }
+    if let Some(v) = payload.get("worker_exit") {
+        f.insert("workerExit".to_string(), v.clone());
+    } else if let Some(v) = t("_conversationWorkerExit").filter(|v| truthy(Some(v))) {
+        f.insert("workerExit".to_string(), v.clone());
+    }
+    f.insert(
+        "isConversationAttempt".to_string(),
+        Value::Bool(truthy(payload.get("is_conversation_attempt"))),
+    );
+    f.insert("turnId".to_string(), Value::String(s(t("_turnId"))));
+    f.insert("attemptId".to_string(), Value::String(s(t("_attemptId"))));
+    for (dst, src) in [
+        ("finishReason", "finishReason"),
+        ("streamState", "streamState"),
+        ("_abort_reason", "_abort_reason"),
+        ("preset", "preset"),
+        ("toolSummary", "toolSummary"),
+        ("fallbackModel", "_fallback_model"),
+        ("fallbackReason", "_fallback_reason"),
+        ("fallbackKind", "_fallback_kind"),
+        ("taskId", "id"),
+        ("model", "model"),
+        ("provider_id", "provider_id"),
+        ("thinkingDepth", "thinkingDepth"),
+        ("affinityKey", "_affinityKey"),
+        ("userId", "_userId"),
+        ("_responsesItems", "_responsesItems"),
+        ("_anthropicContentBlocks", "_anthropicContentBlocks"),
+        ("programRuns", "programRuns"),
+        ("programmaticAdoptionNudges", "_programmaticAdoptionNudges"),
+        ("toolRoundTripNudges", "_toolRoundTripNudges"),
+        ("waitingOn", "_waiting_on"),
+        ("compactionUsage", "compactionUsage"),
+        ("modifiedFiles", "modifiedFiles"),
+        ("modifiedFileList", "modifiedFileList"),
+        ("flowTrace", "_flow_trace"),
+        ("flowLabel", "_flow_label"),
+        ("flowStopReason", "_flow_stop_reason"),
+    ] {
+        if let Some(v) = t(src) {
+            f.insert(dst.to_string(), v.clone());
+        }
+    }
+    if let Some(u) = payload.get("sanitized_usage").filter(|v| !v.is_null()) {
+        f.insert("usage".to_string(), u.clone());
+    } else if let Some(u) = t("usage").filter(|v| truthy(Some(v))) {
+        f.insert("usage".to_string(), sanitize_usage_for_persist(u));
+    }
+    f.insert(
+        "fallbackFrom".to_string(),
+        t("_fallback_from")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new())),
+    );
+    if let Some(ed) = t("_eventDeliveryReceipt").filter(|v| truthy(Some(v))) {
+        f.insert("eventDelivery".to_string(), ed.clone());
+    }
+    if let Some(rs) = t("_route_snapshot").filter(|v| v.is_object()) {
+        f.insert("routeSnapshot".to_string(), rs.clone());
+    }
+    f.insert(
+        "reconnectable".to_string(),
+        Value::Bool(truthy(t("_reconnectable"))),
+    );
+    let cost_exp = t("costExperiment")
+        .filter(|v| truthy(Some(v)))
+        .or_else(|| t("_costExperiment").filter(|v| truthy(Some(v))));
+    if let Some(ce) = cost_exp {
+        f.insert("costExperiment".to_string(), ce.clone());
+    }
+    if let Some(v) = payload.get("orch_decisions").filter(|v| !v.is_null()) {
+        f.insert("toolOrchestrationDecisions".to_string(), v.clone());
+    }
+    if let Some(v) = payload.get("todo_state").filter(|v| !v.is_null()) {
+        f.insert("todoState".to_string(), v.clone());
+    }
+    if let Some(ar) = payload.get("sanitized_api_rounds").filter(|v| !v.is_null()) {
+        f.insert("apiRounds".to_string(), ar.clone());
+    } else if let Some(ar) = t("apiRounds").filter(|v| truthy(Some(v))) {
+        f.insert("apiRounds".to_string(), sanitize_api_rounds_for_persist(ar));
+    }
+    if let Some(Value::Bool(b)) = t("_executionActualsComplete") {
+        f.insert("usageComplete".to_string(), Value::Bool(*b));
+    }
+    f.insert(
+        "nativePricingRequired".to_string(),
+        Value::Bool(t("_nativePricingRequired") == Some(&Value::Bool(true))),
+    );
+    if let Some(v) = payload.get("native_terminal_meta").filter(|v| !v.is_null()) {
+        f.insert("nativeTerminalMeta".to_string(), v.clone());
+    }
+    if let Some(hist) = t("_promptAdmissionHistory").filter(|v| truthy(Some(v))) {
+        f.insert("promptAdmissionHistory".to_string(), hist.clone());
+    }
+    f.insert(
+        "modifiedFilesTruncated".to_string(),
+        Value::Bool(truthy(t("modifiedFilesTruncated"))),
+    );
+    f.insert("flowMode".to_string(), Value::Bool(truthy(t("flow_mode"))));
+    f.insert(
+        "flowPhase".to_string(),
+        t("_flow_phase")
+            .cloned()
+            .unwrap_or_else(|| Value::String("working".to_string())),
+    );
+    f.insert(
+        "flowIteration".to_string(),
+        t("_flow_iteration").cloned().unwrap_or(json!(0)),
+    );
+    f.insert(
+        "flowProjection".to_string(),
+        t("_flow_projection")
+            .cloned()
+            .unwrap_or_else(|| Value::String("flow".to_string())),
+    );
+    if let Some(cur) = t("_flow_current_turn").filter(|v| v.is_object()) {
+        f.insert("flowCurrentTurn".to_string(), cur.clone());
+    }
+    Value::Object(f)
+}
+
 pub fn rpc_build_result_meta_base(payload: &Value) -> Result<Value, RpcError> {
+    if payload.get("fields").is_some_and(Value::is_object) {
+        return Ok(build_result_meta_base(
+            payload.get("fields").unwrap_or(&Value::Null),
+        ));
+    }
+    if payload.get("task").is_some_and(Value::is_object) {
+        let extracted = extract_result_meta_fields_from_task(payload);
+        return Ok(build_result_meta_base(&extracted));
+    }
     Ok(build_result_meta_base(
         payload.get("fields").unwrap_or(&Value::Null),
     ))

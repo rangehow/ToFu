@@ -1926,9 +1926,17 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
             ))
         }
 
-        _ => Err(RpcError::value_error(format!(
-            "unknown delivery_and_events op: {op}"
-        ))),
+        _ => {
+            if let Some(res) = crate::deep_delivery_events::dispatch(op, payload)? {
+                return Ok(res);
+            }
+            if let Some(res) = crate::deep_costs_lifecycle::dispatch_delivery(op, payload)? {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown delivery_and_events op: {op}"
+            )))
+        }
     }
 }
 

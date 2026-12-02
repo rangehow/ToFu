@@ -214,9 +214,14 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
             working_tool_sources_match_quote_spans(payload)
         }
         "lifecycle_and_delivery.message_input_select_whole" => message_input_select_whole(payload),
-        _ => Err(RpcError::value_error(format!(
-            "unknown lifecycle_and_delivery op: {op}"
-        ))),
+        _ => {
+            if let Some(res) = crate::deep_costs_lifecycle::dispatch_lifecycle(op, payload)? {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown lifecycle_and_delivery op: {op}"
+            )))
+        }
     }
 }
 

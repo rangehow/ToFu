@@ -54,16 +54,19 @@ _BIN_NAME = (
     else 'tofu-tasks-handlers-cli'
 )
 
-# Bind stdlib JSON codecs at import time so internal Rust IPC framing is
-# unaffected when callers or tests monkeypatch `json.dumps` / `json.loads`.
+# Bind stdlib JSON codecs and subprocess Popen at import time so internal Rust
+# IPC framing is unaffected when callers or tests monkeypatch `json` or
+# `subprocess`.
 _JSON_DUMPS = json.dumps
 _JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
 
 _lock = threading.Lock()
 _explicit_bin: str = ''
 _initial_path_bin: str = shutil.which('tofu-tasks-handlers-cli') or ''
 _cached_auto_bin: str = ''
 _daemon_bin: str = ''
+_daemon_mtime: float = 0.0
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
@@ -224,11 +227,12 @@ def resolve_cli_bin() -> str:
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin, _daemon_pid
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
     proc = _daemon_proc
     pid = _daemon_pid
     _daemon_proc = None
     _daemon_bin = ''
+    _daemon_mtime = 0.0
     _daemon_pid = 0
     if proc is not None and pid == os.getpid():
         try:
@@ -249,6 +253,20 @@ def _close_daemon_locked() -> None:
                 )
 
 
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and daemon pipes in forked child processes."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_mtime = 0.0
+    _daemon_pid = 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -256,22 +274,28 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid, _daemon_gen
     pid = os.getpid()
     binary = resolve_cli_bin()
+    try:
+        bin_mtime = Path(binary).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
     if (
         _daemon_proc is not None
         and _daemon_pid == pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
+        and _daemon_mtime == bin_mtime
     ):
         return _daemon_proc
     if _daemon_proc is not None and _daemon_pid != pid:
         _daemon_proc = None
         _daemon_bin = ''
+        _daemon_mtime = 0.0
         _daemon_pid = 0
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, 'jsonl'],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -281,6 +305,7 @@ def _ensure_daemon_locked() -> subprocess.Popen:
         bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_mtime = bin_mtime
     _daemon_pid = pid
     _daemon_gen += 1
     return _daemon_proc

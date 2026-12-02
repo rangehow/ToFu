@@ -36,9 +36,9 @@ use tofu_harness_db::ffi::{
 use tofu_harness_db::{
     hash_json_value, start_server, CheckpointInput, ConflictDomain, ConflictPolicy,
     CreateSessionRequest, Durability, EncryptionKey, ExecutionFrame, HarnessConfig, HarnessDb,
-    HarnessError, HybridQuery, MemoryUpsert, OutboxEventInput, RecoveryDisposition, Scope,
-    ServerConfig, StepInput, StepRole, StepStatus, TemporalBoost, TokenUsage, ToolCallRecord,
-    ToolEffectRecord, ToolEffectState,
+    HarnessError, HybridQuery, LocalObjectStore, MemoryUpsert, OutboxEventInput,
+    RecoveryDisposition, Scope, ServerConfig, StepInput, StepRole, StepStatus, TemporalBoost,
+    TokenUsage, ToolCallRecord, ToolEffectRecord, ToolEffectState, VectorQuantization,
 };
 use tokio::net::TcpStream;
 
@@ -1797,4 +1797,655 @@ fn cli_init_inspect_verify_backup_restore_salvage() {
         salvage_dir.to_str().unwrap(),
     ]);
     assert_eq!(salvage["branches_corrupted"], 0);
+}
+
+// ============================================================================
+// 10. Wave 5: COW-Root HybridReadCache, SQ8/FP32 Compat, Cloud Sync & Auto-Maint
+// ============================================================================
+
+#[test]
+fn hybrid_read_cache_cow_root_invalidation_and_sq8_fp32_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sq8-cache-db");
+    let scope = Scope::new("tenant-cache", "alice").unwrap();
+
+    {
+        let db = HarnessDb::open(&db_path, HarnessConfig::default()).unwrap();
+        assert_eq!(db.vector_quantization(), VectorQuantization::Sq8);
+
+        let sess = db
+            .create_session(
+                &scope,
+                CreateSessionRequest {
+                    session_id: Some("sess-cache".into()),
+                    title: "COW Cache Test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        db.upsert_memory(
+            &scope,
+            &sess.session_id,
+            "main",
+            MemoryUpsert {
+                id: "m-rust".into(),
+                namespace: "kb".into(),
+                text: "Pure Rust COW B+Tree with SQ8 quantized embeddings".into(),
+                embedding: Some(vec![0.95, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                metadata: json!({"tier": "core"}),
+                created_at_ms: Some(1_000),
+            },
+        )
+        .unwrap();
+        db.upsert_memory(
+            &scope,
+            &sess.session_id,
+            "main",
+            MemoryUpsert {
+                id: "m-sql".into(),
+                namespace: "kb".into(),
+                text: "Read-only analytical SQL over virtual tables".into(),
+                embedding: Some(vec![0.0, 0.0, 0.95, 0.05, 0.0, 0.0, 0.0, 0.0]),
+                metadata: json!({"tier": "analytics"}),
+                created_at_ms: Some(2_000),
+            },
+        )
+        .unwrap();
+
+        let q = HybridQuery::hybrid(
+            "SQ8 quantized embeddings",
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            5,
+        );
+
+        // 1st search on `main` -> cache miss (compiles immutable snapshot for main's COW root).
+        let h1 = db.search_memory(&scope, &sess.session_id, "main", &q).unwrap();
+        assert_eq!(h1[0].doc_id, "m-rust");
+        assert_eq!(db.hybrid_cache().misses(), 1);
+        assert_eq!(db.hybrid_cache().hits(), 0);
+
+        // 2nd & 3rd searches on unchanged `main` root -> pure in-memory cache hits!
+        let h2 = db.search_memory(&scope, &sess.session_id, "main", &q).unwrap();
+        let h3 = db.search_memory(&scope, &sess.session_id, "main", &q).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h2, h3);
+        assert_eq!(db.hybrid_cache().misses(), 1);
+        assert_eq!(db.hybrid_cache().hits(), 2);
+
+        // O(1) fork shares identical COW root -> immediate cache hit on forked branch!
+        db.fork_branch(&scope, &sess.session_id, "main", "exp-cache", Value::Null)
+            .unwrap();
+        let hf1 = db
+            .search_memory(&scope, &sess.session_id, "exp-cache", &q)
+            .unwrap();
+        assert_eq!(hf1, h1);
+        assert_eq!(db.hybrid_cache().misses(), 1);
+        assert_eq!(db.hybrid_cache().hits(), 3);
+
+        // Mutate `exp-cache` -> COW root changes -> O(1) invalidation & zero staleness!
+        db.upsert_memory(
+            &scope,
+            &sess.session_id,
+            "exp-cache",
+            MemoryUpsert {
+                id: "m-fresh".into(),
+                namespace: "kb".into(),
+                text: "Fresh breakthrough SQ8 quantized embeddings vector acceleration".into(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                metadata: json!({"tier": "exp"}),
+                created_at_ms: Some(3_000),
+            },
+        )
+        .unwrap();
+
+        let hf2 = db
+            .search_memory(&scope, &sess.session_id, "exp-cache", &q)
+            .unwrap();
+        assert_eq!(hf2[0].doc_id, "m-fresh");
+        assert_eq!(db.hybrid_cache().misses(), 2);
+
+        // `main` still hits its unchanged root cache and NEVER sees `m-fresh`!
+        let h4 = db.search_memory(&scope, &sess.session_id, "main", &q).unwrap();
+        assert_eq!(h4[0].doc_id, "m-rust");
+        assert!(h4.iter().all(|h| h.doc_id != "m-fresh"));
+        assert_eq!(db.hybrid_cache().hits(), 4);
+    }
+
+    // Reopen existing SQ8 store with FP32 write mode -> mixed SQ8 + FP32 reads seamlessly!
+    let db_fp32 = HarnessDb::open(
+        &db_path,
+        HarnessConfig::default().with_vector_quantization(VectorQuantization::Fp32),
+    )
+    .unwrap();
+    assert_eq!(db_fp32.vector_quantization(), VectorQuantization::Fp32);
+    db_fp32
+        .upsert_memory(
+            &scope,
+            "sess-cache",
+            "main",
+            MemoryUpsert {
+                id: "m-fp32".into(),
+                namespace: "kb".into(),
+                text: "Full precision FP32 embedding alongside SQ8".into(),
+                embedding: Some(vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                metadata: json!({"fmt": "fp32"}),
+                created_at_ms: Some(4_000),
+            },
+        )
+        .unwrap();
+
+    let hit_sq8 = db_fp32
+        .search_memory(
+            &scope,
+            "sess-cache",
+            "main",
+            &HybridQuery::vector(vec![0.95, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 5),
+        )
+        .unwrap();
+    assert_eq!(hit_sq8[0].doc_id, "m-rust");
+
+    let hit_fp32 = db_fp32
+        .search_memory(
+            &scope,
+            "sess-cache",
+            "main",
+            &HybridQuery::vector(vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 5),
+        )
+        .unwrap();
+    assert_eq!(hit_fp32[0].doc_id, "m-fp32");
+}
+
+#[test]
+fn cloud_sync_push_single_branch_pod_hydration_and_pull_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud_dir = dir.path().join("cloud-bucket");
+    let pod_a_dir = dir.path().join("pod-a");
+    let pod_b_dir = dir.path().join("pod-b");
+    let pod_c_dir = dir.path().join("pod-c");
+    let scope = Scope::new("tenant-cloud", "pod-fleet").unwrap();
+
+    let store = LocalObjectStore::open(&cloud_dir).unwrap();
+
+    // Pod A creates a session with 12 divergent sibling branches containing steps & hybrid memories!
+    let pod_a = HarnessDb::open(
+        &pod_a_dir,
+        HarnessConfig {
+            durability: Durability::Normal,
+            ..HarnessConfig::default()
+        },
+    )
+    .unwrap();
+    pod_a
+        .create_session(
+            &scope,
+            CreateSessionRequest {
+                session_id: Some("sess-cloud".into()),
+                title: "Cloud Fleet Session".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    pod_a
+        .commit_frame(
+            &scope,
+            "sess-cloud",
+            "main",
+            ExecutionFrame {
+                steps: vec![StepInput::completed(StepRole::System, "Cloud root prompt")],
+                kv_puts: BTreeMap::from([("stage".into(), json!("root"))]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for i in 0..12u32 {
+        let br = format!("exp-{i:02}");
+        pod_a
+            .fork_branch(&scope, "sess-cloud", "main", &br, json!({"idx": i}))
+            .unwrap();
+        let mut kv = BTreeMap::new();
+        for k in 0..15u32 {
+            kv.insert(format!("b{i:02}:k{k:02}"), json!(format!("payload-{i:02}-{k:02}")));
+        }
+        pod_a
+            .commit_frame(
+                &scope,
+                "sess-cloud",
+                &br,
+                ExecutionFrame {
+                    steps: vec![StepInput::completed(
+                        StepRole::Assistant,
+                        format!("Discovery unique to branch exp-{i:02}"),
+                    )],
+                    kv_puts: kv,
+                    memory_upserts: vec![MemoryUpsert {
+                        id: format!("mem-{i:02}"),
+                        namespace: "cloud".into(),
+                        text: format!("Unique cloud memory token_{i:02} for worker {i:02}"),
+                        embedding: Some(vec![
+                            if i % 4 == 0 { 1.0 } else { 0.0 },
+                            if i % 4 == 1 { 1.0 } else { 0.0 },
+                            if i % 4 == 2 { 1.0 } else { 0.0 },
+                            if i % 4 == 3 { 1.0 } else { 0.0 },
+                        ]),
+                        metadata: json!({"branch": br}),
+                        created_at_ms: Some(1_000 + u64::from(i)),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    // Push #1 uploads all reachable blocks.
+    let push1 = pod_a.push_cloud(&store).unwrap();
+    assert_eq!(push1.manifest_generation, 1);
+    assert!(push1.blocks_uploaded > 10);
+    assert_eq!(push1.blocks_skipped_dedup, 0);
+
+    // Mutate only exp-03 and push #2 -> deduplicates almost all unchanged blocks!
+    pod_a
+        .commit_frame(
+            &scope,
+            "sess-cloud",
+            "exp-03",
+            ExecutionFrame {
+                steps: vec![StepInput::completed(
+                    StepRole::Assistant,
+                    "Second turn on exp-03",
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let push2 = pod_a.push_cloud(&store).unwrap();
+    assert_eq!(push2.manifest_generation, 2);
+    assert!(
+        push2.blocks_skipped_dedup > push1.blocks_uploaded / 2,
+        "expected strong dedup on incremental push: push1={push1:?}, push2={push2:?}"
+    );
+
+    // Pod B: Single-Branch Cold-Start Pod Hydration for ONLY `exp-03`!
+    let (pod_b, pull_b) = HarnessDb::hydrate_session_branch(
+        &pod_b_dir,
+        &store,
+        HarnessConfig::default(),
+        scope.clone(),
+        "sess-cloud",
+        "exp-03",
+    )
+    .unwrap();
+    assert_eq!(pull_b.manifest_generation, 2);
+    assert_eq!(pull_b.branches_hydrated, 1);
+    assert!(
+        pull_b.blocks_downloaded < push2.total_reachable_blocks / 2,
+        "single-branch pod must skip sibling branches: pull_b={pull_b:?}, push2={push2:?}"
+    );
+
+    // Pod B can immediately read steps, hybrid search, list branches (ONLY exp-03!), and commit!
+    let b_branches = pod_b.list_branches(&scope, "sess-cloud").unwrap();
+    assert_eq!(b_branches.len(), 1);
+    assert_eq!(b_branches[0].branch, "exp-03");
+
+    let b_steps = pod_b.list_steps(&scope, "sess-cloud", "exp-03", 0, None).unwrap();
+    assert_eq!(b_steps.len(), 3);
+    assert_eq!(b_steps[2].content, "Second turn on exp-03");
+
+    let b_hits = pod_b
+        .search_memory(
+            &scope,
+            "sess-cloud",
+            "exp-03",
+            &HybridQuery::hybrid("token_03", vec![0.0, 0.0, 0.0, 1.0], 5),
+        )
+        .unwrap();
+    assert_eq!(b_hits[0].doc_id, "mem-03");
+
+    // Pod C (already open) pulls remote `exp-07` into local `imported-07`!
+    let pod_c = HarnessDb::open(&pod_c_dir, HarnessConfig::default()).unwrap();
+    let pull_c = pod_c
+        .pull_branch_from_cloud(&store, scope.clone(), "sess-cloud", "exp-07", "imported-07")
+        .unwrap();
+    assert_eq!(pull_c.branches_hydrated, 1);
+    assert!(pull_c.blocks_downloaded > 0);
+
+    let c_steps = pod_c
+        .list_steps(&scope, "sess-cloud", "imported-07", 0, None)
+        .unwrap();
+    assert_eq!(c_steps.len(), 2);
+    assert_eq!(c_steps[1].content, "Discovery unique to branch exp-07");
+
+    let c_hits = pod_c
+        .search_memory(
+            &scope,
+            "sess-cloud",
+            "imported-07",
+            &HybridQuery::text("token_07", 5),
+        )
+        .unwrap();
+    assert_eq!(c_hits[0].doc_id, "mem-07");
+}
+
+#[test]
+fn auto_maintenance_background_worker_and_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("auto-maint-db");
+    let scope = Scope::new("tenant-maint", "daemon").unwrap();
+
+    {
+        let db = HarnessDb::open(
+            &db_path,
+            HarnessConfig {
+                durability: Durability::Normal,
+                ..HarnessConfig::default()
+            }
+            .with_auto_maintenance(true),
+        )
+        .unwrap();
+
+        let initial = db.maintenance_stats();
+        assert_eq!(initial.auto_checkpoints, 0);
+
+        db.create_session(
+            &scope,
+            CreateSessionRequest {
+                session_id: Some("sess-maint".into()),
+                title: "Auto Maintenance Stress".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Write >18 MiB of incompressible base64 KV payloads across balanced keys to cross
+        // WAL_ROTATION_BYTES (16 MiB) quickly without quadratic single-leaf amplification.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_incompressible = |raw_len: usize| -> String {
+            let mut buf = vec![0u8; raw_len];
+            for chunk in buf.chunks_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let b = seed.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        };
+
+        // 48 frames * 4 * 100 KiB (~133 KiB base64 each -> ~530 KiB/frame -> ~25 MiB raw / >18 MiB Zstd)
+        for batch in 0..48u32 {
+            let mut kv_puts = BTreeMap::new();
+            for j in 0..4u32 {
+                kv_puts.insert(
+                    format!("bulk:{batch:03}:{j:02}"),
+                    Value::String(next_incompressible(96 * 1024)),
+                );
+            }
+            db.commit_frame(
+                &scope,
+                "sess-maint",
+                "main",
+                ExecutionFrame {
+                    kv_puts,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if db.maintenance_stats().auto_checkpoints >= 1 {
+                break;
+            }
+        }
+
+        // Wait up to 10 seconds for the Condvar-driven maintenance worker to finish rotation.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut stats = db.maintenance_stats();
+        while stats.auto_checkpoints == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            stats = db.maintenance_stats();
+        }
+        assert!(
+            stats.auto_checkpoints >= 1,
+            "expected auto-maintenance checkpoint after >16 MiB WAL burst, got {stats:?}"
+        );
+        assert!(stats.last_wal_bytes_reclaimed > 0);
+    }
+
+    // Store passes full read-only offline verification cleanly after auto-maintenance shutdown!
+    let verify = HarnessDb::verify_offline(&db_path, None).unwrap();
+    assert!(verify.valid_control_slots >= 1);
+    assert!(verify.branches_verified >= 1);
+}
+
+#[tokio::test]
+async fn http_ffi_and_cli_cloud_sync_and_maintenance_wiring() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_a_dir = dir.path().join("srv-a");
+    let db_b_dir = dir.path().join("srv-b");
+    let cloud_dir = dir.path().join("cloud-local");
+    let cli_hydrated_dir = dir.path().join("cli-hydrated");
+
+    let db_a = Arc::new(HarnessDb::open(&db_a_dir, HarnessConfig::default()).unwrap());
+    let db_b = Arc::new(HarnessDb::open(&db_b_dir, HarnessConfig::default()).unwrap());
+
+    let srv_a = start_server(
+        Arc::clone(&db_a),
+        ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            bearer_token: None,
+            require_explicit_scope: false,
+        },
+    )
+    .await
+    .unwrap();
+    let srv_b = start_server(
+        Arc::clone(&db_b),
+        ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            bearer_token: None,
+            require_explicit_scope: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let scope_hdr = Some(("acme-http", "ops"));
+
+    // 1. Seed data on Server A via HTTP.
+    let (st, _) = http_call(
+        srv_a.local_addr(),
+        Method::POST,
+        "/v1/sessions",
+        None,
+        scope_hdr,
+        Some("application/json"),
+        Bytes::from(json!({"session_id": "s-http-sync", "title": "HTTP Cloud"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = http_call(
+        srv_a.local_addr(),
+        Method::POST,
+        "/v1/sessions/s-http-sync/branches/main/frames",
+        None,
+        scope_hdr,
+        Some("application/json"),
+        Bytes::from(
+            json!({"steps": [{"role": "user", "content": "Synced over HTTP cloud push"}]})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. GET /v1/stats/maintenance
+    let (st, body) = http_call(
+        srv_a.local_addr(),
+        Method::GET,
+        "/v1/stats/maintenance",
+        None,
+        scope_hdr,
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let maint_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(maint_json["auto_checkpoints"], 0);
+
+    // 3. POST /v1/cloud/push from Server A
+    let (st, body) = http_call(
+        srv_a.local_addr(),
+        Method::POST,
+        "/v1/cloud/push",
+        None,
+        scope_hdr,
+        Some("application/json"),
+        Bytes::from(json!({"local_store": cloud_dir.to_str().unwrap()}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+    let push_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(push_json["manifest_generation"], 1);
+    assert!(push_json["blocks_uploaded"].as_u64().unwrap() > 0);
+
+    // 4. POST /v1/cloud/pull-branch into Server B
+    let (st, body) = http_call(
+        srv_b.local_addr(),
+        Method::POST,
+        "/v1/cloud/pull-branch",
+        None,
+        scope_hdr,
+        Some("application/json"),
+        Bytes::from(
+            json!({
+                "session_id": "s-http-sync",
+                "remote_branch": "main",
+                "local_branch": "pulled-main",
+                "local_store": cloud_dir.to_str().unwrap()
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+    let pull_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pull_json["branches_hydrated"], 1);
+
+    let (st, body) = http_call(
+        srv_b.local_addr(),
+        Method::GET,
+        "/v1/sessions/s-http-sync/branches/pulled-main/steps",
+        None,
+        scope_hdr,
+        None,
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let steps_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(steps_json["steps"][0]["content"], "Synced over HTTP cloud push");
+
+    srv_a.shutdown().await;
+    srv_b.shutdown().await;
+    drop(db_a);
+    drop(db_b);
+
+    // 5. CLI `sync hydrate --session-id ... --branch ...` from the cloud store!
+    let bin = env!("CARGO_BIN_EXE_tofu-harness-db");
+    let out = Command::new(bin)
+        .args([
+            "sync",
+            "hydrate",
+            "--data-dir",
+            cli_hydrated_dir.to_str().unwrap(),
+            "--local-store",
+            cloud_dir.to_str().unwrap(),
+            "--tenant-id",
+            "acme-http",
+            "--owner-id",
+            "ops",
+            "--session-id",
+            "s-http-sync",
+            "--branch",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI sync hydrate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_pull: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_pull["branches_hydrated"], 1);
+
+    // 6. C-ABI `maintenance.stats`, `cloud.push`, and `cloud.pull_branch`!
+    let ffi_dir = dir.path().join("ffi-sync");
+    let ffi_cloud = dir.path().join("ffi-cloud");
+    let c_path = CString::new(ffi_dir.to_str().unwrap()).unwrap();
+    let mut handle: *mut TofuHarnessHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { tofu_harness_open(c_path.as_ptr(), TOFU_HARNESS_DURABILITY_STRICT, &mut handle) },
+        TOFU_HARNESS_OK
+    );
+
+    let ffi_exec = |op: &str, req: Value| -> (i32, Option<Value>, Option<Value>) {
+        let c_op = CString::new(op).unwrap();
+        let c_req = CString::new(req.to_string()).unwrap();
+        let mut out_resp: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            tofu_harness_exec_json(
+                handle,
+                c_op.as_ptr(),
+                c_req.as_ptr(),
+                &mut out_resp,
+                &mut out_err,
+            )
+        };
+        let resp_val = if !out_resp.is_null() {
+            let s = unsafe { CStr::from_ptr(out_resp) }.to_str().unwrap().to_string();
+            unsafe { tofu_harness_free_string(out_resp) };
+            Some(serde_json::from_str(&s).unwrap())
+        } else {
+            None
+        };
+        let err_val = if !out_err.is_null() {
+            let s = unsafe { CStr::from_ptr(out_err) }.to_str().unwrap().to_string();
+            unsafe { tofu_harness_free_string(out_err) };
+            Some(serde_json::from_str(&s).unwrap())
+        } else {
+            None
+        };
+        (rc, resp_val, err_val)
+    };
+
+    let (rc, resp, err) = ffi_exec("maintenance.stats", json!({}));
+    assert_eq!(rc, TOFU_HARNESS_OK, "err={err:?}");
+    assert_eq!(resp.unwrap()["auto_checkpoints"], 0);
+
+    let (rc, resp, err) = ffi_exec(
+        "cloud.pull_branch",
+        json!({
+            "scope": {"tenant_id": "acme-http", "owner_id": "ops"},
+            "session_id": "s-http-sync",
+            "remote_branch": "main",
+            "local_branch": "ffi-pulled",
+            "local_store": cloud_dir.to_str().unwrap()
+        }),
+    );
+    assert_eq!(rc, TOFU_HARNESS_OK, "err={err:?}");
+    assert_eq!(resp.unwrap()["branches_hydrated"], 1);
+
+    let (rc, resp, err) = ffi_exec(
+        "cloud.push",
+        json!({"local_store": ffi_cloud.to_str().unwrap()}),
+    );
+    assert_eq!(rc, TOFU_HARNESS_OK, "err={err:?}");
+    assert_eq!(resp.unwrap()["manifest_generation"], 1);
+
+    unsafe { tofu_harness_close(handle) };
 }

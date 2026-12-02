@@ -32,12 +32,18 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tofu_engine::{
-    BackupReport, BlockId, BranchOrigin, CheckpointReport, ConflictPolicy, Durability,
-    EncryptionKey, EngineConfig, EngineError, GcReport, PackReport, ReadSnapshot, RestoreReport,
-    SalvageReport, Scope, TofuEngine, TreeDiff, VerifyReport, Vfs, DEFAULT_BLOCK_CACHE_BYTES,
-    MAIN_BRANCH,
+    BackupReport, BlockId, BranchOrigin, CheckpointReport, CloudPullReport, CloudPushReport,
+    ConflictPolicy, Durability, EncryptionKey, EngineConfig, EngineError, GcReport,
+    HydrationFilter, LocalObjectStore, MaintenanceStats, ObjectStore, PackReport, ReadSnapshot,
+    RestoreReport, SalvageReport, Scope, TofuEngine, TreeDiff, VerifyReport, Vfs,
+    DEFAULT_BLOCK_CACHE_BYTES, MAIN_BRANCH,
 };
-use tofu_harness_index::{HybridDoc, HybridHit, HybridIndex, HybridQuery, IndexScope};
+#[cfg(feature = "s3")]
+use tofu_engine::{S3Config, S3ObjectStore};
+use tofu_harness_index::{
+    DistanceMetric, HybridDoc, HybridHit, HybridIndex, HybridQuery, HybridReadCache, IndexScope,
+    VectorQuantization,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -94,6 +100,17 @@ pub struct HarnessConfig {
     pub block_cache_bytes: usize,
     /// Broadcast ring-buffer capacity for real-time commit event subscribers.
     pub event_channel_capacity: usize,
+    /// Enables automatic background WAL checkpointing, `.pseg` packing, and GC
+    /// whenever uncheckpointed WAL bytes reach [`tofu_engine::WAL_ROTATION_BYTES`] (`16 MiB`).
+    ///
+    /// Defaults to `false` for deterministic tests; opt in via
+    /// [`HarnessConfig::with_auto_maintenance`] for long-running production stores.
+    pub auto_maintenance: bool,
+    /// Vector quantization format used when indexing new hybrid memory embeddings.
+    ///
+    /// Defaults to [`VectorQuantization::Sq8`] (~3.6-4x smaller embeddings with
+    /// 0.96-1.00 Recall@10); reads remain 100% backward-compatible with FP32 stores.
+    pub vector_quantization: VectorQuantization,
 }
 
 impl Default for HarnessConfig {
@@ -103,6 +120,31 @@ impl Default for HarnessConfig {
             encryption_key: None,
             block_cache_bytes: DEFAULT_BLOCK_CACHE_BYTES,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
+            auto_maintenance: false,
+            vector_quantization: VectorQuantization::Sq8,
+        }
+    }
+}
+
+impl HarnessConfig {
+    /// Enables or disables automatic background WAL checkpointing, packing, and GC.
+    pub fn with_auto_maintenance(mut self, enabled: bool) -> Self {
+        self.auto_maintenance = enabled;
+        self
+    }
+
+    /// Selects the dense vector storage quantization mode (`Sq8` or `Fp32`).
+    pub fn with_vector_quantization(mut self, quantization: VectorQuantization) -> Self {
+        self.vector_quantization = quantization;
+        self
+    }
+
+    fn to_engine_config(&self) -> EngineConfig {
+        EngineConfig {
+            durability: self.durability,
+            encryption_key: self.encryption_key.clone(),
+            block_cache_bytes: self.block_cache_bytes,
+            auto_maintenance: self.auto_maintenance,
         }
     }
 }
@@ -186,26 +228,29 @@ pub struct HarnessDb {
     events_tx: broadcast::Sender<CommitEvent>,
     branch_locks: Mutex<BranchLockMap>,
     catalog_locks: Mutex<HashMap<Scope, Arc<Mutex<()>>>>,
+    vector_quantization: VectorQuantization,
+    hybrid_cache: Arc<HybridReadCache>,
 }
 
 impl HarnessDb {
-    /// Opens or initializes a `HarnessDb` at `path` using the local OS filesystem.
-    pub fn open(path: impl AsRef<Path>, config: HarnessConfig) -> Result<Self> {
-        let engine_cfg = EngineConfig {
-            durability: config.durability,
-            encryption_key: config.encryption_key,
-            block_cache_bytes: config.block_cache_bytes,
-        };
-        let engine = Arc::new(TofuEngine::open(path.as_ref(), engine_cfg)?);
+    fn from_engine(data_dir: PathBuf, engine: TofuEngine, config: &HarnessConfig) -> Self {
         let cap = config.event_channel_capacity.max(16);
         let (events_tx, _) = broadcast::channel(cap);
-        Ok(Self {
-            data_dir: path.as_ref().to_path_buf(),
-            engine,
+        Self {
+            data_dir,
+            engine: Arc::new(engine),
             events_tx,
             branch_locks: Mutex::new(HashMap::new()),
             catalog_locks: Mutex::new(HashMap::new()),
-        })
+            vector_quantization: config.vector_quantization,
+            hybrid_cache: Arc::new(HybridReadCache::new()),
+        }
+    }
+
+    /// Opens or initializes a `HarnessDb` at `path` using the local OS filesystem.
+    pub fn open(path: impl AsRef<Path>, config: HarnessConfig) -> Result<Self> {
+        let engine = TofuEngine::open(path.as_ref(), config.to_engine_config())?;
+        Ok(Self::from_engine(path.as_ref().to_path_buf(), engine, &config))
     }
 
     /// Opens or initializes a `HarnessDb` backed by a custom [`Vfs`] (e.g. `DeterministicVfs`).
@@ -214,21 +259,8 @@ impl HarnessDb {
         vfs: Arc<dyn Vfs>,
         config: HarnessConfig,
     ) -> Result<Self> {
-        let engine_cfg = EngineConfig {
-            durability: config.durability,
-            encryption_key: config.encryption_key,
-            block_cache_bytes: config.block_cache_bytes,
-        };
-        let engine = Arc::new(TofuEngine::open_with_vfs(path.as_ref(), vfs, engine_cfg)?);
-        let cap = config.event_channel_capacity.max(16);
-        let (events_tx, _) = broadcast::channel(cap);
-        Ok(Self {
-            data_dir: path.as_ref().to_path_buf(),
-            engine,
-            events_tx,
-            branch_locks: Mutex::new(HashMap::new()),
-            catalog_locks: Mutex::new(HashMap::new()),
-        })
+        let engine = TofuEngine::open_with_vfs(path.as_ref(), vfs, config.to_engine_config())?;
+        Ok(Self::from_engine(path.as_ref().to_path_buf(), engine, &config))
     }
 
     /// Returns a cloned handle to the underlying storage engine (used by SQL virtual tables).
@@ -290,9 +322,24 @@ impl HarnessDb {
         )
     }
 
-    fn hybrid_index() -> Result<HybridIndex> {
+    /// Returns a reference to the COW-root-keyed [`HybridReadCache`] accelerating
+    /// [`Self::search_memory`].
+    pub fn hybrid_cache(&self) -> &HybridReadCache {
+        &self.hybrid_cache
+    }
+
+    /// Returns the configured write-path vector quantization mode (`Sq8` or `Fp32`).
+    pub fn vector_quantization(&self) -> VectorQuantization {
+        self.vector_quantization
+    }
+
+    fn hybrid_index(&self) -> Result<HybridIndex> {
         let idx_scope = IndexScope::from_prefix(PREFIX_MEM_INDEX)?;
-        Ok(HybridIndex::cosine(idx_scope))
+        Ok(HybridIndex::with_quantization(
+            idx_scope,
+            DistanceMetric::Cosine,
+            self.vector_quantization,
+        ))
     }
 
     // ========================================================================
@@ -1076,7 +1123,7 @@ impl HarnessDb {
         // 3. Hybrid memory updates (atomic BM25 + HNSW maintenance!).
         let memories_merged = mem_upserts.len() + mem_deletes.len();
         if memories_merged > 0 {
-            let index = Self::hybrid_index()?;
+            let index = self.hybrid_index()?;
             for mem_id in mem_deletes {
                 tx.delete(mem_doc_key(&mem_id));
                 let mut kv = WriteTxKv::new(&mut tx);
@@ -1380,7 +1427,7 @@ impl HarnessDb {
         let memories_upserted = frame.memory_upserts.len();
         let memories_deleted = frame.memory_deletes.len();
         if memories_upserted > 0 || memories_deleted > 0 {
-            let index = Self::hybrid_index()?;
+            let index = self.hybrid_index()?;
             for del_id in frame.memory_deletes {
                 if del_id.is_empty() || del_id.as_bytes().contains(&0) {
                     return Err(HarnessError::InvalidArgument(
@@ -2045,7 +2092,7 @@ impl HarnessDb {
             updated_at_ms: now,
         };
 
-        let index = Self::hybrid_index()?;
+        let index = self.hybrid_index()?;
         {
             let mut kv = WriteTxKv::new(&mut tx);
             index.upsert(
@@ -2089,7 +2136,7 @@ impl HarnessDb {
         let existed = tx.get(&mem_doc_key(mem_id))?.is_some();
         tx.delete(mem_doc_key(mem_id));
 
-        let index = Self::hybrid_index()?;
+        let index = self.hybrid_index()?;
         let removed_idx = {
             let mut kv = WriteTxKv::new(&mut tx);
             index.delete(&mut kv, mem_id)?
@@ -2102,6 +2149,10 @@ impl HarnessDb {
 
     /// Executes a lock-free MVCC hybrid search (Okapi BM25 + HNSW Vector + RRF +
     /// metadata filtering + optional temporal boost) strictly scoped to `branch`'s COW root!
+    ///
+    /// Automatically accelerates repeated queries on an unchanged branch root via
+    /// the COW-root-keyed [`HybridReadCache`] with O(1) cryptographic invalidation
+    /// and zero stale reads.
     pub fn search_memory(
         &self,
         scope: &Scope,
@@ -2119,8 +2170,13 @@ impl HarnessDb {
             .engine
             .begin_read(scope, &phys)
             .map_err(|e| map_branch_err(e, scope, session_id, branch))?;
-        let index = Self::hybrid_index()?;
-        let hits = index.search(&ReadSnapshotKv::new(&snap), query)?;
+        let index = self.hybrid_index()?;
+        let kv = ReadSnapshotKv::new(&snap);
+        let Some(root_id) = snap.root_block_id() else {
+            // Empty branch (no root block yet): still validate query params and return empty hits.
+            return Ok(index.search(&kv, query)?);
+        };
+        let hits = index.search_cached(&kv, &self.hybrid_cache, *root_id.as_bytes(), query)?;
         Ok(hits)
     }
 
@@ -2435,8 +2491,159 @@ impl HarnessDb {
     }
 
     // ========================================================================
+    // Auto-Maintenance Telemetry & Cloud Object-Storage Synchronization
+    // ========================================================================
+
+    /// Returns cumulative counters recorded by the automatic background maintenance worker.
+    pub fn maintenance_stats(&self) -> MaintenanceStats {
+        self.engine.maintenance_stats()
+    }
+
+    /// Incrementally pushes all committed, reachable content-addressed blocks and a
+    /// CAS-fenced cloud manifest to `store` (S3, R2, MinIO, OSS, or local/NFS directory).
+    pub fn push_cloud(&self, store: &dyn ObjectStore) -> Result<CloudPushReport> {
+        Ok(self.engine.push_cloud(store)?)
+    }
+
+    /// Hydrates a brand-new local `HarnessDb` at `local_dir` from `store`.
+    ///
+    /// - [`HydrationFilter::FullStore`] downloads every session, branch, checkpoint pin,
+    ///   and deduplicated artifact in the remote store.
+    /// - [`HydrationFilter::SingleBranch`] performs Single-Branch Cold-Start Pod Hydration,
+    ///   downloading ONLY the blocks reachable from that branch's COW root and seeding a
+    ///   lightweight local session catalog entry if it maps to a `(session_id, branch)` pair.
+    pub fn hydrate_from_cloud(
+        local_dir: impl AsRef<Path>,
+        store: &dyn ObjectStore,
+        config: HarnessConfig,
+        filter: HydrationFilter,
+    ) -> Result<(Self, CloudPullReport)> {
+        let engine_cfg = config.to_engine_config();
+        let (engine, report) = TofuEngine::hydrate_from_cloud(
+            local_dir.as_ref(),
+            store,
+            engine_cfg,
+            filter.clone(),
+        )?;
+        let db = Self::from_engine(local_dir.as_ref().to_path_buf(), engine, &config);
+
+        if let HydrationFilter::SingleBranch { scope, branch_name } = filter {
+            if let Some((session_id, branch)) = parse_physical_branch_name(&branch_name) {
+                db.ensure_hydrated_session_catalog(&scope, session_id, branch)?;
+            }
+        }
+        Ok((db, report))
+    }
+
+    /// Single-branch cold-start pod hydration convenience wrapper.
+    ///
+    /// Computes the bijective internal branch key via [`session_branch_key`] and
+    /// downloads ONLY the COW B+Tree blocks reachable from `(scope, session_id, branch)`,
+    /// skipping all unrelated sibling branches on object storage.
+    pub fn hydrate_session_branch(
+        local_dir: impl AsRef<Path>,
+        store: &dyn ObjectStore,
+        config: HarnessConfig,
+        scope: Scope,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<(Self, CloudPullReport)> {
+        scope.validate()?;
+        validate_session_id(session_id)?;
+        validate_branch_name(branch)?;
+        let branch_name = session_branch_key(session_id, branch);
+        Self::hydrate_from_cloud(
+            local_dir,
+            store,
+            config,
+            HydrationFilter::SingleBranch {
+                scope: scope.clone(),
+                branch_name,
+            },
+        )
+        .map_err(|e| match e {
+            HarnessError::Engine(eng) => map_branch_err(eng, &scope, session_id, branch),
+            other => other,
+        })
+    }
+
+    /// Pulls a remote session branch's missing content-addressed blocks from `store`
+    /// into this already-open `HarnessDb` and mounts or updates it as `local_branch`,
+    /// ensuring local session and branch catalog metadata are registered cleanly.
+    pub fn pull_branch_from_cloud(
+        &self,
+        store: &dyn ObjectStore,
+        scope: Scope,
+        session_id: &str,
+        remote_branch: &str,
+        local_branch: &str,
+    ) -> Result<CloudPullReport> {
+        scope.validate()?;
+        validate_session_id(session_id)?;
+        validate_branch_name(remote_branch)?;
+        validate_branch_name(local_branch)?;
+
+        let remote_phys = session_branch_key(session_id, remote_branch);
+        let local_phys = session_branch_key(session_id, local_branch);
+
+        let lock = self.branch_lock(&scope, session_id, local_branch);
+        let _guard = lock.lock();
+
+        let report = self
+            .engine
+            .pull_branch_from_cloud(store, scope.clone(), &remote_phys, &local_phys)
+            .map_err(|e| map_branch_err(e, &scope, session_id, remote_branch))?;
+
+        self.ensure_hydrated_session_catalog(&scope, session_id, local_branch)?;
+        Ok(report)
+    }
+
+    // ========================================================================
     // Internal Helpers
     // ========================================================================
+
+    fn ensure_hydrated_session_catalog(
+        &self,
+        scope: &Scope,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<()> {
+        let cat_lock = self.catalog_lock(scope);
+        let _cat_guard = cat_lock.lock();
+
+        let cat_key = catalog_session_key(session_id);
+        let bmeta_key = catalog_branch_meta_key(session_id, branch);
+        let mut ctx = self.engine.begin_tx(scope, MAIN_BRANCH)?;
+        let now = now_ms();
+        let mut mutated = false;
+
+        if ctx.get(&cat_key)?.is_none() {
+            let session = Session {
+                session_id: session_id.to_string(),
+                title: String::new(),
+                default_branch: branch.to_string(),
+                metadata: Value::Null,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            ctx.put(cat_key, serde_json::to_vec(&session)?);
+            mutated = true;
+        }
+        if ctx.get(&bmeta_key)?.is_none() {
+            ctx.put(
+                bmeta_key,
+                serde_json::to_vec(&BranchCatalogMeta {
+                    metadata: Value::Null,
+                    created_at_ms: now,
+                })?,
+            );
+            mutated = true;
+        }
+        if mutated {
+            self.engine.commit_tx(ctx)?;
+        }
+        Ok(())
+    }
 
     fn ensure_base_pin(&self, scope: &Scope, phys_branch: &str, root_id: BlockId) -> Result<()> {
         let pin_id = base_pin_id(&root_id);
@@ -2581,9 +2788,94 @@ fn validate_kv_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Computes the bijective physical branch name in `TofuEngine` for a `(session_id, branch)` pair:
+/// `sb:{session_id.len()}:{session_id}:{branch}`.
+pub fn session_branch_key(session_id: &str, branch: &str) -> String {
+    physical_branch_name(session_id, branch)
+}
+
 /// Bijective physical branch name in `TofuEngine`: `sb:{session_id.len()}:{session_id}:{branch}`.
 pub(crate) fn physical_branch_name(session_id: &str, branch: &str) -> String {
     format!("sb:{}:{session_id}:{branch}", session_id.len())
+}
+
+/// Deserializable S3-compatible object store specification used by HTTP and C-ABI cloud endpoints.
+#[derive(Deserialize)]
+pub(crate) struct S3StoreSpec {
+    pub(crate) endpoint: String,
+    pub(crate) region: String,
+    pub(crate) bucket: String,
+    #[serde(default)]
+    pub(crate) prefix: String,
+    pub(crate) access_key_id: String,
+    pub(crate) secret_access_key: String,
+    #[serde(default)]
+    pub(crate) session_token: Option<String>,
+    #[serde(default)]
+    pub(crate) force_path_style: bool,
+}
+
+/// Deserializable cloud object store target accepting EITHER `local_store` OR `s3`.
+#[derive(Deserialize)]
+pub(crate) struct CloudStoreTargetSpec {
+    #[serde(default)]
+    pub(crate) local_store: Option<String>,
+    #[serde(default)]
+    pub(crate) s3: Option<S3StoreSpec>,
+}
+
+/// Constructs a boxed [`ObjectStore`] from a validated [`CloudStoreTargetSpec`].
+pub(crate) fn open_object_store_from_spec(
+    spec: CloudStoreTargetSpec,
+) -> Result<Box<dyn ObjectStore>> {
+    match (spec.local_store, spec.s3) {
+        (Some(dir), None) => {
+            if dir.trim().is_empty() {
+                return Err(HarnessError::InvalidArgument(
+                    "local_store path must not be empty".into(),
+                ));
+            }
+            Ok(Box::new(LocalObjectStore::open(dir)?))
+        }
+        (None, Some(s3_spec)) => {
+            #[cfg(feature = "s3")]
+            {
+                let cfg = S3Config {
+                    endpoint: s3_spec.endpoint,
+                    region: s3_spec.region,
+                    bucket: s3_spec.bucket,
+                    prefix: s3_spec.prefix,
+                    access_key_id: s3_spec.access_key_id,
+                    secret_access_key: s3_spec.secret_access_key,
+                    session_token: s3_spec.session_token,
+                    force_path_style: s3_spec.force_path_style,
+                };
+                Ok(Box::new(S3ObjectStore::new(cfg)?))
+            }
+            #[cfg(not(feature = "s3"))]
+            {
+                let _ = (
+                    s3_spec.endpoint,
+                    s3_spec.region,
+                    s3_spec.bucket,
+                    s3_spec.prefix,
+                    s3_spec.access_key_id,
+                    s3_spec.secret_access_key,
+                    s3_spec.session_token,
+                    s3_spec.force_path_style,
+                );
+                Err(HarnessError::InvalidArgument(
+                    "S3 cloud sync requires compiling tofu-harness-db with the 's3' feature".into(),
+                ))
+            }
+        }
+        (Some(_), Some(_)) => Err(HarnessError::InvalidArgument(
+            "specify either 'local_store' or 's3', not both".into(),
+        )),
+        (None, None) => Err(HarnessError::InvalidArgument(
+            "missing required cloud target: specify either 'local_store' or 's3'".into(),
+        )),
+    }
 }
 
 pub(crate) fn parse_physical_branch_name(phys: &str) -> Option<(&str, &str)> {

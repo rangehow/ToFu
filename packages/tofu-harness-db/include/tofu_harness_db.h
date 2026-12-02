@@ -69,7 +69,8 @@ void tofu_harness_close(TofuHarnessHandle *handle);
  *   Checkpoints: "put_checkpoint", "get_checkpoint", "list_checkpoints", "time_travel_fork"
  *   Artifacts:   "put_artifact", "get_artifact"
  *   Analytics:   "sql.query"
- *   Maintenance: "checkpoint_storage", "collect_garbage", "backup_incremental"
+ *   Cloud Sync:  "cloud.push", "cloud.pull_branch"
+ *   Maintenance: "checkpoint_storage", "collect_garbage", "backup_incremental", "maintenance.stats"
  *
  * On TOFU_HARNESS_OK, `*out_resp_json` receives a NUL-terminated JSON string.
  * On error, `*out_err_json` (if non-NULL) receives a structured JSON error string.

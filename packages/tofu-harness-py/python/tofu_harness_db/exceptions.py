@@ -15,10 +15,12 @@ HarnessDbError: type[Exception] = native.HarnessDbError
 BranchConflictError: type[Exception] = native.BranchConflictError
 NotFoundError: type[Exception] = native.NotFoundError
 IdempotencyConflictError: type[Exception] = native.IdempotencyConflictError
+SqlAuthorizerDeniedError: type[Exception] = native.SqlAuthorizerDeniedError
 
 __all__ = [
     "BranchConflictError",
     "HarnessDbError",
     "IdempotencyConflictError",
     "NotFoundError",
+    "SqlAuthorizerDeniedError",
 ]

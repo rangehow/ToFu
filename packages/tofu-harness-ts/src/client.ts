@@ -33,6 +33,9 @@ import {
   type CheckpointInput,
   type CheckpointRecord,
   type ClientScope,
+  type CloudPullReport,
+  type CloudPushReport,
+  type CloudStoreTarget,
   type CommitEvent,
   type ContextCursor,
   type CreateSessionRequest,
@@ -46,13 +49,16 @@ import {
   type HybridQuery,
   type JsonValue,
   type ListStepsOptions,
+  type MaintenanceStats,
   type MemoryId,
   type MemoryRecord,
   type MemoryUpsert,
   type MergeConflictPolicy,
+  type PullBranchFromCloudRequest,
   type PutArtifactOptions,
   type Session,
   type SessionId,
+  type SqlQueryResult,
   type StepId,
   type StepNode,
   type SubscribeEventsOptions,
@@ -887,6 +893,36 @@ export class HarnessDbClient {
       "GET",
       `/v1/artifacts/${encodeSegment(artifactId)}?meta=true`,
     );
+  }
+
+  // --------------------------------------------------------------------------
+  // Declarative Analytical SQL, Cloud Object-Storage Sync & Maintenance Stats
+  // --------------------------------------------------------------------------
+
+  /** Executes a strictly read-only, tenant-scoped analytical SQL query (`POST /v1/sql`). */
+  async querySql(sql: string, params: JsonValue[] = []): Promise<SqlQueryResult> {
+    return this.requestJson<SqlQueryResult>("POST", "/v1/sql", {
+      body: { sql, params },
+    });
+  }
+
+  /** Incrementally pushes committed reachable blocks & CAS manifest to cloud/local storage (`POST /v1/cloud/push`). */
+  async pushCloud(target: CloudStoreTarget): Promise<CloudPushReport> {
+    return this.requestJson<CloudPushReport>("POST", "/v1/cloud/push", {
+      body: target,
+    });
+  }
+
+  /** Pulls a remote branch's missing blocks from cloud/local storage and mounts it locally (`POST /v1/cloud/pull-branch`). */
+  async pullBranchFromCloud(req: PullBranchFromCloudRequest): Promise<CloudPullReport> {
+    return this.requestJson<CloudPullReport>("POST", "/v1/cloud/pull-branch", {
+      body: req,
+    });
+  }
+
+  /** Retrieves cumulative background auto-maintenance counters (`GET /v1/stats/maintenance`). */
+  async maintenanceStats(): Promise<MaintenanceStats> {
+    return this.requestJson<MaintenanceStats>("GET", "/v1/stats/maintenance");
   }
 
   // --------------------------------------------------------------------------

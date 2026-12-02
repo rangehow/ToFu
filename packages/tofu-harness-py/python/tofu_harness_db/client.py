@@ -32,6 +32,8 @@ from .types import (
     CertifiedContextDeltaDict,
     CheckpointRecordDict,
     CheckpointReportDict,
+    CloudPullReportDict,
+    CloudPushReportDict,
     ConflictPolicy,
     ContextCursorDict,
     Durability,
@@ -39,13 +41,16 @@ from .types import (
     FrontierRecoveryReportDict,
     GcReportDict,
     HybridHitDict,
+    MaintenanceStatsDict,
     MemoryRecordDict,
     PackReportDict,
     RestoreReportDict,
     SalvageReportDict,
     Scope,
     SessionDict,
+    SqlQueryResultDict,
     StepNodeDict,
+    VectorQuantization,
     VerifyReportDict,
 )
 
@@ -109,6 +114,8 @@ class HarnessDB:
         scope: Scope | None = None,
         durability: Durability = "strict",
         encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
         _native_db: Any = None,
         _owns_handle: bool = True,
     ) -> None:
@@ -121,6 +128,8 @@ class HarnessDB:
                 os.fspath(path),
                 durability=durability,
                 encryption_key_hex=encryption_key_hex,
+                auto_maintenance=auto_maintenance,
+                quantization=quantization,
             )
 
     @classmethod
@@ -131,6 +140,8 @@ class HarnessDB:
         scope: Scope | None = None,
         durability: Durability = "strict",
         encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
     ) -> HarnessDB:
         """Opens or initializes a `HarnessDB` store at `path`."""
         return cls(
@@ -138,6 +149,8 @@ class HarnessDB:
             scope=scope,
             durability=durability,
             encryption_key_hex=encryption_key_hex,
+            auto_maintenance=auto_maintenance,
+            quantization=quantization,
         )
 
     def with_scope(self, scope: Scope) -> HarnessDB:
@@ -646,6 +659,96 @@ class HarnessDB:
         return json.loads(raw)
 
     # -------------------------------------------------------------------------
+    # Declarative Read-Only Analytical SQL
+    # -------------------------------------------------------------------------
+
+    def query_sql(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+        scope: Scope | None = None,
+    ) -> SqlQueryResultDict:
+        """Executes a strictly read-only, multi-tenant-isolated analytical SQL query."""
+        tenant_id, owner_id = self._resolve_scope(scope)
+        params_json = _dumps(list(params) if params is not None else [])
+        raw = self._native.query_sql(tenant_id, owner_id, sql, params_json)
+        return json.loads(raw)
+
+    # -------------------------------------------------------------------------
+    # Cloud Object-Storage Synchronization & Auto-Maintenance Telemetry
+    # -------------------------------------------------------------------------
+
+    def maintenance_stats(self) -> MaintenanceStatsDict:
+        """Returns cumulative telemetry from the automatic background maintenance worker."""
+        return json.loads(self._native.maintenance_stats())
+
+    def push_cloud_local(self, store_dir: str | os.PathLike[str]) -> CloudPushReportDict:
+        """Incrementally pushes reachable content-addressed blocks & manifest to `store_dir`."""
+        raw = self._native.push_cloud_local(os.fspath(store_dir))
+        return json.loads(raw)
+
+    @classmethod
+    def hydrate_from_cloud_local(
+        cls,
+        local_dir: str | os.PathLike[str],
+        store_dir: str | os.PathLike[str],
+        *,
+        scope: Scope | None = None,
+        session_id: str | None = None,
+        branch: str | None = None,
+        durability: Durability = "strict",
+        encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
+    ) -> tuple[HarnessDB, CloudPullReportDict]:
+        """Hydrates a fresh local `HarnessDB` at `local_dir` from local/NFS object store `store_dir`.
+
+        Pass `session_id` (and optional `branch`, default `"main"`) for Single-Branch
+        Cold-Start Pod Hydration that downloads ONLY that branch's reachable COW blocks.
+        """
+        effective_scope = scope if scope is not None else Scope("default", "local")
+        native_db, report_raw = native.NativeHarnessDb.hydrate_from_cloud_local(
+            os.fspath(local_dir),
+            os.fspath(store_dir),
+            durability=durability,
+            encryption_key_hex=encryption_key_hex,
+            auto_maintenance=auto_maintenance,
+            quantization=quantization,
+            tenant_id=effective_scope.tenant_str if session_id is not None else None,
+            owner_id=effective_scope.owner_str if session_id is not None else None,
+            session_id=session_id,
+            branch=branch,
+        )
+        db = cls(
+            local_dir,
+            scope=effective_scope,
+            _native_db=native_db,
+            _owns_handle=True,
+        )
+        return (db, json.loads(report_raw))
+
+    def pull_branch_from_cloud_local(
+        self,
+        store_dir: str | os.PathLike[str],
+        session_id: str,
+        remote_branch: str,
+        local_branch: str,
+        scope: Scope | None = None,
+    ) -> CloudPullReportDict:
+        """Pulls missing content-addressed blocks for `remote_branch` from `store_dir`
+        and mounts/updates it locally as `local_branch`."""
+        tenant_id, owner_id = self._resolve_scope(scope)
+        raw = self._native.pull_branch_from_cloud_local(
+            tenant_id,
+            owner_id,
+            os.fspath(store_dir),
+            session_id,
+            remote_branch,
+            local_branch,
+        )
+        return json.loads(raw)
+
+    # -------------------------------------------------------------------------
     # Storage Maintenance, Incremental Backup/Restore & Shadow-VFS Verify
     # -------------------------------------------------------------------------
 
@@ -720,6 +823,8 @@ class AsyncHarnessDB:
         scope: Scope | None = None,
         durability: Durability = "strict",
         encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
         _sync_db: HarnessDB | None = None,
     ) -> None:
         if _sync_db is not None:
@@ -732,6 +837,8 @@ class AsyncHarnessDB:
                 scope=scope,
                 durability=durability,
                 encryption_key_hex=encryption_key_hex,
+                auto_maintenance=auto_maintenance,
+                quantization=quantization,
             )
 
     @classmethod
@@ -742,6 +849,8 @@ class AsyncHarnessDB:
         scope: Scope | None = None,
         durability: Durability = "strict",
         encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
     ) -> AsyncHarnessDB:
         sync_db = await asyncio.to_thread(
             HarnessDB.open,
@@ -749,6 +858,8 @@ class AsyncHarnessDB:
             scope=scope,
             durability=durability,
             encryption_key_hex=encryption_key_hex,
+            auto_maintenance=auto_maintenance,
+            quantization=quantization,
         )
         return cls(_sync_db=sync_db)
 
@@ -1199,6 +1310,69 @@ class AsyncHarnessDB:
     ) -> ArtifactRefDict:
         return await asyncio.to_thread(
             self._sync.get_artifact_ref, artifact_id, scope=scope
+        )
+
+    # Analytical SQL
+    async def query_sql(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+        scope: Scope | None = None,
+    ) -> SqlQueryResultDict:
+        return await asyncio.to_thread(self._sync.query_sql, sql, params, scope)
+
+    # Cloud Sync & Auto-Maintenance Telemetry
+    async def maintenance_stats(self) -> MaintenanceStatsDict:
+        return await asyncio.to_thread(self._sync.maintenance_stats)
+
+    async def push_cloud_local(
+        self, store_dir: str | os.PathLike[str]
+    ) -> CloudPushReportDict:
+        return await asyncio.to_thread(self._sync.push_cloud_local, store_dir)
+
+    @classmethod
+    async def hydrate_from_cloud_local(
+        cls,
+        local_dir: str | os.PathLike[str],
+        store_dir: str | os.PathLike[str],
+        *,
+        scope: Scope | None = None,
+        session_id: str | None = None,
+        branch: str | None = None,
+        durability: Durability = "strict",
+        encryption_key_hex: str | None = None,
+        auto_maintenance: bool = False,
+        quantization: VectorQuantization = "sq8",
+    ) -> tuple[AsyncHarnessDB, CloudPullReportDict]:
+        sync_db, report = await asyncio.to_thread(
+            HarnessDB.hydrate_from_cloud_local,
+            local_dir,
+            store_dir,
+            scope=scope,
+            session_id=session_id,
+            branch=branch,
+            durability=durability,
+            encryption_key_hex=encryption_key_hex,
+            auto_maintenance=auto_maintenance,
+            quantization=quantization,
+        )
+        return (cls(_sync_db=sync_db), report)
+
+    async def pull_branch_from_cloud_local(
+        self,
+        store_dir: str | os.PathLike[str],
+        session_id: str,
+        remote_branch: str,
+        local_branch: str,
+        scope: Scope | None = None,
+    ) -> CloudPullReportDict:
+        return await asyncio.to_thread(
+            self._sync.pull_branch_from_cloud_local,
+            store_dir,
+            session_id,
+            remote_branch,
+            local_branch,
+            scope,
         )
 
     # Operations

@@ -19,7 +19,7 @@
 
 普通 AI 聊天框只会生成“看起来像真的”文字：动辄编造引用、算错实验数据、破坏双栏排版，也无法在你离开电脑时持续推进项目。**Tofu** 将 **2D 动画虚拟办公室 + 微信/飞书/QQ 远程指挥** 与 **代码级硬校验交付流水线** 合二为一，未通过核验绝不放行。
 
-## 五大王牌能力
+## 核心王牌能力
 
 | 核心引擎 | 解决什么问题 | 为什么不可替代 |
 |---|---|---|
@@ -28,6 +28,7 @@
 | **一站式专业交付工坊** | 双栏保版式 PDF 精译、可编辑 Morph 动效 PPTX、论文双人播客、配音字幕动画讲解视频 | 拖入一篇论文或资料，一站式产出可直接答辩、分享与发表的全套专业成品 |
 | **多订阅聚合 +「API 增金」自动溢出** | 统一纳管 ChatGPT Codex、Claude、Gemini/Antigravity、Kimi 与 Coding Plan 额度 | 确定性分层路由（`主订阅 → 附赠 API 增金 → 自备 Key`），把你花钱买的会员额度榨干 |
 | **真实登录态浏览器扩展 + 多机织网** | Chrome/Edge 扩展直连你已登录的真实标签页；Resource Fabric 将多台电脑与实验室 GPU 织成私有集群 | 畅通登录墙/付费墙/内网系统，零信任 `tofu://` 分布式工作空间跨机调度 |
+| **TofuDB 与独立 `tofu-harness-db`（纯 Rust Agent Harness 数据库）** | 个人默认原生 Rust 存储引擎（`packages/tofu-db`，392/392 原生操作）+ 可独立嵌入的三层纯 Rust 栈（`tofu-engine` + `tofu-harness-index` + `tofu-harness-db` 及 Python/TS SDK） | O(1) 可写 COW 分支、BLAKE3 认证 O(delta) 上下文续读、零返工崩溃前沿恢复与分支隔离 BM25+HNSW 混合记忆，零 C-SQLite 依赖 |
 
 ## 版本矩阵（Open Core + 商业版）
 
@@ -54,7 +55,7 @@ Tofu 同时是一套完整的生产级 Agent 运行时，包含模型路由、�
 | Python 嵌入式运行时 | `pip install tofu-agent` | 一次配置 Provider，之后只传消息 | 进程内存 |
 | 任意语言 Sidecar | `tofu-agent serve` 或 OCI 镜像 | Tofu URL / Token | 任务进程内存；Provider 加密文件 |
 | 远程 Python/TypeScript 服务 | `tofu-sdk` / `@rangehow/tofu-sdk` | Tofu URL / Token | 由服务端决定 |
-| 完整 AI 工作空间 | 安装器或源码部署 | 在设置或环境变量中配置 Provider | SQLite/PostgreSQL + 前端 |
+| 完整 AI 工作空间 | 安装器或源码部署 | 在设置或环境变量中配置 Provider | TofuDB（默认）/ SQLite / PostgreSQL + 前端 |
 
 前三种方式都不启动完整 Tofu 应用前端、不要求数据库，但执行的仍是完整应用使用的
 同一套 `lib.tasks_pkg` Agent 内核，并不是另写的精简 Agent。Sidecar 只额外携带一个
@@ -263,6 +264,20 @@ handle；`agents.stream` 只提交一次，网络断开后从最后一个绝对�
 说明见[开发者运行时](docs/DEVELOPER_RUNTIME.md)及
 [Headless API](docs/contracts/HEADLESS_API.md)。
 
+## 独立 Agent Harness 数据库（`tofu-harness-db`）
+
+如果你想在完整 Tofu 工作空间之外为 LangGraph、Claude Agent SDK、Vercel AI SDK 或自研 Agent 框架提供持久化、可分叉、崩溃安全的执行状态库，Tofu 提供一套双许可（`MIT OR Apache-2.0`）、**100% 纯 Rust**、零 C-SQLite 且无需外挂向量库的三层独立栈：
+
+| 层级 / SDK | 目录 | 核心职责 |
+|---|---|---|
+| 存储内核 | [`packages/tofu-engine`](packages/tofu-engine/README.md) | `#![forbid(unsafe_code)]` COW B+Tree、`TWB1` 单次 `fdatasync` WAL、Leader-Follower Group Commit、每块/每帧随机 Nonce AES-256-GCM、`ReadOnlyShadowVfs` 离线校验与 12 种子 72 次断电崩溃 DST |
+| 混合记忆索引 | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | 构建在 COW-KV 之上的 Unicode/CJK Okapi BM25 + 纯 Rust HNSW 稠密向量 ANN + RRF，随分支 O(1) 隔离与事务合并 |
+| Agent Harness DB | [`packages/tofu-harness-db`](packages/tofu-harness-db/README.md) | BLAKE3 执行 DAG、O(1) 可写分支、结构 Diff 与三路语义 Merge、认证 O(delta) 上下文续读、幂等工具副作用账本、`recover_frontier()`、Checkpoint 时间旅行分叉、HTTP/JSON/SSE 服务、CLI 与 C-ABI |
+| Python SDK | [`packages/tofu-harness-py`](packages/tofu-harness-py/README.md) | 释放 GIL 的 PyO3（`abi3-py310`）原生扩展、`AsyncHarnessDB`、LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` |
+| TypeScript / Node SDK | [`packages/tofu-harness-ts`](packages/tofu-harness-ts/README.md) | 零运行时依赖 `@tofu/harness-db`（Node 20+/22+），含托管 Rust 服务拉起与作用域隔离 SSE 订阅 |
+
+同耐久档位（`Durability::Strict`）`--release` 实测结果与全部诚实负例（含单写线程 HDD `0.81×`、冷开 P99、2k 小库混合查询 P50、50k 无哈希初始批量写入）均公开于 [`benchmarks/harness_db_bench/RESULTS.md`](benchmarks/harness_db_bench/RESULTS.md)（50k 步认证续读 `0.020 ms` / 相对 SQLite **3,559×**、JSONL **7,440×**；256 分支 `1.17 MB` / 节省 **470×–617×** 空间与 `0.121 ms` 结构 Diff；8 线程并发写入吞吐 **5.02×** / P99 低 **56.3×**；真实 `SIGKILL` 零丢帧 `2.92 ms` 前沿恢复与 100% 工具收据复用）。完整架构演进与对照边界见 [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md)。
+
 ## 运行完整工作空间
 
 完整产品在 Agent 内核之上增加对话、浏览器 UI、持久存储、账号、论文/媒体库、
@@ -289,8 +304,10 @@ mv ../ToFu.old/data ./data   # 保留对话和设置
 此后照常用 `git pull --ff-only`（或应用内更新）即可；用 `git fetch --tags` 获取发布标签。
 
 打开 <http://localhost:15000>，在**设置 → 服务商**中添加模型；无人值守部署也可用
-原有的 `LLM_BASE_URL`、`LLM_API_KEYS` 和 `LLM_MODEL`。SQLite 是个人部署默认值，
-PostgreSQL 是同一存储契约后的显式分布式选项。首次登录后请安装下方的
+原有的 `LLM_BASE_URL`、`LLM_API_KEYS` 和 `LLM_MODEL`。TofuDB 是全新与存量个人部署的
+默认存储引擎（既有 SQLite authority 在通过认证迁移前继续提供服务，并保留
+`TOFU_PERSONAL_STORAGE_BACKEND=sqlite` 显式覆盖开关），PostgreSQL 是同一存储契约后的
+显式分布式选项。首次登录后请安装下方的
 浏览器插件——所有依赖浏览器的能力都由它提供。
 
 ## 浏览器插件

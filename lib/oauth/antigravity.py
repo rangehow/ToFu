@@ -20,6 +20,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from lib.auth_mode import MODE_OPEN, MODE_PRIVATE, get_state
 from lib.identity import PERSONAL_USER_ID, PrincipalContext
+from lib.oauth._rust_bridge import call as call_rust
 from lib.project_mod.process_group import escaped_descendant_groups, retire_process_group
 from lib.tools.process_environment import inherited_child_environment
 from lib.version import __version__
@@ -69,19 +70,10 @@ def _child_environment(*, login: bool) -> dict[str, str]:
 
 
 def _text_delta(frame: dict, session_id: str | None) -> str:
-    params = frame.get('params')
-    if (session_id is None or frame.get('method') != 'session/update'
-            or not isinstance(params, dict) or params.get('sessionId') != session_id):
-        return ''
-    update = params.get('update')
-    if not isinstance(update, dict) or update.get('sessionUpdate') != 'agent_message_chunk':
-        return ''
-    content = update.get('content')
-    if isinstance(content, dict) and content.get('type') == 'text':
-        text = content.get('text')
-        if isinstance(text, str):
-            return text
-    return ''
+    return call_rust('antigravity_text_delta', {
+        'frame': frame,
+        'session_id': session_id,
+    }, sanitize=True)
 
 
 class _ACP:
@@ -112,14 +104,7 @@ class _ACP:
         if frame.get('method') != 'session/request_permission':
             await self._send(id=request_id, error={'code': _MISSING_METHOD, 'message': 'Method not supported'})
             return
-        params = frame.get('params')
-        options = params.get('options') if isinstance(params, dict) else None
-        outcome = {'outcome': 'cancelled'}
-        for option in options if isinstance(options, list) else ():
-            if (isinstance(option, dict) and option.get('kind') == 'reject_once'
-                    and isinstance(option.get('optionId'), str)):
-                outcome = {'outcome': 'selected', 'optionId': option['optionId']}
-                break
+        outcome = call_rust('antigravity_permission_outcome', {'frame': frame}, sanitize=True)
         await self._send(id=request_id, result={'outcome': outcome})
 
     async def request(self, method: str, params: dict,
@@ -170,11 +155,9 @@ async def _retire(process: anyio.abc.Process) -> None:
 
 
 def _offers_personal_login(initialized: dict) -> bool:
-    methods = initialized.get('authMethods')
-    return isinstance(methods, list) and any(
-        isinstance(method, dict) and method.get('id') == _PERSONAL_LOGIN_METHOD
-        and method.get('type', 'agent') == 'agent' for method in methods
-    )
+    return bool(call_rust('antigravity_offers_personal_login', {
+        'initialized': initialized,
+    }, sanitize=True))
 
 
 async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> tuple[str, list[dict[str, str]]]:
@@ -204,17 +187,7 @@ async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> tuple[s
 
 def _session_models(session: dict) -> list[dict[str, str]]:
     """The signed-in account's ACP model catalog, never a local inference."""
-    models = session.get('models')
-    available = models.get('availableModels') if isinstance(models, dict) else None
-    rows = []
-    for model in available if isinstance(available, list) else ():
-        if not isinstance(model, dict):
-            continue
-        model_id, name = model.get('modelId'), model.get('name')
-        if isinstance(model_id, str) and model_id:
-            rows.append({'id': model_id,
-                         'name': name if isinstance(name, str) and name else model_id})
-    return rows
+    return call_rust('antigravity_session_models', {'session': session}, sanitize=True)
 
 
 async def _new_session(acp: _ACP, cwd: str) -> tuple[str, list[dict[str, str]]]:
@@ -367,18 +340,7 @@ def _catalog_cache_path(owner_user_id: int) -> Path:
 
 
 def _normalize_models(models) -> list[dict[str, str]]:
-    clean: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for row in models if isinstance(models, list) else ():
-        if not isinstance(row, dict):
-            continue
-        model_id = str(row.get('id') or '').strip()
-        if not model_id or model_id in seen:
-            continue
-        seen.add(model_id)
-        name = str(row.get('name') or model_id).strip() or model_id
-        clean.append({'id': model_id, 'name': name})
-    return clean
+    return call_rust('antigravity_normalize_models', {'models': models}, sanitize=True)
 
 
 def save_cached_antigravity_models(owner_user_id: int, models) -> list[dict[str, str]]:

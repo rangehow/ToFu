@@ -1,27 +1,13 @@
 """Per-turn ``x-codex-turn-state`` sticky-routing tokens for the Codex backend.
 
-Responsibility: hold the opaque routing token the ChatGPT Codex backend issues
-on the first response of a turn, so later requests of the SAME turn replay it.
-
-Contract (openai/codex ``core/src/client.rs`` ``ModelClientSession.turn_state``):
-the server sends the token once per turn (HTTP response header, or the
-WebSocket ``codex.response.metadata`` headers map); the client resends it
-unchanged on every later request of that turn (tool-loop continuations,
-retries) and never on a different turn. The first observed value wins.
-
-A Tofu turn is one task (``body['_task_id']``). Entry points: :func:`turn_state`
-(read for the next request), :func:`observe_turn_state` (record a response
-value), :func:`release_turn_state` (task-lane teardown). No I/O.
+Single-path pure-Rust state authority via ``packages/tofu-oauth``.
 """
 
 from __future__ import annotations
 
-import threading
+from lib.oauth._rust_bridge import call as _rust_call
 
 TURN_STATE_HEADER = 'x-codex-turn-state'
-
-_lock = threading.Lock()
-_turn_states: dict[str, str] = {}
 
 
 def turn_state(task_id: object) -> str:
@@ -29,28 +15,25 @@ def turn_state(task_id: object) -> str:
     key = str(task_id or '')
     if not key:
         return ''
-    with _lock:
-        return _turn_states.get(key, '')
+    return str(_rust_call('turn_state_get', {'task_id': key}))
 
 
 def observe_turn_state(task_id: object, value: object) -> None:
     """Record a server-issued token; the first value of a turn is kept."""
     key = str(task_id or '')
-    token = value.strip() if isinstance(value, str) else ''
-    if not key or not token:
+    if not key or not isinstance(value, str):
         return
-    with _lock:
-        _turn_states.setdefault(key, token)
+    _rust_call('turn_state_observe', {'task_id': key, 'value': value})
 
 
 def observe_turn_state_headers(task_id: object, headers) -> None:
     """Record the token from an HTTP response's (case-insensitive) headers."""
-    if not task_id or headers is None:
+    key = str(task_id or '')
+    if not key or headers is None:
         return
-    for name, value in headers.items():
-        if str(name).lower() == TURN_STATE_HEADER:
-            observe_turn_state(task_id, value)
-            return
+    hdr_map = {str(name): value for name, value in headers.items() if isinstance(value, str)}
+    if hdr_map:
+        _rust_call('turn_state_observe_headers', {'task_id': key, 'headers': hdr_map})
 
 
 def release_turn_state(task_id: object) -> None:
@@ -58,8 +41,7 @@ def release_turn_state(task_id: object) -> None:
     key = str(task_id or '')
     if not key:
         return
-    with _lock:
-        _turn_states.pop(key, None)
+    _rust_call('turn_state_release', {'task_id': key})
 
 
 __all__ = [

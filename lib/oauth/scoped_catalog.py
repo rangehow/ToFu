@@ -1,28 +1,18 @@
 """Explicit initial Codex supply admission from an account's observed catalog."""
 from lib.model_routing.domain import ModelRoutingError
+from lib.oauth._rust_bridge import call as _rust_call
 from lib.oauth.accounts import SubscriptionAccounts
 
 
 def restrict_to_observed_account(candidate, imported, fingerprint):
     """Translate initial imported model grants to exact account/wire grants."""
-    ids = {row['credential_id'] for row in imported['credentials']}
-    wires = {}
-    # Deployment points to the offering, not directly to ModelRef.
-    offerings = {row['offering_id']: row.get('model') for row in imported['offerings']}
-    for row in imported['deployments']:
-        model = offerings.get(row['offering_id'])
-        if model:
-            wires[tuple(sorted(model.items()))] = row['wire_model_id']
-    for credential in candidate['credentials']:
-        if credential['credential_id'] not in ids:
-            continue
-        authorization = credential['authorization']
-        grants = [{**model, 'wire_model_id': wires[tuple(sorted(model.items()))]}
-                  for model in authorization['models'] if tuple(sorted(model.items())) in wires]
-        if not grants:
-            raise ModelRoutingError('No maintained Codex supply was observed', kind='subscription_account_supply_unavailable')
-        authorization['models'] = []
-        authorization['codex_account_grants'] = {fingerprint: grants}
+    updated = _rust_call('restrict_to_observed_account', {
+        'candidate': candidate,
+        'imported': imported,
+        'fingerprint': str(fingerprint or ''),
+    })
+    candidate.clear()
+    candidate.update(updated)
 
 
 def admit_initial_codex_supply(repository, boundary, account_id, expected_revision):

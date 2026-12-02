@@ -1,17 +1,4 @@
-"""lib/swarm/integration/_tools.py — swarm tool dispatch + handlers.
-
-Routes the swarm-control tools the master LLM may call:
-
-  * ``spawn_agents``      — fire-and-forget; returns a handle dict
-  * ``await_agents``      — internal/legacy wait adapter behind ``poll``
-  * ``get_agent_result``  — pull outcomes, canonical answers and partial evidence
-  * artifact tools        — proxied to the live session's ArtifactStore
-
-There is **no** synchronous "run swarm and return synthesised answer" path
-anymore. The async swarm handle is a JSON object the LLM sees as the tool
-result; sub-agent completions arrive on subsequent turns as auto-injected
-``<swarm-update>`` user messages.
-"""
+"""lib/swarm/integration/_tools.py — swarm tool dispatch + handlers."""
 
 from __future__ import annotations
 
@@ -63,208 +50,50 @@ logger = get_logger(__name__)
 #  Typed error results
 # ═══════════════════════════════════════════════════════════
 
+from lib.swarm._rust_bridge import op as _rust_op
+
+_exec_rust = _rust_op("execution")
+_msgs_rust = _rust_op("messages")
+
+
 def _swarm_tool_error(code: str, *, retryable: bool, message: str = '',
                       next_action: str = '', **context: Any) -> str:
-    """Serialize one swarm failure in the typed-error shape the server parses.
-
-    The payload stays a FLAT legacy dict rather than a
-    ``ToolResultEnvelopeV2`` wrapper: a top-level ``contractVersion:
-    tofu.tool-result/v2`` + ``status`` marker is detected by
-    ``split_tool_result_delivery`` / ``budget_tool_result_v2`` as a model
-    envelope and projected, which would strip the context fields
-    (``limit``/``requested``/``remaining_tokens``) into the evidence sidecar
-    and hide them from the model. So instead the error triple
-    (``code``/``retryable``/``next_action``) is emitted at the TOP level —
-    the exact shape ``tool_result_error``'s sparse branch matches (``code``
-    plus ``next_action``/``nextAction`` present, ``retryable`` a real bool)
-    — and mirrored into a nested ``error`` dict for structural readers. The
-    legacy string-``error`` failed open (``tool_result_error`` returned
-    None); this flat object is what lets the tool-loop breaker and terminal-
-    failure policy finally SEE swarm failures, while ``context`` fields ride
-    to the model byte-for-byte.
-    """
-    err = ToolResultErrorV2(
+    """Serialize one swarm failure in the typed-error shape (Rust-backed)."""
+    return _exec_rust(
+        "swarm_tool_error",
         code=str(code or 'swarm_error'),
         retryable=bool(retryable),
-        next_action=str(next_action or 'Re-issue the call with corrected arguments.'),
         message=str(message or ''),
+        next_action=str(next_action or ''),
+        context=dict(context),
     )
-    payload = {
-        'status': 'error',
-        # Top-level triple: what tool_result_error parses.
-        'code': err.code,
-        'retryable': err.retryable,
-        'next_action': err.next_action,
-        # Nested mirror for readers that expect an ``error`` object.
-        'error': {
-            'code': err.code,
-            'retryable': err.retryable,
-            'next_action': err.next_action,
-            'message': err.message,
-        },
-    }
-    if err.message:
-        payload['message'] = err.message
-        payload['summary'] = err.message
-    for key, value in context.items():
-        payload[key] = value
-    return json.dumps(payload, ensure_ascii=False)
+
+
+def _idle_coordinator_controls(task: dict) -> list[str]:
+    from lib.tools.contracts import tool_schema_name
+    return sorted(
+        {tool_schema_name(tool) for tool in (task or {}).get('_executable_tool_catalog') or ()}
+        & {'poll', 'kill'}
+    )
 
 
 def _message_recovery_action(fn_name: str, fn_args: dict, task: dict, *,
                              code: str, submission_state: str) -> str:
-    """Project recovery from evidence first; never route, read or replay effects."""
+    """Project recovery from evidence first (Rust-backed)."""
     from lib.swarm.team_messages import is_team_worker
-    worker = is_team_worker(task)
-    stable = 'retained_agent_id' in fn_args
-    sending = fn_name == 'send_agent_message'
-    worker_finish = (
-        ' If this was an optional progress message, continue your assigned work '
-        'and include the finding or blocker in your final result; ordinary final '
-        'delivery is automatic. Do not override Stop or your assignment authority.'
-        if worker else '')
-
-    # Scope/Stop/lookup faults after commit cannot turn saved or uncertain
-    # evidence into rejection, even when they share a precommit error code.
-    if submission_state != 'rejected':
-        evidence = ('The message is saved; later failure does not undo submission. '
-                    if submission_state == 'saved' else
-                    'Submission or execution may already be durable; the missing reply '
-                    'does not prove rejection or rollback. ')
-        no_replay = (
-            'Do not automatically replay the send, change its idempotency_key, '
-            'or launch a replacement. Reconciliation never wakes an ended exact '
-            'run, redirects a message or grants new work. ')
-        if worker and stable:
-            return (evidence + no_replay
-                + 'Workers cannot inspect or activate stable colleagues. Report the '
-                'original stable identity, scope, idempotency_key and uncertain '
-                'outcome to your coordinator or in your final result for an '
-                'authorized root to reconcile.' + worker_finish)
-        if stable:
-            lookup = (
-                'Inspect get_agent_messages with the original target/key: '
-                'retained_agent_id, the original idempotency_key and scope if '
-                'supplied. Inspect only that key\'s pinned assignment; omit '
-                'agent_id, swarm_run_id and message_id. Keep content, kind and '
-                'intent unchanged for any later explicitly authorized same-key retry. ')
-        else:
-            lookup = (
-                'Inspect get_agent_messages with the original target/key: agent_id '
-                'and swarm_run_id, plus the original message_id if available; '
-                'otherwise inspect that recipient\'s bounded history. Exact-run '
-                'reads omit idempotency_key and retained fields; preserve the '
-                'original send\'s idempotency_key, content and kind. ')
-        return (evidence + lookup + no_replay
-            + 'If the read is unavailable, keep the outcome unresolved rather '
-            'than repeat unchanged calls. Submission is not input confirmation '
-            'or completion.' + worker_finish)
-
-    rejected = ('This send was rejected; it created no new submission receipt. '
-                if sending else
-                'This lookup or its recorded message outcome is rejected; the '
-                'read starts no work and does not change any prior submission evidence. ')
-    unchanged = 'After rejection, do not repeat an unchanged call or invent a replacement target. '
-    if code == 'message_invalid_content':
-        return (rejected + 'Correct the content to nonempty valid UTF-8 text within '
-            'the tool\'s message limits before an authorized retry; keep the '
-            'intended target and message identity. ' + unchanged + worker_finish)
-    if code in {'message_invalid_arguments', 'message_invalid_identity'}:
-        action = 'Correct the arguments before retrying; this call was rejected. '
-        if worker:
-            action += (
-                'Use only agent_id and swarm_run_id from your original team; '
-                'remove retained_agent_id, scope and intent. ')
-        elif stable and not ({'agent_id', 'swarm_run_id'} & fn_args.keys()):
-            action += (
-                'Use retained_agent_id from manage_agents/list_agents and the '
-                'original idempotency_key; omit agent_id and swarm_run_id. ')
-        else:
-            action += (
-                'For a temporary spawn_agents child, keep agent_id and '
-                'swarm_run_id from its original launch handle; remove '
-                'retained_agent_id, scope and intent. ')
-            if stable:  # Mixed targets: only a root may choose either form.
-                action += (
-                    'For a persistent colleague instead, keep retained_agent_id '
-                    'from manage_agents/list_agents and remove agent_id and '
-                    'swarm_run_id. Never infer or redirect a target. ')
-        if sending:
-            action += 'Preserve the authored content, kind and idempotency_key. '
-        elif stable and not worker:
-            action += ('Stable reads require the original idempotency_key and omit '
-                       'message_id; exact-run reads omit idempotency_key and may '
-                       'use message_id. ')
-        else:
-            action += 'Exact-run reads omit idempotency_key and may use message_id. '
-        return rejected + action + unchanged + worker_finish
-
-    if code == 'message_forbidden':
-        action = 'Do not retry outside your permissions or infer identities. '
-        if worker:
-            action += (
-                'Workers may use only agent_id and swarm_run_id for their original '
-                'team; remove retained_agent_id, scope and intent. ')
-    elif code in {'message_run_not_found', 'message_not_found'}:
-        action = (
-            'Verify the original stable identity, scope and idempotency_key. '
-            if stable else 'Verify the exact run and recipient handles from the original launch. ')
-        action += 'Do not start work to repair a missing lookup or message history. '
-    elif code in {'message_target_not_active', 'message_run_ended', 'message_run_superseded'}:
-        if worker and sending and fn_args.get('agent_id') == fn_args.get('swarm_run_id'):
-            return rejected + _idle_coordinator_action(task) + unchanged
-        action = (
-            'The original target or run is inactive, stopped, settled or superseded. '
-            'Exact-run messaging cannot wake it, start a new turn or redirect '
-            'input to a successor. New work needs separate explicit authority, '
-            'not a recovery send. ')
-    elif code == 'message_caller_stopped':
-        action = 'The caller is stopped; neither sending nor recovery authorizes continuing work. '
-    elif code == 'message_resume_required' and stable and not worker:
-        action = (
-            'A cancelled colleague requires explicit intent=resume for a separately '
-            'authorized fresh turn. Do not add resume automatically or replay '
-            'interrupted work. ')
-    elif code == 'message_assignment_unavailable' and stable and not worker:
-        action = (
-            'The busy assignment is suspended, activating or ambiguous. Use its '
-            'existing status/Continue/reset controls only with explicit authority; '
-            'sending cannot replace that assignment. ')
-    elif code == 'message_identity_archived' and stable and not worker:
-        action = 'Restore the owned colleague only through an explicitly authorized identity action. '
-    elif code == 'message_idempotency_conflict':
-        action = (
-            'The original idempotency_key belongs to different authored input. '
-            'Do not change or overwrite that input; a genuinely new authorized '
-            'message needs its own key. ')
-    else:
-        action = 'Resolve the reported storage, scope or identity condition within your authority. '
-    return rejected + action + unchanged + worker_finish
+    return _msgs_rust(
+        "message_recovery_action",
+        fn_name=fn_name,
+        fn_args=fn_args if isinstance(fn_args, dict) else {},
+        is_worker=bool(is_team_worker(task)),
+        code=str(code or ''),
+        submission_state=str(submission_state or ''),
+        controls=_idle_coordinator_controls(task),
+    )
 
 
 def _idle_coordinator_action(task: dict) -> str:
-    """What a worker does when its idle original root rejects a message.
-
-    The rejection stays by design: an exact-run message never wakes, restarts
-    or redirects the root (docs/AGENT_LIFECYCLE.md, "An idle root is reached
-    only by a final result").
-    """
-    from lib.tools.contracts import tool_schema_name
-    controls = {tool_schema_name(tool) for tool in task.get('_executable_tool_catalog') or ()
-                } & {'poll', 'kill'}
-    action = (
-        'Your coordinator (the original root) is not running a turn, so no message '
-        'reaches it and sending cannot wake it. Do not retry or pick another target. '
-        'If you are blocked, finish now with a final result that states the blocker, '
-        'your evidence and what you need: that result is delivered to the coordinator '
-        'automatically. Otherwise keep working and report in your final result. ')
-    if 'poll' in controls:
-        action += ('Manage your own background commands yourself: poll their bg_* ids '
-                   'with wait_s' + (', and kill one that runs away. '
-                                    if 'kill' in controls else '. '))
-    elif 'kill' in controls:
-        action += 'Stop a runaway background command of yours with kill on its bg_* id. '
-    return action
+    return _msgs_rust("idle_coordinator_action", controls=_idle_coordinator_controls(task))
 
 
 def _uncertain_launch_error(error: Exception, session: MasterOrchestrator,
@@ -286,14 +115,7 @@ def _uncertain_launch_error(error: Exception, session: MasterOrchestrator,
 # ═══════════════════════════════════════════════════════════
 
 def plan_child_execution_limits(parent_task: dict, wave_size: int):
-    """Slice the spawning task's remaining execution budget across one wave.
-
-    Returns ``(per_child_limits, error)``: both None for an unbounded parent
-    (no ``executionLimits`` — ordinary chats keep unbounded children), an
-    error marker when the budget is already exhausted, else one per-child
-    ``{max_tokens, max_tool_calls, deadline}`` dict enforced at the child's
-    own admission boundaries (lib/agent_core/execution_limits.py).
-    """
+    """Slice the spawning task's remaining execution budget across one wave (Rust-backed)."""
     limits = ((parent_task.get('config') or {}).get('executionLimits'))
     if limits is None or wave_size < 1:
         return None, None
@@ -308,29 +130,25 @@ def plan_child_execution_limits(parent_task: dict, wave_size: int):
     from lib.cost import normalize_usage
     used = normalize_usage(parent_task.get('usage'))
     child_used = normalize_usage(parent_task.get('_swarmChildUsage'))
-    remaining_tokens = (max(
-        0, max_tokens
-        - (used['input'] + used['output'])
-        - (child_used['input'] + child_used['output'])) if max_tokens is not None else None)
-    remaining_calls = (max(
-        0, max_tool_calls - int(parent_task.get('_executionToolsAdmitted') or 0))
-        if max_tool_calls is not None else None)
-    if remaining_tokens == 0 or remaining_calls == 0:
-        return None, (remaining_tokens, remaining_calls)
-    return ({'max_tokens': max(1, remaining_tokens // wave_size) if remaining_tokens is not None else None,
-             'max_tool_calls': remaining_calls // wave_size if remaining_calls is not None else None,
-             'deadline': deadline},
-            None)
+    res = _exec_rust(
+        "plan_child_execution_limits",
+        max_tokens=max_tokens,
+        max_tool_calls=max_tool_calls,
+        deadline=deadline,
+        used_input=int(used['input']),
+        used_output=int(used['output']),
+        child_input=int(child_used['input']),
+        child_output=int(child_used['output']),
+        admitted_tools=int(parent_task.get('_executionToolsAdmitted') or 0),
+        wave_size=int(wave_size),
+    )
+    if res.get("exhausted") is not None:
+        return None, tuple(res["exhausted"])
+    return res.get("limits"), None
 
 
 def _child_usage_rollup(task: dict):
-    """Fold one completed child's bill into the spawning task's ledger.
-
-    Bounded tasks (``executionLimits``) get aggregate child budgets: merged
-    tokens count at the parent's admission boundaries. Unbounded parents keep the
-    parent-only ledger (billing unchanged). An accepted Continue supplies its
-    current parent task; startup-only recovery has no parent ledger to fold into.
-    """
+    """Fold one completed child's bill into the spawning task's ledger."""
     if not isinstance((task.get('config') or {}).get('executionLimits'), dict):
         return None
     import threading
@@ -364,12 +182,7 @@ def execute_swarm_tool(fn_name: str, fn_args: dict, task: dict | None = None,
                        on_event: Callable | None = None,
                        retained_binding: dict | None = None,
                        ) -> str:
-    """Dispatch one swarm tool call.
-
-    Returns a string — either a JSON-encoded handle/result dict (for
-    ``spawn_agents`` / ``await_agents`` / ``get_agent_result``) or a plain
-    text body (for the artifact tools).
-    """
+    """Dispatch one swarm tool call."""
     task = task or {}
     all_tools = all_tools or []
     task_id = task.get('id', 'unknown')
@@ -464,22 +277,22 @@ def execute_swarm_tool(fn_name: str, fn_args: dict, task: dict | None = None,
 
     except Exception as e:
         logger.error('[Swarm:%s] Tool %s error: %s', task_id, fn_name, e, exc_info=True)
-        detail = f'{type(e).__name__}: {e}'
-        if fn_name in {'send_agent_message', 'get_agent_messages'} and phase == 'dispatch':
-            return _swarm_tool_error('swarm_tool_failed', retryable=False,
-                message=detail, tool=fn_name, exception_type=type(e).__name__,
-                phase=phase, submission_state='unknown',
-                next_action=_message_recovery_action(fn_name, fn_args, task,
-                    code='swarm_tool_failed', submission_state='unknown'))
-        return _swarm_tool_error('swarm_tool_failed', retryable=False,
-            message=detail, summary=detail, tool=fn_name,
-            exception_type=type(e).__name__, phase=phase,
-            submission_state='rejected' if phase == 'preparation' else 'unknown',
-            next_action=('Fix the reported configuration problem; no tool was invoked.'
-                         if phase == 'preparation' else (
-                'The call failed without a confirmed receipt. Inspect the current '
-                'swarm status/results before any new spawn; do not blindly repeat '
-                'the call or assume that already-running work was rolled back.')))
+        from lib.swarm.team_messages import worker_binding
+        controls = (
+            _idle_coordinator_controls(task)
+            if fn_name in {'send_agent_message', 'get_agent_messages'} and phase == 'dispatch'
+            else []
+        )
+        return _exec_rust(
+            "classify_tool_exception",
+            fn_name=str(fn_name or ''),
+            phase=phase,
+            exc_type=type(e).__name__,
+            exc_msg=str(e),
+            fn_args=fn_args if isinstance(fn_args, dict) else {},
+            is_worker=bool(worker_binding(task)),
+            controls=controls,
+        )
 
 
 # ═══════════════════════════════════════════════════════════
@@ -501,54 +314,32 @@ def _reconcile_launch_interruption(task: dict) -> None:
 def _spawn_launch_handle(*, task_id: str, swarm_run_id: str, swarm_key: str,
                          is_followup: bool, orchestration: dict,
                          read_only_orchestration: bool,
-                         specs: list[SubTaskSpec]) -> dict:
-    """Project an accepted wave without reading or changing execution state."""
-    return {
-        'status':    'async_launched',
-        'swarm_id':  task_id,
-        # Stable across follow-up turns; swarm_id remains the launch-task alias.
-        'swarm_run_id': swarm_run_id,
-        # The conversation-scoped session key — the frontend stamps it onto
-        # the swarm panel so its reconciler probes /api/v1/swarm/status with
-        # the key that ALWAYS resolves (alias misses were a false-settle
-        # vector). Persisted inside toolContent, so it survives reload.
-        'swarm_key': swarm_key,
-        'is_followup': is_followup,
-        'orchestration': ({
-            'backend': 'local_swarm',
-            'mode': 'read_only',
-            'compositionMode': orchestration.get('compositionMode') or '',
-            'programmaticWorkers': bool(
-                orchestration.get('programmaticCalling') in ('auto', 'on')),
-        } if read_only_orchestration else {
-            'backend': 'local_swarm', 'mode': 'standard',
-        }),
-        'agents': [
+                         specs: list[SubTaskSpec],
+                         deduped_dropped: list[SubTaskSpec] = ()) -> dict:
+    """Project an accepted wave without reading or changing execution state (Rust-backed)."""
+    return _exec_rust(
+        "spawn_launch_handle",
+        task_id=task_id,
+        swarm_run_id=swarm_run_id,
+        swarm_key=swarm_key,
+        is_followup=bool(is_followup),
+        orchestration=orchestration,
+        read_only_orchestration=bool(read_only_orchestration),
+        specs=[
             {
-                'id':          s.id,
-                'role':        s.role,
-                # Full objective (not truncated): this handle is the only
-                # persisted source the swarm panel re-parses to rebuild agent
-                # cards after a reload (_recoverSwarmAgents in
-                # streaming_swarm_panel.js), and the card renders it verbatim
-                # with CSS wrapping. A [:N] cap here clips the displayed text
-                # mid-sentence. The text is the model's own spawn input, so
-                # echoing it in full is no new information in its context.
-                # (output_file is deliberately absent: neither the model nor
-                # the panel consumes the on-disk log path.)
-                'objective':   s.objective,
-                'required_for_completion': s.required_for_completion,
+                "id": s.id,
+                "role": s.role,
+                "objective": s.objective,
+                "required_for_completion": s.required_for_completion,
             }
             for s in specs
         ],
-        'message': (
-            f'Launched {len(specs)} agent(s) in the background. '
-            'Continue with other work — completions arrive automatically '
-            'as <swarm-update> user messages carrying the outcome. To wait, use '
-            f'poll(ids=[<returned agent ids>], wait_s={POLL_WAIT_CAP_S}); it '
-            'returns as soon as an agent finishes. No-ID poll() is a snapshot, '
-            'not a wait for all agents.'),
-    }
+        poll_wait_cap_s=int(POLL_WAIT_CAP_S),
+        deduped_dropped=[
+            {"id": s.id, "objective": s.objective}
+            for s in deduped_dropped
+        ],
+    )
 
 
 def _handle_spawn_agents(fn_args: dict, *,
@@ -586,91 +377,38 @@ def _handle_spawn_agents(fn_args: dict, *,
                                  next_action=error.next_action)
     parallel_ceiling = swarm_max_parallel()
     retry_ceiling = swarm_max_retries()
-
-    legacy_retry_override = cfg.get('max_retries')
-    try:
-        configured_parallel = int(
-            cfg.get('max_parallel') or parallel_ceiling)
-    except (TypeError, ValueError, OverflowError):
-        configured_parallel = parallel_ceiling
-    try:
-        configured_retries = int(
-            cfg.get('max_retries') if cfg.get('max_retries') is not None
-            else retry_ceiling)
-    except (TypeError, ValueError, OverflowError):
-        configured_retries = retry_ceiling
-    cfg['max_parallel'] = max(
-        1, min(configured_parallel, parallel_ceiling))
-    cfg['max_retries'] = max(
-        0, min(configured_retries, retry_ceiling))
-
     orchestration = task.get('_toolOrchestration')
     orchestration = orchestration if isinstance(orchestration, dict) else {}
-    read_only_orchestration = (
-        str(orchestration.get('multiAgent') or '').lower() == 'read_only')
+    limits = _exec_rust(
+        "normalize_spawn_limits",
+        cfg={"max_parallel": cfg.get("max_parallel"), "max_retries": cfg.get("max_retries")},
+        parallel_ceiling=int(parallel_ceiling),
+        retry_ceiling=int(retry_ceiling),
+        orchestration=orchestration,
+    )
+    cfg['max_parallel'] = limits['max_parallel']
+    cfg['max_retries'] = limits['max_retries']
+    read_only_orchestration = bool(limits['read_only_orchestration'])
     if read_only_orchestration:
         from lib.swarm.routing import read_only_swarm_tools
         all_tools = read_only_swarm_tools(task, all_tools)
 
-    specs: list[SubTaskSpec] = []
-    for agent_def in agents_data:
-        if not isinstance(agent_def, dict):
-            return _swarm_tool_error(
-                'invalid_agent', retryable=True,
-                message='Every agents entry must be an object.',
-                next_action='Make every agents entry an object.')
-        if type(agent_def.get('required_for_completion', True)) is not bool:
-            return _swarm_tool_error('invalid_agent', retryable=True,
-                message='required_for_completion must be boolean.',
-                next_action='Use true for required delivery or false for optional exploration.')
-        objective = agent_def.get('objective')
-        if not isinstance(objective, str) or not objective.strip():
-            return _swarm_tool_error('invalid_agent', retryable=True,
-                message='Every agent needs a non-empty objective or a template.',
-                next_action='Give each agent a self-contained objective, or reference a templates entry with template.')
-        requested_retries = agent_def.get('max_retries', legacy_retry_override)
-        try:
-            requested_retries = (None if requested_retries is None else int(requested_retries))
-        except (TypeError, ValueError, OverflowError):
-            requested_retries = None
-        explicit_tools = [
-            str(t).strip()
-            for t in (agent_def.get('tools') or [])
-            if str(t or '').strip()
-        ][:64] if isinstance(agent_def.get('tools'), list) else []
-        spec = SubTaskSpec(
-            required_for_completion=agent_def.get('required_for_completion', True),
-            role=agent_def.get('role', 'general'),
-            objective=objective,
-            context=agent_def.get('context', ''),
-            depends_on=agent_def.get('depends_on', []),
-            # ``or``, NOT ``get('id', default)``. These ids come from the MODEL,
-            # and an explicit ``"id": ""`` SETS the key — so a default-arg
-            # fallback never fires and two such agents collapse onto ONE key in
-            # ``master._results_by_id``. Measured: the first agent's entry then
-            # holds the SECOND agent's result, and its own id can never be
-            # resolved, so ``await_agents`` reports it as an agent that never
-            # produced a result — the "no result" card, from a second root
-            # cause independent of the parallel-tool one.
-            id=agent_def.get('id') or str(uuid.uuid4())[:8],
-            max_retries=(None if requested_retries is None else
-                         max(0, min(requested_retries, retry_ceiling))),
-            model_override=(agent_def.get('model_override')
-                            or agent_def.get('model') or ''),
-            tools=explicit_tools,
-            output_schema=agent_def.get('output_schema'),
+    norm = _exec_rust(
+        "normalize_spawn_specs",
+        agents_data=agents_data,
+        legacy_retry_override=limits['legacy_retry_override'],
+        retry_ceiling=int(retry_ceiling),
+        retained_binding=retained_binding,
+    )
+    if not norm.get("ok"):
+        err = norm["error"]
+        return _swarm_tool_error(
+            err["code"],
+            retryable=bool(err.get("retryable", True)),
+            message=err.get("message", ""),
+            next_action=err.get("next_action", ""),
         )
-        specs.append(spec)
-
-    if retained_binding is not None:
-        if len(specs) != 1 or specs[0].id != retained_binding.get('run_id'):
-            return _swarm_tool_error(
-                'retained_agent_binding', retryable=False,
-                message='Retained assignment requires one matching child run.',
-                next_action='Inspect the retained agent before retrying.')
-        specs[0].retained_agent_id = str(retained_binding['agent_id'])
-        specs[0].retained_scope = str(retained_binding['scope'])
-        specs[0].retained_run_id = str(retained_binding['run_id'])
+    specs: list[SubTaskSpec] = [SubTaskSpec(**item) for item in norm["specs"]]
 
     # A bounded parent delegates only its remaining budget: every child runs
     # under its own slice, so one wave can never outspend the parent's envelope.
@@ -709,12 +447,6 @@ def _handle_spawn_agents(fn_args: dict, *,
                                  message=str(error), submission_state='rejected')
 
     # If a session already exists for this conversation, ADD to it instead
-    # of creating a fresh one. This is how the main agent re-uses the same
-    # swarm to launch a follow-up wave (replaces legacy
-    # ``spawn_more_agents``).  If the existing session has already
-    # terminated, drop it so we fall through to the "new session" branch
-    # — otherwise the user can never spawn again after the first wave
-    # completes.
     session = _get_session(swarm_key)
     if session is not None and session.user_id != owner_id:
         logger.warning('[Swarm:%s] owner mismatch for existing session',
@@ -737,29 +469,16 @@ def _handle_spawn_agents(fn_args: dict, *,
     if session is not None:
         existing_contract = ((session._parent_task_proxy.get('config') or {})
                              .get('_toolOrchestration'))
-        existing_contract = (existing_contract
-                             if isinstance(existing_contract, dict) else {})
-        existing_read_only = (
-            str(existing_contract.get('multiAgent') or '').lower()
-            == 'read_only')
-        if read_only_orchestration and not existing_read_only:
-            # Never add an allegedly read-only wave to a session whose worker
-            # catalog was created with standard/mutating authority.
-            return _swarm_tool_error(
-                'orchestration_session_mode_conflict', retryable=True,
-                message=(
-                    'An existing standard-authority swarm is still active for '
-                    'this conversation. Wait for it to settle before starting '
-                    'a read-only orchestration wave.'),
-                next_action=(
-                    'Wait for the active standard-authority swarm to settle '
-                    'before starting a read-only orchestration wave.'))
-        if existing_read_only:
-            # Follow-up waves inherit the session's original authority even
-            # when the current root round no longer carries the first-round
-            # auto-routing decision.
-            read_only_orchestration = True
-            orchestration = existing_contract
+        orch_check = _exec_rust(
+            "check_existing_session_orchestration",
+            read_only_orchestration=read_only_orchestration,
+            existing_contract=existing_contract if isinstance(existing_contract, dict) else {},
+        )
+        if not orch_check.get("ok"):
+            return orch_check["error_json"]
+        read_only_orchestration = bool(orch_check["read_only_orchestration"])
+        if orch_check.get("orchestration") is not None:
+            orchestration = orch_check["orchestration"]
     # Prepare the complete wave before session registration or scheduling.
     # Initial, follow-up and retained launches use the same authority boundary.
     from lib.swarm.master import bind_assignment_contexts
@@ -800,20 +519,10 @@ def _handle_spawn_agents(fn_args: dict, *,
     output_dir = _resolve_output_dir(task_id)
 
     # Conversation id for the durable push channel. Unlike ``on_event`` (the
-    # SSE stream of the SPAWNING turn, which dies when that turn ends), the
-    # /api/push WebSocket is conversation-global and survives turn end — so a
-    # detached swarm's later events (esp. the terminal ``swarm_phase:complete``
-    # that clears the "N running async" badge) still reach the browser when the
-    # agents finish AFTER the turn that spawned them. Without this the panel
-    # stays stuck on "running" forever (the bug this fixes).
     push_conv_id = (task.get('convId') or cfg.get('convId') or '')
 
     def _emit(ev: dict):
         # The SSE sink belongs to the SPAWNING turn and can raise once that
-        # turn detaches (its stream is closed). Isolate it so a dead SSE sink
-        # can NEVER prevent the push mirror below from running — otherwise the
-        # frame at the live→detached boundary (often the terminal
-        # swarm_phase:complete) is lost and the panel sticks on "running".
         if on_event:
             try:
                 on_event(ev)
@@ -829,18 +538,11 @@ def _handle_spawn_agents(fn_args: dict, *,
                 )
             except Exception as e:
                 # The push mirror is the ONLY channel that survives the
-                # spawning turn's end. Its failure silently strands every
-                # later event (incl. the terminal swarm_phase:complete) for a
-                # detached panel — that is an error path, not chatter.
                 logger.warning('[Swarm:%s] push mirror failed — detached panel '
                                'may miss event %s: %s',
                                task_id, ev.get('type'), e)
 
     # Resolve the settle hook through the facade package so a test that
-    # patches ``_maybe_autocontinue`` / ``_start_autocontinue_turn`` on the
-    # ``lib.swarm.integration`` module still drives the settle path.
-    # A parent task can launch multiple sequential sessions. Persist a fresh
-    # identity per session, not the reused task alias or model-chosen agent ids.
     continuation_source = f'{task_id}:{uuid.uuid4().hex}'
 
     def _on_settled(k=swarm_key, owner=owner_id, source=continuation_source):
@@ -859,48 +561,34 @@ def _handle_spawn_agents(fn_args: dict, *,
             # A retained initial run may override the root model. Its individual
             # grant remains authoritative; the session holds coordination only.
             template = assignment_templates[specs[0].model_override or model]
-        parent_cfg = copy.deepcopy(template['config'])
-        parent_cfg['_executableToolCatalog'] = copy.deepcopy(template['tools'])
-        parent_cfg['_swarmContinuationSource'] = continuation_source
-
-        # Bind recovery to the spawning Turn/Attempt, not model-chosen ids or
-        # the reusable conversation key. Continue must validate this lineage.
-        parent_cfg['_swarmParentTurnId'] = (task.get('config') or {}).get('_turnId', '')
-        parent_cfg['_swarmParentAttemptId'] = (task.get('config') or {}).get('_attemptId', '')
-
-        parent_cfg['_swarmParentTaskId'] = task_id
-
         from lib.tools.contracts import tool_schema_name
-        parent_cfg['_swarmToolNames'] = [tool_schema_name(tool) for tool in all_tools]
+        task_cfg = task.get('config') or {}
+        task_meta = {
+            'config': {
+                k: task_cfg[k]
+                for k in ('_turnId', '_attemptId', 'browserClientId', 'model', 'routing', 'preferredProviderId')
+                if k in task_cfg
+            },
+            'model': task.get('model'),
+            '_transientRuntime': bool(task.get('_transientRuntime')),
+            '_invocationStorageFree': bool(task.get('_invocationStorageFree')),
+            '_requestedModelRef': task.get('_requestedModelRef'),
+            '_pinned_provider_id': task.get('_pinned_provider_id'),
+            '_tenant_id': task.get('_tenant_id'),
+        }
+        parent_cfg = _exec_rust(
+            "build_spawn_parent_cfg",
+            template_cfg=template['config'],
+            template_tools=template['tools'],
+            continuation_source=continuation_source,
+            task_id=str(task_id),
+            task_meta=task_meta,
+            all_tool_names=[tool_schema_name(tool) for tool in all_tools],
+            cfg_browser_client_id=cfg.get('browserClientId'),
+            orchestration=orchestration,
+            read_only_orchestration=bool(read_only_orchestration),
+        )
         parent_cfg['_principalContext'] = task['_principalContext']
-        parent_cfg['_transientRuntime'] = bool(
-            task.get('_transientRuntime') or task.get('_invocationStorageFree'))
-        for _k in ('browserClientId',):
-            if _k in (task.get('config') or {}):
-                parent_cfg[_k] = task['config'][_k]
-            elif _k in cfg:
-                parent_cfg[_k] = cfg[_k]
-        # A detached session outlives the spawning turn's ephemeral slots.
-        # Persist the authorized selection, never the parent's disposable pin.
-        if task.get('_requestedModelRef'):
-            parent_cfg['modelRef'] = copy.deepcopy(task['_requestedModelRef'])
-            # The admitted selection's model, not a fallback round's live model.
-            parent_cfg['model'] = (task.get('config') or {}).get('model') or task['model']
-            for key in ('routing', 'preferredProviderId'):
-                if key in (task.get('config') or {}):
-                    parent_cfg[key] = copy.deepcopy(task['config'][key])
-            parent_cfg.pop('_pinned_provider_id', None)
-        else:
-            _pin = task.get('_pinned_provider_id')
-            if _pin:
-                parent_cfg['_pinned_provider_id'] = _pin
-        if task.get('_tenant_id') is not None:
-            parent_cfg['_tenant_id'] = task.get('_tenant_id')
-        if read_only_orchestration:
-            # Serializable worker contract.  Master copies this into its
-            # isolated parent proxy and persistence snapshot; workers then
-            # enforce read-only authority and locally compose the PTC lane.
-            parent_cfg['_toolOrchestration'] = dict(orchestration)
 
         session = MasterOrchestrator(
             task_id=run_id,
@@ -1102,22 +790,20 @@ def _handle_spawn_agents(fn_args: dict, *,
                 logger.debug('[Swarm:%s] followup session persist failed: %s',
                              swarm_key, e)
         if accepted_specs:
-            # objective is for the UI agent card — full text, CSS wraps it.
-            # Use _emit (not on_event) so a follow-up wave spawned AFTER the
-            # turn detached is mirrored to the conv-scoped push channel too —
-            # otherwise its new agent cards never reach the detached panel.
-            _emit({
-                'type': 'swarm_phase', 'phase': 'spawn_more',
-                'content': f'🚀 Spawning {len(accepted_specs)} more agent(s) (live)…',
-                'swarmKey': swarm_key,
-                'agents': [
-                    {'agentId': s.id, 'role': s.role,
-                     'objective': s.objective,
-                     'required_for_completion': s.required_for_completion,
-                     'depends_on': list(s.depends_on or [])}
+            _emit(_exec_rust(
+                "build_spawn_more_event",
+                swarm_key=swarm_key,
+                accepted_specs=[
+                    {
+                        "id": s.id,
+                        "role": s.role,
+                        "objective": s.objective,
+                        "required_for_completion": s.required_for_completion,
+                        "depends_on": list(s.depends_on or []),
+                    }
                     for s in accepted_specs
                 ],
-            })
+            ))
         accepted_ids = {s.id for s in accepted_specs}
         deduped_dropped = [s for s in specs if s.id not in accepted_ids]
         specs = accepted_specs
@@ -1125,23 +811,11 @@ def _handle_spawn_agents(fn_args: dict, *,
     handle = _spawn_launch_handle(
         task_id=task_id, swarm_run_id=session.task_id, swarm_key=swarm_key,
         is_followup=swarm_id_existing, orchestration=orchestration,
-        read_only_orchestration=read_only_orchestration, specs=specs)
-    if deduped_dropped:
-        handle['deduplicated'] = [
-            {'id': s.id, 'objective': s.objective[:120]}
-            for s in deduped_dropped
-        ]
-        handle['message'] += (
-            f' Note: {len(deduped_dropped)} spec(s) were skipped '
-            'because their objective duplicates an already-running '
-            'or completed agent — see ``deduplicated`` field.')
+        read_only_orchestration=read_only_orchestration, specs=specs,
+        deduped_dropped=deduped_dropped)
     _launched_lane = str(orchestration.get('multiAgent') or '').lower()
     if specs and _launched_lane in ('read_only', 'full'):
         # A successfully launched wave is actual adoption.  Merely exposing
-        # spawn_agents/native multi-agent on the wire is projection evidence
-        # and is intentionally insufficient for benchmark promotion.  The
-        # lane value is the effective session contract (``read_only`` or
-        # ``full``); a spontaneous spawn with the lane off records nothing.
         from lib.orchestration.adoption import record_orchestration_execution
         record_orchestration_execution(
             task, lane='multi_agent', kind='agent_wave',
@@ -1205,29 +879,23 @@ def _handle_await_agents(fn_args: dict, *, task_id: str,
                 f'explicit id and wait_s between 0 and {POLL_WAIT_CAP_S}. No-ID poll() '
                 'is only a snapshot.'))
 
-    ids_in = fn_args.get('ids') or []
-    if not isinstance(ids_in, list):
-        ids_in = []
-    mode = fn_args.get('mode', 'any')
-    timeout = fn_args.get('timeout_seconds', 60)
-    try:
-        timeout = float(timeout)
-    except (TypeError, ValueError) as e:
-        logger.debug('[Swarm] Bad await timeout %r, defaulting to 60s: %s', timeout, e)
-        timeout = 60.0
-    _requested_timeout = timeout
-    timeout = max(1.0, min(timeout, max_wait_s))
-    if _requested_timeout > max_wait_s:
-        # The model asked to block longer than we allow in a single call.
-        # This is the silent trap behind "await always times out": a sub-agent
-        # whose runtime exceeds the cap can never be awaited to completion in
-        # one call, and mode='all' then times out every time. Make it visible.
+    parsed = _exec_rust(
+        "parse_await_tool_args",
+        fn_args={k: fn_args.get(k) for k in ('ids', 'mode', 'timeout_seconds') if k in fn_args},
+        max_wait_s=float(max_wait_s),
+    )
+    ids_in = parsed['ids']
+    mode = parsed['mode']
+    timeout = float(parsed['timeout'])
+    if parsed['bad_timeout']:
+        logger.debug('[Swarm] Bad await timeout %r, defaulting to 60s', fn_args.get('timeout_seconds'))
+    if parsed['was_clamped']:
         logger.warning(
             '[Swarm:%s] await_agents requested timeout=%.0fs CLAMPED to hard '
             'cap %ss — a single await cannot block longer. If agents run '
             'longer than this, the call will time out (agents keep running); '
             'call poll with explicit agent ids and wait_s <= %s.',
-            task_id, _requested_timeout, max_wait_s, POLL_WAIT_CAP_S)
+            task_id, parsed['requested_timeout'], max_wait_s, POLL_WAIT_CAP_S)
 
     from lib.swarm.delivery import stage_tool_results
     result = session.await_agents(
@@ -1250,44 +918,25 @@ def _handle_await_agents(fn_args: dict, *, task_id: str,
 
 def _await_from_disk(task_id: str, fn_args: dict, *,
                      task: dict | None = None) -> str | None:
-    """Recover explicit ids without promoting unknown evidence to completion."""
+    """Recover explicit ids without promoting unknown evidence to completion (Rust-backed)."""
     ids_in = fn_args.get('ids') or []
     if not isinstance(ids_in, list) or not ids_in:
         return None
-    completed: list[dict] = []
-    partial: list[dict] = []
-    unknown: list[str] = []
-    for sid in dict.fromkeys(str(raw_id) for raw_id in ids_in):
+    str_ids = list(dict.fromkeys(str(raw_id) for raw_id in ids_in))
+    recovered_by_id = {}
+    for sid in str_ids:
         payload = recover_agent_result(sid, task_id=task_id, task=task)
-        if payload is None:
-            unknown.append(sid)
-            continue
-        payload['status'] = payload.pop('agent_status')
-        payload['result'] = payload.pop('final_answer')
-        if payload['status'] == 'unknown':
-            unknown.append(sid)
-            partial.append(payload)
-        else:
-            # Compatibility: completed is the terminal-result batch, not a
-            # success count. Each row retains failed/cancelled/etc. status.
-            completed.append(payload)
-    if not completed and not partial:
+        if payload is not None:
+            recovered_by_id[sid] = payload
+    res = _rust_op("snapshot")(
+        "build_await_from_disk_response",
+        ids_in=str_ids,
+        recovered_by_id=recovered_by_id,
+        mode=str(fn_args.get('mode', 'any')),
+    )
+    if res is None:
         return None
-    return json.dumps({
-        'status': 'ok',
-        'awaited_ids': list(dict.fromkeys(str(x) for x in ids_in)),
-        'completed': completed,
-        'partial': partial,
-        'unknown': unknown,
-        'still_running': [],
-        'mode': fn_args.get('mode', 'any'),
-        'timed_out': False,
-        'source': 'recovery',
-        'note': ('No live swarm session; recovered evidence only. Terminal '
-                 'results retain their actual statuses. Unknown ids are not '
-                 'verified as completed or running, and partial_output is '
-                 'not a final answer. No blocking wait occurred.'),
-    }, ensure_ascii=False)
+    return json.dumps(res, ensure_ascii=False)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1296,48 +945,21 @@ def _await_from_disk(task_id: str, fn_args: dict, *,
 
 def _handle_get_agent_result(fn_args: dict, *, task_id: str,
                              task: dict | None = None) -> str:
-    # ``swarm_run_id`` names the run explicitly: results of an ended, evicted
-    # or replaced wave stay readable from their durable run records.
-    raw_run_id = fn_args.get('swarm_run_id')
-    if raw_run_id is not None and (not isinstance(raw_run_id, str)
-                                   or not raw_run_id.strip()):
-        return _swarm_tool_error(
-            'invalid_swarm_run_id', retryable=True,
-            message='swarm_run_id must be a non-empty string',
-            next_action=('Pass the swarm_run_id from the spawn_agents handle or '
-                         'a <swarm-update>, or omit it for the current swarm.'))
-    swarm_run_id = (raw_run_id or '').strip()
-    # Batch mode: an ``agent_ids`` array fetches several agents' full bodies
-    # in one call (mirrors read_files/web_search/fetch_url batching). Each id
-    # is resolved independently — a running/unknown agent produces its own
-    # per-entry notice and never aborts the rest of the batch.
-    ids_in = fn_args.get('agent_ids')
-    if isinstance(ids_in, list) and ids_in:
-        results = []
-        for raw_id in ids_in:
-            sid = str(raw_id or '').strip()
-            if not sid:
-                continue
-            results.append(_resolve_one_agent_result(
-                sid, task_id=task_id, task=task, swarm_run_id=swarm_run_id))
-        if not results:
-            return _swarm_tool_error(
-                'invalid_agent_id', retryable=True,
-                message='agent_ids contained no usable ids',
-                next_action='Provide at least one non-empty agent id.')
-        return json.dumps({
-            'status':  'ok',
-            'results': results,
-        }, ensure_ascii=False)
-
-    agent_id = str(fn_args.get('agent_id') or '').strip()
-    if not agent_id:
-        return _swarm_tool_error(
-            'invalid_agent_id', retryable=True,
-            message='agent_id (or agent_ids) is required',
-            next_action='Provide the agent_id (or agent_ids) to fetch.')
+    parsed = _exec_rust(
+        "parse_get_agent_result_args",
+        fn_args={k: fn_args.get(k) for k in ('swarm_run_id', 'agent_ids', 'agent_id') if k in fn_args},
+    )
+    if not parsed.get("ok"):
+        return parsed["error_json"]
+    swarm_run_id = parsed["swarm_run_id"]
+    if parsed["batch"]:
+        results = [
+            _resolve_one_agent_result(sid, task_id=task_id, task=task, swarm_run_id=swarm_run_id)
+            for sid in parsed["ids"]
+        ]
+        return json.dumps({'status': 'ok', 'results': results}, ensure_ascii=False)
     return json.dumps(
-        _resolve_one_agent_result(agent_id, task_id=task_id, task=task,
+        _resolve_one_agent_result(parsed["agent_id"], task_id=task_id, task=task,
                                   swarm_run_id=swarm_run_id),
         ensure_ascii=False)
 
@@ -1345,14 +967,7 @@ def _handle_get_agent_result(fn_args: dict, *, task_id: str,
 def _resolve_one_agent_result(agent_id: str, *, task_id: str,
                               task: dict | None = None,
                               swarm_run_id: str = '') -> dict:
-    """Resolve one outcome (live session → scoped durable recovery evidence).
-
-    A named ``swarm_run_id`` admits only that run: the live session when it is
-    that run, else its durable session rows, else its durable run record
-    (after TTL eviction or new-wave replacement). Returns the payload dict
-    (with its own ``status`` field) — the caller JSON-encodes it, either
-    standalone (single mode) or inside ``results`` (batch mode).
-    """
+    """Resolve one outcome (live session → scoped durable recovery evidence)."""
     swarm_key = swarm_key_for(task) if task is not None else task_id
     session = _get_session(swarm_key) or _get_session(task_id)
     if session is not None and not _session_matches_task(session, task, task_id):

@@ -1,50 +1,30 @@
-"""Turn-native continuation after a conversation-owned swarm settles.
-
-This module owns only the unattended-loop policy. Durable conversation and
-executor creation are delegated to the shared scheduled-turn command service;
-it never edits a transcript document or mirrors ``activeTaskId`` settings.
-
-The unattended loop is result-driven, never counted (docs/AGENT_LIFECYCLE.md,
-"Swarm continuation is result-driven"): a wake needs undelivered stamped
-results of the settling run, each settled delivery frontier wakes at most once
-(durable command identity), and failure recovery runs once per human chain.
-Work a continuation launched wakes the next continuation with its results,
-as a project Coordinator is resumed by each Worker settlement.
-"""
+"""Turn-native continuation after a conversation-owned swarm settles (Rust-backed policy)."""
 
 from __future__ import annotations
 
-import hashlib
 import time
 
 from lib import agent_inbox
 from lib.log import get_logger
+from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.integration._state import (
     _autocontinue_inflight,
     _autocontinue_lock,
 )
 
-
 logger = get_logger(__name__)
+_rec = _rust_op("recovery")
 
 
 def _continuation_command_id(session, source_id: str) -> str:
-    specs = list(getattr(session, 'specs', ()))
-    if any(not spec.required_for_completion for spec in specs):
-        # Optional work can outlive multiple required waves. Deduplicate the
-        # durable required frontier, including after rehydration.
-        required_ids = sorted(spec.id for spec in specs if spec.required_for_completion)
-        digest = hashlib.sha256('\0'.join(required_ids).encode()).hexdigest()[:16]
-        source_id = f'{source_id}:required:{digest}'
-    return f'swarm-autocontinue:{source_id}'
+    specs = [
+        [str(spec.id), bool(spec.required_for_completion)]
+        for spec in getattr(session, 'specs', ())
+    ]
+    return _rec("continuation_command_id", specs=specs, source_id=str(source_id))
 
 
 def can_handoff_idle_wait(task: dict, source_id: str, ids: tuple[str, ...]) -> bool:
-    """Check that an idle poll can use the session's existing settlement wake.
-
-    This is a read-only preflight for a clean end of the *current* turn. The
-    actual wake still validates the committed lane and newly settled results.
-    """
     import lib.swarm.integration as integration
     from lib.scheduler.conversation_dispatch import swarm_continuation_available
     from lib.storage.errors import StorageError
@@ -67,7 +47,6 @@ def can_handoff_idle_wait(task: dict, source_id: str, ids: tuple[str, ...]) -> b
         if (tail.get('turnId') != turn_id or tail.get('currentAttemptId') != attempt_id
                 or tail.get('actor') != 'assistant' or tail.get('status') != 'running'):
             return False
-        # The result is not known yet: both success and failure need an existing wake path.
         if not _durable_chain_allows(turns, _continuation_command_id(session, source_id),
                                      failure=True, live_parent_turn_id=turn_id):
             return False
@@ -87,7 +66,6 @@ def _maybe_autocontinue(
     source_id: str,
     expected_writer=None,
 ) -> None:
-    """Start one owner-scoped continuation when settled swarm output is unread."""
     import lib.swarm.integration as integration
 
     if not integration.SWARM_AUTOCONTINUE_ENABLED or not swarm_key:
@@ -99,124 +77,74 @@ def _maybe_autocontinue(
         raise ValueError("Swarm auto-continuation requires a stable source id")
 
     try:
-        # A wake is never granted on a key whose settling owner is unknown.
         session = integration.get_active_session(swarm_key)
         if (session is None or session.user_id != owner_id
                 or (expected_writer is not None and expected_writer != (
                     session.task_id, vars(session).get('_checkpoint_writer_epoch', 0)))):
-            logger.debug(
-                "[Swarm:%s] auto-continuation skipped: no owned settling session",
-                swarm_key,
-            )
             return
         if integration._key_is_live(swarm_key):
-            logger.debug(
-                "[Swarm:%s] auto-continuation skipped: conversation is live",
-                swarm_key,
-            )
             return
-
-        # Only this run's undelivered, stamped success/failure evidence
-        # authorizes a wake. Cancellation, legacy unstamped updates and
-        # leftovers of other runs never grant recovery permission.
         from lib.swarm.delivery import current_result_hints
         updates = [item for item in current_result_hints(swarm_key, agent_inbox.pending_items(
                        swarm_key, modes=['swarm-update']))
                    if item.get('swarm_run_id') == session.task_id]
-        if not any(item.get('status') in ('completed', 'failed')
-                   for item in updates):
-            logger.info(
-                "[Swarm:%s] auto-continuation skipped: no stamped success/failure "
-                "evidence of run %s (%d cancelled/unknown update(s) left for "
-                "the next human turn)",
-                swarm_key,
-                session.task_id,
-                len(updates),
-            )
+        if not any(item.get('status') in ('completed', 'failed') for item in updates):
+            logger.info("[Swarm:%s] auto-continuation skipped: no stamped success/failure evidence of run %s",
+                        swarm_key, session.task_id)
             return
 
         with _autocontinue_lock:
             if swarm_key in _autocontinue_inflight:
                 return
             _autocontinue_inflight.add(swarm_key)
-
         try:
             integration._start_autocontinue_turn(
-                swarm_key,
-                owner_id,
+                swarm_key, owner_id,
                 command_id=_continuation_command_id(session, source_id),
             )
         finally:
             with _autocontinue_lock:
                 _autocontinue_inflight.discard(swarm_key)
     except Exception:
-        logger.error(
-            "[Swarm:%s] auto-continuation failed", swarm_key, exc_info=True
-        )
+        logger.error("[Swarm:%s] auto-continuation failed", swarm_key, exc_info=True)
         with _autocontinue_lock:
             _autocontinue_inflight.discard(swarm_key)
 
 
 def _durable_chain_allows(turns: list[dict], command_id: str, *,
                           failure: bool, live_parent_turn_id: str | None = None) -> bool:
-    """One wake per delivery frontier; one failure-bearing wake per human chain.
-
-    Input receipts survive restart. A failed executor admission is not an
-    executed recovery; its paired output's typed error excludes that receipt.
-    Unknown old swarm receipts conservatively spend the failure allowance.
-    """
-    from lib.turn_initiation import INITIATOR_HUMAN, resolve_turn_initiator
-    human_index = next((i for i in range(len(turns) - 1, -1, -1)
-                        if turns[i].get('actor') == 'human'
-                        and resolve_turn_initiator(turns[i]) == INITIATOR_HUMAN), None)
-    if human_index is None:
-        return False
-    chain = turns[human_index + 1:]
-    if any(turn.get('status') in ('cancelled', 'aborted', 'interrupted')
-           for turn in chain):
-        return False
-    if turns[-1].get('status') in ('pending', 'running'):
-        if not (live_parent_turn_id and turns[-1].get('turnId') == live_parent_turn_id
-                and turns[-1].get('status') == 'running'):
-            return False
-    from lib.turn_lifecycle import automatic_recovery_blocker
+    """One wake per delivery frontier; one failure-bearing wake per human chain."""
     from lib.tasks_pkg.stream_handler._intent_stall import known_external_blocker
+    from lib.turn_initiation import INITIATOR_HUMAN, resolve_turn_initiator
+    from lib.turn_lifecycle import automatic_recovery_blocker
 
-    # Consult the latest main-assistant outcome, not child success. A later
-    # actual recovery supersedes an earlier failure; a virtual input alone
-    # does not. Retain the inbox evidence for the next authorized human turn.
-    for parent in reversed(chain):
-        if parent.get('actor') != 'assistant':
-            continue
-        projection = parent.get('projection') or {}
-        settlement = parent.get('settlement') or {}
-        error = settlement.get('error') or projection.get('error')
-        if isinstance(error, dict) and error.get('code') == 'task_start_failed':
-            continue  # No execution occurred to supersede the main failure.
-        if (automatic_recovery_blocker(error) is not None
-                or parent.get('_externalBlocker') is not None
-                or known_external_blocker(projection) is not None):
-            return False
-        break
-    paired_outputs = {}
-    for row in chain:
-        if row.get('kind') == 'swarm_autocontinue_reply':
-            paired_outputs.setdefault(row.get('parentTurnId'), row)
-    receipts = []
-    for turn in chain:
-        if turn.get('kind') != 'swarm_autocontinue_input':
-            continue
-        projection = turn.get('projection') or {}
-        output = paired_outputs.get(turn.get('turnId'))
-        error = ((output or {}).get('projection') or {}).get('error') or {}
-        if isinstance(error, dict) and error.get('code') == 'task_start_failed':
-            continue
-        # Missing paired evidence is not proof of failed dispatch.
-        receipts.append(projection)
-    if any(row.get('_swarmAutoContinueCommandId') == command_id for row in receipts):
-        return False
-    return not failure or not any(row.get('_swarmFailureRecovery', True)
-                                 for row in receipts)
+    annotated = []
+    for t in turns:
+        proj = t.get('projection') or {}
+        sett = t.get('settlement') or {}
+        err = sett.get('error') or proj.get('error')
+        has_blocker = bool(
+            t.get('actor') == 'assistant' and (
+                automatic_recovery_blocker(err) is not None
+                or t.get('_externalBlocker') is not None
+                or known_external_blocker(proj) is not None
+            )
+        )
+        annotated.append({
+            **t,
+            "_isHumanInitiator": (
+                t.get('actor') == 'human'
+                and resolve_turn_initiator(t) == INITIATOR_HUMAN
+            ),
+            "_hasRecoveryBlocker": has_blocker,
+        })
+    return bool(_rec(
+        "durable_chain_allows",
+        turns=annotated,
+        command_id=str(command_id),
+        failure=bool(failure),
+        live_parent_turn_id=live_parent_turn_id,
+    ))
 
 
 def _start_autocontinue_turn(
@@ -227,22 +155,19 @@ def _start_autocontinue_turn(
 ) -> bool:
     """Dispatch an honest virtual-user/assistant pair through turn authority."""
     try:
-        from lib.turn_initiation import (
-            INITIATOR_SWARM,
-            stamp_initiator,
-        )
         from lib.scheduler.conversation_dispatch import dispatch_scheduled_turn
+        from lib.swarm.delivery import current_result_hints
         from lib.swarm.restart_recovery import read_continuation_turns
+        from lib.turn_initiation import INITIATOR_SWARM, stamp_initiator
 
         owner_id = int(user_id)
         page = read_continuation_turns(conversation_id, user_id=owner_id)
         turns = list(page.get("turns") or [])
         if not turns:
             return False
-        from lib.swarm.delivery import current_result_hints
         updates = current_result_hints(conversation_id,
             agent_inbox.pending_items(conversation_id, modes=['swarm-update']))
-        statuses = [item.get('status') for item in updates]
+        statuses = [str(item.get('status') or '') for item in updates]
         failure = 'failed' in statuses
         if not failure and 'completed' not in statuses:
             return False
@@ -252,32 +177,12 @@ def _start_autocontinue_turn(
                         conversation_id)
             return False
         parent_turn_id = turns[-1]['turnId']
-        completed = statuses.count('completed')
-        failed = statuses.count('failed')
-        cancelled = sum(status in ('cancelled', 'aborted') for status in statuses)
-        content = (f'Settled swarm updates: {completed} completed, {failed} failed, '
-                   f'{cancelled} cancelled; {len(statuses) - completed - failed - cancelled} '
-                   'unknown. Cancelled or unknown work is not successful.')
-        if failure:
-            content += (' Use this single bounded diagnostic/recovery/closure turn to '
-                        'inspect failure evidence, integrate any actual successes, and '
-                        'either take a justified corrective action or report the blocker '
-                        'and stop. Never blindly repeat failed work or retry cancelled '
-                        'work. Further failure recovery requires human authorization.')
-        else:
-            content += ' Integrate the completed results and report remaining blockers.'
-
-        input_projection = {
-            "content": content,
-            "thinking": "",
-            "segments": [],
-            "toolRounds": [],
-            "timestamp": int(time.time() * 1000),
-            "_swarmAutoContinue": True,
-        }
-
-        input_projection['_swarmAutoContinueCommandId'] = command_id
-        input_projection['_swarmFailureRecovery'] = failure
+        input_projection = _rec(
+            "build_autocontinue_input_projection",
+            statuses=statuses,
+            command_id=command_id,
+            now_ms=int(time.time() * 1000),
+        )
         stamp_initiator(input_projection, INITIATOR_SWARM)
         dispatch = dispatch_scheduled_turn(
             conversation_id,
@@ -298,39 +203,22 @@ def _start_autocontinue_turn(
             },
         )
         if dispatch.disposition != "started":
-            logger.info(
-                "[Swarm:%s] auto-continuation stood down: %s",
-                conversation_id,
-                dispatch.disposition,
-            )
+            logger.info("[Swarm:%s] auto-continuation stood down: %s",
+                        conversation_id, dispatch.disposition)
             return False
-
         try:
             from lib.agent_core.push import push_event
-
             push_event(
-                "swarm",
-                conversation_id,
-                {
-                    "type": "swarm_autocontinue_started",
-                    "convId": conversation_id,
-                    "newTaskId": dispatch.task_id,
-                },
+                "swarm", conversation_id,
+                {"type": "swarm_autocontinue_started", "convId": conversation_id,
+                 "newTaskId": dispatch.task_id},
                 user_id=owner_id,
             )
         except Exception:
-            logger.debug(
-                "[Swarm:%s] start notification failed",
-                conversation_id,
-                exc_info=True,
-            )
+            logger.debug("[Swarm:%s] start notification failed", conversation_id, exc_info=True)
         return True
     except Exception:
-        logger.error(
-            "[Swarm:%s] auto-continuation dispatch failed",
-            conversation_id,
-            exc_info=True,
-        )
+        logger.error("[Swarm:%s] auto-continuation dispatch failed", conversation_id, exc_info=True)
         return False
 
 

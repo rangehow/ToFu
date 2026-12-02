@@ -47,6 +47,7 @@ enum MyDayRoute {
     ItemAdd(String),
     ItemUpdateOrDelete(String, String),
     SuggestionsDecide(String),
+    Decompose(String),
     Unlink(String),
     RequestsList,
 }
@@ -73,6 +74,9 @@ fn match_route(path: &str) -> Option<MyDayRoute> {
         [raw_goal_id, "suggestions"] => Some(MyDayRoute::SuggestionsDecide(
             percent_decode_segment(raw_goal_id)?,
         )),
+        [raw_goal_id, "decompose"] => {
+            Some(MyDayRoute::Decompose(percent_decode_segment(raw_goal_id)?))
+        }
         [raw_goal_id, "link"] => Some(MyDayRoute::Unlink(percent_decode_segment(raw_goal_id)?)),
         _ => None,
     }
@@ -82,7 +86,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
         Some(MyDayRoute::GoalsListOrCreate) => method == Method::POST,
         Some(MyDayRoute::GoalUpdate(_)) => method == Method::PATCH,
-        Some(MyDayRoute::ItemAdd(_) | MyDayRoute::SuggestionsDecide(_)) => method == Method::POST,
+        Some(
+            MyDayRoute::ItemAdd(_) | MyDayRoute::SuggestionsDecide(_) | MyDayRoute::Decompose(_),
+        ) => method == Method::POST,
         Some(MyDayRoute::ItemUpdateOrDelete(_, _)) => {
             matches!(method, &Method::PATCH | &Method::DELETE)
         }
@@ -153,6 +159,31 @@ pub(crate) async fn handle(
                 routes, &goal_id, method, path, headers, body, principal, request_id,
             )
             .await
+        }
+        MyDayRoute::Decompose(goal_id) => {
+            if method != Method::POST {
+                return None;
+            }
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if !is_valid_goal_id(&goal_id) {
+                return Some(v4_not_found(method, "Unknown goal", path, request_id));
+            }
+            let mut g_payload = Map::new();
+            g_payload.insert(
+                "namespace".to_owned(),
+                Value::String(MYDAY_NAMESPACE.to_owned()),
+            );
+            g_payload.insert(
+                "key".to_owned(),
+                Value::String(format!("u{owner_id}/goal/{goal_id}")),
+            );
+            match routes.query("record.get", g_payload).await {
+                Ok(Value::Null) => Some(v4_not_found(method, "Unknown goal", path, request_id)),
+                Ok(_) => None,
+                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+            }
         }
         MyDayRoute::Unlink(goal_id) => match *method {
             Method::DELETE => {

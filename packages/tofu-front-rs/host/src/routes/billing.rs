@@ -1,6 +1,5 @@
-//! Native Rust handlers for billing wallet, ledger, redeem-code, payment,
-//! and admin/customer billing write routes (mirrors `routes/api_v1/billing.py`
-//! + `lib/billing/`):
+//! Native Rust handlers for ALL API v4 billing routes (13/13 = 100% of
+//! `routes/api_v1/billing.py` + `lib/billing/`):
 //! - `GET` / `HEAD` `/api/v4/billing/wallet`
 //! - `GET` / `HEAD` `/api/v4/billing/ledger`
 //! - `GET` / `HEAD` `/api/v4/billing/redeem-codes`
@@ -9,30 +8,28 @@
 //! - `POST` `/api/v4/billing/redeem`
 //! - `POST` `/api/v4/billing/deposit` (admin)
 //! - `POST` `/api/v4/billing/debit` (admin)
-//! - `PUT` `/api/v4/billing/pricing` (admin; updates `data/config/pricing.json`
-//!   `default_margin` atomically, hot-reloaded by Python's mtime check)
-//!
-//! Intentionally kept proxied to Python:
-//! - `GET /api/v4/billing/pricing` (dynamic multi-provider rate card computed
-//!   from `lib/pricing/` single cost engine + `data/config/pricing.json` margin)
-//! - `POST /api/v4/billing/{checkout,webhooks/stripe,webhooks/alipay}`
-//!   (external Stripe/Alipay checkout/webhooks)
-//! - `GET /api/v4/usage` and `GET /api/v4/usage/summary` (read Python's
-//!   in-process `lib/usage_tracker.py` telemetry buffer mutated on every proxied
-//!   request and flushed lazily every 30s)
+//! - `GET` / `HEAD` `/api/v4/billing/pricing` (public rate card)
+//! - `PUT` `/api/v4/billing/pricing` (admin margin update)
+//! - `POST` `/api/v4/billing/webhooks/stripe` (public HMAC-SHA256 webhook)
+//! - `POST` `/api/v4/billing/webhooks/alipay` (public RSA2 PKCS#1 v1.5 SHA-256 webhook)
+//! - `POST` `/api/v4/billing/checkout` (Alipay RSA2 + validation native; live Stripe HTTPS falls through)
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, now_seconds, optional_int, optional_str, parse_json_body, query_param,
-    random_hex, require_owner_id, require_str, sha256_hex, sort_json_value,
+    is_strict_int, local_now, now_seconds, optional_int, optional_str, parse_json_body, pricing,
+    query_param, random_hex, require_owner_id, require_str, rsa2, sha256_hex, sort_json_value,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
-use crate::BoxBody;
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use hmac::{Hmac, Mac};
+use http::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use sha2::Sha256;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 const MICRO_PER_CREDIT: f64 = 1_000_000.0;
@@ -50,6 +47,9 @@ enum BillingRoute {
     Deposit,
     Debit,
     Pricing,
+    StripeWebhook,
+    AlipayWebhook,
+    Checkout,
 }
 
 fn match_route(path: &str) -> Option<BillingRoute> {
@@ -62,6 +62,9 @@ fn match_route(path: &str) -> Option<BillingRoute> {
         "/api/v4/billing/deposit" => Some(BillingRoute::Deposit),
         "/api/v4/billing/debit" => Some(BillingRoute::Debit),
         "/api/v4/billing/pricing" => Some(BillingRoute::Pricing),
+        "/api/v4/billing/webhooks/stripe" => Some(BillingRoute::StripeWebhook),
+        "/api/v4/billing/webhooks/alipay" => Some(BillingRoute::AlipayWebhook),
+        "/api/v4/billing/checkout" => Some(BillingRoute::Checkout),
         _ => None,
     }
 }
@@ -72,7 +75,10 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             BillingRoute::Redeem
             | BillingRoute::Deposit
             | BillingRoute::Debit
-            | BillingRoute::RedeemCodes,
+            | BillingRoute::RedeemCodes
+            | BillingRoute::StripeWebhook
+            | BillingRoute::AlipayWebhook
+            | BillingRoute::Checkout,
         ) => *method == Method::POST,
         Some(BillingRoute::Pricing) => *method == Method::PUT,
         _ => false,
@@ -142,14 +148,36 @@ pub(crate) async fn handle(
             }
             Some(handle_debit(routes, method, path, headers, body, principal, request_id).await)
         }
-        BillingRoute::Pricing => {
-            if *method != Method::PUT {
-                return None;
+        BillingRoute::Pricing => match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_get_pricing(routes, method, headers, request_id).await)
             }
-            Some(
+            Method::PUT => Some(
                 handle_put_pricing(routes, method, path, headers, body, principal, request_id)
                     .await,
+            ),
+            _ => None,
+        },
+        BillingRoute::StripeWebhook => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_stripe_webhook(routes, method, path, headers, body, request_id).await)
+        }
+        BillingRoute::AlipayWebhook => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_alipay_webhook(routes, method, body).await)
+        }
+        BillingRoute::Checkout => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_checkout(
+                routes, method, path, query, headers, body, principal, request_id,
             )
+            .await
         }
     }
 }
@@ -1369,4 +1397,903 @@ async fn handle_put_pricing(
         }),
         request_id,
     )
+}
+
+fn read_default_margin(data_dir: &Path) -> f64 {
+    let pricing_path = data_dir.join("config").join("pricing.json");
+    if let Ok(text) = std::fs::read_to_string(&pricing_path) {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
+            if let Some(m) = obj.get("default_margin").and_then(Value::as_f64) {
+                if m.is_finite() && (0.0..=100.0).contains(&m) {
+                    return m;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+async fn handle_get_pricing(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let data_dir = routes.data_dir();
+    let enabled = billing_enabled(&data_dir);
+    let default_margin = read_default_margin(&data_dir);
+    let pdata = pricing::load_pricing_data(routes).await;
+    let usd_to_cny = pdata
+        .get("usdToCny")
+        .cloned()
+        .unwrap_or_else(|| json!(pricing::DEFAULT_USD_CNY_RATE));
+    let card = pricing::build_rate_card();
+    let data = json!({
+        "billing_enabled": enabled,
+        "currency": "mixed",
+        "usd_to_cny": usd_to_cny,
+        "default_margin": default_margin,
+        "models": card.get("models").cloned().unwrap_or_else(|| json!({})),
+        "providers": card.get("providers").cloned().unwrap_or_else(|| json!({})),
+        "version": 2,
+        "unit": "currency_per_million_tokens",
+        "notes": "A tier is selected once from complete prompt tokens; input, output, cache write and cache read share that tier. Final debit applies the configured relay margin.",
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+// ── Payment webhooks & checkout (Stripe + Alipay RSA2) ───────────────
+
+fn read_payments_settings(routes: &NativeRoutes) -> Map<String, Value> {
+    let p = routes.config_dir().join("payments.json");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn stable_payment_id(prefix: &str, parts: &[&str]) -> String {
+    let joined = parts.join("\0");
+    let digest = sha256_hex(joined.as_bytes());
+    format!("{prefix}{}", &digest[..32])
+}
+
+fn payment_command_id(operation: &str, payload: &Map<String, Value>) -> String {
+    let sorted = sort_json_value(&Value::Object(payload.clone()));
+    let encoded = serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".to_owned());
+    let body_hash = sha256_hex(encoded.as_bytes());
+    stable_payment_id("cmd_", &[operation, &body_hash])
+}
+
+fn credit_micro_for_minor(settings: &Map<String, Value>, amount_minor: i64) -> i64 {
+    let ratio = settings
+        .get("credit_per_minor_unit")
+        .and_then(Value::as_f64)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(1.0);
+    ((amount_minor as f64) * ratio * 10_000.0).round() as i64
+}
+
+fn verify_stripe_signature(payload: &[u8], sig_header: &str, secret: &str) -> bool {
+    if sig_header.is_empty() || secret.is_empty() {
+        return false;
+    }
+    let mut timestamps = Vec::new();
+    let mut signatures = Vec::new();
+    for item in sig_header.split(',') {
+        let Some((name, value)) = item.trim().split_once('=') else {
+            return false;
+        };
+        if name == "t" {
+            timestamps.push(value);
+        } else if name == "v1" {
+            signatures.push(value);
+        }
+    }
+    if timestamps.len() != 1 || signatures.is_empty() {
+        return false;
+    }
+    let ts_str = timestamps[0];
+    if !ts_str.is_ascii() || ts_str.is_empty() || !ts_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    let now = now_seconds() as i64;
+    if (ts - now).abs() > 300 {
+        return false;
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(ts_str.as_bytes());
+    mac.update(b".");
+    mac.update(payload);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    let exp_bytes = expected.as_bytes();
+    signatures.into_iter().any(|sig| {
+        if !sig.is_ascii() || sig.len() != exp_bytes.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&a, &b) in exp_bytes.iter().zip(sig.as_bytes().iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    })
+}
+
+fn validate_currency_code(raw: Option<&Value>) -> Result<String, &'static str> {
+    let Some(Value::String(s)) = raw else {
+        return Err("expected currency code");
+    };
+    if s.len() != 3 || !s.is_ascii() || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("expected currency code");
+    }
+    Ok(s.to_ascii_uppercase())
+}
+
+enum StripeEventOutcome {
+    Note(&'static str),
+    Paid {
+        user_id: String,
+        provider_id: String,
+        amount_minor: i64,
+        currency: String,
+        payment_id: String,
+        checkout_session_id: String,
+    },
+}
+
+fn parse_stripe_payment_facts(event: &Value) -> Result<StripeEventOutcome, &'static str> {
+    let Some(ev_obj) = event.as_object() else {
+        return Err("expected an event object with a string type");
+    };
+    let Some(event_type) = ev_obj.get("type").and_then(Value::as_str) else {
+        return Err("expected an event object with a string type");
+    };
+    let checkout = matches!(
+        event_type,
+        "checkout.session.completed" | "checkout.session.async_payment_succeeded"
+    );
+    if event_type != "payment_intent.succeeded" && !checkout {
+        return Ok(StripeEventOutcome::Note("unhandled_event"));
+    }
+    let Some(obj) = ev_obj
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("object"))
+        .and_then(Value::as_object)
+    else {
+        return Err("expected a payment object");
+    };
+    if checkout {
+        if obj.get("mode").and_then(Value::as_str) != Some("payment") {
+            return Ok(StripeEventOutcome::Note("unsupported_checkout_mode"));
+        }
+        if obj.get("payment_status").and_then(Value::as_str) != Some("paid") {
+            return Ok(StripeEventOutcome::Note("payment_not_paid"));
+        }
+    }
+    let session_id = if checkout {
+        let Some(sid) = obj.get("id").and_then(Value::as_str) else {
+            return Err("expected Checkout Session identity");
+        };
+        if !sid.starts_with("cs_") || sid.len() <= 3 {
+            return Err("expected Checkout Session identity");
+        }
+        sid.to_owned()
+    } else {
+        String::new()
+    };
+    let empty_meta = Map::new();
+    let metadata = match obj.get("metadata") {
+        None | Some(Value::Null) => &empty_meta,
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("expected metadata object"),
+    };
+    let user_id_val = metadata
+        .get("user_id")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .or_else(|| {
+            metadata
+                .get("tofu_user_id")
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        });
+    let user_id = match user_id_val {
+        None => return Ok(StripeEventOutcome::Note("no_user_id")),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("expected string user identity"),
+    };
+    let payment_id = match metadata.get("tofu_payment_id") {
+        None => String::new(),
+        Some(Value::String(s)) if s.len() <= 200 => s.clone(),
+        _ => return Err("expected local payment identity"),
+    };
+    let raw_pi = if checkout {
+        match obj.get("payment_intent") {
+            Some(Value::Object(pi_obj)) => pi_obj.get("id").and_then(Value::as_str),
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    } else {
+        obj.get("id").and_then(Value::as_str)
+    };
+    let Some(provider_id) = raw_pi.filter(|s| s.starts_with("pi_") && s.len() > 3) else {
+        return Err("expected PaymentIntent identity");
+    };
+    let amount_key = if checkout {
+        "amount_total"
+    } else {
+        "amount_received"
+    };
+    let Some(amount) = obj
+        .get(amount_key)
+        .and_then(is_strict_int)
+        .filter(|&a| a >= 0)
+    else {
+        return Err("expected nonnegative integer received amount");
+    };
+    if amount == 0 {
+        return Ok(StripeEventOutcome::Note("no_payment_received"));
+    }
+    let currency = validate_currency_code(obj.get("currency"))?;
+    Ok(StripeEventOutcome::Paid {
+        user_id,
+        provider_id: provider_id.to_owned(),
+        amount_minor: amount,
+        currency,
+        payment_id,
+        checkout_session_id: session_id,
+    })
+}
+
+fn payment_row_matches(
+    row: &Map<String, Value>,
+    user_id: &str,
+    amount_minor: i64,
+    currency: &str,
+) -> bool {
+    let r_user = opt_str(row, "user_id");
+    let r_amount = row
+        .get("amount_minor")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let r_curr = opt_str(row, "currency");
+    let r_status = opt_str(row, "status");
+    r_user == user_id
+        && r_amount == amount_minor
+        && r_curr == currency
+        && matches!(r_status.as_str(), "pending" | "settled")
+}
+
+async fn settle_payment_rpc(
+    routes: &NativeRoutes,
+    payment_id: &str,
+    raw_doc: Value,
+) -> Result<(), RouteStorageError> {
+    let sorted = sort_json_value(&raw_doc);
+    let encoded = serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".to_owned());
+    let raw_digest = &sha256_hex(encoded.as_bytes())[..16];
+    let ledger_id = stable_payment_id("led_", &["payment", payment_id]);
+    let cmd_id = stable_payment_id("cmd_", &["billing.payment.settle", payment_id, raw_digest]);
+    let mut payload = Map::new();
+    payload.insert(
+        "payment_id".to_owned(),
+        Value::String(payment_id.to_owned()),
+    );
+    payload.insert("raw".to_owned(), raw_doc);
+    payload.insert("ledger_id".to_owned(), Value::String(ledger_id));
+    routes
+        .command("billing.payment.settle", payload, Some(cmd_id))
+        .await
+        .map(|_| ())
+}
+
+async fn handle_stripe_webhook(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let settings = read_payments_settings(routes);
+    let secret = settings
+        .get("stripe")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("webhook_secret"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if secret.is_empty() {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "stripe_not_configured",
+            "stripe_not_configured",
+            path,
+            request_id,
+        );
+    }
+    let sig_header = headers
+        .get("stripe-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !verify_stripe_signature(body, sig_header, &secret) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "bad_signature",
+            "bad_signature",
+            path,
+            request_id,
+        );
+    }
+    let event: Value = match std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| serde_json::from_str(s).ok())
+    {
+        Some(v) => v,
+        None => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "malformed_payload",
+                "malformed_payload: invalid json",
+                path,
+                request_id,
+            );
+        }
+    };
+    let paid = match parse_stripe_payment_facts(&event) {
+        Ok(StripeEventOutcome::Note(note)) => {
+            return v4_json_response(method, StatusCode::OK, &json!({"note": note}), request_id);
+        }
+        Ok(StripeEventOutcome::Paid {
+            user_id,
+            provider_id,
+            amount_minor,
+            currency,
+            payment_id,
+            checkout_session_id,
+        }) => (
+            user_id,
+            provider_id,
+            amount_minor,
+            currency,
+            payment_id,
+            checkout_session_id,
+        ),
+        Err(reason) => {
+            let msg = format!("malformed_payload: {reason}");
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                &msg,
+                &msg,
+                path,
+                request_id,
+            );
+        }
+    };
+    let (user_id, provider_id, amount_minor, currency, payment_id, checkout_session_id) = paid;
+
+    let rec_obj: Option<Map<String, Value>> = if !payment_id.is_empty() {
+        let mut p = Map::new();
+        p.insert("payment_id".to_owned(), Value::String(payment_id));
+        p.insert("user_id".to_owned(), Value::String(user_id.clone()));
+        p.insert("provider".to_owned(), Value::String("stripe".to_owned()));
+        p.insert("provider_id".to_owned(), Value::String(provider_id.clone()));
+        p.insert("amount_minor".to_owned(), Value::from(amount_minor));
+        p.insert("currency".to_owned(), Value::String(currency.clone()));
+        let cid = payment_command_id("billing.payment.bind", &p);
+        match routes.command("billing.payment.bind", p, Some(cid)).await {
+            Ok(val) if val.get("accepted").and_then(Value::as_bool) == Some(true) => {
+                val.get("payment").and_then(Value::as_object).cloned()
+            }
+            Ok(_) => None,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    } else {
+        let mut fq = Map::new();
+        fq.insert("provider".to_owned(), Value::String("stripe".to_owned()));
+        fq.insert("provider_id".to_owned(), Value::String(provider_id.clone()));
+        let found = match routes.query("billing.payment.find", fq).await {
+            Ok(Value::Object(o)) => Some(o),
+            Ok(_) => None,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        let resolved = if found.is_none() && !checkout_session_id.is_empty() {
+            let mut lq = Map::new();
+            lq.insert("provider".to_owned(), Value::String("stripe".to_owned()));
+            lq.insert(
+                "provider_id".to_owned(),
+                Value::String(checkout_session_id.clone()),
+            );
+            let legacy = match routes.query("billing.payment.find", lq).await {
+                Ok(Value::Object(o)) => Some(o),
+                Ok(_) => None,
+                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+            };
+            if let Some(leg) = legacy {
+                let leg_id = opt_str(&leg, "id");
+                let mut bp = Map::new();
+                bp.insert("payment_id".to_owned(), Value::String(leg_id));
+                bp.insert("user_id".to_owned(), Value::String(user_id.clone()));
+                bp.insert("provider".to_owned(), Value::String("stripe".to_owned()));
+                bp.insert("provider_id".to_owned(), Value::String(provider_id.clone()));
+                bp.insert("amount_minor".to_owned(), Value::from(amount_minor));
+                bp.insert("currency".to_owned(), Value::String(currency.clone()));
+                bp.insert(
+                    "legacy_session_id".to_owned(),
+                    Value::String(checkout_session_id),
+                );
+                let cid = payment_command_id("billing.payment.bind", &bp);
+                match routes.command("billing.payment.bind", bp, Some(cid)).await {
+                    Ok(val) if val.get("accepted").and_then(Value::as_bool) == Some(true) => {
+                        val.get("payment").and_then(Value::as_object).cloned()
+                    }
+                    Ok(_) => None,
+                    Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+                }
+            } else {
+                None
+            }
+        } else {
+            found
+        };
+        resolved.filter(|r| payment_row_matches(r, &user_id, amount_minor, &currency))
+    };
+
+    let Some(rec) = rec_obj else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "payment_order_mismatch",
+            "payment_order_mismatch",
+            path,
+            request_id,
+        );
+    };
+    let rec_id = opt_str(&rec, "id");
+    let credit_micro = rec.get("credit_micro").and_then(Value::as_i64).unwrap_or(0);
+    let mut raw_event = event.as_object().cloned().unwrap_or_default();
+    if let Some(cs) = rec
+        .get("raw")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("checkout_session"))
+        .filter(|v| !v.is_null())
+    {
+        raw_event.insert("checkout_session".to_owned(), cs.clone());
+    }
+    if let Err(err) = settle_payment_rpc(routes, &rec_id, Value::Object(raw_event)).await {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "payment_id": rec_id,
+            "credit_micro": credit_micro,
+        }),
+        request_id,
+    )
+}
+
+fn plain_text_response(
+    method: &Method,
+    status: StatusCode,
+    text: &'static str,
+) -> Response<BoxBody> {
+    let bytes = text.as_bytes();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from_static(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    resp
+}
+
+fn alipay_signing_content(params: &BTreeMap<String, String>, notification: bool) -> String {
+    params
+        .iter()
+        .filter(|(k, v)| {
+            !v.is_empty() && k.as_str() != "sign" && (!notification || k.as_str() != "sign_type")
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn parse_yuan_to_minor(total_amount: &str) -> Option<i64> {
+    if total_amount.is_empty() {
+        return None;
+    }
+    let (whole_s, frac_s) = match total_amount.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (w, f)
+        }
+        None => (total_amount, ""),
+    };
+    if whole_s.is_empty() || !whole_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: i64 = whole_s.parse().ok()?;
+    let frac: i64 = match frac_s.len() {
+        0 => 0,
+        1 => frac_s.parse::<i64>().ok()? * 10,
+        2 => frac_s.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    let minor = whole.checked_mul(100)?.checked_add(frac)?;
+    (minor > 0).then_some(minor)
+}
+
+async fn handle_alipay_webhook(
+    routes: &NativeRoutes,
+    method: &Method,
+    body: &[u8],
+) -> Response<BoxBody> {
+    let mut form: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in url::form_urlencoded::parse(body) {
+        let key = k.into_owned();
+        if form.contains_key(&key) {
+            return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+        }
+        form.insert(key, v.into_owned());
+    }
+    let settings = read_payments_settings(routes);
+    let Some(ali) = settings.get("alipay").and_then(Value::as_object) else {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    };
+    let app_id = ali
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let seller_id = ali
+        .get("seller_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pub_pem = ali
+        .get("alipay_public_key_pem")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if app_id.is_empty() || seller_id.is_empty() || pub_pem.is_empty() {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    let sign = form.get("sign").map(String::as_str).unwrap_or("");
+    if sign.is_empty() || form.get("sign_type").map(String::as_str) != Some("RSA2") {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    let signed = alipay_signing_content(&form, true);
+    if !rsa2::verify_rsa2_pkcs1v15_sha256(sign, signed.as_bytes(), pub_pem) {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    if form.get("app_id").map(String::as_str) != Some(app_id)
+        || form.get("seller_id").map(String::as_str) != Some(seller_id)
+    {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    let status_str = form.get("trade_status").map(String::as_str).unwrap_or("");
+    if !matches!(status_str, "TRADE_SUCCESS" | "TRADE_FINISHED") {
+        return plain_text_response(method, StatusCode::OK, "success");
+    }
+    let out_trade_no = form.get("out_trade_no").map(String::as_str).unwrap_or("");
+    let trade_no = form.get("trade_no").map(String::as_str).unwrap_or("");
+    let total_amount = form.get("total_amount").map(String::as_str).unwrap_or("");
+    if out_trade_no.is_empty()
+        || out_trade_no.len() > 64
+        || trade_no.is_empty()
+        || trade_no.len() > 64
+    {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    let Some(amount_minor) = parse_yuan_to_minor(total_amount) else {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    };
+    let mut fq = Map::new();
+    fq.insert("provider".to_owned(), Value::String("alipay".to_owned()));
+    fq.insert(
+        "provider_id".to_owned(),
+        Value::String(out_trade_no.to_owned()),
+    );
+    let rec = match routes.query("billing.payment.find", fq).await {
+        Ok(Value::Object(o)) => o,
+        _ => return plain_text_response(method, StatusCode::BAD_REQUEST, "fail"),
+    };
+    let rec_raw = rec.get("raw").and_then(Value::as_object);
+    let matches_local = opt_str(&rec, "currency") == "CNY"
+        && rec.get("amount_minor").and_then(Value::as_i64) == Some(amount_minor)
+        && matches!(opt_str(&rec, "status").as_str(), "pending" | "settled")
+        && rec_raw
+            .and_then(|r| r.get("app_id"))
+            .and_then(Value::as_str)
+            == Some(app_id)
+        && rec_raw
+            .and_then(|r| r.get("seller_id"))
+            .and_then(Value::as_str)
+            == Some(seller_id);
+    if !matches_local {
+        return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
+    }
+    let rec_id = opt_str(&rec, "id");
+    let raw_form: Map<String, Value> = form
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    if settle_payment_rpc(routes, &rec_id, Value::Object(raw_form))
+        .await
+        .is_err()
+    {
+        return plain_text_response(method, StatusCode::INTERNAL_SERVER_ERROR, "fail");
+    }
+    plain_text_response(method, StatusCode::OK, "success")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_checkout(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if !billing_enabled(&routes.data_dir()) {
+        return Some(billing_disabled_response(method, path, request_id));
+    }
+    let user_id = match resolve_target_user(method, path, query, principal, request_id) {
+        Ok(u) => u,
+        Err(resp) => return Some(*resp),
+    };
+    if user_id.is_empty() {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "no_wallet",
+            "No wallet for this principal",
+            path,
+            request_id,
+        ));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&[
+            "amount_minor",
+            "cancel_url",
+            "currency",
+            "notify_url",
+            "provider",
+            "return_url",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let provider = match require_str(&parsed, "provider", Some(20)) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let amount_minor = match parsed.get("amount_minor").and_then(is_strict_int) {
+        Some(n) if (1..=10_000_000_000).contains(&n) => n,
+        None => {
+            return Some(v4_bad_request(
+                method,
+                "amount_minor is required and must be an integer",
+                path,
+                request_id,
+            ));
+        }
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "amount_minor must be between 1 and 10000000000",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let notify_url = match optional_str(&parsed, "notify_url", "", Some(500)) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let return_url = match optional_str(&parsed, "return_url", "", Some(500)) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let settings = read_payments_settings(routes);
+
+    if provider == "alipay" {
+        let ali = settings.get("alipay").and_then(Value::as_object);
+        let req_field = |k: &str| {
+            ali.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let (Some(app_id), Some(seller_id), Some(priv_pem), Some(_pub_pem)) = (
+            req_field("app_id"),
+            req_field("seller_id"),
+            req_field("private_key_pem"),
+            req_field("alipay_public_key_pem"),
+        ) else {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "not_configured",
+                "Alipay not configured — populate data/config/payments.json:alipay.{app_id,seller_id,private_key_pem,alipay_public_key_pem}",
+                path,
+                request_id,
+            ));
+        };
+        let gateway = req_field("gateway").unwrap_or("https://openapi.alipay.com/gateway.do");
+        let host = headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let effective_notify = if notify_url.is_empty() {
+            format!("http://{host}/api/v1/billing/webhooks/alipay")
+        } else {
+            notify_url
+        };
+        let out_trade_no = match random_hex(16) {
+            Ok(h) => format!("tofu_{h}"),
+            Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
+        };
+        let total_amount = format!("{}.{:02}", amount_minor / 100, amount_minor % 100);
+        let biz_content = serde_json::to_string(&sort_json_value(&json!({
+            "out_trade_no": out_trade_no,
+            "product_code": "FAST_INSTANT_TRADE_PAY",
+            "total_amount": total_amount,
+            "seller_id": seller_id,
+            "subject": "Tofu Relay credit top-up",
+        })))
+        .unwrap_or_else(|_| "{}".to_owned());
+        let dt = local_now();
+        let timestamp = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        );
+        let mut params = BTreeMap::new();
+        params.insert("app_id".to_owned(), app_id.to_owned());
+        params.insert("method".to_owned(), "alipay.trade.page.pay".to_owned());
+        params.insert("format".to_owned(), "JSON".to_owned());
+        params.insert("charset".to_owned(), "utf-8".to_owned());
+        params.insert("sign_type".to_owned(), "RSA2".to_owned());
+        params.insert("timestamp".to_owned(), timestamp);
+        params.insert("version".to_owned(), "1.0".to_owned());
+        params.insert("notify_url".to_owned(), effective_notify);
+        params.insert("biz_content".to_owned(), biz_content);
+        if !return_url.is_empty() {
+            params.insert("return_url".to_owned(), return_url);
+        }
+        let to_sign = alipay_signing_content(&params, false);
+        let sig = match rsa2::sign_rsa2_pkcs1v15_sha256(to_sign.as_bytes(), priv_pem) {
+            Ok(s) => s,
+            Err(err) => {
+                return Some(v4_internal_error(
+                    method,
+                    &format!("Alipay signing failed: {err}"),
+                    path,
+                    request_id,
+                ));
+            }
+        };
+        params.insert("sign".to_owned(), sig);
+        let redirect_url = {
+            let mut qs_ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &params {
+                qs_ser.append_pair(k, v);
+            }
+            format!("{gateway}?{}", qs_ser.finish())
+        };
+
+        let payment_id = stable_payment_id("pay_", &["alipay", &out_trade_no]);
+        let credit_micro = credit_micro_for_minor(&settings, amount_minor);
+        let mut rec_payload = Map::new();
+        rec_payload.insert("id".to_owned(), Value::String(payment_id));
+        rec_payload.insert("user_id".to_owned(), Value::String(user_id));
+        rec_payload.insert("provider".to_owned(), Value::String("alipay".to_owned()));
+        rec_payload.insert(
+            "provider_id".to_owned(),
+            Value::String(out_trade_no.clone()),
+        );
+        rec_payload.insert("amount_minor".to_owned(), Value::from(amount_minor));
+        rec_payload.insert("currency".to_owned(), Value::String("CNY".to_owned()));
+        rec_payload.insert("credit_micro".to_owned(), Value::from(credit_micro));
+        rec_payload.insert("status".to_owned(), Value::String("pending".to_owned()));
+        rec_payload.insert(
+            "raw".to_owned(),
+            json!({"app_id": app_id, "seller_id": seller_id}),
+        );
+        let cmd_id = payment_command_id("billing.payment.record", &rec_payload);
+        if let Err(err) = routes
+            .command("billing.payment.record", rec_payload, Some(cmd_id))
+            .await
+        {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "provider": "alipay",
+                "redirect_url": redirect_url,
+                "out_trade_no": out_trade_no,
+            }),
+            request_id,
+        ));
+    }
+
+    if provider == "stripe" {
+        let currency = match optional_str(&parsed, "currency", "usd", Some(8)) {
+            Ok(v) => v,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+        if let Err(detail) = optional_str(&parsed, "cancel_url", "", Some(500)) {
+            return Some(v4_bad_request(method, &detail, path, request_id));
+        }
+        let stripe = settings.get("stripe").and_then(Value::as_object);
+        let sk = stripe
+            .and_then(|s| s.get("secret_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let wh = stripe
+            .and_then(|s| s.get("webhook_secret"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if sk.is_empty() || wh.is_empty() {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "stripe_checkout_failed",
+                "Stripe not configured — populate data/config/payments.json:stripe.secret_key and stripe.webhook_secret",
+                path,
+                request_id,
+            ));
+        }
+        if let Err(reason) = validate_currency_code(Some(&Value::String(currency))) {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "stripe_checkout_failed",
+                reason,
+                path,
+                request_id,
+            ));
+        }
+        return None;
+    }
+
+    Some(v4_bad_request(
+        method,
+        &format!("Unknown provider: '{provider}'"),
+        path,
+        request_id,
+    ))
 }

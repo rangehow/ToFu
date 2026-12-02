@@ -1,10 +1,16 @@
-//! Native Rust handlers for motion-video static contracts and finished job delivery
-//! (mirrors `routes/api_v1/motion.py`):
+//! Native Rust handlers for motion-video static contracts, environment probe,
+//! input validation, and finished job delivery (mirrors `routes/api_v1/motion.py`):
+//! - `GET` / `HEAD` `/api/v4/motion/status` (render-chain binary probe + TTS check)
 //! - `GET` / `HEAD` `/api/v4/motion/shot-recipes` (static catalog)
 //! - `GET` / `HEAD` `/api/v4/motion/audio-contract` (static audio plan template)
+//! - `POST` `/api/v4/motion/videos` (strict payload validation; live launch falls through)
+//! - `GET` / `HEAD` `/api/v4/motion/videos/poll/{task_id}` (idle fast-path)
+//! - `POST` `/api/v4/motion/videos/abort/{task_id}` (idle fast-path)
 //! - `GET` / `HEAD` `/api/v4/motion/videos/{task_id}/file` (raw conditional/Range)
 //! - `GET` / `HEAD` `/api/v4/motion/videos/{task_id}/scenes` (finished job `scenes.json`)
 //! - `GET` / `HEAD` `/api/v4/motion/videos/{task_id}/scenes/{scene_id}/file` (raw MP4)
+//! - `POST` `/api/v4/motion/videos/{task_id}/scenes/{scene_id}/{regen,edit,revert}`
+//! - `POST` `/api/v4/motion/videos/{task_id}/subtitle-style`
 //!
 //! Dynamic fallthrough: if `<data_dir>/motion_video/jobs/{task_id}` exists with
 //! missing `job.json` or `state == "running"`, returns `None` so Python's live
@@ -13,13 +19,13 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_personal_deployment, parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    serve_conditional_file, v4_bad_request, v4_conditional_read_response, v4_not_found,
-    v4_unauthorized, NativeRoutes,
+    serve_conditional_file, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
-use serde_json::{json, Value};
-use std::path::PathBuf;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const SHOT_RECIPES_JSON: &str = r#"{"contract_version":"motion-shot-v1","count":13,"recipes":[{"constraints":["one dominant truthful number","supporting evidence must not invent data","resolved number remains readable during the hold"],"contract_version":"motion-shot-v1","craft_role":"opening-hook","duration_s":[3.0,5.0],"energy":5,"hold_s":0.6,"id":"hook-counter-burst","motion_family":"metric-impact","phases":4,"qa_progresses":[0.05,0.46,0.78,0.94],"role":"hook","rule":"Open on one oversized proof point, then burst supporting evidence around it; establish value before explanation."},{"constraints":["few short phrases only","takeover subject visibly displaces the setup","do not repeat the same tagline later"],"contract_version":"motion-shot-v1","craft_role":"takeover","duration_s":[5.0,8.0],"energy":5,"hold_s":0.7,"id":"takeover-ticker-displace","motion_family":"kinetic-type","phases":4,"qa_progresses":[0.06,0.48,0.79,0.94],"role":"hook","rule":"Build a controlled phrase ticker, then let one subject displace it and own the frame; the takeover must advance the story."},{"constraints":["accumulation stays legible at its peak","one focal victim anchors the problem","the scene resolves instead of ending in clutter"],"contract_version":"motion-shot-v1","craft_role":"problem","duration_s":[4.0,6.0],"energy":3,"hold_s":0.55,"id":"problem-mockup-overwhelm","motion_family":"card-accumulation","phases":4,"qa_progresses":[0.08,0.52,0.8,0.94],"role":"problem","rule":"Show the concrete pain first, using controlled accumulation and one overwhelmed focal object instead of generic text."},{"constraints":["input, transformation and output are all visible","camera follows causality rather than wandering","final state explains the claim without narration"],"contract_version":"motion-shot-v1","craft_role":"concept-demo","duration_s":[6.0,10.0],"energy":3,"hold_s":0.65,"id":"concept-demo-decode-pan","motion_family":"causal-camera","phases":4,"qa_progresses":[0.07,0.5,0.79,0.94],"role":"mechanism","rule":"Reveal a mechanism in spatial stages: input, transformation, output. Camera movement must follow the causal chain."},{"constraints":["real interface evidence is preferred","camera lands on the exact feature being discussed","text remains sharp at the closest camera position"],"contract_version":"motion-shot-v1","craft_role":"demo","duration_s":[5.0,9.0],"energy":3,"hold_s":0.7,"id":"demo-page-scroll-spotlight","motion_family":"product-demo","phases":4,"qa_progresses":[0.06,0.5,0.8,0.95],"role":"mechanism","rule":"Use a real product or page view, travel to the claimed feature and hold on the exact visible evidence."},{"constraints":["metric is cited and truthful","visual evidence supports the same metric","number and unit remain readable together"],"contract_version":"motion-shot-v1","craft_role":"metric","duration_s":[5.0,8.0],"energy":4,"hold_s":0.65,"id":"metric-video-text-pivot","motion_family":"evidence-pivot","phases":4,"qa_progresses":[0.07,0.53,0.8,0.94],"role":"evidence","rule":"Let one truthful metric dominate, then pivot to the visual evidence that explains it. Never decorate invented data."},{"constraints":["every logo or source is authentic","the chain has one readable direction","proof resolves into a claim, not a logo wall"],"contract_version":"motion-shot-v1","craft_role":"social-proof","duration_s":[6.0,10.0],"energy":4,"hold_s":0.7,"id":"proof-logo-chain","motion_family":"social-proof-chain","phases":5,"qa_progresses":[0.06,0.5,0.8,0.95],"role":"evidence","rule":"Thread one proof claim through a small chain of recognisable sources or adopters, then resolve on the supported conclusion."},{"constraints":["both sides share a baseline and scale","the meaningful delta is visually explicit","labels cannot swap sides during motion"],"contract_version":"motion-shot-v1","craft_role":"comparison","duration_s":[4.0,6.0],"energy":4,"hold_s":0.65,"id":"comparison-split-cards","motion_family":"split-comparison","phases":3,"qa_progresses":[0.06,0.5,0.79,0.94],"role":"comparison","rule":"Use one shared baseline and a legible before/after split; animate the delta, not two unrelated card entrances."},{"constraints":["the interaction causes a visible state change","cursor and target make physical contact","resolved state is held long enough to verify"],"contract_version":"motion-shot-v1","craft_role":"workflow","duration_s":[4.0,6.0],"energy":3,"hold_s":0.65,"id":"workflow-approve-press","motion_family":"tactile-workflow","phases":4,"qa_progresses":[0.08,0.5,0.8,0.94],"role":"implication","rule":"Stage a real workflow state change and make the consequence visible; avoid a generic dashboard with decorative widgets."},{"constraints":["phrases are short and non-duplicative","one visual anchor persists across phrase changes","last phrase receives a clean reading hold"],"contract_version":"motion-shot-v1","craft_role":"messaging","duration_s":[7.0,8.0],"energy":3,"hold_s":0.8,"id":"messaging-multi-phrase","motion_family":"kinetic-type","phases":3,"qa_progresses":[0.06,0.46,0.8,0.95],"role":"implication","rule":"Sequence a small number of short phrases around one visual anchor; narration and on-screen copy must not duplicate."},{"constraints":["reuse a motif established earlier in the film","brand or takeaway lands only once","final lockup is completely still for the hold"],"contract_version":"motion-shot-v1","craft_role":"brand-reveal","duration_s":[4.0,6.0],"energy":4,"hold_s":1.0,"id":"brand-reveal-assemble-zoom","motion_family":"brand-resolve","phases":5,"qa_progresses":[0.06,0.52,0.76,0.95],"role":"cta","rule":"Resolve the film by assembling its established motif into one clear takeaway or mark, then hold long enough to read."},{"constraints":["orbiting items remain individually recognisable","collapse target is the single CTA","ambient orbit uses deterministic finite motion"],"contract_version":"motion-shot-v1","craft_role":"cta","duration_s":[5.0,8.0],"energy":5,"hold_s":0.85,"id":"cta-orbit-collapse","motion_family":"orbit-cta","phases":5,"qa_progresses":[0.05,0.5,0.79,0.95],"role":"cta","rule":"Orbit a deliberately small set of possibilities, then collapse them into one action or product truth."},{"constraints":["morph preserves a visible shared anchor","only one final action competes for attention","press completes before the final hold"],"contract_version":"motion-shot-v1","craft_role":"cta","duration_s":[4.0,6.0],"energy":4,"hold_s":0.9,"id":"cta-morph-press","motion_family":"tactile-cta","phases":4,"qa_progresses":[0.07,0.5,0.78,0.95],"role":"cta","rule":"Morph the established subject into one action target, then make one tactile press resolve the film."}]}"#;
@@ -41,9 +47,37 @@ fn audio_contract_value() -> &'static Value {
 const SUBTITLE_STYLE_KEYS: [&str; 5] =
     ["font_name", "font_px", "font_scale", "margin_v", "outline"];
 
+const START_MOTION_FIELDS: [&str; 23] = [
+    "alignment",
+    "aspect",
+    "audio_base_dir",
+    "audio_plan",
+    "audio_plan_path",
+    "author_rounds",
+    "author_token_budget",
+    "burn_in",
+    "burn_in_fontsdir",
+    "creative_mode",
+    "lang",
+    "max_scenes",
+    "model",
+    "narration",
+    "parallel",
+    "quality",
+    "scene_author",
+    "scenes_path",
+    "speed",
+    "srt",
+    "srt_path",
+    "topic",
+    "voice",
+];
+
 enum MotionRoute {
+    Status,
     ShotRecipes,
     AudioContract,
+    StartVideo,
     PollTask,
     AbortTask,
     VideoFile { task_id: String },
@@ -56,11 +90,17 @@ enum MotionRoute {
 }
 
 fn match_route(path: &str) -> Option<MotionRoute> {
+    if path == "/api/v4/motion/status" {
+        return Some(MotionRoute::Status);
+    }
     if path == "/api/v4/motion/shot-recipes" {
         return Some(MotionRoute::ShotRecipes);
     }
     if path == "/api/v4/motion/audio-contract" {
         return Some(MotionRoute::AudioContract);
+    }
+    if path == "/api/v4/motion/videos" {
+        return Some(MotionRoute::StartVideo);
     }
     let rest = path.strip_prefix("/api/v4/motion/videos/")?;
     let (raw_task, tail) = rest.split_once('/')?;
@@ -114,7 +154,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         && matches!(
             match_route(path),
             Some(
-                MotionRoute::AbortTask
+                MotionRoute::StartVideo
+                    | MotionRoute::AbortTask
                     | MotionRoute::SceneRegen { .. }
                     | MotionRoute::SceneEdit { .. }
                     | MotionRoute::SceneRevert { .. }
@@ -234,6 +275,198 @@ fn value_as_py_str(val: Option<&Value>) -> String {
     }
 }
 
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_playwright_chromium(project_root: &Path) -> String {
+    if let Ok(explicit) = std::env::var("HYPERFRAMES_BROWSER_PATH") {
+        let t = explicit.trim();
+        if !t.is_empty() && Path::new(t).is_file() {
+            return t.to_owned();
+        }
+    }
+    let mut cache_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(pw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
+        let t = pw.trim();
+        if !t.is_empty() && t != "0" {
+            cache_roots.push(PathBuf::from(t));
+        }
+    }
+    cache_roots.push(
+        project_root
+            .join(".tofu-install-cache")
+            .join("ms-playwright"),
+    );
+    if let Ok(home) = std::env::var("HOME") {
+        cache_roots.push(PathBuf::from(home).join(".cache").join("ms-playwright"));
+    }
+    for root in cache_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        dirs.reverse();
+        for dir in dirs {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("chromium_headless_shell-") {
+                for rel in [
+                    "chrome-headless-shell-linux64/chrome-headless-shell",
+                    "chrome-linux/headless_shell",
+                ] {
+                    let p = dir.join(rel);
+                    if p.is_file() {
+                        return p.to_string_lossy().into_owned();
+                    }
+                }
+            } else if name.starts_with("chromium-") {
+                let p = dir.join("chrome-linux").join("chrome");
+                if p.is_file() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    for bin in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ] {
+        if let Some(p) = find_on_path(bin) {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
+fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {
+    let mut issues: Vec<String> = Vec::new();
+    let node_path = find_on_path("node");
+    let mut node_major: u32 = 0;
+    if let Some(ref np) = node_path {
+        if let Ok(out) = std::process::Command::new(np).arg("--version").output() {
+            if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                let ver = s.trim().trim_start_matches('v');
+                if let Some(first) = ver.split('.').next() {
+                    node_major = first.parse::<u32>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    let node_ver = if node_major > 0 {
+        format!("v{node_major}")
+    } else {
+        String::new()
+    };
+    if node_path.is_none() {
+        issues.push("node not found on PATH (Node.js >= 22 required)".to_owned());
+    } else if node_major < 22 {
+        issues.push(format!(
+            "node too old (need >= 22, found major {node_major})"
+        ));
+    }
+
+    let hf = std::env::var("TOFU_HYPERFRAMES_BIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            let m = data_dir
+                .join("motion_video")
+                .join("node")
+                .join("node_modules")
+                .join(".bin")
+                .join("hyperframes");
+            m.is_file().then(|| m.to_string_lossy().into_owned())
+        })
+        .or_else(|| find_on_path("hyperframes").map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if hf.is_empty() {
+        issues.push(
+            "hyperframes CLI not found (call motion_video_env_check with install=true, or set TOFU_HYPERFRAMES_BIN)"
+                .to_owned(),
+        );
+    }
+
+    let ff = std::env::var("TOFU_FFMPEG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| find_on_path("ffmpeg").map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if ff.is_empty() {
+        issues.push("ffmpeg not found (pip install imageio-ffmpeg, or set TOFU_FFMPEG)".to_owned());
+    }
+
+    let chrome = find_playwright_chromium(project_root);
+    if chrome.is_empty() {
+        issues.push(
+            "no Chrome/Chromium found (set HYPERFRAMES_BROWSER_PATH, or install Playwright chromium)"
+                .to_owned(),
+        );
+    }
+
+    let ffprobe = std::env::var("TOFU_FFPROBE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| find_on_path("ffprobe").map(|p| p.to_string_lossy().into_owned()))
+        .or_else(|| {
+            let s = data_dir.join("motion_video").join("bin").join("ffprobe");
+            s.is_file().then(|| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+
+    json!({
+        "ok": issues.is_empty(),
+        "node": node_ver,
+        "hyperframes": hf,
+        "ffmpeg": ff,
+        "ffprobe": ffprobe,
+        "chrome": chrome,
+        "issues": issues,
+    })
+}
+
+fn json_int_loose(val: Option<&Value>, default: i64) -> Result<i64, ()> {
+    match val {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(if *b { 1 } else { default }),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(if i == 0 { default } else { i })
+            } else if let Some(f) = n.as_f64() {
+                let i = f as i64;
+                Ok(if i == 0 { default } else { i })
+            } else {
+                Err(())
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(default)
+            } else {
+                t.parse::<i64>()
+                    .map(|i| if i == 0 { default } else { i })
+                    .map_err(|_| ())
+            }
+        }
+        _ => Err(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -247,7 +480,8 @@ pub(crate) async fn handle(
 ) -> Option<Response<BoxBody>> {
     let route = match_route(path)?;
     match route {
-        MotionRoute::ShotRecipes
+        MotionRoute::Status
+        | MotionRoute::ShotRecipes
         | MotionRoute::AudioContract
         | MotionRoute::PollTask
         | MotionRoute::VideoFile { .. }
@@ -257,7 +491,8 @@ pub(crate) async fn handle(
                 return None;
             }
         }
-        MotionRoute::AbortTask
+        MotionRoute::StartVideo
+        | MotionRoute::AbortTask
         | MotionRoute::SceneRegen { .. }
         | MotionRoute::SceneEdit { .. }
         | MotionRoute::SceneRevert { .. }
@@ -272,6 +507,304 @@ pub(crate) async fn handle(
     };
 
     match route {
+        MotionRoute::Status => {
+            let data_dir = routes.data_dir();
+            let project_root = routes.project_root();
+            let mut env =
+                tokio::task::spawn_blocking(move || probe_motion_env(&data_dir, &project_root))
+                    .await
+                    .unwrap_or_else(|_| json!({ "ok": false, "issues": [] }));
+            // Check owner TTS availability via model_routing.get (fast-path: 0 offerings -> false).
+            let mut mr_payload = Map::new();
+            mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+            mr_payload.insert(
+                "tenant_id".to_owned(),
+                Value::String(tenant_id_str(principal)),
+            );
+            let tts_avail = match routes.query("model_routing.get", mr_payload).await {
+                Ok(Value::Null) => Some(false),
+                Ok(Value::Object(obj)) => {
+                    let offerings = obj
+                        .get("document")
+                        .and_then(Value::as_object)
+                        .and_then(|d| d.get("offerings"))
+                        .and_then(Value::as_array);
+                    let any_tts = offerings.is_some_and(|arr| {
+                        arr.iter().any(|o| {
+                            o.as_object().is_some_and(|m| {
+                                m.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                                    && m.get("capabilities").and_then(Value::as_array).is_some_and(
+                                        |caps| {
+                                            caps.iter().any(|c| {
+                                                matches!(
+                                                    c.as_str(),
+                                                    Some("tts" | "audio_speech" | "speech")
+                                                )
+                                            })
+                                        },
+                                    )
+                            })
+                        })
+                    });
+                    Some(any_tts)
+                }
+                _ => Some(false),
+            };
+            if let Some(obj) = env.as_object_mut() {
+                obj.insert(
+                    "tts_available".to_owned(),
+                    Value::Bool(tts_avail.unwrap_or(false)),
+                );
+            }
+            Some(v4_conditional_read_response(
+                method, headers, &env, request_id,
+            ))
+        }
+        MotionRoute::StartVideo => {
+            let parsed =
+                match parse_json_body(body, headers, false, false, Some(&START_MOTION_FIELDS)) {
+                    Ok(m) => m,
+                    Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+                };
+            let srt_text = value_as_py_str(parsed.get("srt")).trim().to_owned();
+            let srt_path_in = value_as_py_str(parsed.get("srt_path")).trim().to_owned();
+            let scenes_path = value_as_py_str(parsed.get("scenes_path")).trim().to_owned();
+            let topic = value_as_py_str(parsed.get("topic")).trim().to_owned();
+            if srt_text.is_empty()
+                && srt_path_in.is_empty()
+                && scenes_path.is_empty()
+                && topic.is_empty()
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "srt, srt_path, scenes_path or topic is required",
+                    path,
+                    request_id,
+                ));
+            }
+            if topic.chars().count() > 500 {
+                return Some(v4_bad_request(
+                    method,
+                    "topic too long (500 chars max)",
+                    path,
+                    request_id,
+                ));
+            }
+            if srt_text.len() > 2 * 1024 * 1024 {
+                return Some(v4_bad_request(
+                    method,
+                    "srt too large (2 MB max)",
+                    path,
+                    request_id,
+                ));
+            }
+            let lang_raw = value_as_py_str(parsed.get("lang"));
+            let lang = if lang_raw.trim().is_empty() {
+                "zh"
+            } else {
+                lang_raw.trim()
+            };
+            if !matches!(lang, "zh" | "en") {
+                return Some(v4_bad_request(
+                    method,
+                    "lang must be zh|en",
+                    path,
+                    request_id,
+                ));
+            }
+            let creative_raw = value_as_py_str(parsed.get("creative_mode"))
+                .trim()
+                .to_ascii_lowercase();
+            if !creative_raw.is_empty() && !matches!(creative_raw.as_str(), "director" | "standard")
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "creative_mode must be director|standard",
+                    path,
+                    request_id,
+                ));
+            }
+            if json_int_loose(parsed.get("max_scenes"), 8).is_err() {
+                return Some(v4_bad_request(
+                    method,
+                    "max_scenes must be an int",
+                    path,
+                    request_id,
+                ));
+            }
+            let model = value_as_py_str(parsed.get("model")).trim().to_owned();
+            if model.chars().count() > 200 {
+                return Some(v4_bad_request(
+                    method,
+                    "model too long (200 chars max)",
+                    path,
+                    request_id,
+                ));
+            }
+            let audio_plan = parsed.get("audio_plan");
+            let audio_plan_path = value_as_py_str(parsed.get("audio_plan_path"))
+                .trim()
+                .to_owned();
+            let audio_base_dir = value_as_py_str(parsed.get("audio_base_dir"))
+                .trim()
+                .to_owned();
+            if let Some(ap) = audio_plan {
+                if !ap.is_null() && !ap.is_object() {
+                    return Some(v4_bad_request(
+                        method,
+                        "audio_plan must be an object",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            let has_ap = audio_plan
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+            if has_ap && !audio_plan_path.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "provide audio_plan or audio_plan_path, not both",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Some(ap) = audio_plan.filter(|v| v.is_object()) {
+                if let Ok(s) = serde_json::to_string(ap) {
+                    if s.len() > 256 * 1024 {
+                        return Some(v4_bad_request(
+                            method,
+                            "audio_plan too large (256 KB max)",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
+            if !audio_plan_path.is_empty() {
+                let p = Path::new(&audio_plan_path);
+                if !p.is_file() {
+                    return Some(v4_bad_request(
+                        method,
+                        "audio_plan_path is not a file",
+                        path,
+                        request_id,
+                    ));
+                }
+                if std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 256 * 1024 {
+                    return Some(v4_bad_request(
+                        method,
+                        "audio_plan_path exceeds 256 KB",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            if !audio_base_dir.is_empty() && !Path::new(&audio_base_dir).is_dir() {
+                return Some(v4_bad_request(
+                    method,
+                    "audio_base_dir is not a directory",
+                    path,
+                    request_id,
+                ));
+            }
+            let aspect_raw = value_as_py_str(parsed.get("aspect"));
+            let aspect = if aspect_raw.trim().is_empty() {
+                "1080x1440"
+            } else {
+                aspect_raw.trim()
+            };
+            if !matches!(
+                aspect,
+                "1080x1440" | "1080x1920" | "1920x1080" | "1080x1080"
+            ) {
+                return Some(v4_bad_request(
+                    method,
+                    &format!(
+                        "unknown aspect '{aspect}' (one of ['1080x1080', '1080x1440', '1080x1920', '1920x1080'])"
+                    ),
+                    path,
+                    request_id,
+                ));
+            }
+            let quality_raw = value_as_py_str(parsed.get("quality"));
+            let quality = if quality_raw.trim().is_empty() {
+                "standard"
+            } else {
+                quality_raw.trim()
+            };
+            if !matches!(quality, "draft" | "standard" | "high") {
+                return Some(v4_bad_request(
+                    method,
+                    "quality must be draft|standard|high",
+                    path,
+                    request_id,
+                ));
+            }
+            let align_raw = value_as_py_str(parsed.get("alignment"));
+            let alignment = if align_raw.trim().is_empty() {
+                "loose"
+            } else {
+                align_raw.trim()
+            };
+            if !matches!(alignment, "loose" | "strict") {
+                return Some(v4_bad_request(
+                    method,
+                    "alignment must be loose|strict",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Some(sp) = parsed.get("speed").filter(|v| !v.is_null()) {
+                let valid = match sp {
+                    Value::Number(_) | Value::Bool(_) => true,
+                    Value::String(s) => s.trim().parse::<f64>().is_ok(),
+                    _ => false,
+                };
+                if !valid {
+                    return Some(v4_bad_request(
+                        method,
+                        "speed must be a number",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+            if json_int_loose(parsed.get("parallel"), 2).is_err() {
+                return Some(v4_bad_request(
+                    method,
+                    "parallel must be an int",
+                    path,
+                    request_id,
+                ));
+            }
+            if !scenes_path.is_empty() && !Path::new(&scenes_path).is_file() {
+                return Some(v4_bad_request(
+                    method,
+                    "scenes_path is not a file",
+                    path,
+                    request_id,
+                ));
+            }
+            if parsed.contains_key("author_rounds") {
+                return Some(v4_bad_request(
+                    method,
+                    "author_rounds has been removed; scene tools run until the model naturally completes",
+                    path,
+                    request_id,
+                ));
+            }
+            if json_int_loose(parsed.get("author_token_budget"), 0).is_err() {
+                return Some(v4_bad_request(
+                    method,
+                    "author_token_budget must be an int",
+                    path,
+                    request_id,
+                ));
+            }
+            // Valid render launch falls through to Python's background motion runtime.
+            None
+        }
         MotionRoute::ShotRecipes => Some(v4_conditional_read_response(
             method,
             headers,

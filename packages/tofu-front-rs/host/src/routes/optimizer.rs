@@ -26,11 +26,15 @@ enum OptimizerRoute {
     ApproveProposal(String),
     RejectProposal(String),
     RevertProposal(String),
+    RunNow,
 }
 
 fn match_route(path: &str) -> Option<OptimizerRoute> {
     if path == "/api/v4/optimizer/proposals" {
         return Some(OptimizerRoute::ListProposals);
+    }
+    if path == "/api/v4/optimizer/run-now" {
+        return Some(OptimizerRoute::RunNow);
     }
     let rest = path.strip_prefix("/api/v4/optimizer/proposals/")?;
     if rest.is_empty() {
@@ -74,6 +78,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 OptimizerRoute::ApproveProposal(_)
                     | OptimizerRoute::RejectProposal(_)
                     | OptimizerRoute::RevertProposal(_)
+                    | OptimizerRoute::RunNow
             )
         )
 }
@@ -146,7 +151,78 @@ pub(crate) async fn handle(
             }
             handle_revert_proposal(routes, &proposal_id, method, path, principal, request_id).await
         }
+        OptimizerRoute::RunNow => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_run_now(routes, method, path, headers, body, principal, request_id)
+        }
     }
+}
+
+fn handle_run_now(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+        return Some(v4_forbidden(
+            method,
+            "admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    if !optimizer_enabled(&routes.data_dir()) {
+        return Some(v4_forbidden(
+            method,
+            "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
+            path,
+            request_id,
+        ));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["dry_run", "window_hours"]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    if let Some(dr) = parsed.get("dry_run") {
+        if !dr.is_null() && !dr.is_boolean() {
+            return Some(v4_bad_request(
+                method,
+                "dry_run must be a boolean",
+                path,
+                request_id,
+            ));
+        }
+    }
+    if let Some(wh) = parsed.get("window_hours") {
+        if !wh.is_null() {
+            let valid = crate::routes::is_strict_int(wh).is_some_and(|v| (1..=336).contains(&v));
+            if !valid {
+                return Some(v4_bad_request(
+                    method,
+                    "window_hours must be an integer between 1 and 336",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+    // Live optimizer pipeline when explicitly enabled falls through to Python.
+    None
 }
 
 fn decode_json_columns(row: &mut Map<String, Value>, cols: &[&str]) {

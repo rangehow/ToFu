@@ -2448,7 +2448,7 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthroughs: export?format=text and sync?segmentPayload=refs
+    // export?format=text is native in Wave 7; sync?segmentPayload=refs still falls through.
     let ft1 = send(
         server.addr,
         "GET",
@@ -2457,7 +2457,7 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     )
     .await;
     assert_eq!(ft1.status, 200);
-    assert_eq!(ft1.json()["data"]["proxied"], 1);
+    assert!(ft1.json()["data"]["text"].is_string());
     let ft2 = send(
         server.addr,
         "GET",
@@ -2467,7 +2467,7 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     .await;
     assert_eq!(ft2.status, 200);
     assert_eq!(ft2.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

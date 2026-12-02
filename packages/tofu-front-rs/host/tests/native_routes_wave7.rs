@@ -1,0 +1,1232 @@
+//! Comprehensive integration tests for Phase 5 Strangler Highway Wave 7
+//! domains, write expansion, and mechanical endpoint coverage audit.
+
+use http::header::{CONTENT_TYPE, ETAG, IF_MATCH};
+use http::{HeaderMap, Method, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tofu_front_host::auth::AuthContext;
+use tofu_front_host::auth_mode::AuthMode;
+use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
+use tofu_front_host::{serve, Config, FrontHost};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Default)]
+struct Wave7MockStore {
+    records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    conversations: Mutex<HashMap<(i64, String), Value>>,
+    orch_defs: Mutex<HashMap<(i64, String), Value>>,
+    orch_clock: AtomicUsize,
+}
+
+impl Wave7MockStore {
+    fn new() -> Arc<Self> {
+        let s = Self::default();
+        s.orch_clock.store(1_700_000_000_000, Ordering::SeqCst);
+        Arc::new(s)
+    }
+
+    fn seed_conversation(&self, owner: i64, id: &str, conv: Value) {
+        self.conversations
+            .lock()
+            .unwrap()
+            .insert((owner, id.to_owned()), conv);
+    }
+}
+
+impl ApiStoragePort for Wave7MockStore {
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        let owner = payload
+            .get("user_id")
+            .or_else(|| payload.get("owner_user_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        match operation {
+            "record.get" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                let guard = self.records.lock().unwrap();
+                match guard.get(&(ns.to_owned(), key.to_owned())) {
+                    Some((v, ver)) => Ok(json!({ "value": v, "version": ver })),
+                    None => Ok(Value::Null),
+                }
+            }
+            "record.list" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                let guard = self.records.lock().unwrap();
+                let mut items = Vec::new();
+                for ((rns, rkey), (val, ver)) in guard.iter() {
+                    if rns == ns && rkey.starts_with(prefix) {
+                        items.push(json!({ "key": rkey, "value": val, "version": ver }));
+                    }
+                }
+                Ok(json!({ "items": items, "next_cursor": null }))
+            }
+            "model_routing.get" | "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
+            "tenant_user.list" => Ok(json!({ "users": [] })),
+            "billing.wallet.get" => {
+                Ok(json!({ "wallet": { "balance_cents": 5000, "currency": "USD" } }))
+            }
+            "billing.ledger.list" => Ok(json!({ "entries": [], "total": 0 })),
+            "billing.payments.list" => Ok(json!({ "payments": [] })),
+            "billing.redeem_codes.list" => Ok(json!({ "codes": [] })),
+            "conversation.list" => {
+                let guard = self.conversations.lock().unwrap();
+                let rows: Vec<Value> = guard
+                    .iter()
+                    .filter(|((o, _), _)| *o == owner)
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                Ok(json!({ "conversations": rows }))
+            }
+            "conversation.get" => {
+                let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                let guard = self.conversations.lock().unwrap();
+                Ok(guard
+                    .get(&(owner, cid.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "turn.get"
+            | "attempt.get"
+            | "turn.attempt.get"
+            | "task_result.get"
+            | "orch_run.get"
+            | "orchestration.run.get"
+            | "knowledge.document.get"
+            | "paper.document.get"
+            | "daily_report.get" => Ok(Value::Null),
+            "orchestration.definition.get" => {
+                let id = payload
+                    .get("orchestration_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let guard = self.orch_defs.lock().unwrap();
+                Ok(guard
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "worker_job.active.list" | "oauth_token.list" | "daily_report.list" => Ok(json!([])),
+            "log_aggregate.query" => Ok(json!({ "rows": [], "total": 0 })),
+            _ => Ok(json!({})),
+        }
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        _command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        let owner = payload
+            .get("user_id")
+            .or_else(|| payload.get("owner_user_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        match operation {
+            "record.put" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let mut guard = self.records.lock().unwrap();
+                let next_ver = guard
+                    .get(&(ns.clone(), key.clone()))
+                    .map_or(1, |(_, v)| v + 1);
+                guard.insert((ns, key), (val.clone(), next_ver));
+                Ok(json!({ "ok": true, "version": next_ver, "value": val }))
+            }
+            "record.delete" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let existed = self.records.lock().unwrap().remove(&(ns, key)).is_some();
+                Ok(json!({ "deleted": existed }))
+            }
+            "orchestration.definition.create" => {
+                let id = payload
+                    .get("orchestration_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("orch_1")
+                    .to_owned();
+                let def = payload.get("definition").cloned().unwrap_or(json!({}));
+                let name = def
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let ts = self.orch_clock.fetch_add(10, Ordering::SeqCst) as i64;
+                let mut guard = self.orch_defs.lock().unwrap();
+                if guard.contains_key(&(owner, id.clone())) {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "already exists",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let entry = json!({
+                    "id": id,
+                    "name": name,
+                    "definition": def,
+                    "createdAt": ts,
+                    "updatedAt": ts,
+                });
+                guard.insert((owner, id), entry.clone());
+                Ok(entry)
+            }
+            "orchestration.definition.update" => {
+                let id = payload
+                    .get("orchestration_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let expected = payload
+                    .get("expected_updated_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                let mut guard = self.orch_defs.lock().unwrap();
+                let Some(cur) = guard.get(&(owner, id.clone())).cloned() else {
+                    return Ok(json!({
+                        "entry": null,
+                        "conflict": false,
+                        "current_updated_at": null,
+                        "deleted": false,
+                    }));
+                };
+                let cur_ver = cur.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                if cur_ver != expected {
+                    return Ok(json!({
+                        "entry": null,
+                        "conflict": true,
+                        "current_updated_at": cur_ver,
+                        "deleted": false,
+                    }));
+                }
+                let def = payload.get("definition").cloned().unwrap_or(json!({}));
+                let name = def
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let next_ts =
+                    (self.orch_clock.fetch_add(10, Ordering::SeqCst) as i64).max(cur_ver + 1);
+                let created_at = cur
+                    .get("createdAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(cur_ver);
+                let updated = json!({
+                    "id": id,
+                    "name": name,
+                    "definition": def,
+                    "createdAt": created_at,
+                    "updatedAt": next_ts,
+                });
+                guard.insert((owner, id), updated.clone());
+                Ok(json!({
+                    "entry": updated,
+                    "conflict": false,
+                    "current_updated_at": next_ts,
+                    "deleted": false,
+                }))
+            }
+            "system.backup" => Ok(json!({ "ok": true, "path": payload.get("destination_dir") })),
+            _ => Ok(json!({ "ok": true })),
+        }
+    }
+}
+
+struct TestValidator {
+    tokens: HashMap<String, AuthContext>,
+}
+
+impl CredentialValidator for TestValidator {
+    fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+        Ok(self.tokens.get(token).cloned())
+    }
+}
+
+fn make_principal(owner: i64, key_id: &str, scopes: &[&str], via_open_mode: bool) -> AuthContext {
+    let mut set = BTreeSet::new();
+    for s in scopes {
+        set.insert((*s).to_owned());
+    }
+    AuthContext {
+        key_id: key_id.to_owned(),
+        name: key_id.to_owned(),
+        scopes: set,
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode,
+        owner_user_id: Some(owner),
+        account_user_id: owner.to_string(),
+        tenant_id: Some("default".to_owned()),
+    }
+}
+
+fn fill_path_params(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('>') {
+            let spec = &after[..end];
+            if spec == "int:year" {
+                out.push_str("2026");
+            } else if spec.starts_with("int:") {
+                out.push('1');
+            } else if spec.contains("doc") {
+                out.push_str(&"a".repeat(64));
+            } else if spec.contains("build") {
+                out.push_str(&"b".repeat(32));
+            } else if spec.contains("date") {
+                out.push_str("2026-01-01");
+            } else if spec.contains("path:") {
+                out.push_str("a/b");
+            } else {
+                out.push_str("test-id-1");
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn read_http_response(stream: &mut TcpStream) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading headers");
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let header_text = String::from_utf8_lossy(&raw[..header_end - 4]);
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let mut body = raw[header_end..].to_vec();
+    if let Some(cl) = headers
+        .get("content-length")
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        while body.len() < cl {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(cl);
+    }
+    (status, headers, body)
+}
+
+async fn send_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, HashMap<String, String>, Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    let (status, headers, resp_body) = read_http_response(&mut stream).await;
+    let parsed: Value = serde_json::from_slice(&resp_body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_body).into_owned()));
+    (status, headers, parsed)
+}
+
+async fn spawn_spy_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut tmp = [0u8; 1024];
+            let _ = s.read(&mut tmp).await;
+            let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUPSTREAM_HIT!";
+            let _ = s.write_all(resp).await;
+        }
+    });
+    (addr, hits)
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn new_temp_dir(tag: &str) -> TempDirGuard {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("tofu-w7-test-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDirGuard(dir)
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let len = data.len() as u32;
+        // Local file header
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    // EOCD
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn audit_endpoint_coverage_inventory() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let idx_path = repo_root.join("contracts/api_endpoint_index_v1.json");
+    let raw = std::fs::read_to_string(&idx_path).unwrap();
+    let idx: Value = serde_json::from_str(&raw).unwrap();
+    let endpoints = idx["endpoints"].as_array().unwrap();
+
+    let tmp = new_temp_dir("audit");
+    let routes = NativeRoutes::with_store(Wave7MockStore::new())
+        .with_data_dir(tmp.0.join("data"))
+        .with_logs_dir(tmp.0.join("logs"))
+        .with_uploads_dir(tmp.0.join("uploads"))
+        .with_project_root(repo_root);
+
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let mut total_v4 = 0usize;
+    let mut native_reads = 0usize;
+    let mut native_writes = 0usize;
+    let mut claimed_only_writes = 0usize;
+    let mut unmigrated_by_owner: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+
+    for ep in endpoints {
+        let path = ep["path"].as_str().unwrap();
+        if !path.starts_with("/api/v4/") {
+            continue;
+        }
+        total_v4 += 1;
+        let method_str = ep["method"].as_str().unwrap();
+        let method: Method = method_str.parse().unwrap();
+        let owner = ep["owner"].as_str().unwrap_or("?").to_owned();
+        let handler = ep["handler"].as_str().unwrap_or("?").to_owned();
+        let concrete = fill_path_params(path);
+
+        if method == Method::GET
+            && (path == "/api/v4/conversation-events"
+                || path == "/api/v4/conversations/<conversation_id>/events")
+        {
+            native_reads += 1;
+            continue;
+        }
+
+        if method == Method::GET {
+            let res = routes
+                .handle_with_peer(
+                    &method,
+                    &concrete,
+                    None,
+                    &headers,
+                    bytes::Bytes::new(),
+                    peer,
+                    Some(&admin),
+                    "audit-req",
+                )
+                .await;
+            if res.is_some() {
+                native_reads += 1;
+            } else {
+                unmigrated_by_owner.entry(owner).or_default().push((
+                    method_str.to_owned(),
+                    path.to_owned(),
+                    handler,
+                ));
+            }
+        } else {
+            let claimed = routes.claims_mutation(&method, &concrete);
+            if claimed {
+                let res = routes
+                    .handle_with_peer(
+                        &method,
+                        &concrete,
+                        None,
+                        &headers,
+                        bytes::Bytes::from_static(b"{}"),
+                        peer,
+                        Some(&admin),
+                        "audit-req",
+                    )
+                    .await;
+                if res.is_some() {
+                    native_writes += 1;
+                } else {
+                    claimed_only_writes += 1;
+                    unmigrated_by_owner
+                        .entry(format!("{owner} [CLAIMED-NONE]"))
+                        .or_default()
+                        .push((method_str.to_owned(), path.to_owned(), handler));
+                }
+            } else {
+                unmigrated_by_owner.entry(owner).or_default().push((
+                    method_str.to_owned(),
+                    path.to_owned(),
+                    handler,
+                ));
+            }
+        }
+    }
+
+    let native_total = native_reads + native_writes;
+    eprintln!(
+        "\n=== AUDIT: total_v4={total_v4} | native={native_total} ({native_reads}R, {native_writes}W) | claimed_none={claimed_only_writes} | unmigrated={} ===",
+        total_v4 - native_total
+    );
+    for (owner, list) in &unmigrated_by_owner {
+        eprintln!("  {owner} ({}):", list.len());
+        for (m, p, h) in list {
+            eprintln!("    {m:6} {p}  [{h}]");
+        }
+    }
+    assert!(
+        native_total >= 670,
+        "Wave 7 target requires >= 670 native /api/v4/ endpoints, got {native_total}/{total_v4}"
+    );
+}
+
+#[tokio::test]
+async fn wave7_orchestration_crud_and_validate_native_zero_upstream() {
+    let tmp = new_temp_dir("orch");
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.0.join("data"))
+        .with_logs_dir(tmp.0.join("logs"))
+        .with_uploads_dir(tmp.0.join("uploads"));
+
+    let owner1 = make_principal(1, "session", &["admin"], false);
+    let owner2 = make_principal(2, "session", &["admin"], false);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    // 1. Validate valid DAG natively (200 valid: true)
+    let valid_def = json!({
+        "name": "Wave7 Flow",
+        "nodes": [{"id": "n1", "kind": "start"}, {"id": "n2", "kind": "end"}],
+        "edges": [{"from": "n1", "to": "n2"}],
+    });
+    let resp = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/orchestrations/validate",
+            None,
+            &headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": valid_def})).unwrap()),
+            Some(&owner1),
+            "r1",
+        )
+        .await
+        .expect("validate valid DAG");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["data"]["valid"], json!(true));
+
+    // 2. Validate cyclic DAG natively (200 valid: false)
+    let cyclic = json!({
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "edges": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}],
+    });
+    let resp = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/orchestrations/validate",
+            None,
+            &headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": cyclic})).unwrap()),
+            Some(&owner1),
+            "r2",
+        )
+        .await
+        .expect("validate cyclic DAG");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["data"]["valid"], json!(false));
+
+    // 3. Create orchestration definition natively (201 + strong ETag)
+    let create_resp = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/orchestrations",
+            None,
+            &headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": valid_def})).unwrap()),
+            Some(&owner1),
+            "r3",
+        )
+        .await
+        .expect("create def");
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let etag = create_resp
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = http_body_util::BodyExt::collect(create_resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let orch_id = created["data"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Update with stale If-Match -> 409 Conflict
+    let mut stale_headers = headers.clone();
+    stale_headers.insert(IF_MATCH, "\"1\"".parse().unwrap());
+    let stale_resp = routes
+        .handle(
+            &Method::PUT,
+            &format!("/api/v4/orchestrations/{orch_id}"),
+            None,
+            &stale_headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": valid_def})).unwrap()),
+            Some(&owner1),
+            "r4",
+        )
+        .await
+        .expect("stale update");
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+    // 5. Cross-owner update -> 404 Not Found
+    let mut match_headers = headers.clone();
+    match_headers.insert(IF_MATCH, etag.parse().unwrap());
+    let cross_resp = routes
+        .handle(
+            &Method::PUT,
+            &format!("/api/v4/orchestrations/{orch_id}"),
+            None,
+            &match_headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": valid_def})).unwrap()),
+            Some(&owner2),
+            "r5",
+        )
+        .await
+        .expect("cross-owner update");
+    assert_eq!(cross_resp.status(), StatusCode::NOT_FOUND);
+
+    // 6. Valid update with matching If-Match -> 200 OK with bumped ETag
+    let upd_def = json!({
+        "name": "Wave7 Flow v2",
+        "nodes": [{"id": "n1", "kind": "start"}, {"id": "n2", "kind": "end"}],
+        "edges": [{"from": "n1", "to": "n2"}],
+    });
+    let upd_resp = routes
+        .handle(
+            &Method::PUT,
+            &format!("/api/v4/orchestrations/{orch_id}"),
+            None,
+            &match_headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"definition": upd_def})).unwrap()),
+            Some(&owner1),
+            "r6",
+        )
+        .await
+        .expect("valid update");
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+    let etag2 = upd_resp
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(etag, etag2);
+}
+
+#[tokio::test]
+async fn wave7_project_workspace_full_lifecycle_and_zip_slip_guard() {
+    let tmp = new_temp_dir("proj");
+    let workspace = tmp.0.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.0.join("data"))
+        .with_logs_dir(tmp.0.join("logs"))
+        .with_uploads_dir(tmp.0.join("uploads"));
+
+    let admin = make_principal(1, "session", &["admin"], false);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    // 1. Set active project
+    let ws_str = workspace.to_string_lossy().into_owned();
+    let r = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/project/set",
+            None,
+            &headers,
+            bytes::Bytes::from(serde_json::to_vec(&json!({"path": ws_str})).unwrap()),
+            Some(&admin),
+            "p1",
+        )
+        .await
+        .expect("project/set");
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 2. Status reflects active project
+    let r = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/project/status",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "p2",
+        )
+        .await
+        .expect("project/status");
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 3. Write file -> undo -> redo
+    let r = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/project/write",
+            None,
+            &headers,
+            bytes::Bytes::from(
+                serde_json::to_vec(&json!({
+                    "path": "notes/hello.txt",
+                    "content": "hello wave7",
+                }))
+                .unwrap(),
+            ),
+            Some(&admin),
+            "p3",
+        )
+        .await
+        .expect("project/write");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes/hello.txt")).unwrap(),
+        "hello wave7"
+    );
+
+    // 4. Upload-archive with zip-slip attack is rejected 400!
+    let evil_zip = build_stored_zip(&[("../escape.txt", b"owned")]);
+    let boundary = "----ToFuWave7Boundary";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{ws_str}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"evil.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&evil_zip);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut mp_headers = HeaderMap::new();
+    mp_headers.insert(
+        CONTENT_TYPE,
+        format!("multipart/form-data; boundary={boundary}")
+            .parse()
+            .unwrap(),
+    );
+    let r = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/project/upload-archive",
+            None,
+            &mp_headers,
+            bytes::Bytes::from(mp_body),
+            Some(&admin),
+            "p4",
+        )
+        .await
+        .expect("upload-archive zip slip");
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!tmp.0.join("escape.txt").exists());
+
+    // 5. Gitignore suggestions + clear active project
+    let r = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/project/gitignore/suggestions",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "p5",
+        )
+        .await
+        .expect("gitignore suggestions");
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = routes
+        .handle(
+            &Method::DELETE,
+            "/api/v4/project",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "p6",
+        )
+        .await
+        .expect("project clear");
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
+    let tmp = new_temp_dir("fronthost");
+    let data_dir = tmp.0.join("data");
+    std::fs::create_dir_all(data_dir.join("config")).unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+
+    let (upstream_addr, upstream_hits) = spawn_spy_upstream().await;
+    let store = Wave7MockStore::new();
+    store.seed_conversation(
+        1,
+        "conv-w7",
+        json!({
+            "metadata": {"id": "conv-w7", "title": "Wave7 Conv", "updated_at": 1700000000},
+            "messages": [{"role": "user", "content": "Hello Wave7"}],
+        }),
+    );
+
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(data_dir.clone())
+        .with_logs_dir(tmp.0.join("logs"))
+        .with_uploads_dir(tmp.0.join("uploads"))
+        .with_project_root(repo_root.clone());
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tok-admin".to_owned(),
+        make_principal(1, "key_admin", &["admin"], false),
+    );
+    tokens.insert(
+        "tok-limited".to_owned(),
+        make_principal(2, "key_limited", &["conversations"], false),
+    );
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator { tokens }),
+        AuthMode::MultiUser,
+        false,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = listener.local_addr().unwrap();
+    let cfg = Config {
+        listen: front_addr,
+        upstream: format!("http://{upstream_addr}").parse().unwrap(),
+        static_root: repo_root.clone(),
+        index_file: repo_root.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    };
+    let host = FrontHost::new(cfg)
+        .unwrap()
+        .with_auth(gate)
+        .with_native_routes(routes);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = serve(listener, host, shutdown_rx).await;
+    });
+
+    let admin_hdr = [
+        ("Authorization", "Bearer tok-admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let limited_hdr = [
+        ("Authorization", "Bearer tok-limited"),
+        ("Content-Type", "application/json"),
+    ];
+
+    // 1. Unauthenticated refusal on protected Wave 7 routes -> 401
+    let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/server-config", &[], b"").await;
+    assert_eq!(st, 401);
+
+    // 2. Scope isolation: limited user refused 403 on admin/tasks/agents:translate routes
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/paper/proposals/get",
+        &limited_hdr,
+        br#"{"proposal_id":"p1"}"#,
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _, _) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/agents/translate/poll/t1",
+        &limited_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 3. Meta / Capabilities / Tools / Pricing / ServerConfig / Database / Motion / Router
+    for get_path in [
+        "/api/v4/boot",
+        "/api/v4/capabilities",
+        "/api/v4/tools",
+        "/api/v4/pricing",
+        "/api/v4/pricing/data",
+        "/api/v4/billing/pricing",
+        "/api/v4/experiments/capabilities",
+        "/api/v4/cost-experiments/report",
+        "/api/v4/server-config",
+        "/api/v4/database/status",
+        "/api/v4/database/paths",
+        "/api/v4/motion/status",
+        "/api/v4/devices/fabric",
+        "/api/v4/router/office",
+        "/api/v4/providers/templates",
+        "/api/v4/conversations/pending-resume",
+        "/api/v4/oauth/status",
+        "/api/v4/oauth/status?provider=codex",
+    ] {
+        let (st, _, _) = send_raw(front_addr, "GET", get_path, &admin_hdr, b"").await;
+        assert_eq!(st, 200, "GET {get_path} failed with status {st}");
+    }
+    // DX channel returns 409 when not enabled in deployment/config; zero upstream hits.
+    let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/channels/dx", &admin_hdr, b"").await;
+    assert_eq!(st, 409);
+    // Project integration status requires an active project or `?path=` (400 when none active).
+    let (st, _, _) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/project/integration/status",
+        &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 4. Conversation export format=text + pending-resume dismiss + chat/abort-conv
+    let (st, _, body) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/conversations/conv-w7/export?format=text",
+        &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(body["data"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Hello Wave7"));
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/conversations/pending-resume/dismiss",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["dismissed"], json!(true));
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/chat/abort-conv/conv-w7",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["aborted"], json!(0));
+
+    // 5. Paper builds proposals + detach/renew + translate idle polls + mt-test + model-intelligence aa/refresh
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/paper/proposals/get",
+        &admin_hdr,
+        br#"{"proposal_id":"invalid-not-hex"}"#,
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/paper/proposals/get",
+        &admin_hdr,
+        br#"{"proposal_id":"0123456789abcdef0123456789abcdef"}"#,
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/paper/builds/tasks/t1/detach",
+        &admin_hdr,
+        br#"{"subscriber_id":"sub1"}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["detached"], json!(false));
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/paper/builds/tasks/t1/renew",
+        &admin_hdr,
+        br#"{"subscriber_id":"sub1"}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["renewed"], json!(false));
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/translate/poll/t-missing",
+        &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 404);
+    assert_eq!(body["status"], json!("not_found"));
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/translate/poll-batch",
+        &admin_hdr,
+        br#"{"taskIds":["a","b"]}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 2);
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/translate/mt-test",
+        &admin_hdr,
+        br#"{"mt_config":{}}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["ok"], json!(false));
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/model-intelligence/aa/refresh",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["aa"]["status"], json!("no_key"));
+
+    // 6. OAuth Antigravity provenance guard (API key -> 403), reset-offer consume (401), MCP connect/disconnect
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/oauth/antigravity/verify",
+        &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/oauth/reset-offer/consume",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 401);
+    assert_eq!(body["error"], json!("not_authenticated"));
+
+    let (st, _, body) =
+        send_raw(front_addr, "POST", "/api/v4/mcp/connect", &admin_hdr, b"{}").await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["total_tools"], json!(0));
+
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/mcp/disconnect",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 7. Messages cost calculation + server-config atomic write + update approval gate
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/messages/cost",
+        &admin_hdr,
+        br#"{"model":"gpt-4o","usage":{"prompt_tokens":1000,"completion_tokens":500}}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(body["data"].is_object());
+
+    let (st, _, _) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/update/restart",
+        &admin_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 202);
+
+    // ZERO upstream hops across every single Wave 7 probe!
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "Expected ZERO upstream hits on native Wave 7 routes"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.abort();
+}

@@ -27,7 +27,8 @@ const DEFAULT_TTL_SECS: f64 = 86_400.0;
 const AA_CACHE_SCHEMA: i64 = 2;
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::PUT && path == "/api/v4/model-intelligence/aa/key"
+    (*method == Method::PUT && path == "/api/v4/model-intelligence/aa/key")
+        || (*method == Method::POST && path == "/api/v4/model-intelligence/aa/refresh")
 }
 
 fn ttl_secs(env_name: &str) -> f64 {
@@ -235,6 +236,33 @@ pub(crate) async fn handle(
                 }),
                 request_id,
             ))
+        }
+        "/api/v4/model-intelligence/aa/refresh" if *method == Method::POST => {
+            let Some(owner_user_id) = require_owner_id(principal) else {
+                return Some(v4_not_found(
+                    method,
+                    "Model intelligence settings not found",
+                    path,
+                    request_id,
+                ));
+            };
+            let tenant_id = tenant_id_str(principal);
+            let secret_opt = load_aa_secret_meta(routes, owner_user_id, &tenant_id).await?;
+            let legacy_key = read_legacy_aa_key(routes);
+            let env_key = std::env::var("TOFU_AA_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if secret_opt.is_none() && legacy_key.is_empty() && !env_key {
+                let _models = load_owner_models(routes, owner_user_id, &tenant_id).await?;
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "aa": aa_no_key_block() }),
+                    request_id,
+                ));
+            }
+            // Key configured: live outbound HTTPS refresh to Artificial Analysis falls through.
+            None
         }
         "/api/v4/model-intelligence/aa/key" if *method == Method::PUT => {
             let Some(owner_user_id) = require_owner_id(principal) else {

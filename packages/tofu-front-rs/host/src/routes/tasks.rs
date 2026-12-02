@@ -27,9 +27,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_personal_deployment, is_split_execution, percent_decode_segment, query_param,
-    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
-    v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    is_personal_deployment, is_split_execution, parse_json_body, percent_decode_segment,
+    query_param, require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -149,6 +149,7 @@ const LEGACY_STATE_LABEL_MARKERS: [&str; 3] = ["工具结果后", "最终回复�
 
 enum TasksRoute {
     ListTasks,
+    StartTask,
     ByConv(String),
     ConvWire(String),
     TaskGet(String),
@@ -172,6 +173,9 @@ enum TasksRoute {
 fn match_route(path: &str) -> Option<TasksRoute> {
     if path == "/api/v4/tasks" {
         return Some(TasksRoute::ListTasks);
+    }
+    if path == "/api/v4/tasks/start" {
+        return Some(TasksRoute::StartTask);
     }
     if let Some(rest) = path.strip_prefix("/api/v4/tasks/by-conv/") {
         if !rest.is_empty() && !rest.contains('/') {
@@ -271,22 +275,75 @@ fn match_route(path: &str) -> Option<TasksRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
-        Some(TasksRoute::TaskAbort(_) | TasksRoute::TaskToolResult(_)) => *method == Method::POST,
+        Some(TasksRoute::StartTask | TasksRoute::TaskAbort(_) | TasksRoute::TaskToolResult(_)) => {
+            *method == Method::POST
+        }
         Some(TasksRoute::TaskGet(_)) => *method == Method::DELETE,
         _ => false,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        TasksRoute::StartTask => {
+            if *method != Method::POST {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let kind = parsed
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if kind.is_empty() {
+                return Some(v4_bad_request(method, "kind is required", path, request_id));
+            }
+            let input_field = match kind {
+                "longform-report" | "slides-deck" => "topic",
+                "research" | "research-action" => "direction",
+                _ => {
+                    return Some(v4_bad_request(
+                        method,
+                        &format!(
+                            "unknown task kind '{kind}' — startable kinds: ['longform-report', 'research', 'research-action', 'slides-deck']"
+                        ),
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            let val_ok = parsed
+                .get(input_field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !val_ok {
+                return Some(v4_bad_request(
+                    method,
+                    &format!(
+                        "'{input_field}' is required and must be a non-empty string for kind='{kind}'"
+                    ),
+                    path,
+                    request_id,
+                ));
+            }
+            None
+        }
         TasksRoute::ListTasks => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;

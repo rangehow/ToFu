@@ -25,10 +25,12 @@ use crate::routes::memory::{
     coerce_str_list, has_pending_legacy_migration, has_pending_server_legacy_migration,
     parse_frontmatter, py_title_case, value_as_py_str, which_binary, FrontmatterOutcome,
 };
+use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
     parse_json_body, percent_decode_segment, query_param, require_owner_id, sha256_hex,
     sort_json_value, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_json_response, v4_not_found, v4_payload_too_large, v4_problem_with_code, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -74,7 +76,10 @@ fn sealed_catalog() -> Vec<Value> {
 
 enum SkillsRoute {
     List,
+    Install,
     Catalog,
+    CatalogSearch,
+    CatalogInstall,
     Delete(String),
     Toggle(String),
     Scope(String),
@@ -87,8 +92,17 @@ fn match_route(path: &str) -> Option<SkillsRoute> {
     if path == "/api/v4/skills" {
         return Some(SkillsRoute::List);
     }
+    if path == "/api/v4/skills/install" {
+        return Some(SkillsRoute::Install);
+    }
     if path == "/api/v4/skills/catalog" {
         return Some(SkillsRoute::Catalog);
+    }
+    if path == "/api/v4/skills/catalog/search" {
+        return Some(SkillsRoute::CatalogSearch);
+    }
+    if path == "/api/v4/skills/catalog/install" {
+        return Some(SkillsRoute::CatalogInstall);
     }
     let rest = path.strip_prefix("/api/v4/skills/")?;
     let parts: Vec<&str> = rest.split('/').collect();
@@ -116,6 +130,7 @@ fn match_route(path: &str) -> Option<SkillsRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
+        Some(SkillsRoute::Install | SkillsRoute::CatalogInstall) => *method == Method::POST,
         Some(SkillsRoute::Delete(_)) => *method == Method::DELETE,
         Some(SkillsRoute::Toggle(_)) | Some(SkillsRoute::Scope(_)) => *method == Method::POST,
         Some(SkillsRoute::EnvList(_)) => *method == Method::PUT,
@@ -142,11 +157,32 @@ pub(crate) async fn handle(
             }
             handle_list(routes, method, path, query, headers, principal, request_id).await
         }
+        SkillsRoute::Install => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_install(
+                routes, method, path, query, headers, body, principal, request_id,
+            )
+            .await
+        }
         SkillsRoute::Catalog => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             handle_catalog(routes, method, path, query, headers, principal, request_id).await
+        }
+        SkillsRoute::CatalogSearch => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_catalog_search(method, path, query, principal, request_id)
+        }
+        SkillsRoute::CatalogInstall => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_catalog_install(method, path, query, headers, body, principal, request_id)
         }
         SkillsRoute::Files(skill_id) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -1955,4 +1991,216 @@ async fn handle_scope(
         )),
         Outcome::Fallback => None,
     }
+}
+
+const INSTALL_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_install(
+    _routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if multipart_boundary(headers).is_none() {
+        return Some(v4_bad_request(
+            method,
+            "Upload a zip as multipart/form-data; server paths are not accepted",
+            path,
+            request_id,
+        ));
+    }
+    let parts = match parse_multipart(headers, body) {
+        Ok(p) => p,
+        Err(_) => {
+            return Some(v4_bad_request(method, "No file uploaded", path, request_id));
+        }
+    };
+    let Some(file_part) = parts.iter().find(|p| p.name == "file") else {
+        return Some(v4_bad_request(method, "No file uploaded", path, request_id));
+    };
+    if file_part.data.len() > INSTALL_MAX_BYTES {
+        return Some(v4_payload_too_large(
+            method,
+            INSTALL_MAX_BYTES,
+            path,
+            request_id,
+        ));
+    }
+    let scope = parts
+        .iter()
+        .find(|p| p.name == "scope")
+        .and_then(|p| std::str::from_utf8(&p.data).ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "global".to_owned());
+    if !matches!(scope.as_str(), "project" | "global") {
+        return Some(v4_bad_request(
+            method,
+            &format!("Invalid scope: {scope}"),
+            path,
+            request_id,
+        ));
+    }
+    if scope == "project" {
+        let project_path = query_param(query, "project_path").unwrap_or_default();
+        let p = Path::new(&project_path);
+        if project_path.is_empty() || !p.is_absolute() || !p.is_dir() {
+            return Some(v4_bad_request(
+                method,
+                "Select an existing absolute project directory",
+                path,
+                request_id,
+            ));
+        }
+    }
+    if parse_zip_directory(&file_part.data, 4096, 25 * 1024 * 1024).is_err() {
+        return Some(v4_bad_request(
+            method,
+            "Uploaded file is not a valid zip archive",
+            path,
+            request_id,
+        ));
+    }
+    None
+}
+
+fn handle_catalog_search(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let q = query_param(query, "q")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if q.is_empty() {
+        return Some(v4_bad_request(method, "q is required", path, request_id));
+    }
+    if q.chars().count() > 160 {
+        return Some(v4_bad_request(
+            method,
+            "q exceeds 160 characters",
+            path,
+            request_id,
+        ));
+    }
+    let limit_raw = query_param(query, "limit").unwrap_or_else(|| "8".to_owned());
+    let limit_slice: String = limit_raw.chars().take(16).collect();
+    let Ok(limit) = limit_slice.trim().parse::<i64>() else {
+        return Some(v4_bad_request(
+            method,
+            "limit must be an integer",
+            path,
+            request_id,
+        ));
+    };
+    if !(1..=8).contains(&limit) {
+        return Some(v4_bad_request(
+            method,
+            "limit must be between 1 and 8",
+            path,
+            request_id,
+        ));
+    }
+    None
+}
+
+fn handle_catalog_install(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["overwrite", "scope", "skill_id", "source_revision"]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let skill_id = value_as_py_str(parsed.get("skill_id")).trim().to_owned();
+    if skill_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "skill_id is required",
+            path,
+            request_id,
+        ));
+    }
+    let source_revision = value_as_py_str(parsed.get("source_revision"))
+        .trim()
+        .to_owned();
+    if source_revision.chars().count() > 128 {
+        return Some(v4_bad_request(
+            method,
+            "source_revision exceeds 128 characters",
+            path,
+            request_id,
+        ));
+    }
+    let scope_raw = value_as_py_str(parsed.get("scope"))
+        .trim()
+        .to_ascii_lowercase();
+    let scope = if scope_raw.is_empty() {
+        "global".to_owned()
+    } else {
+        scope_raw
+    };
+    if !matches!(scope.as_str(), "project" | "global") {
+        return Some(v4_bad_request(
+            method,
+            &format!("Invalid scope: {scope}"),
+            path,
+            request_id,
+        ));
+    }
+    if scope == "project" {
+        let project_path = query_param(query, "project_path").unwrap_or_default();
+        let p = Path::new(&project_path);
+        if project_path.is_empty() || !p.is_absolute() || !p.is_dir() {
+            return Some(v4_bad_request(
+                method,
+                "Select an existing absolute project directory",
+                path,
+                request_id,
+            ));
+        }
+    }
+    if !skill_id.starts_with("clawhub:") {
+        let in_catalog = sealed_catalog()
+            .iter()
+            .any(|e| e.get("id").and_then(Value::as_str) == Some(skill_id.as_str()));
+        if !in_catalog {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "unknown_skill",
+                &format!("Unknown catalog skill: {skill_id}"),
+                path,
+                request_id,
+            ));
+        }
+    }
+    None
 }

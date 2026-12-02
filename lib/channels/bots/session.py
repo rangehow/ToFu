@@ -26,13 +26,13 @@ from __future__ import annotations
 
 import importlib
 import json
-import re
 import threading
 import time
 from collections.abc import Mapping
 from typing import Any
 
 from lib.channels import ingress, outbox
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.bots import ids
 from lib.channels.bots.platform import Inbound, SessionEnded, failure
 from lib.channels.model import ChannelError, ChannelEvent, ThreadKey
@@ -50,12 +50,7 @@ PAIRED_TEXT = '配对完成：以后你在这个私聊里发的消息会交给 T
 
 def account_binding(account: Mapping[str, Any]) -> tuple:
     """The configuration a running session depends on; a change restarts it."""
-    return (account.get('appId'), (account.get('credential') or {}).get('name'), account.get('apiBaseUrl'),
-            (account.get('login') or {}).get('qrcode'))
-
-
-def _code_text(text: str) -> str:
-    return re.sub(r'\s+', '', str(text or '')).upper()
+    return tuple(_rust('channels.bots.session_binding', {'account': dict(account)})['binding'])
 
 
 class _Sender:
@@ -363,7 +358,7 @@ class BotSession:
         if message.kind != 'uid' or message.sender != message.peer or not message.text:
             return False
         code = ((self.store.account(self.channel) or {}).get('pairing') or {}).get('code')
-        if not code or _code_text(message.text) != _code_text(code):
+        if not code or not _rust('channels.bots.code_matches', {'text': message.text, 'code': code})['matches']:
             return False
         bound = []
 

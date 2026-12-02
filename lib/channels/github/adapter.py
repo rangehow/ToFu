@@ -42,6 +42,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.github.client import (
     DEFAULT_API_BASE_URL, GitHubAuthError, GitHubClient, GitHubHTTPError, GitHubRateLimited,
     GitHubUnavailable, iso_seconds, parse_time_ms,
@@ -61,8 +62,6 @@ CHANNEL = 'github'
 NOTIFICATIONS_PER_PAGE = int(GITHUB['notificationsPerPage'])
 LIST_PER_PAGE = int(GITHUB['listPerPage'])
 MUTATION_SPACING_S = int(GITHUB['mutationSpacingMs']) / 1000
-_SEND_FAILURES = {400: 'invalid_input', 422: 'invalid_input', 403: 'forbidden',
-                  404: 'unsupported_target', 410: 'unsupported_target'}
 
 
 def api_base_url(account: dict[str, Any] | None) -> str:
@@ -88,25 +87,17 @@ def client_for(owner: int, account: dict[str, Any]) -> GitHubClient:
 
 def account_binding(account: dict[str, Any] | None) -> tuple[str, str, str]:
     """What a running session is bound to: identity, credential entry and API base."""
-    account = account or {}
-    return (str((account.get('identity') or {}).get('uid') or ''),
-            str((account.get('credential') or {}).get('name') or ''), api_base_url(account))
+    return tuple(_rust('channels.github.account_binding', {'account': account})['binding'])
 
 
 def due_work(now: int, *, next_poll_at: int | None, poll_requested: bool, outbox_pending: bool,
              blocked_until: int) -> tuple[bool, bool, float | None]:
-    """``(run_outbox, run_poll, wait_seconds)`` for the worker.
-
-    A known ``X-Poll-Interval`` (``next_poll_at``) alone decides when to poll;
-    without one, a scheduler tick (``poll_requested``) does. While GitHub's rate
-    limit is in force nothing runs. ``wait_seconds`` None waits for a wake.
-    """
-    if blocked_until > now:
-        return False, False, (blocked_until - now) / 1000
-    poll = (now >= next_poll_at) if next_poll_at is not None else poll_requested
-    if poll or outbox_pending:
-        return outbox_pending, poll, 0.0
-    return False, False, None if next_poll_at is None else (next_poll_at - now) / 1000
+    """``(run_outbox, run_poll, wait_seconds)`` for the worker."""
+    res = _rust('channels.github.due_work', {
+        'now': int(now), 'next_poll_at': next_poll_at, 'poll_requested': bool(poll_requested),
+        'outbox_pending': bool(outbox_pending), 'blocked_until': int(blocked_until),
+    })
+    return bool(res['run_outbox']), bool(res['run_poll']), res['wait_seconds']
 
 
 class GitHubAdapter:
@@ -357,11 +348,10 @@ class GitHubAdapter:
         state.pop('unavailable', None)
         title = title or str(record.get('title') or '')
         events: list[ChannelEvent] = []
-        # An ignored past (sinceMs) and the time before the last mode change
-        # are never replayed; a list without a cursor starts at the frontier.
-        decided = max(int(record.get('sinceMs') or 0), int(record.get('modeChangedAtMs') or 0))
-        floor = max(decided - skew, 0) if decided else 0
-        start = max(frontier, floor)
+        win = _rust('channels.github.thread_window', {
+            'record': record, 'frontier': int(frontier), 'skew': int(skew),
+        })
+        floor, start = int(win['floor']), int(win['start'])
         base = f'/repos/{thread.repository}/issues/{thread.number}'
         if not state.get('createdAtMs'):
             response = self._client.get(base, allow_missing=True)
@@ -457,8 +447,8 @@ class GitHubAdapter:
         except GitHubAuthError:
             return {'ok': False, 'error': {'code': 'auth_failed'}}
         except GitHubHTTPError as error:
-            return {'ok': False, 'error': {'code': _SEND_FAILURES.get(error.status, 'unknown'),
-                                           'message': str(error)}}
+            code = _rust('channels.github.send_error_code', {'status': error.status})['code']
+            return {'ok': False, 'error': {'code': code, 'message': str(error)}}
         except GitHubUnavailable as error:
             return {'ok': False, 'error': {'code': 'unknown', 'message': str(error)}}
         finally:

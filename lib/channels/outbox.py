@@ -1,93 +1,39 @@
-"""Durable channel outbox (C5): policy at enqueue, ordered per-thread execution.
-
-Responsibility: record every outbound message before any network effect;
-decide its policy once at enqueue from the thread's reply policy and the
-request's authority (command chat → send; elsewhere only the owner's own
-request or a review's auto-reply to a reviewed message sends, other items are
-drafts announced in the command chat, ``never`` refuses; C5, C11); audit and
-record the owner's decisions on items for other people; label agent text in
-third-party threads with ``[Tofu 代发]``; send
-per thread in queue order (threads independent; drafts and failures never
-block); keep a deferred result (not connected, rate limited) queued and its
-thread held until the platform's named time; reconcile an unknown result
-against recent thread history by the item's marker or client ID (a
-notification-robot item by its posted texts, resuming after the parts
-already posted) before any resend, where only a read that succeeds is
-evidence: one that fails leaves the item as it is and holds only its own
-thread (channel protocol P4); keep the
-provider message ID for echo suppression. An
-item with attachments (C10) is sent as parts, each with its own state; an
-accepted file counts as sent only once the thread shows it. A text longer
-than the sender's documented limit is sent as chunks, each its own message
-with its own state (channel protocol P4/P5).
-
-Entry points: ``enqueue``, ``approve``, ``discard``, ``execute``,
-``confirm_echo``, ``sent_message``, ``record_robot_texts``, ``record_robot_posted``, ``robot_echo``,
-``register_executor``/``unregister_executor``/``kick``/``wake_local_executors``,
-``local_executor``/``local_executor_channels``/``bridge_state``/``require_bridge``. The sender port is the
-running adapter of the item's channel (``send``, ``history_since``); each
-adapter executes only its own channel's items. This module performs no durable
-I/O of its own besides the store; a split-process wake hint goes through the
-private execution control, never through a second durable state machine.
-"""
+"""Durable channel outbox (C5) — single-path pure-Rust state machine & thin storage/sender I/O shell."""
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import threading
 from collections.abc import Callable
 from typing import Any, Protocol
+from uuid import uuid4
 
-from lib.channels.model import (
-    CHANNEL_TRAITS, DISCLOSURE_LABEL, DX_ATTACHMENTS, OUTBOX_AUTHORITIES, ChannelError, ChannelEvent, OutboxItem,
-    ThreadKey, parse_event_id,
-)
-from lib.channels.policy import effective_reply_policy, is_command_chat, owner_uid
+from lib.agent_core.storage_errors import StorageError
+from lib.channels._rust_bridge import call as _rust
+from lib.channels.model import ChannelError, ChannelEvent, OutboxItem, ThreadKey
+from lib.channels.policy import is_command_chat
 from lib.channels.store import ChannelStore, is_conflict, now_ms
 from lib.log import get_logger
-from lib.agent_core.storage_errors import StorageError
 
 logger = get_logger(__name__)
 
-# Provider results that prove nothing was sent; every other failure is unknown.
-# GitHub (C8) adds refused credentials and permission or lock refusals.
 DEFINITE_SEND_FAILURES = frozenset({
     'invalid_input', 'context_expired', 'unsupported_target', 'reply_target_not_found',
-    'reply_target_lookup_failed', 'sdk_not_found', 'auth_failed', 'forbidden',
-    'attachment_rejected',
+    'reply_target_lookup_failed', 'sdk_not_found', 'auth_failed', 'forbidden', 'attachment_rejected',
 })
-# Provider results that prove nothing was sent yet and ask for a later send (the
-# channel protocol's deferred receipts, x-legacy deferredSendCodes): not
-# connected, or the platform's rate limit. The item stays queued and holds its
-# thread until the result's ``retryAfterMs`` (the next pass when it names no
-# time); a deferral is no attempt, so it is neither reconciled nor a fault.
 DEFERRED_SEND_CODES = frozenset({'not_connected', 'rate_limited'})
-
-
-# The echo registry entry of a Tofu send that names no item: a send of another Tofu
-# path (a host-sent message, the bridge's own connection without a recorded item).
-# The notification robot's posts (C6) are registered under their item, so a quote of
-# one finds its text (P16). Their echo still confirms nothing: the item settles by
-# the robot API's own answer (``lib.channels.ingress`` answers it with this value).
 ROBOT_ECHO = '-'
+_TEXT = -1
+_UNCONFIRMED = ('needs_owner_confirmation', 'history_failed')
 
 
 class OutboxSender(Protocol):
     def send(self, thread: ThreadKey, text: str, *, marker: str,
              reply_to_external_id: str | None) -> dict[str, Any]: ...
-
     def history_since(self, thread: ThreadKey, since_ms: int) -> list[ChannelEvent]: ...
-
-    # Channels whose trait ``attachments`` is true (C10): one file as one message,
-    # and the thread's messages from a provider message ID on.
-    def send_attachment(self, thread: ThreadKey, path: str, *, kind: str,
-                        marker: str) -> dict[str, Any]: ...
-
+    def send_attachment(self, thread: ThreadKey, path: str, *, kind: str, marker: str) -> dict[str, Any]: ...
     def history_from(self, thread: ThreadKey, external_id: str) -> list[ChannelEvent]: ...
-
-    # Optional: a sender whose identity documents a text limit in ``thread`` (descriptor
-    # ``maxTextBytes``) names it, and a longer text goes out as chunks; a sender without this
-    # method sends each item's text as one message.
     def max_text_bytes(self, thread: ThreadKey) -> int | None: ...
 
 
@@ -96,7 +42,6 @@ _EXECUTORS_GUARD = threading.Lock()
 
 
 def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: str) -> None:
-    """The running ``channel`` adapter of ``owner`` registers its wake callback (or clears it)."""
     with _EXECUTORS_GUARD:
         if wake is None:
             _EXECUTORS.pop((int(owner), channel), None)
@@ -105,7 +50,6 @@ def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: s
 
 
 def unregister_executor(owner: int, wake: Callable[[], None], *, channel: str) -> bool:
-    """Retire this exact executor without removing a newer session's registration."""
     key = (int(owner), channel)
     with _EXECUTORS_GUARD:
         if _EXECUTORS.get(key) is not wake:
@@ -115,37 +59,31 @@ def unregister_executor(owner: int, wake: Callable[[], None], *, channel: str) -
 
 
 def local_executor(owner: int, channel: str) -> bool:
-    """Whether this process holds a live executor for ``(owner, channel)``; no side effect."""
     with _EXECUTORS_GUARD:
         return (int(owner), channel) in _EXECUTORS
 
 
 def local_executor_channels(owner: int) -> list[str]:
-    """The channels this process currently hosts for ``owner``; no side effect."""
     with _EXECUTORS_GUARD:
-        return sorted(channel for (key_owner, channel) in _EXECUTORS if key_owner == int(owner))
+        return sorted(ch for (key_owner, ch) in _EXECUTORS if key_owner == int(owner))
 
 
 def wake_local_executors(owner: int, channel: str | None = None) -> bool:
-    """Wake this process's executor of ``channel`` (every channel when None)."""
     with _EXECUTORS_GUARD:
-        wakes = [wake for (key_owner, key_channel), wake in _EXECUTORS.items()
-                 if key_owner == int(owner) and channel in (None, key_channel)]
+        wakes = [wake for (key_owner, key_ch), wake in _EXECUTORS.items()
+                 if key_owner == int(owner) and channel in (None, key_ch)]
     for wake in wakes:
         wake()
     return bool(wakes)
 
 
 def _hosts_channel_executors() -> bool:
-    """Whether this process owns the scheduled channel adapter sessions."""
     from lib.process_roles import CAPABILITY_SCHEDULED_JOBS, process_role_has
     from runtime_guards import load_deployment_configuration
-    return process_role_has(load_deployment_configuration().process_role,
-                            CAPABILITY_SCHEDULED_JOBS)
+    return process_role_has(load_deployment_configuration().process_role, CAPABILITY_SCHEDULED_JOBS)
 
 
 def _wake_resident_executors(owner: int) -> dict | None:
-    """Wake the resident scheduled-jobs owner after a committed enqueue."""
     project = os.environ.get('TOFU_PROJECT_PATH')
     if not project:
         return None
@@ -154,19 +92,15 @@ def _wake_resident_executors(owner: int) -> dict | None:
 
 
 def kick(owner: int, channel: str | None = None) -> None:
-    """Wake local executors and the resident owner when processes are split."""
     wake_local_executors(int(owner), channel)
     try:
-        if _hosts_channel_executors():
-            return
-        _wake_resident_executors(int(owner))
+        if not _hosts_channel_executors():
+            _wake_resident_executors(int(owner))
     except Exception:
-        logger.debug('[Channels] resident channel executor wake unavailable owner=%s',
-                     owner, exc_info=True)
+        logger.debug('[Channels] resident channel executor wake unavailable owner=%s', owner, exc_info=True)
 
 
 def _resident_channels(owner: int) -> set[str] | None:
-    """The channels the resident scheduled-jobs owner hosts for ``owner``; None when unasked."""
     project = os.environ.get('TOFU_PROJECT_PATH')
     if not project:
         return None
@@ -174,82 +108,31 @@ def _resident_channels(owner: int) -> set[str] | None:
         from lib.tasks_pkg.command_control_runtime import resident_channel_state
         answer = resident_channel_state(project, int(owner))
     except Exception:
-        logger.debug('[Channels] resident channel executor probe unavailable owner=%s',
-                     owner, exc_info=True)
+        logger.debug('[Channels] resident channel executor probe unavailable owner=%s', owner, exc_info=True)
         return None
-    if not isinstance(answer, dict) or not isinstance(answer.get('channels'), list):
-        return None
-    return set(answer['channels'])
+    return set(answer['channels']) if isinstance(answer, dict) and isinstance(answer.get('channels'), list) else None
 
 
 def bridge_state(owner: int, channel: str) -> str:
-    """Owner-wide outbound bridge: ``running``, ``not_hosted`` or ``unknown``.
-
-    ``register_executor`` is the live fact: a channel can send only while a
-    process hosts its session. The durable account ``status.state`` says what
-    the session last reported (``connected`` once its platform connection came
-    up), which a crashed host never updates; it never proves an executor is
-    alive. ``not_hosted`` is authoritative only from a scheduled-jobs host
-    that holds no such executor, or from the resident owner answering so. A
-    reader in another process asks that owner instead of reading its own
-    empty registry; ``unknown`` means neither could be asked and is never
-    healthy.
-    """
     if local_executor(owner, channel):
         return 'running'
     if _hosts_channel_executors():
         return 'not_hosted'
     remote = _resident_channels(owner)
-    if remote is None:
-        return 'unknown'
-    return 'running' if channel in remote else 'not_hosted'
+    return 'unknown' if remote is None else ('running' if channel in remote else 'not_hosted')
 
 
 def require_bridge(owner: int, channel: str) -> str:
-    """Refuse a send no live bridge can carry, naming the owner's own recovery."""
-    state = bridge_state(owner, channel)
-    if state == 'running':
-        return state
-    label = CHANNEL_TRAITS[channel]['label']
-    if state == 'not_hosted':
-        raise ChannelError(
-            'channel_bridge_not_hosted',
-            f'{label} has no running message bridge, so this message was not queued and nothing was sent. '
-            f'Ask the owner to reconnect {label} in 设置 → 消息平台 → {label}, then send again.')
-    raise ChannelError(
-        'channel_bridge_unverified',
-        f'This process cannot verify a live {label} bridge, so this message was not queued. '
-        f'Read the channel status, or ask the owner to reconnect {label} in 设置 → 消息平台 → {label}.')
+    return _rust('channels.outbox.require_bridge', {
+        'state': bridge_state(owner, channel), 'channel': channel,
+    })['state']
 
 
-def _admission(store: ChannelStore, key: ThreadKey, account: dict[str, Any], *, authority: str,
-               review: frozenset[str] | None, reply_to: str | None, needs_approval: bool) -> tuple[str, str]:
-    """``(state, decided by)`` of a new item (C5, C11); ``decided by`` is '' for a draft.
-
-    The command chat always sends. Elsewhere the thread's reply policy and the
-    request's authority decide: only the owner's own request or an auto-reply
-    to a reviewed message of that thread skips the owner's approval.
-    """
-    if is_command_chat(key, account):
-        return 'queued', 'command_chat'
-    policy = effective_reply_policy(store.thread(key))
-    if policy == 'never':
-        raise ChannelError('reply_policy_never', f'Thread {key} has reply policy never; nothing was recorded')
-    if authority == 'third_party':
-        review = review or frozenset()
-        if str(key) not in {str(parse_event_id(event_id)[0]) for event_id in review}:
-            raise ChannelError('outside_review', f'Thread {key} is not under review; while reviewing other '
-                                                 'people\'s messages you may write only to the threads under '
-                                                 'review and the command chat. Nothing was recorded')
-        if policy == 'notify':
-            raise ChannelError('reply_policy_notify', f'Thread {key} is notify-only: tell the owner in the '
-                                                      'command chat instead; nothing was recorded')
-        if policy == 'auto' and not needs_approval and reply_to in review:
-            return 'queued', 'auto_reply'
-        return 'draft', ''
-    if authority == 'owner' and policy == 'auto' and not needs_approval:
-        return 'queued', 'owner_request'
-    return 'draft', ''
+def _ev_wire(event: ChannelEvent) -> dict[str, Any]:
+    return {
+        'external_id': event.external_id, 'client_id': event.client_id,
+        'outbox_marker': event.outbox_marker, 'sender_id': event.sender_id, 'text': event.text,
+    }
 
 
 def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
@@ -258,79 +141,37 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
             review: frozenset[str] | None = None, needs_approval: bool = False,
             store: ChannelStore | None = None, required_binding: list | None = None,
             require_hosted: bool = False, require_command_chat: bool = False) -> OutboxItem:
-    """Record one outbound message; ``attachments`` are admitted records (``lib.channels.attachments``),
-    named in the text instead where the platform carries no files.
-
-    ``authority`` is the request's authority (C11, ``lib.channels.assistant``):
-    model tools pass their Turn's; owner-side code paths (command-chat
-    receipts and answers) keep ``owner``. ``review`` is the event scope of a
-    review of other people's messages, ``needs_approval`` keeps an auto-reply
-    thread's message a draft. A new draft is announced in the command chat.
-    ``require_hosted`` refuses a send that would be queued when no live
-    executor hosts its channel; a draft is still recorded.
-    ``require_command_chat`` refuses a send whose thread is no longer the
-    account's command chat in the same snapshot admission reads, so a rebind
-    between the caller's lookup and this call can never reroute the message
-    through a non-command-thread policy.
-    """
-    if authority not in OUTBOX_AUTHORITIES:
-        raise ValueError(f'unknown outbox authority {authority!r}')
     store = store or ChannelStore(owner)
-    key = ThreadKey.parse(thread)
     attachments = [dict(record) for record in attachments or ()]
-    if not isinstance(text, str) or not text.strip():
-        raise ChannelError('invalid_text', 'Text must be non-empty')
-    if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:
-        raise ChannelError('invalid_idempotency_key', 'An idempotency key of 1..200 characters is required')
-    account = store.account(key.channel)
-    if not account or not account.get('enabled') or not account.get('identity'):
-        raise ChannelError('account_unavailable', 'The channel account is not enabled')
-    if attachments and key.channel == 'wechat' and key.kind != 'uid':
-        raise ChannelError('unsupported_target', 'Personal 微信 supports file sends only in private chats')
-    reply_external = None
-    if reply_to:
-        if not CHANNEL_TRAITS[key.channel]['quoteReply']:
-            raise ChannelError('reply_to_unsupported',
-                               f'{CHANNEL_TRAITS[key.channel]["label"]} threads have no quote replies; '
-                               'omit reply_to')
-        reply_thread, reply_external = parse_event_id(reply_to)
-        if reply_thread != key:
-            raise ChannelError('invalid_reply_to', 'reply_to must be an event of the same thread')
-    command = is_command_chat(key, account)
-    if require_command_chat and not command:
-        raise ChannelError('command_chat_changed',
-                           'The account no longer uses this thread as its command chat; nothing was recorded')
-    state, decided_by = _admission(store, key, account, authority=authority, review=review,
-                                   reply_to=reply_to or None, needs_approval=needs_approval)
+    key = ThreadKey.parse(thread) if isinstance(thread, str) else None
+    account = store.account(key.channel) if key is not None else None
+    thread_record = store.thread(key) if key is not None else None
+    prep = _rust('channels.outbox.prepare_enqueue', {
+        'authority': authority, 'thread': thread, 'text': text,
+        'idempotency_key': idempotency_key, 'account': account, 'thread_record': thread_record,
+        'attachments': attachments, 'reply_to': reply_to, 'review': sorted(review) if review else [],
+        'needs_approval': bool(needs_approval), 'require_command_chat': bool(require_command_chat),
+    })
+    th = prep['thread']
+    key = ThreadKey(th['channel'], th['kind'], th['external_id'])
+    state, command = prep['state'], bool(prep['command'])
     if require_hosted and state == 'queued':
-        # A draft waits for the owner; a queued send needs a live executor now.
         require_bridge(store.owner, key.channel)
     created = now_ms()
     queue_seq = store.next_queue_seq(key) if state == 'queued' else 0
-    item = OutboxItem(
-        id=ChannelStore.outbox_item_id(store.owner, str(key), idempotency_key),
-        thread=str(key), text=text if command else f'{DISCLOSURE_LABEL} {text}',
-        idempotency_key=idempotency_key, state=state, origin=dict(origin),
-        created_at_ms=created, updated_at_ms=created,
-        queued_at_ms=created if state == 'queued' else 0, queue_seq=queue_seq,
-        reply_to=reply_to or None, extra={'authoredText': text, 'replyToExternalId': reply_external,
-                                          'authority': authority})
-    if decided_by:
-        item.extra['decision'] = {'kind': 'queued', 'by': decided_by, 'atMs': created,
-                                  'turnId': str(origin.get('turnId') or '')}
-    _place_attachments(item, key.channel, attachments)
-    if key.channel == 'wechat' and (attachments or required_binding is not None):
-        item.extra['attachmentBinding'] = required_binding if required_binding is not None else attachment_binding(account)
-        item.extra['trackPartSubmission'] = True
-        item.extra.setdefault('attachments', [])
-    # Everything for other people is audited; the command chat is the owner's own.
-    stored, new = store.create_outbox_item(item, audit=not command)
-    from lib.channels.attachments import identities
-    requested = stored.extra.get('attachments') or stored.extra.get('degradedAttachments') or []
-    if not new and (stored.extra.get('authoredText') != text or stored.reply_to != (reply_to or None)
-                    or identities(requested) != identities(attachments)):
-        raise ChannelError('idempotency_conflict',
-                           'This idempotency_key was already used with different content')
+    rec = _rust('channels.outbox.build_enqueue_record', {
+        'item_id': ChannelStore.outbox_item_id(store.owner, str(key), idempotency_key),
+        'thread': str(key), 'text': text, 'idempotency_key': idempotency_key, 'state': state,
+        'decided_by': prep['decided_by'], 'command': command, 'origin': dict(origin),
+        'created_at_ms': created, 'queue_seq': queue_seq, 'reply_to': reply_to,
+        'reply_external': prep['reply_external'], 'authority': authority,
+        'attachments': attachments, 'required_binding': required_binding, 'account': account,
+    })['record']
+    stored, new = store.create_outbox_item(OutboxItem.from_record(rec), audit=not command)
+    if not new:
+        _rust('channels.outbox.check_idempotency', {
+            'stored': stored.to_record(), 'text': text, 'reply_to': reply_to, 'attachments': attachments,
+        })
     if stored.state == 'queued':
         kick(store.owner, key.channel)
     elif stored.state == 'draft':
@@ -338,27 +179,7 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     return stored
 
 
-def _place_attachments(item: OutboxItem, channel: str, attachments: list[dict[str, Any]]) -> None:
-    """Files go as their own messages where the platform carries them (C10); elsewhere the text names
-    each one instead (channel protocol P5: degraded, never refused or dropped), so a draft shows it too."""
-    if not attachments:
-        return
-    if CHANNEL_TRAITS[channel].get('attachments'):
-        item.extra['attachments'] = attachments
-        return
-    from lib.channels.attachments import degraded_note
-    item.extra['degradedAttachments'] = attachments
-    notes = [degraded_note(record, CHANNEL_TRAITS[channel]['label']) for record in attachments]
-    item.text = item.text.rstrip() + '\n\n' + '\n'.join(notes)
-
-
 def _announce_draft(store: ChannelStore, item: OutboxItem) -> None:
-    """Tell the owner in a command chat that a draft awaits them, once per draft (C11).
-
-    The notice is not translated (origin ``draft_notice``): it quotes the exact
-    text that would be sent. It goes to the draft's own platform's command
-    chat, else 大象's; without a live one the draft waits in Settings only.
-    """
     from lib.channels.assistant import draft_notice_text, notice_command_chat
     channel = ThreadKey.parse(item.thread).channel
     command_chat = notice_command_chat(store, channel)
@@ -369,7 +190,8 @@ def _announce_draft(store: ChannelStore, item: OutboxItem) -> None:
     title = (store.thread(ThreadKey.parse(item.thread)) or {}).get('title') or ''
     try:
         enqueue(store.owner, command_chat, draft_notice_text(item, title),
-                idempotency_key='draft-notice:' + item.id, store=store, authority='nonhuman', required_binding=binding,
+                idempotency_key='draft-notice:' + item.id, store=store, authority='nonhuman',
+                required_binding=binding,
                 origin={'kind': 'draft_notice', 'conversationId': str(item.origin.get('conversationId') or ''),
                         'turnId': str(item.origin.get('turnId') or '')})
     except ChannelError as error:
@@ -393,29 +215,30 @@ def _transition(store: ChannelStore, item_id: str,
                 raise
 
 
-def _decision(kind: str, by: str, turn_id: str) -> dict[str, Any]:
-    return {'kind': kind, 'by': by, 'atMs': now_ms(), 'turnId': str(turn_id or '')}
+def _rust_transition(store: ChannelStore, item_id: str, op: str,
+                     payload_fn: Callable[[OutboxItem], dict[str, Any]]) -> tuple[OutboxItem, dict[str, Any]]:
+    last: dict[str, Any] = {}
+
+    def change(current: OutboxItem) -> OutboxItem | None:
+        nonlocal last
+        res = _rust(op, {'record': current.to_record(), **payload_fn(current)})
+        last = res
+        return OutboxItem.from_record(res['record']) if res.get('changed') else None
+
+    return _transition(store, item_id, change), last
 
 
 def approve(owner: int, item_id: str, *, by: str = 'owner_settings', turn_id: str = '',
             store: ChannelStore | None = None) -> OutboxItem:
-    """The owner's approval of a draft; ``by``/``turn_id`` record where they gave it (audit)."""
     store = store or ChannelStore(owner)
-    position = {}
+    position: dict[str, int] = {}
 
-    def change(item):
-        if item.state != 'draft':
-            if item.state in ('queued', 'sending', 'unknown', 'sent'):
-                return None
-            raise ChannelError('invalid_state', f'Only drafts can be approved (state {item.state})')
-        if item.thread not in position:
-            # Approval places the draft at the end of its thread's queue.
-            position[item.thread] = store.next_queue_seq(ThreadKey.parse(item.thread))
-        item.state, item.queued_at_ms, item.error = 'queued', now_ms(), None
-        item.queue_seq = position[item.thread]
-        item.extra['decision'] = _decision('approved', by, turn_id)
-        return item
-    item = _transition(store, item_id, change)
+    def payload(cur: OutboxItem) -> dict[str, Any]:
+        if cur.state == 'draft' and cur.thread not in position:
+            position[cur.thread] = store.next_queue_seq(ThreadKey.parse(cur.thread))
+        return {'now_ms': now_ms(), 'queue_seq': position.get(cur.thread, 0), 'by': by, 'turn_id': turn_id}
+
+    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_approve', payload)
     kick(store.owner, ThreadKey.parse(item.thread).channel)
     return item
 
@@ -423,34 +246,19 @@ def approve(owner: int, item_id: str, *, by: str = 'owner_settings', turn_id: st
 def discard(owner: int, item_id: str, *, by: str = 'owner_settings', turn_id: str = '',
             store: ChannelStore | None = None) -> OutboxItem:
     store = store or ChannelStore(owner)
-
-    def change(item):
-        if item.state == 'discarded':
-            return None
-        if item.state not in ('draft', 'queued', 'failed'):
-            raise ChannelError('invalid_state',
-                               f'Item in state {item.state} may already be sent; it cannot be discarded')
-        item.state = 'discarded'
-        item.extra['decision'] = _decision('discarded', by, turn_id)
-        return item
-    return _transition(store, item_id, change)
+    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_discard',
+                               lambda _: {'now_ms': now_ms(), 'by': by, 'turn_id': turn_id})
+    return item
 
 
 def confirm_echo(store: ChannelStore, item_id: str, *, external_id: str, client_id: str) -> None:
-    """An echo of the owner's own send proves an in-flight item was delivered."""
     if not item_id or item_id == '-':
         return
     if _confirm_part(store, item_id, external_id=external_id, client_id=client_id):
         return
-
-    def change(item):
-        if item.state not in ('sending', 'unknown'):
-            return None
-        item.state, item.external_id, item.error = 'sent', external_id, None
-        item.client_id = item.client_id or client_id or None
-        return item
     try:
-        item = _transition(store, item_id, change)
+        item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_confirm_echo',
+                                   lambda _: {'external_id': external_id, 'client_id': client_id})
     except ChannelError:
         return
     if item.state == 'sent':
@@ -459,61 +267,34 @@ def confirm_echo(store: ChannelStore, item_id: str, *, external_id: str, client_
 
 
 def acknowledged_wechat_part(store: ChannelStore, thread: ThreadKey, message_id: str) -> str | None:
-    """A durable ACK is usable before its secondary quote index is published."""
-    for item in store.active_outbox(thread):
-        if not item.extra.get('trackPartSubmission'):
-            continue
-        for index, part in enumerate(_parts(item), start=_TEXT):
-            if part.get('state') == 'sent' and part.get('externalId') == message_id:
-                return item.id if index == _TEXT else part_marker(item.id, index)
-    # A concurrent writer may have published the index and retired the row.
-    return store.echo_item(thread.channel, external_id=message_id)
+    marker = _rust('channels.outbox.acknowledged_wechat_part', {
+        'items': [item.to_record() for item in store.active_outbox(thread)], 'message_id': message_id,
+    })['marker']
+    return marker if marker is not None else store.echo_item(thread.channel, external_id=message_id)
 
 
 def sent_message(store: ChannelStore, marker: str, message_id: str, *, thread: ThreadKey
                  ) -> tuple[str, tuple[tuple[str, str], ...], int | None] | None:
-    """``(text, attachments, sent at)`` of the platform message an echo registry entry names (P16).
-
-    ``marker`` is the entry: an item ID (its text, or the robot post with ID ``message_id``),
-    ``<item>/t<n>`` (a text chunk) or ``<item>/<n>`` (an attachment part, described by its
-    ``(kind, name)``). None when it names no item (``ROBOT_ECHO``, a removed item).
-    """
-    item_id, _, part = str(marker or '').partition(_PART_SEPARATOR)
+    item_id, _ = split_marker(marker)
     item, _ = store.outbox_item(item_id) if item_id and item_id != ROBOT_ECHO else (None, 0)
-    if item is None or item.thread != str(thread):
+    if item is None:
         return None
-    sent_at = item.attempt_at_ms or item.updated_at_ms or None
-    if part.isdigit():
-        records = item.extra.get('attachments') or []
-        if int(part) >= len(records):
-            return None
-        record = records[int(part)]
-        return '', ((str(record.get('kind') or 'file'), str(record.get('name') or '')),), sent_at
-    if part.startswith('t') and part[1:].isdigit():
-        if int(part[1:]) >= len(item.extra.get('textChunks') or ()):
-            return None
-        return _chunk_text(item, int(part[1:])), (), sent_at
-    posted = [str(value) for value in item.extra.get('robotPosted') or ()]
-    texts = item.extra.get('robotTexts') or []
-    if message_id in posted and posted.index(message_id) < len(texts):
-        return str(texts[posted.index(message_id)]), (), sent_at
-    return item.text, (), sent_at
+    res = _rust('channels.outbox.sent_message', {
+        'record': item.to_record(), 'marker': marker, 'message_id': message_id, 'thread': str(thread),
+    })['result']
+    if res is None:
+        return None
+    return res['text'], tuple((a[0], a[1]) for a in res['attachments']), res['sent_at_ms']
 
 
 def record_robot_texts(store: ChannelStore, item_id: str, texts) -> None:
-    """Note the exact texts a robot send of an in-flight item posts, before it posts them.
-
-    The robot's messages reach the owner's connection from another sender and
-    carry no marker, so echo suppression and reconciliation match these
-    texts. An empty ``texts`` clears them (the item went out as the owner).
-    """
-    texts = [str(text) for text in texts]
+    values = [str(text) for text in texts]
 
     def change(item):
         if item.state != 'sending':
             return None
-        if texts:
-            item.extra['robotTexts'] = texts
+        if values:
+            item.extra['robotTexts'] = values
         else:
             item.extra.pop('robotTexts', None)
         return item
@@ -521,34 +302,25 @@ def record_robot_texts(store: ChannelStore, item_id: str, texts) -> None:
 
 
 def record_robot_posted(store: ChannelStore, item_id: str, message_ids) -> None:
-    """Note the parts of an in-flight robot item posted so far, in order: no attempt posts them again (C6)."""
-    message_ids = [str(value) for value in message_ids]
+    values = [str(value) for value in message_ids]
 
     def change(item):
         if item.state != 'sending':
             return None
-        item.extra['robotPosted'] = message_ids
+        item.extra['robotPosted'] = values
         return item
     _transition(store, item_id, change)
 
 
 def robot_echo(store: ChannelStore, event: ChannelEvent) -> bool:
-    """Whether ``event`` is one of the notification robot's own posts in its thread.
-
-    A message ID the robot API returned proves it; while an item is active, so
-    does its exact posted text (the push can arrive before the API answers).
-    """
     if store.echo_item(event.channel, external_id=event.external_id) is not None:
         return True
     return any(event.text in (item.extra.get('robotTexts') or ()) for item in store.active_outbox(event.thread))
 
 
 def _delivery_text(store: ChannelStore, item: OutboxItem) -> str:
-    """Translate once durably; reconciliation always retries the same provider bytes."""
     if item.origin.get('kind') not in ('router_receipt', 'router_content', 'router_progress',
-                                       'router_reply', 'router_status'):
-        return item.text
-    if item.extra.get('deliveryTextReady'):
+                                       'router_reply', 'router_status') or item.extra.get('deliveryTextReady'):
         return item.text
     from lib.conv_config import resolve_translate_target
     from lib.conversations.repository import ConversationRepository
@@ -556,18 +328,12 @@ def _delivery_text(store: ChannelStore, item: OutboxItem) -> str:
     try:
         snapshot = ConversationRepository().get(
             item.origin.get('conversationId', ''), user_id=store.owner, include_messages=False)
-        settings = (snapshot.metadata.get('settings') if snapshot else None) or {}
-        target = resolve_translate_target(settings)
+        target = resolve_translate_target((snapshot.metadata.get('settings') if snapshot else None) or {})
         authored = str(item.extra.get('authoredText') or item.text)
-        translated = translate_display_texts(
-            [authored], target, log_tag='channel-outbox:' + item.id).get(authored)
-        text = item.text
-        if translated and item.text.endswith(authored):
-            # Only the authored text is translated; the enqueue prefix (the
-            # disclosure label outside the command chat) is kept exactly once.
-            prefix = item.text[:len(item.text) - len(authored)]
-            labelled = bool(prefix.strip()) and translated.startswith(prefix.strip())
-            text = translated if labelled else prefix + translated
+        translated = translate_display_texts([authored], target, log_tag='channel-outbox:' + item.id).get(authored)
+        text = _rust('channels.outbox.merge_translated_text', {
+            'item_text': item.text, 'authored': authored, 'translated': translated,
+        })['text']
 
         def change(current):
             if current.state != 'sending':
@@ -582,69 +348,20 @@ def _delivery_text(store: ChannelStore, item: OutboxItem) -> str:
         return item.text
 
 
-def _claim(current: OutboxItem) -> OutboxItem | None:
-    """queued -> sending before the network call; a deferral's hold is spent once it is due."""
-    if current.state != 'queued':
-        return None
-    current.state, current.attempt_at_ms = 'sending', now_ms()
-    current.extra.pop('notBeforeMs', None)
-    _clear_error_detail(current)
-    return current
-
-
-def _held(item: OutboxItem) -> bool:
-    """Whether a deferred item still waits for the time its platform named."""
-    return int(item.extra.get('notBeforeMs') or 0) > now_ms()
-
-
-def _error_detail(result: dict[str, Any]) -> dict[str, str]:
-    """The sender's own reason text, kept beside the typed code."""
-    detail = str((result.get('error') or {}).get('message') or '')
-    return {'errorDetail': detail} if detail else {}
-
-
-def _clear_error_detail(item: OutboxItem) -> None:
-    item.extra.pop('errorDetail', None)
-
-
-def _remember_error_detail(item: OutboxItem, result: dict[str, Any]) -> None:
-    _clear_error_detail(item)
-    item.extra.update(_error_detail(result))
-
-
-def _copy_error_detail(item: OutboxItem, part: dict[str, Any]) -> None:
-    _clear_error_detail(item)
-    if part.get('errorDetail'):
-        item.extra['errorDetail'] = part['errorDetail']
-
-
 def _deferral(result: dict[str, Any]) -> tuple[str, int | None] | None:
-    """``(code, retry after ms)`` of a deferred send result, else None."""
-    code = str((result.get('error') or {}).get('code') or '')
-    if result.get('ok') or code not in DEFERRED_SEND_CODES:
-        return None
-    retry = result.get('retryAfterMs')
-    return code, (int(retry) if isinstance(retry, int) and not isinstance(retry, bool) and retry > 0 else None)
+    res = _rust('channels.outbox.deferral', {'result': result})
+    return (res['code'], res['retry_after_ms']) if res.get('deferred') else None
 
 
 def _defer(store: ChannelStore, item_id: str, code: str, retry_after_ms: int | None) -> OutboxItem:
-    """A send definitely not made yet: queued again, its thread held until the named time."""
-    def change(current):
-        if current.state != 'sending':
-            return None
-        current.state, current.error = 'queued', code
-        _clear_error_detail(current)
-        if retry_after_ms:
-            current.extra['notBeforeMs'] = now_ms() + retry_after_ms
-        return current
-    item = _transition(store, item_id, change)
+    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_defer',
+                               lambda _: {'code': code, 'retry_after_ms': retry_after_ms, 'now_ms': now_ms()})
     logger.info('[Channels] outbox send deferred item=%s: %s; next attempt %s', item_id, code,
                 f'after {retry_after_ms} ms' if retry_after_ms else 'at the next pass')
     return item
 
 
 def _unbound_file_text(store: ChannelStore, item: OutboxItem) -> bool:
-    # Old originals embedded the filename fallback directly into their text.
     if item.extra.get('degradedAttachments') or item.origin.get('kind') == 'attachment_notice':
         return True
     if item.origin.get('kind') == 'draft_notice':
@@ -664,7 +381,7 @@ def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> Outbox
             current.extra['errorDetail'] = '微信 needs a new inbound message before this file can be sent'
             return current
         return _transition(store, item.id, refuse)
-    item = _transition(store, item.id, _claim)
+    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_claim', lambda _: {'now_ms': now_ms()})
     if item.state != 'sending':
         return item
     thread = ThreadKey.parse(item.thread)
@@ -672,205 +389,66 @@ def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> Outbox
     declared = getattr(sender, 'max_text_bytes', None)
     limit = declared(thread) if declared is not None and 'textChunks' not in item.extra else None
     if limit is not None and len(text.encode('utf-8')) > limit:
-        item = _plan_chunks(store, item.id, limit)
+        item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_plan_chunks',
+                                   lambda _: {'limit': int(limit)})
     if item.extra.get('textChunks'):
         return _send_chunks(store, item, sender)
     try:
-        result = sender.send(thread, text, marker=item.id,
-                             reply_to_external_id=item.extra.get('replyToExternalId'))
+        result = sender.send(thread, text, marker=item.id, reply_to_external_id=item.extra.get('replyToExternalId'))
     except Exception as error:
-        logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item.id,
-                       type(error).__name__)
+        logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item.id, type(error).__name__)
         result = {'ok': False, 'error': {'code': 'unknown', 'message': type(error).__name__}}
     deferral = _deferral(result)
     if deferral is not None:
         return _defer(store, item.id, *deferral)
-    code = str((result.get('error') or {}).get('code') or '')
-
-    def settle(current):
-        if current.state != 'sending':
-            return None
-        current.client_id = str(result.get('clientId') or '') or current.client_id
-        if result.get('ok'):
-            current.state, current.error = 'sent', None
-            current.external_id = str(result.get('externalId') or '') or None
-            _clear_error_detail(current)
-        else:
-            if code in DEFINITE_SEND_FAILURES:
-                current.state, current.error = 'failed', code
-            else:
-                current.state, current.error = 'unknown', code or 'unknown'
-            _remember_error_detail(current, result)
-        return current
-    item = _transition(store, item.id, settle)
+    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_settle_send', lambda _: {'result': result})
     if item.state == 'sent':
-        store.remember_echo(ThreadKey.parse(item.thread).channel, item.id,
-                            external_id=item.external_id, client_id=item.client_id)
+        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
     else:
-        # Failed and unknown sends become Router Watchdog signals (docs/ROUTER.md R7).
         from lib.router.watchdog.signals import report_outbox_fault
         report_outbox_fault(store.owner, item)
     return item
 
 
 def _reconcile(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    """Search thread history since the attempt for the item's marker or client ID."""
     if item.extra.get('attachments') or item.extra.get('trackPartSubmission'):
         return _reconcile_parts(store, item, sender)
     if item.extra.get('textChunks'):
         return _reconcile_chunks(store, item, sender)
     thread = ThreadKey.parse(item.thread)
-    found = None
     try:
         history = sender.history_since(thread, item.attempt_at_ms)
     except Exception as error:
         logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
                        item.id, type(error).__name__, item.state)
         return item
-    for event in history:
-        if event.outbox_marker == item.id or (item.client_id and event.client_id == item.client_id):
-            found = event
-            break
-    robot_texts = item.extra.get('robotTexts') or []
-    shown: list[str] = []
-    if found is None and robot_texts:
-        # A robot item is sent when every part it posts is in the history (C6).
-        owner = owner_uid(store.account(thread.channel))
-        posted = {event.text: event for event in history if event.sender_id != owner}
-        if all(text in posted for text in robot_texts):
-            found = posted[robot_texts[-1]]
-            for text in robot_texts:
-                store.remember_echo(thread.channel, item.id, external_id=posted[text].external_id,
-                                    client_id=None)
-        else:
-            # Parts go out in order: the next attempt continues after the ones the history shows.
-            for text in robot_texts:
-                if text not in posted:
-                    break
-                shown.append(posted[text].external_id)
-
-    def change(current):
-        if current.state not in ('sending', 'unknown'):
-            return None
-        if found is not None:
-            current.state, current.external_id, current.error = 'sent', found.external_id, None
-            current.client_id = current.client_id or found.client_id or None
-        else:
-            current.state, current.queued_at_ms = 'queued', current.queued_at_ms or now_ms()
-            if len(shown) > len(current.extra.get('robotPosted') or ()):
-                current.extra['robotPosted'] = shown
-        return current
-    item = _transition(store, item.id, change)
+    from lib.channels.policy import owner_uid
+    uid = owner_uid(store.account(thread.channel))
+    wire_hist = [_ev_wire(e) for e in history]
+    item, res = _rust_transition(store, item.id, 'channels.outbox.reconcile_text',
+                                 lambda _: {'history': wire_hist, 'owner_uid': uid, 'now_ms': now_ms()})
+    for ext in res.get('robot_echoes') or ():
+        store.remember_echo(thread.channel, item.id, external_id=ext, client_id=None)
     if item.state == 'sent':
-        store.remember_echo(thread.channel, item.id, external_id=item.external_id,
-                            client_id=item.client_id)
+        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
     return item
 
 
-# ── text chunks (channel protocol P4/P5): one item, several messages ────────────
-#
-# A text beyond the sender's documented limit (``max_text_bytes``, the
-# descriptor's ``maxTextBytes`` of the identity it sends as) is cut once, on its
-# final delivery text, into chunks of at most that many UTF-8 bytes, after a line
-# break where one fits. ``extra['textChunks']`` keeps each chunk's end offset in
-# the item's text and its own state; each chunk is its own intent with the marker
-# ``<item>/t<n>``. A sent chunk is never sent again. An unknown one is looked up
-# by its marker or client ID before anything after it, and sent again only when
-# the history does not show it (on a platform without history: at least once,
-# C12); a deferral resumes at the chunk it deferred; a refused chunk fails the
-# item and nothing after it is sent.
-
 def _chunk_marker(item_id: str, index: int) -> str:
-    """The marker and intent ID of text chunk ``index`` of item ``item_id`` (protocol ``OutboundIntent``)."""
     return f'{item_id}/t{index}'
 
 
 def _chunk_ends(text: str, limit: int) -> list[int]:
-    """End offsets of ``text``'s chunks of at most ``limit`` UTF-8 bytes, in order.
-
-    A chunk ends after a line break where the line fits, and otherwise after
-    the last whole character that fits.
-    """
-    ends: list[int] = []
-    end = size = 0  # ``text[:end]`` is planned; its last, open chunk holds ``size`` bytes
-    for line in text.splitlines(keepends=True):
-        width = len(line.encode('utf-8'))
-        if size and size + width > limit:
-            ends.append(end)
-            size = 0
-        while width > limit:
-            head = line.encode('utf-8')[:limit].decode('utf-8', 'ignore')
-            if not head:
-                raise ValueError(f'a text limit of {limit} bytes cannot hold one character')
-            end += len(head)
-            ends.append(end)
-            line = line[len(head):]
-            width = len(line.encode('utf-8'))
-        end += len(line)
-        size += width
-    if size or not ends:
-        ends.append(end)
-    return ends
+    return _rust('channels.outbox.chunk_ends', {'text': text, 'limit': int(limit)})['ends']
 
 
 def _chunk_text(item: OutboxItem, index: int) -> str:
-    chunks = item.extra['textChunks']
-    return item.text[chunks[index - 1]['end'] if index else 0:chunks[index]['end']]
-
-
-def _plan_chunks(store: ChannelStore, item_id: str, limit: int) -> OutboxItem:
-    """Cut the item's delivery text into chunks once; every later attempt sends the same chunks."""
-    def change(current):
-        if current.state != 'sending' or 'textChunks' in current.extra:
-            return None
-        current.extra['textChunks'] = [{'end': end, 'state': 'pending'} for end in _chunk_ends(current.text, limit)]
-        # The chunks still to send are cut from this exact text: no later translation may replace it.
-        current.extra['deliveryTextReady'] = True
-        return current
-    return _transition(store, item_id, change)
-
-
-def _record_chunk(store: ChannelStore, item_id: str, index: int, result: dict[str, Any]) -> OutboxItem:
-    """Note one chunk's send result: sent, refused, deferred (definitely not sent) or unknown."""
-    code = str((result.get('error') or {}).get('code') or '')
-    external_id = str(result.get('externalId') or '') or None
-    client_id = str(result.get('clientId') or '') or None
-
-    def change(current):
-        if current.state != 'sending':
-            return None
-        chunk = dict(current.extra['textChunks'][index])
-        if chunk['state'] != 'pending':
-            return None
-        if result.get('ok'):
-            chunk.update(state='sent', externalId=external_id, clientId=client_id, error=None)
-            chunk.pop('errorDetail', None)
-        elif code in DEFINITE_SEND_FAILURES:
-            chunk.update(state='failed', error=code, **_error_detail(result))
-        elif code in DEFERRED_SEND_CODES:
-            chunk.update(error=code)
-        else:
-            chunk.update(clientId=client_id or chunk.get('clientId'), error=code or 'unknown',
-                         **_error_detail(result))
-        current.extra['textChunks'][index] = chunk
-        return current
-    item = _transition(store, item_id, change)
-    if result.get('ok'):
-        store.remember_echo(ThreadKey.parse(item.thread).channel, _chunk_marker(item_id, index),
-                            external_id=external_id, client_id=client_id)
-    return item
-
-
-def _chunks_sent(item: OutboxItem) -> None:
-    """Every chunk is sent: so is the item, under its first chunk's IDs."""
-    first = item.extra['textChunks'][0]
-    item.state, item.error = 'sent', None
-    item.external_id = first.get('externalId') or None
-    item.client_id = first.get('clientId') or item.client_id
+    return _rust('channels.outbox.chunk_text', {
+        'text': item.text, 'chunks': item.extra['textChunks'], 'index': int(index),
+    })['text']
 
 
 def _send_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    """Send the chunks not sent yet, in order, stopping at the first that is not sent."""
     thread = ThreadKey.parse(item.thread)
     for index in range(len(item.extra['textChunks'])):
         item, _ = store.outbox_item(item.id)
@@ -880,41 +458,25 @@ def _send_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) ->
             continue
         text, marker = _chunk_text(item, index), _chunk_marker(item.id, index)
         reply_to = item.extra.get('replyToExternalId') if index == 0 else None
-        result = _attempt(lambda: sender.send(thread, text, marker=marker, reply_to_external_id=reply_to),
-                          item.id)
-        item = _record_chunk(store, item.id, index, result)
+        result = _attempt(lambda: sender.send(thread, text, marker=marker, reply_to_external_id=reply_to), item.id)
+        item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_record_chunk',
+                                   lambda _: {'index': index, 'result': result})
+        if result.get('ok'):
+            store.remember_echo(thread.channel, marker, external_id=str(result.get('externalId') or '') or None,
+                                client_id=str(result.get('clientId') or '') or None)
         deferral = _deferral(result)
         if deferral is not None:
             return _defer(store, item.id, *deferral)
         if item.extra['textChunks'][index]['state'] != 'sent':
-            break  # refused: nothing after it goes; unknown: reconciled before anything after it
-
-    def settle(current):
-        if current.state != 'sending':
-            return None
-        chunks = current.extra['textChunks']
-        refused = next((chunk for chunk in chunks if chunk['state'] == 'failed'), None)
-        pending = next((chunk for chunk in chunks if chunk['state'] == 'pending'), None)
-        if refused is not None:
-            current.state, current.error = 'failed', refused['error']
-            _copy_error_detail(current, refused)
-        elif pending is not None:
-            current.state, current.error = 'unknown', pending.get('error') or 'unknown'
-            _copy_error_detail(current, pending)
-        else:
-            _chunks_sent(current)
-            _clear_error_detail(current)
-        return current
-    item = _transition(store, item.id, settle)
+            break
+    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_settle_chunks', lambda _: {})
     if item.state in ('failed', 'unknown'):
-        # Failed and unknown sends become Router Watchdog signals (docs/ROUTER.md R7).
         from lib.router.watchdog.signals import report_outbox_fault
         report_outbox_fault(store.owner, item)
     return item
 
 
 def _reconcile_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    """Find the chunks not known to be sent in the thread history by marker or client ID; queue the rest."""
     thread = ThreadKey.parse(item.thread)
     try:
         history = sender.history_since(thread, item.attempt_at_ms)
@@ -922,73 +484,22 @@ def _reconcile_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSende
         logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
                        item.id, type(error).__name__, item.state)
         return item
-    found: dict[int, ChannelEvent] = {}
-    for index, chunk in enumerate(item.extra['textChunks']):
-        if chunk['state'] != 'pending':
-            continue
-        marker = _chunk_marker(item.id, index)
-        event = next((event for event in history if event.outbox_marker == marker
-                      or (chunk.get('clientId') and event.client_id == chunk['clientId'])), None)
-        if event is not None:
-            found[index] = event
-
-    def change(current):
-        if current.state not in ('sending', 'unknown'):
-            return None
-        chunks = current.extra['textChunks']
-        for index, event in found.items():
-            if chunks[index]['state'] == 'pending':
-                chunks[index] = {**chunks[index], 'state': 'sent', 'externalId': event.external_id, 'error': None,
-                                 'clientId': chunks[index].get('clientId') or event.client_id or None}
-        if all(chunk['state'] == 'sent' for chunk in chunks):
-            _chunks_sent(current)
-        else:
-            current.state, current.queued_at_ms = 'queued', current.queued_at_ms or now_ms()
-        return current
-    item = _transition(store, item.id, change)
-    for index, event in found.items():
-        store.remember_echo(thread.channel, _chunk_marker(item.id, index), external_id=event.external_id,
-                            client_id=event.client_id or None)
+    wire_hist = [_ev_wire(e) for e in history]
+    item, res = _rust_transition(store, item.id, 'channels.outbox.reconcile_chunks',
+                                 lambda _: {'history': wire_hist, 'now_ms': now_ms()})
+    for echo in res.get('found_echoes') or ():
+        store.remember_echo(thread.channel, echo['marker'], external_id=echo['external_id'],
+                            client_id=echo['client_id'])
     return item
 
 
-# ── attachments (C10): one item, several messages ────────────────────────────
-#
-# An item with attachments is a sequence of parts: its text (``_TEXT``) and
-# one message per attachment, in ``extra['partOrder']``. Each part keeps its
-# own state, so a resumed item never sends a confirmed part again. The text is
-# sent when the provider accepts it, as for any item. An attachment is sent
-# only once the thread shows it (its echo or the thread history): 大象 can
-# accept a file message and still not deliver it, so an accepted part waits
-# (``acked``) and is failed, never resent, when the history already holds a
-# later message but not it. The pass after the one that sent it is its
-# confirmation point: if that pass cannot confirm it, it stays pending with a
-# typed reason. The reason is ``history_failed`` when the read failed (no
-# evidence, channel protocol P4), or ``needs_owner_confirmation`` when the
-# history answered without the part or any later message. The item reports
-# that once (R7), never holds its thread, and every later pass reads again.
-# A part whose send outcome is unknown is looked up by its marker and sent
-# again when absent, like an unknown text item.
-
-_TEXT = -1
-_PART_SEPARATOR = DX_ATTACHMENTS['partMarker'].split('{item}', 1)[1].split('{part}', 1)[0]
-_NOT_SENT = 'not_sent'
-_NOT_DELIVERED = 'not_delivered'
-_AWAITING = 'awaiting_confirmation'
-_HISTORY_FAILED = 'history_failed'
-_NEEDS_OWNER = 'needs_owner_confirmation'
-_UNCONFIRMED = (_NEEDS_OWNER, _HISTORY_FAILED)
-
-
 def part_marker(item_id: str, index: int) -> str:
-    """The outbox marker of attachment ``index`` of item ``item_id`` (``x-dxAttachments`` partMarker)."""
-    return DX_ATTACHMENTS['partMarker'].format(item=item_id, part=index)
+    return _rust('channels.outbox.part_marker', {'item_id': item_id, 'index': int(index)})['marker']
 
 
 def split_marker(marker: str) -> tuple[str, int | None]:
-    """``(item ID, attachment index)``; the index is None for an item's own (text) marker."""
-    item_id, separator, part = str(marker or '').partition(_PART_SEPARATOR)
-    return item_id, (int(part) if separator and part.isdigit() else None)
+    res = _rust('channels.outbox.split_marker', {'marker': str(marker or '')})
+    return res['item_id'], res['index']
 
 
 def _parts(item: OutboxItem) -> list[dict[str, Any]]:
@@ -996,129 +507,56 @@ def _parts(item: OutboxItem) -> list[dict[str, Any]]:
 
 
 def _unsent(part: dict[str, Any]) -> bool:
-    """Not accepted by the provider yet: never attempted, or its outcome is unknown."""
     return part.get('state') == 'pending' and not part.get('acked')
 
 
 def _blocks(item: OutboxItem) -> bool:
-    """Whether an in-flight item holds back later items of its thread.
-
-    Only a part that may still be sent again can reorder the thread; parts
-    the provider accepted are never resent, so an item that only awaits their
-    confirmation lets the thread move on.
-    """
-    if item.state == 'unknown' and item.error == 'delivery_unconfirmed':
-        return False  # retained for the owner, but never retried and never blocks a later item
-    return not item.extra.get('attachments') or any(_unsent(part) for part in _parts(item))
-
-
-def _outcome(item: OutboxItem) -> tuple[str, str | None, dict[str, Any] | None]:
-    """Item state, error and the part that carries its reason, derived from its parts."""
-    parts = _parts(item)
-    unsent = [part for part in parts if _unsent(part)]
-    if unsent:
-        if ThreadKey.parse(item.thread).channel == 'wechat':
-            return 'unknown', 'delivery_unconfirmed', unsent[0]
-        return 'unknown', str(unsent[0].get('error') or 'unknown'), unsent[0]
-    pending = [part for part in parts if part.get('state') == 'pending']
-    waiting = {part.get('error') for part in pending}
-    if waiting:
-        reason = next((reason for reason in _UNCONFIRMED if reason in waiting), _AWAITING)
-        return 'unknown', reason, next(part for part in pending if part.get('error') == reason)
-    text = parts[0]
-    if text.get('state') == 'failed':
-        return 'failed', str(text.get('error') or 'failed'), text
-    failed = next((part for part in parts[1:] if part.get('state') == 'failed'), None)
-    if failed is not None:
-        return 'failed', 'attachment_failed', failed
-    return 'sent', None, None
+    return bool(_rust('channels.outbox.blocks', {'record': item.to_record()})['blocks'])
 
 
 def _settle(store: ChannelStore, item_id: str, *, claim: str | None = None) -> OutboxItem:
-    moved: list[bool] = []
-
-    def change(current):
-        moved.clear()
-        if current.state not in ('sending', 'unknown') or (
-                claim is not None and current.extra.get('partClaim') != claim):
-            return None
-        state, error, part = _outcome(current)
-        if (state, error) == (current.state, current.error):
-            return None
-        current.state, current.error = state, error
-        _copy_error_detail(current, part or {})
-        moved.append(True)
-        return current
-    item = _transition(store, item_id, change)
-    unconfirmed = bool(moved) and item.state == 'unknown' and item.error in _UNCONFIRMED
+    item, res = _rust_transition(store, item_id, 'channels.outbox.transition_settle_parts',
+                                 lambda _: {'claim': claim})
+    moved = bool(res.get('changed'))
+    unconfirmed = moved and item.state == 'unknown' and item.error in _UNCONFIRMED
     if unconfirmed:
         logger.warning('[Channels] outbox item=%s unconfirmed after its confirmation point: %s; reported, '
                        'never resent, read again every pass', item.id, item.error)
     if moved and item.state == 'failed':
         _announce_attachment_failure(store, item)
-    if item.state == 'failed' or (item.state == 'unknown' and _blocks(item)) or unconfirmed or (moved and item.error == 'delivery_unconfirmed'):
-        # Failed and unknown sends become Router Watchdog signals (docs/ROUTER.md R7). An item
-        # that only awaits confirmation of accepted parts becomes one when its next pass cannot
-        # confirm them.
+    if (item.state == 'failed' or (item.state == 'unknown' and _blocks(item))
+            or unconfirmed or (moved and item.error == 'delivery_unconfirmed')):
         from lib.router.watchdog.signals import report_outbox_fault
         report_outbox_fault(store.owner, item)
     return item
 
 
-# Why a part failed, in the owner's words (C10). Codes without an entry are named as they are.
-_PART_FAILURE_REASONS = {
-    'invalid_input': '大象拒绝了这次上传',
-    'attachment_rejected': '大象拒收了这条文件消息',
-    'attachment_changed': '排队后文件被改动了，未发送改动后的版本',
-    'attachment_unavailable': '发送时读不到这个文件',
-    'preview_unavailable': '预览副本做不出来了',
-    _NOT_DELIVERED: '大象接收了但聊天里没有出现',
-    _NOT_SENT: '它所属的文字没发出去，文件也没有发',
-}
-
-
 def attachment_failure_text(item: OutboxItem, thread_title: str) -> str:
-    """The owner's notice of an item's files that were not delivered: each name and why."""
-    lines = [f'[附件未送达] 发往「{thread_title or item.thread}」的消息里，以下文件没有发出：']
-    for record in item.extra.get('attachments') or ():
-        if record.get('state') == 'failed':
-            code = str(record.get('error') or 'failed')
-            reason = _PART_FAILURE_REASONS.get(code)
-            if item.thread.startswith('wechat:') and reason:
-                reason = reason.replace('大象', '微信')
-            lines.append(f'- {record["name"]}：{reason}（{code}）' if reason else f'- {record["name"]}：{code}')
-    lines.append('可以让 Tofu 重新发送这些文件；发件箱里也能看到这条消息的每个附件状态。')
-    return '\n'.join(lines)
+    return _rust('channels.outbox.attachment_failure_text', {
+        'record': item.to_record(), 'thread_title': thread_title,
+    })['text']
 
 
 def attachment_binding(account: dict) -> list:
-    """Credential name is the immutable login generation; never put its value in the outbox."""
-    return [account.get('appId'), (account.get('identity') or {}).get('uid'),
-            (account.get('credential') or {}).get('name'), account.get('apiBaseUrl')]
+    return _rust('channels.outbox.attachment_binding', {'account': account})['binding']
 
 
 def _attachment_binding_matches(account: dict, item: OutboxItem) -> bool:
-    binding = attachment_binding(account)
-    return all(binding[:3]) and item.extra.get('attachmentBinding') == binding
+    return bool(_rust('channels.outbox.attachment_binding_matches', {
+        'account': account, 'record': item.to_record(),
+    })['matches'])
 
 
 def _announce_attachment_failure(store: ChannelStore, item: OutboxItem) -> None:
-    """Tell the owner which files of a failed item were not delivered, once per item (C10).
-
-    In the command chat the notice goes to the same thread, right under what
-    did arrive; an item for other people is announced in the command chat
-    instead (a notice to them would itself be a draft). Untranslated, like a
-    draft notice: it names the exact files.
-    """
     if not any(record.get('state') == 'failed' for record in item.extra.get('attachments') or ()):
         return
     key = ThreadKey.parse(item.thread)
     account = store.account(key.channel) or {}
-    if key.channel == 'wechat' and (not item.extra.get('attachmentBinding') or account.get('login') or not _attachment_binding_matches(account, item)):
-        return  # expose in the outbox only; don't send filenames under a replacement identity
+    if key.channel == 'wechat' and (not item.extra.get('attachmentBinding') or account.get('login')
+                                    or not _attachment_binding_matches(account, item)):
+        return
     from lib.channels.assistant import notice_command_chat
-    target = item.thread if is_command_chat(key, account) \
-        else notice_command_chat(store, key.channel)
+    target = item.thread if is_command_chat(key, account) else notice_command_chat(store, key.channel)
     if not target or (key.channel == 'wechat' and ThreadKey.parse(target).channel != 'wechat'):
         return
     title = (store.thread(key) or {}).get('title') or ''
@@ -1133,34 +571,13 @@ def _announce_attachment_failure(store: ChannelStore, item: OutboxItem) -> None:
 
 
 def _confirm_part(store: ChannelStore, marker: str, *, external_id: str, client_id: str) -> bool:
-    """An echo of one part of an item with attachments; False for any other item."""
     item_id, index = split_marker(marker)
     item, _ = store.outbox_item(item_id)
     if item is None or not item.extra.get('attachments'):
         return False
-
-    def change(current):
-        if current.state not in ('sending', 'unknown'):
-            return None
-        if index is None:
-            part = dict(current.extra.get('textPart') or {'state': 'pending'})
-        elif index < len(current.extra['attachments']):
-            part = dict(current.extra['attachments'][index])
-        else:
-            return None
-        if part.get('state') != 'pending':
-            return None
-        part.update(state='sent', externalId=external_id or part.get('externalId'),
-                    clientId=part.get('clientId') or client_id or None, error=None)
-        if index is None:
-            current.extra['textPart'] = part
-            current.external_id = current.external_id or external_id or None
-        else:
-            current.extra['attachments'][index] = part
-        return current
-    _transition(store, item_id, change)
-    store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id,
-                        client_id=client_id)
+    _rust_transition(store, item_id, 'channels.outbox.transition_confirm_part',
+                     lambda _: {'index': index, 'external_id': external_id, 'client_id': client_id})
+    store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id, client_id=client_id)
     if item.state == 'unknown':
         settled = _settle(store, item_id)
         if settled.state != 'unknown' or not _blocks(settled):
@@ -1169,7 +586,6 @@ def _confirm_part(store: ChannelStore, marker: str, *, external_id: str, client_
 
 
 def _materialize(store: ChannelStore, record: dict[str, Any], directory: str) -> str:
-    """The original's verified bytes as a private file named like the attachment."""
     from lib.channels.attachments import read_original
     name = str(record['name'])
     if os.path.basename(name) != name or name in ('', '.', '..'):
@@ -1177,14 +593,12 @@ def _materialize(store: ChannelStore, record: dict[str, Any], directory: str) ->
     data = read_original(record, owner=store.owner)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     path = os.path.join(directory, name)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, 'wb') as handle:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle:
         handle.write(data)
     return path
 
 
 def _digest(path: str) -> str:
-    import hashlib
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b''):
@@ -1193,28 +607,20 @@ def _digest(path: str) -> str:
 
 
 def _prepare(store: ChannelStore, item: OutboxItem, scratch: str) -> tuple[OutboxItem, dict[int, str]]:
-    """Write the files this attempt sends into ``scratch``; plan the parts on the first attempt.
-
-    The first attempt makes the preview copies (``lib.channels.renditions``),
-    places each after its original, fixes the part order and notes every
-    preview copy that could not be made; later attempts make the copies again
-    only for preview parts still to send.
-    """
-    from lib.channels.attachments import SIZE_BELOW_BYTES, limits_text
     from lib.channels.renditions import RENDITION_SOURCES, render
     first = 'partOrder' not in item.extra
     records = [dict(record) for record in item.extra['attachments']]
     pending_copies = {record['renditionOf'] for record in records
                       if record.get('renditionOf') is not None and _unsent(record)}
     files: dict[int, str] = {}
-    previews = {}
-    # Changes this attempt makes to existing records, applied to the stored
-    # records at the end: echoes of earlier attempts may confirm parts meanwhile.
+    previews_wire: dict[str, Any] = {}
     updates: dict[int, dict[str, Any]] = {}
+    channel = ThreadKey.parse(item.thread).channel
     for index, record in enumerate(records):
         if record.get('renditionOf') is not None:
             continue
-        wants_copies = (ThreadKey.parse(item.thread).channel == 'dx' and first and os.path.splitext(record['name'])[1].lower().lstrip('.') in RENDITION_SOURCES
+        wants_copies = (channel == 'dx' and first
+                        and os.path.splitext(record['name'])[1].lower().lstrip('.') in RENDITION_SOURCES
                         ) or index in pending_copies
         if not (_unsent(record) or wants_copies):
             continue
@@ -1227,47 +633,29 @@ def _prepare(store: ChannelStore, item: OutboxItem, scratch: str) -> tuple[Outbo
             logger.warning('[Channels] attachment %s of item %s unavailable: %s', index, item.id, error.code)
             continue
         if wants_copies:
-            previews[index] = render(record, files[index], os.path.join(scratch, f'{index}-previews'))
-    notes: list[str] = []
+            preview = render(record, files[index], os.path.join(scratch, f'{index}-previews'))
+            previews_wire[str(index)] = {
+                'reason': preview.reason,
+                'files': [{**c, 'size': os.path.getsize(c['path']), 'sha256': _digest(c['path'])}
+                          for c in preview.files],
+            }
     if first:
-        planned, placed = [], {}
-        for index, record in enumerate(records):
-            placed[len(planned)] = files.get(index)
-            original = len(planned)
-            planned.append(record)
-            preview = previews.get(index)
-            if preview is None:
-                continue
-            if not preview.files:
-                notes.append(f'（{record["name"]} 未附预览副本：{preview.reason}。）')
-            for copy in preview.files:
-                size = os.path.getsize(copy['path'])
-                if size >= SIZE_BELOW_BYTES:
-                    notes.append(f'（{copy["name"]} 未发送：{limits_text()}。）')
-                    continue
-                placed[len(planned)] = copy['path']
-                planned.append({'name': copy['name'], 'type': copy['type'], 'size': size,
-                                'sha256': _digest(copy['path']), 'kind': copy['kind'], 'renditionOf': original,
-                                'source': {'rendition': record['name']}, 'state': 'pending', 'error': None})
-        records, files = planned, {index: path for index, path in placed.items() if path}
-        indices = list(range(len(records)))
         from lib.channels.policy import robot_thread
-        if robot_thread(store.account(ThreadKey.parse(item.thread).channel)) == item.thread:
-            order = indices + [_TEXT]  # the robot's text notifies: it comes once the files are there
-        else:
-            order = [_TEXT] + indices  # the text, with any disclosure label, introduces the files
+        plan = _rust('channels.outbox.prepare_first_plan', {
+            'records': records, 'files': {str(k): v for k, v in files.items()},
+            'previews': previews_wire, 'is_robot_thread': robot_thread(store.account(channel)) == item.thread,
+        })
+        records = plan['records']
+        files = {int(k): v for k, v in plan['files'].items()}
+        order, notes = plan['order'], plan['notes']
     else:
-        for index, record in enumerate(records):
-            source = record.get('renditionOf')
-            if source is None or not _unsent(record):
-                continue
-            copy = next((copy for copy in (previews.get(source).files if previews.get(source) else ())
-                         if copy['name'] == record['name']), None)
-            if copy is None:
-                updates[index] = {'state': 'failed', 'error': 'preview_unavailable'}
-            else:
-                files[index] = copy['path']
-                updates[index] = {'size': os.path.getsize(copy['path']), 'sha256': _digest(copy['path'])}
+        retry = _rust('channels.outbox.prepare_retry_updates', {
+            'records': records, 'previews': previews_wire,
+        })
+        for k, v in retry['updates'].items():
+            updates[int(k)] = v
+        for k, v in retry['files'].items():
+            files[int(k)] = v
 
     def change(current):
         if current.state != 'sending':
@@ -1275,23 +663,21 @@ def _prepare(store: ChannelStore, item: OutboxItem, scratch: str) -> tuple[Outbo
         if first:
             if 'partOrder' in current.extra:
                 return None
-            # Nothing of this item was sent before its plan, so no echo can race it.
             current.extra['attachments'] = records
             current.extra['partOrder'] = order
             current.extra['attachmentNotes'] = notes
             return current
         stored = current.extra['attachments']
         changed = False
-        for index, fields in updates.items():
-            if _unsent(stored[index]):
-                stored[index] = {**stored[index], **fields}
+        for idx, fields in updates.items():
+            if _unsent(stored[idx]):
+                stored[idx] = {**stored[idx], **fields}
                 changed = True
         return current if changed else None
     return _transition(store, item.id, change), files
 
 
 def _with_notes(store: ChannelStore, item: OutboxItem, text: str) -> str:
-    """The delivery text followed, once and durably, by the item's attachment notes."""
     notes = item.extra.get('attachmentNotes') or []
     if not notes or item.extra.get('attachmentNotesAdded'):
         return text
@@ -1309,92 +695,31 @@ def _attempt(call: Callable[[], dict[str, Any]], item_id: str) -> dict[str, Any]
     try:
         return call()
     except StorageError:
-        raise  # a durable boundary failure must not become a transport result
+        raise
     except Exception as error:
         logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item_id, type(error).__name__)
         return {'ok': False, 'error': {'code': 'unknown', 'message': type(error).__name__}}
 
 
 def _record_result(store: ChannelStore, item_id: str, index: int, result: dict[str, Any], *, claim=None) -> OutboxItem:
-    """Note one part's send result; an echo that already confirmed the part wins."""
-    code = str((result.get('error') or {}).get('code') or '')
+    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_record_part',
+                               lambda _: {'index': index, 'result': result, 'claim': claim, 'now_ms': now_ms()})
     external_id = str(result.get('externalId') or '') or None
     client_id = str(result.get('clientId') or '') or None
-
-    def change(current):
-        if current.state != 'sending' or current.extra.get('partClaim') != claim:
-            return None
-        part = dict(current.extra.get('textPart') or {'state': 'pending'}) if index == _TEXT \
-            else dict(current.extra['attachments'][index])
-        if part.get('state') != 'pending' or part.get('acked'):
-            return None
-        if result.get('ok'):
-            # An attachment needs history unless its capability explicitly settles on a send ACK.
-            from lib.channels.protocol.contract import adapter_descriptor
-            descriptor = adapter_descriptor(ThreadKey.parse(current.thread).channel)
-            ack = any(identity['attachments'].get(part.get('kind'), {}).get('confirmation') == 'ack'
-                      for identity in descriptor['identities'].values())
-            part.update(externalId=external_id, clientId=client_id, error=None)
-            part.update({'state': 'sent'} if index == _TEXT or ack else {'acked': True})
-            part.pop('errorDetail', None)
-            if ack and index != _TEXT:
-                part['confirmation'] = 'provider_ack'
-        elif code in DEFINITE_SEND_FAILURES:
-            part.update(state='failed', error=code, **_error_detail(result))
-        elif code in DEFERRED_SEND_CODES:
-            part.pop('submission', None)
-            part.update(error=code)  # definitely not sent: the next attempt sends it, no lookup first
-            part.pop('errorDetail', None)
-            if claim is not None:
-                current.state, current.error = 'queued', code
-                current.extra.pop('partClaim', None)
-                _, retry = _deferral(result)
-                if retry:
-                    current.extra['notBeforeMs'] = now_ms() + retry
-        else:
-            part.update(attempted=True, clientId=client_id or part.get('clientId'), error=code or 'unknown',
-                        **_error_detail(result))
-        if index == _TEXT:
-            current.extra['textPart'] = part
-            current.client_id = client_id or current.client_id
-            if part['state'] == 'failed' and current.extra.get('trackPartSubmission'):
-                for record in current.extra['attachments']:
-                    if _unsent(record) and not record.get('submission'):
-                        record.update(state='failed', error=_NOT_SENT)
-            if part['state'] == 'sent':
-                current.external_id = external_id
-        else:
-            current.extra['attachments'][index] = part
-        return current
-    item = _transition(store, item_id, change)
     saved = _parts(item)[index + 1]
     if result.get('ok') and saved.get('externalId') == external_id and (
             saved.get('state') == 'sent' or saved.get('acked')):
         marker = item_id if index == _TEXT else part_marker(item_id, index)
-        store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id,
-                            client_id=client_id)
+        store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id, client_id=client_id)
     return item
 
 
 def _abandon(store: ChannelStore, item_id: str) -> OutboxItem:
-    """The text was refused: attachments it should have introduced are not sent."""
-    def change(current):
-        if current.state != 'sending':
-            return None
-        current.extra['attachments'] = [{**record, 'state': 'failed', 'error': _NOT_SENT}
-                                        if _unsent(record) else record
-                                        for record in current.extra['attachments']]
-        return current
-    return _transition(store, item_id, change)
+    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_abandon', lambda _: {})
+    return item
 
 
 def _history(sender: OutboxSender, item: OutboxItem) -> tuple[list[ChannelEvent], int | None]:
-    """The thread history that can confirm an item's parts, and the first message ID it surely covers.
-
-    Accepted parts carry 大象's own message IDs, so their window is read by ID
-    (``history_from``), immune to clock skew, and can prove a part missing.
-    Otherwise the attempt time bounds it, as for a text item.
-    """
     thread = ThreadKey.parse(item.thread)
     accepted = [int(record['externalId']) for record in item.extra['attachments']
                 if record.get('acked') and record.get('state') == 'pending'
@@ -1406,81 +731,23 @@ def _history(sender: OutboxSender, item: OutboxItem) -> tuple[list[ChannelEvent]
 
 def _apply_history(store: ChannelStore, item_id: str, history: list[ChannelEvent],
                    floor: int | None, *, confirming: bool = False) -> OutboxItem:
-    """Mark the parts the thread history shows; fail accepted parts it proves missing.
-
-    ``history`` holds every message of the thread from ID ``floor`` on (when
-    not None), so an accepted part with an ID from ``floor`` on that is absent
-    while a later message is present was not delivered. ``confirming`` marks a
-    pass after the one that sent the parts (their confirmation point, C10). An
-    accepted part that this history neither shows nor proves missing then
-    needs the owner's confirmation.
-    """
     if not history and not confirming:
         return store.outbox_item(item_id)[0]
     thread = ThreadKey.parse(store.outbox_item(item_id)[0].thread)
-    owner = owner_uid(store.account(thread.channel))
-    newest = max((int(event.external_id) for event in history), default=None)
-    found: dict[int, ChannelEvent] = {}
-
-    def match(index: int, part: dict[str, Any]) -> ChannelEvent | None:
-        marker = item_id if index == _TEXT else part_marker(item_id, index)
-        for event in history:
-            if (event.outbox_marker == marker
-                    or (part.get('clientId') and event.client_id == part['clientId'])
-                    or (part.get('externalId') and event.external_id == part['externalId'])):
-                return event
-        return None
-
-    def change(current):
-        if current.state not in ('sending', 'unknown'):
-            return None
-        changed = False
-        text = dict(current.extra.get('textPart') or {'state': 'pending'})
-        if text.get('state') == 'pending':
-            event = match(_TEXT, text)
-            robot_texts = current.extra.get('robotTexts') or []
-            posted = {e.text: e for e in history if e.sender_id != owner}
-            if event is None and robot_texts and all(t in posted for t in robot_texts):
-                event = posted[robot_texts[-1]]  # a robot text is sent when all its parts are there (C6)
-                for posted_text in robot_texts:
-                    store.remember_echo(thread.channel, item_id, external_id=posted[posted_text].external_id,
-                                        client_id=None)
-            if event is not None:
-                text.update(state='sent', externalId=event.external_id,
-                            clientId=text.get('clientId') or event.client_id or None, error=None)
-                current.extra['textPart'] = text
-                current.external_id = current.external_id or event.external_id
-                found[_TEXT] = event
-                changed = True
-        for index, record in enumerate(current.extra['attachments']):
-            if record.get('state') != 'pending':
-                continue
-            event = match(index, record)
-            if event is not None:
-                current.extra['attachments'][index] = {
-                    **record, 'state': 'sent', 'externalId': event.external_id,
-                    'clientId': record.get('clientId') or event.client_id or None, 'error': None}
-                found[index] = event
-                changed = True
-            elif (record.get('acked') and floor is not None and newest is not None
-                  and str(record.get('externalId') or '').isdigit() and floor <= int(record['externalId']) < newest):
-                # Accepted, yet a later message is in the history and this one is not.
-                current.extra['attachments'][index] = {**record, 'state': 'failed', 'error': _NOT_DELIVERED}
-                changed = True
-            elif confirming and record.get('acked') and record.get('error') != _NEEDS_OWNER:
-                current.extra['attachments'][index] = {**record, 'error': _NEEDS_OWNER}
-                changed = True
-        return current if changed else None
-    item = _transition(store, item_id, change)
-    for index, event in found.items():
-        store.remember_echo(thread.channel, item_id if index == _TEXT else part_marker(item_id, index),
-                            external_id=event.external_id, client_id=event.client_id or None)
+    account = store.account(thread.channel)
+    wire_hist = [_ev_wire(e) for e in history]
+    item, res = _rust_transition(store, item_id, 'channels.outbox.apply_history',
+                                 lambda _: {'history': wire_hist, 'account': account, 'floor': floor,
+                                            'confirming': confirming})
+    for ext in res.get('robot_echoes') or ():
+        store.remember_echo(thread.channel, item_id, external_id=ext, client_id=None)
+    for echo in res.get('found_echoes') or ():
+        store.remember_echo(thread.channel, echo['marker'], external_id=echo['external_id'],
+                            client_id=echo['client_id'])
     return item
 
 
 def _begin_part_submission(store: ChannelStore, item_id: str, index: int, claim: str) -> bool:
-    """Durably mark possible provider submission before crossing the wire boundary."""
-    from uuid import uuid4
     nonce = uuid4().hex
 
     def change(current):
@@ -1492,45 +759,29 @@ def _begin_part_submission(store: ChannelStore, item_id: str, index: int, claim:
             return None
         part['submission'] = nonce
         return current
-
     current = _transition(store, item_id, change)
     return _parts(current)[index + 1].get('submission') == nonce
 
 
 def _send_one_part(store, item, sender, thread, index, text, path, marker):
     if item.extra.get('trackPartSubmission'):
-        return sender.send_bound_part(item, text, path, marker=marker,
-                                      submitting=lambda: _begin_part_submission(store, item.id, index, item.extra['partClaim']))
+        return sender.send_bound_part(
+            item, text, path, marker=marker,
+            submitting=lambda: _begin_part_submission(store, item.id, index, item.extra['partClaim']))
     if path is None:
         return sender.send(thread, text, marker=marker, reply_to_external_id=item.extra.get('replyToExternalId'))
     return sender.send_attachment(thread, path, kind=item.extra['attachments'][index]['kind'], marker=marker)
 
 
 def _refuse_unsubmitted_parts(store: ChannelStore, item_id: str) -> OutboxItem:
-    def change(current):
-        if current.state != 'sending':
-            return None
-        current.extra.setdefault('textPart', {'state': 'pending'})
-        for part in _parts(current):
-            if _unsent(part) and not part.get('submission'):
-                part.update(state='failed', error='unsupported_target')
-        return current
-    _transition(store, item_id, change)
+    _rust_transition(store, item_id, 'channels.outbox.transition_refuse_unsubmitted', lambda _: {})
     return _settle(store, item_id)
 
 
 def _send_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    """Send an item's parts in order, each at most once unless its outcome is unknown."""
-    from uuid import uuid4
     claim = uuid4().hex if item.extra.get('trackPartSubmission') else None
-
-    def acquire(current):
-        claimed = _claim(current)
-        if claimed is not None and claim is not None:
-            claimed.extra['partClaim'] = claim
-        return claimed
-
-    item = _transition(store, item.id, acquire)
+    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_claim',
+                               lambda _: {'now_ms': now_ms(), 'claim': claim})
     if item.state != 'sending' or item.extra.get('partClaim') != claim:
         return item
     thread = ThreadKey.parse(item.thread)
@@ -1561,7 +812,7 @@ def _send_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> 
                     item = _abandon(store, item.id)
                     break
                 if part.get('state') != 'sent':
-                    break  # unknown: reconcile before anything else of this item
+                    break
                 continue
             record = item.extra['attachments'][index]
             if not _unsent(record) or index not in files:
@@ -1573,10 +824,9 @@ def _send_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> 
             if deferral is not None:
                 return item if claim is not None else _defer(store, item.id, *deferral)
             if _unsent(item.extra['attachments'][index]):
-                break  # unknown: reconcile before anything else of this item
+                break
         else:
-            if any(record.get('acked') and record.get('state') == 'pending'
-                   for record in item.extra['attachments']):
+            if any(r.get('acked') and r.get('state') == 'pending' for r in item.extra['attachments']):
                 try:
                     item = _apply_history(store, item.id, *_history(sender, item))
                 except Exception as error:
@@ -1586,48 +836,27 @@ def _send_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> 
 
 
 def _confirmation_read_failed(store: ChannelStore, item_id: str) -> OutboxItem:
-    """The confirmation read failed, which proves nothing (P4): accepted parts stay pending as ``history_failed``.
-
-    Parts whose send outcome is unknown keep their own reason, and the item
-    holds only its own thread, as before.
-    """
-    marked: list[bool] = []
-
-    def change(current):
-        marked.clear()
-        if current.state not in ('sending', 'unknown'):
-            return None
-        for index, record in enumerate(current.extra['attachments']):
-            if record.get('state') == 'pending' and record.get('acked') and record.get('error') not in _UNCONFIRMED:
-                current.extra['attachments'][index] = {**record, 'error': _HISTORY_FAILED}
-                marked.append(True)
-        return current if marked else None
-    item = _transition(store, item_id, change)
-    return _settle(store, item_id) if marked else item
+    item, res = _rust_transition(store, item_id, 'channels.outbox.transition_confirmation_read_failed', lambda _: {})
+    return _settle(store, item_id) if res.get('changed') else item
 
 
 def _reconcile_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    """Find an in-flight item's parts in the thread history; send again only what is absent."""
     if ThreadKey.parse(item.thread).channel == 'wechat':
-        # The host ownership lock is held; the queue scan is only a hint.
         item, _ = store.outbox_item(item.id)
-        if item.state not in ('sending', 'unknown'):
+        decision = _rust('channels.outbox.wechat_reconcile_decision', {'record': item.to_record()})
+        for echo in decision.get('echoes') or ():
+            store.remember_echo('wechat', echo['marker'], external_id=echo['external_id'],
+                                client_id=echo['client_id'])
+        action = decision['action']
+        if action == 'noop':
             return item
-        if not item.extra.get('trackPartSubmission'):
-            # Older in-flight records lack a submission boundary: never assume absence.
-            return _settle(store, item.id) if item.state == 'sending' else item
-        for index, part in enumerate(_parts(item), start=_TEXT):
-            if part.get('state') == 'sent':
-                store.remember_echo('wechat', item.id if index == _TEXT else part_marker(item.id, index),
-                                    external_id=part.get('externalId'), client_id=part.get('clientId'))
-        pending = [part for part in _parts(item) if _unsent(part)]
-        if not pending or any(part.get('submission') or part.get('attempted') for part in pending):
-            return _settle(store, item.id) if item.state == 'sending' else item
+        if action == 'settle':
+            return _settle(store, item.id)
 
         def resume(current):
-            if (current.state not in ('sending', 'unknown') or
-                    current.extra.get('partClaim') != item.extra.get('partClaim') or any(
-                    p.get('submission') or p.get('attempted') for p in _parts(current) if _unsent(p))):
+            if (current.state not in ('sending', 'unknown')
+                    or current.extra.get('partClaim') != item.extra.get('partClaim')
+                    or any(p.get('submission') or p.get('attempted') for p in _parts(current) if _unsent(p))):
                 return None
             current.state, current.error = 'queued', None
             current.extra.pop('partClaim', None)
@@ -1652,14 +881,13 @@ def _reconcile_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender
 
 
 def _execute_pass(owner: int, sender: OutboxSender, *, channel: str,
-            store: ChannelStore | None = None) -> int:
-    """One executor pass over ``channel``'s items; returns how many reached ``sent``."""
+                  store: ChannelStore | None = None) -> int:
     store = store or ChannelStore(owner)
     by_thread: dict[str, list[OutboxItem]] = {}
     for item in store.active_outbox(channel=channel):
         by_thread.setdefault(item.thread, []).append(item)
     sent = 0
-    for thread, items in by_thread.items():
+    for items in by_thread.values():
         items.sort(key=lambda value: (value.queue_seq, value.id))
         for item in items:
             if item.state in ('draft', 'failed'):
@@ -1670,27 +898,23 @@ def _execute_pass(owner: int, sender: OutboxSender, *, channel: str,
                     sent += 1
                     continue
             if item.state == 'queued':
-                if _held(item):
-                    break  # deferred: the thread waits for the time its platform named
+                if int(item.extra.get('notBeforeMs') or 0) > now_ms():
+                    break
                 item = _send(store, item, sender)
             if item.state == 'sent':
                 sent += 1
                 continue
-            if item.state == 'queued':
-                break  # deferred just now: nothing later in the thread overtakes it
-            if item.state in ('sending', 'unknown') and _blocks(item):
-                break  # this thread waits for reconciliation; other threads continue
+            if item.state == 'queued' or (item.state in ('sending', 'unknown') and _blocks(item)):
+                break
     return sent
 
 
 def execute(owner: int, sender: OutboxSender, *, channel: str,
             store: ChannelStore | None = None) -> int:
-    """Only a released host claim is recoverable, even across executor processes."""
     if channel != 'wechat':
         return _execute_pass(owner, sender, channel=channel, store=store)
     from lib.project_mod.file_lock import lock
     from lib.runtime.runtime_paths import data_root
-
     store = store or ChannelStore(owner)
     directory = os.path.join(data_root(), 'channel-executors')
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -1700,7 +924,7 @@ def execute(owner: int, sender: OutboxSender, *, channel: str,
         try:
             lock(fd, shared=False, blocking=False)
         except BlockingIOError:
-            return 0  # a live executor owns this account, not an expired lease
+            return 0
         return _execute_pass(owner, sender, channel=channel, store=store)
     finally:
         os.close(fd)

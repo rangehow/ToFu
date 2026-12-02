@@ -1,32 +1,4 @@
-"""企业微信 智能机器人 long-connection transport (docs/CHANNELS.md C12).
-
-Responsibility: one WebSocket to ``x-wecom.wsUrl`` per bot, following
-智能机器人长连接 (https://developer.work.weixin.qq.com/document/path/101463):
-authenticate with ``aibot_subscribe`` {bot_id, secret}; ping every
-``heartbeatIntervalS`` (the documented recommendation); turn each
-``aibot_msg_callback`` into an ``Inbound`` (private chats and group
-@-mentions; images, files and videos arrive only in private chats and are
-described, not downloaded; voice arrives transcribed; a quote's ``quote``
-content becomes the quoted copy, since 企业微信 names no quoted message); and send with
-``aibot_send_msg`` (markdown to a user ``chat_type`` 1 or a group 2, one
-message per send: the outbox chunks a longer text at ``markdownBytes``, the
-bot's ``maxTextBytes``), answered on the same connection by ``req_id``. The
-platform pushes no message time, so the session mints event IDs at first
-sight (``ChannelStore.provider_message_id``).
-
-A refused subscription is ``needs_login``; ``disconnected_event`` (a newer
-connection of the same bot took over: one connection per bot) is ``kicked``,
-so two hosts never take the bot from each other in turns. A send waits for its
-answer or for the connection to end (then its outcome is unknown and the
-outbox sends it again): no timeout of its own. ``close`` closes the
-connection; a close that races the connect is honored before
-``aibot_subscribe``, so a stopped session never takes the bot from its
-replacement.
-
-Entry points: ``WeComTransport``, ``open_transport``. Dependencies:
-``lib.http_transport.websocket`` (shared route plan and connect failover),
-the vault.
-"""
+"""企业微信 智能机器人 long-connection transport (C12, Rust normalization & frame classification)."""
 from __future__ import annotations
 
 import json
@@ -35,6 +7,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.bots.platform import Inbound, SessionEnded, failure
 from lib.channels.model import WECOM, QuotedMessage
 from lib.log import get_logger
@@ -44,46 +17,15 @@ logger = get_logger(__name__)
 CHANNEL = 'wecom'
 
 
-def _text(body: Mapping[str, Any]) -> str:
-    kind = body.get('msgtype')
-    if kind == 'text':
-        return str((body.get('text') or {}).get('content') or '').strip()
-    if kind == 'voice':
-        return str((body.get('voice') or {}).get('content') or '').strip() or '[voice]'
-    if kind == 'mixed':
-        pieces = []
-        for item in (body.get('mixed') or {}).get('msg_item') or []:
-            if item.get('msgtype') == 'text':
-                pieces.append(str((item.get('text') or {}).get('content') or '').strip())
-            else:
-                pieces.append(f'[{item.get("msgtype") or "item"}]')
-        return ' '.join(piece for piece in pieces if piece)
-    return f'[{kind or "message"}]'
-
-
-def _quoted(body: Mapping[str, Any]) -> QuotedMessage | None:
-    """A quote's content (接收消息 引用, document 100719; the same body over the long connection):
-    the quoted message's text only. 企业微信 names neither the quoted message nor its sender."""
-    quote = body.get('quote')
-    if not isinstance(quote, Mapping) or not quote.get('msgtype'):
-        return None
-    return QuotedMessage(text=_text(quote))
-
-
 def normalize(body: Mapping[str, Any]) -> Inbound | None:
-    """A user's message to the bot, or None for callbacks that are not one."""
-    if body.get('compat_info'):
-        return None  # 智能助理 or 频道 calls, not a person writing to the bot
-    sender = str((body.get('from') or {}).get('userid') or '')
-    message_id = str(body.get('msgid') or '')
-    if not sender or not message_id:
+    res = _rust('channels.wecom.normalize', {'body': dict(body)})['inbound']
+    if res is None:
         return None
-    group = body.get('chattype') == 'group'
-    peer = str(body.get('chatid') or '') if group else sender
-    if not peer:
-        return None
-    return Inbound(kind='gid' if group else 'uid', peer=peer, sender=sender, sender_name=sender,
-                   message_id=message_id, text=_text(body), title=peer, quoted=_quoted(body))
+    q = res.get('quoted')
+    quoted = None if q is None else QuotedMessage(text=q['text'])
+    return Inbound(
+        kind=res['kind'], peer=res['peer'], sender=res['sender'], sender_name=res['sender_name'],
+        message_id=res['message_id'], text=res['text'], title=res['title'], quoted=quoted)
 
 
 class _Answer:
@@ -102,7 +44,7 @@ class WeComTransport:
         if connect is None:
             from lib.http_transport.websocket import connect_routed as connect
         self._connect = connect
-        self._ws = None  # set once the subscription is accepted: sends go only to an authenticated socket
+        self._ws = None
         self._conn = None
         self._lock = threading.Lock()
         self._closing = threading.Event()
@@ -128,7 +70,7 @@ class WeComTransport:
             beat = threading.Event()
             with self._lock:
                 if self._closing.is_set():
-                    return  # closed while connecting: leaving the block closes it unsubscribed
+                    return
                 self._conn = ws
             try:
                 ws.send(json.dumps({'cmd': 'aibot_subscribe', 'headers': {'req_id': subscribe_id},
@@ -201,14 +143,7 @@ class WeComTransport:
             self._settle(request_id, None)
             return failure('unknown', type(error).__name__)
         answer.done.wait()
-        frame = answer.frame
-        if frame is None:
-            return failure('unknown', 'The connection ended before 企业微信 answered')
-        code = frame.get('errcode')
-        if code != 0:
-            return failure('rate_limited' if code in WECOM['rateLimitedErrcodes'] else 'invalid_input',
-                           f'{code} {frame.get("errmsg") or ""}'.strip())
-        return {'ok': True, 'externalId': ''}
+        return _rust('channels.wecom.classify_send_frame', {'frame': answer.frame})['result']
 
     def close(self) -> None:
         self._closing.set()

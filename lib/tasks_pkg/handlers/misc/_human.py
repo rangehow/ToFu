@@ -15,6 +15,7 @@ from lib.tasks_pkg.executor import (
     tool_registry,
 )
 from lib.tasks_pkg.manager import append_event
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -29,9 +30,13 @@ _SUPERSEDED_CONTENT = (
 
 
 def _requests_nonblocking(fn_args):
-    """Only an explicit false opts out of waiting; anything else keeps the default."""
-    value = fn_args.get('blocking')
-    return value is False or (isinstance(value, str) and value.strip().lower() == 'false')
+    return bool(_rust_bridge.call('handlers.requests_nonblocking',
+                                  {'fn_args': fn_args}, sanitize=True))
+
+
+def _clip_human(s: str, limit: int = 2000) -> str:
+    return str(_rust_bridge.call('handlers.clip_human_text',
+                                 {'text': s or '', 'limit': limit}, sanitize=True)) if s else s
 
 
 def _question_has_reader(task):
@@ -259,35 +264,13 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
 
     question = fn_args.get('question', '')
     response_type = fn_args.get('response_type', 'free_text')
-    options = fn_args.get('options', [])
-    # Defensive: models sometimes return options as a JSON string, a dict,
-    #   or omit it entirely. Normalize to a list of dicts so the frontend's
-    #   options.map(…) call can never crash on a string/object.
-    if isinstance(options, str):
-        try:
-            import json as _json
-            options = _json.loads(options)
-        except (ValueError, TypeError) as _e:
-            logger.warning('[Executor] ask_human: options arrived as a '
-                           'non-JSON string, coercing to []: %s', _e)
-            options = []
-    if not isinstance(options, list):
-        logger.warning('[Executor] ask_human: options not a list '
-                       '(type=%s), coercing to []',
-                       type(options).__name__)
-        options = []
-    # Normalise each option to a dict so the frontend receives a
-    # uniform shape even if the model emitted bare strings.
-    _norm_opts = []
-    for _o in options:
-        if isinstance(_o, dict):
-            _norm_opts.append(_o)
-        elif isinstance(_o, str):
-            _norm_opts.append({'label': _o})
-        else:
-            logger.debug('[Executor] ask_human: dropping non-dict/str '
-                         'option of type=%s', type(_o).__name__)
-    options = _norm_opts
+    options = list(
+        _rust_bridge.call(
+            'handlers.normalize_ask_human_options',
+            {'options': fn_args.get('options', [])},
+            sanitize=True,
+        )
+    )
 
     if not question:
         logger.warning('[Executor] ask_human called with empty question, task=%s',
@@ -326,14 +309,6 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
 
     if not _question_has_reader(task):
         publish_request()
-        # No interactive session can answer this. Only the three routes/chat.py
-        # entry points stamp task['_attended']=True; every headless/autonomous
-        # surface (/api/v1/agent/run, scheduler, compat OpenAI/Anthropic,
-        # swarm sub-agents) omits it.
-        # Blocking here would wedge the task on the 120s abort-poll with nobody
-        # to resolve it (mirrors the attendance-aware write-approval gate in
-        # tool_dispatch.py). Return a clear sentinel so the model proceeds on
-        # its best assumption instead.
         logger.warning('[Executor] ask_human in an unattended execution mode '
                        '(no interactive session) — returning sentinel instead '
                        'of blocking: guidance_id=%s, task=%s',
@@ -382,13 +357,6 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                        'offering the answer_guidance late-answer resume',
                        guidance_id, task_log_tag(task.get('id', '?')),
                        task.get('aborted', False))
-        # Do NOT finalize this round with a placeholder result. Finalizing
-        # closes the replayable gap: the settlement then stops offering
-        # answer_guidance and the interactive question card collapses into
-        # a dead static receipt the moment the user presses Stop. The
-        # dangling-round sweep never touches awaiting_human rounds, and
-        # the settlement's missing_tool_result handling offers the
-        # late-answer resume for exactly this shape.
         return tc_id, '[Task was aborted while waiting for human guidance]', False
     if superseded:
         tool_content = _finalize_superseded(
@@ -400,23 +368,10 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                 'guidance_id=%s, response_len=%d, task=%s',
                 guidance_id, len(user_response), task_log_tag(task.get('id', '?')))
 
-    # No title/snippet truncation: the user specifically flagged that
-    #   "incomplete displays are not allowed" — the original 80-char title
-    #   and 120-char snippet caps were producing cut-off question text
-    #   ending mid-word (e.g. "…exercise t"). Pass the full strings; the
-    #   frontend renderer already word-wraps. We only need a soft upper
-    #   bound so a pathological 100 KB prompt doesn't bloat every SSE
-    #   event — cap at 2000 chars with an ellipsis for safety, which is
-    #   well above any legitimate ask_human question.
-    _FULL_LIMIT = 2000
-    def _clip(s):
-        if not s:
-            return s
-        return s if len(s) <= _FULL_LIMIT else s[:_FULL_LIMIT - 1] + '…'
     meta = _build_simple_meta(
         fn_name, tool_content, source='HumanGuidance',
-        title=_clip(question),
-        snippet=_clip(user_response or 'No response'),
+        title=_clip_human(question),
+        snippet=_clip_human(user_response or 'No response'),
         badge='answered' if user_response else 'aborted',
         extra={
             'guidanceId': guidance_id,
@@ -431,41 +386,13 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
 
 def _normalize_batch_questions(questions):
     """Validate and normalize the questions[] array for batch mode."""
-    normalized = []
-    for i, q in enumerate(questions):
-        if not isinstance(q, dict):
-            logger.warning('[Executor] ask_human batch: dropping non-dict '
-                           'question at index %d', i)
-            continue
-        question_text = str(q.get('question') or '').strip()
-        if not question_text:
-            logger.warning('[Executor] ask_human batch: dropping empty '
-                           'question at index %d', i)
-            continue
-        rt = q.get('response_type', 'free_text')
-        if rt not in ('free_text', 'choice'):
-            rt = 'free_text'
-        opts = q.get('options') or []
-        if isinstance(opts, str):
-            try:
-                import json as _json
-                opts = _json.loads(opts)
-            except (ValueError, TypeError):
-                opts = []
-        if not isinstance(opts, list):
-            opts = []
-        norm_opts = []
-        for o in opts:
-            if isinstance(o, dict):
-                norm_opts.append(o)
-            elif isinstance(o, str):
-                norm_opts.append({'label': o})
-        normalized.append({
-            'question': question_text,
-            'response_type': rt,
-            'options': norm_opts,
-        })
-    return normalized
+    return list(
+        _rust_bridge.call(
+            'handlers.normalize_batch_questions',
+            {'questions': list(questions or ())},
+            sanitize=True,
+        )
+    )
 
 
 def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
@@ -492,10 +419,8 @@ def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
                 'task=%s', len(questions), guidance_id,
                 task_log_tag(task.get('id', '?')))
 
-    # Use a synthetic top-level question that summarizes the batch.
-    summary = 'Multiple questions (batch form):'
-    for i, q in enumerate(questions):
-        summary += f'\n{i + 1}. {q["question"][:200]}'
+    summary = str(_rust_bridge.call(
+        'handlers.build_ask_human_batch_summary', {'questions': questions}, sanitize=True))
 
     round_entry['status'] = 'awaiting_human'
     round_entry['guidanceId'] = guidance_id
@@ -572,51 +497,22 @@ def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
             task, fn_name, rn, round_entry, summary[:200], guidance_meta)
         return tc_id, tool_content, False
 
-    # Parse the batch response JSON.
-    import json as _json
-    answers = None
-    try:
-        parsed = _json.loads(user_response)
-        if isinstance(parsed, list):
-            answers = parsed
-    except (ValueError, TypeError):
-        pass
-
-    if answers is None:
-        # User submitted a single text response for the whole batch.
-        answers = [{'index': i, 'answer': user_response}
-                   for i in range(len(questions))]
-
-    # Build the tool result from the answers.
-    result_parts = []
-    for i, q in enumerate(questions):
-        answer_entry = next(
-            (a for a in answers
-             if isinstance(a, dict) and a.get('index') == i),
-            None,
-        )
-        answer_text = (answer_entry.get('answer', '')
-                       if answer_entry else '(no answer)')
-        result_parts.append(f'Q{i + 1}: {q["question"][:200]}')
-        result_parts.append(f'A{i + 1}: {answer_text}')
-        result_parts.append('')
-
+    formatted_batch = _rust_bridge.call(
+        'handlers.format_batch_answers',
+        {'questions': questions, 'user_response': str(user_response or '')},
+        sanitize=True,
+    )
+    answers = formatted_batch['answers']
     _record_owner_answer(task, guidance_id)
-    tool_content = 'Human responses (batch):\n' + '\n'.join(result_parts)
+    tool_content = formatted_batch['toolContent']
     logger.info('[Executor] ask_human batch received %d answers: '
                 'guidance_id=%s, task=%s',
                 len(answers), guidance_id, task_log_tag(task.get('id', '?')))
 
-    _FULL_LIMIT = 2000
-    def _clip(s):
-        if not s:
-            return s
-        return s if len(s) <= _FULL_LIMIT else s[:_FULL_LIMIT - 1] + '…'
-
     meta = _build_simple_meta(
         fn_name, tool_content, source='HumanGuidance',
-        title=_clip(summary),
-        snippet=_clip(user_response or 'No response'),
+        title=_clip_human(summary),
+        snippet=_clip_human(user_response or 'No response'),
         badge='answered' if user_response else 'aborted',
         extra={
             'guidanceId': guidance_id,
@@ -674,37 +570,16 @@ def _handle_todo_write(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
             # never be rolled back by an unavailable project projection.
             logger.debug('[ProjectBrain] todo signal skipped: %s', exc)
     state = public_todo_state(outcome['state'])
-    total = len(todos)
-    done = sum(1 for t in todos if t.get('status') == 'completed')
-    in_prog = sum(1 for t in todos if t.get('status') == 'in_progress')
+    tm = _rust_bridge.call(
+        'handlers.build_todo_write_meta',
+        {'todos': todos, 'state': state, 'outcome': outcome, 'tool_content': tool_content},
+        sanitize=True)
     logger.info('[Executor] todo_write: %d items, %d done, %d in_progress, '
-                'updates=%d noop=%s rejected=%s (task=%s)', total, done, in_prog,
+                'updates=%d noop=%s rejected=%s (task=%s)', tm['total'], tm['done'], tm['in_prog'],
                 state.get('update_count', 0), outcome.get('no_op'),
                 outcome.get('rejected'), task_log_tag(task.get('id', '?')))
-
-    badge = ('rejected' if outcome.get('rejected') else
-             ('unchanged' if outcome.get('no_op') else
-              (f'{done}/{total}' if total else 'cleared')))
     meta = _build_simple_meta(
         fn_name, tool_content, source='Checklist',
-        title=f'Checklist · {done}/{total} done' if total else 'Checklist cleared',
-        snippet=tool_content[:200],
-        badge=badge,
-        # Structured payload so the frontend renders a live progress panel
-        # off engine data, not by re-parsing the result prose.
-        extra={
-            'todos': todos,
-            'todoState': state,
-            'todoNoop': bool(outcome.get('no_op')),
-            'todoRejected': bool(outcome.get('rejected')),
-            'todoRejectReason': outcome.get('reason') or '',
-            'todoUpdateCount': state.get('update_count', 0),
-            'todoExplanation': state.get('explanation') or '',
-        },
-    )
-    board = (outcome.get('publication') or {}).get('coordinatorProgress')
-    if board:
-        # The task board revision this checklist became, for the live board view.
-        meta['coordinatorProgress'] = board
+        title=tm['title'], snippet=tm['snippet'], badge=tm['badge'], extra=tm['extra'])
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tc_id, tool_content, False

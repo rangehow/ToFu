@@ -24,26 +24,16 @@ from lib.tasks_pkg.manager._persist import (
     build_result_meta,
     persist_task_result,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
 
-# The in-memory stuck-task reaper and queue-lease reaper are cheap liveness
-# checks and intentionally run on every 60 s cleanup tick.  Result-level
-# reconciliation is different: it scans the durable task-results projection.
-# Running that storage scan every minute used to deserialize and ship the full
-# task-result blobs (133 MiB on the 2026-08-23 authority) and continued to
-# reread them every minute even after the compact projection fixed the 64 MiB
-# protocol-frame failure.  Give this heavier consistency audit its own cadence.
 _ORPHAN_RESULT_REPORT_INTERVAL_SECS = 15 * 60.0
 _ORPHAN_RESULT_REPORT_RETRY_SECS = 60.0
 _orphan_result_report_gate_lock = threading.Lock()
 _next_orphan_result_report_monotonic = 0.0
 
-# Terminal persistence drops the task's full input context immediately, but
-# CPython/glibc may keep those now-free arenas mapped indefinitely once shared
-# cgroup pressure subsides.  The existing 60-second maintenance owner consumes
-# this event, coalescing any number of task completions into one heap trim.
 _released_task_heap_trim_requested = threading.Event()
 _released_task_heap_trim_lock = threading.Lock()
 _TERMINAL_PERSISTENCE_RETRY_LIMIT = 32
@@ -115,28 +105,24 @@ def _finish_orphan_result_report(now_monotonic: float | None = None) -> None:
         )
 
 
-def cleanup_old_tasks():
-    """Drop finished tasks past TTL and prune the conv-latest-task index.
+def _evictable_task_ids(*, now: float, ttl: float, ignore_ttl: bool) -> set[str]:
+    rows = [
+        {'id': t.get('id'), 'status': t.get('status'),
+         '_finalize_started_at': t.get('_finalize_started_at'),
+         '_terminalPersistencePending': t.get('_terminalPersistencePending'),
+         'finished_at': t.get('finished_at'), 'created_at': t.get('created_at', 0)}
+        for t in chat_task_runtime.snapshot()
+    ]
+    return set(_rust_bridge.call(
+        'manager.select_evictable_task_ids',
+        {'tasks': rows, 'now': now, 'ttl': ttl, 'ignore_ttl': ignore_ttl},
+        sanitize=True))
 
-    Notes:
-      - Retention is based on ``finished_at``. A long-running task must never be
-        evicted merely because its creation timestamp is old.
-      - We snapshot the task ids ABOUT to be cleaned BEFORE calling
-        cleanup_stale() so we can prune the conv-latest-task index too.
-    """
+
+def cleanup_old_tasks():
     retry_pending_terminal_persistence()
-    now = time.time()
-    finished_ids: set = set()
-    for task in chat_task_runtime.snapshot():
-        if (task['status'] in TASK_REPLAY_TERMINAL_STATUSES
-                and not task.get('_finalize_started_at')
-                and not task.get('_terminalPersistencePending')):
-            finished_at = task.get('finished_at')
-            # Fall back to created_at for records completed by an external
-            # terminal policy that predates ``finished_at``.
-            ref_t = finished_at if finished_at else task.get('created_at', 0)
-            if now - ref_t > chat_task_runtime.ttl:
-                finished_ids.add(str(task.get('id') or ''))
+    finished_ids = _evictable_task_ids(
+        now=time.time(), ttl=float(chat_task_runtime.ttl), ignore_ttl=False)
     n = chat_task_runtime.cleanup_stale()
     # Clean up _conv_latest_task entries whose tasks were just removed
     # (mirror-inclusive: a local-only prune strands the store mirror corpse)
@@ -149,19 +135,11 @@ def cleanup_old_tasks():
             _clear_latest_task(cid, expect_task_id=tid)
     if n:
         logger.debug('[Manager] cleanup_old_tasks removed %d tasks', n)
-    # Stuck-task backstop (rides the same tick). cleanup_stale only evicts
-    #   FINISHED tasks, so a purely-wedged running task (never superseded) would
-    #   otherwise live forever with no terminal state. See reap_stuck_running_tasks.
-    # A fenced authority fails these steps identically on every tick; the
-    # storage runtime reports that verdict, so an outage logs one line here.
     try:
         reap_stuck_running_tasks()
     except Exception as e:
         logger.warning('[Manager] reap_stuck_running_tasks failed: %s', e,
                        exc_info=not is_transient_storage_error(e))
-    # Cross-surface execution deadline audit. It only raises the canonical
-    # cancellation flag; the owning provider/task path remains responsible for
-    # unwinding and exactly-once resource settlement.
     try:
         from lib.agent_core.execution_session import (
             reconcile_overdue_execution_sessions,
@@ -172,9 +150,6 @@ def cleanup_old_tasks():
             '[Manager] execution deadline reconciliation failed: %s', e,
             exc_info=not is_transient_storage_error(e),
         )
-    # Queue-lease reaper (rides the same tick, ): reclaim leases
-    #   orphaned by a crash/exception mid-dispatch and re-dispatch them, so a
-    #   queued human message is retried automatically instead of silently lost.
     try:
         from lib.tasks_pkg.background_commands import (
             recover_background_commands_on_startup,
@@ -196,19 +171,12 @@ def cleanup_old_tasks():
     except Exception as e:
         logger.warning('[Manager] reap_expired_queue_leases failed: %s', e,
                        exc_info=not is_transient_storage_error(e))
-    # Retained Coordinator/dependent wakes (rides the same tick): a pass that did
-    #   not complete stays durable until one does; commits of its project retry it
-    #   sooner, this tick covers a project that has gone quiet.
     try:
         from lib.project_dispatch.pending_wakes import process_all
         process_all()
     except Exception as e:
         logger.warning('[Manager] pending project dispatch wakes failed: %s', e,
                        exc_info=not is_transient_storage_error(e))
-    # Result-level reconciliation (DB, not registry). The reaper above can
-    #   only see tasks still IN MEMORY; a carrier that finished and left the
-    #   registry without a terminal write is invisible to it. See
-    #   find_orphan_running_results.
     if _claim_orphan_result_report():
         try:
             report_orphan_running_results()
@@ -303,13 +271,7 @@ def shed_memory_under_pressure() -> dict:
     # Snapshot terminal ids for the conv-latest-task prune (mirror cleanup_old_tasks).
     finished_ids: set = set()
     try:
-        finished_ids = {
-            str(task.get('id') or '')
-            for task in chat_task_runtime.snapshot()
-            if task.get('status') in TASK_REPLAY_TERMINAL_STATUSES
-            and not task.get('_finalize_started_at')
-            and not task.get('_terminalPersistencePending')
-        }
+        finished_ids = _evictable_task_ids(now=0.0, ttl=0.0, ignore_ttl=True)
         evicted = chat_task_runtime.cleanup_stale(max_age=0)
         if finished_ids:
             with _conv_latest_task_lock:
@@ -331,12 +293,6 @@ def shed_memory_under_pressure() -> dict:
     return {'evicted': evicted, 'gc_collected': collected, 'trimmed': trimmed}
 
 
-# A long blocking wait (poll, the run_command background handoff) must end
-# this far ahead of the shared silence threshold
-# (lib.tasks_pkg.liveness.stall_threshold_seconds): both clocks are fresh
-# when a tool starts, so a wait shorter than threshold minus margin can never
-# be reaped for waiting. The floor is the historical 60-second bound, so an
-# operator who lowers the threshold never gets a shorter wait than before.
 _REAPER_WAIT_MARGIN_S = 300.0
 _REAPER_WAIT_FLOOR_S = 60.0
 
@@ -344,11 +300,13 @@ _REAPER_WAIT_FLOOR_S = 60.0
 def reaper_safe_wait_s(cap_s: float) -> float:
     """Clamp a tool's declared silent-wait cap below the stuck-task reaper."""
     from lib.tasks_pkg.liveness import stall_threshold_seconds
-    max_silent = stall_threshold_seconds()
-    if max_silent <= 0:
-        return float(cap_s)
-    return min(float(cap_s), max(_REAPER_WAIT_FLOOR_S,
-                                 max_silent - _REAPER_WAIT_MARGIN_S))
+    return float(
+        _rust_bridge.call(
+            'manager.reaper_safe_wait_s',
+            {'cap_s': float(cap_s), 'max_silent': float(stall_threshold_seconds())},
+            sanitize=True,
+        )
+    )
 
 
 def reap_stuck_running_tasks() -> int:
@@ -417,9 +375,6 @@ def reap_stuck_running_tasks() -> int:
         verdict = judge(task, now, max_silent)
         if verdict.state == 'explained':
             if verdict.reason == 'provider':
-                # Evidence that the sweep saw a provider-named hold rather
-                # than a wedge. Log once per wait episode (the marker's own
-                # start is newer than the last explained stamp).
                 from lib.tasks_pkg.provider_wait import (
                     PROVIDER_WAIT_KEY, format_reset_clock,
                 )
@@ -551,10 +506,6 @@ def reap_stuck_running_tasks() -> int:
     return len(stuck) + stalled_children
 
 
-# Age (seconds) past which a ``task_results`` row still marked
-# ``status='running'`` counts as ORPHANED. Env-tunable; 0 disables the scan.
-# Default 1 h — a live turn re-writes its row every ~5 s (checkpoint), so an
-# hour of silence on the row means no writer is left.
 def _orphan_result_max_age_secs() -> int:
     import os
     try:
@@ -612,21 +563,19 @@ def find_orphan_running_results(limit: int = 200) -> list[dict]:
         logger.warning(
             '[Manager] orphan-result summary scan hit its 10000-row '
             'work cap; reporting the bounded oldest subset')
-    live_ids = chat_task_runtime.task_ids()
-    out = []
-    for record in result.get('records') or []:
-        task_id = record.get('key') or record.get('task_id')
-        if not task_id or task_id in live_ids:
-            continue
-        completed = int(record.get('completed_at') or 0)
-        out.append({
-            'task_id': task_id,
-            'conv_id': record.get('conv_id') or '',
-            'age_secs': int((now_ms - completed) / 1000),
-        })
-    return sorted(
-        out, key=lambda item: item['age_secs'], reverse=True
-    )[:limit]
+    live_ids = list(chat_task_runtime.task_ids())
+    return list(
+        _rust_bridge.call(
+            'manager.filter_orphan_running_results',
+            {
+                'records': list(result.get('records') or []),
+                'live_ids': live_ids,
+                'now_ms': now_ms,
+                'limit': max(0, int(limit)),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def report_orphan_running_results() -> int:
@@ -672,7 +621,6 @@ def _write_stuck_terminal_floor(task) -> None:
     except Exception as e:
         logger.warning('[Task %s] Failed to write stuck terminal floor: %s',
                        task_log_tag(task.get('id', '?')), e, exc_info=True)
-
 
 
 def _finalize_reaped_stuck_task(task) -> None:

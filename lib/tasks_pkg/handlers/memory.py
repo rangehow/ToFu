@@ -1,31 +1,22 @@
 # HOT_PATH
-"""Memory tool handlers: lesson CRUD and the read-only owner-memory lookup.
-
-Every write a model makes through these tools is an agent report: the handler,
-not a model argument, stamps that source class with the conversation and Turn
-(``provenance``). ``search_memories`` also answers ``mode='owner'`` and
-``memory_id`` through ``lib.memory.owner_memory`` for every role that holds it.
-"""
+"""Memory tool handlers: lesson CRUD and the read-only owner-memory lookup."""
 
 from __future__ import annotations
 
 from lib.log import get_logger
 from lib.memory.tools import MEMORY_TOOL_NAMES, UPDATE_MEMORY_TOOL
 from lib.tasks_pkg.executor import _build_simple_meta, _finalize_tool_round, tool_registry
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
-# The fields a model may change are exactly its tool schema's; ``sensitive``,
-# ``enabled`` and provenance stay with the owner's API and the write path.
 _MODEL_UPDATE_FIELDS = frozenset(
     UPDATE_MEMORY_TOOL['function']['parameters']['properties']) - {'memory_id'}
+_CLAIM_FIELDS = ('name', 'description', 'trigger', 'body')
+_LIFECYCLE_FIELDS = ('status', 'status_reason', 'superseded_by')
 
 
 def _lead_role(task):
-    """``global_router``/``project_coordinator`` for a project lead, else ``''``.
-
-    A failed role lookup raises: a write must not proceed on an unknown role.
-    """
     from lib.tasks_pkg.coordinator_policy import coordinator_scope
     scope = coordinator_scope(task or {})
     if not scope:
@@ -35,18 +26,14 @@ def _lead_role(task):
 
 
 def _agent_provenance(task):
-    """The write path's provenance for a model's memory tool call.
-
-    Every model write is an agent report bound to its Turn, whoever wrote it;
-    a project lead's write also names its role (``recorded_by``). Nothing a
-    model passes can make it owner speech.
-    """
     from datetime import datetime, timezone
     task = task or {}
-    provenance = {'source_class': 'agent_report',
-                  'conversation_id': str(task.get('convId') or ''),
-                  'turn_id': str(task.get('_turnId') or ''),
-                  'at': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')}
+    provenance = {
+        'source_class': 'agent_report',
+        'conversation_id': str(task.get('convId') or ''),
+        'turn_id': str(task.get('_turnId') or ''),
+        'at': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
+    }
     role = _lead_role(task)
     if role:
         provenance['recorded_by'] = role
@@ -54,16 +41,12 @@ def _agent_provenance(task):
 
 
 def _refuse_third_party_write(task):
-    """Text from other people never becomes a durable lesson (structural taint gate)."""
     from lib.tasks_pkg.execution_profile import is_third_party_text
     if is_third_party_text(task):
         raise ValueError('Memory writes are unavailable while handling third-party text')
 
 
-# ── Memory operation handlers (registry pattern) ────────────────────
-
 def _nearest_lessons(fn_args, project_path, extra_paths):
-    """The ordinary lesson search for the new lesson's own title and description."""
     from lib.memory.contracts import MEMORY_SEARCH_TOP_K_DEFAULT
     from lib.memory.relevance._search import search_memories_scored
     query = f"{fn_args.get('name', '')}\n{fn_args.get('description', '')}"
@@ -72,14 +55,7 @@ def _nearest_lessons(fn_args, project_path, extra_paths):
 
 
 def _memory_create(fn_args, project_path, extra_paths=None, *, task=None):
-    """Write a lesson as new or as a repeat, after the writer saw the nearest ones.
-
-    Without ``repeat_of`` and with matching lessons, nothing is written: the
-    result shows them and asks for the decision. ``repeat_of='new'`` (or no
-    match) writes a new lesson to the PRIMARY project_path; a lesson id writes
-    the text as that lesson's new version and counts the repeat in its store.
-    """
-    from lib.memory.contracts import MEMORY_RECORD_AS_NEW
+    from lib.memory.contracts import MEMORY_RECORD_AS_NEW, MEMORY_SEARCH_TOP_K_DEFAULT
     from lib.memory.storage import create_memory, supersede_memory
     _refuse_third_party_write(task)
     repeat_of = fn_args.get('repeat_of')
@@ -87,16 +63,13 @@ def _memory_create(fn_args, project_path, extra_paths=None, *, task=None):
         nearest = _nearest_lessons(fn_args, project_path, extra_paths)
         if nearest:
             from lib.memory.relevance._search import format_memory_matches
-            from lib.memory.contracts import MEMORY_SEARCH_TOP_K_DEFAULT
-            content = (
-                'Nothing saved yet: existing lessons match this one. Decide, then call '
-                'create_memory again with the same fields plus repeat_of: '
-                f'"{MEMORY_RECORD_AS_NEW}" if none describes this problem, or the id of the '
-                'lesson whose mistake happened again (your complete text becomes its new '
-                'version and its repeat count rises). To only fix a lesson without a '
-                'repeat, use update_memory.\n\n'
-                + format_memory_matches(nearest, MEMORY_SEARCH_TOP_K_DEFAULT))
-            return content, '🔎 check repeats', f"🔎 Memory: {fn_args.get('name', '?')}"
+            out = _rust_bridge.call(
+                'handlers.memory_format_create_outcome',
+                {'kind': 'check_repeats', 'fn_args': fn_args, 'mem': {}, 'repeat_of': '',
+                 'matches_text': format_memory_matches(nearest, MEMORY_SEARCH_TOP_K_DEFAULT),
+                 'record_as_new': MEMORY_RECORD_AS_NEW},
+                sanitize=True)
+            return out['content'], out['badge'], out['title']
     provenance = _agent_provenance(task)
     if repeat_of and repeat_of != MEMORY_RECORD_AS_NEW:
         updates = {key: fn_args[key] for key in ('name', 'description', 'trigger', 'body', 'tags')
@@ -108,36 +81,32 @@ def _memory_create(fn_args, project_path, extra_paths=None, *, task=None):
             raise ValueError(f'No lesson has id {repeat_of!r}; use an id the check showed, '
                              f'or repeat_of="{MEMORY_RECORD_AS_NEW}"')
         successor, _old = result
-        repeats = len(successor['recurrences'])
-        return (f"Recorded as a repeat of {repeat_of}: its mistake has now happened {repeats} "
-                f"time(s) after it was recorded. Current version: **{successor['name']}** "
-                f"(id: {successor['id']}, scope: {successor['scope']}); {repeat_of} is kept "
-                'as superseded history.', '🔁 repeat', f"🔁 Memory: {successor['name']}")
+        out = _rust_bridge.call(
+            'handlers.memory_format_create_outcome',
+            {'kind': 'repeat', 'fn_args': fn_args, 'mem': successor,
+             'repeat_of': str(repeat_of), 'matches_text': '',
+             'record_as_new': MEMORY_RECORD_AS_NEW},
+            sanitize=True)
+        return out['content'], out['badge'], out['title']
     mem = create_memory(
         name=fn_args.get('name', 'Untitled Memory'),
         description=fn_args.get('description', ''),
         trigger=fn_args.get('trigger', ''),
         body=fn_args.get('body', ''),
         tags=fn_args.get('tags', []),
-        scope=(fn_args.get('scope')
-               or ('project' if project_path else 'global')),
+        scope=(fn_args.get('scope') or ('project' if project_path else 'global')),
         project_path=project_path,
         provenance={**provenance, 'recorded_as': 'new'},
     )
-    content = (
-        f"Memory created: **{mem['name']}** "
-        f"(id: {mem['id']}, scope: {mem['scope']})\n\n"
-        f"This memory will be available in future conversations when Memory mode is enabled."
-    )
-    return content, '💡 saved', f"💡 Memory: {fn_args.get('name', '?')}"
-
-
-_CLAIM_FIELDS = ('name', 'description', 'trigger', 'body')
-_LIFECYCLE_FIELDS = ('status', 'status_reason', 'superseded_by')
+    out = _rust_bridge.call(
+        'handlers.memory_format_create_outcome',
+        {'kind': 'created', 'fn_args': fn_args, 'mem': mem,
+         'repeat_of': '', 'matches_text': '', 'record_as_new': MEMORY_RECORD_AS_NEW},
+        sanitize=True)
+    return out['content'], out['badge'], out['title']
 
 
 def _memory_verdict(fn_args, project_path, extra_paths, task):
-    """Record a pending verdict; it settles when this Worker's result is accepted."""
     from lib.memory.verification import record_verdict
     from lib.project_dispatch.admission import is_dispatch_task
     task = task or {}
@@ -152,7 +121,7 @@ def _memory_verdict(fn_args, project_path, extra_paths, task):
                             project_path=project_path, extra_paths=extra_paths,
                             conversation_id=str(task.get('convId') or ''),
                             turn_id=str(task.get('_turnId') or ''))
-    effect = ('verified' if fn_args['verdict']['result'] == 'confirmed' else 'disproved')
+    effect = 'verified' if fn_args['verdict']['result'] == 'confirmed' else 'disproved'
     return (f"Verdict recorded for **{lesson['name']}** (id: {lesson['id']}): it becomes "
             f"{effect} when a reviewer accepts this result; until then nothing changes.",
             '🧾 verdict', f"🧾 Memory: {lesson['name']}")
@@ -173,40 +142,37 @@ def _memory_update(fn_args, project_path, extra_paths=None, *, task=None):
                                   provenance=_agent_provenance(task))
         if result is None:
             logger.warning('[Memory] supersede_memory found no memory_id=%s', sid)
-            return f"Memory not found: {sid}", '❌ not found', f"✏️ Memory: {sid}"
+            out = _rust_bridge.call('handlers.memory_format_update_outcome',
+                                    {'kind': 'not_found', 'sid': str(sid), 'mem': {}}, sanitize=True)
+            return out['content'], out['badge'], out['title']
         successor, _old = result
-        return (f"Correction saved as a new version: **{successor['name']}** "
-                f"(id: {successor['id']}). {sid} is kept as superseded history and is no "
-                'longer injected; use the new id from now on.', '✏️ new version',
-                f"✏️ Memory: {successor['name']}")
+        out = _rust_bridge.call('handlers.memory_format_update_outcome',
+                                {'kind': 'superseded', 'sid': str(sid), 'mem': successor}, sanitize=True)
+        return out['content'], out['badge'], out['title']
     mem = update_memory(
-        memory_id=sid,
-        updates=updates,
-        project_path=project_path,
-        extra_paths=extra_paths,
-        provenance=_agent_provenance(task),
-    )
+        memory_id=sid, updates=updates, project_path=project_path,
+        extra_paths=extra_paths, provenance=_agent_provenance(task))
     if mem is None:
         logger.warning('[Memory] update_memory returned None for memory_id=%s', sid)
-        return f"Memory not found: {sid}", '❌ not found', f"✏️ Memory: {sid}"
-    status = mem.get('status') or 'active'
-    suffix = '' if status == 'active' else f'; status: {status}, no longer injected'
-    return (f"Memory updated: **{mem['name']}** (id: {mem['id']}{suffix})", '✏️ updated',
-            f"✏️ Memory: {mem['name']}")
+        out = _rust_bridge.call('handlers.memory_format_update_outcome',
+                                {'kind': 'not_found', 'sid': str(sid), 'mem': {}}, sanitize=True)
+        return out['content'], out['badge'], out['title']
+    out = _rust_bridge.call('handlers.memory_format_update_outcome',
+                            {'kind': 'updated', 'sid': str(sid), 'mem': mem}, sanitize=True)
+    return out['content'], out['badge'], out['title']
 
 
 def _memory_delete(fn_args, project_path, extra_paths=None, *, task=None):
     from lib.memory.storage import delete_memory
     _refuse_third_party_write(task)
     sid = fn_args.get('memory_id', '')
-    deleted = delete_memory(memory_id=sid, project_path=project_path,
-                            extra_paths=extra_paths)
-    if deleted:
+    if delete_memory(memory_id=sid, project_path=project_path, extra_paths=extra_paths):
         return f"Memory deleted: {sid}", '🗑️ deleted', f"🗑️ Memory: {sid}"
     return f"Memory not found: {sid}", '❌ not found', f"🗑️ Memory: {sid}"
 
 
 def _memory_merge(fn_args, project_path, extra_paths=None, *, task=None):
+    """Merge source memories; surfaces any `failed_ids` that could NOT be deleted."""
     from lib.memory.storage import merge_memories
     _refuse_third_party_write(task)
     result = merge_memories(
@@ -216,39 +182,16 @@ def _memory_merge(fn_args, project_path, extra_paths=None, *, task=None):
         description=fn_args.get('description', ''),
         trigger=fn_args.get('trigger', ''),
         body=fn_args.get('body', ''),
-        # ``None`` means derive the union from source memories; an explicit
-        # empty list intentionally clears tags on the replacement.
         tags=fn_args.get('tags'),
-        scope=(fn_args.get('scope')
-               or ('project' if project_path else 'global')),
-        project_path=project_path,
-        extra_paths=extra_paths,
+        scope=(fn_args.get('scope') or ('project' if project_path else 'global')),
+        project_path=project_path, extra_paths=extra_paths,
     )
-    merged = result['merged_memory']
-    n_del = len(result['deleted_ids'])
-    failed = result.get('failed_ids') or []
-    content = (
-        f"Merged {n_del} memories → **{merged['name']}** (id: {merged['id']}, scope: {merged['scope']})"
-    )
-    if failed:
-        content += (
-            f"\n\n⚠️ {len(failed)} source memory(ies) could NOT be deleted and "
-            f"remain as duplicates of the merged memory: {', '.join(failed)}. "
-            f"Delete them manually if the merge should replace them."
-        )
-    return (
-        content,
-        f'🔀 merged {n_del}' + (f' ({len(failed)} kept)' if failed else ''),
-        f"🔀 Merge → {fn_args.get('name', '?')}",
-    )
+    out = _rust_bridge.call('handlers.memory_format_merge_outcome',
+                            {'fn_args': fn_args, 'result': result}, sanitize=True)
+    return out['content'], out['badge'], out['title']
 
 
 def _owner_lookup_scope(task) -> tuple[str | None, str]:
-    """My Context scope this task may read, or ``(None, reason)``.
-
-    Mirrors the composer's ``user_context`` rules: the owner scope stamped at
-    task creation, and the owner's preference switch.
-    """
     from lib.agent_core.personal_scope import resolve_preferences_enabled
     task = task or {}
     if not resolve_preferences_enabled(task.get('config') or {}):
@@ -258,7 +201,6 @@ def _owner_lookup_scope(task) -> tuple[str | None, str]:
 
 
 def _conversation_turns(task):
-    """This conversation's Turns, newest first, for the usage half of a lookup."""
     task = task or {}
     if not task.get('convId') or (task.get('config') or {}).get('_storageFreeRuntime'):
         return None
@@ -280,11 +222,10 @@ def _memory_search(fn_args, project_path, extra_paths=None, *, task=None):
     if memory_id or mode == 'owner':
         from lib.tasks_pkg.execution_profile import is_third_party_text
         if is_third_party_text(task):
-            raise ValueError('The owner-memory lookup is unavailable while handling '
-                             'third-party text')
+            raise ValueError('The owner-memory lookup is unavailable while handling third-party text')
         from lib.memory import owner_memory
-        scope, reason = _owner_lookup_scope(task)
         from lib.tasks_pkg.coordinator_policy import receives_owner_identity
+        scope, reason = _owner_lookup_scope(task)
         identity = receives_owner_identity(task or {})
         if memory_id:
             try:
@@ -295,27 +236,18 @@ def _memory_search(fn_args, project_path, extra_paths=None, *, task=None):
             result = owner_memory.explain_memory_item(
                 memory_id, scope=scope, project_path=project_path, extra_paths=extra_paths,
                 identity=identity, turns=turns, usage_limit=top_k)
-            return (owner_memory.format_explanation(result, memory_id), '🔍 looked up',
-                    f'🔍 Memory: {memory_id[:80]}')
+            return owner_memory.format_explanation(result, memory_id), '🔍 looked up', f'🔍 Memory: {memory_id[:80]}'
         if not query.strip():
             return 'Please provide search keywords.', '🔍 searched', '🔍 Owner memory: (empty)'
         result = owner_memory.search_owner_memory(
             query, scope=scope, project_path=project_path, extra_paths=extra_paths,
             top_k=top_k, identity=identity, context_reason=reason)
-        return (owner_memory.format_owner_search(result), '🔍 searched',
-                f'🔍 Owner memory: {query[:80]}')
+        return owner_memory.format_owner_search(result), '🔍 searched', f'🔍 Owner memory: {query[:80]}'
     from lib.memory.relevance import search_memories
-    result = search_memories(
-        query=query,
-        project_path=project_path,
-        top_k=top_k,
-        extra_paths=extra_paths,
-    )
-    snippet = query[:80] if query else '(empty)'
-    return result, '🔍 searched', f'🔍 Memory search: {snippet}'
+    result = search_memories(query=query, project_path=project_path, top_k=top_k, extra_paths=extra_paths)
+    return result, '🔍 searched', f"🔍 Memory search: {query[:80] if query else '(empty)'}"
 
 
-# Module-level dispatch table — maps memory fn_name → handler.
 _MEMORY_OP_DISPATCH = {
     'create_memory': _memory_create,
     'update_memory': _memory_update,
@@ -329,13 +261,11 @@ _MEMORY_OP_DISPATCH = {
                         description='Create, update, delete, or merge memories')
 def _handle_memory_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_path, project_enabled, all_tools=None):
     _proj = ((cfg or {}).get('canonicalProjectPath') or project_path) if project_enabled else None
-    # Memory belongs to the configured project, not its task-owned checkout.
     _extra_paths = []
     if _proj:
         _all_paths = ((cfg or {}).get('canonicalProjectPaths')
                       or (cfg or {}).get('projectPaths') or [])
-        _extra_paths = list(dict.fromkeys(
-            p for p in _all_paths if p and p != _proj))
+        _extra_paths = list(dict.fromkeys(p for p in _all_paths if p and p != _proj))
     memory_ok = False
     try:
         handler = _MEMORY_OP_DISPATCH.get(fn_name)
@@ -344,27 +274,16 @@ def _handle_memory_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
         tool_content, badge_ok, title = handler(fn_args, _proj, _extra_paths, task=task)
         memory_ok = True
     except ValueError as e:
-        # Invalid model arguments are a settled tool result, not an executor
-        # crash. Keep one actionable warning without a misleading traceback;
-        # unexpected implementation/storage failures below retain exc_info.
-        logger.warning('[Executor] memory operation %s rejected: %s',
-                       fn_name, e)
-        tool_content = f"Failed to {fn_name.replace('_', ' ')}: {e}"
-        badge_ok = '❌ failed'
-        title = f"❌ {fn_name}: error"
+        logger.warning('[Executor] memory operation %s rejected: %s', fn_name, e)
+        tool_content, badge_ok, title = f"Failed to {fn_name.replace('_', ' ')}: {e}", '❌ failed', f"❌ {fn_name}: error"
     except Exception as e:
-        logger.warning('[Executor] memory operation %s failed: %s',
-                       fn_name, e, exc_info=True)
-        tool_content = f"Failed to {fn_name.replace('_', ' ')}: {e}"
-        badge_ok = '❌ failed'
-        title = f"❌ {fn_name}: error"
+        logger.warning('[Executor] memory operation %s failed: %s', fn_name, e, exc_info=True)
+        tool_content, badge_ok, title = f"Failed to {fn_name.replace('_', ' ')}: {e}", '❌ failed', f"❌ {fn_name}: error"
 
     meta = _build_simple_meta(
-        fn_name, tool_content, source='Memory',
-        title=title,
+        fn_name, tool_content, source='Memory', title=title,
         snippet=(fn_args.get('description', '') or fn_args.get('memory_id', ''))[:120],
-        badge=badge_ok if memory_ok else '❌ failed',
-        extra={'memoryOk': memory_ok},
+        badge=badge_ok if memory_ok else '❌ failed', extra={'memoryOk': memory_ok},
     )
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tc_id, tool_content, False

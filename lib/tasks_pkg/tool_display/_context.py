@@ -21,6 +21,7 @@ import threading
 import time
 
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -84,23 +85,14 @@ def _conversation_title(owner_user_id: str, conv_id: str) -> str:
 
 def _handle_ids(fn_args) -> list[str]:
     """Every handle a poll/kill call names, in argument order, without repeats."""
-    seen: list[str] = []
-    for key in _HANDLE_ARG_KEYS:
-        value = fn_args.get(key)
-        values = value if isinstance(value, list) else [value]
-        for item in values:
-            handle = str(item or '').strip()
-            if handle and handle not in seen:
-                seen.append(handle)
-    return seen
+    if not isinstance(fn_args, dict):
+        return []
+    return list(_rust_bridge.call('tool_display.handle_ids', {'fn_args': fn_args}, sanitize=True))
 
 
 def _one_line(text: str) -> str:
     """A command as one readable line: collapsed whitespace, bounded length."""
-    flat = ' '.join(str(text or '').split())
-    if len(flat) <= _HANDLE_LABEL_CLIP:
-        return flat
-    return flat[:_HANDLE_LABEL_CLIP - 1] + '\u2026'
+    return str(_rust_bridge.call('tool_display.one_line', {'text': str(text or '')}, sanitize=True))
 
 
 def _handle_labels(handle_ids, owner: str, conv_id) -> dict[str, str]:
@@ -115,9 +107,6 @@ def _handle_labels(handle_ids, owner: str, conv_id) -> dict[str, str]:
     if not handle_ids:
         return labels
     from lib.tasks_pkg import background_commands
-    # ``_owned`` compares the stored owner value with strict equality, and a
-    # task may carry it as either a digit string or an int: try the forms the
-    # caller could have stored rather than guessing one.
     owner_forms = [owner]
     try:
         if str(int(owner)) == owner:

@@ -40,15 +40,6 @@ _MAX_RECEIPT_COUNT = (1 << 31) - 1
 # settlement and instead follows the invocation's cancellation/liveness policy.
 _FLUSH_JOIN_TIMEOUT_SEC = 30.0
 
-# Bounded redelivery for a transient persist failure. A supervised sidecar
-# recycle fences storage for ~10 s; dropping the closure on its first
-# rejection (the pre-2026-09-24 behavior) permanently lost the frame even
-# though the authority returned seconds later. A failed closure is retried
-# inline a bounded number of times with a short back-off, so the delivery
-# worker rides the fence window without ever blocking the provider drain
-# thread (deliveries run on the task-local worker, not the drain thread).
-# The bound keeps a real outage fail-fast: past the cap the closure drops
-# exactly as before and the frame is reported as a delivery failure.
 _DELIVERY_MAX_ATTEMPTS = 8
 _DELIVERY_RETRY_BASE_DELAY_S = 0.1
 _DELIVERY_RETRY_MAX_DELAY_S = 1.0
@@ -104,9 +95,6 @@ def _state_lock(task: dict[str, Any]) -> threading.Lock:
     """Return the task-local isolation lock, created before provider callbacks."""
     lock = task.get(_LOCK_KEY)
     if lock is None:
-        # begin_provider_ingress runs on the owning task thread before any
-        # provider callback can observe the state.  setdefault is defensive
-        # for test/adopter code that opens two spans incorrectly.
         lock = task.setdefault(_LOCK_KEY, threading.Lock())
     return lock
 
@@ -149,13 +137,6 @@ def _delivery_worker(
                     break
                 except Exception as exc:
                     last_exc = exc
-                    # A genuinely fenced task can never succeed on replay:
-                    # stop burning attempts on the same stale rejection. The
-                    # stop flag is NOT an abort here — end_provider_ingress
-                    # sets it to flush the queue, and the flush is exactly
-                    # when riding out a transient fence window matters. Only
-                    # a stale-attempt fence, an explicit abort, or a child
-                    # detach abandons the closure early.
                     if (task.get('_invocationPublicationFence')
                             or task.get('aborted')
                             or state.get('detached')):
@@ -171,9 +152,6 @@ def _delivery_worker(
                         delivery_attempt + 1, _DELIVERY_MAX_ATTEMPTS,
                         str(task.get('id') or '?'), sequence,
                         describe_storage_failure(exc), delay)
-                    # Plain bounded sleep: stop must NOT interrupt the retry,
-                    # otherwise the flush window (stop is set) would defeat
-                    # the redelivery the fence-outage path depends on.
                     time.sleep(delay)
             if not delivered:
                 exc = last_exc if last_exc is not None else RuntimeError(
@@ -378,18 +356,11 @@ def end_provider_ingress(task: dict[str, Any], *, token: str,
     if delivery_queue is not None and worker is not None:
         state['stop'].set()
         try:
-            # Wake an idle worker; a full queue already wakes it. The stop
-            # flag lets it exit after FIFO drain without reserving a slot or
-            # evicting an event merely to shut down.
             delivery_queue.put_nowait(_STOP)
         except queue.Full:
             pass
         if task.get('_invocationPublicationFence'):
             from lib.tasks_pkg.invocation import invocation_abort_requested
-            # Never classify an entered required sink as failed merely because
-            # the root observer grace period elapsed. Join in control-check
-            # intervals so inherited Stop, deadlines and genuine silence still
-            # revoke publication without waiting for blocked storage to return.
             while worker.is_alive():
                 if disposing or invocation_abort_requested(task):
                     worker.join(timeout=_CHILD_FLUSH_TIMEOUT_SEC)

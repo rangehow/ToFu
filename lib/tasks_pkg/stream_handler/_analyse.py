@@ -11,6 +11,7 @@ from lib.log import get_logger
 from lib.tasks_pkg.manager import (
     append_event, begin_live_text_paragraph, reset_task_text,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 
 from lib.tasks_pkg.stream_handler import _budget as retry_budget
 from lib.tasks_pkg.stream_handler._audit import _maybe_audit_phase_scope
@@ -118,13 +119,12 @@ def _handle_commentary_continuation(task, assistant_msg, messages, result, *,
     append_event(task, build_event(
         EventType.DELTA_RESET, roundNum=round_num, discard=True,
         contentEpoch=content_epoch))
-    text = (
-        '[SYSTEM: INTERMEDIATE RESPONSE]\n'
-        'Your response was marked commentary, an intermediate progress update. '
-        'Continue the current authorized task using the preserved context. '
-        'When finished, provide the final answer. If essential user input or '
-        'authorization is required, state the specific blocker in the final '
-        'answer or use the available human-input tool. Do not repeat this update.'
+    text = str(
+        _rust_bridge.call(
+            'stream_handler.build_continuation_prompt',
+            {'kind': 'intermediate_response', 'error_text': ''},
+            sanitize=True,
+        )
     )
     from lib.tasks_pkg.context_composer import append_injection
     append_injection(
@@ -163,18 +163,16 @@ def _handle_output_contract(task, assistant_msg, messages, result, *,
     record_continuation_prose(
         task, llm_round=round_num, content=round_content,
         thinking=assistant_msg.get('reasoning_content') or '')
-    # A prose-only round leaves its text in the accumulators. The corrected
-    # object alone must become the deliverable; the vetoed answer survives in
-    # the wire row and the continuation-prose record above.
     content_epoch = reset_task_text(task)
     append_event(task, build_event(
         EventType.DELTA_RESET, roundNum=round_num, discard=True,
         contentEpoch=content_epoch))
-    text = (
-        '[SYSTEM: RESULT CONTRACT]\n'
-        f'Your final answer does not satisfy the delegated result contract: {error}\n'
-        'Reply with ONLY the corrected JSON object that validates against the JSON '
-        'Schema in your Result contract section: no prose, no code fence.'
+    text = str(
+        _rust_bridge.call(
+            'stream_handler.build_continuation_prompt',
+            {'kind': 'output_contract', 'error_text': str(error or '')},
+            sanitize=True,
+        )
     )
     from lib.tasks_pkg.context_composer import append_injection
     append_injection(
@@ -190,20 +188,6 @@ def _handle_intent_stall_nudge(task, assistant_msg, messages, result, *,
                                tid, model, round_num, round_content,
                                round_thinking):
     """Re-drive a prose-only stop after a failed tool round, once per task."""
-    # The model's previous tool call was rejected/errored, and this round
-    # is prose-only — it said what it would do and then stopped. Ground
-    # truth: conv ms34yw0k74o2lq R18 ("Let me use explicit paths only."
-    # after a blocked run_command). The task settled normally and the user
-    # saw the conversation stop mid-thought.
-    #
-    # Four structural criteria, never wording — the ticket's A∧B pair
-    # alone measured 60% false positives over 7 days (5 hand-backs, 4 VU
-    # endings, 3 non-retryable), so C and D are load-bearing, not polish.
-    # See docs/modules/task_engine.md and _intent_stall.py.
-    #
-    # ONE nudge per task: the counter is checked and bumped here, so a
-    # model that stalls again after being nudged is allowed to stop (the
-    # runaway guard — same discipline as the retry caps above).
     _stall_nudges = int(task.get('_intent_stall_nudge_count') or 0)
     if _stall_nudges >= 1:
         return None
@@ -220,10 +204,6 @@ def _handle_intent_stall_nudge(task, assistant_msg, messages, result, *,
         )
         append_assistant_prose_message(
             messages, assistant_msg, task=task)
-        # The vetoed answer stays the provisional answer: the live text
-        # keeps it, so a prose-only follow-up (often just an END_TURN
-        # declaration) still delivers it. The record takes it over only if
-        # a later tool round or retry discards the live text.
         from lib.tasks_pkg.segments import record_continuation_prose
         record_continuation_prose(
             task, llm_round=round_num, content=round_content,
@@ -235,15 +215,6 @@ def _handle_intent_stall_nudge(task, assistant_msg, messages, result, *,
         append_injection(
             messages, 'intent_stall', _stall_text, task=task,
             round_num=round_num, action='continue', reason='intent_stall')
-        # DISPLAY-ONLY sidecar accumulation — the in-timeline chip.
-        # Unlike the peer / steer lanes this is emitted AT INJECTION
-        # rather than deferred until the next LLM call confirms
-        # consumption: those lanes defer because an abort must re-route
-        # an undelivered HUMAN message to the durable queue (never
-        # zero, never double). A nudge has no human author and nothing
-        # to salvage — if the turn dies here the nudge is simply moot,
-        # and the fact worth showing ('the system re-drove the model')
-        # is true the moment we append it.
         from lib.tasks_pkg.stream_handler._intent_stall import (
             build_stall_nudge_record as _build_stall_record,
         )
@@ -268,9 +239,6 @@ def _handle_intent_stall_nudge(task, assistant_msg, messages, result, *,
         return result
     if _stall_reason not in ('prev_tool_ok', 'no_tool_rounds',
                              'no_content', 'has_tool_calls'):
-        # Log only the INTERESTING skips (a stop that looked like a
-        # stall but was deliberately left alone), so the criteria that
-        # do the real work are observable in production.
         logger.debug(
             '[%s] intent-stall nudge skipped at round %d: %s',
             tid, round_num, _stall_reason)
@@ -344,11 +312,6 @@ def analyse_stream_result(
     saw. The returned mapping owns the updated retry count, finish reason,
     loop-exit cause, and abort phase.
     """
-    # ── Per-phase counter override ──
-    # If the orchestrator has set ``task['_premature_retry_count_phase']``,
-    # use it as the source of truth so the cap survives across rounds
-    # within one phase.  Otherwise fall back to the legacy local counter
-    # passed in by the caller.
     if '_premature_retry_count_phase' in task:
         _premature_retry_count = int(task.get('_premature_retry_count_phase') or 0)
         _maybe_audit_phase_scope()
@@ -388,11 +351,6 @@ def analyse_stream_result(
             )
             return result
 
-        # Programmatic Tool Calling may complete its program in one Responses
-        # item and deliver the final assistant message only in the following
-        # response. Persist/replay the opaque program state and continue once;
-        # treating this protocol-defined empty message as EMPTY_STOP would
-        # discard the program result and retry the wrong request.
         program_result = _handle_pending_program_continuation(
             task,
             assistant_msg,
@@ -422,12 +380,6 @@ def analyse_stream_result(
         )
         if terminal_result is not None:
             return terminal_result
-        # ── Detect PREMATURE STREAM CLOSE / ABNORMAL STOP ──
-        # Two signatures:
-        #   A) Classic premature close: no content, no tool_calls, large thinking (>1000)
-        #   B) Stream anomaly + empty content: upstream closed before useful
-        #      output, including heartbeat-only streams and short reasoning.
-        # Both signatures can occur on the first round and must recover there.
         round_thinking = assistant_msg.get('reasoning_content', '') or ''
         round_content = assistant_msg.get('content', '') or ''
 
@@ -440,32 +392,20 @@ def analyse_stream_result(
         # empty stop instead of settling an empty answer.
         _empty_stop = _empty_stop or rejected_empty
 
-        # Prefer observed chunk counts over the legacy elapsed/thinking
-        # heuristic. Protocol-only empty replies share the zero-output
-        # signature. Even empty attempts can incur prompt/cache charges;
-        # the transport owner applies paced budgets and the tighter allowance
-        # for long silent attempts.
-        if _chunks_received is not None:
-            _is_zero_byte = (
-                not round_content.strip()
-                and not round_thinking.strip()
-                and _stream_anomaly
-                and (
-                    _chunks_received == 0
-                    # Stub response: gateway returned protocol framing
-                    # (role + stop chunks) but model generated nothing.
-                    or (_empty_stop
-                        and _chunks_received <= 5
-                        and _stream_elapsed_ms < 60000)
-                )
+        _is_zero_byte = bool(
+            _rust_bridge.call(
+                'stream_handler.is_zero_byte_stream',
+                {
+                    'round_content': round_content,
+                    'round_thinking': round_thinking,
+                    'stream_anomaly': bool(_stream_anomaly),
+                    'empty_stop': bool(_empty_stop),
+                    'chunks_received': _chunks_received,
+                    'stream_elapsed_ms': float(_stream_elapsed_ms or 0),
+                },
+                sanitize=True,
             )
-        else:
-            _is_zero_byte = (
-                not round_content.strip()
-                and _stream_anomaly
-                and len(round_thinking) < 100
-                and _stream_elapsed_ms < 60000
-            )
+        )
 
         abnormal_result = _handle_empty_abnormal_stream(
             task=task,
@@ -509,10 +449,6 @@ def analyse_stream_result(
         if missing_payload_recovery is not None:
             return missing_payload_recovery
 
-        # ── Stream anomaly — with or without content ──
-        # If the LLM client flagged a stream anomaly (_missing_done,
-        # _missing_finish_reason, _empty_stop), the response is likely
-        # truncated even if some content was produced.
         if _stream_anomaly:
             return _handle_stream_anomaly(
                 task=task,
@@ -526,9 +462,6 @@ def analyse_stream_result(
                 empty_stop=_empty_stop,
             )
 
-        # A transport-level stop ends one response, not necessarily the task.
-        # Explicit provider commentary is stronger evidence than prose shape.
-        # Aborts, errors, truncation and malformed streams retain precedence.
         if last_finish_reason == 'stop':
             commentary_result = _handle_commentary_continuation(
                 task, assistant_msg, messages, result, tid=tid, round_num=round_num)

@@ -19,6 +19,7 @@ from lib.tasks_pkg.executor import tool_registry
 from lib.tasks_pkg.handlers._adapter import run_batch_concurrent
 from lib.tasks_pkg.handlers._artifact_page_budget import plan_source_limit
 from lib.tasks_pkg.manager import task_user_id
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.tool_runtime import active_context_for_call
 from lib.project_mod.tool_admission import Cancellation
 from lib.tool_results.tool_result_artifacts import (
@@ -48,22 +49,18 @@ _MIME_EXTENSIONS = {
 
 def _media_descriptors_of(read_result):
     """``(tofu-media ref, mime)`` pairs carried by one successful read."""
-    out = []
     if not isinstance(read_result, dict):
-        return out
-    for item in read_result.get('media') or ():
-        if not isinstance(item, dict):
-            continue
-        ref = str(item.get('reference') or '')
-        if ref.startswith(_MEDIA_REF_PREFIX):
-            out.append((ref, str(item.get('mimeType') or 'image/*')))
-    return out
+        return []
+    pairs = _rust_bridge.call(
+        'handlers.media_descriptors_of', {'read_result': read_result}, sanitize=True
+    )
+    return [(item[0], item[1]) for item in pairs]
 
 
 def _mime_ext(mime):
-    # Manifest media parts may only know the generic family ('image/*');
-    # the extension is a caption hint, the serving route owns Content-Type.
-    return _MIME_EXTENSIONS.get(mime, 'img')
+    return str(
+        _rust_bridge.call('handlers.mime_ext', {'mime': str(mime or '')}, sanitize=True)
+    )
 
 #: Stay inside ``budget_tool_result_v2``'s pass-through band. Otherwise a
 #: continuation response can itself spill into another artifact pointer.
@@ -99,10 +96,11 @@ def _model_tokens(fn_name: str, result: dict, model: str) -> int:
 
 
 def _metadata_refusal(result=None):
-    identity = {key: result[key] for key in ('index', 'artifactRef', 'query')
-                if result is not None and key in result}
-    return {**identity, 'status': 'error', 'error': {'code': 'response_metadata_too_large',
-            'retryable': False, 'nextAction': 'Use fewer references or a narrower source query.'}}
+    return dict(
+        _rust_bridge.call(
+            'handlers.metadata_refusal', {'result': result}, sanitize=True
+        )
+    )
 
 
 def _fit_read_result(result, model, token_budget, *, measured_tokens=None):
@@ -129,9 +127,6 @@ def _fit_search_result(result, model, token_budget, *, measured_tokens=None):
     if (measured_tokens if measured_tokens is not None else
             _model_tokens('search_tool_artifact', result, model)) <= token_budget:
         return result
-    # The cursor has consumed every match in this page. Shortening a quotation
-    # (or dropping a match) would strand evidence behind that cursor, including
-    # the search term itself. Let the caller re-query fewer complete matches.
     return _metadata_refusal(result)
 
 
@@ -152,20 +147,20 @@ def _fit_batch_to_budget(fn_name, results, model, *, refit=None, abort=None):
     total = _model_tokens(fn_name, wrapper, model)
     if total > _RESPONSE_TOKEN_BUDGET:
         demands = [_model_tokens(fn_name, item, model) for item in results]
-        # Reserve measured framing plus room for status/projection changes.
-        # Small pages release their unused share; failures remain immutable.
-        remaining = _RESPONSE_TOKEN_BUDGET - max(0, total - sum(demands)) - 64
-        remaining -= sum(demand for item, demand in zip(results, demands)
-                         if item.get('status') != 'ok')
-        pending = sorted((i for i, item in enumerate(results)
-                          if item.get('status') == 'ok'), key=demands.__getitem__)
-        requests = []
-        for position, index in enumerate(pending):
-            share = max(1, remaining // (len(pending) - position))
-            granted = min(demands[index], share)
-            remaining -= granted
-            if granted < demands[index]:
-                requests.append((index, granted, results[index]))
+        plan = _rust_bridge.call(
+            'handlers.allocate_batch_token_budgets',
+            {
+                'results': [{'status': item.get('status')} for item in results],
+                'demands': demands,
+                'total': total,
+                'response_token_budget': _RESPONSE_TOKEN_BUDGET,
+            },
+            sanitize=True,
+        )
+        requests = [
+            (int(entry['index']), int(entry['budget']), results[int(entry['index'])])
+            for entry in plan
+        ]
         if refit is None:
             replacements = [_fit_one_result(fn_name, item, model, share)
                             for _, share, item in requests]
@@ -226,48 +221,41 @@ def _fit_source_result(fn_name, arguments, result, *, user_id, repository,
 
 
 def _parse_cursor(arguments: dict) -> int | str:
-
-    raw = arguments.get('cursor') or '0'
-    if isinstance(raw, str) and raw.startswith(SIGNED_CURSOR_PREFIXES):
-        return raw
-    try:
-        cursor = int(arguments.get('cursor') or 0)
-    except (TypeError, ValueError) as exc:
-        raise ToolContractError(
-            'invalid_cursor', 'cursor must be a non-negative integer or a returned continuation cursor',
-            path='$.cursor', retryable=False,
-            next_action=CONTRACT['failures']['invalid_cursor']['nextAction']) from exc
-    if cursor < 0:
-        raise ToolContractError(
-            'invalid_cursor', 'cursor must be non-negative', path='$.cursor',
-            retryable=False, next_action=CONTRACT['failures']['invalid_cursor']['nextAction'])
-    return cursor
+    return _rust_bridge.call(
+        'handlers.parse_cursor',
+        {
+            'cursor': arguments.get('cursor'),
+            'signed_prefixes': list(SIGNED_CURSOR_PREFIXES),
+            'invalid_next_action': CONTRACT['failures']['invalid_cursor']['nextAction'],
+        },
+        sanitize=True,
+    )
 
 
 def _error_result(exc: Exception) -> dict:
     if isinstance(exc, ToolContractError):
         return {"status": "error", "error": exc.to_dict()}
-    if isinstance(exc, StorageError):
-        for code, failure in CONTRACT['failures'].items():
-            if exc.code == failure['storageCode']:
-                return {'status': 'error', 'error': {
-                    'code': code, 'retryable': failure['retryable'],
-                    'nextAction': failure['nextAction']}}
-    logger.warning('[ToolArtifact] owner-scoped read failed: %s', exc, exc_info=True)
-    retryable = isinstance(exc, StorageError) and exc.code in TRANSIENT_STORAGE_CODES
-    retry_delay = (f'Wait at least {exc.retry_after_ms} milliseconds before retrying. '
-                   if retryable and exc.retry_after_ms is not None else '')
-    return {
-        "status": "error",
-        "error": {
-            "code": "artifact_store_unavailable",
-            "retryable": retryable,
-            "nextAction": (
-                retry_delay + "Retry this read once; do not re-execute the source tool to recover historical evidence."
-                if retryable else
-                "The artifact store could not complete this read. Continue independent work and report the storage failure; do not repeat the source tool to recover historical evidence."),
-        },
-    }
+    is_storage = isinstance(exc, StorageError)
+    if not is_storage or exc.code not in {
+        f['storageCode'] for f in CONTRACT['failures'].values()
+    }:
+        logger.warning('[ToolArtifact] owner-scoped read failed: %s', exc, exc_info=True)
+    return dict(
+        _rust_bridge.call(
+            'handlers.build_artifact_error_result',
+            {
+                'storage_code': exc.code if is_storage else None,
+                'storage_transient': bool(
+                    is_storage and exc.code in TRANSIENT_STORAGE_CODES
+                ),
+                'storage_retry_after_ms': (
+                    exc.retry_after_ms if is_storage else None
+                ),
+                'contract_failures': CONTRACT['failures'],
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _execute_one(fn_name: str, arguments: dict, *, user_id: int,
@@ -276,9 +264,6 @@ def _execute_one(fn_name: str, arguments: dict, *, user_id: int,
                  task=None, abort=None) -> dict:
     try:
         cursor = _parse_cursor(arguments)
-        # The model quotes the semantic alias from its envelope projection;
-        # storage only accepts the canonical digest. A well-formed alias that
-        # does not resolve fails loud — never guess at neighbouring evidence.
         raw_ref = str(arguments.get('artifact_ref') or '')
         resolved_ref = resolve_artifact_ref(task, raw_ref, user_id=user_id)
         if resolved_ref is None:
@@ -345,18 +330,16 @@ def _execute_one(fn_name: str, arguments: dict, *, user_id: int,
 
 
 def _normalize_calls(fn_name: str, arguments: dict) -> tuple[list[dict], bool]:
-    batch_key = _BATCH_KEYS[fn_name]
-    batch = arguments.get(batch_key)
-    if isinstance(batch, list) and batch:
-        return batch, True
-    required = ('artifact_ref', 'query') if fn_name == 'search_tool_artifact' \
-        else ('artifact_ref',)
-    missing = [key for key in required if not arguments.get(key)]
-    if missing:
-        raise ToolContractError(
-            'missing_required_arguments',
-            'Missing required arguments: ' + ', '.join(missing), path='$')
-    return [arguments], False
+    res = _rust_bridge.call(
+        'handlers.normalize_artifact_calls',
+        {
+            'fn_name': fn_name,
+            'arguments': arguments,
+            'batch_key': _BATCH_KEYS[fn_name],
+        },
+        sanitize=True,
+    )
+    return list(res['calls']), bool(res['isBatch'])
 
 
 @tool_registry.tool_set(
@@ -420,12 +403,6 @@ def _handle_tool_result_artifact(task, tc, fn_name, tc_id, fn_args, rn,
         succeeded = False
         is_batch = False
 
-    # A successful read can surface retained media descriptors. They ride
-    # TWO projections from one collection: canonical media parts (the settle
-    # stamp + post-phase projection deliver real image blocks to a vision
-    # model — previously the read-back was text-only and the model stayed
-    # blind) and ``imageDataUris`` on the row meta (the frontend renders the
-    # same images as tiles). Search results are text-only by contract scope.
     media_refs = []
     if fn_name == 'read_tool_artifact':
         if is_batch:
@@ -439,9 +416,6 @@ def _handle_tool_result_artifact(task, tc, fn_name, tc_id, fn_args, rn,
     if media_refs:
         from lib.tools.result_value import (
             CapturedToolResult, ResultPart, TrustedResultText)
-        # Everything this read returned — the JSON page plus every media
-        # descriptor — is retained in the canonical, so retention is
-        # 'complete' unless the replay cap dropped descriptors.
         coverage = 'partial' if media_capped else 'complete'
         parts = [ResultPart('json', content)]
         parts.extend(ResultPart('media', reference=ref, mime_type=mime)

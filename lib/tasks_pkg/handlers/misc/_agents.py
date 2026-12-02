@@ -12,6 +12,7 @@ from lib.tasks_pkg.delegate_mode import delegation_tool_catalog
 from lib.tasks_pkg.executor import tool_registry
 from lib.tasks_pkg.handlers._adapter import simple_call
 from lib.tasks_pkg.manager import append_event
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -51,9 +52,6 @@ def _handle_scheduler_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, c
         return simple_call(task, fn_name, fn_args, rn, round_entry, tc_id,
                            executor=lambda *_args: failed_text(f'Error: {detail} Nothing changed.'),
                            source='Scheduler', module_tag='Scheduler')
-    # Only a conversation whose turn this task owns receives a watcher's
-    # continuation or a ``current`` job: never a headless job label, nor the
-    # parent conversation a child invocation runs under.
     fn_args['_source_conv_id'] = completion_conversation_id(task)
     fn_args['_source_task_id'] = task.get('id', '')
     fn_args['_user_id'] = task_user_id(task)
@@ -232,29 +230,11 @@ def _handle_swarm_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
             thinking_enabled=cfg.get('thinking_enabled'),
             search_mode=cfg.get('search_mode', 'multi'),
             cfg=cfg,
-            # Wire visibility is a prompt projection. Delegation starts from
-            # the same task-owned authority used by direct/gateway execution
-            # (the pre-narrowing view in Delegate Mode); an explicit empty
-            # catalog must remain empty.
             all_tools=delegation_tool_catalog(task, fallback=all_tools),
         )
 
-    verb = _SWARM_BADGE_VERB.get(fn_name, 'swarm')
-    badge = verb
-    if fn_name == 'spawn_agents':
-        num_agents = len(fn_args.get('agents', []))
-        badge = f'{num_agents} agents'
-    elif fn_name == 'await_agents':
-        ids = fn_args.get('ids') or []
-        badge = f'await {len(ids) or "all"}'
-    elif fn_name == 'get_agent_result':
-        agent_ids = fn_args.get('agent_ids')
-        if isinstance(agent_ids, list) and len(agent_ids) > 1:
-            badge = f'{len(agent_ids)} results'
-        elif isinstance(agent_ids, list) and agent_ids:
-            badge = f'{str(agent_ids[0])[:8]}'
-        else:
-            badge = f'{(fn_args.get("agent_id") or "?")[:8]}'
+    badge = str(_rust_bridge.call(
+        'handlers.compute_swarm_badge', {'fn_name': fn_name, 'fn_args': fn_args}, sanitize=True))
 
     post_build = (_build_await_post_build() if fn_name == 'await_agents'
                   else _build_spawn_post_build() if fn_name == 'spawn_agents'
@@ -269,36 +249,19 @@ def _handle_swarm_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
 
 
 def _build_spawn_post_build():
-    """Keep launch objectives on the existing frontend-only result metadata lane."""
-    import json
-
     def _post_build(meta, tool_content, _fn_args):
         if not isinstance(tool_content, str):
             return
-        try:
-            receipt = json.loads(tool_content)
-        except (ValueError, RecursionError):
-            return
-        if (isinstance(receipt, dict) and receipt.get('status') == 'async_launched'
-                and isinstance(receipt.get('agents'), list)):
-            meta['swarmLaunchReceipt'] = {
-                'status': 'async_launched', 'agents': receipt['agents'],
-            }
+        receipt = _rust_bridge.call(
+            'handlers.extract_spawn_launch_receipt',
+            {'tool_content': tool_content}, sanitize=True)
+        if receipt is not None:
+            meta['swarmLaunchReceipt'] = receipt
     return _post_build
 
 
 def _build_await_post_build():
-    """Return a post_build hook that rewrites the await_agents result badge
-    from its JSON payload so the UI shows the real outcome.
-
-    Without this every await row gets a generic ``await all`` badge that
-    looks identical whether the wait completed cleanly or hit the hard-cap
-    timeout. The hook surfaces ``done N/M`` plus a ``timed out`` marker so the
-    user has full visibility of partial completions.
-
-    No emoji prefix — the frontend renders the SVG icon and colors the badge
-    via ``meta.awaitTimedOut`` (amber) per CLAUDE.md §3.4.
-    """
+    """Return a post_build hook that rewrites the await_agents result badge."""
     import json as _json
 
     def _post_build(meta, tool_content, _fn_args):
@@ -309,42 +272,10 @@ def _build_await_post_build():
             return
         if not isinstance(data, dict):
             return
-        if data.get('status') == 'error':
-            meta['badge'] = 'no swarm'
-            return
-        completed = data.get('completed') or []
-        still_running = data.get('still_running') or []
-        timed_out = bool(data.get('timed_out'))
-        # Count against the FULL swarm roster when the backend reports it
-        # (``swarm_status``). A narrow ids=[...] await used to render
-        # ``done 0/1`` — 0 of the one AWAITED agent — while 2 more ran, which
-        # read as the whole swarm state. Prefer the roster's done/total; fall
-        # back to the awaited-only count for older payloads.
-        roster = data.get('swarm_status') or []
-        if isinstance(roster, list) and roster:
-            n_total = len(roster)
-            n_done = sum(
-                1 for e in roster
-                if isinstance(e, dict) and e.get('status') not in (None, 'running', 'pending'))
-        else:
-            n_done = len(completed)
-            n_total = n_done + len(still_running)
-        if data.get('yield_reason') == 'pending_input':
-            meta['badge'] = 'yielded · pending input'
-            meta['awaitYieldReason'] = 'pending_input'
-            if still_running:
-                meta['awaitStillRunning'] = still_running
-            return
-        if timed_out:
-            # Amber warning badge (via awaitTimedOut) — partial result, wait cut short.
-            meta['badge'] = f'timed out · {n_done}/{n_total} done'
-            meta['awaitTimedOut'] = True
-        elif n_total:
-            meta['badge'] = f'{n_done}/{n_total} done'
-        else:
-            # Nothing was waited on (all already finished, or swarm idle).
-            meta['badge'] = 'done'
-        if still_running:
-            meta['awaitStillRunning'] = still_running
+        updates = _rust_bridge.call(
+            'handlers.compute_await_post_build', {'data': data}, sanitize=True
+        )
+        if isinstance(updates, dict):
+            meta.update(updates)
 
     return _post_build

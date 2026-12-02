@@ -82,6 +82,26 @@ use crate::todo::{
     normalise_state, normalize_todos, render_todo_list, render_todo_snapshot, result_text,
     todo_list_command_name,
 };
+use crate::deep_tools_part2::{
+    decoded_artifact_result_schema, env_caps_missing, env_caps_public_section,
+    env_caps_search_availability, env_caps_section_schema, env_caps_unavailable_tool,
+    gateway_budget_preflight, gateway_plan_local_wire, gateway_plan_ptc_wire,
+    gateway_prepare_execute_request, gateway_sanitize_wire_batch, program_results_binding,
+    program_results_snapshot_json_type, program_results_unavailable,
+    program_results_validate_query, program_results_validate_selector, result_value_capture_mcp,
+    result_value_text_chunks, rich_response_build_tools, tool_result_artifact_contracts_data,
+};
+use crate::registry_core::{
+    build_tool_inventory_rows, builtin_specs_catalog, bundled_discovery_aliases,
+    bundled_plugin_search_availability, declared_effect_recovery, optional_specs_catalog,
+    plan_spec_contribution, validate_spec_selection, validate_tool_spec_registration,
+};
+use crate::tool_catalog::{
+    browser_catalog, browser_site_tool, coordinator_catalog, poll_coordinator_tool,
+    produce_catalog, project_catalog, project_retired_edit_operation_error,
+    project_run_command_directory_error, search_render_vertical_section, search_tool_schema,
+    static_module_catalog,
+};
 use crate::tool_lifecycle::{
     build_tool_wire_baseline, compute_tool_catalog_delta, disabled_tool_search_availability,
     is_tool_disabled, matching_disabled_rule, normalize_disabled_tools, reconcile_tool_lifecycle,
@@ -1290,6 +1310,111 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
                 &ns_map,
             )))
         }
+
+        // ── Wave 14E: Canonical Tool Schema Catalog ──
+        "tool_catalog_produce" => produce_catalog(payload),
+        "tool_catalog_browser" => browser_catalog(payload.get("read_target_schema")),
+        "tool_catalog_browser_site_tool" => {
+            browser_site_tool(&string_vec_arg(payload, "hints"))
+        }
+        "tool_catalog_project" => project_catalog(
+            str_arg(payload, "handoff"),
+            str_arg(payload, "stop"),
+        ),
+        "project_retired_edit_operation_error" => Ok(
+            match project_retired_edit_operation_error(
+                payload.get("operation").unwrap_or(&Value::Null),
+            ) {
+                Some(s) => Value::String(s),
+                None => Value::Null,
+            },
+        ),
+        "project_run_command_directory_error" => {
+            let empty = Map::new();
+            let args = payload
+                .get("arguments")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            Ok(match project_run_command_directory_error(args) {
+                Some((k, msg)) => json!([k, msg]),
+                None => Value::Null,
+            })
+        }
+        "tool_catalog_coordinator" => coordinator_catalog(payload),
+        "tool_catalog_static" => static_module_catalog(str_arg(payload, "module")),
+        "search_render_vertical_section" => {
+            let domains = payload
+                .get("domains")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(Value::String(search_render_vertical_section(domains)))
+        }
+        "search_tool_schema" => {
+            let domains = payload
+                .get("domains")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            search_tool_schema(domains)
+        }
+        "poll_coordinator_tool" => poll_coordinator_tool(),
+
+        // ── Wave 14E: Registry Core & Deep Tools Part 2 ──
+        "registry_builtin_specs" => builtin_specs_catalog(),
+        "registry_optional_specs" => optional_specs_catalog(),
+        "registry_bundled_aliases" => bundled_discovery_aliases(),
+        "registry_bundled_plugin_availability" => bundled_plugin_search_availability(payload),
+        "registry_validate_spec_registration" => validate_tool_spec_registration(payload),
+        "registry_validate_spec_selection" => validate_spec_selection(payload),
+        "registry_declared_effect_recovery" => Ok(declared_effect_recovery(payload)),
+        "registry_plan_spec_contribution" => plan_spec_contribution(payload),
+        "registry_build_inventory_rows" => build_tool_inventory_rows(payload),
+
+        "gateway_budget_preflight" => gateway_budget_preflight(payload),
+        "gateway_sanitize_wire_batch" => gateway_sanitize_wire_batch(payload),
+        "gateway_plan_local_wire" => gateway_plan_local_wire(payload),
+        "gateway_plan_ptc_wire" => gateway_plan_ptc_wire(payload),
+        "gateway_prepare_execute_request" => gateway_prepare_execute_request(payload),
+
+        "env_caps_section_schema" => Ok(env_caps_section_schema()),
+        "env_caps_public_section" => Ok(env_caps_public_section(payload)),
+        "env_caps_missing" => {
+            let reqs: HashSet<String> = string_vec_arg(payload, "requirements").into_iter().collect();
+            let empty = Map::new();
+            let unavail = payload.get("unavailable").and_then(Value::as_object).unwrap_or(&empty);
+            Ok(json!(env_caps_missing(&reqs, unavail)))
+        }
+        "env_caps_unavailable_tool" => Ok(env_caps_unavailable_tool(payload)),
+        "env_caps_search_availability" => Ok(env_caps_search_availability(payload)),
+
+        "decoded_artifact_result_schema" => Ok(decoded_artifact_result_schema(str_arg(payload, "operation"))),
+        "tool_result_artifact_contracts_data" => Ok(tool_result_artifact_contracts_data(payload)),
+
+        "program_results_validate_query" => {
+            program_results_validate_query(payload.get("query").unwrap_or(&Value::Null))
+        }
+        "program_results_validate_selector" => program_results_validate_selector(
+            payload.get("selector").unwrap_or(&Value::Null),
+            payload.get("arguments").unwrap_or(&Value::Null),
+        ),
+        "program_results_unavailable" => Ok(program_results_unavailable(
+            payload.get("name").unwrap_or(&Value::Null),
+            str_arg(payload, "reason"),
+        )),
+        "program_results_binding" => Ok(program_results_binding(payload)),
+        "program_results_snapshot_json_type" => {
+            Ok(program_results_snapshot_json_type(str_arg(payload, "source")))
+        }
+
+        "result_value_text_chunks" => Ok(json!(result_value_text_chunks(
+            str_arg(payload, "text"),
+            i64_arg(payload, "max_chunk_bytes", 4 * 1024 * 1024).max(1) as usize,
+        ))),
+        "result_value_capture_mcp" => Ok(result_value_capture_mcp(payload)),
+        "rich_response_build_tools" => Ok(rich_response_build_tools(
+            payload.get("raw_schema").unwrap_or(&Value::Null),
+        )),
 
         _ => Err(ToolsError::value_error(format!(
             "unknown tofu-tools op: {op}"

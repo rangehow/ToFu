@@ -1461,6 +1461,8 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ProjectRe
                 crate::rpc_dispatch::dispatch_op_dispatch(state, other, payload)
             {
                 res
+            } else if let Some(res) = crate::rpc_w14e::dispatch_op_w14e(state, other, payload) {
+                res
             } else {
                 Err(ProjectError::value(format!(
                     "unknown tofu-project op: {other}"

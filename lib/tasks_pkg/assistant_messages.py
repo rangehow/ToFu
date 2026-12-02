@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from lib.tasks_pkg import _core_rust_bridge as _bridge
+
 
 def build_assistant_prose_message(
     assistant_message: dict[str, Any] | None,
@@ -19,26 +21,16 @@ def build_assistant_prose_message(
     task: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the replay-safe prose assistant row, or ``None`` if empty."""
-    if not isinstance(assistant_message, dict):
+    message = _bridge.call('execution_and_rounds.build_assistant_prose_message', {
+        'assistant_message': assistant_message if isinstance(assistant_message, dict) else None,
+    })
+    if message is None:
         return None
-    content = assistant_message.get('content') or ''
-    reasoning = assistant_message.get('reasoning_content') or ''
-    responses_items = assistant_message.get('_responses_items') or []
-    anthropic_blocks = assistant_message.get('_anthropic_content_blocks') or []
-    if not (content or reasoning or responses_items or anthropic_blocks):
-        return None
-
-    message: dict[str, Any] = {'role': 'assistant', 'content': content}
-    if reasoning:
-        message['reasoning_content'] = reasoning
-    if responses_items:
-        message['_responses_items'] = responses_items
-        if task is not None:
-            task['_responsesItems'] = responses_items
-    if anthropic_blocks:
-        message['_anthropic_content_blocks'] = anthropic_blocks
-        if task is not None:
-            task['_anthropicContentBlocks'] = anthropic_blocks
+    if task is not None:
+        if '_responses_items' in message:
+            task['_responsesItems'] = message['_responses_items']
+        if '_anthropic_content_blocks' in message:
+            task['_anthropicContentBlocks'] = message['_anthropic_content_blocks']
     return message
 
 

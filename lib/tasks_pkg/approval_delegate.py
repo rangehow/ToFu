@@ -1,27 +1,7 @@
 """Approval delegation — an agent-registered policy adjudicated by a sub-agent.
 
-The orchestrator registers a natural-language approval policy through the
-``set_approval_delegate`` tool (e.g. "read-only build/test commands are fine;
-anything touching git remotes or package installs is not"). From then on, a
-tool call that WOULD reach the human write-approval gate is first judged by a
-bounded, tool-less adjudicator child invocation against that policy.
-
-Safety shape (fail-closed everywhere):
-
-  * The adjudicator runs with NO tools, a fresh context, one bounded round,
-    and a wall-clock deadline. It can only talk.
-  * Approve only binds a single-use receipt (``authority='agent_adjudicator'``)
-    to the exact call — the same authority discipline as a human decision.
-  * Undecided / malformed / timed-out adjudication falls THROUGH to the
-    ordinary human gate. A delegate can never make the gate weaker than
-    ``ToolSpec.auto_approval_tools`` already allows, and it never applies to
-    child invocations (which have no human-interaction port at all).
-  * The policy is task-scoped: it dies with the task that registered it and
-    is never inherited by child invocations.
-
-This module owns the config contract, the tool handler, and the adjudicator
-runtime. The gate insertion point lives in
-``lib/tasks_pkg/tool_dispatch/_pipeline.py::_approval_stops_tool_call``.
+Pure policy registration, validation, prompt construction, and verdict parsing
+run single-path in Rust (`tofu-tasks-core::policy_and_modes`).
 """
 
 from __future__ import annotations
@@ -31,6 +11,7 @@ import time
 from typing import Any
 
 from lib.log import get_logger, task_log_tag
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -73,12 +54,7 @@ SET_APPROVAL_DELEGATE_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
-                "enabled": {
-                    "type": "boolean",
-                    "description": (
-                        "false clears the active policy; default true."
-                    ),
-                },
+                "enabled": {"type": "boolean", "description": "false clears the active policy; default true."},
                 "policy": {
                     "type": "string",
                     "description": (
@@ -120,89 +96,29 @@ SET_APPROVAL_DELEGATE_TOOL = {
 }
 
 
-# ═══════════════════════════════════════════════════════════
-#  Tool handler — register / clear the task-scoped policy
-# ═══════════════════════════════════════════════════════════
-
 def register_approval_delegate(task: dict, fn_args: dict) -> str:
     """Handle one ``set_approval_delegate`` call; returns JSON for the model."""
     cfg = task.setdefault('config', {})
-    enabled = fn_args.get('enabled', True)
-    if enabled is False or str(enabled).strip().lower() in ('false', '0', 'off'):
-        existed = cfg.pop(DELEGATE_CONFIG_KEY, None) is not None
-        return json.dumps({
-            'status': 'ok',
-            'delegate': 'cleared' if existed else 'already_inactive',
-            'message': ('Approval delegation cleared; gated calls return to '
-                        'the human approval gate.' if existed else
-                        'No approval delegation was active.'),
-        }, ensure_ascii=False)
-
-    policy = str(fn_args.get('policy') or '').strip()
-    if not policy:
-        return json.dumps({
-            'status': 'error',
-            'error': 'policy_required',
-            'message': 'Enabling the delegate requires a non-empty policy.',
-        })
-    if len(policy) > _POLICY_MAX_CHARS:
-        return json.dumps({
-            'status': 'error',
-            'error': 'policy_too_long',
-            'message': f'Policy exceeds {_POLICY_MAX_CHARS} characters.',
-        })
-
-    raw_tools = fn_args.get('tools')
-    tools: list[str] = []
-    if isinstance(raw_tools, list):
-        for raw in raw_tools[:_TOOLS_MAX_ITEMS]:
-            name = str(raw or '').strip()
-            if not name or len(name) > _TOOL_NAME_MAX_CHARS:
-                continue
-            if any(ch in name for ch in '*?[]'):
-                return json.dumps({
-                    'status': 'error',
-                    'error': 'wildcards_rejected',
-                    'message': ('Delegate scope requires explicit tool names; '
-                                'wildcards are not allowed.'),
-                })
-            if name not in tools:
-                tools.append(name)
-    if not tools:
-        tools = ['run_command']
-
-    try:
-        timeout = int(fn_args.get('timeout_seconds') or _DEFAULT_TIMEOUT_SECONDS)
-    except (TypeError, ValueError, OverflowError):
-        timeout = _DEFAULT_TIMEOUT_SECONDS
-    timeout = max(_MIN_TIMEOUT_SECONDS, min(timeout, _MAX_TIMEOUT_SECONDS))
-
-    model_tier = str(fn_args.get('model_tier') or 'light').strip().lower()
-    if model_tier not in ('light', 'standard'):
-        model_tier = 'light'
-
-    cfg[DELEGATE_CONFIG_KEY] = {
-        'policy': policy,
-        'tools': tools,
-        'timeout_seconds': timeout,
-        'model_tier': model_tier,
-        'registered_at': time.time(),
-    }
-    logger.info('[ApprovalDelegate] registered for task %s: tools=%s '
-                'timeout=%ds tier=%s', task_log_tag(task.get('id')), tools,
-                timeout, model_tier)
-    return json.dumps({
-        'status': 'ok',
-        'delegate': 'active',
-        'tools': tools,
-        'timeout_seconds': timeout,
-        'model_tier': model_tier,
-        'message': (
-            f'Approval delegation active for: {", ".join(tools)}. Gated '
-            'calls are now judged against your policy first; uncertain '
-            'judgments fall back to the human gate. Call again with '
-            'enabled=false to clear.'),
-    }, ensure_ascii=False)
+    existed = DELEGATE_CONFIG_KEY in cfg
+    decision = _bridge.call(
+        'policy_and_modes.register_approval_delegate_decision',
+        {
+            'fn_args': dict(fn_args or {}),
+            'existed': existed,
+            'now_ts': time.time(),
+        },
+        sanitize=True,
+    )
+    action = decision.get('action')
+    if action == 'clear':
+        cfg.pop(DELEGATE_CONFIG_KEY, None)
+    elif action == 'register':
+        entry = decision['policy_entry']
+        cfg[DELEGATE_CONFIG_KEY] = entry
+        logger.info('[ApprovalDelegate] registered for task %s: tools=%s '
+                    'timeout=%ds tier=%s', task_log_tag(task.get('id')),
+                    entry['tools'], entry['timeout_seconds'], entry['model_tier'])
+    return json.dumps(decision['response'], ensure_ascii=False)
 
 
 def approval_delegate_for(task: dict, fn_name: str) -> dict | None:
@@ -211,27 +127,19 @@ def approval_delegate_for(task: dict, fn_name: str) -> dict | None:
     policy = cfg.get(DELEGATE_CONFIG_KEY)
     if not isinstance(policy, dict):
         return None
-    if not str(policy.get('policy') or '').strip():
-        return None
-    covered = policy.get('tools') or []
-    if fn_name not in covered:
-        return None
-    return policy
+    if _bridge.call(
+        'policy_and_modes.approval_delegate_covers',
+        {'policy': policy, 'fn_name': str(fn_name)},
+        sanitize=True,
+    ):
+        return policy
+    return None
 
-
-# ═══════════════════════════════════════════════════════════
-#  Adjudicator runtime — one bounded, tool-less child verdict
-# ═══════════════════════════════════════════════════════════
 
 def adjudicate_tool_call(task: dict, *, fn_name: str, fn_args: dict,
                          policy: dict, model: str,
                          approval_meta: dict | None = None) -> dict | None:
-    """Judge one gated tool call against the registered policy.
-
-    Returns ``{'approve': bool, 'reason': str}``, or None when the
-    adjudicator is unavailable, times out, or produces no parseable verdict
-    (the caller then falls through to the human gate). Never raises.
-    """
+    """Judge one gated tool call against the registered policy."""
     try:
         content = _run_adjudicator(
             task, fn_name=fn_name, fn_args=fn_args, policy=policy,
@@ -250,10 +158,7 @@ def adjudicate_tool_call(task: dict, *, fn_name: str, fn_args: dict,
 def _run_adjudicator(task: dict, *, fn_name: str, fn_args: dict,
                      policy: dict, model: str,
                      approval_meta: dict | None = None) -> str:
-    """Run the bounded adjudicator child and return its raw content.
-
-    Isolated so tests can substitute a canned verdict without an LLM.
-    """
+    """Run the bounded adjudicator child and return its raw content."""
     from lib.swarm.registry import resolve_model_for_tier
     from lib.tasks_pkg.child_invocation import (
         create_child_invocation, run_child_invocation)
@@ -273,28 +178,24 @@ def _run_adjudicator(task: dict, *, fn_name: str, fn_args: dict,
         args_text = json.dumps(fn_args, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         args_text = str(fn_args)
-    if len(args_text) > _ARGS_PREVIEW_CHARS:
-        args_text = args_text[:_ARGS_PREVIEW_CHARS] + '…[truncated]'
     try:
         meta_text = json.dumps(meta, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         meta_text = str(meta)
 
-    objective = (
-        'Decide whether the following tool call may execute under the '
-        'delegation policy below.\n\n'
-        f'## Delegation policy\n{policy["policy"]}\n\n'
-        f'## Tool call\nname: {fn_name}\narguments (JSON):\n{args_text}\n\n'
-        f'## Risk metadata\n{meta_text}\n\n'
-        'Approve ONLY when the policy clearly permits this exact call. When '
-        'uncertain, or when the policy is silent on this case, deny — a '
-        'wrong approval is far worse than a wrong denial. Answer with '
-        'EXACTLY one JSON object on the final line, no markdown fences, no '
-        'other JSON: {"approve": true|false, "reason": "<=200 chars"}')
+    objective = str(_bridge.call(
+        'policy_and_modes.build_adjudicator_objective',
+        {
+            'policy_text': str(policy['policy']),
+            'fn_name': str(fn_name),
+            'args_text': args_text,
+            'meta_text': meta_text,
+        },
+    ))
 
     child = create_child_invocation(
         task, model=adjudicator_model,
-        tools=[],  # No authority: the adjudicator can only talk.
+        tools=[],
         objective=objective,
         role_policy=(
             'You are an approval adjudicator. You have no tools and must '
@@ -302,7 +203,7 @@ def _run_adjudicator(task: dict, *, fn_name: str, fn_args: dict,
             'supplied policy and nothing else.'),
         project_path=str((task.get('config') or {}).get('projectPath') or ''),
         thinking_enabled=False,
-        event_sink=lambda _event: None,  # Verdicts are audit state, not UI.
+        event_sink=lambda _event: None,
         abort_check=lambda: bool(task.get('aborted')),
         timeout_seconds=float(policy.get('timeout_seconds')
                               or _DEFAULT_TIMEOUT_SECONDS),
@@ -322,8 +223,7 @@ def _risk_meta_for(fn_name: str, fn_args: dict) -> dict:
         'description': fn_args.get('description', ''),
     }
     try:
-        from lib.tasks_pkg.tool_dispatch._approval import (
-            _APPROVAL_META_ENRICHERS)
+        from lib.tasks_pkg.tool_dispatch._approval import _APPROVAL_META_ENRICHERS
         enricher = _APPROVAL_META_ENRICHERS.get(fn_name)
         if enricher is not None:
             enricher(meta, fn_args)
@@ -333,27 +233,8 @@ def _risk_meta_for(fn_name: str, fn_args: dict) -> dict:
 
 
 def parse_adjudicator_verdict(content: str) -> dict | None:
-    """Extract the final JSON verdict; conservative on any ambiguity.
-
-    Accepts exactly one object with a boolean ``approve``. Anything else —
-    missing, malformed, multi-object, non-boolean — is undecided (None).
-    """
-    text = str(content or '')
-    verdict: dict | None = None
-    decoder = json.JSONDecoder()
-    for pos in range(len(text)):
-        if text[pos] != '{':
-            continue
-        try:
-            candidate, end = decoder.raw_decode(text[pos:])
-        except ValueError:
-            continue
-        if isinstance(candidate, dict) and 'approve' in candidate:
-            verdict = candidate
-            _ = end  # last candidate wins; keep scanning for the final one
-    if verdict is None or not isinstance(verdict.get('approve'), bool):
-        return None
-    reason = str(verdict.get('reason') or '').strip()[:_REASON_MAX_CHARS]
-    return {'approve': verdict['approve'],
-            'reason': reason or ('approved by policy'
-                                 if verdict['approve'] else 'denied by policy')}
+    """Extract the final JSON verdict; conservative on any ambiguity."""
+    return _bridge.call(
+        'policy_and_modes.parse_adjudicator_verdict',
+        {'content': str(content or '')},
+    )

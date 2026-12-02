@@ -1,56 +1,28 @@
-"""Compile trusted native application defaults through existing policy owners.
-
-compile_native_application_profile consumes the host Budget and issued launch
-policy. compose_native_application pairs an explicitly pinned archive with the
-existing frozen application owner. Both are lazy: no I/O, executor, store, probe,
-task or model loop. Route preparation selects model encoding/output fields,
-principals, credentials and operation IDs; the existing app lifespan owns close.
-"""
+"""Compile trusted native application defaults through existing policy owners."""
 from lib.agent_core.native_content_contract import MODEL_COUNTER_SCHEMA, TERMINAL_PERSISTENCE_SCHEMA
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.native_http_policy import compile_native_http_policy
 from lib.tasks_pkg.native_resources import compile_native_resources
 
 
 def compile_native_application_profile(*, transport, launch_policy, http_overrides=None):
-    """Return detached production defaults for explicit application composition.
-
-    Byte bounds follow issued host capacity. Stack size follows the supported
-    JSON depth, not task concurrency; the scoped worker exits after each count.
-    One persistence retry is allowed only after the host explicitly requests it;
-    neither a timeout nor ambiguous delivery grants permission to repeat work.
-    Callers may apply trusted overrides before NativeRootConfiguration freezes
-    them. Request data never selects these policies.
-    """
+    """Return detached production defaults for explicit application composition."""
     profile = compile_native_resources({}, transport=transport, launch_policy=launch_policy)
     counter_rules = MODEL_COUNTER_SCHEMA['properties']
-    profile.update(
-        policy=compile_native_http_policy(http_overrides),
-        model_control={'ack_ms': None, 'pricing': True},
-        model_counter={
-            'input_bytes': profile['request_bytes'],
-            'text_bytes': profile['request_bytes'],
-            'tool_json_bytes': profile['request_bytes'],
-            'depth': counter_rules['depth']['default'],
-            'worker_stack_bytes': counter_rules['worker_stack_bytes']['default'],
-        },
-        terminal_persistence={
-            'ack_ms': None,
-            'attempts': TERMINAL_PERSISTENCE_SCHEMA['properties']['attempts']['default'],
-            'frame_bytes': min(launch_policy['frame_maximum'], transport.frame_bytes),
-        },
-    )
-    return profile
+    return _bridge.call('lifecycle_and_delivery.native_compile_application_profile', {
+        'profile': profile,
+        'http_policy': compile_native_http_policy(http_overrides),
+        'counter_depth': counter_rules['depth']['default'],
+        'counter_stack_bytes': counter_rules['worker_stack_bytes']['default'],
+        'persistence_attempts': TERMINAL_PERSISTENCE_SCHEMA['properties']['attempts']['default'],
+        'frame_maximum': launch_policy['frame_maximum'],
+        'transport_frame_bytes': transport.frame_bytes,
+    }, sanitize=True)
 
 
 def compose_native_application(*, archive, sha256, working_directory, launch_policy,
                                shutdown_seconds, configuration=None, **root_options):
-    """Return existing create_production_app arguments for a trusted release.
-
-    The caller supplies an authenticated release pin and already-issued launch
-    policy. NativeArchiveImage retains lazy hash/manifest/capability admission;
-    this helper never reads an unpinned installed executable or chooses storage.
-    Explicit profiles and ROOT/Flow/checkpoint options retain their own validators.
-    """
+    """Return existing create_production_app arguments for a trusted release."""
     from lib.agent_core.native_image import NativeArchiveImage
     from lib.tasks_pkg.native_application import NativeRootConfiguration
     from lib.tasks_pkg.native_resources import compile_native_transport_budget

@@ -51,36 +51,23 @@ def build_chat_config(
     thinking_depth: str | None = None,
     user: str = '',
 ) -> dict:
-    """Assemble a task ``cfg`` from chat-completion-style knobs.
-
-    Mirrors the field-mapping block in ``routes/api_v1/chat.py`` (minus the
-    billing/BYO bits). Top-level knobs only fill a key when ``config`` did
-    not already set it, so an explicit ``config`` value always wins — same
-    precedence the route documents.
-    """
-    cfg = dict(config or {})
-    if model:
-        cfg['model'] = model
-    cfg.setdefault('thinkingDepth', thinking_depth or '')
-    if max_tokens is not None and 'maxTokens' not in cfg:
-        cfg['maxTokens'] = max_tokens
-    if temperature is not None and 'temperature' not in cfg:
-        cfg['temperature'] = temperature
-    if tools is not None and 'tools' not in cfg:
-        cfg['tools'] = tools
-    if response_format is not None and 'responseFormat' not in cfg:
-        cfg['responseFormat'] = response_format
-    if user and 'user' not in cfg:
-        cfg['user'] = user
-    # ── App-personal capabilities fail closed on the headless surface ──
-    # build_chat_config backs every headless entry point (the HTTP
-    # /chat/completions + /chat/stream-direct routes and the in-process
-    # tofu.chat / tofu.stream facade), NONE of which is the interactive UI
-    # (that goes through lib.conv_config.resolve_conv_config). So the
-    # operator's personal memory store + preference profile must be strict
-    # opt-in here, never inherited from the UI's default-on. setdefault =
-    # an explicit caller value still wins. See lib/agent_core/personal_scope.
+    """Assemble a task ``cfg`` from chat-completion-style knobs."""
     from lib.agent_core.personal_scope import apply_headless_personal_defaults
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    cfg = _core_bridge.call(
+        'runtime_and_workspace.build_chat_config',
+        {
+            'model': model or '',
+            'config': dict(config or {}),
+            'max_tokens': max_tokens,
+            'temperature': temperature,
+            'tools': tools,
+            'response_format': response_format,
+            'thinking_depth': thinking_depth,
+            'user': user or '',
+        },
+        sanitize=True,
+    )
     apply_headless_personal_defaults(cfg)
     return cfg
 

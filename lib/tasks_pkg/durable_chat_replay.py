@@ -24,63 +24,13 @@ from lib.task_replay.task_replay import (
     project_bounded_replay_payload,
     safe_replay_cursor,
 )
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.event_log import read_event_bounds, read_events
 
 
 logger = get_logger(__name__)
 
 DURABLE_CHAT_REPLAY_FETCH_LIMIT = 129
-
-# These fields are bounded public projections produced by ``build_result_meta``.
-# Identity/fencing/routing fields and the dedicated Flow trace remain in their
-# owning surfaces instead of leaking through the generic task endpoint.
-_PUBLIC_RESULT_METADATA_FIELDS = (
-    'finishReason',
-    'streamState',
-    'usage',
-    'preset',
-    'toolSummary',
-    'model',
-    'provider_id',
-    'routeSnapshot',
-    'thinkingDepth',
-    'costExperiment',
-    'programRuns',
-    'toolOrchestrationDecisions',
-    'programmaticAdoptionNudges',
-    'toolRoundTripNudges',
-    'todoState',
-    'todoBlocked',
-    'waitingOn',
-    'apiRounds',
-    'compactionUsage',
-    'promptAdmission',
-    'modifiedFiles',
-    'modifiedFileList',
-    'flowMode',
-    'flowPhase',
-    'flowIteration',
-    'flowProjection',
-    'turnRole',
-    'emits',
-    'vuMsgId',
-    'autopilotRunId',
-    'flowStopReason',
-)
-
-# A conversation attempt's visible state is owned by its Turn projection and its
-# attempt record; the task-result row only names them (``turnId``/``attemptId``
-# from birth). These public fields are built from the same task state, with the
-# same sanitizers, on both sides.
-_TURN_PROJECTION_PUBLIC_FIELDS = (
-    'usage', 'apiRounds', 'todoState', 'waitingOn', 'modifiedFiles',
-    'modifiedFileList', 'model', 'preset', 'thinkingDepth', 'provider_id',
-    'routeSnapshot',
-)
-_LIVE_ATTEMPT_STATUSES = frozenset({'pending', 'running'})
-# Restart recovery marks a task row it found unsettled ``interrupted``; no
-# attempt settles its own row with that status. ``turn.recover`` settles the
-# attempt the row names from its durable Turn projection.
 _RECOVERY_RETIRED_STATUS = 'interrupted'
 
 
@@ -181,31 +131,23 @@ class DurableChatTaskSnapshot:
         if not self.terminal_payload_loaded:
             raise RuntimeError(
                 'public task state requires the complete task-result row')
-        created_at = self.created_at_ms / 1000 if self.created_at_ms else 0.0
-        updated_at = self.updated_at_ms / 1000 if self.updated_at_ms else (
-            created_at)
-        finished_at = (
-            self.completed_at_ms / 1000
-            if self.terminal and self.completed_at_ms else None
+        return _bridge.call(
+            'model_and_replay.build_public_task',
+            {
+                'task_id': self.task_id,
+                'status': self.status,
+                'conv_id': self.conv_id,
+                'content': self.content,
+                'thinking': self.thinking,
+                'error': self.error,
+                'metadata': self.metadata,
+                'created_at_ms': self.created_at_ms,
+                'updated_at_ms': self.updated_at_ms,
+                'completed_at_ms': self.completed_at_ms,
+                'event_replay': dict(self.event_replay),
+                'terminal': self.terminal,
+            },
         )
-        task = {
-            'id': self.task_id,
-            'kind': 'chat',
-            'status': self.status,
-            'convId': self.conv_id,
-            'content': self.content,
-            'thinking': self.thinking,
-            'error': self.error,
-            'created_at': created_at,
-            'updated_at': updated_at,
-            'finished_at': finished_at,
-            'event_replay': dict(self.event_replay),
-            'meta': {'convId': self.conv_id} if self.conv_id else {},
-        }
-        for field in _PUBLIC_RESULT_METADATA_FIELDS:
-            if field in self.metadata:
-                task[field] = self.metadata[field]
-        return task
 
     def replay_payload(self, cursor: Any) -> dict:
         """Read one bounded cold page and return the shared replay wire shape."""
@@ -213,56 +155,50 @@ class DurableChatTaskSnapshot:
         base_cursor = int(self.event_replay['base_cursor'])
         boundary = int(self.event_replay['next_cursor'])
         effective = max(base_cursor, min(requested, boundary))
-        rows = []
-        if effective < boundary:
-            rows = read_events(
+        rows = (
+            read_events(
                 self.task_id,
                 since_event_id=effective - 1,
                 limit=DURABLE_CHAT_REPLAY_FETCH_LIMIT,
                 raise_on_error=True,
             )
-
-        events = []
-        for row in rows:
-            sequence = int(row.get('event_id'))
-            # ``event.bounds`` and this page are separate read transactions.
-            # Do not mix a concurrently appended row into the older boundary;
-            # a running reader refreshes the snapshot on its next iteration.
-            if sequence < effective or sequence >= boundary:
-                continue
-            payload = row.get('payload')
-            if not isinstance(payload, Mapping):
-                raise ValueError(
-                    f'durable task event {sequence} is not an object')
-            event = dict(payload)
-            event['seq'] = sequence
-            events.append(event)
-
-        extras = {
-            'taskId': self.task_id,
-            'createdAt': self.created_at_ms,
-            'updatedAt': self.updated_at_ms or self.created_at_ms,
-        }
-        request_id = self.metadata.get('requestId')
-        if request_id:
-            extras['requestId'] = request_id
-        model = self.metadata.get('model')
-        if model:
-            extras['model'] = model
-        if self.terminal:
-            extras['finishedAt'] = self.completed_at_ms
-            if self.error is not None:
-                extras['error'] = self.error
-
+            if effective < boundary else []
+        )
+        built = _bridge.call(
+            'lifecycle_and_delivery.durable_replay_build_page_inputs',
+            {
+                'task_id': self.task_id,
+                'status': self.status,
+                'terminal': self.terminal,
+                'created_at_ms': self.created_at_ms,
+                'updated_at_ms': self.updated_at_ms,
+                'completed_at_ms': self.completed_at_ms,
+                'error': self.error,
+                'metadata': self.metadata,
+                'base_cursor': base_cursor,
+                'boundary': boundary,
+                'requested_cursor': requested,
+                'rows': [
+                    {
+                        'event_id': row.get('event_id'),
+                        'payload': (dict(row['payload'])
+                                    if isinstance(row.get('payload'), Mapping)
+                                    else row.get('payload')),
+                    }
+                    for row in rows
+                ],
+            },
+            sanitize=True,
+        )
         page = TaskReplayPage(
-            events=events,
+            events=built['events'],
             next_cursor=boundary,
             run_status=self.status,
             done=self.terminal,
             requested_cursor=requested,
-            cursor_reset=effective != requested,
+            cursor_reset=bool(built['cursor_reset']),
         )
-        payload = page.payload(extras)
+        payload = page.payload(built['extras'])
         return (
             self.enrich_terminal_payload(payload)
             if self.terminal_payload_loaded else payload
@@ -312,29 +248,18 @@ class DurableChatTaskSnapshot:
         """Attach cumulative truth only to a caught-up terminal projection."""
         if not self.terminal or not self.terminal_payload_loaded:
             return payload
-        enriched = dict(payload)
-        if self.content:
-            enriched['content'] = self.content
-        if self.thinking:
-            enriched['thinking'] = self.thinking
-        if self.error is not None:
-            enriched['error'] = self.error
-        events = []
-        for source in payload.get('events') or []:
-            event = dict(source) if isinstance(source, Mapping) else source
-            if (isinstance(event, dict)
-                    and event.get('type') in TASK_REPLAY_TERMINAL_EVENT_TYPES):
-                # Streaming deltas may already be reclaimed. The terminal
-                # frame therefore carries the cumulative durable projection.
-                if self.content:
-                    event.setdefault('content', self.content)
-                if self.thinking:
-                    event.setdefault('thinking', self.thinking)
-                if self.error is not None:
-                    event.setdefault('error', self.error)
-            events.append(event)
-        enriched['events'] = events
-        return enriched
+        return _bridge.call(
+            'model_and_replay.enrich_terminal_payload',
+            {
+                'payload': payload,
+                'terminal': self.terminal,
+                'terminal_payload_loaded': self.terminal_payload_loaded,
+                'content': self.content,
+                'thinking': self.thinking,
+                'error': self.error,
+                'terminal_event_types': sorted(TASK_REPLAY_TERMINAL_EVENT_TYPES),
+            },
+        )
 
 
 def _snapshot_from_value(
@@ -346,65 +271,84 @@ def _snapshot_from_value(
     event_replay: dict[str, int],
     terminal_payload_loaded: bool,
 ) -> DurableChatTaskSnapshot:
-    metadata = _json_object(
-        value.get('metadata'), task_id=task_id, field='metadata')
-    status = str(value.get('status') or 'running').lower()
-    created_at_ms = _nonnegative_milliseconds(value.get('created_at'))
-    completed_at_ms = _nonnegative_milliseconds(value.get('completed_at'))
-    updated_at_ms = record_updated_at_ms or completed_at_ms or created_at_ms
+    meta_raw = value.get('metadata')
+    norm = _bridge.call(
+        'lifecycle_and_delivery.durable_replay_normalize_snapshot',
+        {
+            'value': {
+                'metadata': dict(meta_raw) if isinstance(meta_raw, Mapping) else meta_raw,
+                'status': value.get('status'),
+                'created_at': value.get('created_at'),
+                'completed_at': value.get('completed_at'),
+                'conv_id': value.get('conv_id'),
+                'content': value.get('content'),
+                'thinking': value.get('thinking'),
+            },
+            'record_updated_at_ms': record_updated_at_ms,
+        },
+        sanitize=True,
+    )
+    if norm.get('metadata_warning'):
+        logger.warning(
+            '[DurableTaskReplay] invalid metadata task=%s: %s',
+            task_log_tag(task_id), norm['metadata_warning'],
+        )
     return DurableChatTaskSnapshot(
         task_id=task_id,
         user_id=int(user_id),
-        status=status,
-        conv_id=str(value.get('conv_id') or ''),
-        content=(value.get('content')
-                 if isinstance(value.get('content'), str) else ''),
-        thinking=(value.get('thinking')
-                  if isinstance(value.get('thinking'), str) else ''),
+        status=norm['status'],
+        conv_id=norm['conv_id'],
+        content=norm['content'],
+        thinking=norm['thinking'],
         error=error_from_json(value.get('error')),
-        metadata=metadata,
-        created_at_ms=created_at_ms,
-        updated_at_ms=updated_at_ms,
-        completed_at_ms=completed_at_ms,
+        metadata=norm['metadata'],
+        created_at_ms=norm['created_at_ms'],
+        updated_at_ms=norm['updated_at_ms'],
+        completed_at_ms=norm['completed_at_ms'],
         event_replay=dict(event_replay),
         terminal_payload_loaded=bool(terminal_payload_loaded),
     )
 
 
 def _bound_attempt(snapshot: DurableChatTaskSnapshot, metadata: Mapping[str, Any]):
-    """The attempt a conversation row names, while that attempt still owns this task.
-
-    A running row names its live attempt; a row restart recovery retired names
-    the attempt recovery settled. A row its own attempt settled names none.
-    """
-    if snapshot.terminal and snapshot.status != _RECOVERY_RETIRED_STATUS:
-        return None
-    turn_id, attempt_id = metadata.get('turnId'), metadata.get('attemptId')
-    if (not snapshot.conv_id
-            or not isinstance(turn_id, str) or not turn_id
-            or not isinstance(attempt_id, str) or not attempt_id):
+    """The attempt a conversation row names, while that attempt still owns this task."""
+    meta_dict = dict(metadata) if isinstance(metadata, Mapping) else {}
+    pre = _bridge.call(
+        'lifecycle_and_delivery.durable_replay_check_bound_attempt',
+        {
+            'terminal': snapshot.terminal,
+            'status': snapshot.status,
+            'conv_id': snapshot.conv_id,
+            'task_id': snapshot.task_id,
+            'metadata': meta_dict,
+            'attempt': None,
+        },
+        sanitize=True,
+    )
+    if not pre['eligible']:
         return None
     from lib import turn_lifecycle
     try:
-        attempt = turn_lifecycle.get_attempt(attempt_id, user_id=snapshot.user_id)
+        attempt = turn_lifecycle.get_attempt(pre['attempt_id'], user_id=snapshot.user_id)
     except turn_lifecycle.LifecycleNotFound:
         return None
-    owned_statuses = {snapshot.status} if snapshot.terminal else _LIVE_ATTEMPT_STATUSES
-    if (attempt.get('taskId') != snapshot.task_id or attempt.get('turnId') != turn_id
-            or attempt.get('conversationId') != snapshot.conv_id
-            or attempt.get('status') not in owned_statuses):
-        return None
-    return attempt
+    post = _bridge.call(
+        'lifecycle_and_delivery.durable_replay_check_bound_attempt',
+        {
+            'terminal': snapshot.terminal,
+            'status': snapshot.status,
+            'conv_id': snapshot.conv_id,
+            'task_id': snapshot.task_id,
+            'metadata': meta_dict,
+            'attempt': dict(attempt) if isinstance(attempt, Mapping) else None,
+        },
+        sanitize=True,
+    )
+    return attempt if post['matched'] else None
 
 
 def _with_turn_projection(snapshot: DurableChatTaskSnapshot) -> DurableChatTaskSnapshot:
-    """Serve a running or restart-retired conversation attempt from its Turn and attempt.
-
-    Its running checkpoints are no part of its visible state, so this view does
-    not depend on how recently one was written. Rows their own attempt settled,
-    rows of tasks without a conversation and rows whose attempt no longer owns
-    its Turn are returned unchanged.
-    """
+    """Serve a running or restart-retired conversation attempt from its Turn and attempt."""
     attempt = _bound_attempt(snapshot, snapshot.metadata)
     if attempt is None:
         return snapshot
@@ -414,21 +358,25 @@ def _with_turn_projection(snapshot: DurableChatTaskSnapshot) -> DurableChatTaskS
             snapshot.conv_id, attempt['turnId'], user_id=snapshot.user_id)
     except turn_lifecycle.LifecycleNotFound:
         return snapshot
-    if turn.get('currentAttemptId') != attempt['attemptId']:
+    merged = _bridge.call(
+        'lifecycle_and_delivery.durable_replay_merge_turn_projection',
+        {
+            'attempt': dict(attempt),
+            'turn': dict(turn) if isinstance(turn, Mapping) else {},
+            'metadata': snapshot.metadata,
+            'snapshot_updated_at_ms': snapshot.updated_at_ms,
+        },
+        sanitize=True,
+    )
+    if not merged['matched']:
         return snapshot
-    projection = turn.get('projection') if isinstance(turn.get('projection'), Mapping) else {}
-    metadata = dict(snapshot.metadata)
-    for field in _TURN_PROJECTION_PUBLIC_FIELDS:
-        if field in projection:
-            metadata[field] = projection[field]
-    turn_updated_at_ms = _nonnegative_milliseconds(turn.get('updatedAt'))
     return dataclasses.replace(
         snapshot,
-        status=str(attempt['status']),
-        content=projection['content'] if isinstance(projection.get('content'), str) else '',
-        thinking=projection['thinking'] if isinstance(projection.get('thinking'), str) else '',
-        metadata=metadata,
-        updated_at_ms=max(snapshot.updated_at_ms, turn_updated_at_ms),
+        status=merged['status'],
+        content=merged['content'],
+        thinking=merged['thinking'],
+        metadata=merged['metadata'],
+        updated_at_ms=merged['updated_at_ms'],
     )
 
 

@@ -7,6 +7,8 @@ reproducible from current authority (``retained_images_reproducible``).
 """
 from __future__ import annotations
 
+from lib.tasks_pkg import _core_rust_bridge as _bridge
+
 _TEXT_BLOCK_TYPES = frozenset({'text', 'input_text', 'output_text'})
 
 
@@ -47,14 +49,9 @@ def _image_url(block):
 
 
 def _inline_payloads(messages):
-    payloads = set()
-    for message in messages:
-        content = message.get('content') if isinstance(message, dict) else None
-        for block in content if isinstance(content, list) else ():
-            url = _image_url(block)
-            if url is not None and url.startswith('data:'):
-                payloads.add(url.partition(',')[2])
-    return payloads
+    return set(_bridge.call('execution_and_rounds.extract_inline_image_payloads', {
+        'messages': list(messages or ()),
+    }))
 
 
 def _source_payloads(sources, *, user_id):

@@ -28,17 +28,10 @@ from lib.agent_core.events import EventType, Phase, build_event, emit_phase
 from lib.error_envelope import make_envelope
 from lib.log import get_logger, task_log_tag
 from lib.project_mod.process_group import escaped_descendant_groups, retire_process_group
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
 from lib.tasks_pkg.manager import append_event
 
 logger = get_logger(__name__)
-
-_ALLOWED_RUNTIMES = frozenset({
-    ('acp', 'antigravity'),
-})
-_HANDOFF_MAX_PRIOR_TURNS = 12
-_HANDOFF_MAX_TURN_CHARS = 2000
-_HANDOFF_MAX_TOTAL_CHARS = 12000
-
 
 _ENVELOPE_KIND_MAP: dict[str, tuple[str, str, bool]] = {
     'antigravity_login_required': ('oauth_reauth', 'warning', False),
@@ -66,17 +59,18 @@ class ExternalRuntimeError(RuntimeError):
         self.hint = hint
 
     def to_envelope(self, *, model: str = '', context: str = 'external-runtime') -> dict[str, Any]:
-        envelope_kind, severity, retryable = _ENVELOPE_KIND_MAP.get(
-            self.kind, ('task_start_failed', 'error', False),
+        spec = _core_bridge.call(
+            'runtime_and_workspace.external_runtime_error_envelope_spec',
+            {'kind': self.kind},
         )
         return make_envelope(
-            envelope_kind,
+            spec['envelope_kind'],
             detail=self.detail,
             model=model,
             context=context,
             source='tofu-agent-runtime',
-            severity=severity,
-            retryable=retryable,
+            severity=spec['severity'],
+            retryable=spec['retryable'],
             hint=self.hint,
             extensions={'externalRuntimeErrorKind': self.kind},
         )
@@ -84,16 +78,15 @@ class ExternalRuntimeError(RuntimeError):
 
 def parse_external_runtime(config: Mapping[str, Any] | None) -> dict[str, str] | None:
     """Return normalized ``{runtime, subscription}`` when config selects an external CLI runtime."""
-    if not isinstance(config, Mapping):
-        return None
-    raw = config.get('externalRuntime')
-    if not isinstance(raw, Mapping):
-        return None
-    runtime = str(raw.get('runtime') or '').strip()
-    subscription = str(raw.get('subscription') or '').strip()
-    if (runtime, subscription) not in _ALLOWED_RUNTIMES:
-        return None
-    return {'runtime': runtime, 'subscription': subscription}
+    raw_cfg = None
+    if isinstance(config, Mapping):
+        raw = config.get('externalRuntime')
+        raw_cfg = {'externalRuntime': dict(raw) if isinstance(raw, Mapping) else raw}
+    return _core_bridge.call(
+        'runtime_and_workspace.parse_external_runtime',
+        {'config': raw_cfg},
+        sanitize=True,
+    )
 
 
 def validate_external_runtime_task(
@@ -112,17 +105,16 @@ def validate_external_runtime_task(
             'external_runtime_invalid',
             'Unsupported external runtime selection.',
         )
-    if (
-        is_child
-        or transient
-        or config.get('autopilot')
-        or config.get('flowDefinition')
-        or config.get('flowBuiltin')
-        or config.get('flowId')
-        or config.get('activeFlow')
-        or config.get('_coordinatorSource')
-        or config.get('_projectDispatchAdmission')
-        or config.get('_scheduledJob')
+    interactive_flags = {
+        key: bool(config.get(key))
+        for key in (
+            'autopilot', 'flowDefinition', 'flowBuiltin', 'flowId', 'activeFlow',
+            '_coordinatorSource', '_projectDispatchAdmission', '_scheduledJob',
+        )
+    }
+    if _core_bridge.call(
+        'runtime_and_workspace.check_external_runtime_interactive_only',
+        {'config': interactive_flags, 'is_child': bool(is_child), 'transient': bool(transient)},
     ):
         raise ExternalRuntimeError(
             'external_runtime_interactive_only',
@@ -221,108 +213,27 @@ def resolve_agent_runtime_binary() -> Path:
     )
 
 
-def _message_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get('type') == 'text':
-                text = block.get('text')
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
-        return '\n'.join(parts).strip()
-    return ''
-
-
 def extract_turn_prompt_and_handoff(
     messages: list[dict[str, Any]],
 ) -> tuple[str, dict[str, Any] | None]:
     """Split Tofu messages into the current user prompt and a bounded prior-turn handoff."""
-    last_user_idx = None
-    for idx in range(len(messages) - 1, -1, -1):
-        msg = messages[idx]
-        if isinstance(msg, dict) and msg.get('role') == 'user':
-            last_user_idx = idx
-            break
-    if last_user_idx is None:
-        raise ExternalRuntimeError(
-            'external_runtime_empty_prompt',
-            '没有找到可发送给 Antigravity 的用户消息。',
-        )
-    prompt_text = _message_text(messages[last_user_idx].get('content'))
-    if not prompt_text:
-        raise ExternalRuntimeError(
-            'external_runtime_empty_prompt',
-            'Antigravity 当前仅支持发送非空文本消息。',
-            hint='请输入文字说明后再发送。',
-        )
-
-    prior_lines: list[str] = []
-    covered_ids: list[str] = []
-    prior_messages = [
-        msg for msg in messages[:last_user_idx]
-        if isinstance(msg, dict) and msg.get('role') in {'user', 'assistant'}
-    ]
-    total_chars = 0
-    for index, msg in enumerate(prior_messages[-_HANDOFF_MAX_PRIOR_TURNS:]):
-        text = _message_text(msg.get('content'))
-        if not text:
-            continue
-        if len(text) > _HANDOFF_MAX_TURN_CHARS:
-            text = text[:_HANDOFF_MAX_TURN_CHARS] + '…'
-        role = 'User' if msg.get('role') == 'user' else 'Assistant'
-        line = f'{role}: {text}'
-        if total_chars + len(line) > _HANDOFF_MAX_TOTAL_CHARS:
-            break
-        prior_lines.append(line)
-        total_chars += len(line)
-        turn_id = str(msg.get('_msgId') or f'msg-{index}')
-        covered_ids.append(turn_id)
-
-    if not prior_lines:
-        return prompt_text, None
-    handoff = {
-        'objective': 'Continue the existing conversation using the prior turns below.',
-        'completed': prior_lines,
-        'covered_turn_ids': covered_ids,
-    }
-    return prompt_text, handoff
+    res = _core_bridge.call(
+        'runtime_and_workspace.extract_turn_prompt_and_handoff',
+        {'messages': list(messages) if messages else []},
+        sanitize=True,
+    )
+    if 'error' in res:
+        err = res['error']
+        raise ExternalRuntimeError(err['kind'], err['detail'], hint=err.get('hint', ''))
+    return res['prompt'], res['handoff']
 
 
 def _map_runtime_error(kind: str, message: str) -> ExternalRuntimeError:
-    if kind in {'runtime_auth_required', 'antigravity_login_required', 'login_required'}:
-        return ExternalRuntimeError(
-            'antigravity_login_required',
-            'Antigravity 本机登录已失效或未完成认证。',
-            hint=(
-                '请前往「设置 → 订阅登录 → Antigravity」重新连接，或在宿主机运行 `agy acp --login` 后重试。\n'
-                'Reconnect Antigravity in Settings → Subscription Login, or run `agy acp --login` on the host.'
-            ),
-        )
-    if kind in {'antigravity_cli_missing', 'missing_cli'}:
-        return ExternalRuntimeError(
-            'antigravity_cli_missing',
-            '宿主机未检测到 Antigravity CLI (`agy`)。',
-            hint=(
-                '请前往「设置 → 订阅登录 → Antigravity」安装官方 CLI 后重试。\n'
-                'Install the official Antigravity CLI in Settings → Subscription Login and retry.'
-            ),
-        )
-    if kind == 'runtime_unsupported':
-        return ExternalRuntimeError(
-            'external_runtime_unsupported',
-            f'Antigravity 运行时不支持当前操作：{message or kind}',
-        )
-    return ExternalRuntimeError(
-        'external_runtime_unavailable',
-        f'Antigravity 运行时调用失败（{kind or "unavailable"}）'
-        + (f'：{message}' if message else ''),
-        hint=(
-            '请检查本机 `agy` 状态或稍后重试。\n'
-            'Check local `agy` CLI health in Settings → Subscription Login and retry.'
-        ),
+    spec = _core_bridge.call(
+        'runtime_and_workspace.map_external_runtime_error',
+        {'kind': str(kind or ''), 'message': str(message or '')},
     )
+    return ExternalRuntimeError(spec['kind'], spec['detail'], hint=spec.get('hint', ''))
 
 
 class _LiveRuntimeSession:

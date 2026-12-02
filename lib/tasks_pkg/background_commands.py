@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import contextvars
 import os
-import shlex
 import shutil
 import threading
 import time
@@ -45,6 +44,7 @@ from typing import Any, NamedTuple
 
 from lib.json_store import locked_path, read_json, write_json_atomic
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tools.resource_policy import tool_result_cache_capacity
 
 logger = get_logger(__name__)
@@ -518,43 +518,44 @@ def note_run_result_seen(command_id: str, *, task_id: str) -> None:
 
 
 def _prune_finished() -> None:
-    """Bound only replayable completed history, with _lock held.
-
-    Active commands and unpublished results never compete with history for
-    admission. Failed delivery stays registered for retry and batch fencing.
-    The shared launch-probed receipt budget sizes history, never execution.
-    """
-    finished = [(cid, entry) for cid, entry in _registry.items()
-                if entry['done'].is_set()
-                and entry['state']['delivery_status'] in _SETTLED_DELIVERY]
-    excess = len(finished) - tool_result_cache_capacity()
-    if excess > 0:
-        finished.sort(key=lambda item: item[1]['state']['finished_at'])
-        for cid, _ in finished[:excess]:
-            del _registry[cid]
+    """Bound only replayable completed history, with _lock held."""
+    entries = [
+        {
+            'command_id': cid,
+            'done': entry['done'].is_set(),
+            'delivery_status': entry['state'].get('delivery_status'),
+            'finished_at': entry['state'].get('finished_at'),
+        }
+        for cid, entry in _registry.items()
+    ]
+    for cid in _bridge.call('runtime_and_workspace.select_prune_finished_ids', {
+        'entries': entries,
+        'capacity': tool_result_cache_capacity(),
+    }):
+        _registry.pop(cid, None)
 
 
 def _owned(entry: dict | None, user_id: Any) -> bool:
-    # None is the explicit anonymous/headless scope, never a privileged bypass.
     return entry is not None and entry['user_id'] == user_id
 
 
 def _snapshot(command_id: str, entry: dict) -> dict[str, Any]:
     state = entry['state']
-    finished = entry['done'].is_set()
-    # Activity shows a command under the conversation it ran in, which for a
-    # child invocation is not the conversation that receives its completion.
-    return {
-        'command_id': command_id, 'command': state['command'],
+    return _bridge.call('runtime_and_workspace.build_command_snapshot', {
+        'command_id': command_id,
+        'state': {
+            'command': state.get('command'),
+            'result': state.get('result'),
+            'error': state.get('error'),
+            'started_at': state.get('started_at'),
+            'finished_at': state.get('finished_at'),
+            'delivery_status': state.get('delivery_status'),
+        },
         'conv_id': entry.get('origin_conv_id', entry.get('conv_id', '')),
         'launch_task_id': entry.get('launch_task_id', ''),
-        'status': 'completed' if finished else 'running',
-        'result': state['result'] if finished else None,
-        'error': state['error'], 'started_at': state['started_at'],
-        'delivery_status': state['delivery_status'],
-        'elapsed_s': round((state['finished_at'] or time.time())
-                           - state['started_at'], 1),
-    }
+        'finished': entry['done'].is_set(),
+        'now': time.time(),
+    })
 
 
 def check_background_command(command_id: str, *, user_id: Any = None,
@@ -765,9 +766,12 @@ def retry_failed_background_deliveries() -> int:
                 state.pop('delivery_inflight', None)
                 state['delivery_status'] = status
                 if status == 'failed':
-                    attempts = min(9, state.get('delivery_retry_attempts', 0) + 1)
-                    state['delivery_retry_attempts'] = attempts
-                    state['delivery_retry_at'] = time.monotonic() + min(300.0, 2.0 ** attempts)
+                    backoff = _bridge.call('runtime_and_workspace.compute_delivery_retry_backoff', {
+                        'prev_attempts': state.get('delivery_retry_attempts', 0),
+                        'now_mono': time.monotonic(),
+                    })
+                    state['delivery_retry_attempts'] = backoff['attempts']
+                    state['delivery_retry_at'] = backoff['retry_at']
                 else:
                     state.pop('delivery_retry_at', None)
                     state.pop('delivery_retry_attempts', None)
@@ -870,24 +874,16 @@ class _RecordRedaction(NamedTuple):
     withheld: str = ''
 
 
-_WITHHELD_UNRECORDED = (
-    'Output withheld (credential_record_missing): this record does not say '
-    'which vault credentials the command received, so its output cannot be '
-    'scrubbed of their values. The exit status is kept; inspect the '
-    "command's effects instead of its output")
-
-
 def _recorded_redaction(record: dict) -> _RecordRedaction:
-    """Redaction for a record read without its launching worker's values.
-
-    Startup recovery and reattached watchers use it. A vault read failure
-    propagates so recovery retries rather than delivering unscrubbed output.
-    """
+    """Redaction for a record read without its launching worker's values."""
     recorded = record.get('credentials')
     if recorded == {}:
         return _RecordRedaction()
     if not isinstance(recorded, dict):
-        return _RecordRedaction(withheld=_WITHHELD_UNRECORDED)
+        return _RecordRedaction(withheld=_bridge.call(
+            'runtime_and_workspace.withheld_redaction_message',
+            {'kind': 'unrecorded', 'detail': ''},
+        ))
     from lib.credentials_vault import (
         RecordedCredentialUnavailable, resolve_recorded_run_command_env)
     from lib.project_mod.run_command import credential_redactor
@@ -895,11 +891,10 @@ def _recorded_redaction(record: dict) -> _RecordRedaction:
         return _RecordRedaction(credential_redactor(
             resolve_recorded_run_command_env(recorded)))
     except RecordedCredentialUnavailable as unavailable:
-        return _RecordRedaction(withheld=(
-            f'Output withheld (credential_unresolvable): {unavailable} after '
-            'this command started, so its output cannot be scrubbed of the '
-            "value it received. The exit status is kept; inspect the command's "
-            'effects instead of its output'))
+        return _RecordRedaction(withheld=_bridge.call(
+            'runtime_and_workspace.withheld_redaction_message',
+            {'kind': 'unresolvable', 'detail': str(unavailable)},
+        ))
 
 
 def _injected_redaction(record: dict) -> _RecordRedaction:
@@ -925,8 +920,9 @@ def _read_record(rdir: str) -> dict | None:
 
 def is_background_command_id(value: Any) -> bool:
     """Whether ``value`` has the shape minted for a handle: ``bg_`` and 12 lowercase hex."""
-    return (isinstance(value, str) and len(value) == 15 and value.startswith('bg_')
-            and all(char in '0123456789abcdef' for char in value[3:]))
+    return bool(_bridge.call('runtime_and_workspace.is_background_command_id', {
+        'value': value if isinstance(value, str) else None,
+    }))
 
 
 def recorded_background_command(command_id: str, *, user_id: Any,
@@ -961,16 +957,13 @@ def _remove_record_dir(rdir: str) -> None:
 
 
 def _wrap_for_record(command: str, paths: dict) -> str:
-    """POSIX wrapper: streams to files, exit code to a sentinel.
-
-    The subshell shares the process group the upstream spawn creates
-    (start_new_session), so tree-kill semantics are unchanged; killing the
-    wrapper prevents the sentinel from being written, which the reattach
-    path correctly reads as "died before completion".
-    """
-    return (f'( {command}\n) > {shlex.quote(paths["stdout"])} '
-            f'2> {shlex.quote(paths["stderr"])}; '
-            f'printf %s "$?" > {shlex.quote(paths["exit"])}')
+    """POSIX wrapper: streams to files, exit code to a sentinel."""
+    return _bridge.call('runtime_and_workspace.wrap_for_record', {
+        'command': command,
+        'stdout_path': paths['stdout'],
+        'stderr_path': paths['stderr'],
+        'exit_path': paths['exit'],
+    })
 
 
 def _read_bounded(path: str, redactor: Any = None) -> str:
@@ -1016,21 +1009,14 @@ def _read_exit_code(paths: dict) -> int | None:
 
 
 def _runner_observation(result: str) -> tuple[str, int] | None:
-    """The shell's own output and exit status from the runner's result.
-
-    The wrapper writes the exit sentinel only after the command ran. A shell
-    that rejects the script first (a syntax error anywhere in the command)
-    or dies before the sentinel still reported its real status to the
-    runner, and its diagnostics went to the runner's pipes rather than the
-    record files. ``None`` when the result carries no terminal status.
-    """
+    """The shell's own output and exit status from the runner's result."""
     from lib.background_command_projection import command_result_status
     status = command_result_status(result)
-    header, separator, rest = result.partition('\n')
-    if (not status or status['timedOut'] or status['interrupted']
-            or not separator or not header.startswith('$ ')):
-        return None
-    return rest[:rest.rfind('\n[exit code:')].strip(), status['exitCode']
+    obs = _bridge.call('runtime_and_workspace.extract_runner_observation', {
+        'result': result,
+        'status': status,
+    })
+    return (obs[0], obs[1]) if obs is not None else None
 
 
 def _result_from_record(record: dict, paths: dict, *, aborted: bool = False,

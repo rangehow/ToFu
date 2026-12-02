@@ -64,42 +64,22 @@ import os
 
 from lib.cost import normalize_usage
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
-# The read band that counts as "pinned at the system+tools floor". The live
-# floor is ~28k-74k depending on system/tool size; a healthy warm round reads
-# back the whole body (150k-300k). 90k cleanly separates the two populations.
 _FLOOR_READ_HI = 90_000
-# A floor-collapse re-bills the body as cache_creation; a benign small
-# editable-tail write is a few thousand tokens. 20k separates them.
 _FLOOR_WRITE_LO = 20_000
 
 
 def floor_retry_enabled() -> bool:
-    """True when the floor-collapse resend mitigation is enabled.
-
-    **DEFAULT OFF (2026-07-23)**: the mitigation drove the *reported* floor%
-    to zero by ADOPTING the resend's usage while silently discarding the first
-    attempt's (billed) usage — but the gateway charged for BOTH. With honest
-    accounting now landed (``_extra_billing_rounds`` propagated into
-    ``api_rounds`` / ``accumulated_usage`` / ``compute_cost``), the per-request
-    expected cost of a resend is strictly HIGHER than doing nothing. Cost
-    minimisation is the North-Star; report-only wins do not justify default-on.
-    Set ``TOFU_CACHE_FLOOR_RETRY=1`` to opt in for future controlled A/B tests.
-    """
+    """True when the floor-collapse resend mitigation is enabled."""
     raw = (os.environ.get('TOFU_CACHE_FLOOR_RETRY', '0') or '0').strip().lower()
     return raw in ('1', 'true', 'yes', 'on')
 
 
 def floor_retry_max() -> int:
-    """Max identical resends per collapsing round (default 2, hard-capped 3).
-
-    DEFAULT 2 (2026-07-20): acceptance showed some collapses recover only on
-    the SECOND resend because the first resend itself hit a gateway 503 — a
-    cap of 1 would let those rounds slip through. The stop-on-throttle guard +
-    the hard cap of 3 keep the cost bounded.
-    """
+    """Max identical resends per collapsing round (default 2, hard-capped 3)."""
     raw = (os.environ.get('TOFU_CACHE_FLOOR_RETRY_MAX', '2') or '2').strip()
     try:
         n = int(raw)
@@ -116,42 +96,26 @@ def _cache_tokens(usage) -> tuple[int, int]:
 
 
 def is_floor_collapse(usage) -> bool:
-    """True when this round's cache_read is pinned at the floor with a big
-    body re-bill — the symptom a resend can recover."""
+    """True when this round's cache_read is pinned at the floor with a big body re-bill."""
     cr, cw = _cache_tokens(usage)
-    return cw > _FLOOR_WRITE_LO and cr <= _FLOOR_READ_HI
+    return bool(_bridge.call('execution_and_rounds.is_floor_collapse', {
+        'cache_read': cr,
+        'cache_write': cw,
+    }))
 
 
 def wire_prefix_stable(conv_id, usage, *, user_id: int) -> bool:
-    """True when the round's wire prefix is byte-IDENTICAL to the previous
-    round — so a resend of the same body is legitimate (not masking a real
-    client-side prefix change).
-
-    The proof lives in ``usage['_wire_fp']`` (the post-translation fingerprint
-    captured in prepare_request). We compare it against the conversation's
-    PREVIOUS stored fingerprint held by the cache-tracking state — WITHOUT
-    mutating that state (``detect_cache_break`` is the sole writer, called
-    later in the same round). Absent a fingerprint we conservatively return
-    False (never resend on unproven-stable bytes).
-
-    ``wire_fp`` (``canonical_messages``) is deliberately LOSSY — it is the SAME
-    signal ``detect_cache_break`` uses to EARN the "server-side stochastic"
-    label rather than reach it by elimination, which is exactly the collapse
-    class a resend recovers. A false "stable" would at worst waste one capped
-    resend; a false "unstable" only forgoes the mitigation — both safe.
-    """
+    """True when the round's wire prefix is byte-IDENTICAL to the previous round."""
     u = usage or {}
     cur_fp = u.get('_wire_fp')
-    if cur_fp is None:
-        return False
-    if not conv_id:
+    if cur_fp is None or not conv_id:
         return False
     try:
         from lib.tasks_pkg.cache_tracking._state import (
             _cache_lock,
             _cache_states,
+            _state_key,
         )
-        from lib.tasks_pkg.cache_tracking._state import _state_key
         key = _state_key(conv_id, user_id=user_id)
         with _cache_lock:
             prev = _cache_states.get(key)
@@ -161,10 +125,7 @@ def wire_prefix_stable(conv_id, usage, *, user_id: int) -> bool:
         return False
     if not prev_fp:
         return False
-    # Byte-stable when the OVERLAPPING prefix is identical. The current round
-    # appended new tail messages, so cur_fp is a superset; compare the shared
-    # prefix by position (the same contract diff_canonical uses).
-    n = min(len(prev_fp), len(cur_fp))
-    if n == 0:
-        return False
-    return list(prev_fp[:n]) == list(cur_fp[:n])
+    return bool(_bridge.call('execution_and_rounds.wire_prefix_stable', {
+        'prev_fp': list(prev_fp),
+        'cur_fp': list(cur_fp),
+    }))

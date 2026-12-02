@@ -18,8 +18,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import os
-import re
-import shlex
 from pathlib import Path
 import time
 
@@ -28,6 +26,7 @@ from lib.git_checkpoint_policy import FORBIDDEN_CHECKPOINT_ROOTS, git_policy_env
 from lib.log import get_logger
 
 from lib.observability import observe_task_completion
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 logger = get_logger(__name__)
 _MAX_EVIDENCE = 200
 _SCHEMA = 'tofu.workspace-delivery/v1'
@@ -80,42 +79,30 @@ def _check_workspace_cancelled(task: dict) -> None:
         raise AbortedError('Task cancelled during workspace admission')
 
 
+def _outcome_pair(task: dict) -> dict:
+    from lib.turn_verdict import derive_task_verdict
+    verdict = derive_task_verdict(task)
+    return _bridge.call('lifecycle_and_delivery.workspace_task_outcome', {
+        'status': str(task.get('status') or ''),
+        'aborted': bool(task.get('aborted')),
+        'finish_reason': str(task.get('finishReason') or ''),
+        'verdict_status': getattr(verdict.status, 'value', str(verdict.status or '')),
+        'verdict_cause': str(verdict.cause or ''),
+        'verdict_evidence': getattr(verdict.evidence, 'value', str(verdict.evidence or '')),
+    })
+
+
 def task_outcome(task: dict) -> str:
     """Only the canonical completed verdict can authorize publication."""
-    from lib.turn_verdict import TurnStatus, derive_task_verdict
-
-    verdict = derive_task_verdict(task)
-    if verdict.cause == 'internal_fence_abort':
-        return 'failed'
-    if (task.get('aborted') or task.get('status') in {'aborted', 'cancelled'}
-            or task.get('finishReason') in {'aborted', 'cancelled'}):
-        return 'cancelled'
-    if (task.get('status') in {'done', 'completed', 'success'}
-            and verdict.status is TurnStatus.COMPLETED):
-        return 'completed'
-    return 'failed'
+    return str(_outcome_pair(task)['task_outcome'])
 
 
-# A server restart pauses an attempt; the resumed attempt of the same workspace
-# task owns the outcome (docs/modules/project_integration.md, "Restart is not a
-# task outcome").
 RESTART_INTERRUPTED = 'interrupted'
 
 
 def workspace_outcome(task: dict) -> str:
-    """The workspace delivery outcome of one attempt, read from its abort cause.
-
-    The abort site stamps ``_abort_reason`` and the canonical verdict reads it:
-    ``server_shutdown`` is a SYSTEM_RECOVERY interruption. Restart recovery
-    marks a task result it found unsettled ``interrupted``. Neither is a Stop or
-    a failure. Project Brain work statuses read it too (``settle_work_item``).
-    """
-    from lib.turn_verdict import TurnTerminationEvidence, derive_task_verdict
-
-    if (task.get('status') == 'interrupted'
-            or derive_task_verdict(task).evidence is TurnTerminationEvidence.SYSTEM_RECOVERY):
-        return RESTART_INTERRUPTED
-    return task_outcome(task)
+    """The workspace delivery outcome of one attempt, read from its abort cause."""
+    return str(_outcome_pair(task)['workspace_outcome'])
 
 
 def _local_path(value) -> str:
@@ -231,30 +218,26 @@ def _git_dir_identity(root: str) -> tuple[int, int] | None:
     return status.st_dev, status.st_ino
 
 
+def _rust_isolation_refusal(code: str, project_path: str, detail_arg: str = '') -> IsolationRefusal:
+    payload = _bridge.call('execution_and_rounds.build_isolation_refusal', {
+        'code': code,
+        'project_path': str(project_path),
+        'detail_arg': str(detail_arg),
+    })
+    return IsolationRefusal(
+        payload['reason'],
+        payload['remedy'],
+        payload['remedy_zh'],
+        code=payload['code'],
+    )
+
+
 def isolated_workspace_refusal(project_path: str, *, cancel=None, progress=None,
                                refresh: bool = True) -> IsolationRefusal | None:
-    """Prepare this root for isolated workers, or explain what Tofu cannot fix.
-
-    People never run Git for this: managed_repository turns a plain folder or an
-    empty repository into a Tofu-managed repository and extends an existing
-    one's shared-data policy; a repository with its own history adopts
-    delivery commits once, so its Workers start from its branch. Then this mirrors binding and ownership admission: workspaces
-    register under the real top level of a primary checkout and snapshot/publish
-    against a commit. The accepted project path may alias that physical root;
-    resolving it does not rekey the conversation or its dispatch grant.
-    Delegation calls this before any worker exists; binding calls it before a
-    worker's first model request. Preparing a large folder takes as long as its
-    volume needs: ``progress`` observes each advance (the waiting task's
-    liveness) and ``cancel`` (its Stop) ends the preparation. Binding passes
-    ``refresh=False``: delegation just extended the policy, so a prepared
-    repository is only recognized, read-only and without repository admission.
-    """
+    """Prepare this root for isolated workers, or explain what Tofu cannot fix."""
     local = _local_path(project_path)
     if not local or not os.path.isdir(local):
-        return IsolationRefusal(
-            f'Project root {project_path} is not an existing local directory.',
-            'Open an existing local folder as the project, then delegate again.',
-            '请将一个存在的本地文件夹作为项目打开，然后重新委派。', code='folder_missing')
+        return _rust_isolation_refusal('folder_missing', project_path)
     identity = _git_dir_identity(local)
     if identity is not None and _ISOLATABLE_USER_REPOSITORIES.get(local) == identity:
         return None
@@ -273,41 +256,17 @@ def isolated_workspace_refusal(project_path: str, *, cancel=None, progress=None,
     try:
         source = _checkout(local, cancel=cancel)
     except WorkspaceBindingError as error:
-        return IsolationRefusal(
-            f'Project root {project_path} has an unsupported Git layout ({error}).',
-            'Use a standard checkout whose Git directory is .git at the repository top level.',
-            '请改用 .git 目录位于仓库根目录的标准 Git 检出。', code='unsupported_git_layout')
+        return _rust_isolation_refusal('unsupported_git_layout', project_path, str(error))
     if source is None:
-        # Preparation just made it one; only a concurrent removal reaches this.
-        return IsolationRefusal(
-            f'Project root {project_path} stopped being a Git repository while Tofu prepared '
-            'it for isolated workers.',
-            'Delegate the work again; Tofu prepares the folder automatically.',
-            '请重新委派，Tofu 会自动准备该文件夹。', code='concurrent_repository')
+        return _rust_isolation_refusal('concurrent_repository', project_path)
     toplevel, canonical = source
     if toplevel != canonical:
-        return IsolationRefusal(
-            f'Project root {project_path} is a linked Git worktree of {canonical}; workers are '
-            'isolated only from a primary checkout.',
-            f'Open the primary checkout {canonical} as the project.',
-            f'请将主检出 {canonical} 作为项目打开。', code='linked_worktree')
+        return _rust_isolation_refusal('linked_worktree', project_path, canonical)
     if local != toplevel:
-        return IsolationRefusal(
-            f'Project root {project_path} is a subdirectory of the Git repository {toplevel}; '
-            'worker workspaces are registered per repository.',
-            f'Open {toplevel} as the project, or make {project_path} its own Git repository.',
-            f'请将 {toplevel} 作为项目打开，或把 {project_path} 初始化为独立的 Git 仓库。',
-            code='inside_other_repository')
+        return _rust_isolation_refusal('inside_other_repository', project_path, toplevel)
     if not _has_commit(toplevel, cancel=cancel):
-        # Preparation records the first commit; only a concurrent change reaches this.
-        return IsolationRefusal(
-            f'The Git repository {toplevel} has no commits yet, so workers have no baseline '
-            'to start from or publish onto.',
-            'Delegate the work again; Tofu records the first commit automatically.',
-            '请重新委派，Tofu 会自动创建第一次提交。', code='no_commits')
+        return _rust_isolation_refusal('no_commits', project_path, toplevel)
     from lib.project_mod.managed_repository import delivery_commits
-    # Until it decides, a repository is prepared again so a deferred adoption
-    # of delivery commits is retried.
     if (preparation.state == 'user_repository' and identity is not None
             and delivery_commits(toplevel) is not None):
         _ISOLATABLE_USER_REPOSITORIES[local] = identity
@@ -515,42 +474,22 @@ def _binding(path: str, task: dict, source: tuple[str, str] | None, *,
         # A Stop that retired a blocked binding read is a cancellation.
         _check_workspace_cancelled(task)
         raise
-    if result is None:
-        raise WorkspaceBindingError('Workspace registration disappeared during binding')
-    if not isinstance(result, dict) or not all(
-            result.get(key) for key in ('canonicalRoot', 'workspacePath', 'workId')):
-        raise WorkspaceBindingError('Workspace binding returned incomplete identity')
-    row = {key: str(result[key]) for key in (
-        'canonicalRoot', 'workspacePath', 'workId')}
-    durable_runtime = (registered.get('origin') or {}).get('_workspaceDelivery') or {}
-    if isinstance(durable_runtime, dict):
-        # A restored checkout holds none of the runtime bridges recorded before it was lost.
-        lost_with_checkout = ('runtimePaths', 'runtimePrepared') if restored else ()
-        for key in ('verification', 'runtimePaths', 'runtimePrepared', 'publicationMode'):
-            if key in durable_runtime and key not in lost_with_checkout:
-                row[key] = durable_runtime[key]
-    for cached in (task.get('_workspaceDelivery') or {}).get('repositories') or []:
-        if cached.get('workspacePath') == row['workspacePath']:
-            for key in ('verification', 'publicationMode'):
-                if key not in row and cached.get(key):
-                    row[key] = cached[key]
-    # The checkout identity verified above is the one this binding names: a
-    # second Git read of the same path proved nothing more (one process per
-    # binding on the checkout's volume).
-    if _local_path(row['workspacePath']) != workspace:
-        raise WorkspaceBindingError('Workspace registration changed during binding')
-    if _local_path(row['canonicalRoot']) != actual[1]:
-        raise WorkspaceBindingError('Workspace belongs to another project')
+    merged = _bridge.call('lifecycle_and_delivery.workspace_merge_binding_row', {
+        'result': result,
+        'durable_runtime': (registered.get('origin') or {}).get('_workspaceDelivery') or {},
+        'cached_repositories': (task.get('_workspaceDelivery') or {}).get('repositories') or [],
+        'restored': bool(restored),
+        'local_workspace_path': _local_path(result.get('workspacePath')) if isinstance(result, dict) else '',
+        'local_canonical_root': _local_path(result.get('canonicalRoot')) if isinstance(result, dict) else '',
+        'expected_workspace': workspace,
+        'expected_canonical': actual[1],
+    }, sanitize=True)
+    if not merged['ok']:
+        raise WorkspaceBindingError(merged['error'])
+    row = merged['row']
     if restored:
         _announce_restored_checkout(task, row['workspacePath'], restored)
     return row
-
-
-_RESTORATION_SOURCES = {
-    'wip': 'its work in progress, saved when the task last settled or paused',
-    'checkpoint': 'its last checkpoint',
-    'input': 'its input snapshot (no work of the task had been saved)',
-}
 
 
 def _restore_missing_checkout(canonical: str, work_id: str, task: dict) -> dict | None:
@@ -574,18 +513,12 @@ def _announce_restored_checkout(task: dict, workspace: str, restored: dict) -> N
     prepared = task.get('_workspaceRuntimePrepared')
     if prepared and workspace in prepared:
         prepared.remove(workspace)
-    sha, head = restored['sourceSha'], restored['head']
-    text = (f'[Workspace restored] The checkout of this task, {workspace}, was missing, so Tofu '
-            f'rebuilt it at the same path from {_RESTORATION_SOURCES[restored["source"]]}: '
-            f'commit {sha[:12]} on HEAD {head[:12]}. Tracked and untracked files are as they '
-            'were saved. Edits made after that save, files Git ignores (build outputs, caches, '
-            'installed dependencies) and file-history undo from before the restore are not in '
-            'it; rerun any build or install your next steps need.')
-    if restored.get('lostHead'):
-        text += (f' Commits the lost checkout made after that save are kept at '
-                 f'{restored["lostHead"][:12]}.')
+    text = _bridge.call('runtime_and_workspace.announce_restored_checkout_text', {
+        'workspace': workspace,
+        'restored': restored,
+    })
     from lib.project_mod.integration_radar import queue_transient_advisory
-    queue_transient_advisory(task, f'workspace-restored:{sha}', text)
+    queue_transient_advisory(task, f'workspace-restored:{restored["sourceSha"]}', text)
 
 
 def _persist(task: dict, row: dict) -> None:
@@ -669,62 +602,42 @@ def bind_worker_workspace(task: dict) -> dict | None:
             register_root_policy(str(task['id']), original_policy)
         return None
 
-    def mapped(value, *, canonical=False):
-        path = _local_path(value)
-        if not path:
-            return value
-        for source, workspace, root in sorted(mappings, key=lambda item: -len(item[0])):
-            try:
-                suffix = Path(path).relative_to(source)
-            except ValueError:
-                continue
-            if suffix.parts and suffix.parts[0] in FORBIDDEN_CHECKPOINT_ROOTS:
-                return value
-            return str(Path(root if canonical else workspace) / suffix)
-        return value
-
     with measure_task_startup('workspace_persist', identity=identity):
         for row in rows.values():
-            # Persist before allowing any runner/tool write; a replay re-applies
-            # the same patch.
-            _start_storage(task, lambda row=row: _persist(task, row), start=True,
-                           label='workspace persist')
-    updated = dict(config)
-
-    updated['workspacePublicationModes'] = [
-        {'canonicalRoot': row['canonicalRoot'], **row['publicationMode']}
-        for row in list(rows.values())[:_MAX_EVIDENCE] if row.get('publicationMode')]
-    if config.get('projectPath'):
-        updated.setdefault('canonicalProjectPath', mapped(config['projectPath'], canonical=True))
-        updated['projectPath'] = mapped(config['projectPath'])
-    if 'projectPaths' in config:
-        updated.setdefault('canonicalProjectPaths', [mapped(p, canonical=True) for p in config['projectPaths']])
-        updated['projectPaths'] = [mapped(p) for p in config['projectPaths']]
-    if 'readOnlyPaths' in config:
-        updated['readOnlyPaths'] = [mapped(p) for p in config['readOnlyPaths']]
-    runtime_roots = []
-    for row in rows.values():
-        for name in sorted(FORBIDDEN_CHECKPOINT_ROOTS):
-            candidate = _local_path(str(Path(row['canonicalRoot']) / name))
-            if Path(candidate).is_dir() and any(Path(candidate).is_relative_to(scope) for scope in configured_scopes):
-                runtime_roots.append(candidate)
-    updated['workspaceRuntimeRoots'] = list(dict.fromkeys(runtime_roots))
+            _start_storage(task, lambda row=row: _persist(task, row), start=True, label='workspace persist')
+    raw_paths = [
+        *(p for p in (config.get('projectPath'),) if isinstance(p, str)),
+        *(p for p in (config.get('projectPaths') or ()) if isinstance(p, str)),
+        *(p for p in (config.get('readOnlyPaths') or ()) if isinstance(p, str)),
+        *((original_policy['primaryPath'], *(st['path'] for st in original_policy['roots'].values()))
+          if original_policy else ()),
+    ]
+    runtime_roots = [
+        candidate for row in rows.values()
+        for name in sorted(FORBIDDEN_CHECKPOINT_ROOTS)
+        if Path(candidate := _local_path(str(Path(row['canonicalRoot']) / name))).is_dir()
+        and any(Path(candidate).is_relative_to(scope) for scope in configured_scopes)
+    ]
+    rewritten = _bridge.call('lifecycle_and_delivery.workspace_rewrite_bound_config', {
+        'config': {k: config[k] for k in ('projectPath', 'projectPaths', 'readOnlyPaths',
+                                          'canonicalProjectPath', 'canonicalProjectPaths') if k in config},
+        'rows': list(rows.values()),
+        'mappings': [list(m) for m in mappings],
+        'resolved_paths': {p: _local_path(p) for p in raw_paths if isinstance(p, str)},
+        'runtime_roots': runtime_roots,
+        'original_policy': original_policy,
+        'forbidden_roots': sorted(FORBIDDEN_CHECKPOINT_ROOTS),
+        'max_evidence': _MAX_EVIDENCE,
+    }, sanitize=True)
+    updated = {**config, **rewritten['updated_config']}
     _check_workspace_cancelled(task)
     task['config'] = updated
-
     if original_policy:
-        # Labels/access are root identities, not a private directory basename.
-        policy = {'primaryPath': mapped(original_policy['primaryPath']), 'roots': {
-            label: {**state, 'path': mapped(state['path'])}
-            for label, state in original_policy['roots'].items()}}
-        for runtime in updated.get('workspaceRuntimeRoots') or []:
-            label = Path(runtime).name
-            while label in policy['roots'] and policy['roots'][label]['path'] != runtime:
-                label += '_runtime'
-            if label in policy['roots']:
-                continue
-            from lib.project_mod.config import _make_root_state
-            policy['roots'][label] = _make_root_state(runtime, access='ro' if _read_only(runtime, task) else 'rw')
+        policy = rewritten['policy']
+        from lib.project_mod.config import _make_root_state
+        for add in rewritten['runtime_additions']:
+            policy['roots'][add['label']] = _make_root_state(
+                add['path'], access='ro' if _read_only(add['path'], task) else 'rw')
         task['_workspaceRootPolicy'] = policy
         register_root_policy(str(task['id']), policy)
     return _remember(task, list(rows.values()))
@@ -782,11 +695,7 @@ def ensure_execution_roots(task: dict) -> dict | None:
 
 
 def execution_root_snapshot(task: dict) -> list[dict]:
-    """Project task-owned root identities and mappings without acquiring state.
-
-    Context rendering borrows the admission policy; it never infers that an
-    unbound non-Git root moved merely because another root was isolated.
-    """
+    """Project task-owned root identities and mappings without acquiring state."""
     config = task.get('config') or {}
     policy = task.get('_workspaceRootPolicy')
     if policy is None:
@@ -795,31 +704,14 @@ def execution_root_snapshot(task: dict) -> list[dict]:
         from lib.project_mod.config import build_root_policy
         policy = build_root_policy(config['projectPath'], config.get('projectPaths'),
                                    config.get('readOnlyPaths'))
-    repositories = sorted(execution_repositories(task),
-                          key=lambda item: -len(item['workspacePath']))
-    result = []
-    for label, state in policy['roots'].items():
-        path = state['path']
-        canonical = path
-        for row in repositories:
-            try:
-                suffix = Path(path).relative_to(row['workspacePath'])
-            except ValueError:
-                continue
-            canonical = str(Path(row['canonicalRoot']) / suffix)
-            break
-        result.append({'label': label, 'path': path, 'canonicalPath': canonical,
-                       'access': state.get('access', 'rw'),
-                       'primary': path == policy['primaryPath']})
-    return result
+    return _bridge.call('runtime_and_workspace.execution_root_snapshot', {
+        'policy': policy,
+        'repositories': execution_repositories(task),
+    })
 
 
 def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
-    """Map explicit canonical paths to the task's acknowledged input checkout.
-
-    Relative paths already use bound config. Shell programs are not rewritten;
-    their literal cross-checkout writes are rejected separately at admission.
-    """
+    """Map explicit canonical paths to the task's acknowledged input checkout."""
     rows = execution_repositories(task)
     if not rows:
         binding = task.get('_workspaceBinding') or {}
@@ -828,6 +720,8 @@ def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
                      'workspacePath': binding['root']}]
     if not rows:
         return arguments
+    forbidden = sorted(FORBIDDEN_CHECKPOINT_ROOTS)
+
     def mapped(value):
         if not isinstance(value, str):
             return value
@@ -840,38 +734,21 @@ def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
                 if any(Path(candidate).is_relative_to(root) for root in (task.get('config') or {}).get('workspaceRuntimeRoots') or []):
                     return candidate
             if ':' in value:
-                label, relative = value.split(':', 1)
                 policy = ensure_execution_roots(task)
                 roots = policy['roots'] if policy is not None else {}
-                # Current registered namespaces (including readonly references)
-                # always win; never shadow them with a basename replay alias.
-                for name, state in roots.items():
-                    if name.lower() == label.lower():
-                        candidate = Path(state['path']) / relative.lstrip('/')
-                        for row in rows:
-                            if state['path'] == row['workspacePath'] and Path(relative).parts and Path(relative).parts[0] in FORBIDDEN_CHECKPOINT_ROOTS:
-                                return str(Path(row['canonicalRoot']) / relative.lstrip('/'))
-                        return str(candidate)
-                candidates = [row for row in rows if
-                    Path(row['canonicalRoot']).name.lower() == label.lower()]
-                if len(candidates) > 1:
-                    from lib.project_mod.config import UnknownWorkspaceRootError
-                    raise UnknownWorkspaceRootError(f'Ambiguous workspace root alias: {label}')
-                if len(candidates) == 1:
-                    return str(Path(candidates[0]['workspacePath']) / relative.lstrip('/'))
+                return _bridge.call('runtime_and_workspace.map_namespaced_workspace_path', {
+                    'value': value,
+                    'roots': roots,
+                    'rows': rows,
+                    'forbidden_roots': forbidden,
+                })
             return value
-        target = Path(_local_path(value))
-        if any(target.is_relative_to(row['workspacePath']) for row in rows):
-            return value
-        for row in sorted(rows, key=lambda item: -len(item['canonicalRoot'])):
-            try:
-                suffix = target.relative_to(row['canonicalRoot'])
-            except ValueError:
-                continue
-            if suffix.parts and suffix.parts[0] in FORBIDDEN_CHECKPOINT_ROOTS:
-                return value
-            return str(Path(row['workspacePath']) / suffix)
-        return value
+        return _bridge.call('runtime_and_workspace.map_absolute_workspace_path', {
+            'value': value,
+            'resolved_target': _local_path(value),
+            'rows': rows,
+            'forbidden_roots': forbidden,
+        })
     result = dict(arguments)
     if 'path' in result:
         result['path'] = mapped(result['path'])
@@ -1023,20 +900,12 @@ def _settle_task_workspaces(task: dict, project_path: str = '', project_paths=No
             result = settle_workspace(
                 row['canonicalRoot'], workspace_work_id(task), user_id=_owner(task), outcome=outcome,
                 executor_task_id=str(task['id']))
-            if not isinstance(result, dict):
-                raise WorkspaceBindingError('Registered workspace settlement returned no receipt')
-            result = result.get('delivery') or result
-            if not isinstance(result, dict) or not (result.get('state') or result.get('status')):
-                raise WorkspaceBindingError('Registered workspace settlement returned incomplete receipt')
-            # Bounded receipt only: integration origin has a fixed document budget.
-            row['status'] = 'intent_recorded'
-            row['deliveryStatus'] = str(result.get('state') or result.get('status'))[:500]
-            for key in ('status', 'deliveryStatus', 'checkpointSha', 'candidateSha',
-                        'stableSha', 'targetSha', 'sourceSha', 'phase', 'reason', 'error', 'detail'):
-                if key in result:
-                    row[key] = str(result[key])[:500]
-            if result.get('publicationMode') == 'working_tree':
-                row['deliveryPublicationMode'] = 'working_tree'
+            normalized = _bridge.call('runtime_and_workspace.normalize_settlement_receipt', {
+                'row': row,
+                'result': result,
+            })
+            row.clear()
+            row.update(normalized)
             _persist(task, row)
         except Exception as exc:
             errors.append({'path': path, 'status': 'error', 'detail': str(exc)[:500]})
@@ -1077,67 +946,40 @@ def persist_terminal_workspace_intent(task: dict) -> bool:
 
 def work_result_summary(task: dict) -> str:
     """Truthful compact addendum; execution completion is not delivery."""
-    receipt = task.get('_workspaceDelivery') or {}
-    rows = receipt.get('repositories') or []
-    if not rows and not receipt.get('errors'):
-        return ''
-    statuses = ', '.join(sorted({str(row.get('deliveryStatus') or row.get('status') or 'pending') for row in rows}))
-    if receipt.get('errors'):
-        statuses = (statuses + ', error').strip(', ')
-    summary = 'Workspace delivery: ' + statuses + ' (task outcome is not delivery confirmation).'
-    if any(row.get('deliveryStatus') == 'delivered' and row.get('deliveryPublicationMode') == 'working_tree' for row in rows):
-        summary += ' Changes are merged into the current workspace; Git commit history is independent.'
-    reasons = sorted({str(mode['reason'])[:500] for row in rows
-                      if isinstance(mode := row.get('publicationMode'), dict)
-                      and mode.get('requested') and not mode.get('eligible')
-                      and mode.get('reason')})[:3]
-    if reasons:
-        summary += ' Publication mode: isolated-task (' + '; '.join(reasons)[:500] + ').'
-    return summary
+    return _bridge.call('runtime_and_workspace.work_result_summary', {
+        'receipt': task.get('_workspaceDelivery') or {},
+    })
 
 
 def canonical_work_path(task: dict, project_path: str) -> str:
-    path = _local_path(project_path)
-    for row in (task.get('_workspaceDelivery') or {}).get('repositories') or []:
-        for root in (row['workspacePath'], row['canonicalRoot']):
-            try:
-                Path(path).relative_to(root)
-            except ValueError:
-                continue
-            return row['canonicalRoot']
-    return project_path
+    return _bridge.call('runtime_and_workspace.canonical_work_path', {
+        'local_path': _local_path(project_path),
+        'project_path': project_path,
+        'repositories': (task.get('_workspaceDelivery') or {}).get('repositories') or [],
+    })
 
 
 def checkpoint_roots_without_workspaces(paths: list[str], receipt: dict | None) -> list[str]:
-    """Route confirmed working-tree delivery to the existing opt-in checkpoint.
-
-    The checkpoint owner still decides opt-in, gates and coalesced-workspace
-    authority. Pending/failed or explicit candidate delivery cannot borrow it.
-    A reclaimed source path is replaced using the durable canonical binding.
-    """
+    """Route confirmed working-tree delivery to the existing opt-in checkpoint."""
     if not receipt:
         return paths
     if receipt.get('errors') or receipt.get('status') == 'error':
         return []
     rows = receipt.get('repositories') or []
-    isolated = {row['canonicalRoot'] for row in rows}
-    delivered = {row['canonicalRoot'] for row in rows
-                 if row.get('deliveryStatus') == 'delivered'
-                 and row.get('deliveryPublicationMode') == 'working_tree'}
     bindings = {root: row['canonicalRoot'] for row in rows
                 for root in (row['canonicalRoot'], row['workspacePath'])}
-    result = []
+    paths_info = []
     for path in paths:
         local = _local_path(path)
-        canonical = bindings.get(local)
-        if canonical is None:
+        fallback = None
+        if local not in bindings:
             info = _checkout(local)
-            canonical = info[1] if info else None
-        if canonical in delivered:
-            result.append(canonical)
-        elif canonical not in isolated:
-            result.append(path)
-    return list(dict.fromkeys(result))
+            fallback = info[1] if info else None
+        paths_info.append({'path': path, 'local': local, 'checkoutCanonical': fallback})
+    return _bridge.call('runtime_and_workspace.checkpoint_roots_without_workspaces_filter', {
+        'paths_info': paths_info,
+        'receipt': receipt,
+    })
 
 
 def workspace_target_refusal(task: dict, path: str) -> str:
@@ -1145,23 +987,22 @@ def workspace_target_refusal(task: dict, path: str) -> str:
     rows = execution_repositories(task)
     if not rows and not task.get('_workspaceBinding'):
         return ''
-
     from lib.project_mod.config import readonly_in_roots, _scoped_root_policy
     view = _scoped_root_policy(execution_root_key(task))
     roots = view[2] if view is not None else ensure_execution_roots(task)['roots']
-    if readonly_in_roots(_local_path(path), roots.values()):
-        return 'workspace-isolation: target is a READ-ONLY root; no write was performed'
     resolved = _local_path(path)
-    if any(Path(resolved).is_relative_to(root) for root in (task.get('config') or {}).get('workspaceRuntimeRoots') or []):
-        return ''
+    if readonly_in_roots(resolved, roots.values()):
+        return 'workspace-isolation: target is a READ-ONLY root; no write was performed'
     if not rows:
         return ''
+    runtime_roots = (task.get('config') or {}).get('workspaceRuntimeRoots') or []
+    if any(Path(resolved).is_relative_to(root) for root in runtime_roots):
+        return ''
     info = _checkout(resolved)
-    owned = {row['canonicalRoot']: row['workspacePath'] for row in rows}
-    if info and info[1] in owned and info[0] != owned[info[1]]:
-        return ('workspace-isolation: target is a canonical or peer checkout, '
-                'not this task-owned worktree; no write was performed')
-    return ''
+    return str(_bridge.call('lifecycle_and_delivery.workspace_target_refusal_check', {
+        'resolved': resolved, 'runtime_roots': runtime_roots,
+        'checkout_info': list(info) if info else None, 'rows': rows,
+    }, sanitize=True))
 
 
 def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
@@ -1340,64 +1181,28 @@ def prepare_worker_command_runtime(task: dict, command: str = '') -> None:
 
 
 
-# A plain directory operand: no option, quote, home or shell metacharacter.
-_VERIFIER_LEADING_CD = re.compile(r'cd\s+(?![-~])([^\s;&|<>$`\'"\\]+)\s*&&\s*')
-
-
 def record_worker_verification(task: dict, arguments: dict, project_path: str, metadata: dict) -> None:
-    """Keep one bounded, successful declared verifier per owned worktree.
-
-    This is a replayable gate command, not a claim that subsequent edits were
-    tested. Publication reruns it against the exact merged target tree. One
-    leading literal ``cd <dir> &&`` names the directory the verifier runs in.
-    """
-    command = arguments.get('command') or ''
-    cwd = arguments.get('working_dir') or project_path
-    leading_cd = _VERIFIER_LEADING_CD.match(command)
-    if leading_cd:
-        cwd = os.path.join(cwd, leading_cd.group(1))
-        command = command[leading_cd.end():]
-    if (type(metadata.get('exitCode')) not in (int, str)
-            or metadata.get('exitCode') not in (0, '0') or metadata.get('timedOut')
-            or metadata.get('backgrounded') or len(command) > 2000
-            or re.search(r'[\r\n$`;&|<>]', command)):
+    """Keep one bounded, successful declared verifier per owned worktree."""
+    parsed = _bridge.call('runtime_and_workspace.parse_verifier_command', {
+        'command': arguments.get('command') or '',
+        'cwd': arguments.get('working_dir') or project_path,
+        'metadata': metadata if isinstance(metadata, dict) else {},
+    })
+    if not parsed:
         return
-    try:
-        argv = shlex.split(command)
-    except ValueError:
+    rows = (task.get('_workspaceDelivery') or {}).get('repositories') or []
+    if not rows:
         return
-    if not argv or len(argv) > 128 or any(re.match(
-            r'--?(?:api[-_]?key|token|password|secret|authorization)(?:=|$)', arg, re.I) for arg in argv):
+    resolved_cwd = _local_path(os.path.join(project_path, parsed['cwd']))
+    matched = _bridge.call('runtime_and_workspace.build_worker_verification_entry', {
+        'argv': parsed['argv'],
+        'resolved_cwd': resolved_cwd,
+        'repositories': rows,
+        'task_id': str(task['id']),
+        'owner_user_id': _owner(task),
+    })
+    if not matched or matched.get('unchanged'):
         return
-    if any(marker in arg for arg in argv for marker in ('{workspace}', '{base}', '{target}')):
-        return
-    executable = Path(argv[0]).name
-    declared = (executable in {'pytest', 'py.test'}
-                or (re.fullmatch(r'python(?:3(?:\.[0-9]+)?)?', executable)
-                    and argv[1:3] in (['-m', 'pytest'], ['-m', 'unittest']))
-                or (executable in {'npm', 'pnpm', 'yarn'} and len(argv) > 1
-                    and (argv[1] == 'test' or (argv[1] == 'run' and len(argv) > 2
-                         and re.match(r'^(?:test|check|build|typecheck)(?:$|[:_-])', argv[2]))))
-                or (executable == 'cargo' and argv[1:2] == ['test'])
-                or (executable == 'node' and len(argv) > 1
-                    and (argv[1] == '--test' or (argv[1].startswith('tests/')
-                         and Path(argv[1]).suffix in {'.js', '.mjs', '.cjs'}))))
-    if not declared:
-        return
-    cwd = _local_path(os.path.join(project_path, cwd))
-    for row in (task.get('_workspaceDelivery') or {}).get('repositories') or []:
-        workspace = row['workspacePath']
-        try:
-            relative = Path(cwd).relative_to(workspace)
-        except ValueError:
-            continue
-        rebased = [('{workspace}' + arg[len(workspace):])
-                   if arg == workspace or arg.startswith(workspace + '/')
-                   else arg.replace('=' + workspace + '/', '={workspace}/', 1) for arg in argv]
-        verification = {'command': shlex.join(rebased), 'directory': str(relative),
-                        'taskId': str(task['id']), 'ownerUserId': _owner(task)}
-        if row.get('verification') == verification:
-            return
-        row['verification'] = verification
-        _persist(task, row)
-        return
+    row = rows[matched['index']]
+    row['verification'] = matched['verification']
+    _persist(task, row)

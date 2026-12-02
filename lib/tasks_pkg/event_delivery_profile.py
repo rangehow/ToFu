@@ -12,6 +12,7 @@ import threading
 import time
 
 from lib.agent_core.generated_task_event_delivery_profile import DELIVERY_PROFILE_POLICY
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 
 @dataclass(eq=False)
@@ -40,11 +41,13 @@ class DeliveryProfiler:
         self.accepted_frames = self.acknowledged_frames = self.failed_attempts = self.publish_errors = 0
         self.active = {}
         self.slow = []
-        self.stages = {name: dict(count=0, totalNanos=0, maxNanos=0,
-            log2NanosHistogram=[0] * 64) for name in DELIVERY_PROFILE_POLICY['anchors']}
-        self.outcomes = dict(committed=0, revoked=0)
-        self.attempt_outcomes = {name: dict(count=0, totalNanos=0, maxNanos=0)
-            for name in DELIVERY_PROFILE_POLICY['attemptOutcomes']}
+        init = _bridge.call('lifecycle_and_delivery.delivery_profile_init_state', {
+            'anchors': list(DELIVERY_PROFILE_POLICY['anchors']),
+            'attempt_outcomes': list(DELIVERY_PROFILE_POLICY['attemptOutcomes']),
+        })
+        self.stages = init['stages']
+        self.outcomes = init['outcomes']
+        self.attempt_outcomes = init['attempt_outcomes']
 
     def observe(self, method, *args):
         # Instrumentation failure must never turn an ACK into a storage retry.
@@ -78,15 +81,14 @@ class DeliveryProfiler:
             self.peak_frames = max(self.peak_frames, self.active_frames)
 
     def _record(self, stage, nanos):
-        # An invalid clock never becomes a plausible zero-latency observation.
-        if nanos < 0:
+        res = _bridge.call('lifecycle_and_delivery.delivery_profile_record_stage', {
+            'row': self.stages[stage],
+            'nanos': nanos,
+        })
+        if res['invalid']:
             self.invalid += 1
-            return
-        row = self.stages[stage]
-        row['count'] += 1
-        row['totalNanos'] += nanos
-        row['maxNanos'] = max(row['maxNanos'], nanos)
-        row['log2NanosHistogram'][min(63, max(0, nanos - 1).bit_length())] += 1
+        else:
+            self.stages[stage] = res['row']
 
     def dispatch(self, sample):
         now = self.clock_ns()
@@ -112,17 +114,20 @@ class DeliveryProfiler:
     def attempt_end(self, sample, start, failed, outcome=None):
         now = self.clock_ns()
         with self.lock:
-            duration = now - start
-            self._record('storage_attempt', duration)
-            outcome = ('other_failure' if failed else 'ok') if outcome is None else outcome
-            if outcome not in self.attempt_outcomes:
-                outcome = 'other_failure'
-            if duration >= 0:
-                row = self.attempt_outcomes[outcome]
-                row['count'] += 1
-                row['totalNanos'] += duration
-                row['maxNanos'] = max(row['maxNanos'], duration)
-            sample.attempt_wall_ns += max(0, now - start)
+            res = _bridge.call('lifecycle_and_delivery.delivery_profile_attempt_end', {
+                'stage_row': self.stages['storage_attempt'],
+                'attempt_outcomes': self.attempt_outcomes,
+                'start': start,
+                'now': now,
+                'failed': bool(failed),
+                'outcome': outcome,
+            })
+            if res['invalid']:
+                self.invalid += 1
+            else:
+                self.stages['storage_attempt'] = res['stage_row']
+            self.attempt_outcomes = res['attempt_outcomes']
+            sample.attempt_wall_ns += res['wall_delta']
             sample.attempt_end_ns = now
             sample.attempts += 1
             sample.failed_attempts += int(failed)
@@ -137,16 +142,20 @@ class DeliveryProfiler:
 
     def publication(self, sample, sequence, visibility_start, callback_start, end, failed):
         with self.lock:
-            accepted = next((t for seq, t in sample.frames if seq == sequence), None)
-            if accepted is None or sample.ack_ns is None:
-                self.invalid += 1
+            res = _bridge.call('lifecycle_and_delivery.delivery_profile_publication', {
+                'frames': [list(pair) for pair in sample.frames],
+                'sequence': sequence,
+                'ack_ns': sample.ack_ns,
+                'visibility_start': visibility_start,
+                'callback_start': callback_start,
+                'end': end,
+                'stages': self.stages,
+            })
+            self.invalid += int(res['invalid_count'])
+            if not res['valid']:
                 return
-            self._record('ack_to_visibility', visibility_start - sample.ack_ns)
-            self._record('visibility_update', (callback_start if callback_start is not None else end) - visibility_start)
-            if callback_start is not None:
-                self._record('publish_callback', end - callback_start)
-                self._record('accept_to_publish', end - accepted)
-            sample.max_publish_ns = max(sample.max_publish_ns, end - accepted)
+            self.stages = res['stages']
+            sample.max_publish_ns = max(sample.max_publish_ns, res['accept_to_end'])
             sample.published += int(callback_start is not None)
             sample.publish_errors += int(failed)
             self.publish_errors += int(failed)
@@ -161,15 +170,24 @@ class DeliveryProfiler:
             self.active_frames -= len(sample.frames)
             self.completed += 1
             self.outcomes[outcome] += 1
-            row = dict(sample=sample.number, events=len(sample.frames), attempts=sample.attempts,
-                failedAttempts=sample.failed_attempts, enteredPublishCallbacks=sample.published,
-                publishErrors=sample.publish_errors, outcome=outcome,
-                attemptWallNanos=sample.attempt_wall_ns, attemptGapNanos=sample.attempt_gap_ns,
-                maxAcceptToPublishNanos=sample.max_publish_ns,
-                acceptedToAckNanos=None if sample.ack_ns is None else sample.ack_ns - sample.frames[0][1])
-            self.slow.append(row)
-            self.slow.sort(key=lambda r: max(r['maxAcceptToPublishNanos'], r['acceptedToAckNanos'] or 0), reverse=True)
-            del self.slow[DELIVERY_PROFILE_POLICY['maximumSlowSamples']:]
+            self.slow = _bridge.call('lifecycle_and_delivery.delivery_profile_finish_sample', {
+                'slow': self.slow,
+                'sample': {
+                    'number': sample.number,
+                    'events': len(sample.frames),
+                    'first_frame_ns': sample.frames[0][1],
+                    'ack_ns': sample.ack_ns,
+                    'attempts': sample.attempts,
+                    'failed_attempts': sample.failed_attempts,
+                    'published': sample.published,
+                    'publish_errors': sample.publish_errors,
+                    'attempt_wall_ns': sample.attempt_wall_ns,
+                    'attempt_gap_ns': sample.attempt_gap_ns,
+                    'max_publish_ns': sample.max_publish_ns,
+                },
+                'outcome': outcome,
+                'max_slow_samples': DELIVERY_PROFILE_POLICY['maximumSlowSamples'],
+            })
 
     def barrier(self, start, failed):
         end = self.clock_ns()
@@ -180,25 +198,37 @@ class DeliveryProfiler:
     def snapshot(self):
         now = self.clock_ns()
         with self.lock:
-            oldest = sorted(self.active.values(), key=lambda s: s.frames[0][1])[:DELIVERY_PROFILE_POLICY['maximumSlowSamples']]
-            # Snapshot copies metadata only. It never walks user graphs.
-            return dict(enabled=True, contract=DELIVERY_PROFILE_POLICY['format'],
+            oldest = _bridge.call('lifecycle_and_delivery.delivery_profile_oldest_active', {
+                'active_samples': [
+                    {
+                        'number': s.number,
+                        'events': len(s.frames),
+                        'attempts': s.attempts,
+                        'first_frame_ns': s.frames[0][1],
+                        'persistence_started': s.dispatch_ns is not None,
+                    }
+                    for s in self.active.values()
+                ],
+                'now': now,
+                'max_slow_samples': DELIVERY_PROFILE_POLICY['maximumSlowSamples'],
+            })
+            return dict(
+                enabled=True, contract=DELIVERY_PROFILE_POLICY['format'],
                 sampleEvery=self.every, seenBatches=self.seen, selectedBatches=self.selected,
                 completedSamples=self.completed, activeSamples=len(self.active),
                 acceptedFrameAnchors=self.accepted_frames, acknowledgedFrameAnchors=self.acknowledged_frames,
                 failedAttempts=self.failed_attempts, publishErrors=self.publish_errors,
                 activeFrameAnchors=self.active_frames,
                 peakFrameAnchors=self.peak_frames, invalidClocks=self.invalid, observerErrors=self.observer_errors,
-                failedPersistenceRounds=self.failed_rounds, barrierErrors=self.barrier_errors, outcomes=dict(self.outcomes),
-                policy=DELIVERY_PROFILE_POLICY,
+                failedPersistenceRounds=self.failed_rounds, barrierErrors=self.barrier_errors,
+                outcomes=dict(self.outcomes), policy=DELIVERY_PROFILE_POLICY,
                 attemptOutcomes={name: dict(row) for name, row in self.attempt_outcomes.items()},
                 stages={name: {**row, 'log2NanosHistogram': list(row['log2NanosHistogram'])}
-                    for name, row in self.stages.items()},
+                        for name, row in self.stages.items()},
                 slowSamples=[dict(row) for row in self.slow],
-                oldestActive=[dict(sample=s.number, events=len(s.frames), attempts=s.attempts,
-                    ageNanos=now - s.frames[0][1], persistenceStarted=s.dispatch_ns is not None)
-                    for s in oldest],
-                metadataBytes=_metadata_bytes((self.active, self.slow, self.stages, self.outcomes, self.attempt_outcomes)))
+                oldestActive=oldest,
+                metadataBytes=_metadata_bytes((self.active, self.slow, self.stages, self.outcomes, self.attempt_outcomes)),
+            )
 
 
 def _metadata_bytes(value, seen=None):

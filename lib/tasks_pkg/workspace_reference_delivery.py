@@ -1,45 +1,30 @@
 """Promote references to this task's verified file outputs, never arbitrary paths."""
 from __future__ import annotations
 
-import json
-from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
-
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
 
 def _candidates(content, extensions):
     from markdown_it import MarkdownIt
-
-    # Reject a tail where the delivery card would be swallowed by an unfinished
-    # Markdown block. The empty probe stands in for the final native card.
     tokens = MarkdownIt('commonmark').parse(content + '\n\n```tofu-ui\n```\n')
     fence_line = content.replace('\r\n', '\n').replace('\r', '\n').count('\n') + 2
     tail = tokens[-1]
     if (tail.type != 'fence' or tail.level != 0 or tail.info != 'tofu-ui'
             or tail.map != [fence_line, fence_line + 2]):
         return {}
-    paths = {}
-    for token in tokens[:-1]:
-        for child in token.children or ():
-            if child.type != 'link_open':
-                continue
-            try:
-                url = urlsplit(child.attrGet('href') or '')
-                path = unquote(url.path, errors='strict')
-            except (ValueError, UnicodeError):
-                continue
-            if (url.scheme or url.netloc or url.query or url.fragment or not path
-                    or path.startswith('/') or '\\' in path or ':' in path
-                    or any(ord(c) < 32 or ord(c) == 127 for c in path)):
-                continue
-            parts = PurePosixPath(path).parts
-            if (parts and not any(part.startswith('.') for part in parts)
-                    and PurePosixPath(path).suffix.lower() in extensions):
-                paths.setdefault('/'.join(parts), None)
-    return paths
+    hrefs = [
+        child.attrGet('href') or ''
+        for token in tokens[:-1]
+        for child in (token.children or ())
+        if child.type == 'link_open'
+    ]
+    paths = _bridge.call('lifecycle_and_delivery.workspace_ref_filter_links', {
+        'hrefs': hrefs, 'extensions': list(extensions),
+    })
+    return dict.fromkeys(paths, None)
 
 
 def append_workspace_output_links(task, *, finish_reason):
@@ -71,31 +56,25 @@ def append_workspace_output_links(task, *, finish_reason):
             return
         fingerprints = task_output_fingerprints(root, task['id'], task['convId'], paths)
         owner = task_user_id(task)
-        blocks = []
+        receipts = []
         abort_event = task.get('abort_event')
-
         def cancelled():
             return bool(task.get('aborted') or (abort_event and abort_event.is_set()))
-
         for path, fingerprint in fingerprints.items():
             if cancelled():
                 return
             try:
-                receipt = publish_file(path, conv_id=task['convId'], user_id=owner,
-                                       roots=[root], task_id=task['id'], cancelled=cancelled,
-                                       expected_output_digest=fingerprint)
+                receipts.append(publish_file(
+                    path, conv_id=task['convId'], user_id=owner,
+                    roots=[root], task_id=task['id'], cancelled=cancelled,
+                    expected_output_digest=fingerprint))
             except (OSError, ValueError):
-                continue  # Missing, changed, cancelled, or not a supported file.
-            blocks.append({'type': 'action_panel', 'id': f'output-{len(blocks)}',
-                           'title': receipt['filename'], 'actions': [
-                               {'kind': 'open_artifact', 'label': 'Open', 'targetId': receipt['id']},
-                               {'kind': 'download_artifact', 'label': 'Download', 'targetId': receipt['id']},
-                           ]})
-        if blocks and not cancelled():
-            # JSON is a single line, so path/title text cannot terminate the fence.
-            payload = json.dumps({'version': 1, 'title': 'Workspace files', 'blocks': blocks},
-                                 ensure_ascii=True, separators=(',', ':'))
-            if task.get('content') == content:
-                task['content'] = content + '\n\n```tofu-ui\n' + payload + '\n```\n'
+                continue
+        if receipts and not cancelled():
+            fence = _bridge.call('lifecycle_and_delivery.workspace_ref_build_ui_fence', {
+                'receipts': [{'id': r['id'], 'filename': r['filename']} for r in receipts],
+            })
+            if fence and task.get('content') == content:
+                task['content'] = content + fence
     except Exception as error:
         logger.debug('Workspace output delivery unavailable: %s', type(error).__name__)

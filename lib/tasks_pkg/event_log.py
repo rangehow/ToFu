@@ -307,27 +307,26 @@ def project_persistent_event(task_id, event):
 
 
 # A refused diagnostic frame keeps only identity, routing and execution-clock
-# scalars: its sequence, Request Inspector round and clock spine survive while
-# the refused body is never resent.
-_DEGRADED_EVENT_FIELDS = (
-    'type', 'kind', 'model', 'roundNum', 'turn', 'inspectorRef', 'label',
-    'messageCount', 'agentId', 'agentRole', 'taskId', 'attemptId',
-    'requestId', 'conversationId', 'turnId',
-    'executionAtMs', 'executionOriginAtMs', 'executionClockId',
-)
-
-
 def degraded_persistent_event(event, reason):
-    """Durable stand-in for a diagnostic frame the storage authority refused.
-
-    Readers present ``degraded`` rows as incomplete evidence, never as the real
-    request, so the round stays visible and honest.
-    """
-    degraded = {key: event[key] for key in _DEGRADED_EVENT_FIELDS if key in event}
-    if 'messageCount' not in degraded and isinstance(event.get('messages'), list):
-        degraded['messageCount'] = len(event['messages'])
-    degraded.update(degraded=True, degradedReason=reason)
-    return degraded
+    """Durable stand-in for a diagnostic frame the storage authority refused."""
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    slim = {
+        key: event[key]
+        for key in (
+            'type', 'kind', 'model', 'roundNum', 'turn', 'inspectorRef', 'label',
+            'messageCount', 'agentId', 'agentRole', 'taskId', 'attemptId',
+            'requestId', 'conversationId', 'turnId',
+            'executionAtMs', 'executionOriginAtMs', 'executionClockId',
+        )
+        if key in event
+    }
+    if 'messageCount' not in slim and isinstance(event.get('messages'), list):
+        slim['messageCount'] = len(event['messages'])
+    return _core_bridge.call(
+        'runtime_and_workspace.degraded_persistent_event',
+        {'event': slim, 'reason': str(reason)},
+        sanitize=True,
+    )
 
 
 def reset_persistent_event_projection(task_id, event) -> None:

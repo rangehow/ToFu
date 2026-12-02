@@ -8,13 +8,13 @@ Preparation happens before Turn settlement; Sidecar publishes in its transaction
 """
 from __future__ import annotations
 
-import hashlib
 import json
 
 from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
 from lib.conversation_sync.model_context_limits import MAX_TURN_WITNESSES
 from lib.storage.model_continuation import ModelContinuationStore, settled_witness
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.inbox_delivery import UNVERIFIED_INBOX_DELIVERY
 
 logger = get_logger(__name__)
@@ -34,13 +34,8 @@ _POLICY_FIELDS = (
 )
 
 
-
 def _digest(value):
-    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    digest = hashlib.sha256()
-    for part in encoder.iterencode(value):
-        digest.update(part.encode('utf-8'))
-    return digest.hexdigest()
+    return _bridge.call('model_and_replay.digest', {'value': value})
 
 
 def turn_witness(row):
@@ -48,26 +43,24 @@ def turn_witness(row):
 
 
 def _interaction_mode(config):
-    """The interaction radio as one witness value; Standard keeps the legacy one.
-
-    Plan and Delegate change tool authority without touching another witnessed
-    field. A Standard request keeps the historical value (absent), so existing
-    checkpoints keep their digests.
-    """
-    if config.get('planMode') is True:
-        return 'plan'
-    if config.get('delegateMode') is True:
-        return 'delegate'
-    return config.get('interactionMode')
+    """The interaction radio as one witness value; Standard keeps the legacy one."""
+    subset = {k: config.get(k) for k in ('planMode', 'delegateMode', 'interactionMode') if k in config}
+    return _bridge.call('model_and_replay.interaction_mode', {'config': subset}, sanitize=True)
 
 
 def _policy_fields(config):
     from lib.context_experiment_flags import normalize_context_experiment_flags
     from lib.tool_results.tool_round_replay import TOOL_REPLAY_PROJECTION_VERSION
-    fields = {key: config.get(key) for key in _POLICY_FIELDS}
-    fields['interactionMode'] = _interaction_mode(config)
-    return [VERSION, TOOL_REPLAY_PROJECTION_VERSION, fields,
-            normalize_context_experiment_flags(config)]
+    subset = {k: config.get(k) for k in (*_POLICY_FIELDS, 'planMode', 'delegateMode') if k in config}
+    return _bridge.call(
+        'model_and_replay.policy_fields',
+        {
+            'config': subset,
+            'tool_replay_projection_version': TOOL_REPLAY_PROJECTION_VERSION,
+            'normalized_context_flags': normalize_context_experiment_flags(config),
+        },
+        sanitize=True,
+    )
 
 
 def policy_witness(config):
@@ -75,87 +68,71 @@ def policy_witness(config):
 
 
 def _effective_policy_fields(fields):
-    """Witnessed values as every runtime consumer resolves them.
-
-    Producers spell one policy differently: the browser composer states an
-    empty prompt, append mode and chat mode; scheduler-built turns and the
-    dispatch grants derived from them omit those keys; a grant frozen before a
-    normalizer change keeps a retired tool spelling. Only a representation that
-    every consumer resolves identically is unified: any value a consumer could
-    treat differently stays verbatim and still drifts.
-    """
+    """Witnessed values as every runtime consumer resolves them."""
     from lib.context_experiment_flags import normalize_context_experiment_flags
-    from lib.tasks_pkg.chat_mode import chat_mode_defaults, normalize_chat_mode
     from lib.tasks_pkg.context_composer import disabled_context_blocks
-    effective = dict(fields)
-    # The message builder sends only a nonempty prompt, and context composition
-    # treats every mode except 'replace' as the default 'append'.
-    effective['systemPrompt'] = fields.get('systemPrompt') or ''
-    effective['systemPromptMode'] = fields.get('systemPromptMode') or 'append'
-    effective['systemPromptBlocks'] = sorted(disabled_context_blocks(fields))
-    # Chat mode only overrides the everyday flags (model_config.apply_chat_mode),
-    # so an unlabelled config already at those values runs identically.
-    mode = normalize_chat_mode(fields)
-    if mode is None and all(fields.get(key) == value
-                            for key, value in chat_mode_defaults('chat').items()):
-        mode = 'chat'
-    effective['chatMode'] = mode
     tools = fields.get('tools')
-    if tools is None or isinstance(tools, dict):
-        # A preference mapping reaches execution only through the normalizer;
-        # a caller's tool-schema list is authority and stays verbatim.
-        effective['tools'] = {**(tools or {}),
-                              **normalize_context_experiment_flags({'tools': tools})['tools']}
-    return effective
+    norm_tools = (
+        normalize_context_experiment_flags({'tools': tools})['tools']
+        if tools is None or isinstance(tools, dict) else None
+    )
+    return _bridge.call(
+        'model_and_replay.effective_policy_fields',
+        {
+            'fields': dict(fields),
+            'disabled_context_blocks': sorted(disabled_context_blocks(fields)),
+            'normalized_tools_flags': norm_tools,
+        },
+        sanitize=True,
+    )
 
 
 def policy_witness_drift(cached, config):
-    """Name the policy fields that differ between checkpoint and request.
-
-    A refused restore used to log only ``policy_changed`` — an opaque digest
-    mismatch — so every R1 cold rebuild left no evidence about WHICH setting
-    moved. The witness now also carries its canonical field map; comparing two
-    maps names the exact drifted fields without leaking their content. Values
-    are compared as their consumers resolve them, so a spelling difference is
-    not drift. Legacy checkpoints without the map report only the digest
-    mismatch.
-    """
+    """Name the policy fields that differ between checkpoint and request."""
     if not isinstance(cached, dict):
         return []
     fields = cached.get('policyFields')
     if not isinstance(fields, list) or len(fields) != 4:
-        return ['policyDigest'] if cached.get('policy') != policy_witness(config) else []
+        return _bridge.call(
+            'model_and_replay.policy_witness_drift',
+            {
+                'cached': {'policy': cached.get('policy'), 'policyFields': fields},
+                'current_fields': None,
+                'current_digest': policy_witness(config),
+                'old_effective': None,
+                'new_effective': None,
+            },
+            sanitize=True,
+        )
     current = _policy_fields(config)
-    drift = []
-    if fields[0] != current[0] or fields[1] != current[1]:
-        drift.append('replayVersion')
     old_map, new_map = fields[2], current[2]
-    if isinstance(old_map, dict) and isinstance(new_map, dict):
-        old_map, new_map = _effective_policy_fields(old_map), _effective_policy_fields(new_map)
-        for key in sorted(set(old_map) | set(new_map)):
-            if old_map.get(key) != new_map.get(key):
-                drift.append(key)
-    elif old_map != new_map:
-        drift.append('policyFields')
-    if fields[3] != current[3]:
-        drift.append('contextExperimentFlags')
-    return drift
+    old_eff = _effective_policy_fields(old_map) if isinstance(old_map, dict) and isinstance(new_map, dict) else None
+    new_eff = _effective_policy_fields(new_map) if old_eff is not None else None
+    return _bridge.call(
+        'model_and_replay.policy_witness_drift',
+        {
+            'cached': {'policy': cached.get('policy'), 'policyFields': fields},
+            'current_fields': current,
+            'current_digest': '',
+            'old_effective': old_eff,
+            'new_effective': new_eff,
+        },
+        sanitize=True,
+    )
 
 
 _ROUTE_FIELDS = frozenset({
     'model', 'provider_id', 'providerId', 'preset', 'thinkingDepth',
     'modelRef', 'preferredProviderId', 'routing',
 })
-# Drift classes that keep a checkpoint's portable text: which route serves the
-# request and how hard it thinks. Every other witnessed field (permissions,
-# project scope, tool authority, interaction mode, instructions, replay
-# version) is authority-bearing and refuses: default deny.
 PORTABLE_DRIFT_FIELDS = _ROUTE_FIELDS | {'thinkingEnabled', 'defaultThinkingDepth'}
 
 
 def portable_drift(drift):
     """True when every named drifted field is a route/effort field."""
-    return bool(drift) and set(drift) <= PORTABLE_DRIFT_FIELDS
+    if not drift:
+        return False
+    return bool(_bridge.call('model_and_replay.portable_drift', {'drift': list(drift)}))
 
 
 def portable_policy_witness(config):
@@ -165,13 +142,7 @@ def portable_policy_witness(config):
 
 
 def effort_policy_witness(config):
-    """Same adaptive Opus and requested policy; only enabled effort may differ.
-
-    Effort changes upstream cache rendering, not validity of prior thinking.
-    Keep the full continuation rather than treating this as cross-model
-    migration. Off/mode changes, other families and old checkpoints retain
-    the conservative rebuild path. One fixed-size witness adds no payload copy.
-    """
+    """Same adaptive Opus and requested policy; only enabled effort may differ."""
     from lib.model_info import is_claude_opus_47
     if (not is_claude_opus_47(config.get('model') or '')
             or config.get('thinkingEnabled') is False
@@ -181,99 +152,32 @@ def effort_policy_witness(config):
                            if key not in ('thinkingDepth', 'defaultThinkingDepth')})
 
 
-# Continuation state bound to the route that produced it: reasoning text and
-# signatures, opaque Responses items and native Anthropic blocks.
-_PROVIDER_CONTINUATION_FIELDS = frozenset({
-    'reasoning_content', 'reasoning', 'thinking', 'thinking_signature',
-    'reasoning_details', '_responses_items', '_responsesOutputItems',
-    '_anthropic_content_blocks', '_reasoning_continuity',
-})
-# Producer-owned provenance of Tofu's own text carriers (history carriers,
-# runtime/inbox injections, mailbox receipts, compaction handoffs).
-_PORTABLE_PRIVATE_FIELDS = frozenset({
-    '_isMeta', '_isCompactionSummary', '_compactionArchiveId',
-    '_estimatedPromptTokens', '_attachmentTextChars',
-    '_retainedUserHistory', '_retainedUserHistoryVersion', '_isObjectiveAnchor',
-    '_isVuDirective', '_isVirtualUser', '_isInboxInject', '_containsHumanSteer',
-    '_authoredUserText', '_compactionHandoff', '_compactionObservation',
-    '_turnId', '_sourceActor', '_initiator',
-    '_contextInjectionId', '_contextInjection', '_isUrlPrefetch', '_isLifecycleCaution',
-    '_isBranchContext', '_isPaperToolGuidance', '_vuPromptVersion', '_replyDropped',
-    '_projectMailbox', '_projectMessageIds', '_swarmMessageMailbox', '_swarmMessageIds',
-})
-
-
-_TEXT_BLOCK_TYPES = frozenset({'text', 'input_text', 'output_text'})
-# Provider-neutral image blocks and their retained-source records. They were
-# projected for the checkpoint's model (vision support, image and text budgets),
-# so they stay portable only while that model is unchanged.
-_MEDIA_BLOCK_TYPES = frozenset({'image_url'})
-_MEDIA_PRIVATE_FIELDS = frozenset({
-    '_modelImageSources', '_modelImagesPinnedFor', '_modelImagesPinnedOwner',
-})
-# Drifted fields that name a different model; any other portable drift keeps it.
 _MODEL_IDENTITY_FIELDS = frozenset({'model', 'modelRef'})
+_MODE_FLAG_KEYS = (
+    'checkpointToolRounds', 'contentPrefix', 'resumePrefill', '_resumeSource',
+    'flowId', 'flowBuiltin', 'flowDefinition', 'toolHistory', 'autopilot',
+)
 
 
-def _content_refusal(content, keep_media):
-    if isinstance(content, (str, type(None))):
-        return None
-    if not isinstance(content, list):
-        return f'content_type={type(content).__name__}'
-    allowed = _TEXT_BLOCK_TYPES | (_MEDIA_BLOCK_TYPES if keep_media else frozenset())
-    refused = sorted({str(block.get('type')) if isinstance(block, dict) else type(block).__name__
-                      for block in content
-                      if not isinstance(block, dict) or block.get('type') not in allowed})
-    return 'content_blocks=' + ','.join(refused) if refused else None
+def _mode_flags(config, *, has_validated_context=False):
+    subset = {k: config.get(k) for k in _MODE_FLAG_KEYS if k in config}
+    return _bridge.call('lifecycle_and_delivery.replay_mode_flags', {
+        'config': subset,
+        'has_validated_context': bool(has_validated_context),
+    }, sanitize=True)
 
 
 def _portable_projection(messages, *, keep_media=False, keep_historical_context=False):
-    """``(projected, None)`` or ``(None, refusal)`` naming the first refused message.
-
-    Provider continuation state is stripped: it is valid only for the route
-    that produced it, and a cold rebuild never replays it across routes
-    either. Text content (strings or text blocks), tool calls and results keep
-    their exact bytes. Composer carriers are rebuilt for the destination.
-    Media (unless ``keep_media``) and unknown private state refuse rather than
-    silently lose evidence. The refusal holds the message index, role and
-    reason (block types or private field names), never message content.
-    """
-    import copy
-    private_allowed = _PORTABLE_PRIVATE_FIELDS | (_MEDIA_PRIVATE_FIELDS if keep_media else frozenset())
-    projected = []
-    for index, message in enumerate(messages):
-        if message.get('_contextComposer'):
-            # A fallback publication is restored under the same ingress
-            # policy. Keep its consumed chronological context at the original
-            # positions. An actual policy migration still rebuilds all carriers.
-            if (keep_historical_context and message.get('role') == 'user'
-                    and message.get('carrier') == 'tail_context'
-                    and _content_refusal(message.get('content'), False) is None):
-                projected.append(copy.deepcopy({
-                    key: message[key] for key in (
-                        'role', 'content', 'carrier', '_isMeta',
-                        '_contextComposer', '_contextBlocks') if key in message
-                }))
-            continue
-        reason = _content_refusal(message.get('content', ''), keep_media)
-        portable = {key: value for key, value in message.items()
-                    if key not in _PROVIDER_CONTINUATION_FIELDS}
-        if reason is None:
-            private = sorted(str(key) for key in portable
-                             if str(key).startswith('_') and key not in private_allowed)
-            reason = 'private_fields=' + ','.join(private) if private else None
-        if reason is not None:
-            return None, {'index': index, 'role': message.get('role'), 'reason': reason}
-        if (portable.get('role') == 'assistant' and not portable.get('content')
-                and not portable.get('tool_calls')):
-            # Only provider state: strict providers reject an empty assistant
-            # row, and the cold rebuild drops it as well.
-            continue
-        projected.append(copy.deepcopy(portable))
-    if projected and projected[-1].get('role') == 'assistant':
-        return projected, None
-    return None, {'index': len(messages) - 1, 'role': messages[-1].get('role') if messages else None,
-                  'reason': 'no_final_assistant_text'}
+    """``(projected, None)`` or ``(None, refusal)`` naming the first refused message."""
+    res = _bridge.call(
+        'model_and_replay.portable_projection',
+        {
+            'messages': list(messages),
+            'keep_media': bool(keep_media),
+            'keep_historical_context': bool(keep_historical_context),
+        },
+    )
+    return res['projected'], res['refusal']
 
 
 def _portable_messages(messages, *, keep_media=False, keep_historical_context=False):
@@ -284,18 +188,16 @@ def _portable_messages(messages, *, keep_media=False, keep_historical_context=Fa
 
 
 def _portable_drift_values(cached, config, drift):
-    """``{field: [checkpoint, request]}`` for drifted route/effort fields.
-
-    Only portable fields reach this diagnosis: model ids, provider ids,
-    routing preferences and effort settings, never instructions or grants.
-    A legacy checkpoint without a field map names only its digest drift.
-    """
+    """``{field: [checkpoint, request]}`` for drifted route/effort fields."""
     fields = cached.get('policyFields') if isinstance(cached, dict) else None
-    if not isinstance(fields, list) or len(fields) != 4 or not isinstance(fields[2], dict):
-        return {name: 'unrecorded' for name in drift or ['portablePolicy']}
-    current = _policy_fields(config)[2]
-    return {name: [fields[2].get(name), current.get(name)] for name in drift
-            if name in PORTABLE_DRIFT_FIELDS}
+    cur_map = (_policy_fields(config)[2]
+               if isinstance(fields, list) and len(fields) == 4 and isinstance(fields[2], dict)
+               else None)
+    return _bridge.call('lifecycle_and_delivery.replay_portable_drift_values', {
+        'cached': {'policyFields': fields} if isinstance(cached, dict) else None,
+        'current_fields_map': cur_map,
+        'drift': list(drift or ()),
+    }, sanitize=True)
 
 
 def _publication_status(task, reason):
@@ -305,36 +207,20 @@ def _publication_status(task, reason):
 
 
 def _has_resume_data(config):
-    return any(config.get(key) for key in (
-        'checkpointToolRounds', 'contentPrefix', 'resumePrefill', '_resumeSource',
-    ))
+    return bool(_mode_flags(config)['has_resume_data'])
 
 
 def _supports_completed_publication(config):
-    return not any(config.get(key) for key in (
-        'flowId', 'flowBuiltin', 'flowDefinition', 'toolHistory',
-    ))
+    return bool(_mode_flags(config)['supports_completed_publication'])
 
 
 def publishes_completed_checkpoint(config):
-    """Whether a completed task of this mode can publish its model view.
-
-    Goal mode runs as a visible multi-Turn Flow (``multi_turn_run``), so like
-    Flows it never publishes; work that must reach the next checkpoint (a
-    scheduled working-view compaction) waits for a publishing turn.
-    """
-    return _supports_completed_publication(config) and not config.get('autopilot')
+    """Whether a completed task of this mode can publish its model view."""
+    return bool(_mode_flags(config)['publishes_completed_checkpoint'])
 
 
 def _supports_prefix_restore(config, validated_context=None):
-    # Recovering the current Turn restores only a completed prefix that ends
-    # strictly before it. A storage-validated context proves that (its anchor
-    # walk covers only Turns before the target), so a Continue restores the
-    # same prefix the interrupted request had; an unvalidated legacy witness
-    # list cannot, so it refuses. Publication after recovery completes is a
-    # different admission decision and does not inherit this exclusion.
-    return _supports_completed_publication(config) and (
-        validated_context is not None or not _has_resume_data(config))
+    return bool(_mode_flags(config, has_validated_context=validated_context is not None)['supports_prefix_restore'])
 
 
 def _remember_context_activity(rows, config, *, cached=None, conversation_id='', user_id=None):
@@ -381,38 +267,25 @@ def _history_header(row):
 
 
 def _remember_history_headers(rows, config, validated_context, cached):
-    """Keep the headers this attempt's proof covers, for a later refusal's diagnosis.
-
-    A proof is one digest, so a refusal could never say which Turn changed
-    (2026-11-18: the tofu lead's checkpoint refused ``history_changed`` and
-    rebuilt 3.66 M tokens with no trace of the cause). With nothing covered
-    the rows are the whole lane; otherwise the covered prefix comes from the
-    checkpoint (its headers and its publisher, then this suffix). Any gap
-    leaves the record out rather than storing a wrong one.
-    """
-    covered = validated_context.get('covered') or 0
-    if covered == 0:
-        headers = [_history_header(row) for row in rows[:-1]]
-    elif (isinstance(cached, dict) and isinstance(cached.get('historyHeaders'), list)
-            and isinstance(cached.get('publisherHeader'), list)):
-        headers = [*cached['historyHeaders'], cached['publisherHeader'],
-                   *(_history_header(row) for row in rows[:-1])]
-    else:
-        return
-    if len(headers) == (validated_context.get('historyProof') or {}).get('count'):
+    """Keep the headers this attempt's proof covers, for a later refusal's diagnosis."""
+    headers = _bridge.call('lifecycle_and_delivery.replay_build_history_headers', {
+        'row_headers': [_history_header(row) for row in rows[:-1]],
+        'covered': validated_context.get('covered') or 0,
+        'cached_headers': cached.get('historyHeaders') if isinstance(cached, dict) else None,
+        'cached_publisher_header': cached.get('publisherHeader') if isinstance(cached, dict) else None,
+        'expected_count': (validated_context.get('historyProof') or {}).get('count'),
+    }, sanitize=True)
+    if headers is not None:
         config['_modelReplayHistoryHeaders'] = headers
 
 
 def _first_changed_header(recorded, current):
     """``(index, recorded, current)`` of the first differing header; None fields are unrecorded."""
-    for index, old in enumerate(recorded):
-        new = current[index] if index < len(current) else None
-        if new is None or any(field is not None and field != new[position]
-                              for position, field in enumerate(old)):
-            return index, old, new
-    if len(current) != len(recorded):
-        return len(recorded), None, current[len(recorded)] if len(current) > len(recorded) else None
-    return None
+    res = _bridge.call(
+        'model_and_replay.first_changed_header',
+        {'recorded': list(recorded), 'current': list(current)},
+    )
+    return tuple(res) if res is not None else None
 
 
 def _log_history_change(rows, *, conversation_id, user_id, lane_id):
@@ -499,98 +372,59 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
                                                    lane_id=target.get('laneId') or 'main'))
         if validated_context is not None and not detached:
             _remember_history_headers(rows, config, validated_context, cached)
-        if not isinstance(cached, dict):
-            reason = (validated_context or {}).get('continuationStatus')
-            if reason == 'history_changed' and not detached:
-                _log_history_change(rows, conversation_id=conversation_id, user_id=user_id,
-                                    lane_id=target.get('laneId') or 'main')
-            config['_modelReplayStatus'] = (reason if reason in {
-                'history_changed', 'terminal_changed', 'legacy_proof',
-                'checkpoint_not_before_target', 'replay_disabled',
-            } else 'checkpoint_missing')
-            return [], 0
-        terminal = (cached.get('turns') or [None])[-1]
-        if (resume and isinstance(terminal, list) and terminal
-                and terminal[0] == target.get('turnId')):
-            # Never replay the resumed Turn's own completed publication.
-            config['_modelReplayStatus'] = 'checkpoint_not_before_target'
-            return [], 0
-        if not detached:
+        cur_policy = policy_witness(config)
+        effort_policy = config['_modelReplayEffortPolicy']
+        same_fast = (isinstance(cached, dict) and (
+            cached.get('policy') == cur_policy
+            or bool(effort_policy and cached.get('effortPolicy') == effort_policy)))
+        drift = [] if (same_fast or not isinstance(cached, dict)) else policy_witness_drift(cached, config)
+        prior = (cached.get('turns') or []) if isinstance(cached, dict) else []
+        legacy_prefix = validated_context is not None and isinstance(cached, dict) and 'historyProof' not in cached
+        rows_prefix_witnesses = [turn_witness(row) for row in rows[:len(prior)]] if legacy_prefix else []
+        ev = _bridge.call('lifecycle_and_delivery.replay_evaluate_restore_checkpoint', {
+            'cached': cached if isinstance(cached, dict) else None,
+            'validated_context_status': (validated_context or {}).get('continuationStatus'),
+            'has_validated_context': validated_context is not None,
+            'detached': bool(detached),
+            'resume': bool(resume),
+            'target_turn_id': target.get('turnId'),
+            'policy_digest': cur_policy,
+            'effort_policy': effort_policy,
+            'portable_policy': portable_policy_witness(config),
+            'drift': drift,
+            'witnesses': witnesses,
+            'rows_prefix_witnesses': rows_prefix_witnesses,
+        }, sanitize=True)
+        if ev.get('log_history_change'):
+            _log_history_change(rows, conversation_id=conversation_id, user_id=user_id,
+                                lane_id=target.get('laneId') or 'main')
+        if (isinstance(cached, dict) and not detached
+                and ev.get('status') != 'checkpoint_not_before_target'):
             _remember_context_activity([], config, cached=cached,
                                        conversation_id=conversation_id, user_id=user_id)
-        if 'historyProof' in cached:
-            proof = cached['historyProof']
-            if (not isinstance(proof, dict) or type(proof.get('version')) is not int
-                    or proof['version'] != 2):
-                config['_modelReplayStatus'] = 'legacy_proof'
-                return [], 0
-            if validated_context is None:
-                # One terminal witness cannot prove all earlier Turns.
-                config['_modelReplayStatus'] = 'proof_requires_authority'
-                return [], 0
-        same_policy = cached.get('policy') == policy_witness(config)
-        effort_policy = config['_modelReplayEffortPolicy']
-        same_effort_policy = bool(effort_policy and cached.get('effortPolicy') == effort_policy)
-        same_prefix_policy = same_policy or same_effort_policy
-        drift = [] if same_prefix_policy else policy_witness_drift(cached, config)
-        if not same_prefix_policy and not drift:
-            # The digests differ, yet the field maps resolve to one effective
-            # policy: only the spelling changed. A legacy checkpoint without a
-            # field map always reports digest drift and never reaches here.
-            same_policy = same_prefix_policy = True
-            if not detached:
-                logger.info('[ModelReplay] conv=%s policy=equivalent (witness spellings differ)',
-                            str(conversation_id))
-        if drift:
-            config['_modelReplayPolicyDrift'] = drift
-        # Route/effort drift keeps the checkpoint's portable text and rebuilds
-        # only the uncovered suffix. Legacy checkpoints without a field map
-        # compare their route-free digest instead.
-        portable = (not same_prefix_policy and (
-            portable_drift(drift)
-            or cached.get('portablePolicy') == portable_policy_witness(config)))
-        if not same_prefix_policy and not portable:
-            config['_modelReplayStatus'] = 'policy_changed'
-            if drift and not detached:
-                logger.warning(
-                    '[ModelReplay] conv=%s restore=policy_changed drift=%s — '
-                    'authority-bearing fields differ between the checkpoint and '
-                    'this request', str(conversation_id), ','.join(drift))
+        if ev.get('policy_equivalent') and not detached:
+            logger.info('[ModelReplay] conv=%s policy=equivalent (witness spellings differ)',
+                        str(conversation_id))
+        if ev.get('drift'):
+            config['_modelReplayPolicyDrift'] = ev['drift']
+        if not ev['ok']:
+            config['_modelReplayStatus'] = ev['status']
+            if ev['status'] == 'policy_changed' and ev.get('drift') and not detached:
+                logger.warning('[ModelReplay] conv=%s restore=policy_changed drift=%s — '
+                               'authority-bearing fields differ between the checkpoint and '
+                               'this request', str(conversation_id), ','.join(ev['drift']))
+            elif ev['status'] == 'nonportable_checkpoint' and not detached:
+                logger.warning('[ModelReplay] conv=%s restore=nonportable_checkpoint drift=%s '
+                               'first_nonportable=%s keep_media=%s', str(conversation_id),
+                               json.dumps(_portable_drift_values(cached, config, ev.get('drift') or []),
+                                          ensure_ascii=False, sort_keys=True, default=str),
+                               json.dumps(ev.get('refusal'), sort_keys=True), bool(ev.get('keep_media')))
             return [], 0
-        prior = cached.get('turns') or []
-        legacy_prefix = validated_context is not None and 'historyProof' not in cached
-        if legacy_prefix:
-            witnesses = [turn_witness(row) for row in rows[:len(prior)]]
-        if (validated_context is None or legacy_prefix) and (not prior or witnesses[:len(prior)] != prior):
-            config['_modelReplayStatus'] = 'authority_changed'
-            return [], 0
-        messages = cached.get('messages')
-        if not isinstance(messages, list) or not messages or messages[-1].get('role') != 'assistant':
-            config['_modelReplayStatus'] = 'invalid_checkpoint'
-            return [], 0
-        if portable:
-            # The checkpoint's own model already accepted its media; only a
-            # field map can prove that model is unchanged.
-            keep_media = (isinstance(cached.get('policyFields'), list) and portable_drift(drift)
-                          and not set(drift) & _MODEL_IDENTITY_FIELDS)
-            messages, refusal = _portable_projection(messages, keep_media=keep_media)
-            if messages is None:
-                config['_modelReplayStatus'] = 'nonportable_checkpoint'
-                if detached:
-                    return [], 0
-                logger.warning(
-                    '[ModelReplay] conv=%s restore=nonportable_checkpoint drift=%s '
-                    'first_nonportable=%s keep_media=%s', str(conversation_id),
-                    json.dumps(_portable_drift_values(cached, config, drift),
-                               ensure_ascii=False, sort_keys=True, default=str),
-                    json.dumps(refusal, sort_keys=True), keep_media)
-                return [], 0
-            if not detached:
-                logger.info('[ModelReplay] conv=%s restore=portable drift=%s',
-                            str(conversation_id), ','.join(drift) or 'route')
+        messages = ev['messages']
+        if ev.get('portable') and not detached:
+            logger.info('[ModelReplay] conv=%s restore=portable drift=%s',
+                        str(conversation_id), ','.join(ev.get('drift') or []) or 'route')
         if detached:
-            # The detached caller already admits only plain text with no source
-            # references. Return the selection before live hydration/adoption.
             return messages, 0
         from lib.knowledge import read_source_path
         for message in messages:
@@ -599,41 +433,24 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
                         source[len('tofu-media:'):], user_id=user_id) is None:
                     config['_modelReplayStatus'] = 'media_unavailable'
                     return [], 0
-        # Attachment ownership/readiness is rechecked even though the text
-        # projection remains pinned. A removed source must never be recovered
-        # solely from an old cache file.
         from lib.media_attachments import resolve_client_refs
-        for row in rows[:len(prior)]:
+        for row in rows[:ev['prior_len']]:
             refs = (row.get('projection') or {}).get('attachments') or []
             if refs and resolve_client_refs(refs, user_id=user_id) != refs:
                 config['_modelReplayStatus'] = 'media_changed'
                 return [], 0
-        # MCP declarations have their own conversation-settings authority.
-        # A replay body (including legacy mcpWire) cannot overwrite or resurrect
-        # them after reset; registry assembly reads them even on cold replay.
+        same_prefix_policy = bool(ev.get('same_prefix_policy'))
         if same_prefix_policy and isinstance(cached.get('toolLatch'), dict):
             config['_modelReplayToolLatch'] = cached['toolLatch']
         if config.get('autopilot') and same_prefix_policy and isinstance(cached.get('goalState'), dict):
             from copy import deepcopy
             config['_goalWorkerState'] = deepcopy(cached['goalState'])
-        config['_modelReplayStatus'] = (
-            'restored_portable' if portable else
-            'restored_effort' if not same_policy and same_effort_policy else 'restored')
-        # This is a completed prior execution, not recovery of its mailbox.
+        config['_modelReplayStatus'] = ev['status']
         from lib.tasks_pkg.message_input_receipts import historical_swarm_context
         messages = historical_swarm_context(messages)
-        # The checkpoint keeps its publishing Turn's rounds exactly as sent
-        # live. Restored, every covered Turn is settled before this new target,
-        # so, as in a cold rebuild, another protocol may omit their signed
-        # reasoning while the producing protocol still replays it.
-        for message in messages:
-            if (message.get('role') == 'assistant'
-                    and (message.get('thinking_signature')
-                         or message.get('_anthropic_content_blocks'))):
-                message['_reasoning_continuity'] = 'completed_turn'
         if same_prefix_policy:
             config['_modelReplayProtectedCount'] = len(messages)
-        return messages, len(prior) if validated_context is None or legacy_prefix else 0
+        return messages, int(ev['covered'])
     except Exception as exc:
         config['_modelReplayStatus'] = 'unavailable'
         if not detached:
@@ -644,28 +461,23 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
 def select_retained_text_continuation(rows, config, context, *, conversation_id, user_id):
     """Observe the normal prefix owner on detached, storage-validated text only."""
     cached = context.get('continuation')
-    status = context.get('continuationStatus')
     covered = context.get('covered')
-    if (status == 'checkpoint_missing' and 'continuation' in context and cached is None
-            and type(covered) is int and covered == 0):
-        return 'verified_absent', None
-    if (status != 'available' or not isinstance(cached, dict)
-            or type(covered) is not int or not 0 < covered < len(rows)):
-        return 'indeterminate', None
     from lib.storage.model_continuation import encode_projection
     from lib.tasks_pkg.message_semantics import has_nested_model_media
-    if encode_projection(cached) is None:
-        return 'indeterminate', None
-    proof = cached.get('historyProof')
-    if (not proof or proof['version'] != 2 or proof['count'] != covered - 1
-            or cached['turns'][0] != settled_witness(rows[covered - 1])):
-        return 'indeterminate', None
-    messages = cached['messages']
-    if (has_nested_model_media(messages)
-            or any(not isinstance(m, dict) or m.get('_modelImageSources') or m.get('attachments')
-                   or not isinstance(m.get('content', ''), str) for m in messages)):
-        return 'indeterminate', None
-    # The caller gets the original record, not the mutable serving view.
+    valid_bounds = type(covered) is int and 0 < covered < len(rows)
+    res = _bridge.call('lifecycle_and_delivery.replay_validate_retained_text', {
+        'context_status': context.get('continuationStatus'),
+        'has_continuation_key': 'continuation' in context,
+        'cached': cached if isinstance(cached, dict) else None,
+        'covered': covered if type(covered) is int else None,
+        'rows_len': len(rows),
+        'encode_ok': bool(isinstance(cached, dict) and valid_bounds and encode_projection(cached) is not None),
+        'covered_witness': settled_witness(rows[covered - 1]) if valid_bounds else None,
+        'has_nested_media': bool(isinstance(cached, dict) and isinstance(cached.get('messages'), list)
+                                 and has_nested_model_media(cached['messages'])),
+    }, sanitize=True)
+    if res['verdict'] != 'candidate':
+        return res['verdict'], None
     projected, _ = restore_prefix(rows[covered:], dict(config), conversation_id=conversation_id,
                                   user_id=user_id, validated_context=context, prospective_resume=True,
                                   detached=True)
@@ -675,15 +487,15 @@ def select_retained_text_continuation(rows, config, context, *, conversation_id,
 def _history_fingerprint(context, input_turn_id):
     """Digest what a context proof covers, leaving out one input's revision."""
     continuation = context.get('continuation')
-    return _digest({
+    return _bridge.call('lifecycle_and_delivery.replay_proof_pin', {
         'covered': context.get('covered'),
-        'continuation': ([continuation.get('historyProof'), continuation.get('turns')]
-                         if isinstance(continuation, dict) else None),
-        'turns': [[row.get('turnId'), row.get('parentTurnId'), row.get('status'),
-                   row.get('currentAttemptId'),
-                   None if row.get('turnId') == input_turn_id else model_context_revision(row)]
-                  for row in (context.get('turns') or [])[:-1]],
-    })
+        'has_continuation': isinstance(continuation, dict),
+        'continuation_proof': continuation.get('historyProof') if isinstance(continuation, dict) else None,
+        'continuation_turns': continuation.get('turns') if isinstance(continuation, dict) else None,
+        'turn_headers': [_history_header(row) for row in (context.get('turns') or [])[:-1]],
+        'input_turn_id': input_turn_id,
+        'build_pin': False,
+    }, sanitize=True)['fingerprint']
 
 
 def _proof_pin(context):
@@ -695,9 +507,18 @@ def _proof_pin(context):
                       if row.get('turnId') == target.get('parentTurnId')), None)
     if input_row is None:
         return None
-    return {'targetTurnId': target.get('turnId'), 'inputTurnId': input_row['turnId'],
-            'inputRevision': input_row.get('projectionRevision'),
-            'history': _history_fingerprint(context, input_row['turnId'])}
+    continuation = context.get('continuation')
+    return _bridge.call('lifecycle_and_delivery.replay_proof_pin', {
+        'covered': context.get('covered'),
+        'has_continuation': isinstance(continuation, dict),
+        'continuation_proof': continuation.get('historyProof') if isinstance(continuation, dict) else None,
+        'continuation_turns': continuation.get('turns') if isinstance(continuation, dict) else None,
+        'turn_headers': [_history_header(row) for row in rows[:-1]],
+        'input_turn_id': input_row['turnId'],
+        'target_turn_id': target.get('turnId'),
+        'input_revision': input_row.get('projectionRevision'),
+        'build_pin': True,
+    }, sanitize=True)['pin']
 
 
 def rebind_history_proof(task, settled_input):
@@ -750,144 +571,84 @@ def _rebind_proof(task, config, pin, input_turn_id, revision):
 
 
 def _clean_finish_closing_message(task, messages):
-    """Close a harness-ended tool round with the Turn's answer, as a cold rebuild does.
-
-    A clean finish (``_toolLoopCleanFinish``: an idle Coordinator wait, an
-    accepted background task) settles the Turn completed right after a tool
-    round, with no model round after the results; its deterministic text is the
-    Turn's final content. The cold rebuild renders such a Turn as its tool
-    rounds followed by that content, so publishing the same closing row keeps
-    the checkpoint identical to what the next request would otherwise rebuild,
-    while the compacted working view survives. Only a complete trailing batch
-    qualifies; anything else stays ``missing_final_model_message``.
-    """
-    content = task.get('content')
-    if not task.get('_toolLoopCleanFinish') or not isinstance(content, str) or not content.strip():
-        return None
-    start = len(messages)
-    while start and messages[start - 1].get('role') == 'tool':
-        start -= 1
-    if start in (0, len(messages)) or messages[start - 1].get('role') != 'assistant':
-        return None
-    calls = messages[start - 1].get('tool_calls') or []
-    answered = sorted(str(message.get('tool_call_id')) for message in messages[start:])
-    if not calls or sorted(str(call.get('id')) for call in calls) != answered:
-        return None
-    return {'role': 'assistant', 'content': content}
+    """Close a harness-ended tool round with the Turn's answer, as a cold rebuild does."""
+    return _bridge.call(
+        'model_and_replay.clean_finish_closing_message',
+        {
+            'task': {
+                '_toolLoopCleanFinish': task.get('_toolLoopCleanFinish'),
+                'content': task.get('content'),
+            },
+            'messages': list(messages),
+        },
+        sanitize=True,
+    )
 
 
 def prepare_completed_task(task):
     """Prepare a bounded candidate; only Sidecar may mint its settled witness."""
     config = task.get('config') or {}
     base = config.get('_modelReplayBase')
-    owner = task.get('_userId')
-    conv_id, turn_id = task.get('convId'), task.get('_turnId')
-    checks = (
-        ('missing_base', not isinstance(base, list)),
-        ('missing_identity', not owner or not conv_id or not turn_id),
-        ('unsupported_mode', not _supports_completed_publication(config)),
-        ('unverified_resume_context', _has_resume_data(config)
-         and task.get('_resumeContextHydrated') is not True),
-        ('failed_or_aborted', task.get('error') or task.get('aborted')),
-        # Consumed steers are part of the exact model view and publish with it;
-        # the Turn projection keeps only a display preview, so a cold rebuild
-        # would lose them. A carrier the provider never consumed is salvaged
-        # to the queue or redelivered from its durable row instead, so it
-        # must never become a reusable prefix.
-        ('unverified_inbox_delivery', task.get(UNVERIFIED_INBOX_DELIVERY)),
-        # Flow/Goal phases settle as later visible Turns, while settlement can
-        # witness only the root Turn: a root-frontier checkpoint would replay
-        # every phase again as the uncovered suffix.
-        ('multi_turn_run', task.get('_turnVisibleRunTurnIds')),
-    )
-    for reason, blocked in checks:
-        if blocked:
-            _publication_status(task, reason)
-            return
+    owner, conv_id, turn_id = task.get('_userId'), task.get('convId'), task.get('_turnId')
     try:
-        messages = task.get('messages') or []
-        closing = _clean_finish_closing_message(task, messages)
-        if closing is not None:
-            messages = [*messages, closing]
-        if not messages or messages[-1].get('role') != 'assistant':
-            _publication_status(task, 'missing_final_model_message')
-            return
-        if (_has_resume_data(config)
-                and messages[-1].get('content') != task.get('content', '')):
-            # contentPrefix is display bookkeeping, not proof that those
-            # tokens reached the model. Never publish a body omitting it.
-            _publication_status(task, 'resume_content_unrepresented')
-            return
-        # A length/incomplete terminal may retain a complete text boundary,
-        # but an unfinished tool batch must never become a reusable prefix.
-        if messages[-1].get('tool_calls') or messages[-1].get('function_call'):
-            _publication_status(task, 'unfinished_tool_batch')
-            return
-        switched = bool(config.get('model') and task.get('model') != config['model'])
-        if switched:
-            # A mid-run switch (refusal or 429 fallback, key failover) mixes two
-            # routes' continuation state, valid for neither next route. Consumed
-            # steers and tool results exist only in this view (the Turn
-            # projection keeps a display preview), so publish its text-only
-            # portable part rather than force a cold rebuild that loses them.
-            messages = _portable_messages(messages, keep_historical_context=True)
-            if messages is None:
-                _publication_status(task, 'model_changed_during_run')
-                return
-        from lib.storage.model_continuation import encode_projection
-        # The field map beside the digest lets a later refused restore name
-        # the drifted policy fields (policy_witness_drift) instead of only
-        # reporting an opaque digest mismatch. Pin it at the same ingress
-        # boundary as the digest: when a resume re-entered with normalized
-        # runtime defaults, both record the PINNED input policy, not the
-        # post-hoc runtime config.
-        ingress_fields = config.get('_modelReplayPolicyFields') or _policy_fields(config)
-        candidate = {'policy': config.get('_modelReplayPolicy') or policy_witness(config),
-                     'policyFields': ingress_fields,
-                     'portablePolicy': (config.get('_modelReplayPortablePolicy')
-                                        or portable_policy_witness(config)),
-                     'effortPolicy': config.get('_modelReplayEffortPolicy',
-                                              effort_policy_witness(config)),
-                     'turns': base + [[turn_id, '0' * 64]], 'messages': messages,
-                     'toolLatch': task.get('_toolOrchestrationPromptLatch')}
+        raw_messages = task.get('messages') or []
+        closing = _clean_finish_closing_message(task, raw_messages) if isinstance(base, list) else None
+        from lib.tasks_pkg.message_semantics import has_model_media
+        all_msgs = [*raw_messages, closing] if closing is not None else raw_messages
         history_proof = config.get('_modelReplayHistoryProof')
-        if history_proof:
-            from lib.tasks_pkg.message_semantics import has_model_media
-            if config.get('_modelReplayProofEligible') and not any(
-                    has_model_media(message) for message in messages):
-                candidate['historyProof'] = history_proof
-                headers = config.get('_modelReplayHistoryHeaders')
-                if isinstance(headers, list):
-                    # Settlement mints this Turn's own revision after publication.
-                    candidate['historyHeaders'] = headers
-                    candidate['publisherHeader'] = [
-                        turn_id, None, 'completed', task.get('_attemptId'), None]
-            else:
-                # Media keeps its existing durable replay capability. Obtain
-                # full content witnesses once at publication, not on every
-                # ordinary text read, and fence edits since initial selection.
-                full = ModelContinuationStore().read_context(
-                    user_id=owner, conversation_id=conv_id,
-                    turn_id=turn_id, replay=False)
-                if (not isinstance(full, dict) or not full.get('supported')
-                        or full.get('historyProof') != history_proof):
-                    _publication_status(task, 'authority_changed')
-                    return
-                candidate['turns'] = [turn_witness(row) for row in full['turns'][:-1]] + candidate['turns'][-1:]
+        has_any_media = bool(history_proof and any(has_model_media(m) for m in all_msgs))
+        ev = _bridge.call('lifecycle_and_delivery.replay_prepare_completed_eval', {
+            'config': {k: config.get(k) for k in (*_MODE_FLAG_KEYS, 'model') if k in config},
+            'base_is_list': isinstance(base, list),
+            'owner_present': bool(owner),
+            'conv_id': conv_id,
+            'turn_id': turn_id,
+            'resume_context_hydrated': task.get('_resumeContextHydrated'),
+            'task_error': bool(task.get('error')),
+            'task_aborted': bool(task.get('aborted')),
+            'unverified_inbox_delivery': bool(task.get(UNVERIFIED_INBOX_DELIVERY)),
+            'visible_run_turn_ids': bool(task.get('_turnVisibleRunTurnIds')),
+            'messages': list(raw_messages),
+            'closing_message': closing,
+            'task_content': task.get('content', ''),
+            'task_model': task.get('model'),
+            'base': base if isinstance(base, list) else [],
+            'tool_latch': task.get('_toolOrchestrationPromptLatch'),
+            'ingress_fields': config.get('_modelReplayPolicyFields') or _policy_fields(config),
+            'policy_digest': config.get('_modelReplayPolicy') or policy_witness(config),
+            'portable_policy': config.get('_modelReplayPortablePolicy') or portable_policy_witness(config),
+            'effort_policy': config.get('_modelReplayEffortPolicy', effort_policy_witness(config)),
+            'history_proof': history_proof,
+            'proof_eligible': bool(config.get('_modelReplayProofEligible')),
+            'has_any_media': has_any_media,
+            'history_headers': config.get('_modelReplayHistoryHeaders'),
+            'attempt_id': task.get('_attemptId'),
+        }, sanitize=True)
+        if not ev['ok']:
+            _publication_status(task, ev['reason'])
+            return
+        candidate = ev['candidate']
+        if ev.get('needs_full_context'):
+            full = ModelContinuationStore().read_context(
+                user_id=owner, conversation_id=conv_id, turn_id=turn_id, replay=False)
+            if (not isinstance(full, dict) or not full.get('supported')
+                    or full.get('historyProof') != history_proof):
+                _publication_status(task, 'authority_changed')
+                return
+            candidate['turns'] = [turn_witness(row) for row in full['turns'][:-1]] + candidate['turns'][-1:]
+        from lib.storage.model_continuation import encode_projection
         from lib.tasks_pkg.compaction._idle import record_model_activity
         record_model_activity(task)
         candidate['lastModelActivityAtMs'] = task['_lastModelActivityAtMs']
         encoded = encode_projection(candidate)
         if encoded is None and 'historyHeaders' in candidate:
-            # The header record is diagnostic; it never costs the checkpoint.
             candidate.pop('historyHeaders')
             candidate.pop('publisherHeader')
             encoded = encode_projection(candidate)
         if encoded is None:
             _publication_status(task, 'invalid_or_over_budget')
             return
-        _publication_status(task, 'prepared_portable' if switched else 'prepared')
-        # Detach mutable executor messages before command serialization/retries.
+        _publication_status(task, 'prepared_portable' if ev['switched'] else 'prepared')
         return {'projection': json.loads(encoded), 'content': task.get('content', '')}
     except Exception as exc:
         logger.warning('[ModelReplay] checkpoint unavailable: %s', type(exc).__name__)

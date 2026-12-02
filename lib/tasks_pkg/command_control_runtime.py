@@ -21,20 +21,19 @@ class CommandControls:
 
     def readiness(self) -> dict:
         """One verified snapshot distinguishes live startup from an unavailable owner."""
+        from lib.tasks_pkg import _core_rust_bridge as _bridge
         if self._service is None:
-            return {'state': 'ready', 'error': '', 'endpoint': None}
+            return _bridge.call(
+                'delivery_and_events.evaluate_command_control_readiness',
+                {'has_service': False, 'record': None, 'host_matches': False},
+            )
         record = self._service.record()
-        if not record or not self._service.host_matches(record):
-            return {'state': 'unavailable', 'error': 'The execution owner is unavailable'}
-        if record.get('state') == 'starting':
-            return {'state': 'starting', 'error': ''}
-        if record.get('state') != 'ready':
-            return {'state': 'unavailable', 'error': 'The execution owner is unavailable'}
-        endpoint = record.get('commandControl')
-        if (not isinstance(endpoint, dict)
-                or endpoint.get('serviceId') != record.get('serviceId')):
-            return {'state': 'unavailable', 'error': 'The execution control incarnation differs'}
-        return {'state': 'ready', 'error': '', 'endpoint': endpoint}
+        host_matches = bool(record and self._service.host_matches(record))
+        return _bridge.call(
+            'delivery_and_events.evaluate_command_control_readiness',
+            {'has_service': True, 'record': record, 'host_matches': host_matches},
+            sanitize=True,
+        )
 
     def _endpoint(self):
         readiness = self.readiness()

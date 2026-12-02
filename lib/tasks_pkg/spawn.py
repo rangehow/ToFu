@@ -276,32 +276,31 @@ def _owned_task_callable(
 
 def _queue_wait_bucket(wait_seconds: int) -> int:
     """Sparse heartbeat buckets: 20s initially, then once per minute."""
-    if wait_seconds < 60:
-        return wait_seconds // 20
-    return 2 + (wait_seconds // 60)
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    res = _core_bridge.call(
+        'runtime_and_workspace.evaluate_queue_phase',
+        {
+            'snapshot': {'taskState': 'queued', 'queuedForSeconds': int(wait_seconds)},
+            'previous_signature': None,
+        },
+    )
+    return int(res['signature'][3])
 
 
 def _queued_phase_candidate(task: dict) -> tuple | None:
     """Read only in-memory evidence; persistence is scheduled only on change."""
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
     snapshot = agent_scheduling_snapshot(str(task.get('id') or ''))
-    if snapshot.get('taskState') != 'queued':
-        return None
-    try:
-        position = max(1, int(snapshot.get('queuePosition') or 1))
-        active = max(0, int(snapshot.get('active') or 0))
-        capacity = max(1, int(snapshot.get('capacity') or 1))
-        wait_seconds = max(
-            0, int(float(snapshot.get('queuedForSeconds') or 0)))
-    except (TypeError, ValueError, OverflowError):
-        return ()
-    # Total queue depth is payload evidence but not an invalidation key: a new
-    # arrival behind this task must not repaint every existing queue resident.
-    return (
-        position,
-        active,
-        capacity,
-        _queue_wait_bucket(wait_seconds),
+    res = _core_bridge.call(
+        'runtime_and_workspace.evaluate_queue_phase',
+        {'snapshot': snapshot, 'previous_signature': None},
+        sanitize=True,
     )
+    if res['state'] == 'not_queued':
+        return None
+    if res['state'] == 'unparseable':
+        return ()
+    return tuple(res['signature'])
 
 
 def _publish_executor_queue_phase(
@@ -311,52 +310,42 @@ def _publish_executor_queue_phase(
     previous_signature: tuple | None,
 ) -> tuple[bool, tuple | None]:
     """Publish one truthful queue snapshot, ordered before worker entry."""
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
     with scheduling_phase_lock:
         if worker_started.is_set() or str(task.get('status') or '') in {
                 'done', 'error', 'aborted', 'interrupted'}:
             return False, previous_signature
         snapshot = agent_scheduling_snapshot(str(task.get('id') or ''))
-        if snapshot.get('taskState') != 'queued':
-            return False, previous_signature
-        try:
-            position = max(1, int(snapshot.get('queuePosition') or 1))
-            queued = max(1, int(snapshot.get('queued') or 1))
-            active = max(0, int(snapshot.get('active') or 0))
-            capacity = max(1, int(snapshot.get('capacity') or 1))
-            wait_seconds = max(
-                0, int(float(snapshot.get('queuedForSeconds') or 0)))
-        except (TypeError, ValueError, OverflowError):
-            return True, previous_signature
-        signature = (
-            position,
-            active,
-            capacity,
-            _queue_wait_bucket(wait_seconds),
+        res = _core_bridge.call(
+            'runtime_and_workspace.evaluate_queue_phase',
+            {
+                'snapshot': snapshot,
+                'previous_signature': (
+                    list(previous_signature) if previous_signature is not None else None
+                ),
+            },
+            sanitize=True,
         )
-        if signature == previous_signature:
+        if res['state'] == 'not_queued':
+            return False, previous_signature
+        if res['state'] == 'unparseable':
+            return True, previous_signature
+        signature = tuple(res['signature'])
+        if not res['changed']:
             return True, signature
         try:
             from lib.agent_core.events import Phase, emit_phase
             emit_phase(
                 task,
                 Phase.EXECUTOR_QUEUED,
-                detail=(
-                    f'Waiting in the server AI-task queue at position '
-                    f'{position}; {active}/{capacity} slots are active; '
-                    f'waited {wait_seconds}s (not model/API quota).'),
+                detail=res['detail'],
                 detailKey='stream.phase.executorQueuedWithMetrics',
-                detailArgs={
-                    'position': position,
-                    'queued': queued,
-                    'active': active,
-                    'capacity': capacity,
-                    'waitSeconds': wait_seconds,
-                },
-                queuePosition=position,
-                queued=queued,
-                active=active,
-                capacity=capacity,
-                waitSeconds=wait_seconds,
+                detailArgs=res['detailArgs'],
+                queuePosition=res['position'],
+                queued=res['queued'],
+                active=res['active'],
+                capacity=res['capacity'],
+                waitSeconds=res['waitSeconds'],
             )
         except Exception as error:
             logger.debug(

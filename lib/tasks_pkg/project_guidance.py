@@ -25,12 +25,10 @@ clipping, separate durable store or recursive scan.
 """
 from __future__ import annotations
 
-from hashlib import sha256
 from pathlib import Path
 
 import json
 import os
-import re
 import threading
 
 from lib.log import get_logger
@@ -38,25 +36,13 @@ from lib.project_mod.instructions import (
     MAX_GUIDANCE_FILES, check_guidance_bounds, read_rule_file, render_rule,
     resolved_scoped_guidance, skip_notice,
 )
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tools.execution_timing import timing_phase
 
 logger = get_logger(__name__)
 
 _BLOCK_PREFIX = 'project_scoped_rules'
 _CARRIER_MARK = '<!-- tofu-context:' + _BLOCK_PREFIX
-_SPAN = re.compile(r'<!-- tofu-context:(project_scoped_rules(?:_[0-9a-f]{16})?):start -->'
-                   r'(.*?)<!-- tofu-context:\1:end -->', re.DOTALL)
-_SOURCE_LINE = re.compile(r'^Source: (.+)$', re.MULTILINE)
-_LEGACY_SOURCES = re.compile(r'^Project Intelligence — [^\n]*\nSource: (.+)$', re.MULTILINE)
-# Retires the pre-2026-10-28 combined snapshot (bare block id) once per history.
-_LEGACY_NOTE = ('Superseded: project guidance now arrives as one project_scoped_rules_<id> '
-                'block per rule file; this combined snapshot is historical.')
-_STATUS_NOTES = {
-    'deleted': 'deleted; its earlier text no longer applies within {scope}.',
-    'outside_roots': 'outside the current workspace roots; its earlier text no longer applies.',
-    'unreadable': 'could not be re-read; its earlier text no longer applies within {scope}.',
-    'empty': 'now empty; no rules from it apply within {scope}.',
-}
 
 
 def _dispatch_only_coordinator(task: dict) -> bool:
@@ -91,14 +77,14 @@ def _root_policy(task: dict) -> dict:
 
 
 def _rule_block_id(path: str) -> str:
-    # The composer orders one append by block id: the depth prefix puts root
-    # rules before the nested rules that specialize them.
-    depth = min(len(Path(path).parts), 99)
-    return f'{_BLOCK_PREFIX}_{depth:02d}{sha256(os.fsencode(path)).hexdigest()[:14]}'
+    return str(_bridge.call('delivery_and_events.rule_block_id', {'path': str(path)}))
 
 
 def _status_note(path: str, status: str) -> str:
-    return f'Source: {path} — ' + _STATUS_NOTES[status].format(scope=Path(path).parent)
+    return str(_bridge.call(
+        'delivery_and_events.status_note',
+        {'path': str(path), 'status': str(status)},
+    ))
 
 
 def freeze_project_command_cwd(task: dict, arguments: dict) -> dict:
@@ -235,8 +221,14 @@ def _tool_targets(task: dict, tool_name: str, arguments: dict) -> list[tuple[Pat
 
 
 def _rules_differ(old: dict, new: dict) -> bool:
-    return old.keys() != new.keys() or any(
-        row['hash'] != old[path]['hash'] for path, row in new.items())
+    return bool(_bridge.call(
+        'delivery_and_events.rules_differ',
+        {
+            'old': {k: {'hash': v.get('hash')} for k, v in old.items()},
+            'new': {k: {'hash': v.get('hash')} for k, v in new.items()},
+        },
+        sanitize=True,
+    ))
 
 
 def _commit_rules(state: dict, rules: dict, removed: dict, inherited: frozenset) -> None:
@@ -327,56 +319,43 @@ def _carrier_texts(message) -> list[str]:
 
 def _history_sources(messages: list[dict]) -> list[str]:
     """Rule paths whose latest delivered block version is in model-visible history."""
-    latest = {}
-    for message in messages:
-        for text in _carrier_texts(message):
-            for match in _SPAN.finditer(text):
-                latest[match.group(1)] = match.group(2)
-    sources = []
-    for block_id, body in latest.items():
-        if block_id == _BLOCK_PREFIX:
-            sources.extend(_LEGACY_SOURCES.findall(body))
-            continue
-        line = _SOURCE_LINE.search(body)
-        path = line.group(1).split(' — ', 1)[0] if line else ''
-        if path and _rule_block_id(path) == block_id:
-            sources.append(path)
-    return list(dict.fromkeys(sources))
+    slim = [
+        {'_contextComposer': True, 'content': m.get('content')}
+        for m in messages
+        if isinstance(m, dict) and m.get('_contextComposer')
+    ]
+    if not slim:
+        return []
+    return list(_bridge.call(
+        'delivery_and_events.history_sources',
+        {'messages': slim},
+        sanitize=True,
+    ))
 
 
 def _planned_texts(state: dict, present: dict, digest) -> dict[str, str]:
-    """The text each guidance block must currently carry, keyed by block id.
-
-    Identical bytes keep one full copy: preferably one history already holds,
-    otherwise the first acquired path. Every other path is a scope note.
-    """
+    """The text each guidance block must currently carry, keyed by block id."""
     rules = state['rules']
-    full = {path: render_rule(row) for path, row in rules.items()}
-    ids = {path: _rule_block_id(path) for path in rules}
-    in_history = {path for path, text in full.items()
-                  if text and ids[path] in present and present[ids[path]] == digest(ids[path], text)}
-    holders = {}
-    for path, row in rules.items():
-        if full[path] and (row['hash'] not in holders or (
-                path in in_history and holders[row['hash']] not in in_history)):
-            holders[row['hash']] = path
-    texts = {}
-    for path, row in rules.items():
-        holder = holders.get(row['hash'])
-        if not full[path]:
-            if ids[path] in present:
-                texts[ids[path]] = _status_note(path, 'empty')
-        elif holder == path:
-            texts[ids[path]] = full[path]
-        else:
-            texts[ids[path]] = (f'Source: {path} — same bytes as {holder}; that text '
-                                f'applies within {row["scope"]} too and is not repeated here.')
-    for path, reason in state['removed'].items():
-        if _rule_block_id(path) in present:
-            texts[_rule_block_id(path)] = _status_note(path, reason)
-    if _BLOCK_PREFIX in present:
-        texts[_BLOCK_PREFIX] = _LEGACY_NOTE
-    return texts
+    full_rendered = {path: render_rule(row) for path, row in rules.items()}
+    full_digests = {
+        path: digest(_rule_block_id(path), text)
+        for path, text in full_rendered.items()
+        if text
+    }
+    return _bridge.call(
+        'delivery_and_events.planned_guidance_texts',
+        {
+            'rules': {
+                path: {'hash': row.get('hash'), 'scope': row.get('scope')}
+                for path, row in rules.items()
+            },
+            'removed': dict(state['removed']),
+            'present': dict(present),
+            'full_rendered': full_rendered,
+            'full_digests': full_digests,
+        },
+        sanitize=True,
+    )
 
 
 def _deliver(task: dict, state: dict, messages: list[dict], model: str) -> None:
@@ -494,19 +473,11 @@ def compact_project_guidance(messages: list[dict], task: dict | None) -> list[di
 
 def _only_managed_sections(content, rows: list[dict]) -> bool:
     """A validated section hash cannot authorize deletion of unrelated prose."""
-    text = content if isinstance(content, str) else '\n'.join(part['text'] for part in content)
-    for row in rows:
-        marker = re.escape(row['id'])
-        text, count = re.subn(
-            r'<!-- tofu-context:' + marker + r':start -->.*?'
-            r'<!-- tofu-context:' + marker + r':end -->', '', text, flags=re.DOTALL)
-        if count != 1:
-            return False
-    # Same-authority amalgams carry one additional outer envelope. All
-    # section-level standalone envelopes were removed with their sections.
-    text = re.sub(r'<system-reminder>\n\[Context authority: [^\]\n]+; '
-                  r'\d+ context blocks\]\n\s*</system-reminder>', '', text)
-    return not text.strip()
+    return bool(_bridge.call(
+        'delivery_and_events.only_managed_sections',
+        {'content': content, 'rows': [{'id': r.get('id')} for r in rows]},
+        sanitize=True,
+    ))
 
 
 def _retained_targets(task: dict, messages: list[dict]) -> list[Path]:

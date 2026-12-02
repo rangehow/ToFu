@@ -1,14 +1,8 @@
-"""Read-only owner requirement identity carried by the shared child factory.
-
-Entry points: requirement_source, snapshot_requirement_source,
-restore_requirement_source. A frozen source is context, never lifecycle or
-permission authority. Final admission revalidates its current owned Attempt
-through acceptance.turns. Persist only through the existing assignment snapshot.
-Dependencies: identity, task principal validation, standard dataclasses.
-"""
+"""Read-only owner requirement identity carried by the shared child factory."""
 from dataclasses import asdict, dataclass
 
 from lib.identity import PrincipalContext
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,12 +22,15 @@ class TurnRequirementSource:
         from lib.tasks_pkg.manager import task_user_id
         owner = task_user_id(consumer)
         principal = PrincipalContext.from_payload(consumer['_principalContext'])
-        if (type(self.owner) is not int or self.owner != owner
-                or self.tenant != str(principal.tenant_id or '')
-                or self.tenant != str(consumer.get('_tenant_id') or '')
-                or self.conversation != consumer.get('convId')
-                or any(not isinstance(value, str) or not value for value in self.identity)):
-            raise PermissionError('Task requirement source scope mismatch')
+        res = _bridge.call('lifecycle_and_delivery.requirement_validate_source', {
+            'source': asdict(self),
+            'consumer_owner': owner if type(owner) is int else None,
+            'principal_tenant': str(principal.tenant_id or ''),
+            'consumer_tenant': str(consumer.get('_tenant_id') or ''),
+            'consumer_conv_id': consumer.get('convId'),
+        }, sanitize=True)
+        if not res['ok']:
+            raise PermissionError(res['message'])
         return self
 
 

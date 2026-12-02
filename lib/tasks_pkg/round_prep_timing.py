@@ -30,6 +30,7 @@ import time
 from contextlib import contextmanager
 
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -126,42 +127,28 @@ def _identity(task: dict) -> dict:
 
 def finish_round_prep(task, *, span_id: str = '', request_tag: str = '',
                       tail: str = '') -> dict | None:
-    """Consume the carrier at the logical request start; log once when slow.
-
-    ``tail`` names the time since the last boundary, as a final lap would.
-    Returns the record (logged or not) for the caller's diagnostics; any
-    failure is swallowed because timing must never alter the request.
-    """
+    """Consume the carrier at the logical request start; log once when slow."""
     try:
         timing = task.pop(_CARRIER_KEY, None) if isinstance(task, dict) else None
         if not isinstance(timing, RoundPrepTiming):
             return None
         total = max(0.0, time.monotonic() - timing.started)
-        if tail and timing.active is None:
-            timing.charge(tail, total - sum(timing.steps.values()))
-        steps = dict.fromkeys(ROUND_PREP_STEPS, 0.0)
-        details: dict[str, dict[str, float]] = {}
-        for name, seconds in timing.steps.items():
-            group, _, detail = name.partition('.')
-            steps[group] = steps.get(group, 0.0) + seconds
-            if detail:
-                details.setdefault(group, {})[detail] = round(seconds * 1000, 1)
-        steps_ms = {name: round(seconds * 1000, 1) for name, seconds in steps.items()}
-        steps_ms['other'] = round(max(0.0, total - sum(steps.values())) * 1000, 1)
-        record = {
-            **_identity(task),
-            # 1-based like MODEL_REQUEST_START.roundNum and requestTag R<n>;
-            # ROUND_START.roundNum is the 0-based index (this minus one).
-            'roundNum': timing.round_num + 1,
-            'requestTag': str(request_tag or '')[:80],
-            'spanId': str(span_id or '')[:160],
-            'observedAtMs': int(time.time() * 1000),
-            'totalMs': round(total * 1000, 1),
-            'stepsMs': steps_ms,
-            **{f'{group}Ms': values for group, values in details.items()},
-            **timing.facts,
-        }
-        if total >= ROUND_PREP_LOG_THRESHOLD_SECONDS:
+        res = _bridge.call('execution_and_rounds.build_round_prep_record', {
+            'identity': _identity(task),
+            'round_num': timing.round_num,
+            'total_s': total,
+            'tail': tail,
+            'active_is_none': timing.active is None,
+            'steps': timing.steps,
+            'facts': {},
+            'span_id': str(span_id or ''),
+            'request_tag': str(request_tag or ''),
+            'observed_at_ms': int(time.time() * 1000),
+        })
+        record = res['record']
+        if timing.facts:
+            record.update(timing.facts)
+        if res['should_log']:
             logger.info('[RoundPrepTiming] %s',
                         json.dumps(record, separators=(',', ':'), default=str))
             from lib.logging_pkg import lead_audit

@@ -1,20 +1,14 @@
-"""In-app page preview for published PowerPoint attachments.
+"""In-app page preview for published PowerPoint attachments."""
 
-Entry points: ``preview_pages`` (page count + geometry) and ``preview_page``
-(one rendered page + its hyperlink boxes). Ownership and integrity come from
-``response_files.load_file``; rendering is delegated to the slides facade
-(``lib.slides.api``), which imports only the requested slide. Nothing is
-persisted: each page is derived from the immutable attachment bytes on demand.
-"""
 from __future__ import annotations
 
 import base64
 import os
-import re
 import tempfile
 
+from lib.error_envelope._rust_bridge import call as _call, register_error_type
+
 PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-_SAFE_LINK_RE = re.compile(r'^(?:https?://|mailto:)[^\s<>"]+$', re.IGNORECASE)
 
 
 class PreviewUnsupported(ValueError):
@@ -29,11 +23,14 @@ class PreviewPageNotFound(LookupError):
     """The caller's page index names no page of the presentation."""
 
 
+for _cls in (PreviewUnsupported, PreviewRenderError, PreviewPageNotFound):
+    register_error_type(_cls.__name__, lambda _r, msg, c=_cls: c(msg))
+
+
 def _owned_presentation(artifact_id, user_id):
     from lib.artifacts.response_files import load_file
     data, info = load_file(artifact_id, user_id=user_id)
-    if info['mime'] != PPTX_MIME:
-        raise PreviewUnsupported('Only .pptx attachments have a page preview')
+    _call('art_preview_check_mime', {'mime': info.get('mime', '')})
     return data, info
 
 
@@ -52,28 +49,20 @@ def preview_pages(artifact_id, *, user_id) -> dict:
         geometry = _with_file(data, lambda path, _work: pptx_geometry(path))
     except Exception as exc:
         raise PreviewRenderError('Presentation could not be read') from exc
-    if geometry['pageCount'] < 1:
-        raise PreviewUnsupported('Presentation has no pages')
-    return {'version': 1, 'artifactId': artifact_id, 'sha256': info['sha256'], **geometry}
-
-
-def _clamp(value) -> float:
-    return min(1.0, max(0.0, float(value)))
+    return _call('art_preview_pages_manifest', {'artifact_id': artifact_id, 'sha256': info['sha256'], 'geometry': geometry})
 
 
 def preview_page(artifact_id, index, *, user_id) -> dict:
     data, _info = _owned_presentation(artifact_id, user_id)
-    if not isinstance(index, int) or index < 0:
-        raise PreviewPageNotFound('page index must be a non-negative integer')
+    _call('art_preview_check_index', {'index': index}, sanitize=True)
     from lib.slides.api import pptx_geometry, render_pptx_page
 
     def render(path, work):
         geometry = pptx_geometry(path)
-        if index >= geometry['pageCount']:
-            raise PreviewPageNotFound('page index outside the presentation')
-        png = os.path.join(work, 'page.png')
-        page = render_pptx_page(path, index, png)
-        with open(png, 'rb') as handle:
+        _call('art_preview_check_index', {'index': index, 'page_count': geometry['pageCount']})
+        png_path = os.path.join(work, 'page.png')
+        page = render_pptx_page(path, index, png_path)
+        with open(png_path, 'rb') as handle:
             return geometry, page, handle.read()
 
     try:
@@ -82,11 +71,7 @@ def preview_page(artifact_id, index, *, user_id) -> dict:
         raise
     except Exception as exc:
         raise PreviewRenderError('Presentation page could not be rendered') from exc
-    links = [{'href': box['href'], 'x': _clamp(box['x']), 'y': _clamp(box['y']),
-              'w': _clamp(box['w']), 'h': _clamp(box['h'])}
-             for box in page['links']
-             if isinstance(box.get('href'), str) and _SAFE_LINK_RE.match(box['href'])]
-    return {'version': 1, 'index': index, 'pageCount': geometry['pageCount'],
-            'width': page['width'], 'height': page['height'],
-            'image': 'data:image/png;base64,' + base64.b64encode(png).decode('ascii'),
-            'links': links}
+    return _call('art_preview_page_payload', {
+        'index': index, 'page_count': geometry['pageCount'], 'width': page['width'],
+        'height': page['height'], 'png_b64': base64.b64encode(png).decode('ascii'), 'links': page['links'],
+    })

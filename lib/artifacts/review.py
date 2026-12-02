@@ -1,17 +1,16 @@
-"""Owner review of immutable artifact versions, independent of task completion.
+"""Owner review of immutable artifact versions, independent of task completion."""
 
-Entry points: read_review, update_review. Requirements belong to an owned
-artifact lineage; latest decisions belong to the exact artifact and criterion
-generation. Storage is the selected backend's record CAS, never a local DB.
-"""
+from lib.acceptance.review import (
+    ReviewConflict, ReviewRecords, generate_requirements, project_decisions, review_status, save_decision,
+)
+from lib.error_envelope._rust_bridge import call as _call, register_error_type
 from lib.identity import PrincipalContext
 from lib.storage import StorageError, get_storage_client
 from .core import ArtifactNotFoundError, get_artifact_meta
 from .review_contract import validate
-from lib.acceptance.review import (ReviewRecords, ReviewConflict, generate_requirements,
-                                   project_decisions, review_status, save_decision)
 
 NAMESPACE = 'artifact_review_v1'
+register_error_type('ReviewConflict', lambda _r, msg: ReviewConflict(msg))
 
 
 def _owned_meta(artifact_id, owner):
@@ -28,16 +27,13 @@ class _Review(ReviewRecords):
         self.principal = principal
         self.owner = principal.require_owner(context='artifact review')
         self.meta = _owned_meta(artifact_id, self.owner)
-        current = self.meta
-        seen = {artifact_id}
+        current, seen = self.meta, {artifact_id}
         while current.get('parent_id'):
             parent_id = current['parent_id']
-            if parent_id in seen:
-                raise ValueError('Cyclic artifact lineage')
+            _call('art_review_check_lineage_step', {'parent_id': parent_id, 'seen': list(seen)})
             seen.add(parent_id)
             current = _owned_meta(parent_id, self.owner)
-            if current['conv_id'] != self.meta['conv_id']:
-                raise ArtifactNotFoundError('Unavailable')
+            _call('art_review_check_lineage_step', {'parent_conv_id': current['conv_id'], 'root_conv_id': self.meta['conv_id']})
         self.root_id = current['id']
         super().__init__(principal, NAMESPACE, {'requirements': self.root_id, 'decisions': artifact_id},
                          get_storage_client, operation_prefix='artifact-review')
@@ -45,17 +41,13 @@ class _Review(ReviewRecords):
     def view(self):
         requirements = self.criteria()
         decisions, decisions_revision = self.read('decisions')
-        projected = project_decisions(requirements['criteria'], decisions, self.meta['conv_id'],
-            self.principal, lambda item, evidence: evidence['artifactDigest'] == self.meta['content_sha256']
-            and evidence['artifactId'] == self.meta['id'])
-        status = review_status(projected)
-        return validate({
-            'schemaVersion': 1, 'artifactId': self.meta['id'],
-            'artifactDigest': self.meta['content_sha256'], 'lineageId': self.root_id,
-            'requirementsRevision': requirements['requirementsRevision'], 'decisionsRevision': decisions_revision,
-            'objective': requirements.get('objective', ''), 'criteria': projected,
-            'status': status, 'basis': 'owner_attestation',
-        }, 'ArtifactReviewView')
+        projected = project_decisions(
+            requirements['criteria'], decisions, self.meta['conv_id'], self.principal,
+            lambda _i, ev: ev['artifactDigest'] == self.meta['content_sha256'] and ev['artifactId'] == self.meta['id'])
+        return validate(_call('art_review_build_view', {
+            'meta': self.meta, 'lineage_id': self.root_id, 'requirements': requirements,
+            'decisions_revision': decisions_revision, 'projected': projected, 'status': review_status(projected),
+        }, sanitize=True), 'ArtifactReviewView')
 
 
 def read_review(artifact_id: str, *, principal: PrincipalContext) -> dict:
@@ -63,34 +55,20 @@ def read_review(artifact_id: str, *, principal: PrincipalContext) -> dict:
 
 
 def read_criteria(artifact_id: str, *, principal: PrincipalContext) -> dict:
-    """Read requirement generations without evaluating decisions or their sources.
-
-    Working facts may quote requirements; this port prevents review → fact →
-    requirement reads from recursively evaluating the same owner decisions.
-    """
     return _Review(artifact_id, principal).criteria()
 
 
 def update_review(artifact_id: str, command: dict, *, principal: PrincipalContext) -> dict:
     validate(command)
-    if principal.kind != 'user':
-        raise PermissionError('Artifact owner review requires a user principal')
     review = _Review(artifact_id, principal)
     current = review.view()
-    if command['requirementsRevision'] != current['requirementsRevision']:
-        raise ReviewConflict('Requirements changed; reload before saving')
-    if command['action'] == 'requirements':
-        previous, revision = review.read('requirements')
-        if revision != command['requirementsRevision']:
-            raise ReviewConflict('Requirements changed; reload before saving')
+    previous, revision = review.read('requirements') if command.get('action') == 'requirements' else (None, None)
+    checked = _call('art_review_check_command', {
+        'principal_kind': principal.kind, 'command': command, 'current': current,
+        'artifact_id': artifact_id, 'req_revision': revision,
+    })
+    if checked['action'] == 'requirements':
         review.put('requirements', generate_requirements(command, previous), revision)
     else:
-        item = next((item for item in current['criteria'] if item['id'] == command['criterionId']), None)
-        if (item is None or item['digest'] != command['criterionDigest']
-                or current['artifactDigest'] != command['artifactDigest']):
-            raise ReviewConflict('Artifact or requirement changed; reload before deciding')
-        save_decision(review, command, item, {'artifactId': artifact_id,
-                      'artifactDigest': current['artifactDigest']}, review.meta['conv_id'])
-    # A concurrent requirements edit cannot resurrect a pass: exact generation
-    # bindings remain on the decision, and every reader projects fresh criteria.
+        save_decision(review, command, checked['item'], checked['evidence'], review.meta['conv_id'])
     return review.view()

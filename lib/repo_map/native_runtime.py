@@ -1,15 +1,9 @@
-"""Explicit application owner for native repository scans.
-
-NativeRepositoryRuntime lazily opens installed immutable code, lends task/root
-scopes and binds their cleanup to the existing ExecutionSession. It owns no
-repository cache or resident child. Grammars select a trusted external directory
-or the explicit installed bundle; byte budgets consume trusted launch capacity.
-Product defaults and remaining performance admission are separate.
-"""
+"""Explicit application owner for native repository scans."""
 import os
 from threading import RLock
 
 from lib.identity import require_user_id
+from .outline import _call
 from ._native_limits import StreamLimits
 
 
@@ -17,10 +11,7 @@ class NativeRepositoryRuntime:
     def __init__(self, grammar_directory, limits, *, timeout=60.0):
         self.grammar_directory = os.path.abspath(os.fsdecode(grammar_directory)) if grammar_directory is not None else None
         self.limits = limits if isinstance(limits, StreamLimits) else StreamLimits(*limits)
-        self.timeout = timeout
-        self._binding_lock = RLock()
-        self._runtime_image = None
-        self._closed = False
+        self.timeout, self._binding_lock, self._runtime_image, self._closed = timeout, RLock(), None, False
 
     def retained_image_bytes(self):
         with self._binding_lock:
@@ -28,33 +19,17 @@ class NativeRepositoryRuntime:
         return image.retained_image_bytes() if image is not None else 0
 
     def scanner_for_task(self, task, root):
-        from lib.tasks_pkg.manager import task_user_id
         from lib.agent_core.execution_session import bind_repository_scanner, execution_session_for_task
-        owner = require_user_id(task_user_id(task), context='native repository task')
-        session = execution_session_for_task(task)
-        if session.owner_user_id != owner or session.execution_id != task.get('id'):
-            raise PermissionError('native repository scan requires its owned execution session')
-        root = os.path.abspath(os.fsdecode(root))
+        from lib.tasks_pkg.manager import task_user_id
+        owner, session, root = require_user_id(task_user_id(task), context='native repository task'), execution_session_for_task(task), os.path.abspath(os.fsdecode(root))
         with self._binding_lock:
-            if self._closed or task.get('_repository_scanner_closed') or session.is_terminal:
-                raise RuntimeError('native repository execution is closed')
-            previous = task.get('_repository_scanner_binding')
-            if previous is not None:
-                if previous.runtime is not self or previous.owner != owner or previous.root != root:
-                    raise PermissionError('native repository scanner belongs to another execution root or owner')
-                return previous
+            prev = task.get('_repository_scanner_binding')
+            if _call('rm_validate_runtime_binding', {'session_matches': session.owner_user_id == owner and session.execution_id == task.get('id'), 'closed': bool(self._closed or task.get('_repository_scanner_closed') or session.is_terminal), 'has_previous': prev is not None, 'previous_matches': prev is not None and prev.runtime is self and prev.owner == owner and prev.root == root})['reuse']:
+                return prev
             from ._native_owned import OwnedStreamScope, RuntimeStreamImage
-            if self._runtime_image is None:
-                self._runtime_image = RuntimeStreamImage.installed()
-            scope = OwnedStreamScope(root, owner, None, self.grammar_directory,
-                expected_sha256=None, limits=self.limits,
-                cancellation=task['abort_event'], runtime_image=self._runtime_image,
-                strict=False)  # Canonical grammar failure is local to one file.
-            scanner = _TaskScanner(self, scope, owner, root)
-            # Publish under the binding lock before registering. Terminal release
-            # never takes this lock (ExecutionSession holds its own lock during
-            # callbacks), so it can remove the exact binding without inversion.
-            task['_repository_scanner_binding'] = scanner
+            self._runtime_image = self._runtime_image or RuntimeStreamImage.installed()
+            scope = OwnedStreamScope(root, owner, None, self.grammar_directory, expected_sha256=None, limits=self.limits, cancellation=task['abort_event'], runtime_image=self._runtime_image, strict=False)
+            task['_repository_scanner_binding'] = scanner = _TaskScanner(self, scope, owner, root)
             def release():
                 try:
                     scope.close(owner)
@@ -68,10 +43,7 @@ class NativeRepositoryRuntime:
 
     def close(self):
         with self._binding_lock:
-            self._closed = True
-            image = self._runtime_image
-        # Wait without the binding lock. Failed disposal keeps the same owner so
-        # a later close can retry; completed task records cannot prolong the fd.
+            self._closed, image = True, self._runtime_image
         if image is not None:
             image.close()
 
@@ -87,9 +59,7 @@ class _TaskScanner:
 
 
 def scanner_for_task(task, root):
-    """Resolve only a trusted server-composed owner, never model arguments."""
-    runtime = task.get('_repository_runtime')
-    if runtime is None:
+    if (runtime := task.get('_repository_runtime')) is None:
         return None
     if not isinstance(runtime, NativeRepositoryRuntime):
         raise TypeError('native repository runtime must be server composed')

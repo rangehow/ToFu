@@ -1,30 +1,15 @@
-"""lib/video_analysis/_pipeline.py — the upload-time processing orchestrator.
-
-Runs ENTIRELY at upload time in a daemon thread (owner ruling 2026-08-04:
-send must never block on processing). Stages, each recorded as a registry
-phase for the polling status endpoint:
-
-    probe    — codec/duration/audio-stream facts (reuses motion_video's
-               probe_video, the in-tree ffprobe/ffmpeg-fallback SSOT)
-    frames   — uniform+scene extraction into bounded local scratch
-    audio    — optional transcript via the existing lib.transcription chain
-    done     — one atomic replacement commits frames + transcript metadata
-
-Scratch (the uploaded file + decoded frames) lives on LOCAL disk only —
-never decoded on the FUSE mount — and is removed in ``finally``.
-"""
+"""lib/video_analysis/_pipeline.py — upload-time video processing orchestrator."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
-import math
 import shutil
 import threading
-from collections.abc import Callable
 
+from lib.error_envelope._rust_bridge import call as _rust_call
 from lib.log import get_logger
 from lib.runtime.runtime_paths import uploads_root
-
 from lib.video_analysis import _store
 from lib.video_analysis._audio import transcribe_track
 from lib.video_analysis._frames import extract_frames
@@ -41,8 +26,6 @@ class ProcessingReservation:
 
     def release(self) -> None:
         with self._lock:
-            if not self._route_owns_work:
-                return
             self._route_owns_work = False
 
     def handoff(self) -> Callable[[], None]:
@@ -50,46 +33,25 @@ class ProcessingReservation:
             if not self._route_owns_work:
                 raise RuntimeError('video processing reservation is not active')
             self._route_owns_work = False
-        released = False
-        release_lock = threading.Lock()
-
-        def release_from_worker() -> None:
-            nonlocal released
-            with release_lock:
-                if released:
-                    return
-                released = True
-
-        return release_from_worker
+        return lambda: None
 
 
 def reserve_processing_slot() -> ProcessingReservation:
-    """Own receive/analysis handoff without rejecting a capacity count."""
     return ProcessingReservation()
 
 
 def videos_dir() -> str:
-    path = os.path.join(uploads_root(), 'videos')
-    os.makedirs(path, exist_ok=True)
-    return path
+    return _rust_call('va_videos_dir', {'uploads_root': uploads_root()})
 
 
-def start_processing(video_id: str, scratch_path: str, original_name: str,
-                     *, user_id: int,
-                     reservation: ProcessingReservation | None = None) -> bool:
-    """Spawn the background processing thread (daemon — dies with the process;
-    a killed server leaves the record in ``processing``, which the status
-    endpoint reports as failed-after-the-fact via the stale sweep)."""
-    active_reservation = reservation or reserve_processing_slot()
-    release_slot = active_reservation.handoff()
+def start_processing(video_id: str, scratch_path: str, original_name: str, *,
+                     user_id: int, reservation: ProcessingReservation | None = None) -> bool:
+    release_slot = (reservation or reserve_processing_slot()).handoff()
     try:
-        t = threading.Thread(
-            target=_process_guarded,
-            args=(video_id, scratch_path, original_name, user_id, release_slot),
-            name=f'video-analysis-{video_id[-8:]}',
-            daemon=True,
-        )
-        t.start()
+        threading.Thread(
+            target=_process_guarded, args=(video_id, scratch_path, original_name, user_id, release_slot),
+            name=f'video-analysis-{video_id[-8:]}', daemon=True,
+        ).start()
     except BaseException:
         release_slot()
         raise
@@ -97,8 +59,7 @@ def start_processing(video_id: str, scratch_path: str, original_name: str,
     return True
 
 
-def _process_guarded(video_id: str, scratch_path: str, original_name: str,
-                     user_id: int,
+def _process_guarded(video_id: str, scratch_path: str, original_name: str, user_id: int,
                      release_slot: Callable[[], None] | None = None) -> None:
     try:
         _process(video_id, scratch_path, original_name, user_id=user_id)
@@ -108,8 +69,7 @@ def _process_guarded(video_id: str, scratch_path: str, original_name: str,
             from lib.media_attachments import mark_failed
             mark_failed(video_id, f'internal error: {e}', user_id=user_id)
         except Exception as metadata_error:
-            logger.warning('[VideoPipeline] durable failure update failed: %s',
-                           metadata_error)
+            logger.warning('[VideoPipeline] durable failure update failed: %s', metadata_error)
         _store.fail_record(video_id, f'internal error: {e}')
     finally:
         scratch_dir = os.path.dirname(scratch_path)
@@ -121,10 +81,9 @@ def _process_guarded(video_id: str, scratch_path: str, original_name: str,
             release_slot()
 
 
-def _process(video_id: str, scratch_path: str, original_name: str, *,
-             user_id: int) -> None:
-    from lib.motion_video._gates import probe_video
+def _process(video_id: str, scratch_path: str, original_name: str, *, user_id: int) -> None:
     from lib.media_attachments import complete_video, mark_failed, set_phase
+    from lib.motion_video._gates import probe_video
 
     def phase(value: str) -> None:
         _store.set_phase(video_id, value)
@@ -134,67 +93,34 @@ def _process(video_id: str, scratch_path: str, original_name: str, *,
         mark_failed(video_id, message, user_id=user_id)
         _store.fail_record(video_id, message)
 
-    # ── probe ──
     phase('probe')
     probe = probe_video(scratch_path)
-    if not probe or not probe.get('codec'):
-        fail('not a readable video file')
+    vp = _rust_call('va_pipeline_validate_probe', {'probe': probe}, sanitize=True)
+    if not vp['ok']:
+        fail(vp['error'])
         return
-    duration_s = float(probe.get('duration') or 0)
-    if not math.isfinite(duration_s) or duration_s <= 0:
-        fail('could not determine video duration')
-        return
-    # ── frames ──
+    duration_s, scratch_dir = float(vp['duration_s']), os.path.dirname(scratch_path)
     phase('frames')
-    scratch_dir = os.path.dirname(scratch_path)
-    frames = extract_frames(scratch_path, duration_s, scratch_dir,
-                            source_fps=float(probe.get('fps') or 0))
+    frames = extract_frames(scratch_path, duration_s, scratch_dir, source_fps=float(vp['source_fps']))
     if not frames:
         fail('frame extraction produced no frames')
         return
     _store.update_record(video_id, frame_count=len(frames))
-
-    # ── visual storyboard (owner ruling 2026-08-04: model-agnostic — narrate
-    #    the frames once via the pool's vision slot so a TEXT-ONLY chat model
-    #    still gets the visual channel; unused when the chat model has vision)
     phase('storyboard')
     from lib.video_analysis._caption import storyboard_for_frames
-    sb = storyboard_for_frames(
-        frames,
-        name=original_name,
-        duration_s=duration_s,
-        owner_user_id=user_id,
-    )
-    storyboard = sb['text']
-    # ── audio transcript (optional, degrades to a status) ──
+    sb = storyboard_for_frames(frames, name=original_name, duration_s=duration_s, owner_user_id=user_id)
     phase('audio')
-    if probe.get('has_audio'):
-        tr = transcribe_track(
-            scratch_path,
-            scratch_dir,
-            duration_s,
-            owner_user_id=user_id,
-        )
-    else:
-        tr = {'text': '', 'status': 'no_audio', 'model': ''}
-    transcript = tr['text']
-    probe = {**probe, 'filename': original_name}
+    tr = transcribe_track(scratch_path, scratch_dir, duration_s, owner_user_id=user_id) if vp['has_audio'] else {'text': '', 'status': 'no_audio', 'model': ''}
     attachment = complete_video(
-        video_id, frames=frames, transcript=transcript,
-        transcript_status=tr['status'], transcript_model=tr['model'],
-        storyboard=storyboard, storyboard_status=sb['status'],
-        storyboard_model=sb['model'], probe=probe, user_id=user_id)
+        video_id, frames=frames, transcript=tr['text'], transcript_status=tr['status'],
+        transcript_model=tr['model'], storyboard=sb['text'], storyboard_status=sb['status'],
+        storyboard_model=sb['model'], probe={**probe, 'filename': original_name}, user_id=user_id,
+    )
     if attachment is None:
         fail('attachment disappeared during processing')
         return
-    record_projection = {
-        key: value for key, value in attachment.items()
-        if key not in {'status', 'phase'}
-    }
-    _store.complete_record(
-        video_id, attachment=attachment, **record_projection)
-    logger.info('[VideoPipeline] %s ready: %.1fs %sx%s, %d frames (~%dB each), '
-                'transcript=%s(%d chars)',
+    proj = _rust_call('va_pipeline_project_completion', {'attachment': attachment}, sanitize=True)
+    _store.complete_record(video_id, attachment=attachment, **proj['record_projection'])
+    logger.info('[VideoPipeline] %s ready: %.1fs %sx%s, %d frames (~%dB each), transcript=%s(%d chars)',
                 video_id, duration_s, probe.get('width'), probe.get('height'),
-                len(frames), int(attachment.get('avgFrameBytes') or 0),
-                tr['status'], len(transcript))
+                len(frames), int(proj['avg_frame_bytes']), tr['status'], len(tr['text']))

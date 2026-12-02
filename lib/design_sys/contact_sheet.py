@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+from lib.error_envelope._rust_bridge import call as _call
+
 __all__ = ['build_contact_sheet']
 
 
@@ -13,34 +15,21 @@ def build_contact_sheet(image_paths: list[str], out_path: str, *,
     """Combine images in source order; missing paths are skipped."""
     from PIL import Image, ImageDraw
 
-    items = []
+    loaded = []
     for number, path in enumerate(image_paths, 1):
-        if not os.path.isfile(path):
-            continue
-        with Image.open(path) as src:
-            image = src.convert('RGB')
-        ratio = tile_width / max(1, image.width)
-        items.append((number, image.resize(
-            (tile_width, max(1, round(image.height * ratio))),
-            Image.Resampling.LANCZOS)))
-    if not items:
-        raise ValueError('contact sheet has no readable images')
-    columns = max(1, min(int(columns), len(items)))
-    label_h, gutter = 34, 12
-    tile_h = max(image.height for _, image in items)
-    rows = (len(items) + columns - 1) // columns
-    sheet = Image.new(
-        'RGB',
-        (columns * tile_width + (columns - 1) * gutter,
-         rows * (tile_h + label_h) + (rows - 1) * gutter),
-        '#181818')
+        if os.path.isfile(path):
+            with Image.open(path) as src:
+                loaded.append((number, src.convert('RGB')))
+    layout = _call('ds_contact_sheet_layout', {
+        'items': [{'number': n, 'width': im.width, 'height': im.height} for n, im in loaded],
+        'columns': int(columns), 'tile_width': int(tile_width), 'label_prefix': label_prefix,
+    })
+    sheet = Image.new('RGB', (layout['sheet_width'], layout['sheet_height']), layout['background'])
     draw = ImageDraw.Draw(sheet)
-    for slot, (number, image) in enumerate(items):
-        row, col = divmod(slot, columns)
-        x = col * (tile_width + gutter)
-        y = row * (tile_h + label_h + gutter)
-        draw.text((x + 8, y + 10), f'{label_prefix} {number}', fill='white')
-        sheet.paste(image, (x, y + label_h))
+    for (_n, img), s in zip(loaded, layout['placements']):
+        tile = img.resize((s['resize_width'], s['resize_height']), Image.Resampling.LANCZOS)
+        draw.text((s['label_x'], s['label_y']), s['label'], fill='white')
+        sheet.paste(tile, (s['x'], s['paste_y']))
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
     sheet.save(out_path, format='PNG', optimize=True)
     return out_path

@@ -239,7 +239,7 @@ fn parse_cron_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<
     Ok(values)
 }
 
-fn next_cron_run(expression: &str, from_dt: CivilDateTime) -> Option<CivilDateTime> {
+pub(crate) fn next_cron_run(expression: &str, from_dt: CivilDateTime) -> Option<CivilDateTime> {
     let fields: Vec<&str> = expression.split_whitespace().collect();
     if fields.len() != 5 {
         return None;

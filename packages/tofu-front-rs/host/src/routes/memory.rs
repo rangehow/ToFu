@@ -1,9 +1,11 @@
-//! Native Rust handlers for flat experience-memory reads and storage-backed
+//! Native Rust handlers for flat experience-memory CRUD and storage-backed
 //! conversation working-facts reads & mutations (mirrors `routes/api_v1/memory.py` +
 //! `routes/api_v1/working_facts.py` + `lib/memory/storage/`):
-//! - `GET` / `HEAD` `/api/v4/memory`
-//! - `GET` / `HEAD` `/api/v4/memory/{memory_id}`
-//! - `GET` / `HEAD` `/api/v4/memory/actions/clear`
+//! - `GET` / `HEAD` / `POST` `/api/v4/memory`
+//! - `GET` / `HEAD` / `PUT` / `DELETE` `/api/v4/memory/{memory_id}`
+//! - `POST` `/api/v4/memory/{memory_id}/toggle`
+//! - `POST` `/api/v4/memory/merge`
+//! - `GET` / `HEAD` / `POST` `/api/v4/memory/actions/clear`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
 //! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact-only record &
 //!   owner decisions `confirm`/`correct`/`retract`; falls through if external
@@ -11,27 +13,28 @@
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts/consumers`
 //!
 //! Intentionally kept proxied to Python:
-//! - Flat memory mutations (`POST`/`PUT`/`DELETE` `/api/v4/memory*`,
-//!   `toggle`, `merge`, `actions/clear`): coordinate directory shard `flock`
-//!   locks, secret-shape refusal, and in-process `resident_listing.note_write`.
 //! - Legacy unmigrated memory stores (present `.tofu/skills/global`, flat
 //!   `.tofu/skills/*.md`, or package dirs inside `memories/global`) and files
 //!   with nested YAML `metadata:` blocks fall through cleanly to Python.
-//! - `/api/v4/owner-memory*`, `/api/v4/context*`, `/api/v4/profile*`,
-//!   `/api/v4/agents/memory/search`: semantic scorer & profile consolidator.
+//! - Toggling installed skill packages via `/api/v4/memory/{id}/toggle` or
+//!   merging missing source IDs falls through cleanly to Python.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, sha256_hex, sort_json_value, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
+    civil_from_unix_secs, is_strict_int, now_millis, parse_json_body, percent_decode_segment,
+    query_param, random_hex, require_owner_id, sha256_hex, sort_json_value, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const WORKING_FACTS_NAMESPACE: &str = "working_facts_v1";
 const WORKING_FACT_CONSUMERS_NAMESPACE: &str = "working_fact_consumers_v1";
@@ -45,14 +48,49 @@ const WORKING_FACTS_MAX_FACTS: usize = 256;
 const WORKING_FACT_CONSUMER_DEFAULT_PAGE: usize = 50;
 const WORKING_FACT_CONSUMER_MAX_PAGE: usize = 200;
 const MEMORY_FRONTMATTER_READ_MAX_CHARS: usize = 65_536;
+const MEMORY_NAME_MAX_CHARS: usize = 160;
+const MEMORY_DESCRIPTION_MAX_CHARS: usize = 512;
+const MEMORY_TRIGGER_MAX_CHARS: usize = 512;
+const MEMORY_BODY_MAX_CHARS: usize = 32_768;
+const MEMORY_TAG_MAX_ITEMS: usize = 32;
+const MEMORY_TAG_MAX_CHARS: usize = 64;
 const MEMORY_ID_MAX_CHARS: usize = 255;
 const MEMORY_ID_MAX_BYTES: usize = 255;
+const MEMORY_GENERATED_ID_MAX_BYTES: usize = 192;
+const MEMORY_MERGE_MAX_ITEMS: usize = 32;
+const MEMORY_POINTER_MAX_CHARS: usize = 512;
+const MEMORY_STATUSES: [&str; 3] = ["active", "disproved", "superseded"];
+pub(crate) const MEMORY_STATUS_REASONS: [&str; 6] = [
+    "stale",
+    "disproved",
+    "duplicate",
+    "conflicts_with_owner_decision",
+    "owner_revoked",
+    "needs_owner_confirmation",
+];
+const CONTENT_KEYS: [&str; 5] = ["name", "description", "trigger", "body", "tags"];
+const UPDATABLE_KEYS: [&str; 12] = [
+    "name",
+    "description",
+    "trigger",
+    "body",
+    "tags",
+    "enabled",
+    "requires_bins",
+    "requires_env",
+    "sensitive",
+    "status",
+    "status_reason",
+    "superseded_by",
+];
 const RESERVED_MEMORY_SEGMENTS: [&str; 2] = ["merge", "actions"];
 
 enum MemoryRoute {
     List,
-    Get(String),
-    ActionsClearPreview,
+    Item(String),
+    Toggle(String),
+    Merge,
+    ActionsClear,
     WorkingFacts(String),
     WorkingFactConsumers(String),
 }
@@ -61,14 +99,26 @@ fn match_route(path: &str) -> Option<MemoryRoute> {
     if path == "/api/v4/memory" {
         return Some(MemoryRoute::List);
     }
+    if path == "/api/v4/memory/merge" {
+        return Some(MemoryRoute::Merge);
+    }
     if path == "/api/v4/memory/actions/clear" {
-        return Some(MemoryRoute::ActionsClearPreview);
+        return Some(MemoryRoute::ActionsClear);
     }
     if let Some(rest) = path.strip_prefix("/api/v4/memory/") {
+        if let Some(raw_id) = rest.strip_suffix("/toggle") {
+            if !raw_id.is_empty() && !raw_id.contains('/') {
+                let decoded = percent_decode_segment(raw_id)?;
+                if !RESERVED_MEMORY_SEGMENTS.contains(&decoded.as_str()) {
+                    return Some(MemoryRoute::Toggle(decoded));
+                }
+            }
+            return None;
+        }
         if !rest.is_empty() && !rest.contains('/') {
             let decoded = percent_decode_segment(rest)?;
             if !RESERVED_MEMORY_SEGMENTS.contains(&decoded.as_str()) {
-                return Some(MemoryRoute::Get(decoded));
+                return Some(MemoryRoute::Item(decoded));
             }
         }
         return None;
@@ -91,7 +141,16 @@ fn match_route(path: &str) -> Option<MemoryRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    method == Method::POST && matches!(match_route(path), Some(MemoryRoute::WorkingFacts(_)))
+    matches!(
+        (method, match_route(path)),
+        (&Method::POST, Some(MemoryRoute::List))
+            | (&Method::PUT, Some(MemoryRoute::Item(_)))
+            | (&Method::DELETE, Some(MemoryRoute::Item(_)))
+            | (&Method::POST, Some(MemoryRoute::Toggle(_)))
+            | (&Method::POST, Some(MemoryRoute::Merge))
+            | (&Method::POST, Some(MemoryRoute::ActionsClear))
+            | (&Method::POST, Some(MemoryRoute::WorkingFacts(_)))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,34 +161,78 @@ pub(crate) async fn handle(
     query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
+    peer_ip: Option<IpAddr>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
-        MemoryRoute::List => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
+        MemoryRoute::List => match *method {
+            Method::GET | Method::HEAD => {
+                handle_list_memories(routes, method, query, headers, principal, request_id).await
+            }
+            Method::POST => {
+                handle_create_memory(
+                    routes, method, path, query, headers, body, peer_ip, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
+        MemoryRoute::Item(memory_id) => match *method {
+            Method::GET | Method::HEAD => {
+                handle_get_memory(
+                    routes, method, path, &memory_id, query, headers, principal, request_id,
+                )
+                .await
+            }
+            Method::PUT => {
+                handle_update_memory(
+                    routes, method, path, &memory_id, query, headers, body, peer_ip, principal,
+                    request_id,
+                )
+                .await
+            }
+            Method::DELETE => {
+                handle_delete_memory(
+                    routes, method, path, &memory_id, query, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
+        MemoryRoute::Toggle(memory_id) => {
+            if *method != Method::POST {
                 return None;
             }
-            handle_list_memories(routes, method, query, headers, principal, request_id).await
-        }
-        MemoryRoute::Get(memory_id) => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
-            }
-            handle_get_memory(
-                routes, method, path, &memory_id, query, headers, principal, request_id,
+            handle_toggle_memory(
+                routes, method, path, &memory_id, query, headers, body, principal, request_id,
             )
             .await
         }
-        MemoryRoute::ActionsClearPreview => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
+        MemoryRoute::Merge => {
+            if *method != Method::POST {
                 return None;
             }
-            handle_preview_clear_memories(
-                routes, method, path, query, headers, principal, request_id,
+            handle_merge_memories(
+                routes, method, path, query, headers, body, peer_ip, principal, request_id,
             )
             .await
         }
+        MemoryRoute::ActionsClear => match *method {
+            Method::GET | Method::HEAD => {
+                handle_preview_clear_memories(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await
+            }
+            Method::POST => {
+                handle_clear_memories(
+                    routes, method, path, query, headers, body, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
         MemoryRoute::WorkingFacts(conv_id) => match *method {
             Method::GET | Method::HEAD => {
                 handle_read_working_facts(
@@ -1424,7 +1527,7 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn resolve_project_path(routes: &NativeRoutes, query: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_project_path(routes: &NativeRoutes, query: Option<&str>) -> PathBuf {
     if let Some(raw) = query_param(query, "project_path") {
         let decoded = decode_proxy_path_arg(&raw);
         if !decoded.is_empty() {
@@ -1768,7 +1871,12 @@ enum FlatFileOutcome {
     Fallback,
 }
 
-fn read_flat_memory_file(filepath: &Path, scope: &str, include_body: bool) -> FlatFileOutcome {
+fn read_flat_memory_file(
+    filepath: &Path,
+    scope: &str,
+    include_body: bool,
+    include_filepath: bool,
+) -> FlatFileOutcome {
     let Ok(link_meta) = std::fs::symlink_metadata(filepath) else {
         return FlatFileOutcome::Skip;
     };
@@ -2004,6 +2112,12 @@ fn read_flat_memory_file(filepath: &Path, scope: &str, include_body: bool) -> Fl
             .unwrap_or_else(|| Value::String(String::new())),
     );
     record.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    if include_filepath {
+        record.insert(
+            "filepath".to_owned(),
+            Value::String(filepath.to_string_lossy().into_owned()),
+        );
+    }
     if include_body {
         record.insert("body".to_owned(), Value::String(body.trim().to_owned()));
     }
@@ -2051,6 +2165,7 @@ fn scan_flat_memories(
     project_path: &Path,
     scope_filter: &str,
     summary: bool,
+    include_filepath: bool,
 ) -> Option<Vec<Value>> {
     if has_pending_legacy_migration(data_dir, project_path) {
         return None;
@@ -2083,7 +2198,7 @@ fn scan_flat_memories(
             if seen_ids.contains(id) {
                 continue;
             }
-            match read_flat_memory_file(&filepath, store_scope, !summary) {
+            match read_flat_memory_file(&filepath, store_scope, !summary, include_filepath) {
                 FlatFileOutcome::Ok(mem) => {
                     seen_ids.insert(id.to_owned());
                     let keep = match scope_filter {
@@ -2101,6 +2216,32 @@ fn scan_flat_memories(
         }
     }
     Some(memories)
+}
+
+/// Load active, enabled flat memories (with bodies) for BM25 search routes
+/// (`routes/agents.rs` and `GET /api/v4/owner-memory`). Returns `None` to fall
+/// through to Python when legacy migration or nested YAML frontmatter exists.
+pub(crate) fn load_eligible_flat_memories(
+    routes: &NativeRoutes,
+    project_override: Option<&Path>,
+) -> Option<Vec<Map<String, Value>>> {
+    let data_dir = routes.data_dir();
+    let project_path = project_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| routes.project_root());
+    let rows = scan_flat_memories(&data_dir, &project_path, "all", false, true)?;
+    let eligible = rows
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .filter(|m| {
+            m.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                && m.get("status").and_then(Value::as_str).unwrap_or("active") == "active"
+        })
+        .collect();
+    Some(eligible)
 }
 
 async fn handle_list_memories(
@@ -2121,7 +2262,7 @@ async fn handle_list_memories(
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
     let memories = tokio::task::spawn_blocking(move || {
-        scan_flat_memories(&data_dir, &project_path, &scope, summary)
+        scan_flat_memories(&data_dir, &project_path, &scope, summary, false)
     })
     .await
     .ok()??;
@@ -2188,7 +2329,7 @@ async fn handle_get_memory(
         ];
         for (filepath, scope) in candidates {
             if filepath.exists() {
-                return match read_flat_memory_file(&filepath, scope, true) {
+                return match read_flat_memory_file(&filepath, scope, true, false) {
                     FlatFileOutcome::Ok(mem) => ProbeOutcome::Found(mem),
                     FlatFileOutcome::Skip => ProbeOutcome::NotFound,
                     FlatFileOutcome::Fallback => ProbeOutcome::Fallback,
@@ -2237,7 +2378,7 @@ async fn handle_preview_clear_memories(
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
     let memories = tokio::task::spawn_blocking(move || {
-        scan_flat_memories(&data_dir, &project_path, "all", true)
+        scan_flat_memories(&data_dir, &project_path, "all", true, false)
     })
     .await
     .ok()??;
@@ -2261,6 +2402,1682 @@ async fn handle_preview_clear_memories(
             "deleted_ids": [],
             "failed_ids": [],
         }),
+        request_id,
+    ))
+}
+
+// ── Shared Memory Time, Atomic I/O, Secret-Shape Scanner & Contracts ──
+
+pub(crate) fn utc_iso_secs_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let dt = civil_from_unix_secs(dur.as_secs() as i64, 0);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+pub(crate) fn utc_iso_micros_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let dt = civil_from_unix_secs(dur.as_secs() as i64, dur.subsec_micros());
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond
+    )
+}
+
+pub(crate) fn write_text_file_atomic(
+    path: &Path,
+    content: &str,
+    mode_0600: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nonce = random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("memory");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{nonce}.tmp"));
+    let mut file = std::fs::File::create(&tmp_path)?;
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn memory_fs_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn invalidate_memory_listing_snapshot(data_dir: &Path, directory: &Path, scope: &str) {
+    let canonical = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let material = format!("{}\0{}", canonical.to_string_lossy(), scope);
+    let stem = &sha256_hex(material.as_bytes())[..32];
+    let snap = data_dir
+        .join("cache")
+        .join("memory-listing")
+        .join(format!("{stem}.json"));
+    let _ = std::fs::remove_file(snap);
+}
+
+fn format_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        let rem = s.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn py_repr_str(value: &str) -> String {
+    let use_double = value.contains('\'') && !value.contains('"');
+    let quote = if use_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn json_is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn is_bearer_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_secret_key_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "access_token"
+            | "access-token"
+            | "accesstoken"
+            | "refresh_token"
+            | "refresh-token"
+            | "refreshtoken"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "cookie"
+            | "credential"
+            | "session_id"
+            | "session-id"
+            | "sessionid"
+            | "sso_id"
+            | "sso-id"
+            | "ssoid"
+            | "ticket"
+            | "api_key"
+            | "api-key"
+            | "apikey"
+    ) || (lower.ends_with("token") && lower.len() <= 69)
+}
+
+fn scan_text_secret_shapes(text: &str) -> Vec<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut raw: Vec<(String, usize)> = Vec::new();
+
+    // Pattern 1: `(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        if bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+            let word_start_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if word_start_ok {
+                let mut j = i + 6;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j > i + 6 {
+                    let tok_start = j;
+                    while j < bytes.len() && is_bearer_token_byte(bytes[j]) {
+                        j += 1;
+                    }
+                    if j - tok_start >= 8 {
+                        raw.push(("bearer".to_owned(), i));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pattern 2: `(?ix)(["']?<secret-key>["']?\s*[:=]\s*["']?)([^"'\s,;}]+)`
+    let mut k = 0usize;
+    while k < bytes.len() {
+        if bytes[k] == b':' || bytes[k] == b'=' {
+            // Check RHS has at least one non-delimiter value char.
+            let mut r = k + 1;
+            while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                r += 1;
+            }
+            if r < bytes.len() && (bytes[r] == b'"' || bytes[r] == b'\'') {
+                r += 1;
+            }
+            let rhs_ok = r < bytes.len()
+                && !bytes[r].is_ascii_whitespace()
+                && !matches!(bytes[r], b'"' | b'\'' | b',' | b';' | b'}');
+            if rhs_ok {
+                // Walk left across optional whitespace and closing quote.
+                let mut l = k;
+                while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+                    l -= 1;
+                }
+                if l > 0 && (bytes[l - 1] == b'"' || bytes[l - 1] == b'\'') {
+                    l -= 1;
+                }
+                let key_end = l;
+                while l > 0
+                    && (bytes[l - 1].is_ascii_alphanumeric()
+                        || bytes[l - 1] == b'_'
+                        || bytes[l - 1] == b'-')
+                {
+                    l -= 1;
+                }
+                if l < key_end {
+                    let candidate = text[l..key_end].to_ascii_lowercase();
+                    // Check exact key or suffix match (up to 64 prefix chars + "token").
+                    let mut matched_key: Option<(String, usize)> = None;
+                    if is_secret_key_name(&candidate) {
+                        let start = if l > 0 && (bytes[l - 1] == b'"' || bytes[l - 1] == b'\'') {
+                            l - 1
+                        } else {
+                            l
+                        };
+                        matched_key = Some((candidate, start));
+                    } else if candidate.ends_with("token") {
+                        let keep = candidate.len().min(69);
+                        let sub_start = key_end - keep;
+                        let sub = &candidate[candidate.len() - keep..];
+                        if is_secret_key_name(sub) {
+                            matched_key = Some((sub.to_owned(), sub_start));
+                        }
+                    } else {
+                        for exact in [
+                            "access_token",
+                            "access-token",
+                            "accesstoken",
+                            "refresh_token",
+                            "refresh-token",
+                            "refreshtoken",
+                            "authorization",
+                            "password",
+                            "passwd",
+                            "secret",
+                            "cookie",
+                            "credential",
+                            "session_id",
+                            "session-id",
+                            "sessionid",
+                            "sso_id",
+                            "sso-id",
+                            "ssoid",
+                            "ticket",
+                            "api_key",
+                            "api-key",
+                            "apikey",
+                        ] {
+                            if candidate.ends_with(exact) {
+                                matched_key = Some((exact.to_owned(), key_end - exact.len()));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((key_name, match_start)) = matched_key {
+                        raw.push((key_name, match_start));
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+
+    raw.sort_by_key(|(_, byte_offset)| *byte_offset);
+    raw
+}
+
+/// Mirror `packages/tofu-memory/src/redact.rs:secret_findings`.
+pub(crate) fn secret_findings(fields: &Map<String, Value>) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (field, value) in fields {
+        let texts: Vec<&str> = match value {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for text in texts {
+            for (key, byte_offset) in scan_text_secret_shapes(text) {
+                let line = text[..byte_offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                let label = format!("{field}: {key} (line {line})");
+                if seen.insert(label.clone()) {
+                    findings.push(label);
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// Mirror `packages/tofu-memory/src/redact.rs:refusal_message`.
+pub(crate) fn secret_refusal_message(findings: &[String]) -> String {
+    format!(
+        "Refused: memory text must not contain credentials, and these look like \
+         key/value credentials: {}. Remove the value and name where it lives instead, \
+         for example \"the API key is the credential vault entry github_token\"; \
+         a placeholder in key: value form is refused too.",
+        findings.join("; ")
+    )
+}
+
+fn bounded_text(
+    value: &Value,
+    field: &str,
+    max_chars: usize,
+    allow_blank: bool,
+    single_line: bool,
+) -> Result<String, String> {
+    let Some(s) = value.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    if !allow_blank && s.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if s.chars().count() > max_chars {
+        return Err(format!(
+            "{field} exceeds the {}-character limit",
+            format_commas(max_chars)
+        ));
+    }
+    if single_line && (s.contains('\n') || s.contains('\r')) {
+        return Err(format!("{field} must be a single line"));
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_memory_id_strict(value: &Value, field: &str) -> Result<String, String> {
+    let s = bounded_text(value, field, MEMORY_ID_MAX_CHARS, false, false)?;
+    if s.len() > MEMORY_ID_MAX_BYTES {
+        return Err(format!(
+            "{field} exceeds the {MEMORY_ID_MAX_BYTES}-byte UTF-8 limit"
+        ));
+    }
+    if s.contains('\0') || s.contains('/') || s.contains('\\') || s == "." || s == ".." {
+        return Err(format!("{field} must be a filesystem basename"));
+    }
+    Ok(s)
+}
+
+fn normalize_memory_tags(
+    tags: &Value,
+    allow_none: bool,
+    field: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if tags.is_null() {
+        return Ok(if allow_none { None } else { Some(Vec::new()) });
+    }
+    let Some(arr) = tags.as_array() else {
+        return Err(format!("{field} must be an array of strings"));
+    };
+    if arr.len() > MEMORY_TAG_MAX_ITEMS {
+        return Err(format!(
+            "{field} exceeds the {MEMORY_TAG_MAX_ITEMS}-item limit"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for (idx, tag) in arr.iter().enumerate() {
+        let item_field = format!("{field}[{idx}]");
+        let val = bounded_text(tag, &item_field, MEMORY_TAG_MAX_CHARS, false, true)?;
+        if val.contains(',') {
+            return Err(format!("{item_field} must not contain a comma"));
+        }
+        if !seen.insert(val.clone()) {
+            return Err(format!(
+                "{field} contains duplicate value {}",
+                py_repr_str(&val)
+            ));
+        }
+        normalized.push(val);
+    }
+    Ok(Some(normalized))
+}
+
+fn normalize_memory_trigger(trigger: &Value) -> Result<String, String> {
+    let text = bounded_text(trigger, "trigger", MEMORY_TRIGGER_MAX_CHARS, true, true)?;
+    Ok(text.trim().to_owned())
+}
+
+fn normalize_superseded_by(value: &Value, field: &str) -> Result<Map<String, Value>, String> {
+    let Some(obj) = value.as_object() else {
+        return Err(format!("{field} must be an object"));
+    };
+    if obj.is_empty() {
+        return Err(format!("{field} must be an object"));
+    }
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let shape: &[&str] = if keys == ["item_id"] {
+        &["item_id"]
+    } else if keys == ["at", "conversation_id", "turn_id"] {
+        &["conversation_id", "turn_id", "at"]
+    } else if keys == ["evidence"] {
+        &["evidence"]
+    } else {
+        return Err(format!(
+            "{field} must be exactly one of {{item_id}}, \
+             {{conversation_id, turn_id, at}} or {{evidence}}"
+        ));
+    };
+    let mut out = Map::new();
+    for &key in shape {
+        let val = bounded_text(
+            &obj[key],
+            &format!("{field}.{key}"),
+            MEMORY_POINTER_MAX_CHARS,
+            false,
+            false,
+        )?;
+        out.insert(key.to_owned(), Value::String(val));
+    }
+    Ok(out)
+}
+
+fn normalize_memory_lifecycle(updates: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let status = updates.get("status").and_then(Value::as_str).unwrap_or("");
+    if !MEMORY_STATUSES.contains(&status) {
+        return Err(format!(
+            "status must be one of {}",
+            MEMORY_STATUSES.join(", ")
+        ));
+    }
+    if status == "active" {
+        if json_is_truthy(updates.get("status_reason"))
+            || json_is_truthy(updates.get("superseded_by"))
+        {
+            return Err("An active lesson has no status_reason or superseded_by".to_owned());
+        }
+        let mut out = Map::new();
+        out.insert("status".to_owned(), Value::String("active".to_owned()));
+        out.insert("status_reason".to_owned(), Value::Null);
+        out.insert("superseded_by".to_owned(), Value::Null);
+        return Ok(out);
+    }
+    let reason = updates
+        .get("status_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !MEMORY_STATUS_REASONS.contains(&reason) {
+        return Err(format!(
+            "status_reason must be one of {}",
+            MEMORY_STATUS_REASONS.join(", ")
+        ));
+    }
+    let Some(superseded) = updates.get("superseded_by").filter(|v| !v.is_null()) else {
+        return Err(format!(
+            "A {status} lesson needs superseded_by: the item, owner Turn or \
+             evidence that replaced it"
+        ));
+    };
+    let pointer = normalize_superseded_by(superseded, "superseded_by")?;
+    let mut out = Map::new();
+    out.insert("status".to_owned(), Value::String(status.to_owned()));
+    out.insert("status_reason".to_owned(), Value::String(reason.to_owned()));
+    out.insert("superseded_by".to_owned(), Value::Object(pointer));
+    Ok(out)
+}
+
+fn normalize_memory_updates(parsed: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut normalized = parsed.clone();
+    for (field, limit, allow_blank, single_line) in [
+        ("name", MEMORY_NAME_MAX_CHARS, false, true),
+        ("description", MEMORY_DESCRIPTION_MAX_CHARS, true, true),
+        ("body", MEMORY_BODY_MAX_CHARS, true, false),
+    ] {
+        if let Some(val) = normalized.get(field) {
+            let cleaned = bounded_text(val, field, limit, allow_blank, single_line)?;
+            normalized.insert(field.to_owned(), Value::String(cleaned));
+        }
+    }
+    if let Some(tags) = normalized.get("tags") {
+        let cleaned = normalize_memory_tags(tags, false, "tags")?.unwrap_or_default();
+        normalized.insert(
+            "tags".to_owned(),
+            Value::Array(cleaned.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(trigger) = normalized.get("trigger") {
+        let cleaned = normalize_memory_trigger(trigger)?;
+        normalized.insert("trigger".to_owned(), Value::String(cleaned));
+    }
+    for field in ["requires_bins", "requires_env"] {
+        if let Some(val) = normalized.get(field) {
+            let cleaned = normalize_memory_tags(val, false, field)?.unwrap_or_default();
+            normalized.insert(
+                field.to_owned(),
+                Value::Array(cleaned.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    if let Some(enabled) = normalized.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err("enabled must be a boolean".to_owned());
+        }
+    }
+    if let Some(sensitive) = normalized.get("sensitive") {
+        if !sensitive.is_boolean() {
+            return Err("sensitive must be a boolean".to_owned());
+        }
+    }
+    if normalized.contains_key("status")
+        || normalized.contains_key("status_reason")
+        || normalized.contains_key("superseded_by")
+    {
+        let lifecycle = normalize_memory_lifecycle(&normalized)?;
+        for (k, v) in lifecycle {
+            normalized.insert(k, v);
+        }
+    }
+    normalized.remove("provenance");
+    Ok(normalized)
+}
+
+fn normalize_merge_memory_ids(value: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = value.as_array() else {
+        return Err("memory_ids must be an array of memory IDs".to_owned());
+    };
+    if arr.len() < 2 {
+        return Err("merge_memories requires at least 2 memory IDs".to_owned());
+    }
+    if arr.len() > MEMORY_MERGE_MAX_ITEMS {
+        return Err(format!(
+            "merge_memories accepts at most {MEMORY_MERGE_MAX_ITEMS} memory IDs"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let id = validate_memory_id_strict(item, &format!("memory_ids[{idx}]"))?;
+        seen.insert(id.clone());
+        normalized.push(id);
+    }
+    if seen.len() != normalized.len() {
+        return Err("memory_ids must be unique".to_owned());
+    }
+    Ok(normalized)
+}
+
+fn make_memory_id(name: &str) -> String {
+    let lowered = name.to_lowercase();
+    let mut filtered = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch.is_whitespace() {
+            filtered.push(ch);
+        }
+    }
+    let mut underscored = String::with_capacity(filtered.len());
+    let mut in_ws = false;
+    for ch in filtered.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                underscored.push('_');
+                in_ws = true;
+            }
+        } else {
+            underscored.push(ch);
+            in_ws = false;
+        }
+    }
+    let trimmed = underscored.trim_matches('_');
+    let bounded = truncate_utf8(trimmed, MEMORY_GENERATED_ID_MAX_BYTES);
+    let safe = bounded.trim_end_matches(['_', '-']);
+    if safe.is_empty() {
+        random_hex(4).unwrap_or_else(|_| format!("{:08x}", now_millis() as u32))
+    } else {
+        safe.to_owned()
+    }
+}
+
+fn collision_memory_id(base: &str, counter: usize) -> String {
+    let suffix = format!("_{counter}");
+    let prefix_budget = MEMORY_GENERATED_ID_MAX_BYTES.saturating_sub(suffix.len());
+    let prefix = truncate_utf8(base, prefix_budget).trim_end_matches(['_', '-']);
+    format!("{prefix}{suffix}")
+}
+
+fn allocate_memory_id(dirpath: &Path, base_id: &str) -> (String, PathBuf) {
+    let is_taken = |candidate: &str| {
+        std::fs::symlink_metadata(dirpath.join(format!("{candidate}.md"))).is_ok()
+            || std::fs::symlink_metadata(dirpath.join(candidate)).is_ok()
+    };
+    if !is_taken(base_id) {
+        return (base_id.to_owned(), dirpath.join(format!("{base_id}.md")));
+    }
+    let mut counter = 1usize;
+    loop {
+        let candidate = collision_memory_id(base_id, counter);
+        if !is_taken(&candidate) {
+            return (candidate.clone(), dirpath.join(format!("{candidate}.md")));
+        }
+        counter += 1;
+    }
+}
+
+fn write_py_json(value: &Value, sort_keys: bool, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                out.push_str(&encoded);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(item, sort_keys, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            if sort_keys {
+                keys.sort_unstable();
+            }
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(encoded) = serde_json::to_string(key) {
+                    out.push_str(&encoded);
+                }
+                out.push_str(": ");
+                write_py_json(&map[key], sort_keys, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn json_object_line(value: &Map<String, Value>) -> String {
+    let mut parts = Vec::with_capacity(value.len());
+    for (key, item) in value {
+        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+        let mut item_json = String::new();
+        write_py_json(item, false, &mut item_json);
+        let escaped = item_json.replace('{', "\\u007b").replace('}', "\\u007d");
+        parts.push(format!("{key_json}: {escaped}"));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {
+    match mem.get("status") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == "active",
+        _ => false,
+    }
+}
+
+fn serialize_memory_markdown(mem: &Map<String, Value>) -> (String, String) {
+    let stamp = utc_iso_secs_now();
+    let mut lines: Vec<String> = Vec::with_capacity(16);
+    lines.push("---".to_owned());
+
+    let push_entry = |lines: &mut Vec<String>, key: &str, val: &Value| match val {
+        Value::Bool(b) => lines.push(format!("{key}: {}", if *b { "true" } else { "false" })),
+        Value::Object(obj) => lines.push(format!("{key}: {}", json_object_line(obj))),
+        Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(|v| value_as_py_str(Some(v))).collect();
+            lines.push(format!("{key}: [{}]", inner.join(", ")));
+        }
+        other => lines.push(format!("{key}: {}", value_as_py_str(Some(other)))),
+    };
+
+    push_entry(
+        &mut lines,
+        "name",
+        mem.get("name")
+            .unwrap_or(&Value::String("Untitled Memory".to_owned())),
+    );
+    push_entry(
+        &mut lines,
+        "description",
+        mem.get("description")
+            .unwrap_or(&Value::String(String::new())),
+    );
+    push_entry(
+        &mut lines,
+        "enabled",
+        mem.get("enabled").unwrap_or(&Value::Bool(true)),
+    );
+    push_entry(
+        &mut lines,
+        "tags",
+        mem.get("tags").unwrap_or(&Value::Array(Vec::new())),
+    );
+    push_entry(
+        &mut lines,
+        "created",
+        mem.get("created").unwrap_or(&Value::String(stamp.clone())),
+    );
+    push_entry(&mut lines, "updated", &Value::String(stamp.clone()));
+
+    for key in ["trigger", "requires_bins", "requires_env"] {
+        if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+            push_entry(&mut lines, key, val);
+        }
+    }
+    if json_is_truthy(mem.get("sensitive")) {
+        push_entry(&mut lines, "sensitive", &Value::Bool(true));
+    }
+    if !is_active_lesson_map(mem) {
+        if let Some(status) = mem.get("status") {
+            push_entry(&mut lines, "status", status);
+        }
+        for key in ["status_reason", "superseded_by"] {
+            if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+                push_entry(&mut lines, key, val);
+            }
+        }
+    }
+    for key in ["provenance", "recurrences"] {
+        if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+            push_entry(&mut lines, key, val);
+        }
+    }
+    lines.push("---".to_owned());
+    let body = mem.get("body").and_then(Value::as_str).unwrap_or("");
+    let content = format!("{}\n\n{}\n", lines.join("\n"), body);
+    (content, stamp)
+}
+
+fn build_write_provenance(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    ctx: &AuthContext,
+    owner_id: i64,
+) -> Map<String, Value> {
+    let human =
+        crate::routes::config_surface::is_human_ui_request(headers, query, peer_ip, ctx, owner_id);
+    let mut prov = Map::new();
+    prov.insert(
+        "source_class".to_owned(),
+        Value::String(
+            if human {
+                "owner_stated"
+            } else {
+                "agent_report"
+            }
+            .to_owned(),
+        ),
+    );
+    prov.insert("via".to_owned(), Value::String("api".to_owned()));
+    prov.insert("at".to_owned(), Value::String(utc_iso_secs_now()));
+    prov
+}
+
+fn edited_provenance(target: &Map<String, Value>, edit: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(Value::Object(prov)) = target.get("provenance") {
+        for (k, v) in prov {
+            if !k.starts_with("edited_") {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in edit {
+        out.insert(format!("edited_{k}"), v.clone());
+    }
+    out
+}
+
+fn package_guard_message(memory_id: &str, op: &str) -> String {
+    format!(
+        "Cannot {op} '{memory_id}': it is an installed skill package, not a memory. \
+         Skill packages are managed by the user in the Settings → Skills tab; \
+         use load_skill to load one."
+    )
+}
+
+fn auto_derive_description(description: String, body: &str) -> String {
+    if !description.trim().is_empty() {
+        return description;
+    }
+    for raw_line in body.split('\n') {
+        let line = raw_line.trim().trim_start_matches('#').trim();
+        if !line.is_empty() && line.chars().count() >= 10 {
+            return line.chars().take(120).collect();
+        }
+    }
+    description
+}
+
+fn prepare_new_memory_record(
+    name: String,
+    description: String,
+    body: String,
+    tags: Vec<String>,
+    scope: String,
+    provenance: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let mut scan_fields = Map::new();
+    scan_fields.insert("name".to_owned(), Value::String(name.clone()));
+    scan_fields.insert("description".to_owned(), Value::String(description.clone()));
+    scan_fields.insert("trigger".to_owned(), Value::String(String::new()));
+    scan_fields.insert("body".to_owned(), Value::String(body.clone()));
+    scan_fields.insert(
+        "tags".to_owned(),
+        Value::Array(tags.iter().cloned().map(Value::String).collect()),
+    );
+    let findings = secret_findings(&scan_fields);
+    if !findings.is_empty() {
+        return Err(secret_refusal_message(&findings));
+    }
+
+    let final_desc = auto_derive_description(description, &body);
+    let now = utc_iso_secs_now();
+    let mut mem = Map::new();
+    mem.insert("id".to_owned(), Value::String(make_memory_id(&name)));
+    mem.insert("name".to_owned(), Value::String(name));
+    mem.insert("description".to_owned(), Value::String(final_desc));
+    mem.insert("trigger".to_owned(), Value::String(String::new()));
+    mem.insert("enabled".to_owned(), Value::Bool(true));
+    mem.insert(
+        "tags".to_owned(),
+        Value::Array(tags.into_iter().map(Value::String).collect()),
+    );
+    mem.insert("requires_bins".to_owned(), Value::Array(Vec::new()));
+    mem.insert("requires_env".to_owned(), Value::Array(Vec::new()));
+    mem.insert("created".to_owned(), Value::String(now.clone()));
+    mem.insert("updated".to_owned(), Value::String(now));
+    mem.insert("body".to_owned(), Value::String(body));
+    mem.insert("scope".to_owned(), Value::String(scope));
+    mem.insert("status".to_owned(), Value::String("active".to_owned()));
+    mem.insert("status_reason".to_owned(), Value::String(String::new()));
+    mem.insert("superseded_by".to_owned(), Value::Object(Map::new()));
+    mem.insert("provenance".to_owned(), Value::Object(provenance));
+    mem.insert("sensitive".to_owned(), Value::Bool(false));
+    mem.insert("recurrences".to_owned(), Value::Object(Map::new()));
+    mem.insert("is_package".to_owned(), Value::Bool(false));
+    mem.insert("package_dir".to_owned(), Value::String(String::new()));
+    Ok(mem)
+}
+
+fn target_memory_dir(data_dir: &Path, project_path: &Path, scope: &str) -> PathBuf {
+    if scope == "global" {
+        data_dir.join("memories").join("global")
+    } else {
+        project_path.join(".tofu").join("memories")
+    }
+}
+
+enum LocatedMemory {
+    Flat {
+        filepath: PathBuf,
+        scope: &'static str,
+        record: Map<String, Value>,
+    },
+    Package,
+    NotFound,
+    Fallback,
+}
+
+fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> LocatedMemory {
+    if has_pending_legacy_migration(data_dir, project_path) {
+        return LocatedMemory::Fallback;
+    }
+    let global_pkg = data_dir.join("skills").join("global").join(memory_id);
+    if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
+        return LocatedMemory::Package;
+    }
+    let candidates = [
+        (
+            data_dir
+                .join("memories")
+                .join("global")
+                .join(format!("{memory_id}.md")),
+            "global",
+        ),
+        (
+            project_path
+                .join(".tofu")
+                .join("memories")
+                .join(format!("{memory_id}.md")),
+            "project",
+        ),
+    ];
+    for (filepath, scope) in candidates {
+        if filepath.exists() {
+            return match read_flat_memory_file(&filepath, scope, true, false) {
+                FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                },
+                FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
+                FlatFileOutcome::Fallback => LocatedMemory::Fallback,
+            };
+        }
+    }
+    let proj_pkg = project_path.join(".tofu").join("skills").join(memory_id);
+    if proj_pkg.is_dir() && proj_pkg.join("SKILL.md").is_file() {
+        return LocatedMemory::Package;
+    }
+    LocatedMemory::NotFound
+}
+
+/// Load all enabled, eligible flat lessons (including inactive/disproved/superseded
+/// and sensitive lessons) for `GET /api/v4/owner-memory`. Returns `None` when
+/// legacy migration or nested YAML frontmatter requires Python fallback.
+pub(crate) fn load_all_lesson_records(
+    data_dir: &Path,
+    project_path: &Path,
+    body_char_limit: usize,
+) -> Option<Vec<Map<String, Value>>> {
+    let rows = scan_flat_memories(data_dir, project_path, "all", false, false)?;
+    let mut lessons = Vec::new();
+    for val in rows {
+        let Value::Object(mut m) = val else {
+            continue;
+        };
+        let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let eligible = m.get("eligible").and_then(Value::as_bool).unwrap_or(true);
+        let is_pkg = m
+            .get("is_package")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled || !eligible || is_pkg {
+            continue;
+        }
+        let sensitive = m.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+        if sensitive {
+            m.insert("body".to_owned(), Value::String(String::new()));
+        } else if let Some(body) = m.get("body").and_then(Value::as_str) {
+            if body.chars().count() > body_char_limit {
+                let truncated: String = body.chars().take(body_char_limit).collect();
+                m.insert("body".to_owned(), Value::String(truncated));
+            }
+        }
+        lessons.push(m);
+    }
+    Some(lessons)
+}
+
+/// Find one flat lesson by id for `GET /api/v4/owner-memory/{item_id}`.
+/// Returns `Ok(Some(map))` if found, `Ok(None)` if absent or package, or `Err(())`
+/// when legacy migration or nested YAML requires Python fallback.
+pub(crate) fn find_lesson_by_id(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+) -> Result<Option<Map<String, Value>>, ()> {
+    if !validate_memory_id(memory_id) {
+        return Ok(None);
+    }
+    match locate_flat_memory(data_dir, project_path, memory_id) {
+        LocatedMemory::Flat { record, .. } => Ok(Some(record)),
+        LocatedMemory::Package | LocatedMemory::NotFound => Ok(None),
+        LocatedMemory::Fallback => Err(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_create_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["name", "description", "body", "tags", "scope"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name_val = parsed
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| Value::String("Untitled".to_owned()));
+    let desc_val = parsed
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let body_val = parsed
+        .get("body")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let tags_val = parsed.get("tags").cloned().unwrap_or(Value::Null);
+    let scope_val = parsed
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| Value::String("global".to_owned()));
+
+    let name = match bounded_text(&name_val, "name", MEMORY_NAME_MAX_CHARS, false, true) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let description = match bounded_text(
+        &desc_val,
+        "description",
+        MEMORY_DESCRIPTION_MAX_CHARS,
+        true,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let body_text = match bounded_text(&body_val, "body", MEMORY_BODY_MAX_CHARS, true, false) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let tags = match normalize_memory_tags(&tags_val, false, "tags") {
+        Ok(v) => v.unwrap_or_default(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let scope = match scope_val.as_str() {
+        Some(s @ ("global" | "project")) => s.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "scope must be 'global' or 'project'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let mut record =
+        match prepare_new_memory_record(name, description, body_text, tags, scope.clone(), prov) {
+            Ok(rec) => rec,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    enum WriteOutcome {
+        Created(Value),
+        Fallback,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        if has_pending_legacy_migration(&data_dir, &project_path) {
+            return WriteOutcome::Fallback;
+        }
+        let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = std::fs::create_dir_all(&dirpath) {
+            return WriteOutcome::IoError(err.to_string());
+        }
+        let base_id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("memory")
+            .to_owned();
+        let (final_id, filepath) = allocate_memory_id(&dirpath, &base_id);
+        record.insert("id".to_owned(), Value::String(final_id));
+        let (md, stamp) = serialize_memory_markdown(&record);
+        record.insert("updated".to_owned(), Value::String(stamp));
+        if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
+            return WriteOutcome::IoError(err.to_string());
+        }
+        invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
+        WriteOutcome::Created(Value::Object(record))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        WriteOutcome::Created(val) => Some(v4_json_response(
+            method,
+            StatusCode::CREATED,
+            &val,
+            request_id,
+        )),
+        WriteOutcome::Fallback => None,
+        WriteOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_update_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(body, headers, true, true, None) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let updates = match normalize_memory_updates(&parsed) {
+        Ok(u) => u,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let mut content_scan = Map::new();
+    for key in CONTENT_KEYS {
+        if let Some(val) = updates.get(key) {
+            content_scan.insert(key.to_owned(), val.clone());
+        }
+    }
+    let findings = secret_findings(&content_scan);
+    if !findings.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            &secret_refusal_message(&findings),
+            path,
+            request_id,
+        ));
+    }
+
+    let edit_prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let data_dir = routes.data_dir();
+    let project_path = parsed
+        .get("project_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_project_path(routes, query));
+
+    enum UpdateOutcome {
+        Updated(Value),
+        NotFound,
+        BadRequest(String),
+        Fallback,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let (filepath, scope, mut target) =
+            match locate_flat_memory(&data_dir, &project_path, &id_clean) {
+                LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                } => (filepath, scope, record),
+                LocatedMemory::Package => {
+                    return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
+                }
+                LocatedMemory::NotFound => return UpdateOutcome::NotFound,
+                LocatedMemory::Fallback => return UpdateOutcome::Fallback,
+            };
+        let mut touched = false;
+        for key in UPDATABLE_KEYS {
+            if let Some(val) = updates.get(key) {
+                target.insert(key.to_owned(), val.clone());
+                touched = true;
+            }
+        }
+        if !edit_prov.is_empty() && touched {
+            let next_prov = edited_provenance(&target, &edit_prov);
+            target.insert("provenance".to_owned(), Value::Object(next_prov));
+        }
+        let (md, stamp) = serialize_memory_markdown(&target);
+        target.insert("updated".to_owned(), Value::String(stamp));
+        if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
+            return UpdateOutcome::IoError(err.to_string());
+        }
+        if let Some(parent) = filepath.parent() {
+            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+        }
+        UpdateOutcome::Updated(Value::Object(target))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        UpdateOutcome::Updated(val) => {
+            Some(v4_json_response(method, StatusCode::OK, &val, request_id))
+        }
+        UpdateOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        UpdateOutcome::BadRequest(detail) => {
+            Some(v4_bad_request(method, &detail, path, request_id))
+        }
+        UpdateOutcome::Fallback => None,
+        UpdateOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+async fn handle_delete_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+
+    enum DeleteOutcome {
+        Deleted,
+        NotFound,
+        BadRequest(String),
+        Fallback,
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        match locate_flat_memory(&data_dir, &project_path, &id_clean) {
+            LocatedMemory::Flat {
+                filepath, scope, ..
+            } => {
+                if std::fs::remove_file(&filepath).is_err() {
+                    return DeleteOutcome::NotFound;
+                }
+                if let Some(parent) = filepath.parent() {
+                    invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                }
+                DeleteOutcome::Deleted
+            }
+            LocatedMemory::Package => {
+                DeleteOutcome::BadRequest(package_guard_message(&id_clean, "delete"))
+            }
+            LocatedMemory::NotFound => DeleteOutcome::NotFound,
+            LocatedMemory::Fallback => DeleteOutcome::Fallback,
+        }
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        DeleteOutcome::Deleted => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"deleted": true}),
+            request_id,
+        )),
+        DeleteOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        DeleteOutcome::BadRequest(detail) => {
+            Some(v4_bad_request(method, &detail, path, request_id))
+        }
+        DeleteOutcome::Fallback => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_toggle_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["enabled"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let explicit_enabled: Option<bool> = match parsed.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "enabled must be a boolean or null",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    enum ToggleOutcome {
+        Ok(Value),
+        NotFound,
+        Fallback,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let (filepath, scope, mut target) =
+            match locate_flat_memory(&data_dir, &project_path, &id_clean) {
+                LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                } => (filepath, scope, record),
+                // Installed skill packages can be toggled in Python; fall through cleanly.
+                LocatedMemory::Package | LocatedMemory::Fallback => return ToggleOutcome::Fallback,
+                LocatedMemory::NotFound => return ToggleOutcome::NotFound,
+            };
+        let cur_enabled = target
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let next_enabled = explicit_enabled.unwrap_or(!cur_enabled);
+        target.insert("enabled".to_owned(), Value::Bool(next_enabled));
+        let (md, stamp) = serialize_memory_markdown(&target);
+        target.insert("updated".to_owned(), Value::String(stamp));
+        if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
+            return ToggleOutcome::IoError(err.to_string());
+        }
+        if let Some(parent) = filepath.parent() {
+            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+        }
+        ToggleOutcome::Ok(Value::Object(target))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        ToggleOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
+        ToggleOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        ToggleOutcome::Fallback => None,
+        ToggleOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_merge_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["memory_ids", "name", "description", "body", "tags", "scope"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+
+    let raw_ids = parsed
+        .get("memory_ids")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let memory_ids = match normalize_merge_memory_ids(&raw_ids) {
+        Ok(ids) => ids,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name_val = parsed
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| Value::String("Merged Memory".to_owned()));
+    let desc_val = parsed
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let body_val = parsed
+        .get("body")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let tags_val = parsed.get("tags").cloned().unwrap_or(Value::Null);
+    let scope_val = parsed
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| Value::String("project".to_owned()));
+
+    let name = match bounded_text(&name_val, "name", MEMORY_NAME_MAX_CHARS, false, true) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let description = match bounded_text(
+        &desc_val,
+        "description",
+        MEMORY_DESCRIPTION_MAX_CHARS,
+        true,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let body_text = match bounded_text(&body_val, "body", MEMORY_BODY_MAX_CHARS, true, false) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let explicit_tags = match normalize_memory_tags(&tags_val, true, "tags") {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let scope = match scope_val.as_str() {
+        Some(s @ ("global" | "project")) => s.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "scope must be 'global' or 'project'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+
+    enum MergeOutcome {
+        Merged(Value),
+        BadRequest(String),
+        Fallback,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        if has_pending_legacy_migration(&data_dir, &project_path) {
+            return MergeOutcome::Fallback;
+        }
+        let mut sources: Vec<(String, PathBuf, &'static str, Map<String, Value>)> =
+            Vec::with_capacity(memory_ids.len());
+        for sid in &memory_ids {
+            match locate_flat_memory(&data_dir, &project_path, sid) {
+                LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                } => sources.push((sid.clone(), filepath, scope, record)),
+                LocatedMemory::Package => {
+                    return MergeOutcome::BadRequest(package_guard_message(sid, "merge"));
+                }
+                // Missing source raises ValueError in Python; fall through cleanly.
+                LocatedMemory::NotFound | LocatedMemory::Fallback => return MergeOutcome::Fallback,
+            }
+        }
+        let merged_tags = match explicit_tags {
+            Some(t) => t,
+            None => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut unioned: Vec<String> = Vec::new();
+                for (_, _, _, rec) in &sources {
+                    for tag in coerce_str_list(rec.get("tags")) {
+                        let cleaned = tag.trim();
+                        if cleaned.is_empty()
+                            || cleaned.contains(',')
+                            || cleaned.contains('\n')
+                            || cleaned.contains('\r')
+                            || cleaned.chars().count() > MEMORY_TAG_MAX_CHARS
+                        {
+                            continue;
+                        }
+                        if seen.insert(cleaned.to_owned()) {
+                            unioned.push(cleaned.to_owned());
+                            if unioned.len() >= MEMORY_TAG_MAX_ITEMS {
+                                break;
+                            }
+                        }
+                    }
+                    if unioned.len() >= MEMORY_TAG_MAX_ITEMS {
+                        break;
+                    }
+                }
+                unioned
+            }
+        };
+        let mut merged = match prepare_new_memory_record(
+            name,
+            description,
+            body_text,
+            merged_tags,
+            scope.clone(),
+            prov,
+        ) {
+            Ok(rec) => rec,
+            Err(detail) => return MergeOutcome::BadRequest(detail),
+        };
+        let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
+        if let Err(err) = std::fs::create_dir_all(&dirpath) {
+            return MergeOutcome::IoError(err.to_string());
+        }
+        let base_id = merged
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("merged_memory")
+            .to_owned();
+        let (final_id, merged_path) = allocate_memory_id(&dirpath, &base_id);
+        merged.insert("id".to_owned(), Value::String(final_id));
+        let (md, stamp) = serialize_memory_markdown(&merged);
+        merged.insert("updated".to_owned(), Value::String(stamp));
+        if let Err(err) = write_text_file_atomic(&merged_path, &md, false) {
+            return MergeOutcome::IoError(err.to_string());
+        }
+        invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
+
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut failed_ids: Vec<String> = Vec::new();
+        for (sid, src_path, src_scope, _) in sources {
+            if std::fs::remove_file(&src_path).is_ok() {
+                if let Some(parent) = src_path.parent() {
+                    invalidate_memory_listing_snapshot(&data_dir, parent, src_scope);
+                }
+                deleted_ids.push(sid);
+            } else {
+                failed_ids.push(sid);
+            }
+        }
+        MergeOutcome::Merged(json!({
+            "merged_memory": Value::Object(merged),
+            "deleted_ids": deleted_ids,
+            "failed_ids": failed_ids,
+        }))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        MergeOutcome::Merged(val) => Some(v4_json_response(
+            method,
+            StatusCode::CREATED,
+            &val,
+            request_id,
+        )),
+        MergeOutcome::BadRequest(detail) => Some(v4_bad_request(method, &detail, path, request_id)),
+        MergeOutcome::Fallback => None,
+        MergeOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_clear_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if routes.auth_mode_state().mode == crate::auth_mode::AuthMode::MultiUser {
+        return Some(v4_forbidden(
+            method,
+            "Bulk memory clearing is disabled in multi-user mode",
+            path,
+            request_id,
+        ));
+    }
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["confirm"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if parsed.get("confirm") != Some(&Value::Bool(true)) {
+        return Some(v4_bad_request(
+            method,
+            "confirm=true is required",
+            path,
+            request_id,
+        ));
+    }
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let memories = scan_flat_memories(&data_dir, &project_path, "all", true, false)?;
+        let total = memories.len();
+        let global = memories
+            .iter()
+            .filter(|m| m.get("scope").and_then(Value::as_str) == Some("global"))
+            .count();
+        let project = memories
+            .iter()
+            .filter(|m| m.get("scope").and_then(Value::as_str) == Some("project"))
+            .count();
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut failed_ids: Vec<String> = Vec::new();
+        for mem in memories {
+            let mid = mem
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let scope = mem.get("scope").and_then(Value::as_str).unwrap_or("global");
+            let filepath =
+                target_memory_dir(&data_dir, &project_path, scope).join(format!("{mid}.md"));
+            if std::fs::remove_file(&filepath).is_ok() {
+                if let Some(parent) = filepath.parent() {
+                    invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                }
+                deleted_ids.push(mid);
+            } else {
+                failed_ids.push(mid);
+            }
+        }
+        Some(json!({
+            "total": total,
+            "global": global,
+            "project": project,
+            "deleted_ids": deleted_ids,
+            "failed_ids": failed_ids,
+        }))
+    })
+    .await
+    .ok()??;
+
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &result,
         request_id,
     ))
 }
@@ -2307,5 +4124,47 @@ mod tests {
         let k2 = working_facts_key(2, None, "conv-1");
         assert_eq!(k1.len(), 64);
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn secret_scanner_matches_tofu_memory_redact_rules() {
+        let mut fields = Map::new();
+        fields.insert(
+            "body".to_owned(),
+            json!("line one\ntoken: sk-live-q9w8e7r6t5y4u3i2o1p0\nBearer abcdefgh123456"),
+        );
+        assert_eq!(
+            secret_findings(&fields),
+            vec!["body: token (line 2)", "body: bearer (line 3)"]
+        );
+
+        let mut safe = Map::new();
+        safe.insert(
+            "body".to_owned(),
+            json!("max_tokens: 128000\nthe token budget is large\nplain lesson text"),
+        );
+        assert!(secret_findings(&safe).is_empty());
+    }
+
+    #[test]
+    fn frontmatter_roundtrip_escapes_braces_in_json_fields() {
+        let mut mem = Map::new();
+        mem.insert("name".to_owned(), json!("Brace Demo"));
+        mem.insert("description".to_owned(), json!("Checks JSON escaping"));
+        mem.insert("enabled".to_owned(), json!(true));
+        mem.insert("tags".to_owned(), json!(["rust", "memory"]));
+        mem.insert("created".to_owned(), json!("2026-12-01T00:00:00Z"));
+        mem.insert("body".to_owned(), json!("Body text"));
+        mem.insert(
+            "provenance".to_owned(),
+            json!({"source_class": "owner_stated", "note": "a {b}"}),
+        );
+        let (md, _) = serialize_memory_markdown(&mem);
+        assert!(md.contains(r"\u007bb\u007d"));
+        let FrontmatterOutcome::Parsed(meta, body) = parse_frontmatter(&md) else {
+            panic!("expected parsed frontmatter");
+        };
+        assert_eq!(meta["provenance"]["note"], json!("a {b}"));
+        assert_eq!(body.trim(), "Body text");
     }
 }

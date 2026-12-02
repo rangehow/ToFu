@@ -1634,8 +1634,7 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     // 5. Reserved static single-segment routes, DELETE, refs, and legacy turn proxy cleanly!
     for (method, path) in [
         ("GET", "/api/v4/conversations/pending-resume"),
-        ("GET", "/api/v4/conversations/search?q=hi"),
-        ("GET", "/api/v4/conversations/conv-1/export"),
+        ("GET", "/api/v4/conversations/conv-1/export?format=text"),
         ("POST", "/api/v4/conversations/conv-1/generate-title"),
         (
             "GET",
@@ -1657,7 +1656,7 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "{method} {path} should have proxied"
         );
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 6);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 5);
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();
@@ -2190,12 +2189,16 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     assert_eq!(del2.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. Local Fernet credential vault `/api/v4/credentials` stays proxied.
-    let vault_proxy = send(
+    // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) stay proxied.
+    let vault_proxy = send_body(
         server.addr,
-        "GET",
+        "POST",
         "/api/v4/credentials",
-        &[("Authorization", "Bearer tofu_admin_owner1")],
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
     )
     .await;
     assert_eq!(vault_proxy.status, 200);
@@ -2530,16 +2533,12 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 4. Memory mutations proxy cleanly.
-    let post_mem = send_body(
+    // 4. Turn-provenance owner-memory lookup (`?conversation_id=`) falls through cleanly.
+    let post_mem = send(
         server.addr,
-        "POST",
-        "/api/v4/memory",
-        &[
-            ("Authorization", "Bearer tofu_live_owner1"),
-            ("Content-Type", "application/json"),
-        ],
-        br#"{"name":"New","body":"hello"}"#,
+        "GET",
+        "/api/v4/owner-memory/any_item?conversation_id=conv-1",
+        &[("Authorization", "Bearer tofu_live_owner1")],
     )
     .await;
     assert_eq!(post_mem.status, 200);
@@ -2986,7 +2985,7 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
         ("GET", "/api/v4/model-routing"),
         ("GET", "/api/v4/providers/templates"),
         ("PUT", "/api/v4/model-routing"),
-        ("PATCH", "/api/v4/conversations/conv-diag/settings/resolve"),
+        ("POST", "/api/v4/conversations/conv-diag/compact"),
     ] {
         let resp = send_body(
             server.addr,

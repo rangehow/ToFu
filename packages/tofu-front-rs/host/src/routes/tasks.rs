@@ -4,6 +4,8 @@
 //! (mirrors `routes/api_v1/tasks.py` + `lib/tasks_pkg/{durable_chat_replay,
 //! request_inspector,turn_trace,event_log}.py` + `lib/task_replay/task_replay.py`):
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
+//! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}` (empty/settled fast-path;
+//!   active workers or populated task rows fall through to Python)
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/events`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/trace`
@@ -145,6 +147,7 @@ const LEGACY_STATE_LABEL_MARKERS: [&str; 3] = ["工具结果后", "最终回复�
 
 enum TasksRoute {
     ByConv(String),
+    ConvWire(String),
     TaskGet(String),
     TaskEvents(String),
     TaskTrace(String),
@@ -165,6 +168,13 @@ fn match_route(path: &str) -> Option<TasksRoute> {
         if !rest.is_empty() && !rest.contains('/') {
             let conv_id = percent_decode_segment(rest)?;
             return Some(TasksRoute::ByConv(conv_id));
+        }
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/tasks/conv-wire/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            let conv_id = percent_decode_segment(rest)?;
+            return Some(TasksRoute::ConvWire(conv_id));
         }
         return None;
     }
@@ -250,6 +260,19 @@ pub(crate) async fn handle(
                 &decoded_path,
                 &conv_id,
                 query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::ConvWire(conv_id) => {
+            let decoded_path = format!("/api/v4/tasks/conv-wire/{conv_id}");
+            handle_conv_wire(
+                routes,
+                method,
+                &decoded_path,
+                &conv_id,
                 headers,
                 principal,
                 request_id,
@@ -797,6 +820,104 @@ async fn apply_turn_projection(
 }
 
 // ── 1. GET /api/v4/tasks/by-conv/{conv_id} ───────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_conv_wire(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    conv_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", conv_payload).await {
+        Ok(Value::Null) => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ));
+        }
+        Ok(Value::Object(_)) => {}
+        Ok(_) => {
+            return Some(v4_not_found(
+                method,
+                "Conversation not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    if has_active_worker_for_conv(routes, owner, conv_id).await {
+        return None;
+    }
+
+    let mut trace_payload = Map::new();
+    trace_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    trace_payload.insert("user_id".to_owned(), Value::from(owner));
+    trace_payload.insert("limit".to_owned(), Value::from(50));
+    let Ok(trace_res) = routes.query("turn.timing_trace.list", trace_payload).await else {
+        return None;
+    };
+    let trace_records = trace_res
+        .get("records")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if trace_records > 0 {
+        return None;
+    }
+
+    let mut summary_payload = Map::new();
+    summary_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    summary_payload.insert("limit".to_owned(), Value::from(200));
+    summary_payload.insert("user_id".to_owned(), Value::from(owner));
+    summary_payload.insert("scan_limit".to_owned(), Value::from(10_000));
+    summary_payload.insert(
+        "order_by".to_owned(),
+        Value::String("created_at_desc".to_owned()),
+    );
+    let Ok(summary_res) = routes
+        .query("task_results.summary_list", summary_payload)
+        .await
+    else {
+        return None;
+    };
+    let legacy_records = summary_res
+        .get("records")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if legacy_records > 0 {
+        return None;
+    }
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "convId": conv_id,
+            "messages": [],
+            "sections": [],
+            "turns": [],
+            "coverage": "full",
+        }),
+        request_id,
+    ))
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_by_conv(

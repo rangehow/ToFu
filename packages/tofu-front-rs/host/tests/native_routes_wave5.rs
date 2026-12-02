@@ -1,0 +1,3071 @@
+//! Integration tests for Phase 5 Strangler Highway Wave 5 domains & write
+//! expansion — covering all 123 newly migrated API v4 endpoints across 14 new
+//! domain modules (`capabilities`, `uploads`, `translate`, `adapter`,
+//! `providers`, `site_packs`, `auth_sources`, `mcp`, `client_support`,
+//! `turn_review`, `proof`, `agents`, `oauth_accounts`, `user_context`) and 22
+//! expanded Wave 1–4 modules (`meta`, `users`, `credentials`, `browser`,
+//! `daily_report`, `optimizer`, `config_surface`, `research`, `channels`,
+//! `myday`, `artifacts`, `orchestrations`, `devices`, `automations`, `router`,
+//! `tasks`, `mobile`, `logs`, `memory`, `conversations`, `paper`, `projects`):
+//! - Full CRUD read/write lifecycles with zero upstream hits
+//! - Multi-owner isolation & fail-closed AuthGate/scope/admin refusal (401/403)
+//! - RFC 7807 error envelopes, weak ASCII-escaped ETags (`304`), strong ETags,
+//!   byte Ranges (`206`/`416`), raw markdown/PNG/QR/PDF serving
+//! - Dynamic proxy fallthrough verification for live-runtime/bridge/rendering cases.
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tofu_front_host::auth::AuthContext;
+use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
+use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
+use tofu_front_host::{serve, Config, FrontHost};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+type PaperArtifactMap = HashMap<(i64, String, String), (Value, Vec<String>)>;
+
+#[derive(Default)]
+struct Wave5MockStore {
+    records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    conversations: Mutex<HashMap<(i64, String), Value>>,
+    turns: Mutex<HashMap<(i64, String, String), Value>>,
+    turn_images: Mutex<HashMap<(i64, String, String, i64), Value>>,
+    active_workers: Mutex<Vec<Value>>,
+    message_queues: Mutex<HashMap<(i64, String), Vec<Value>>>,
+    artifacts: Mutex<HashMap<(i64, String), Value>>,
+    paper_documents: Mutex<HashMap<(i64, String), Value>>,
+    paper_artifacts: Mutex<PaperArtifactMap>,
+    paper_reports: Mutex<HashMap<(i64, String, String), Value>>,
+    paper_identities: Mutex<HashMap<(i64, String), Value>>,
+    model_routing: Mutex<HashMap<i64, Value>>,
+    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
+    credentials: Mutex<HashMap<String, Value>>,
+    task_results: Mutex<HashMap<(i64, String), Value>>,
+    events: Mutex<HashMap<String, Vec<Value>>>,
+    research_artifacts: Mutex<HashMap<(i64, String, String), Value>>,
+}
+
+impl Wave5MockStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[allow(dead_code)]
+    fn seed_record(&self, ns: &str, key: &str, value: Value, version: i64) {
+        self.records
+            .lock()
+            .unwrap()
+            .insert((ns.to_owned(), key.to_owned()), (value, version));
+    }
+
+    fn seed_conversation(&self, owner: i64, id: &str, conv: Value) {
+        self.conversations
+            .lock()
+            .unwrap()
+            .insert((owner, id.to_owned()), conv);
+    }
+
+    fn seed_turn(&self, owner: i64, conv_id: &str, turn_id: &str, turn: Value) {
+        self.turns
+            .lock()
+            .unwrap()
+            .insert((owner, conv_id.to_owned(), turn_id.to_owned()), turn);
+    }
+}
+
+impl ApiStoragePort for Wave5MockStore {
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        let owner = payload
+            .get("user_id")
+            .or_else(|| payload.get("owner_user_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        match operation {
+            "record.get" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_owned(), key.to_owned()))
+                    .map(|(val, ver)| json!({"key": key, "value": val, "version": ver}))
+                    .unwrap_or(Value::Null))
+            }
+            "record.list" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                let after = payload
+                    .get("after_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+                let guard = self.records.lock().unwrap();
+                let mut rows: Vec<Value> = guard
+                    .iter()
+                    .filter(|((row_ns, key), _)| {
+                        row_ns == ns
+                            && key.starts_with(prefix)
+                            && (after.is_empty() || key.as_str() > after)
+                    })
+                    .map(|((_, key), (val, ver))| json!({"key": key, "value": val, "version": ver}))
+                    .collect();
+                rows.truncate(limit);
+                Ok(Value::Array(rows))
+            }
+            "conversation.get" => {
+                let conv_id = payload
+                    .get("conv_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .conversations
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, conv_id))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "conversation.turn_usage" => Ok(json!({"turns": []})),
+            "conversation.list" => {
+                let guard = self.conversations.lock().unwrap();
+                let mut items: Vec<Value> = guard
+                    .iter()
+                    .filter(|((u, _), _)| *u == owner)
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                items.sort_by_key(|v| {
+                    std::cmp::Reverse(v.get("updated_at").and_then(Value::as_i64).unwrap_or(0))
+                });
+                if payload.get("catalog_page") == Some(&Value::Bool(true)) {
+                    Ok(json!({
+                        "items": items,
+                        "total_count": items.len(),
+                        "has_more": false,
+                    }))
+                } else if payload.get("ids").is_some() {
+                    Ok(Value::Array(
+                        items
+                            .into_iter()
+                            .map(|meta| json!({"metadata": meta}))
+                            .collect(),
+                    ))
+                } else {
+                    Ok(Value::Array(items))
+                }
+            }
+            "conversation.search" => {
+                let guard = self.conversations.lock().unwrap();
+                let items: Vec<Value> = guard
+                    .iter()
+                    .filter(|((u, _), _)| *u == owner)
+                    .map(|((_, id), v)| {
+                        json!({
+                            "id": id,
+                            "title": v.get("title").cloned().unwrap_or_else(|| json!("")),
+                            "snippet": "matched snippet",
+                            "updated_at": v.get("updated_at").cloned().unwrap_or_else(|| json!(0)),
+                        })
+                    })
+                    .collect();
+                Ok(json!({"items": items, "total_count": items.len(), "has_more": false}))
+            }
+            "turn.get" => {
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let turn_id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, conv_id, turn_id))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "turn.image.get" => {
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let turn_id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let idx = payload
+                    .get("image_index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                Ok(self
+                    .turn_images
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, conv_id, turn_id, idx))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "turn.sync.snapshot" => {
+                let conv_id = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(conv) = self
+                    .conversations
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, conv_id.clone()))
+                    .cloned()
+                else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "Conversation not found",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                Ok(json!({
+                    "conversation": conv,
+                    "settings": conv.get("settings").cloned().unwrap_or_else(|| json!({})),
+                    "syncSequence": 1,
+                    "authorityEpoch": "0123456789abcdef",
+                    "headDigest": null,
+                    "turns": [],
+                    "lanes": [{"laneId": "main", "label": "Main"}],
+                    "queuedMessages": [],
+                    "hasMoreTurns": false,
+                    "totalTurns": 0,
+                }))
+            }
+            "worker_job.active.list" => {
+                let rows: Vec<Value> = self
+                    .active_workers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| {
+                        r.get("user_id")
+                            .or_else(|| r.get("userId"))
+                            .and_then(Value::as_i64)
+                            == Some(owner)
+                    })
+                    .cloned()
+                    .collect();
+                Ok(Value::Array(rows))
+            }
+            "queue.list" => {
+                let conv_id = payload
+                    .get("conv_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(Value::Array(
+                    self.message_queues
+                        .lock()
+                        .unwrap()
+                        .get(&(owner, conv_id))
+                        .cloned()
+                        .unwrap_or_default(),
+                ))
+            }
+            "model_routing.get" => {
+                let routing_owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        RouteStorageError::new(
+                            "database_protocol_error",
+                            "owner_user_id is required",
+                            false,
+                            None,
+                            None,
+                        )
+                    })?;
+                Ok(self
+                    .model_routing
+                    .lock()
+                    .unwrap()
+                    .get(&routing_owner)
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "artifact.get" => {
+                let aid = payload
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .artifacts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|((_, id), _)| id == &aid)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Null))
+            }
+            "artifact.list" => {
+                let conv = payload
+                    .get("conv_id")
+                    .or_else(|| payload.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let items: Vec<Value> = self
+                    .artifacts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((u, _), a)| {
+                        *u == owner
+                            && (conv.is_empty()
+                                || a.get("conversationId").and_then(Value::as_str) == Some(conv))
+                    })
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                Ok(Value::Array(items))
+            }
+            "paper.document.get" => {
+                let doc_id = payload
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .paper_documents
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, doc_id))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "paper.document.resolve" => {
+                let sources = payload
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let docs = self.paper_documents.lock().unwrap();
+                let out: Vec<Value> = sources
+                    .iter()
+                    .map(|s| {
+                        let mf = s.get("main_file").and_then(Value::as_str).unwrap_or("");
+                        let pr = s.get("project_root").and_then(Value::as_str).unwrap_or("");
+                        docs.iter()
+                            .find(|((u, _), rec)| {
+                                *u == owner
+                                    && rec
+                                        .get("source")
+                                        .and_then(|rs| rs.get("main_file"))
+                                        .and_then(Value::as_str)
+                                        == Some(mf)
+                                    && rec
+                                        .get("source")
+                                        .and_then(|rs| rs.get("project_root"))
+                                        .and_then(Value::as_str)
+                                        == Some(pr)
+                            })
+                            .map(|((_, id), _)| Value::String(id.clone()))
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                Ok(Value::Array(out))
+            }
+            "paper.document.current" => Ok(Value::Null),
+            "paper.artifact.read" => {
+                let doc_id = payload
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let build_id = payload
+                    .get("build_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let seq = payload.get("sequence").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let guard = self.paper_artifacts.lock().unwrap();
+                let Some((_, chunks)) = guard.get(&(owner, doc_id, build_id)) else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "artifact chunk missing",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                let Some(data) = chunks.get(seq) else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "chunk seq missing",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                Ok(json!({"data": data}))
+            }
+            "paper.report.get" => {
+                let phash = payload
+                    .get("paper_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let lang = payload
+                    .get("lang")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .paper_reports
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, phash, lang))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "paper.library.identity" => {
+                let phash = payload
+                    .get("paper_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .paper_identities
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, phash))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "optimizer.proposal.get" => {
+                let pid = payload
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .optimizer_proposals
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, pid))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "credential.get" => {
+                let kid = payload
+                    .get("credential_id")
+                    .or_else(|| payload.get("key_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(self
+                    .credentials
+                    .lock()
+                    .unwrap()
+                    .get(kid)
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "task_results.get" => {
+                let tid = payload
+                    .get("task_id")
+                    .or_else(|| payload.get("key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .task_results
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "task_results.replay_get" => {
+                let tid = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RouteStorageError::new(
+                            "database_protocol_error",
+                            "key is required",
+                            false,
+                            None,
+                            None,
+                        )
+                    })?
+                    .to_owned();
+                Ok(self
+                    .task_results
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, tid))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "event.list" => {
+                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
+                Ok(Value::Array(
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_default(),
+                ))
+            }
+            "research.artifact.get" => {
+                let ph = payload
+                    .get("paper_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let lk = payload
+                    .get("lang_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(self
+                    .research_artifacts
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, ph, lk))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+            "research.workspace.get" | "project.dispatch.get" => Ok(Value::Null),
+            "turn.timing_trace.list" | "task_results.summary_list" => Ok(json!({"records": []})),
+            "task.list_by_conv" | "channel.outbox.list" | "project.dispatch.list" => {
+                Ok(Value::Array(Vec::new()))
+            }
+            "channel.outbox.get" => Ok(Value::Null),
+            "credential.exists" => Ok(json!({"exists": true})),
+            other => Err(RouteStorageError::new(
+                "unknown_operation",
+                format!("unexpected query: {other}"),
+                false,
+                None,
+                None,
+            )),
+        }
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        _command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        let owner = payload
+            .get("user_id")
+            .or_else(|| payload.get("owner_user_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        match operation {
+            "record.put" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let expected = payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mut guard = self.records.lock().unwrap();
+                let cur = guard
+                    .get(&(ns.clone(), key.clone()))
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0);
+                if cur != expected {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version mismatch",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next = cur + 1;
+                guard.insert((ns, key.clone()), (val.clone(), next));
+                Ok(json!({"key": key, "value": val, "version": next}))
+            }
+            "record.delete" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let existed = self.records.lock().unwrap().remove(&(ns, key)).is_some();
+                Ok(json!({"deleted": existed}))
+            }
+            "conversation.create" => {
+                let conv_id = payload
+                    .get("conv_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let settings = payload
+                    .get("settings")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let now = payload
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1_700_000_000_000);
+                let row = json!({
+                    "id": conv_id,
+                    "title": title,
+                    "settings": settings,
+                    "settingsVersion": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                    "msg_count": 0,
+                });
+                self.conversations
+                    .lock()
+                    .unwrap()
+                    .insert((owner, conv_id), row.clone());
+                Ok(row)
+            }
+            "conversation.settings.update" => {
+                let conv_id = payload
+                    .get("conv_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RouteStorageError::new(
+                            "database_protocol_error",
+                            "conv_id is required",
+                            false,
+                            None,
+                            None,
+                        )
+                    })?
+                    .to_owned();
+                let mut guard = self.conversations.lock().unwrap();
+                let Some(conv) = guard.get_mut(&(owner, conv_id)) else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "Conversation not found",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                let new_settings = payload
+                    .get("updates")
+                    .or_else(|| payload.get("settings"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = conv.as_object_mut() {
+                    obj.insert("settings".to_owned(), new_settings.clone());
+                    let next_ver = obj
+                        .get("settingsVersion")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        + 1;
+                    obj.insert("settingsVersion".to_owned(), Value::from(next_ver));
+                }
+                Ok(json!({"applied": true, "missing": false, "settings": new_settings}))
+            }
+            "turn.perception.record" => Ok(json!({
+                "turnId": payload.get("turn_id").cloned().unwrap_or(Value::Null),
+                "conversationId": payload.get("conversation_id").cloned().unwrap_or(Value::Null),
+                "recorded": true,
+            })),
+            "turn.projection.update" => Ok(json!({
+                "turnId": payload.get("turn_id").cloned().unwrap_or(Value::Null),
+                "conversationId": payload.get("conversation_id").cloned().unwrap_or(Value::Null),
+                "projectionRevision": 2,
+                "syncSeq": 2,
+            })),
+            "turn.append_settled" => Ok(json!({
+                "conversationId": payload.get("conversation_id").cloned().unwrap_or(Value::Null),
+                "turnId": payload.get("turn_id").cloned().unwrap_or_else(|| json!("turn_settled_1")),
+                "syncSeq": 3,
+                "turn": {
+                    "turnId": payload.get("turn_id").cloned().unwrap_or_else(|| json!("turn_settled_1")),
+                    "kind": payload.get("kind").cloned().unwrap_or_else(|| json!("assistant")),
+                },
+            })),
+            "paper.document.register" => {
+                let source = payload.get("source").cloned().unwrap_or_else(|| json!({}));
+                if source.get("source").and_then(Value::as_str) == Some("research") {
+                    let ph = source
+                        .get("paper_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let doc_id = source
+                        .get("document_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !self
+                        .paper_documents
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(owner, doc_id.to_owned()))
+                    {
+                        return Err(RouteStorageError::new(
+                            "database_not_found",
+                            format!("research paper {ph} missing"),
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let rec = self
+                        .paper_documents
+                        .lock()
+                        .unwrap()
+                        .get(&(owner, doc_id.to_owned()))
+                        .cloned()
+                        .unwrap();
+                    return Ok(rec);
+                }
+                let doc_id = sha256_hex(
+                    format!(
+                        "{owner}:{}",
+                        source
+                            .get("main_file")
+                            .and_then(Value::as_str)
+                            .unwrap_or("main.tex")
+                    )
+                    .as_bytes(),
+                );
+                let mut src_with_id = source.as_object().cloned().unwrap_or_default();
+                src_with_id.insert("document_id".to_owned(), Value::String(doc_id.clone()));
+                let rec = json!({
+                    "document_id": doc_id,
+                    "source": Value::Object(src_with_id),
+                    "generation": 1,
+                    "status": "idle",
+                    "receipt": Value::Null,
+                    "reading": Value::Null,
+                    "reading_revision": 0,
+                });
+                self.paper_documents
+                    .lock()
+                    .unwrap()
+                    .insert((owner, doc_id), rec.clone());
+                Ok(rec)
+            }
+            "paper.document.reading" => {
+                let doc_id = payload
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut guard = self.paper_documents.lock().unwrap();
+                let Some(rec) = guard.get_mut(&(owner, doc_id)) else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "document not found",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                let cur = rec
+                    .get("reading_revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let exp = payload
+                    .get("expected_revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                if cur != exp {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "reading revision conflict",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next = cur + 1;
+                let state = payload.get("state").cloned().unwrap_or(Value::Null);
+                let obj = rec.as_object_mut().unwrap();
+                obj.insert("reading".to_owned(), state.clone());
+                obj.insert("reading_revision".to_owned(), Value::from(next));
+                Ok(json!({"revision": next, "state": state}))
+            }
+            "paper.artifact.lease" => {
+                let doc_id = payload
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let build_id = payload
+                    .get("build_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let op = payload
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("retain");
+                let guard = self.paper_artifacts.lock().unwrap();
+                let Some((receipt, _)) = guard.get(&(owner, doc_id, build_id)) else {
+                    return Err(RouteStorageError::new(
+                        "database_not_found",
+                        "Retained build not found",
+                        false,
+                        None,
+                        None,
+                    ));
+                };
+                Ok(json!({
+                    "retained": op != "release",
+                    "receipt": receipt,
+                }))
+            }
+            "optimizer.proposal.set_status" => {
+                let pid = payload
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let status = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("approved");
+                let mut guard = self.optimizer_proposals.lock().unwrap();
+                let Some(prop) = guard.get_mut(&(owner, pid)) else {
+                    return Ok(json!({"updated": false}));
+                };
+                prop.as_object_mut()
+                    .unwrap()
+                    .insert("status".to_owned(), Value::String(status.to_owned()));
+                Ok(json!({"updated": true}))
+            }
+            "credential.revoke" => {
+                let kid = payload.get("key_id").and_then(Value::as_str).unwrap_or("");
+                let removed = self.credentials.lock().unwrap().remove(kid).is_some();
+                Ok(json!({"revoked": removed}))
+            }
+            "automation.run.trigger" => Ok(json!({
+                "run": {
+                    "key": "run_key_1",
+                    "value": {
+                        "contract": "tofu.automation-run/v1",
+                        "id": "run_1",
+                        "definitionId": payload.get("definition_id").cloned().unwrap_or(Value::Null),
+                        "status": "queued",
+                    },
+                    "version": 1,
+                }
+            })),
+            "automation.run.approve" => Ok(json!({
+                "run": {
+                    "key": "run_key_1",
+                    "value": {
+                        "contract": "tofu.automation-run/v1",
+                        "id": "run_1",
+                        "status": "approved",
+                    },
+                    "version": 2,
+                }
+            })),
+            other => Err(RouteStorageError::new(
+                "unknown_operation",
+                format!("unexpected command: {other}"),
+                false,
+                None,
+                None,
+            )),
+        }
+    }
+}
+
+struct MockValidator {
+    tokens: HashMap<String, AuthContext>,
+}
+
+impl MockValidator {
+    fn standard() -> Arc<Self> {
+        let mut tokens = HashMap::new();
+        let member_scopes: std::collections::BTreeSet<String> = [
+            "chat",
+            "tasks",
+            "conversations",
+            "files",
+            "providers",
+            "agents:paper",
+            "agents:translate",
+            "agents:swarm",
+            "agents:scheduler",
+            "agents:memory",
+            "agents:browser",
+            "agents:bridge",
+            "agents:search",
+            "agents:image",
+            "agents:mcp",
+            "agents:run",
+            "webhooks",
+            "capabilities",
+            "automations:read",
+            "automations:manage",
+            "automations:execute",
+            "skills:read",
+            "skills:install",
+            "usage",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        tokens.insert(
+            "tofu_live_owner1".to_owned(),
+            AuthContext {
+                key_id: "key_owner1".to_owned(),
+                name: "Owner 1".to_owned(),
+                scopes: member_scopes.clone(),
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(1),
+                account_user_id: "usr_1".to_owned(),
+                tenant_id: None,
+            },
+        );
+        tokens.insert(
+            "tofu_live_owner2".to_owned(),
+            AuthContext {
+                key_id: "key_owner2".to_owned(),
+                name: "Owner 2".to_owned(),
+                scopes: member_scopes,
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(2),
+                account_user_id: "usr_2".to_owned(),
+                tenant_id: None,
+            },
+        );
+        let limited_scopes: std::collections::BTreeSet<String> =
+            ["conversations"].into_iter().map(str::to_owned).collect();
+        tokens.insert(
+            "tofu_live_noscope".to_owned(),
+            AuthContext {
+                key_id: "key_limited".to_owned(),
+                name: "Limited".to_owned(),
+                scopes: limited_scopes,
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(1),
+                account_user_id: "usr_1".to_owned(),
+                tenant_id: None,
+            },
+        );
+        let mut admin_scopes = std::collections::BTreeSet::new();
+        admin_scopes.insert("admin".to_owned());
+        tokens.insert(
+            "tofu_admin_root".to_owned(),
+            AuthContext {
+                key_id: "key_admin".to_owned(),
+                name: "Admin".to_owned(),
+                scopes: admin_scopes,
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(1),
+                account_user_id: "usr_admin".to_owned(),
+                tenant_id: None,
+            },
+        );
+        Arc::new(Self { tokens })
+    }
+}
+
+impl CredentialValidator for MockValidator {
+    fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+        Ok(self.tokens.get(token).cloned())
+    }
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    upstream_hits: Arc<AtomicUsize>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    _base_dir: PathBuf,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_dir_all(&self._base_dir);
+    }
+}
+
+async fn start_wave5_server(store: Arc<Wave5MockStore>) -> (TestServer, PathBuf, PathBuf) {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = upstream_listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":{\"proxied\":1}}";
+                let _ = stream.write_all(resp).await;
+            });
+        }
+    });
+
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let base_dir = std::env::temp_dir().join(format!("tofu-wave5-test-{}-{n}", std::process::id()));
+    let data_dir = base_dir.join("data");
+    let config_dir = data_dir.join("config");
+    let uploads_dir = base_dir.join("uploads");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&uploads_dir).unwrap();
+
+    let mode_provider = Arc::new(|| AuthModeState {
+        mode: AuthMode::Private,
+        since: 0.0,
+        set_by: "env".to_owned(),
+        source: "env",
+    });
+    let auth_gate = Arc::new(AuthGate::with_policy(
+        MockValidator::standard(),
+        AuthMode::Private,
+        false,
+    ));
+    let routes = NativeRoutes::with_store(store)
+        .with_auth_mode_provider(mode_provider)
+        .with_data_dir(&data_dir);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: addr,
+        upstream: format!("http://{upstream_addr}").parse().unwrap(),
+        static_root: PathBuf::from("/nonexistent-static"),
+        index_file: PathBuf::from("/nonexistent-index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_auth(auth_gate)
+    .with_native_routes(routes);
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, rx).await;
+    });
+
+    (
+        TestServer {
+            addr,
+            upstream_hits,
+            shutdown: Some(tx),
+            _base_dir: base_dir,
+        },
+        data_dir,
+        uploads_dir,
+    )
+}
+
+struct RawResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "invalid json (status={}): {e}\nbody={}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+async fn send_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> RawResponse {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http response separator");
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut resp_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let body_bytes = raw[split + 4..].to_vec();
+    RawResponse {
+        status,
+        headers: resp_headers,
+        body: body_bytes,
+    }
+}
+
+async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> RawResponse {
+    send_body(addr, method, path, headers, b"").await
+}
+
+const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
+const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
+const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+const LIMITED: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
+const JSON_CT: (&str, &str) = ("Content-Type", "application/json");
+
+#[tokio::test]
+async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site_packs_and_auth_sources(
+) {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. capabilities: system-prompt default & blocks + conditional 304
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/system-prompt/default",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["prompt"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let etag = r.headers.get("etag").cloned().unwrap();
+    let r304 = send(
+        server.addr,
+        "GET",
+        "/api/v4/system-prompt/default",
+        &[AUTH1, ("If-None-Match", &etag)],
+    )
+    .await;
+    assert_eq!(r304.status, 304);
+
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/system-prompt/blocks?project=true&tools=true",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["blocks"].is_array());
+
+    // 2. uploads: /api/v4/images/models (empty fast-path)
+    let r = send(server.addr, "GET", "/api/v4/images/models", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["models"], json!([]));
+
+    // 3. translate: /api/v4/translate/previews/{conv_id} (idle fast-path)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/translate/previews/conv_idle",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["previews"], json!([]));
+
+    // 4. adapter: /api/v4/adapter/status (idle fast-path)
+    let r = send(server.addr, "GET", "/api/v4/adapter/status", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["agents"], json!([]));
+
+    // 5. providers: /api/v4/providers/{id}/probe-cells/status
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers/openai/probe-cells/status",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["status"], "none");
+
+    // 6. site-packs: GET + DELETE missing -> 404
+    let r = send(server.addr, "GET", "/api/v4/site-packs", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["packs"].is_array());
+    let r = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/site-packs/nonexistent_pack",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 404);
+
+    // 7. auth-sources full CRUD + live-session idle fast-path
+    let r = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["sources"].is_array());
+
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth-sources",
+        &[AUTH1, JSON_CT],
+        br#"{"domain":"example.org","label":"Example","access_strategy":"browser_first"}"#,
+    )
+    .await;
+    assert!(r.status == 200 || r.status == 201, "status={}", r.status);
+
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth-sources/example.org/toggle",
+        &[AUTH1, JSON_CT],
+        br#"{"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth-sources/example.org/live-session",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    let r = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/auth-sources/example.org",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // Zero upstream hits for all native calls above!
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Dynamic fallthrough: active worker on translate previews hits upstream.
+    store.active_workers.lock().unwrap().push(json!({
+        "user_id": 1,
+        "conversation_id": "conv_busy",
+        "kind": "chat",
+    }));
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/translate/previews/conv_busy",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["proxied"], 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth_accounts() {
+    let store = Wave5MockStore::new();
+    store.seed_conversation(
+        1,
+        "conv_rev",
+        json!({"id": "conv_rev", "title": "Rev", "settings": {}}),
+    );
+    store.seed_turn(
+        1,
+        "conv_rev",
+        "turn_1",
+        json!({
+            "turnId": "turn_1",
+            "conversationId": "conv_rev",
+            "actor": "assistant",
+            "laneId": "main",
+            "kind": "assistant",
+            "projectionRevision": 1,
+            "projection": {"content": "hello"},
+        }),
+    );
+
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. MCP CRUD (disabled server stays 100% native)
+    let r = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    let r = send(server.addr, "GET", "/api/v4/mcp/tools", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["tools"], json!([]));
+    let r = send(server.addr, "GET", "/api/v4/mcp/catalog", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["catalog"].is_array());
+
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/mcp/servers",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"demo_srv","transport":"stdio","command":"echo","args":["hi"],"enabled":false}"#,
+    )
+    .await;
+    assert!(r.status == 200 || r.status == 201, "mcp add: {}", r.text());
+
+    let r = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/mcp/servers/demo_srv/tools",
+        &[AUTH1, JSON_CT],
+        br#"{"disabled_tools":["foo"]}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    let r = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/mcp/servers/demo_srv",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // 2. Client support crash-report & browser-reports
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/client/crash-report",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "schema": "tofu.client-crash/v1",
+            "pageInstanceId": "pg_1",
+            "classification": "tab_discarded",
+            "startedAt": 1_700_000_000_000i64,
+            "lastSeenAt": 1_700_000_000_100i64,
+            "detectedAt": 1_700_000_000_200i64,
+            "navigationType": "navigate",
+            "environment": {"userAgent": "TestUA", "extensions": []},
+            "context": {
+                "at": 1_700_000_000_100i64,
+                "view": "chat",
+                "conversationId": "c1",
+                "streamActive": false,
+            },
+            "freeze": null,
+            "errors": [{"kind": "error", "message": "boom", "at": 1_700_000_000_150i64}],
+            "droppedErrors": 0,
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "crash-report: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/client/browser-reports",
+        &[AUTH1, ("Content-Type", "application/reports+json")],
+        br#"[{"type":"crash","url":"http://127.0.0.1/","body":{"reason":"oom"}}]"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "browser-reports: {}", r.text());
+
+    // 3. Turn review read + write + owner2 isolation
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "turn review get: {}", r.text());
+    let r_foreign = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH2],
+    )
+    .await;
+    assert!(
+        r_foreign.status == 403 || r_foreign.status == 404,
+        "foreign status={}",
+        r_foreign.status
+    );
+    let r_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "rev-key-1")],
+        br#"{"action":"requirements","requirementsRevision":0,"objective":"Verify parity","criteria":[{"id":"c1","text":"No regressions","kind":"requirement"}],"outputs":[]}"#,
+    )
+    .await;
+    assert_eq!(r_post.status, 200, "turn review post: {}", r_post.text());
+
+    // 4. Proof: GET missing task -> 404, POST /api/v4/proof/verify invalid -> 400
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/tasks/missing_task/proof",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/proof/verify",
+        &[AUTH1, JSON_CT],
+        br#"{"bundle":{}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "proof verify: {}", r.text());
+    assert!(r.json()["data"]["verification"]["verdict"].is_string());
+
+    // 5. Agents memory search
+    let mem_dir = data_dir.join("memories").join("global");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::write(
+        mem_dir.join("mem_rust.md"),
+        "---\nname: Rust Build Tip\ndescription: Always pass --offline --locked\ntype: lesson\n---\nUse --offline --locked when compiling Rust crates.\n",
+    )
+    .unwrap();
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/agents/memory/search",
+        &[AUTH1, JSON_CT],
+        br#"{"query":"offline locked rust","top_k":5}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "agents memory search: {}", r.text());
+    assert!(r.json()["data"]["results"]
+        .as_str()
+        .unwrap()
+        .contains("Rust Build Tip"));
+
+    // 6. OAuth accounts/subscriptions/usage (admin only! Clear conversations so empty-usage fast-path runs natively)
+    store.conversations.lock().unwrap().clear();
+    for ep in [
+        "/api/v4/oauth/subscriptions",
+        "/api/v4/oauth/accounts?provider=claude",
+        "/api/v4/oauth/usage",
+    ] {
+        let denied = send(server.addr, "GET", ep, &[AUTH1]).await;
+        assert_eq!(denied.status, 403, "{ep} must deny non-admin");
+        let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
+        assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
+    }
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Dynamic fallthrough: MCP add for `overleaf` proxies cleanly.
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/mcp/servers",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"overleaf","transport":"stdio","command":"npx","args":[],"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["proxied"], 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_config_research_channels_myday_artifacts(
+) {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. meta: public GET /api/v4/openapi.json
+    let r = send(server.addr, "GET", "/api/v4/openapi.json", &[]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["openapi"].is_string());
+
+    // 2. users: POST /api/v4/users/logout
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/logout",
+        &[AUTH1, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // 3. credentials: GET /api/v4/credentials (empty vault)
+    let r = send(server.addr, "GET", "/api/v4/credentials", &[ADMIN]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["credentials"].is_array());
+
+    // 4. browser: /browser/clients & /browser/credit-hub-quota
+    let r = send(server.addr, "GET", "/api/v4/browser/clients", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["clients"], json!([]));
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/browser/credit-hub-quota",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // 5. daily-report status + task/todo mutations
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/daily-report/status/2026-12-01",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let dr_dir = data_dir.join("config").join("daily_reports").join("1");
+    std::fs::create_dir_all(&dr_dir).unwrap();
+    std::fs::write(
+        dr_dir.join("2026-12-01.json"),
+        serde_json::to_string(&json!({
+            "date": "2026-12-01",
+            "streams": [{"id": "s1", "name": "Ship Wave 5", "status": "in_progress"}],
+            "tomorrow": [{"id": "td1", "text": "Run blackbox", "done": false}],
+            "inherited_todos": [{"id": "itd1", "text": "Old item", "done": false, "origin_date": "2026-11-30"}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dr_dir.join("2026-11-30.json"),
+        serde_json::to_string(&json!({
+            "date": "2026-11-30",
+            "streams": [],
+            "tomorrow": [
+                {"id": "itd1", "text": "Old item 1", "done": false},
+                {"id": "itd2", "text": "Old item 2", "done": false},
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let r = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/daily-report/task-status",
+        &[AUTH1, JSON_CT],
+        br#"{"date":"2026-12-01","stream_id":"s1","status":"done"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "task-status: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/daily-report/todo-toggle",
+        &[AUTH1, JSON_CT],
+        br#"{"date":"2026-12-01","todo_id":"td1","done":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "todo-toggle: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/daily-report/inherited-todo-toggle",
+        &[AUTH1, JSON_CT],
+        br#"{"origin_date":"2026-11-30","todo_id":"itd1","done":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "inherited-todo-toggle: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/daily-report/task",
+        &[AUTH1, JSON_CT],
+        br#"{"date":"2026-12-01","task":"Added task"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "add task: {}", r.text());
+    let added_task_id = r.json()["data"]["task_id"].as_str().unwrap().to_owned();
+    let r = send_body(
+        server.addr,
+        "DELETE",
+        "/api/v4/daily-report/task",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"date": "2026-12-01", "task_id": added_task_id}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "del task: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "DELETE",
+        "/api/v4/daily-report/inherited-todo",
+        &[AUTH1, JSON_CT],
+        br#"{"origin_date":"2026-11-30","todo_id":"itd1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "del inherited: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/daily-report/inherited-todo",
+        &[AUTH1, JSON_CT],
+        br#"{"origin_date":"2026-11-30","todo_id":"itd2"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "post del inherited: {}", r.text());
+
+    // 6. optimizer: approve / revert missing -> 404 (disabled -> 403/404; enable optimizer first)
+    std::fs::write(
+        data_dir.join("config").join("optimizer.json"),
+        r#"{"enabled":true}"#,
+    )
+    .unwrap();
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/optimizer/proposals/prop_missing/approve",
+        &[ADMIN, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/optimizer/proposals/prop_missing/revert",
+        &[ADMIN, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(r.status, 404);
+
+    // 7. config_surface: POST /api/v4/update/lifecycle-approvals/{id}/decide (non-admin 403, missing 404)
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/update/lifecycle-approvals/apr_1/decide",
+        &[AUTH1, JSON_CT],
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/update/lifecycle-approvals/apr_1/decide",
+        &[ADMIN, JSON_CT, ("Sec-Fetch-Site", "same-origin")],
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert!(r.status == 403 || r.status == 404, "decide: {}", r.text());
+
+    // 8. research: /api/v4/research/manuscript/source.zip (empty tree -> 400)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/research/manuscript/source.zip?direction=quantum",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 400, "manuscript zip: {}", r.text());
+
+    // 9. channels: /api/v4/channels/outbox/{id}/attachments/{idx} (missing -> 404)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/channels/outbox/ob_1/attachments/0",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 404);
+
+    // 10. myday: POST /api/v4/myday/goals/{id}/link (no matching worker -> 400)
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/myday/goals/g_missing/link",
+        &[AUTH1, JSON_CT],
+        br#"{"projectPath":"/tmp/proj","sourceAttemptId":"att_1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 400, "myday link: {}", r.text());
+
+    // 11. artifacts: GET/POST /api/v4/artifacts/{id}/review & POST /api/v4/artifacts/scan
+    store.seed_conversation(1, "conv_1", json!({"id": "conv_1", "title": "Art Conv"}));
+    store.artifacts.lock().unwrap().insert(
+        (1, "art_1".to_owned()),
+        json!({
+            "id": "art_1",
+            "title": "Spec",
+            "source": "tool",
+            "conv_id": "conv_1",
+            "conversationId": "conv_1",
+            "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "version": 1,
+        }),
+    );
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/artifacts/art_1/review",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "artifact review get: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/art_1/review",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "art-rev-1")],
+        br#"{"action":"requirements","requirementsRevision":0,"objective":"Verify spec","criteria":[{"id":"c1","text":"Complete","kind":"requirement"}]}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "artifact review post: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[AUTH1, JSON_CT],
+        br#"{"path":"/nonexistent_scan_dir_wave5"}"#,
+    )
+    .await;
+    assert!(r.status == 200 || r.status == 400);
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_and_logs() {
+    let store = Wave5MockStore::new();
+    store.credentials.lock().unwrap().insert(
+        "key_desk_1".to_owned(),
+        json!({
+            "key_id": "key_desk_1",
+            "owner_user_id": 1,
+            "scopes": ["agents:bridge"],
+            "name": "Desktop",
+        }),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. orchestrations: POST /api/v4/orchestrations/layout
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/orchestrations/layout",
+        &[AUTH1, JSON_CT],
+        br#"{"definition":{"id":"wf1","name":"Demo","nodes":[{"id":"a","type":"start"},{"id":"b","type":"end"}],"edges":[{"from":"a","to":"b"}]}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "orch layout: {}", r.text());
+
+    // 2. devices: POST /api/v4/desktop/pair-code & DELETE /api/v4/desktop/token/{key_id}
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/desktop/pair-code",
+        &[AUTH1, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(r.status, 201, "pair-code: {}", r.text());
+    assert_eq!(r.json()["data"]["code"].as_str().unwrap().len(), 6);
+    let r = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/desktop/token/key_desk_1",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // 3. automations: POST trigger & approve
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/automations/definitions/def_missing/runs",
+        &[AUTH1, JSON_CT],
+        br#"{"expectedRevision":1,"requestId":"req-trigger-1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 404, "auto trigger: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/automations/runs/run_missing/approve",
+        &[AUTH1, JSON_CT],
+        br#"{"stepId":"step_1","expectedRevision":1,"requestId":"req-approve-1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 404, "auto approve: {}", r.text());
+
+    // 4. router: GET projects, POST session-model (null clear), watchdog/review, portfolio/review, questions/confirm-default
+    let r = send(server.addr, "GET", "/api/v4/router/projects", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["projects"], json!([]));
+    store.seed_conversation(
+        1,
+        "conv_router_1",
+        json!({
+            "id": "conv_router_1",
+            "title": "Router Conv",
+            "metadata": {"settings": {"model": "claude-sonnet-4-6"}},
+            "settings": {"model": "claude-sonnet-4-6"},
+        }),
+    );
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/session-model",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "sm-1")],
+        br#"{"conversationId":"conv_router_1","model":null,"reason":"reset to default"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "session-model: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/watchdog/review",
+        &[AUTH1, JSON_CT],
+        br#"{"itemId":"w_missing","action":"dismiss"}"#,
+    )
+    .await;
+    assert!(r.status == 400 || r.status == 404);
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/portfolio/review",
+        &[AUTH1, JSON_CT],
+        br#"{"itemId":"p_missing","action":"dismiss"}"#,
+    )
+    .await;
+    assert!(r.status == 400 || r.status == 404);
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/questions/confirm-default",
+        &[AUTH1, JSON_CT],
+        br#"{"questionId":"q_missing"}"#,
+    )
+    .await;
+    assert!(r.status == 400 || r.status == 404);
+
+    // 5. tasks: GET /api/v4/tasks/conv-wire/{conv_id} (owned -> 200, missing -> 404)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/tasks/conv-wire/conv_router_1",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "conv-wire owned: {}", r.text());
+    let r_miss = send(
+        server.addr,
+        "GET",
+        "/api/v4/tasks/conv-wire/conv_empty",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r_miss.status, 404);
+
+    // 6. mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR)
+    for ep in ["/api/v4/mobile/android/link", "/api/v4/mobile/connect/link"] {
+        let r = send(server.addr, "GET", ep, &[AUTH1]).await;
+        assert_eq!(r.status, 200, "{ep}: {}", r.text());
+        let qr = r.json()["data"]["qr"].as_str().unwrap_or("").to_owned();
+        assert!(
+            qr.starts_with("data:image/png;base64,"),
+            "{ep} missing PNG data URI"
+        );
+    }
+
+    // 7. logs: POST /api/v4/logs/clean & GET /api/v4/logs/diagnostics (admin-only!)
+    let dirty_log = (0..12)
+        .map(|i| format!("\u{001b}[31m2026-12-01T12:00:{i:02}Z [INFO] worker:\u{001b}[0m line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/logs/clean",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"text": dirty_log}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "logs clean: {}", r.text());
+    assert!(r.json()["data"].is_object());
+    let denied = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[AUTH1]).await;
+    assert_eq!(denied.status, 403);
+    let ok = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[ADMIN]).await;
+    assert_eq!(ok.status, 200);
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Flat memory CRUD: POST (201), PUT (200), POST toggle (200), POST merge (201), DELETE (200)
+    let c1 = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/memory",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"First Lesson","body":"Check error codes carefully.","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(c1.status, 201, "create mem 1: {}", c1.text());
+    let id1 = c1.json()["data"]["id"].as_str().unwrap().to_owned();
+
+    let c2 = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/memory",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"Second Lesson","body":"Verify ETags on every read.","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(c2.status, 201);
+    let id2 = c2.json()["data"]["id"].as_str().unwrap().to_owned();
+
+    let upd = send_body(
+        server.addr,
+        "PUT",
+        &format!("/api/v4/memory/{id1}"),
+        &[AUTH1, JSON_CT],
+        br#"{"name":"First Lesson Updated","body":"Check RFC 7807 codes."}"#,
+    )
+    .await;
+    assert_eq!(upd.status, 200, "update mem: {}", upd.text());
+    assert_eq!(upd.json()["data"]["name"], "First Lesson Updated");
+
+    let tog = send_body(
+        server.addr,
+        "POST",
+        &format!("/api/v4/memory/{id1}/toggle"),
+        &[AUTH1, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(tog.status, 200);
+    assert_eq!(tog.json()["data"]["enabled"], false);
+
+    let mrg = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/memory/merge",
+        &[AUTH1, JSON_CT],
+        format!(
+            r#"{{"memory_ids":["{id1}","{id2}"],"name":"Merged Lesson","body":"Combined guidance"}}"#
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(mrg.status, 201, "merge mem: {}", mrg.text());
+    let merged_id = mrg.json()["data"]["merged_memory"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let del = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/memory/{merged_id}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(del.status, 200);
+
+    // Clear in single-user private mode: requires confirm=true (400 without, 200 with).
+    let clr_bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/memory/actions/clear",
+        &[AUTH1, JSON_CT],
+        br#"{"confirm":false}"#,
+    )
+    .await;
+    assert_eq!(clr_bad.status, 400);
+    let clr = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/memory/actions/clear",
+        &[AUTH1, JSON_CT],
+        br#"{"confirm":true}"#,
+    )
+    .await;
+    assert_eq!(clr.status, 200, "clear mem: {}", clr.text());
+
+    // 2. User Context (/api/v4/context*) + owner2 isolation
+    let ctx_get = send(server.addr, "GET", "/api/v4/context", &[AUTH1]).await;
+    assert_eq!(ctx_get.status, 200);
+    let ctx_add = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/context",
+        &[AUTH1, JSON_CT],
+        br#"{"type":"response_preference","text":"Prefer concise Rust code."}"#,
+    )
+    .await;
+    assert_eq!(ctx_add.status, 201, "context add: {}", ctx_add.text());
+    let item_id = ctx_add.json()["data"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Owner 2 must NOT see owner 1's context item!
+    let ctx2 = send(server.addr, "GET", "/api/v4/context", &[AUTH2]).await;
+    assert_eq!(ctx2.status, 200);
+    assert_eq!(ctx2.json()["data"]["items"], json!([]));
+
+    let ctx_upd = send_body(
+        server.addr,
+        "PUT",
+        &format!("/api/v4/context/{item_id}"),
+        &[AUTH1, JSON_CT],
+        br#"{"text":"Prefer concise safe Rust code."}"#,
+    )
+    .await;
+    assert_eq!(ctx_upd.status, 200);
+
+    let ctx_put = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/context",
+        &[AUTH1, JSON_CT],
+        br#"{"items":[{"type":"response_preference","text":"Safe Rust only"}]}"#,
+    )
+    .await;
+    assert_eq!(ctx_put.status, 200, "context put: {}", ctx_put.text());
+
+    let ctx_del = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/context/{item_id}"),
+        &[AUTH1],
+    )
+    .await;
+    assert!(ctx_del.status == 200 || ctx_del.status == 404);
+
+    let undo_miss = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/context/changes/chg_missing/undo",
+        &[AUTH1, JSON_CT],
+        b"{}",
+    )
+    .await;
+    assert_eq!(undo_miss.status, 404);
+
+    // 3. Profile compat + pending action
+    let prof_get = send(server.addr, "GET", "/api/v4/profile", &[AUTH1]).await;
+    assert_eq!(prof_get.status, 200);
+    let prof_put = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/profile",
+        &[AUTH1, JSON_CT],
+        br###"{"body":"## About Me\nSystems engineer."}"###,
+    )
+    .await;
+    assert_eq!(prof_put.status, 200);
+    let pend = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/profile/pending/pend_missing",
+        &[AUTH1, JSON_CT],
+        br#"{"accept":false}"#,
+    )
+    .await;
+    assert_eq!(pend.status, 404);
+
+    // 4. Owner-memory search & explain
+    let om = send(server.addr, "GET", "/api/v4/owner-memory", &[AUTH1]).await;
+    assert_eq!(om.status, 200);
+    let om_miss = send(
+        server.addr,
+        "GET",
+        "/api/v4/owner-memory/nonexistent_item",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(om_miss.status, 404);
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Fallthrough: ?conversation_id= proxies cleanly.
+    let om_ft = send(
+        server.addr,
+        "GET",
+        "/api/v4/owner-memory/any_item?conversation_id=conv_1",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(om_ft.status, 200);
+    assert_eq!(om_ft.json()["data"]["proxied"], 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_and_flow_trace() {
+    let store = Wave5MockStore::new();
+    store.seed_conversation(
+        1,
+        "conv_w5",
+        json!({
+            "id": "conv_w5",
+            "title": "Wave 5 Chat",
+            "settings": {"model": "claude-sonnet-4-6", "autopilotEnabled": false},
+            "settingsVersion": 1,
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there!"},
+            ],
+            "created_at": 1_700_000_000_000i64,
+            "updated_at": 1_700_000_000_000i64,
+        }),
+    );
+    store.seed_turn(
+        1,
+        "conv_w5",
+        "turn_a",
+        json!({
+            "turnId": "turn_a",
+            "conversationId": "conv_w5",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {
+                "content": "Done",
+                "toolRounds": [{
+                    "round": 0,
+                    "status": "done",
+                    "toolCallId": "tc_1",
+                    "toolName": "read_files",
+                    "toolContent": "matched line",
+                    "results": [{"output": "matched line"}],
+                    "executionEffect": {
+                        "operationId": "0123456789abcdef0123456789abcdef",
+                        "scope": "other",
+                    },
+                }],
+            },
+        }),
+    );
+    store.seed_turn(
+        1,
+        "conv_w5",
+        "turn_plain",
+        json!({
+            "turnId": "turn_plain",
+            "conversationId": "conv_w5",
+            "actor": "assistant",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {
+                "content": "Initial",
+            },
+        }),
+    );
+    // 1x1 PNG bytes base64
+    store.turn_images.lock().unwrap().insert(
+        (1, "conv_w5".to_owned(), "turn_a".to_owned(), 0),
+        json!({"base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}),
+    );
+    store.seed_record(
+        "task_results",
+        "task_flow_1",
+        json!({
+            "user_id": 1,
+            "metadata": {
+                "flowLabel": "deep_dive",
+                "flowTrace": [{"step": "search", "ms": 42}],
+            },
+        }),
+        1,
+    );
+
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Search
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/search?q=Wave",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "search: {}", r.text());
+    assert_eq!(r.json()["data"]["items"].as_array().unwrap().len(), 1);
+
+    // 2. Config / Settings resolve (3 endpoints)
+    for (method, ep) in [
+        ("POST", "/api/v4/conversations/config/resolve"),
+        ("POST", "/api/v4/conversations/settings/resolve"),
+        ("PATCH", "/api/v4/conversations/conv_w5/settings/resolve"),
+    ] {
+        let r = send_body(
+            server.addr,
+            method,
+            ep,
+            &[AUTH1, JSON_CT],
+            br#"{"conv_settings":{"model":"opus-high"},"overrides":{"planMode":true}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{method} {ep}: {}", r.text());
+    }
+
+    // 3. Export markdown (native raw text/markdown)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_w5/export?format=markdown",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "export md: {}", r.text());
+    assert!(r
+        .headers
+        .get("content-type")
+        .unwrap()
+        .starts_with("text/markdown"));
+    assert!(r.text().contains("Hello") && r.text().contains("Hi there!"));
+
+    // 4. Sync snapshot (idle)
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_w5/sync",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "sync: {}", r.text());
+    assert_eq!(r.json()["heartbeatIntervalMs"], 15000);
+
+    // 5. Turn tool-results, images (+ 304), tool-effects
+    let scope_q = "projectionRevision=1&ownerScope=104a034cec8a9585ee0f250a";
+    let r = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/conversations/conv_w5/turns/turn_a/tool-results/0?{scope_q}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "tool-results: {}", r.text());
+    let r_img = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/conversations/conv_w5/turns/turn_a/images/0?{scope_q}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r_img.status, 200, "turn image: {}", r_img.text());
+    assert_eq!(r_img.headers.get("content-type").unwrap(), "image/png");
+    let img_etag = r_img.headers.get("etag").cloned().unwrap();
+    let r_img_304 = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/conversations/conv_w5/turns/turn_a/images/0?{scope_q}"),
+        &[AUTH1, ("If-None-Match", &img_etag)],
+    )
+    .await;
+    assert_eq!(r_img_304.status, 304);
+
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_w5/turns/turn_a/tool-effects/0123456789abcdef0123456789abcdef?ownerScope=104a034cec8a9585ee0f250a",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "tool-effects: {}", r.text());
+
+    // 6. Turn mutations: perception (valid 200 + contract violation 400), PATCH turn, POST turns/settled
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_w5/turns/turn_a/perception",
+        &[AUTH1, JSON_CT],
+        br#"{"observationId":"obs_1","attemptId":"att_1","clientId":"cli_1","kind":"terminal_painted"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "perception: {}", r.text());
+    let r_bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_w5/turns/turn_a/perception",
+        &[AUTH1, JSON_CT],
+        br#"{"observationId":"obs_1","attemptId":"att_1","kind":"seen"}"#,
+    )
+    .await;
+    assert_eq!(r_bad.status, 400, "perception bad: {}", r_bad.text());
+    assert!(r_bad.json()["violations"].is_array());
+
+    let r = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/conversations/conv_w5/turns/turn_plain",
+        &[AUTH1, JSON_CT],
+        br#"{"expectedProjectionRevision":1,"projection":{"content":"Edited"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "patch turn: {}", r.text());
+
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_w5/turns/settled",
+        &[AUTH1, JSON_CT],
+        br#"{"commandId":"cmd_s1","actor":"assistant","kind":"ingested","projection":{"content":"Settled"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "settled turn: {}", r.text());
+
+    // 7. Autopilot arm & disarm (idle fast-path)
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/chat/autopilot/arm",
+        &[AUTH1, JSON_CT],
+        br#"{"convId":"conv_w5"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "autopilot arm: {}", r.text());
+    let r = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/chat/autopilot/disarm",
+        &[AUTH1, JSON_CT],
+        br#"{"convId":"conv_w5"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "autopilot disarm: {}", r.text());
+
+    // 8. Flow trace (idle/persisted) + owner2 isolation
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/chat/flow-trace/task_flow_1",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200, "flow-trace: {}", r.text());
+    assert_eq!(r.json()["data"]["flowLabel"], "deep_dive");
+    let r2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/chat/flow-trace/task_flow_1",
+        &[AUTH2],
+    )
+    .await;
+    assert_eq!(r2.status, 404);
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Dynamic fallthroughs: export?format=text and sync?segmentPayload=refs
+    let ft1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_w5/export?format=text",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(ft1.status, 200);
+    assert_eq!(ft1.json()["data"]["proxied"], 1);
+    let ft2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_w5/sync?segmentPayload=refs",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(ft2.status, 200);
+    assert_eq!(ft2.json()["data"]["proxied"], 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // Create a local TeX workspace for discover/select/open/source tests.
+    let tex_dir = data_dir.parent().unwrap().join("tex_proj");
+    std::fs::create_dir_all(&tex_dir).unwrap();
+    std::fs::write(
+        tex_dir.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHello Wave 5!\n\\end{document}\n",
+    )
+    .unwrap();
+    let tex_root = tex_dir.to_string_lossy().into_owned();
+
+    store.seed_conversation(
+        1,
+        "conv_paper",
+        json!({
+            "id": "conv_paper",
+            "title": "Paper Chat",
+            "settings": {
+                "projectPath": tex_root,
+                "mcpEnabled": false,
+                "paperOverleafSources": [],
+            },
+            "settingsVersion": 1,
+        }),
+    );
+
+    // Seed a paper report for markdown export
+    let phash = "abcdef0123456789abcdef0123456789";
+    store.paper_reports.lock().unwrap().insert(
+        (1, phash.to_owned(), "en".to_owned()),
+        json!({"report": "## Summary\nGreat paper!"}),
+    );
+    store.paper_identities.lock().unwrap().insert(
+        (1, phash.to_owned()),
+        json!({"title": "Wave 5 Native Paper", "arxiv_id": ""}),
+    );
+
+    // Seed a retained paper build artifact (PDF = b"%PDF-1.4\nhello world")
+    let pdf_bytes = b"%PDF-1.4\nhello world";
+    let pdf_sha = sha256_hex(pdf_bytes);
+    let doc_hex = "a".repeat(64);
+    let build_hex = "b".repeat(32);
+    let viewer_hex = "c".repeat(32);
+    store.paper_artifacts.lock().unwrap().insert(
+        (1, doc_hex.clone(), build_hex.clone()),
+        (
+            json!({
+                "schema_version": 1,
+                "build_id": build_hex,
+                "document_id": doc_hex,
+                "owner_user_id": 1,
+                "target": "host",
+                "source_digest": "d".repeat(64),
+                "version_verified": true,
+                "main_file": "main.tex",
+                "engine": "pdflatex",
+                "toolchain": "texlive",
+                "status": "success",
+                "started_at": 1000,
+                "completed_at": 2000,
+                "artifacts": [{
+                    "name": "document.pdf",
+                    "sha256": pdf_sha,
+                    "size_bytes": pdf_bytes.len(),
+                }],
+                "diagnostics": [],
+            }),
+            vec!["JVBERi0xLjQKaGVsbG8gd29ybGQ=".to_owned()],
+        ),
+    );
+
+    // 1. Podcast status (no-TTS fast-path + ETag 304)
+    let ps = send(server.addr, "GET", "/api/v4/paper/podcast/status", &[AUTH1]).await;
+    assert_eq!(ps.status, 200);
+    assert_eq!(ps.json()["data"]["tts_available"], false);
+    assert_eq!(ps.json()["data"]["modes"]["short"]["target"], 300);
+    let ps_etag = ps.headers.get("etag").cloned().unwrap();
+    let ps_304 = send(
+        server.addr,
+        "GET",
+        "/api/v4/paper/podcast/status",
+        &[AUTH1, ("If-None-Match", &ps_etag)],
+    )
+    .await;
+    assert_eq!(ps_304.status, 304);
+
+    // 2. Report export format=md (raw markdown with prepended H1 title!)
+    let exp = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/paper/report/export?paper_hash={phash}&lang=en&format=md"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(exp.status, 200, "report export: {}", exp.text());
+    assert_eq!(
+        exp.headers.get("content-type").unwrap(),
+        "text/markdown; charset=utf-8"
+    );
+    assert!(exp.text().starts_with("# Wave 5 Native Paper\n\n"));
+
+    // 3. Scope enforcement on paper builds/documents (LIMITED lacks `tasks` scope!)
+    let denied = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/discover",
+        &[LIMITED, JSON_CT],
+        br#"{"conv_id":"conv_paper"}"#,
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+
+    // 4. Discover -> Select -> Open -> Source -> Reading -> Overleaf Remove -> Research Open
+    let disc = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/discover",
+        &[AUTH1, JSON_CT],
+        br#"{"conv_id":"conv_paper"}"#,
+    )
+    .await;
+    assert_eq!(disc.status, 200, "discover: {}", disc.text());
+    assert_eq!(
+        disc.json()["data"]["documents"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(disc.json()["data"]["selected"]["main_file"], "main.tex");
+
+    let sel = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/select",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "conv_id": "conv_paper",
+            "path": "main.tex",
+            "project_root": tex_root,
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(sel.status, 200, "select: {}", sel.text());
+    let doc_id = sel.json()["data"]["selected"]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let open = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/open",
+        &[AUTH1, JSON_CT],
+        br#"{"conv_id":"conv_paper"}"#,
+    )
+    .await;
+    assert_eq!(open.status, 200, "open: {}", open.text());
+    assert_eq!(open.json()["data"]["document"]["can_compile"], true);
+
+    let src = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/source",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"document_id": doc_id, "path": "main.tex"}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(src.status, 200, "source: {}", src.text());
+    assert!(src.json()["data"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Hello Wave 5!"));
+
+    let reading = send_body(
+        server.addr,
+        "POST",
+        &format!("/api/v4/paper/documents/{doc_id}/reading"),
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "expected_revision": 0,
+            "writer_id": viewer_hex,
+            "sequence": 1,
+            "state": {
+                "build_id": build_hex,
+                "page": 1,
+                "fraction": 0.25,
+                "horizontal": 0.0,
+                "scale": 1.0,
+                "fit": true,
+                "reading_mode": false,
+            },
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(reading.status, 200, "reading: {}", reading.text());
+    assert_eq!(reading.json()["data"]["revision"], 1);
+
+    let rm_ol = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/overleaf/remove",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "conv_id": "conv_paper",
+            "project_id": "0".repeat(24),
+            "mcp_server": "overleaf",
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(rm_ol.status, 200);
+    assert_eq!(rm_ol.json()["data"]["removed"], true);
+
+    let res_open = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/paper/documents/research/open",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "direction": "missing direction",
+            "lang": "en",
+            "document_id": "e".repeat(64),
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(res_open.status, 404);
+    assert_eq!(res_open.json()["code"], "document_not_found");
+
+    // 5. Build viewers retain + renew + release
+    let vw = send_body(
+        server.addr,
+        "POST",
+        &format!("/api/v4/paper/builds/{doc_hex}/{build_hex}/viewers"),
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"viewer_id": viewer_hex, "operation": "retain"}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(vw.status, 200, "viewer retain: {}", vw.text());
+    assert_eq!(vw.json()["data"]["retained"], true);
+    assert_eq!(vw.json()["data"]["expires_in_seconds"], 240);
+
+    // 6. Retained artifact GET 200, Range 206, suffix Range 206, 416, ETag 304, HEAD, 404 bad name
+    let art_path = format!("/api/v4/paper/builds/{doc_hex}/{build_hex}/artifacts/document.pdf");
+    let a200 = send(server.addr, "GET", &art_path, &[AUTH1]).await;
+    assert_eq!(a200.status, 200);
+    assert_eq!(a200.headers.get("content-type").unwrap(), "application/pdf");
+    assert_eq!(a200.headers.get("x-artifact-sha256").unwrap(), &pdf_sha);
+    assert_eq!(a200.body.as_slice(), pdf_bytes);
+
+    let a206 = send(
+        server.addr,
+        "GET",
+        &art_path,
+        &[AUTH1, ("Range", "bytes=0-0")],
+    )
+    .await;
+    assert_eq!(a206.status, 206);
+    assert_eq!(a206.body.as_slice(), b"%");
+
+    let a206_suf = send(
+        server.addr,
+        "GET",
+        &art_path,
+        &[AUTH1, ("Range", "bytes=-5")],
+    )
+    .await;
+    assert_eq!(a206_suf.status, 206);
+    assert_eq!(a206_suf.body.as_slice(), b"world");
+
+    let a416 = send(
+        server.addr,
+        "GET",
+        &art_path,
+        &[AUTH1, ("Range", "bytes=999-")],
+    )
+    .await;
+    assert_eq!(a416.status, 416);
+
+    let a304 = send(
+        server.addr,
+        "GET",
+        &art_path,
+        &[AUTH1, ("If-None-Match", &format!("\"{pdf_sha}\""))],
+    )
+    .await;
+    assert_eq!(a304.status, 304);
+
+    let ahead = send(server.addr, "HEAD", &art_path, &[AUTH1]).await;
+    assert_eq!(ahead.status, 200);
+    assert!(ahead.body.is_empty());
+
+    let a404 = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/paper/builds/{doc_hex}/{build_hex}/artifacts/evil.exe"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(a404.status, 404);
+
+    // Owner 2 cannot read Owner 1's retained artifact!
+    let a_foreign = send(server.addr, "GET", &art_path, &[AUTH2]).await;
+    assert_eq!(a_foreign.status, 404);
+
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Dynamic fallthrough: report export format=html proxies cleanly!
+    let html_ft = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/paper/report/export?paper_hash={phash}&lang=en&format=html"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(html_ft.status, 200);
+    assert_eq!(html_ft.json()["data"]["proxied"], 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let proj_dir = data_dir.parent().unwrap().join("my_proj");
+    std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+    std::fs::write(proj_dir.join("README.md"), "hi").unwrap();
+    let proj_path = proj_dir.to_string_lossy().into_owned();
+    let enc_path = proj_path.replace('/', "%2F");
+
+    // Seed owned folder on disk (`data/config/folders.json`) for coordination/create
+    let config_dir = data_dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("folders.json"),
+        serde_json::to_vec(&json!([
+            {
+                "id": "fld_proj1",
+                "ownerUserId": 1,
+                "name": "My Proj",
+                "projectPath": proj_path,
+                "projectPaths": [proj_path],
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. POST /api/v4/project/browse & /mkdir
+    let br = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/browse",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"path": proj_path, "showHidden": false}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(br.status, 200, "browse: {}", br.text());
+    assert_eq!(br.json()["data"]["dirs"][0]["name"], "src");
+    assert_eq!(br.json()["data"]["filesCount"], 1);
+
+    let mk = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/mkdir",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({"parent": proj_path, "name": "new_sub"}))
+            .unwrap()
+            .as_slice(),
+    )
+    .await;
+    assert_eq!(mk.status, 200, "mkdir: {}", mk.text());
+    assert!(proj_dir.join("new_sub").is_dir());
+
+    // System path refusal
+    let mk_bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/mkdir",
+        &[AUTH1, JSON_CT],
+        br#"{"parent":"/etc","name":"tofu_forbidden_test"}"#,
+    )
+    .await;
+    assert_eq!(mk_bad.status, 400);
+
+    // 2. POST /api/v4/project/coordination/create (provision + foreign folder 403)
+    let cc_forb = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/coordination/create",
+        &[AUTH2, JSON_CT, ("Idempotency-Key", "cc-1")],
+        serde_json::to_vec(&json!({
+            "path": proj_path,
+            "folderId": "fld_proj1",
+            "expectedRevision": 0,
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(cc_forb.status, 403);
+
+    let cc = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/coordination/create",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "cc-1")],
+        serde_json::to_vec(&json!({
+            "path": proj_path,
+            "folderId": "fld_proj1",
+            "expectedRevision": 0,
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(cc.status, 200, "coord create: {}", cc.text());
+    let coord_conv_id = cc.json()["data"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(coord_conv_id.starts_with("coordinator-"));
+
+    // 3. GET /api/v4/project/coordination/conversations (empty matching project -> complete)
+    let convs = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/conversations?path={enc_path}&cursor="),
+        &[AUTH1],
+    )
+    .await;
+    // Note: newly created coordinator has no _coordinatorSource, so fallthrough occurs ONLY when matching row lacks origin.
+    assert_eq!(convs.status, 200);
+
+    // Test clean empty project on conversations (zero matching rows -> 100% native!)
+    let empty_proj = "/tmp/wave5_empty_coord_proj";
+    let enc_empty = empty_proj.replace('/', "%2F");
+    let hits_before = server.upstream_hits.load(Ordering::SeqCst);
+    let convs_empty = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/conversations?path={enc_empty}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(convs_empty.status, 200);
+    assert_eq!(convs_empty.json()["data"]["coverage"], "complete");
+    assert_eq!(convs_empty.json()["data"]["conversations"], json!([]));
+
+    // 4. GET progress & progress/history (empty/unbound fast-path)
+    let prog = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress?path={enc_path}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(prog.status, 200, "progress: {}", prog.text());
+    assert_eq!(prog.json()["data"]["board"], Value::Null);
+    assert_eq!(prog.json()["data"]["workEvidence"]["coverage"], "unknown");
+
+    let hist = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress/history?path={enc_path}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(hist.status, 200, "progress history: {}", hist.text());
+    assert_eq!(hist.json()["data"]["coverage"], "complete");
+    assert_eq!(hist.json()["data"]["tasks"], json!([]));
+
+    // 5. POST /api/v4/project/coordination/report-links
+    let rlinks = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/project/coordination/report-links",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&json!({
+            "path": proj_path,
+            "conversationId": coord_conv_id,
+            "links": [{"turnId": "turn_not_a_report", "tasks": ["Some Task"]}],
+        }))
+        .unwrap()
+        .as_slice(),
+    )
+    .await;
+    assert_eq!(rlinks.status, 200, "report-links: {}", rlinks.text());
+    assert_eq!(rlinks.json()["data"]["linked"], json!([]));
+    assert_eq!(
+        rlinks.json()["data"]["unlinked"][0]["reason"],
+        "not a report of this lead"
+    );
+
+    // 6. GET deliverables (empty conversation fast-path)
+    let deliv = send(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/v4/project/coordination/deliverables?conversationId={coord_conv_id}&path={enc_path}"
+        ),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(deliv.status, 200, "deliverables: {}", deliv.text());
+    assert_eq!(deliv.json()["data"]["items"], json!([]));
+    assert_eq!(deliv.json()["data"]["otherCount"], 0);
+
+    // 7. GET assignments, scope-changes, responsibilities, responsibilities/read, shared-files, batches
+    // First verify `chat` scope refusal for LIMITED!
+    let no_chat = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/assignments?path={enc_empty}"),
+        &[LIMITED],
+    )
+    .await;
+    assert_eq!(no_chat.status, 403);
+
+    let asgn = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/assignments?path={enc_empty}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(asgn.status, 200);
+    assert_eq!(asgn.json()["data"]["assignments"], json!([]));
+
+    let sc = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/scope-changes?path={enc_empty}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(sc.status, 200);
+    assert_eq!(sc.json()["data"]["scopeChanges"], json!([]));
+
+    let resp_list = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/responsibilities?path={enc_empty}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(resp_list.status, 200);
+    assert_eq!(resp_list.json()["data"]["responsibilities"], json!([]));
+
+    let resp_read = send(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/v4/project/coordination/responsibilities/read?path={enc_empty}&responsibilityId=r_missing"
+        ),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(resp_read.status, 400);
+
+    let sf = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/shared-files?path={enc_empty}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(sf.status, 200);
+    assert_eq!(sf.json()["data"]["entries"], json!([]));
+    assert_eq!(sf.json()["data"]["revision"], 0);
+
+    let batches = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/batches?path={enc_empty}&commandId=cmd_123"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(batches.status, 200);
+    assert_eq!(batches.json()["data"]["batch"], Value::Null);
+
+    // Zero additional upstream hits across ALL coordination reads & writes!
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
+}

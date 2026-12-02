@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from lib.log import get_logger
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._constants import (
     _SUMMARY_DISPATCH_MAX_TOKENS, _SUMMARY_MAX_TOKENS,
 )
@@ -149,27 +150,23 @@ def plan_compaction_sources(
             carry_checklist_through_compaction(preview, task)
             retained_tokens = dispatch_measure(
                 ports.restoration_reserve(preview, messages))
-            reserved_tokens = retained_tokens + summary_output_budget
-            if reserved_tokens <= dispatch_target:
+            step = _rust_bridge.call('source_plan_budget_step', {
+                'retained_tokens': int(retained_tokens),
+                'summary_output_budget': int(summary_output_budget),
+                'dispatch_target': int(dispatch_target),
+                'budget_tokens': int(budget_tokens),
+                'summary_max_tokens': int(_SUMMARY_MAX_TOKENS),
+                'has_folded_observations': bool(folded_observations),
+            })
+            reserved_tokens = int(step['reservedTokens'])
+            action = step['action']
+            if action == 'fit':
+                summary_output_budget = int(step['summaryOutputBudget'])
                 break
-            next_budget = max(1, budget_tokens // 2)
-            if budget_tokens <= 1:
-                # Preferred transport allowance is not required state. At the
-                # smallest whole-unit tail, use the remaining room when the
-                # nominal summary target fits. Complete-output validation and
-                # final candidate admission still reject truncated/overfull
-                # summaries without changing the source.
-                available_summary_tokens = dispatch_target - retained_tokens
-                if available_summary_tokens >= _SUMMARY_MAX_TOKENS:
-                    summary_output_budget = min(
-                        summary_output_budget, available_summary_tokens)
-                    reserved_tokens = retained_tokens + summary_output_budget
-                    break
-                # Folded state only grows; refusing here would end the
-                # conversation for good. The oldest observations move to the
-                # narrative so the newest fit the preservation allowance the
-                # verbatim tail uses, and the tail is planned again under it.
-                fold = frozenset() if folded_observations else _fold_unfit_continuity(
+            if action == 'shrink':
+                next_budget = int(step['nextBudget'])
+            elif action == 'try_fold_continuity':
+                fold = _fold_unfit_continuity(
                     build_continuity(selected_sources(), task), preserve_allowance,
                     result_meta=result_meta, log_prefix=log_prefix)
                 if not fold:
@@ -181,6 +178,14 @@ def plan_compaction_sources(
                     return ('Context compaction refused before summary: required '
                             'execution state and summary output cannot fit. Messages preserved as-is.')
                 folded_observations, next_budget = fold, preserve_allowance
+            else:
+                if isinstance(result_meta, dict):
+                    result_meta.update(compacted=False,
+                        summaryFailureReason='irreducible_prompt_floor',
+                        plannedPromptTokens=reserved_tokens,
+                        targetPromptTokens=dispatch_target)
+                return ('Context compaction refused before summary: required '
+                        'execution state and summary output cannot fit. Messages preserved as-is.')
             budget_tokens = next_budget
             boundary, recent_messages, cold_round_msgs = ports.plan_tail(
                 messages, budget_tokens=budget_tokens, max_turns=max_turns)

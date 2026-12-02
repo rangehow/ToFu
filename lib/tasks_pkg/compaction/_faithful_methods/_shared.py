@@ -79,45 +79,29 @@ def _content_text(msg: dict) -> str:
 
 def _select_middle_turns(ctx, keep_recent_tokens: int, protect_first_n: int,
                          protect_last_n: int = 0):
-    """Return (middle_turns, rendered_text): evictable turns between a
-    protected head (first ``protect_first_n`` turns) and a recent tail
-    (most-recent turns until ``keep_recent_tokens`` covered, with a floor
-    of ``protect_last_n`` turns). Boundary-aware via MessageEditor."""
+    """Return (middle_turns, rendered_text) via Rust boundary-aware selection."""
     editor = ctx.edit
     if editor is None:
         return [], ''
-    turns = editor.turns()
-    if len(turns) <= protect_first_n + 1:
-        return [], ''
+    from lib.tasks_pkg.compaction import _rust_bridge
+    from lib.tasks_pkg.compaction._steps import _Turn
 
-    tail_protected = set()
-    acc = 0
-    tail_count = 0
-    for t in reversed(turns):
-        if acc >= keep_recent_tokens and tail_count >= protect_last_n:
-            break
-        tail_protected.add(t.start)
-        acc += sum(_msg_tokens(ctx.messages[i]) for i in t.indices)
-        tail_count += 1
-
-    evictable = {t.start for t in editor.evictable_turns()}
-    middle = []
-    for k, t in enumerate(turns):
-        if k < protect_first_n:
-            continue
-        if t.start in tail_protected:
-            continue
-        if t.start not in evictable:
-            continue
-        middle.append(t)
-
-    chunks = []
-    for t in middle:
-        for i in t.indices:
-            txt = _content_text(ctx.messages[i])
-            if txt:
-                chunks.append(f"[{ctx.messages[i].get('role','?')}] {txt}")
-    return middle, '\n\n'.join(chunks).strip()
+    res = _rust_bridge.call(
+        'methods_select_middle_turns',
+        {
+            'messages': ctx.messages,
+            'keep_recent_tokens': int(keep_recent_tokens),
+            'protect_first_n': int(protect_first_n),
+            'protect_last_n': int(protect_last_n),
+            'cache_prefix_count': int(ctx.cache_prefix_count),
+            'ignore_cache_prefix': bool(ctx.ignore_cache_prefix),
+        },
+    )
+    middle = [
+        _Turn(int(s), int(e), list(range(int(s), int(e))))
+        for s, e in res['turns']
+    ]
+    return middle, str(res['renderedText'])
 
 
 def _apply_summary(ctx, middle, summary_text: str, banner: str, before_total: int) -> int:

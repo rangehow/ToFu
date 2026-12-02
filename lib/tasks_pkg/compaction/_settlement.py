@@ -1,14 +1,10 @@
-"""Settle invocation-owned compaction costs and reclaim disposable child state."""
+"""Settle invocation-owned compaction costs and reclaim disposable child state (Rust-backed)."""
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._ownership import compaction_owner_key
 
 
-def settle_compaction_usage(task, *, accumulated_usage=None, api_rounds=None,
-                            model=''):
-    """Merge once before terminal delivery; failed preparation retains paid usage.
-
-    A drained ledger moves to the task before any fallible projection. Teardown
-    may retry it without losing costs or retaining a process-global child scope.
-    """
+def settle_compaction_usage(task, *, accumulated_usage=None, api_rounds=None, model=''):
+    """Merge once before terminal delivery; failed preparation retains paid usage."""
     from lib.tasks_pkg.compaction._compaction_usage import (
         pop_compaction_usage, merge_compaction_usage_into_total,
     )
@@ -21,21 +17,16 @@ def settle_compaction_usage(task, *, accumulated_usage=None, api_rounds=None,
             return
         task['_pendingCompactionUsage'] = usage
     merged = merge_compaction_usage_into_total(task.get('usage') or {}, usage)
-    rounds = []
-    existing_rounds = ((task.get('apiRounds') or [])
-                       if api_rounds is None else api_rounds)
+    existing_rounds = (task.get('apiRounds') or []) if api_rounds is None else api_rounds
     offset = sum(row.get('kind') == 'compaction' for row in existing_rounds)
-    for index, call in enumerate(usage.get('calls') or [], offset + 1):
-        if not isinstance(call, dict) or not call.get('usage'):
-            continue
-        rounds.append({
-            'round': f'compaction-{index}',
-            'kind': 'compaction',
-            'model': call.get('model') or model or task.get('model') or '',
-            'provider_id': call.get('provider_id') or task.get('provider_id') or '',
-            'usage': project_usage_for_round_record(call['usage']),
-            'tag': f'COMPACTION-{str(call.get("kind") or "SUMMARY").upper()}',
-        })
+    rounds = _rust_bridge.call('settlement_build_rounds', {
+        'calls': list(usage.get('calls') or []),
+        'existing_compaction_count': int(offset),
+        'default_model': str(model or task.get('model') or ''),
+        'default_provider': str(task.get('provider_id') or ''),
+    })
+    for row in rounds:
+        row['usage'] = project_usage_for_round_record(row['usage'])
     if accumulated_usage is not None:
         accumulated_usage.clear()
         accumulated_usage.update(merged)
@@ -60,20 +51,15 @@ def cleanup_child_compaction(task):
     try:
         settle_compaction_usage(task)
     except BaseException as exc:
-        logger.warning('Child compaction costs retained for settlement task=%s: %s',
-                       task.get('id'), type(exc).__name__)
+        logger.warning('Child compaction costs retained for settlement task=%s: %s', task.get('id'), type(exc).__name__)
     try:
         from lib.token_counter import invalidate
         invalidate(key)
     except BaseException as exc:
-        logger.warning('Child token cache cleanup failed task=%s: %s',
-                       task.get('id'), type(exc).__name__)
+        logger.warning('Child token cache cleanup failed task=%s: %s', task.get('id'), type(exc).__name__)
     try:
-        from lib.tasks_pkg.compaction._constants import (
-            _cooldown_lock, _summary_cooldowns,
-        )
+        from lib.tasks_pkg.compaction._constants import _cooldown_lock, _summary_cooldowns
         with _cooldown_lock:
             _summary_cooldowns.pop(key, None)
     except BaseException as exc:
-        logger.warning('Child cooldown cleanup failed task=%s: %s',
-                       task.get('id'), type(exc).__name__)
+        logger.warning('Child cooldown cleanup failed task=%s: %s', task.get('id'), type(exc).__name__)

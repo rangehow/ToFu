@@ -1,14 +1,7 @@
-"""Summary attempt lifecycle: cancellation and failure deduplication, never a timer.
-
-A slow valid summary must be allowed to finish. Provider transport failures and
-user cancellation remain authoritative; incomplete output is never adopted.
-Legacy ``summaryBudgetSeconds`` values are deliberately ignored. Elapsed time
-is telemetry, not permission to interrupt a summary or discard its source.
-Keyed guards also own bounded, redacted failure metadata; only their current
-in-process projection may reconstruct a typed credential cause at admission.
-"""
+"""Summary attempt lifecycle: cancellation and failure deduplication (Rust-backed)."""
 import time
 
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._summary_failure import (
     SUMMARY_FAILURE_CODES,
     _failure_matches_attempts,
@@ -41,12 +34,7 @@ def summary_failure_reason(task):
 
 
 class _SummaryAttemptState(dict):
-    """Issued task/key state; copying or serializing retains data, never trust.
-
-    Private snapshots contain only validated scalar fields, not an exception or
-    credential/source reference. The original task is borrowed for exact identity
-    fencing, never cloned, and the state has no process-global registry/lifecycle.
-    """
+    """Issued task/key state; copying or serializing retains data, never trust."""
 
     __slots__ = ('_owner_task', '_request_key', '_failure', '_attempts',
                  'projected_failure')
@@ -97,11 +85,7 @@ class _SummaryAttemptState(dict):
 
 
 def cancel_summary_attempt(task):
-    """Withdraw current issued failure authority when owner Stop wins later.
-
-    Actual attempt rows remain accounting evidence; the old usage projection
-    cannot certify a present credential outage after cancellation.
-    """
+    """Withdraw current issued failure authority when owner Stop wins later."""
     if not isinstance(task, dict):
         return
     state = task.get('_summaryAttemptBudget')
@@ -109,6 +93,16 @@ def cancel_summary_attempt(task):
         _failure, attempts = state.validated_metadata()
         state['_summaryBudgetFailure'] = 'summary_cancelled'
         state.record_metadata(None, attempts)
+
+
+def _json_safe_arg(value):
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, list):
+        return [_json_safe_arg(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe_arg(v) for k, v in value.items() if isinstance(k, str)}
+    return "__non_json__"
 
 
 class SummaryBudget:
@@ -135,57 +129,38 @@ class SummaryBudget:
 
     def finish(self, success, *, failure_reason='summary_dispatch_failed',
                failure_evidence=None, attempts=None):
-        """Settle one keyed attempt, including safe metadata without raw errors.
-
-        ``None`` on a suppressed repeat preserves already validated metadata.
-        New invalid evidence is discarded, not sanitized into a trusted cause.
-        Success or owner cancellation withdraws any previous credential failure.
-        """
-        if type(failure_reason) is not str or failure_reason not in _BUDGET_FAILURE_REASONS:
-            failure_reason = 'summary_dispatch_failed'
+        """Settle one keyed attempt, including safe metadata without raw errors."""
         state = self.task if type(self.task) is _SummaryAttemptState else None
         if state is not None and not state.is_current(self.owner_task):
-            return  # A late older guard cannot settle the replacement request.
+            return
         prior_failure, prior_attempts = state.validated_metadata() if state else (None, [])
         self.task['_summaryBudgetSpentSeconds'] = float(
             self.task.get('_summaryBudgetSpentSeconds') or 0) + max(
                 0.0, time.monotonic() - self.started)
         cancelled = bool(self.parent_abort and self.parent_abort())
-        if cancelled:
-            self.task['_summaryBudgetFailure'] = 'summary_cancelled'
-        elif success:
+        res = _rust_bridge.call('summary_budget_settle', {
+            'failure_reason': failure_reason if type(failure_reason) is str else None,
+            'cancelled': cancelled,
+            'success': bool(success),
+            'prior_budget_failure': self.task.get('_summaryBudgetFailure') if isinstance(self.task.get('_summaryBudgetFailure'), str) else None,
+            'prior_failure': prior_failure,
+            'prior_attempts': prior_attempts,
+            'failure_evidence': _json_safe_arg(failure_evidence) if failure_evidence is not None else None,
+            'has_failure_evidence': failure_evidence is not None,
+            'attempts': _json_safe_arg(attempts) if type(attempts) is list else ("__non_list__" if attempts is not None else None),
+            'has_attempts': attempts is not None,
+            'is_keyed': state is not None,
+        })
+        bf = res.get('budgetFailure')
+        if bf is None:
             self.task.pop('_summaryBudgetFailure', None)
         else:
-            # A suppressed repeat is not a new dispatch failure. Retain
-            # the first useful cause for admission and durable receipts.
-            self.task.setdefault('_summaryBudgetFailure', failure_reason)
-        if state is None:
-            return  # Unkeyed utility guards cannot mint current keyed evidence.
-        safe_attempts = (prior_attempts if attempts is None
-                         else validate_summary_attempts(attempts))
-        attempts_valid = (attempts is None or type(attempts) is list
-                          and (not attempts or bool(safe_attempts)))
-        safe_failure = (prior_failure if failure_evidence is None
-                        else validate_summary_failure(failure_evidence))
-        if safe_failure is None and failure_evidence is None:
-            # A known display code does not prove unsent credentials; that
-            # shape still requires its explicit source and ingress witnesses.
-            safe_failure = validate_summary_failure({
-                'code': self.task.get('_summaryBudgetFailure')})
-        if (success or cancelled or not attempts_valid
-                or (safe_failure is not None and (
-                    safe_failure['code'] != self.task.get('_summaryBudgetFailure')
-                    or not _failure_matches_attempts(safe_failure, safe_attempts)))):
-            safe_failure = None
-        state.record_metadata(safe_failure, safe_attempts)
+            self.task['_summaryBudgetFailure'] = bf
+        if res.get('recordMetadata') and state is not None:
+            state.record_metadata(res.get('safeFailure'), list(res.get('safeAttempts') or []))
 
     def project_usage(self, usage_out):
-        """Publish the current key and detached safe metadata; never raw causes.
-
-        Call after finish, or after a same-key guard suppresses dispatch. The
-        final compactor's shallow metadata copy retains this projection witness;
-        receipts use only the allowlisted fields and never expose the key.
-        """
+        """Publish the current key and detached safe metadata; never raw causes."""
         if not isinstance(usage_out, dict):
             return
         for key in ('_summaryRequestKey', '_summaryFailure', '_summaryAttempts'):

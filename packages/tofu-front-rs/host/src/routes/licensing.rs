@@ -19,8 +19,8 @@ use std::str::FromStr;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use tofu_licensing::{
-    CommercialFeature, DeliverableKind, DeviceError, LicenseStatus, OwnerLicenseSnapshot,
-    StoreError,
+    AdminError, AdminMintRequest, CommercialFeature, CommercialTier, DeliverableKind, DeviceError,
+    LicenseStatus, OwnerLicenseSnapshot, StoreError,
 };
 
 use crate::auth::AuthContext;
@@ -39,6 +39,11 @@ enum LicensingRoute {
     ExportGate,
     Ledger,
     Certificate,
+    AdminOverview,
+    AdminInitKey,
+    AdminMint,
+    AdminRevoke,
+    AdminUnrevoke,
 }
 
 fn match_route(path: &str) -> Option<LicensingRoute> {
@@ -50,6 +55,11 @@ fn match_route(path: &str) -> Option<LicensingRoute> {
         "/api/v4/licensing/export-gate" => Some(LicensingRoute::ExportGate),
         "/api/v4/licensing/ledger" => Some(LicensingRoute::Ledger),
         "/api/v4/licensing/certificate" => Some(LicensingRoute::Certificate),
+        "/api/v4/licensing/admin/overview" => Some(LicensingRoute::AdminOverview),
+        "/api/v4/licensing/admin/init-key" => Some(LicensingRoute::AdminInitKey),
+        "/api/v4/licensing/admin/mint" => Some(LicensingRoute::AdminMint),
+        "/api/v4/licensing/admin/revoke" => Some(LicensingRoute::AdminRevoke),
+        "/api/v4/licensing/admin/unrevoke" => Some(LicensingRoute::AdminUnrevoke),
         _ => None,
     }
 }
@@ -59,7 +69,13 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         Some(LicensingRoute::Activate | LicensingRoute::Devices) => {
             matches!(*method, Method::POST | Method::DELETE)
         }
-        Some(LicensingRoute::ExportGate) => *method == Method::POST,
+        Some(
+            LicensingRoute::ExportGate
+            | LicensingRoute::AdminInitKey
+            | LicensingRoute::AdminMint
+            | LicensingRoute::AdminRevoke
+            | LicensingRoute::AdminUnrevoke,
+        ) => *method == Method::POST,
         _ => false,
     }
 }
@@ -136,6 +152,46 @@ pub(crate) async fn handle(
             }
             Some(handle_certificate(
                 routes, method, path, headers, principal, request_id,
+            ))
+        }
+        LicensingRoute::AdminOverview => {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return None;
+            }
+            Some(handle_admin_overview(
+                routes, method, path, headers, principal, request_id,
+            ))
+        }
+        LicensingRoute::AdminInitKey => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_admin_init_key(
+                routes, method, path, headers, body, principal, request_id,
+            ))
+        }
+        LicensingRoute::AdminMint => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_admin_mint(
+                routes, method, path, headers, body, principal, request_id,
+            ))
+        }
+        LicensingRoute::AdminRevoke => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_admin_set_revoked(
+                routes, method, path, headers, body, principal, request_id, true,
+            ))
+        }
+        LicensingRoute::AdminUnrevoke => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_admin_set_revoked(
+                routes, method, path, headers, body, principal, request_id, false,
             ))
         }
     }
@@ -634,6 +690,220 @@ fn handle_certificate(
     }
 }
 
+fn require_admin_gate(
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "admin_scope_required",
+            "Commercial Studio Admin Console requires admin scope.",
+            path,
+            request_id,
+        ));
+    }
+    None
+}
+
+fn map_admin_error(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    error: AdminError,
+) -> Response<BoxBody> {
+    match error {
+        AdminError::IssuerNotInitialized => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "issuer_key_not_initialized",
+            &error.to_string(),
+            path,
+            request_id,
+        ),
+        AdminError::InvalidInput(msg) => v4_bad_request(method, &msg, path, request_id),
+        AdminError::Crypto(msg) => v4_internal_error(method, &msg, path, request_id),
+        AdminError::Store(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_admin_overview(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
+        return denied;
+    }
+    let now = now_seconds().max(0.0) as u64;
+    match routes.license_store().admin_overview(now) {
+        Ok(overview) => {
+            let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
+            v4_conditional_read_response(method, headers, &payload, request_id)
+        }
+        Err(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_admin_init_key(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
+        return denied;
+    }
+    let rotate = if body.is_empty() {
+        false
+    } else {
+        match parse_json_body(body, headers, true, true, Some(&["rotate"])) {
+            Ok(map) => map.get("rotate").and_then(Value::as_bool).unwrap_or(false),
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        }
+    };
+    let now = now_seconds().max(0.0) as u64;
+    match routes.license_store().init_issuer_key(rotate, now) {
+        Ok(summary) => {
+            let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_admin_error(method, path, request_id, err),
+    }
+}
+
+fn handle_admin_mint(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
+        return denied;
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&[
+            "tier",
+            "owner_prefix",
+            "display_name",
+            "billing_email",
+            "seats",
+            "max_devices",
+            "days",
+            "grace_days",
+            "order_ref",
+            "note",
+            "count",
+        ]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let tier_str = match require_str(&parsed, "tier", Some(32)) {
+        Ok(v) => v,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let Ok(tier) = CommercialTier::from_str(&tier_str) else {
+        return v4_bad_request(
+            method,
+            &format!("Unknown tier: {tier_str}"),
+            path,
+            request_id,
+        );
+    };
+    let opt_str = |k: &str| {
+        parsed
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let opt_u32 = |k: &str| {
+        parsed
+            .get(k)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let opt_u64 = |k: &str| parsed.get(k).and_then(Value::as_u64);
+
+    let req = AdminMintRequest {
+        tier,
+        owner_prefix: opt_str("owner_prefix").unwrap_or_else(|| "customer".to_owned()),
+        display_name: opt_str("display_name"),
+        billing_email: opt_str("billing_email"),
+        seats: opt_u32("seats"),
+        max_devices: opt_u32("max_devices"),
+        days: opt_u64("days"),
+        grace_days: opt_u64("grace_days"),
+        order_ref: opt_str("order_ref"),
+        note: opt_str("note"),
+        count: opt_u64("count").map(|n| n as usize),
+    };
+    let now = now_seconds().max(0.0) as u64;
+    match routes.license_store().admin_mint(req, now) {
+        Ok(res) => {
+            let payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_admin_error(method, path, request_id, err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_admin_set_revoked(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+    revoked: bool,
+) -> Response<BoxBody> {
+    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
+        return denied;
+    }
+    let parsed = match parse_json_body(body, headers, true, true, Some(&["license_id"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let license_id = match require_str(&parsed, "license_id", Some(160)) {
+        Ok(v) => v,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let now = now_seconds().max(0.0) as u64;
+    match routes
+        .license_store()
+        .admin_set_revoked(&license_id, revoked, now)
+    {
+        Ok(overview) => {
+            let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_admin_error(method, path, request_id, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1052,6 +1322,120 @@ mod tests {
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert_eq!(read_json(del).await["data"]["tier"], "community");
+
+        // 9. Admin console routes enforce admin scope (403 for non-admin) and run full zero-code mint -> activate -> revoke flow
+        let mut non_admin = owner_ctx(9);
+        non_admin.via_open_mode = false;
+        non_admin.scopes.clear();
+        non_admin.scopes.insert("chat".to_owned());
+        let forbidden = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/admin/overview",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&non_admin),
+                "req-9a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let init_resp = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/init-key",
+                None,
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                Some(&p1),
+                "req-9b",
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let mint_resp = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/mint",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "tier": "lab",
+                        "owner_prefix": "tsinghua_nlp",
+                        "display_name": "NLP Lab",
+                        "seats": 25,
+                        "days": 365,
+                        "count": 1
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-9c",
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint_resp.status(), StatusCode::OK);
+        let mint_json = read_json(mint_resp).await;
+        let minted_id = mint_json["data"]["minted"][0]["license_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let minted_tok = mint_json["data"]["minted"][0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Owner activates the UI-minted token immediately
+        let act_lab = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/activate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&json!({ "token": minted_tok })).unwrap()),
+                Some(&p1),
+                "req-9d",
+            )
+            .await
+            .unwrap();
+        assert_eq!(act_lab.status(), StatusCode::OK);
+        assert_eq!(read_json(act_lab).await["data"]["tier"], "lab");
+
+        // Admin revokes it in 1 click -> owner immediately falls back to community
+        let rev_resp = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/revoke",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&json!({ "license_id": minted_id })).unwrap()),
+                Some(&p1),
+                "req-9e",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(rev_resp).await["data"]["stats"]["revoked_count"],
+            1
+        );
+
+        let after_rev = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/status",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&p1),
+                "req-9f",
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(after_rev).await["data"]["status"], "revoked");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

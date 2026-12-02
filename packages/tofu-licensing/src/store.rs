@@ -123,6 +123,7 @@ pub struct LicenseStore {
     ledger_cache: RwLock<HashMap<String, CachedLedger>>,
     device_lock: Mutex<()>,
     ledger_lock: Mutex<()>,
+    admin_lock: Mutex<()>,
 }
 
 impl LicenseStore {
@@ -141,11 +142,22 @@ impl LicenseStore {
             ledger_cache: RwLock::new(HashMap::new()),
             device_lock: Mutex::new(()),
             ledger_lock: Mutex::new(()),
+            admin_lock: Mutex::new(()),
         }
     }
 
     pub(crate) fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    pub(crate) fn admin_mutation_lock(&self) -> MutexGuard<'_, ()> {
+        self.admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn trusted_public_keys_snapshot(&self) -> Vec<String> {
+        self.load_config().public_keys
     }
 
     pub(crate) fn device_mutation_lock(&self) -> MutexGuard<'_, ()> {

@@ -23,8 +23,8 @@ use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_problem_with_code, v4_problem_with_headers, v4_storage_problem,
-    v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_problem_with_headers,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -57,6 +57,7 @@ enum ChannelRoute {
     Threads(&'static str),
     UpdateThread(&'static str, String),
     Outbox,
+    OutboxApprove(String),
     OutboxDiscard(String),
     OutboxAttachment(String, usize),
     Audit,
@@ -75,6 +76,13 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
         return Some(ChannelRoute::Outbox);
     }
     if let Some(rest) = path.strip_prefix("/api/v4/channels/outbox/") {
+        if let Some(raw_item_id) = rest.strip_suffix("/approve") {
+            if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
+                return Some(ChannelRoute::OutboxApprove(percent_decode_segment(
+                    raw_item_id,
+                )?));
+            }
+        }
         if let Some(raw_item_id) = rest.strip_suffix("/discard") {
             if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
                 return Some(ChannelRoute::OutboxDiscard(percent_decode_segment(
@@ -132,8 +140,11 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
+        Some(ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_)) => *method == Method::PUT,
         Some(ChannelRoute::UpdateThread(_, _)) => *method == Method::PUT,
-        Some(ChannelRoute::OutboxDiscard(_)) => *method == Method::POST,
+        Some(ChannelRoute::OutboxApprove(_) | ChannelRoute::OutboxDiscard(_)) => {
+            *method == Method::POST
+        }
         _ => false,
     }
 }
@@ -150,21 +161,33 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
-        ChannelRoute::GitHubAccount => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+        ChannelRoute::GitHubAccount => match *method {
+            Method::GET | Method::HEAD => Some(
+                handle_github_account(routes, method, path, headers, principal, request_id).await,
+            ),
+            Method::PUT => {
+                handle_github_account_update(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await
             }
-            Some(handle_github_account(routes, method, path, headers, principal, request_id).await)
-        }
-        ChannelRoute::BotAccount(channel) => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+            _ => None,
+        },
+        ChannelRoute::BotAccount(channel) => match *method {
+            Method::GET | Method::HEAD => {
+                handle_bot_account(
+                    routes, channel, method, path, headers, principal, request_id,
+                )
+                .await
             }
-            handle_bot_account(
-                routes, channel, method, path, headers, principal, request_id,
-            )
-            .await
-        }
+            Method::PUT => {
+                handle_bot_account_update(
+                    routes, channel, method, path, headers, body, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
         ChannelRoute::Threads(channel) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -200,6 +223,12 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_outbox(routes, method, path, query, headers, principal, request_id).await)
+        }
+        ChannelRoute::OutboxApprove(item_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await
         }
         ChannelRoute::OutboxDiscard(item_id) => {
             if *method != Method::POST {
@@ -1801,6 +1830,959 @@ async fn handle_audit(
         &json!({"items": views, "nextBefore": next_before}),
         request_id,
     )
+}
+
+// ── Wave 6 Channel Account Writes & Outbox Approve ────────────────────
+
+fn channel_label(channel: &str) -> &'static str {
+    match channel {
+        "wecom" => "企业微信",
+        "qq" => "QQ",
+        "wechat" => "微信",
+        _ => "",
+    }
+}
+
+fn bot_vault_entry_name(owner_id: i64, channel: &str) -> String {
+    let kind = if channel == "wechat" {
+        "token"
+    } else {
+        "secret"
+    };
+    format!("channel.u{owner_id}.{channel}.{kind}")
+}
+
+fn github_vault_entry_name(owner_id: i64) -> String {
+    format!("channel.u{owner_id}.github.token")
+}
+
+fn new_pairing_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = crate::routes::fernet::random_bytes(8).unwrap_or_else(|_| vec![0u8; 8]);
+    let chars: String = bytes
+        .iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect();
+    format!("{}-{}", &chars[..4], &chars[4..8])
+}
+
+fn validate_channel_text_field(
+    map: &Map<String, Value>,
+    name: &str,
+    limit: usize,
+) -> Result<String, String> {
+    let Some(Value::String(raw)) = map.get(name) else {
+        return Err(format!("{name} must be a non-empty value without spaces"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.chars().count() > limit || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(format!("{name} must be a non-empty value without spaces"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_github_api_base_url(val: &Value) -> Result<String, String> {
+    if val.is_null() {
+        return Ok(DEFAULT_GITHUB_API_BASE.to_owned());
+    }
+    let raw_text = match val {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let text = raw_text.trim().trim_end_matches('/').to_owned();
+    let Ok(parsed) = url::Url::parse(&text) else {
+        return Err(
+            "apiBaseUrl must be an https URL, for example https://github.example.com/api/v3"
+                .to_owned(),
+        );
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "apiBaseUrl must be an https URL, for example https://github.example.com/api/v3"
+                .to_owned(),
+        );
+    }
+    Ok(text)
+}
+
+async fn render_bot_account_view(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    channel: &str,
+    account: &Map<String, Value>,
+) -> Value {
+    let empty_map = Map::new();
+    let status = account
+        .get("status")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let credential = account
+        .get("credential")
+        .and_then(Value::as_object)
+        .map(|c| {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let hint = read_vault_hint(routes, &name);
+            let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
+            json!({"name": name, "hint": hint, "managed": managed})
+        });
+    let identity = account
+        .get("identity")
+        .and_then(Value::as_object)
+        .map(|ident| {
+            json!({
+                "uid": ident.get("uid").and_then(Value::as_str).unwrap_or(""),
+                "name": ident.get("name").and_then(Value::as_str).unwrap_or(""),
+            })
+        });
+    let login_view = match account.get("login").and_then(Value::as_object) {
+        None => Value::Null,
+        Some(login) if login.is_empty() => Value::Null,
+        Some(login) => {
+            let state = login
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("failed");
+            json!({
+                "state": state,
+                "qrDataUri": Value::Null,
+                "detail": login.get("detail").and_then(Value::as_str).unwrap_or(""),
+            })
+        }
+    };
+    let router_id = global_router_conversation_id(routes, owner_id).await;
+    let pairing_code = account
+        .get("pairing")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("code"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_owned()))
+        .unwrap_or(Value::Null);
+    json!({
+        "channel": channel,
+        "enabled": account.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "appId": account.get("appId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| Value::String(s.to_owned())).unwrap_or(Value::Null),
+        "identity": identity.unwrap_or(Value::Null),
+        "commandChat": account.get("commandChat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| Value::String(s.to_owned())).unwrap_or(Value::Null),
+        "status": {
+            "state": status.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("disabled"),
+            "detail": status.get("detail").and_then(Value::as_str).unwrap_or(""),
+            "updatedAtMs": status.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0),
+            "connectedAtMs": status.get("connectedAtMs").cloned().unwrap_or(Value::Null),
+        },
+        "credential": credential.unwrap_or(Value::Null),
+        "pairingCode": pairing_code,
+        "login": login_view,
+        "routerConversationId": router_id,
+    })
+}
+
+async fn render_github_account_view(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    account: &Map<String, Value>,
+) -> Value {
+    let empty_map = Map::new();
+    let status = account
+        .get("status")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let poll = account
+        .get("poll")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let credential = account
+        .get("credential")
+        .and_then(Value::as_object)
+        .map(|c| {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let hint = read_vault_hint(routes, &name);
+            let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
+            json!({"name": name, "hint": hint, "managed": managed})
+        });
+    let api_base = account
+        .get("apiBaseUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GITHUB_API_BASE)
+        .to_owned();
+    let web_base = github_web_base_url(&api_base);
+    let router_id = global_router_conversation_id(routes, owner_id).await;
+    let identity = match account.get("identity") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => Value::Null,
+    };
+    json!({
+        "channel": "github",
+        "enabled": account.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "identity": identity,
+        "status": {
+            "state": status.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("disabled"),
+            "detail": status.get("detail").and_then(Value::as_str).unwrap_or(""),
+            "updatedAtMs": status.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0),
+            "connectedAtMs": status.get("connectedAtMs").cloned().unwrap_or(Value::Null),
+        },
+        "credential": credential.unwrap_or(Value::Null),
+        "apiBaseUrl": api_base,
+        "webBaseUrl": web_base,
+        "poll": {
+            "intervalS": poll.get("intervalS").cloned().unwrap_or(Value::Null),
+            "lastPollAtMs": poll.get("lastAtMs").cloned().unwrap_or(Value::Null),
+            "nextPollAtMs": poll.get("nextAtMs").cloned().unwrap_or(Value::Null),
+        },
+        "routerConversationId": router_id,
+    })
+}
+
+async fn handle_approve_outbox(
+    routes: &NativeRoutes,
+    item_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
+    let item = match store_get(routes, &outbox_key).await {
+        Ok((Some(val), _)) => val,
+        Ok((None, _)) => {
+            return Some(channel_error(
+                method,
+                "not_found",
+                "Outbox item not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let state = item.get("state").and_then(Value::as_str).unwrap_or("");
+    match state {
+        // A live draft approval enqueues and kicks Python's resident outbox executor.
+        "draft" => None,
+        "queued" | "sending" | "unknown" | "sent" => {
+            // If the owning channel account is enabled, let Python kick() if needed for non-sent states.
+            if state != "sent" {
+                if let Some(thread_str) = item.get("thread").and_then(Value::as_str) {
+                    if let Ok(parsed) = parse_thread_key(thread_str) {
+                        let acct_key = format!("u{owner_id}/account/{}", parsed.channel);
+                        if let Ok((Some(acct), _)) = store_get(routes, &acct_key).await {
+                            if acct
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            let titles =
+                match hydrate_thread_titles(routes, owner_id, std::slice::from_ref(&item)).await {
+                    Ok(t) => t,
+                    Err(error) => {
+                        return Some(v4_storage_problem(method, &error, path, request_id, false));
+                    }
+                };
+            let thread_str = item.get("thread").and_then(Value::as_str).unwrap_or("");
+            let title = titles.get(thread_str).map(String::as_str).unwrap_or("");
+            match outbox_item_view(&item, title) {
+                Ok(view) => Some(v4_json_response(method, StatusCode::OK, &view, request_id)),
+                Err(msg) => Some(channel_error(
+                    method,
+                    "invalid_outbox_item",
+                    msg,
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        other => Some(channel_error(
+            method,
+            "invalid_state",
+            &format!("Only drafts can be approved (state {other})"),
+            path,
+            request_id,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_bot_account_update(
+    routes: &NativeRoutes,
+    channel: &'static str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    const BOT_FIELDS: &[&str] = &[
+        "enabled",
+        "appId",
+        "secret",
+        "credentialName",
+        "pair",
+        "login",
+    ];
+    let parsed = match parse_json_body(body, headers, false, true, Some(BOT_FIELDS)) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    for flag in ["enabled", "pair", "login"] {
+        if let Some(v) = parsed.get(flag) {
+            if !v.is_boolean() {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    &format!("{flag} must be a boolean"),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+    let label = channel_label(channel);
+    if channel == "wechat"
+        && (parsed.contains_key("appId")
+            || parsed.contains_key("secret")
+            || parsed.contains_key("pair"))
+    {
+        return Some(channel_error(
+            method,
+            "invalid_update",
+            "微信 binds its bot and owner by the ClawBot QR login; use login",
+            path,
+            request_id,
+        ));
+    }
+    if channel != "wechat" && parsed.contains_key("login") {
+        return Some(channel_error(
+            method,
+            "invalid_update",
+            &format!("{label} binds its owner by pairing; use pair"),
+            path,
+            request_id,
+        ));
+    }
+    if channel == "wechat"
+        && parsed
+            .get("credentialName")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        return Some(channel_error(
+            method,
+            "invalid_update",
+            "微信 bot tokens come only from the ClawBot QR login",
+            path,
+            request_id,
+        ));
+    }
+
+    let enabled_opt = parsed.get("enabled").and_then(Value::as_bool);
+    let pair_opt = parsed.get("pair").and_then(Value::as_bool);
+    let login_opt = parsed.get("login").and_then(Value::as_bool);
+
+    let key = format!("u{owner_id}/account/{channel}");
+    let (account_opt, _) = match store_get(routes, &key).await {
+        Ok(pair) => pair,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let account = account_opt.unwrap_or_default();
+    let was_enabled = account
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut app_id: Option<String> = account
+        .get("appId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if parsed.contains_key("appId") {
+        if was_enabled && enabled_opt != Some(false) {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                &format!("Disable the {label} account before changing its app ID"),
+                path,
+                request_id,
+            ));
+        }
+        match validate_channel_text_field(&parsed, "appId", 128) {
+            Ok(v) => app_id = Some(v),
+            Err(msg) => {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    &msg,
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+
+    // Credential validation & resolution.
+    // `cred_update`: None = UNSET, Some(None) = clear, Some(Some((name, managed))) = set.
+    let mut cred_update: Option<Option<(String, bool)>> = None;
+    let mut pasted_secret: Option<String> = None;
+    let mut resolved_secret: Option<String> = None;
+    let own_vault_name = bot_vault_entry_name(owner_id, channel);
+
+    if parsed.contains_key("secret") {
+        match validate_channel_text_field(&parsed, "secret", 255) {
+            Ok(s) => {
+                pasted_secret = Some(s.clone());
+                resolved_secret = Some(s);
+                cred_update = Some(Some((own_vault_name.clone(), true)));
+            }
+            Err(msg) => {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    &msg,
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    } else if let Some(cn_val) = parsed.get("credentialName") {
+        if cn_val.is_null() {
+            cred_update = Some(None);
+        } else {
+            let raw_name = cn_val.as_str().unwrap_or("");
+            let entry = match crate::routes::fernet::vault_normalize_name(raw_name) {
+                Ok(n) => n,
+                Err(msg) => {
+                    return Some(channel_error(
+                        method,
+                        "invalid_update",
+                        &msg,
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if (entry.starts_with("skill.") || entry.starts_with("channel."))
+                && entry != own_vault_name
+            {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    "That credential vault entry is reserved",
+                    path,
+                    request_id,
+                ));
+            }
+            let cfg = routes.config_dir();
+            let entry_clone = entry.clone();
+            let secret_opt = tokio::task::spawn_blocking(move || {
+                crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            let Some(sec) = secret_opt.filter(|s| !s.is_empty()) else {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    &format!("No credential vault entry named {entry}"),
+                    path,
+                    request_id,
+                ));
+            };
+            resolved_secret = Some(sec);
+            let managed = entry == own_vault_name;
+            cred_update = Some(Some((entry, managed)));
+        }
+    }
+
+    let current_cred = account.get("credential").and_then(Value::as_object);
+    let has_credential = match &cred_update {
+        None => current_cred
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        Some(opt) => opt.is_some(),
+    };
+    if enabled_opt == Some(true) && login_opt != Some(true) {
+        if channel != "wechat" && app_id.is_none() {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                &format!("Enter the {label} app ID before enabling the account"),
+                path,
+                request_id,
+            ));
+        }
+        if !has_credential {
+            return Some(channel_error(
+                method,
+                "credential_missing",
+                &format!("Add the {label} secret before enabling the account"),
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    // Dynamic fallthroughs for live probes, QR login, or active/enabling supervisor sessions.
+    if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
+        return None;
+    }
+    if login_opt == Some(true) {
+        return None;
+    }
+    if was_enabled || enabled_opt == Some(true) {
+        return None;
+    }
+
+    // Safe disabled -> disabled update (supervisor notify_account_changed is a guaranteed no-op).
+    let config_dir = routes.config_dir();
+    if let Some(sec) = pasted_secret {
+        let cfg = config_dir.clone();
+        let name = own_vault_name.clone();
+        let note = format!("{label} bot channel secret (Tofu owner {owner_id})");
+        let save_res = tokio::task::spawn_blocking(move || {
+            crate::routes::fernet::vault_set_entry(&cfg, &name, &sec, Some(&note))
+        })
+        .await;
+        if !matches!(save_res, Ok(Ok(_))) {
+            return None;
+        }
+    }
+
+    let moment = now_millis();
+    let mut saved_account = Map::new();
+    for _ in 0..4 {
+        let (cur_opt, version) = match store_get(routes, &key).await {
+            Ok(pair) => pair,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let mut next = cur_opt.unwrap_or_default();
+        if next
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if parsed.contains_key("appId") {
+            if let Some(ref aid) = app_id {
+                next.insert("appId".to_owned(), Value::String(aid.clone()));
+            }
+        }
+        if let Some(ref cu) = cred_update {
+            match cu {
+                None => {
+                    next.insert("credential".to_owned(), Value::Null);
+                }
+                Some((name, managed)) => {
+                    next.insert(
+                        "credential".to_owned(),
+                        json!({"name": name, "managed": managed}),
+                    );
+                }
+            }
+        }
+        if pair_opt == Some(false) {
+            next.insert("pairing".to_owned(), Value::Null);
+        } else if channel != "wechat"
+            && (pair_opt == Some(true)
+                || (next.get("identity").is_none_or(Value::is_null)
+                    && next.get("pairing").is_none_or(Value::is_null)
+                    && resolved_secret.is_some()))
+        {
+            next.insert(
+                "pairing".to_owned(),
+                json!({"code": new_pairing_code(), "createdAtMs": moment}),
+            );
+        }
+        if login_opt == Some(false) {
+            next.insert("login".to_owned(), Value::Null);
+        }
+        let has_cred_after = next
+            .get("credential")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if enabled_opt == Some(false) || (login_opt == Some(false) && !has_cred_after) {
+            next.insert("enabled".to_owned(), Value::Bool(false));
+            next.insert(
+                "status".to_owned(),
+                json!({
+                    "state": "disabled",
+                    "detail": "",
+                    "updatedAtMs": moment,
+                    "connectedAtMs": Value::Null,
+                }),
+            );
+        }
+        match store_put(routes, &key, next.clone(), version).await {
+            Ok(_) => {
+                saved_account = next;
+                break;
+            }
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+
+    if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
+        let prev_managed = prev
+            .get("managed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prev_name = prev.get("name").and_then(Value::as_str).unwrap_or("");
+        let changed_or_cleared = match cu {
+            None => true,
+            Some((new_name, _)) => new_name != prev_name,
+        };
+        if prev_managed && !prev_name.is_empty() && changed_or_cleared {
+            let cfg = config_dir;
+            let del_name = prev_name.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
+            })
+            .await;
+        }
+    }
+
+    let view = render_bot_account_view(routes, owner_id, channel, &saved_account).await;
+    Some(v4_json_response(method, StatusCode::OK, &view, request_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_github_account_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    const GH_FIELDS: &[&str] = &["enabled", "token", "credentialName", "apiBaseUrl"];
+    let parsed = match parse_json_body(body, headers, false, true, Some(GH_FIELDS)) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let enabled_opt = match parsed.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                "enabled must be a boolean",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let key = format!("u{owner_id}/account/github");
+    let (account_opt, _) = match store_get(routes, &key).await {
+        Ok(pair) => pair,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let account = account_opt.unwrap_or_default();
+    let was_enabled = account
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut api_base = account
+        .get("apiBaseUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GITHUB_API_BASE)
+        .to_owned();
+    if let Some(raw_base) = parsed.get("apiBaseUrl") {
+        if was_enabled && enabled_opt != Some(false) {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                "Disable the GitHub account before changing its API base URL",
+                path,
+                request_id,
+            ));
+        }
+        match normalize_github_api_base_url(raw_base) {
+            Ok(url) => api_base = url,
+            Err(msg) => {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    &msg,
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+
+    let own_vault_name = github_vault_entry_name(owner_id);
+    let mut cred_update: Option<Option<(String, bool)>> = None;
+    let mut token: Option<String> = None;
+
+    if let Some(tok_val) = parsed.get("token") {
+        let Some(raw) = tok_val.as_str() else {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                "token must be a GitHub personal access token",
+                path,
+                request_id,
+            ));
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || raw.chars().count() > 255
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return Some(channel_error(
+                method,
+                "invalid_update",
+                "token must be a GitHub personal access token",
+                path,
+                request_id,
+            ));
+        }
+        token = Some(trimmed.to_owned());
+        cred_update = Some(Some((own_vault_name.clone(), true)));
+    } else if let Some(cn_val) = parsed.get("credentialName") {
+        if cn_val.is_null() {
+            cred_update = Some(None);
+        } else {
+            let raw_name = cn_val.as_str().unwrap_or("");
+            let entry = match crate::routes::fernet::vault_normalize_name(raw_name) {
+                Ok(n) => n,
+                Err(msg) => {
+                    return Some(channel_error(
+                        method,
+                        "invalid_update",
+                        &msg,
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if (entry.starts_with("skill.") || entry.starts_with("channel."))
+                && entry != own_vault_name
+            {
+                return Some(channel_error(
+                    method,
+                    "invalid_update",
+                    "That credential vault entry is reserved",
+                    path,
+                    request_id,
+                ));
+            }
+            let cfg = routes.config_dir();
+            let entry_clone = entry.clone();
+            let tok_opt = tokio::task::spawn_blocking(move || {
+                crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            let Some(t) = tok_opt.filter(|s| !s.is_empty()) else {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    &format!("No credential vault entry named {entry}"),
+                    path,
+                    request_id,
+                ));
+            };
+            token = Some(t);
+            let managed = entry == own_vault_name;
+            cred_update = Some(Some((entry, managed)));
+        }
+    }
+
+    if enabled_opt == Some(true) && matches!(cred_update, Some(None)) {
+        return Some(channel_error(
+            method,
+            "invalid_update",
+            "The account cannot be enabled without a credential",
+            path,
+            request_id,
+        ));
+    }
+
+    let current_cred = account.get("credential").and_then(Value::as_object);
+    if token.is_none()
+        && (enabled_opt == Some(true) || parsed.contains_key("apiBaseUrl"))
+        && cred_update.is_none()
+    {
+        if let Some(cur_name) = current_cred
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let cfg = routes.config_dir();
+            let cur_owned = cur_name.to_owned();
+            token = tokio::task::spawn_blocking(move || {
+                crate::routes::fernet::vault_get_entry(&cfg, &cur_owned)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|s| !s.is_empty());
+        }
+        if enabled_opt == Some(true) && token.is_none() {
+            return Some(channel_error(
+                method,
+                "credential_missing",
+                "Add a GitHub token before enabling the account",
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    // Any token probe or active/enabling supervisor transition falls through cleanly to Python.
+    if token.is_some() || was_enabled || enabled_opt == Some(true) {
+        return None;
+    }
+
+    // Safe disabled -> disabled update with no GitHub network probe.
+    let moment = now_millis();
+    let mut saved_account = Map::new();
+    for _ in 0..4 {
+        let (cur_opt, version) = match store_get(routes, &key).await {
+            Ok(pair) => pair,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let mut next = cur_opt.unwrap_or_default();
+        if next
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if parsed.contains_key("apiBaseUrl") {
+            let stored = if api_base == DEFAULT_GITHUB_API_BASE {
+                Value::Null
+            } else {
+                Value::String(api_base.clone())
+            };
+            next.insert("apiBaseUrl".to_owned(), stored);
+        }
+        if let Some(ref cu) = cred_update {
+            match cu {
+                None => {
+                    next.insert("credential".to_owned(), Value::Null);
+                }
+                Some((name, managed)) => {
+                    next.insert(
+                        "credential".to_owned(),
+                        json!({"name": name, "managed": managed}),
+                    );
+                }
+            }
+        }
+        if enabled_opt == Some(false) {
+            next.insert("enabled".to_owned(), Value::Bool(false));
+            next.insert(
+                "status".to_owned(),
+                json!({
+                    "state": "disabled",
+                    "detail": "",
+                    "updatedAtMs": moment,
+                    "connectedAtMs": Value::Null,
+                }),
+            );
+        }
+        match store_put(routes, &key, next.clone(), version).await {
+            Ok(_) => {
+                saved_account = next;
+                break;
+            }
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+
+    if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
+        let prev_managed = prev
+            .get("managed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prev_name = prev.get("name").and_then(Value::as_str).unwrap_or("");
+        let changed_or_cleared = match cu {
+            None => true,
+            Some((new_name, _)) => new_name != prev_name,
+        };
+        if prev_managed && !prev_name.is_empty() && changed_or_cleared {
+            let cfg = routes.config_dir();
+            let del_name = prev_name.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
+            })
+            .await;
+        }
+    }
+
+    let view = render_github_account_view(routes, owner_id, &saved_account).await;
+    Some(v4_json_response(method, StatusCode::OK, &view, request_id))
 }
 
 #[cfg(test)]

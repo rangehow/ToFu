@@ -29,16 +29,17 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, local_iso_now, local_now, normalize_project_path, now_millis, parse_json_body,
-    parse_query_pairs, random_hex, require_owner_id, resolve_realpath_lexical, sha256_hex,
-    sort_json_value, unix_secs_from_civil, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    is_strict_int, local_iso_now, local_now, normalize_project_path, now_millis, now_seconds,
+    parse_json_body, parse_query_pairs, random_hex, require_owner_id, resolve_realpath_lexical,
+    sha256_hex, sort_json_value, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
@@ -124,9 +125,11 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                     | RouterRoute::InstructionCancel
                     | RouterRoute::InstructionPause
                     | RouterRoute::InstructionResume
+                    | RouterRoute::Watchdog
                     | RouterRoute::WatchdogReview
                     | RouterRoute::PortfolioReview
                     | RouterRoute::QuestionConfirmDefault
+                    | RouterRoute::OwnerDelegation
             )
         )
 }
@@ -139,6 +142,7 @@ pub(crate) async fn handle(
     query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
+    peer_ip: Option<IpAddr>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -211,12 +215,16 @@ pub(crate) async fn handle(
                 .await,
             )
         }
-        RouterRoute::Watchdog => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+        RouterRoute::Watchdog => match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_watchdog(routes, method, path, headers, principal, request_id).await)
             }
-            Some(handle_watchdog(routes, method, path, headers, principal, request_id).await)
-        }
+            Method::POST => {
+                handle_watchdog_ensure(routes, method, path, headers, body, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
         RouterRoute::WatchdogReview => {
             if method != Method::POST {
                 return None;
@@ -257,12 +265,18 @@ pub(crate) async fn handle(
                     .await,
             )
         }
-        RouterRoute::OwnerDelegation => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+        RouterRoute::OwnerDelegation => match *method {
+            Method::GET | Method::HEAD => {
+                handle_owner_delegation(routes, method, path, headers, principal, request_id).await
             }
-            handle_owner_delegation(routes, method, path, headers, principal, request_id).await
-        }
+            Method::POST => {
+                handle_owner_delegation_post(
+                    routes, method, path, query, headers, body, peer_ip, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
         RouterRoute::OwnerDelegationHistory => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -1821,6 +1835,425 @@ async fn handle_owner_delegation(
     });
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_watchdog_ensure(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if let Err(msg) = require_idempotency_key_256(headers) {
+        return Some(v4_bad_request(method, msg, path, request_id));
+    }
+    if let Err(msg) = parse_json_body(body, headers, false, true, Some(&[])) {
+        return Some(v4_bad_request(method, &msg, path, request_id));
+    }
+    let location = watchdog_location(routes, owner_id);
+    let binding = match read_coordination_binding(routes, owner_id, &location).await {
+        Ok(b) => b,
+        Err(BindingError::BadRequest(msg)) => {
+            return Some(v4_bad_request(method, &msg, path, request_id));
+        }
+        Err(BindingError::Storage(err)) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+    };
+    if binding.availability != "available" {
+        // Creating the Watchdog workspace/conversation requires Python git-home provisioning.
+        return None;
+    }
+    let state = match read_watchdog_state_value(routes, owner_id, &binding).await {
+        Ok(s) => s,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    if state
+        .get("review")
+        .and_then(|r| r.get("taskId"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Some(v4_json_response(method, StatusCode::OK, &state, request_id));
+    }
+    // Install periodic review task natively with `reconcile_enabled = false`.
+    let now_iso = local_iso_now();
+    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let mut ensure_payload = Map::new();
+    ensure_payload.insert(
+        "system_key".to_owned(),
+        Value::String(WATCHDOG_SYSTEM_KEY.to_owned()),
+    );
+    ensure_payload.insert(
+        "task_id".to_owned(),
+        Value::String(format!("system-{owner_id}-{WATCHDOG_SYSTEM_KEY}")),
+    );
+    ensure_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    ensure_payload.insert(
+        "name".to_owned(),
+        Value::String("Watchdog review".to_owned()),
+    );
+    ensure_payload.insert(
+        "schedule".to_owned(),
+        Value::String(WATCHDOG_DEFAULT_SCHEDULE.to_owned()),
+    );
+    ensure_payload.insert(
+        "task_type".to_owned(),
+        Value::String(WATCHDOG_TASK_TYPE.to_owned()),
+    );
+    ensure_payload.insert(
+        "command".to_owned(),
+        Value::String(
+            "Periodic Router Watchdog review (docs/ROUTER.md R7). Informational: the handler builds the health snapshot and wakes the Watchdog when something needs judgment.".to_owned(),
+        ),
+    );
+    ensure_payload.insert(
+        "description".to_owned(),
+        Value::String(
+            "Wakes the Router Watchdog when a lead is stalled or a fault is open.".to_owned(),
+        ),
+    );
+    ensure_payload.insert("enabled".to_owned(), Value::Bool(true));
+    ensure_payload.insert("reconcile_enabled".to_owned(), Value::Bool(false));
+    ensure_payload.insert("notify_on_failure".to_owned(), Value::Bool(true));
+    ensure_payload.insert("notify_on_success".to_owned(), Value::Bool(false));
+    ensure_payload.insert("max_runtime".to_owned(), Value::from(REVIEW_MAX_RUNTIME_S));
+    ensure_payload.insert("created_at".to_owned(), Value::String(now_iso.clone()));
+    ensure_payload.insert("updated_at".to_owned(), Value::String(now_iso));
+    ensure_payload.insert("tools_config".to_owned(), json!({}));
+    ensure_payload.insert("condition_kind".to_owned(), Value::String("llm".to_owned()));
+    if let Err(err) = routes
+        .command(
+            "scheduler.task.ensure",
+            ensure_payload,
+            Some(format!("scheduler.ensure:{WATCHDOG_SYSTEM_KEY}:{suffix}")),
+        )
+        .await
+    {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
+    }
+    match read_watchdog_state_value(routes, owner_id, &binding).await {
+        Ok(next_state) => {
+            let final_sched = next_state
+                .get("review")
+                .and_then(|r| r.get("schedule"))
+                .and_then(Value::as_str)
+                .unwrap_or(WATCHDOG_DEFAULT_SCHEDULE)
+                .to_owned();
+            let final_enabled = next_state
+                .get("review")
+                .and_then(|r| r.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            write_watchdog_heartbeat(routes, owner_id, &final_sched, final_enabled);
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &next_state,
+                request_id,
+            ))
+        }
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+fn revoked_delegation_default(owner_id: i64) -> Map<String, Value> {
+    let mut m = standing_delegation_grant(owner_id);
+    m.insert("state".to_owned(), Value::String("revoked".to_owned()));
+    m.insert("revision".to_owned(), Value::from(0));
+    m
+}
+
+fn delegation_coverage_is_full(rec: &Map<String, Value>) -> bool {
+    match rec.get("coverage") {
+        None => rec
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                let has_restart = arr.iter().any(|v| v.as_str() == Some("restart"));
+                let has_conv = arr
+                    .iter()
+                    .any(|v| v.as_str() == Some("conversation_control"));
+                has_restart && has_conv
+            }),
+        Some(Value::String(s)) => s == "full",
+        Some(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_owner_delegation_post(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(Some(ctx)) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Missing required scope: admin",
+            path,
+            request_id,
+        ));
+    }
+    if let Err(msg) = require_idempotency_key_256(headers) {
+        return Some(v4_bad_request(method, msg, path, request_id));
+    }
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["granted"])) {
+        Ok(m) => m,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let Some(granted) = parsed.get("granted").and_then(Value::as_bool) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid router ownerDelegationRequest (granted): boolean required",
+            path,
+            request_id,
+        ));
+    };
+
+    let location = router_home_location(routes, owner_id);
+    let binding = match read_coordination_binding(routes, owner_id, &location).await {
+        Ok(b) => b,
+        Err(BindingError::BadRequest(msg)) => {
+            return Some(v4_bad_request(method, &msg, path, request_id));
+        }
+        Err(BindingError::Storage(err)) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+    };
+
+    let (actor, grantee_val): (Value, Option<Value>) = if granted {
+        let provenance = match crate::routes::config_surface::build_human_ui_provenance(
+            headers, query, peer_ip, ctx, owner_id,
+        ) {
+            Ok(p) => p,
+            Err(msg) => return Some(v4_forbidden(method, msg, path, request_id)),
+        };
+        if binding.availability != "available" || binding.conversation_id.is_empty() {
+            return Some(v4_forbidden(
+                method,
+                "Open the main coordinator before granting it your delegation",
+                path,
+                request_id,
+            ));
+        }
+        let grantee = json!({
+            "kind": "global_router",
+            "conversationId": binding.conversation_id,
+            "bindingRevision": binding.revision,
+            "tenant": ctx.tenant_id,
+        });
+        (provenance, Some(grantee))
+    } else {
+        let provenance = crate::routes::config_surface::build_request_provenance(
+            headers, query, peer_ip, ctx, owner_id,
+        );
+        (provenance, None)
+    };
+
+    // Check existing approvals document for any restarting action that requires boot_identity.
+    let pre_doc = match read_approvals_doc(routes) {
+        Ok(d) => d,
+        Err(detail) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(raw_actions) = pre_doc.get("delegatedActions").and_then(Value::as_array) {
+        for item in raw_actions {
+            if let Some(obj) = item.as_object() {
+                if obj.get("owner").and_then(is_strict_int) == Some(owner_id)
+                    && action_needs_boot_identity(obj)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
+    let now = now_seconds();
+    let owner_key = owner_id.to_string();
+    let scopes_arr: Vec<Value> = DELEGATION_SCOPES
+        .iter()
+        .map(|s| Value::String((*s).to_owned()))
+        .collect();
+    let assurance = if actor.get("credential").and_then(Value::as_str) == Some("session") {
+        "authenticated"
+    } else {
+        "advisory"
+    };
+
+    let update_res = tokio::task::spawn_blocking(move || {
+        update_json_file_atomic(
+            &approvals_path,
+            json!({"records": []}),
+            true,
+            move |current| -> Result<(Option<Value>, Map<String, Value>), String> {
+                let mut doc = match current {
+                    Value::Null => {
+                        let mut m = Map::new();
+                        m.insert("records".to_owned(), Value::Array(Vec::new()));
+                        m
+                    }
+                    Value::Object(m) => {
+                        if !m.get("records").is_some_and(Value::is_array) {
+                            return Err(
+                                "The approval store could not be read; nothing ran".to_owned()
+                            );
+                        }
+                        m
+                    }
+                    _ => return Err("The approval store could not be read; nothing ran".to_owned()),
+                };
+                let delegations = match doc.get("delegations") {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(m)) => m.clone(),
+                    Some(_) => {
+                        return Err("The approval store could not be read; nothing ran".to_owned());
+                    }
+                };
+                let stored = match delegations.get(&owner_key) {
+                    None => None,
+                    Some(Value::Object(o)) => Some(o.clone()),
+                    Some(_) => {
+                        return Err("The approval store could not be read; nothing ran".to_owned());
+                    }
+                };
+                let target_state = if granted { "granted" } else { "revoked" };
+                let current_rec = stored
+                    .clone()
+                    .unwrap_or_else(|| revoked_delegation_default(owner_id));
+                let already_same = stored.is_some()
+                    && current_rec.get("state").and_then(Value::as_str) == Some(target_state)
+                    && (!granted
+                        || (current_rec.get("grantee") == grantee_val.as_ref()
+                            && delegation_coverage_is_full(&current_rec)));
+                if already_same {
+                    return Ok((None, doc));
+                }
+                let prev_rev = current_rec
+                    .get("revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mut next_rec = current_rec;
+                next_rec.insert("state".to_owned(), Value::String(target_state.to_owned()));
+                next_rec.insert("revision".to_owned(), Value::from(prev_rev + 1));
+                next_rec.insert("coverage".to_owned(), Value::String("full".to_owned()));
+                next_rec.insert("scopes".to_owned(), Value::Array(scopes_arr));
+                next_rec.insert("updatedAt".to_owned(), Value::from(now));
+                if granted {
+                    next_rec.insert("grantee".to_owned(), grantee_val.unwrap_or(Value::Null));
+                    next_rec.insert("grantedAt".to_owned(), Value::from(now));
+                    next_rec.insert("grantedBy".to_owned(), actor);
+                    next_rec.insert("assurance".to_owned(), Value::String(assurance.to_owned()));
+                    next_rec.insert("revokedAt".to_owned(), Value::Null);
+                    next_rec.insert("revokedBy".to_owned(), Value::Null);
+                } else {
+                    next_rec.insert("revokedAt".to_owned(), Value::from(now));
+                    next_rec.insert("revokedBy".to_owned(), actor);
+                }
+                let mut next_delegations = delegations;
+                next_delegations.insert(owner_key, Value::Object(next_rec));
+                doc.insert("delegations".to_owned(), Value::Object(next_delegations));
+                let out_doc = doc.clone();
+                Ok((Some(Value::Object(doc)), out_doc))
+            },
+        )
+    })
+    .await;
+
+    let final_doc = match update_res {
+        Ok(Ok(doc)) => doc,
+        Ok(Err(JsonFileError::Mutator(detail))) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+        Ok(Err(_)) | Err(_) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "The approval store could not be read; nothing ran",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let grant = match project_delegation_grant(&final_doc, owner_id) {
+        Ok(g) => g,
+        Err(detail) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+    };
+    let mut actions: Vec<Map<String, Value>> = Vec::new();
+    if let Some(raw_actions) = final_doc.get("delegatedActions").and_then(Value::as_array) {
+        for item in raw_actions {
+            if let Some(obj) = item.as_object() {
+                if obj.get("owner").and_then(is_strict_int) == Some(owner_id) {
+                    actions.push(obj.clone());
+                }
+            }
+        }
+    }
+    actions.sort_by(|a, b| {
+        requested_at_f64(b)
+            .partial_cmp(&requested_at_f64(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let active = grant.get("state").and_then(Value::as_str) == Some("granted");
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "grant": Value::Object(grant),
+            "active": active,
+            "router": {
+                "conversationId": binding.conversation_id,
+                "revision": binding.revision,
+                "availability": binding.availability,
+            },
+            "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>(),
+        }),
+        request_id,
     ))
 }
 

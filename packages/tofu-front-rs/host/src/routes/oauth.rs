@@ -1,8 +1,10 @@
-//! Native Rust handlers for OAuth egress-agent selection
+//! Native Rust handlers for OAuth egress-agent selection & local Antigravity CLI probe
 //! (mirrors `routes/api_v1/oauth.py` + `lib/desktop/egress.py` +
-//! `lib/desktop/egress_preferences.py`):
+//! `lib/desktop/egress_preferences.py` + `lib/oauth/antigravity.py`):
 //! - `GET` / `HEAD` `/api/v4/oauth/egress-agent`
 //! - `POST` `/api/v4/oauth/egress-agent`
+//! - `GET` / `HEAD` `/api/v4/oauth/antigravity` (unsupported / missing_cli fast-path;
+//!   when `agy` CLI exists on PATH / `~/.local/bin`, falls through to Python ACP probe)
 //!
 //! Dynamic fallthrough: whenever `routes.has_recent_desktop_poll()` is active
 //! (a desktop bridge polled within the last 30 seconds), `GET` and non-empty
@@ -10,19 +12,71 @@
 //! remain authoritative. Clearing the pin (`agent_id == ""`) is always pure
 //! storage (`desktop.egress_agent.set`).
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
     optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
-    v4_conditional_read_response, v4_json_response, v4_storage_problem, v4_unauthorized,
-    NativeRoutes,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::path::PathBuf;
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
+const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
+
+fn find_antigravity_cli() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_env) = std::env::var("PATH") {
+        for part in std::env::split_paths(&path_env) {
+            if part.is_absolute() {
+                dirs.push(part);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        }
+    }
+    for dir in dirs {
+        let candidate = dir.join("agy");
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn auth_mode_is_open_or_private(routes: &NativeRoutes) -> bool {
+    let path = routes.config_dir().join("auth_mode.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        // Default mode when auth_mode.json is absent is `open`.
+        return true;
+    };
+    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    matches!(
+        doc.get("mode").and_then(Value::as_str).unwrap_or("open"),
+        "open" | "private"
+    )
+}
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == EGRESS_AGENT_PATH
@@ -61,6 +115,42 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == ANTIGRAVITY_PATH && matches!(method, &Method::GET | &Method::HEAD) {
+        let Some(ctx) = principal else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        if !ctx.has_scope("admin") {
+            return Some(v4_forbidden(
+                method,
+                "Missing required scope: admin",
+                path,
+                request_id,
+            ));
+        }
+        let supported = ctx.owner_user_id == Some(PERSONAL_USER_ID)
+            && ctx.tenant_id.is_none()
+            && cfg!(unix)
+            && auth_mode_is_open_or_private(routes);
+        if !supported {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({"state": "unsupported"}),
+                request_id,
+            ));
+        }
+        if find_antigravity_cli().is_some() {
+            // `agy` is installed on this host: fall through to Python ACP handshake.
+            return None;
+        }
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"state": "missing_cli"}),
+            request_id,
+        ));
+    }
+
     if path != EGRESS_AGENT_PATH {
         return None;
     }

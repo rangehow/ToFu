@@ -22,6 +22,7 @@
 //! - Non-blocking async boundary: synchronous `StorageV2Client` RPCs run via
 //!   `tokio::task::spawn_blocking`.
 
+pub mod activity;
 pub mod adapter;
 pub mod agents;
 pub mod artifacts;
@@ -36,16 +37,21 @@ pub mod config_surface;
 pub mod conversations;
 pub mod credentials;
 pub mod daily_report;
+pub(crate) mod deflate;
 pub mod devices;
+pub mod dispatch;
+pub(crate) mod fernet;
 pub mod folders;
 pub mod knowledge;
 pub mod licensing;
+pub mod local_serve;
 pub mod logs;
 pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
+pub mod model_intelligence;
 pub mod model_routing;
 pub mod motion;
 pub mod myday;
@@ -68,6 +74,7 @@ pub mod tasks;
 pub mod translate;
 pub mod turn_review;
 pub mod uploads;
+pub mod usage;
 pub mod user_context;
 pub mod users;
 pub mod webhooks;
@@ -217,6 +224,9 @@ const BROWSER_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
 const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
 const DAILY_REPORT_GENERATE_WINDOW_MS: u64 = 600_000;
 const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
+const OAUTH_FLOW_LIVENESS_WINDOW_MS: u64 = 1_800_000;
+const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
+const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
@@ -229,9 +239,23 @@ pub struct NativeRoutes {
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
     last_browser_poll_ms: AtomicU64,
+    last_browser_poll_attempt_ms: AtomicU64,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     last_probe_cells_start_ms: AtomicU64,
+    last_vlm_parse_start_ms: AtomicU64,
+    last_oauth_accounts_cmd_ms: AtomicU64,
+    last_db_migration_mutation_ms: AtomicU64,
+    last_paper_translate_start_ms: AtomicU64,
+    last_paper_report_start_ms: AtomicU64,
+    last_paper_podcast_start_ms: AtomicU64,
+    last_paper_qa_start_ms: AtomicU64,
+    last_paper_recommend_start_ms: AtomicU64,
+    last_paper_deepen_start_ms: AtomicU64,
+    last_motion_start_ms: AtomicU64,
+    last_orch_run_start_ms: AtomicU64,
+    last_execution_activity_ms: AtomicU64,
+    last_proxied_api_traffic_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
@@ -259,9 +283,23 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             last_browser_poll_ms: AtomicU64::new(0),
+            last_browser_poll_attempt_ms: AtomicU64::new(0),
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             last_probe_cells_start_ms: AtomicU64::new(0),
+            last_vlm_parse_start_ms: AtomicU64::new(0),
+            last_oauth_accounts_cmd_ms: AtomicU64::new(0),
+            last_db_migration_mutation_ms: AtomicU64::new(0),
+            last_paper_translate_start_ms: AtomicU64::new(0),
+            last_paper_report_start_ms: AtomicU64::new(0),
+            last_paper_podcast_start_ms: AtomicU64::new(0),
+            last_paper_qa_start_ms: AtomicU64::new(0),
+            last_paper_recommend_start_ms: AtomicU64::new(0),
+            last_paper_deepen_start_ms: AtomicU64::new(0),
+            last_motion_start_ms: AtomicU64::new(0),
+            last_orch_run_start_ms: AtomicU64::new(0),
+            last_execution_activity_ms: AtomicU64::new(0),
+            last_proxied_api_traffic_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
             license_store: OnceLock::new(),
@@ -464,6 +502,189 @@ impl NativeRoutes {
         now.saturating_sub(last) <= PROBE_CELLS_START_WINDOW_MS
     }
 
+    pub(crate) fn has_ever_seen_desktop_poll(&self) -> bool {
+        self.last_desktop_poll_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_browser_poll_attempt(&self) {
+        self.last_browser_poll_attempt_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_ever_seen_browser_poll_attempt(&self) -> bool {
+        self.last_browser_poll_attempt_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_vlm_parse_start(&self) {
+        self.last_vlm_parse_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_vlm_parse_start(&self) -> bool {
+        self.last_vlm_parse_start_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_oauth_accounts_command(&self) {
+        self.last_oauth_accounts_cmd_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_oauth_accounts_command(&self) -> bool {
+        let last = self.last_oauth_accounts_cmd_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        (now_millis().max(0) as u64).saturating_sub(last) <= OAUTH_FLOW_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_database_migration_mutation(&self) {
+        self.last_db_migration_mutation_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_database_migration_mutation(&self) -> bool {
+        self.last_db_migration_mutation_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_paper_translate_start(&self) {
+        self.last_paper_translate_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_translate_start(&self) -> bool {
+        let last = self.last_paper_translate_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_report_start(&self) {
+        self.last_paper_report_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_report_start(&self) -> bool {
+        let last = self.last_paper_report_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_podcast_start(&self) {
+        self.last_paper_podcast_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_podcast_start(&self) -> bool {
+        let last = self.last_paper_podcast_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_qa_start(&self) {
+        self.last_paper_qa_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_qa_start(&self) -> bool {
+        let last = self.last_paper_qa_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_recommend_start(&self) {
+        self.last_paper_recommend_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_recommend_start(&self) -> bool {
+        let last = self.last_paper_recommend_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last)
+                <= PAPER_RECOMMEND_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_paper_deepen_start(&self) {
+        self.last_paper_deepen_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_paper_deepen_start(&self) -> bool {
+        let last = self.last_paper_deepen_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_motion_start(&self) {
+        self.last_motion_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_motion_start(&self) -> bool {
+        let last = self.last_motion_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_orch_run_start(&self) {
+        self.last_orch_run_start_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_orch_run_start(&self) -> bool {
+        let last = self.last_orch_run_start_ms.load(Ordering::Relaxed);
+        last != 0
+            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_execution_activity(&self) {
+        self.last_execution_activity_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_execution_activity(&self) -> bool {
+        self.last_execution_activity_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn note_proxied_api_traffic(&self) {
+        self.last_proxied_api_traffic_ms
+            .store(now_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_proxied_api_traffic(&self) -> bool {
+        self.last_proxied_api_traffic_ms.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn notify_devices_changed(&self, owner_user_id: i64) {
+        if let Some(hub) = &self.push_hub {
+            let rev = now_millis();
+            let text = format!(
+                "{{\"type\":\"devices.changed\",\"userId\":{owner_user_id},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__devices__\"}}"
+            );
+            hub.deliver(
+                "notify",
+                "__devices__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
+    pub(crate) fn notify_model_routing_changed(&self, owner_user_id: i64) {
+        if let Some(hub) = &self.push_hub {
+            let rev = now_millis();
+            let text = format!(
+                "{{\"type\":\"model_routing.changed\",\"userId\":{owner_user_id},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__model_routing__\"}}"
+            );
+            hub.deliver(
+                "notify",
+                "__model_routing__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
+
     /// Best-effort push wake + SSE wake after a committed conversation mutation
     /// (mirrors `lib/conversations/change_notifications.py:notify_conv_changed`).
     pub(crate) fn notify_conv_changed(
@@ -620,7 +841,9 @@ impl NativeRoutes {
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
             || conversations::claims_mutation(method, path)
+            || tasks::claims_mutation(method, path)
             || projects::claims_mutation(method, path)
+            || swarm::claims_mutation(method, path)
             || knowledge::claims_mutation(method, path)
             || billing::claims_mutation(method, path)
             || licensing::claims_mutation(method, path)
@@ -637,6 +860,7 @@ impl NativeRoutes {
             || webhooks::claims_mutation(method, path)
             || browser::claims_mutation(method, path)
             || oauth::claims_mutation(method, path)
+            || motion::claims_mutation(method, path)
             || media::claims_mutation(method, path)
             || mobile::claims_mutation(method, path)
             || config_surface::claims_mutation(method, path)
@@ -648,8 +872,12 @@ impl NativeRoutes {
             || client_support::claims_mutation(method, path)
             || turn_review::claims_mutation(method, path)
             || proof::claims_mutation(method, path)
+            || providers::claims_mutation(method, path)
             || agents::claims_mutation(method, path)
             || user_context::claims_mutation(method, path)
+            || model_intelligence::claims_mutation(method, path)
+            || adapter::claims_mutation(method, path)
+            || uploads::claims_mutation(method, path)
     }
 
     /// Dispatch a request to the first matching native domain module.
@@ -804,7 +1032,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = router::handle(
-            self, method, path, query, headers, &body, principal, request_id,
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
         )
         .await
         {
@@ -846,8 +1074,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            browser::handle(self, method, path, headers, &body, principal, request_id).await
+        if let Some(response) = browser::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -861,8 +1091,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            motion::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = motion::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -910,7 +1142,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            uploads::handle(self, method, path, headers, principal, request_id).await
+            uploads::handle(self, method, path, query, headers, principal, request_id).await
         {
             return Some(response);
         }
@@ -919,17 +1151,21 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            adapter::handle(self, method, path, headers, principal, request_id).await
+        if let Some(response) = adapter::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
         if let Some(response) =
-            providers::handle(self, method, path, headers, principal, request_id).await
+            providers::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
-        if let Some(response) = site_packs::handle(self, method, path, headers, request_id).await {
+        if let Some(response) =
+            site_packs::handle(self, method, path, headers, &body, request_id).await
+        {
             return Some(response);
         }
         if let Some(response) =
@@ -937,8 +1173,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            mcp::handle(self, method, path, headers, &body, principal, request_id).await
+        if let Some(response) = mcp::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -957,7 +1195,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) = agents::handle(self, method, path, headers, &body, request_id).await
+        if let Some(response) = agents::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -966,8 +1207,46 @@ impl NativeRoutes {
         {
             return Some(response);
         }
+        if let Some(response) =
+            usage::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            activity::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            local_serve::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            model_intelligence::handle(self, method, path, headers, &body, principal, request_id)
+                .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            dispatch::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
         None
     }
+}
+
+pub(crate) fn is_split_execution() -> bool {
+    std::env::var("TOFU_PROCESS_ROLE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("api"))
+}
+
+pub(crate) fn is_personal_deployment() -> bool {
+    let mode = std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default();
+    let trimmed = mode.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("personal")
 }
 
 // ── Shared wire & protocol helpers ────────────────────────────────────

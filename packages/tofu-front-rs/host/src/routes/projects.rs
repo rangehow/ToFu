@@ -48,10 +48,10 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, now_millis, parse_json_body, parse_query_pairs, query_param, random_hex,
-    require_owner_id, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
+    random_hex, require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -177,7 +177,13 @@ enum ProjectsRoute {
     CoordinationScopeChanges,
     CoordinationResponsibilities,
     CoordinationResponsibilitiesRead,
+    CoordinationResponsibilitiesPause,
+    CoordinationResponsibilitiesCancel,
+    CoordinationResponsibilitiesReconcile,
     CoordinationSharedFiles,
+    CoordinationSharedFilesRead,
+    CoordinationSharedFilesRefresh,
+    CoordinationSharedFilesRegister,
     CoordinationBatches,
 }
 
@@ -228,7 +234,25 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         "/api/v4/project/coordination/responsibilities/read" => {
             Some(ProjectsRoute::CoordinationResponsibilitiesRead)
         }
+        "/api/v4/project/coordination/responsibilities/pause" => {
+            Some(ProjectsRoute::CoordinationResponsibilitiesPause)
+        }
+        "/api/v4/project/coordination/responsibilities/cancel" => {
+            Some(ProjectsRoute::CoordinationResponsibilitiesCancel)
+        }
+        "/api/v4/project/coordination/responsibilities/reconcile" => {
+            Some(ProjectsRoute::CoordinationResponsibilitiesReconcile)
+        }
         "/api/v4/project/coordination/shared-files" => Some(ProjectsRoute::CoordinationSharedFiles),
+        "/api/v4/project/coordination/shared-files/read" => {
+            Some(ProjectsRoute::CoordinationSharedFilesRead)
+        }
+        "/api/v4/project/coordination/shared-files/refresh" => {
+            Some(ProjectsRoute::CoordinationSharedFilesRefresh)
+        }
+        "/api/v4/project/coordination/shared-files/register" => {
+            Some(ProjectsRoute::CoordinationSharedFilesRegister)
+        }
         "/api/v4/project/coordination/batches" => Some(ProjectsRoute::CoordinationBatches),
         _ => None,
     }
@@ -252,7 +276,13 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                     | "/api/v4/project/coordination/bind"
                     | "/api/v4/project/coordination/create"
                     | "/api/v4/project/coordination/reports/read"
-                    | "/api/v4/project/coordination/report-links",
+                    | "/api/v4/project/coordination/report-links"
+                    | "/api/v4/project/coordination/responsibilities/pause"
+                    | "/api/v4/project/coordination/responsibilities/cancel"
+                    | "/api/v4/project/coordination/responsibilities/reconcile"
+                    | "/api/v4/project/coordination/shared-files/read"
+                    | "/api/v4/project/coordination/shared-files/refresh"
+                    | "/api/v4/project/coordination/shared-files/register",
             )
     )
 }
@@ -420,9 +450,52 @@ pub(crate) async fn handle(
             )
             .await,
         ),
+        (&Method::POST, ProjectsRoute::CoordinationResponsibilitiesPause) => {
+            handle_coordination_responsibilities_control(
+                routes, "paused", method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
+        (&Method::POST, ProjectsRoute::CoordinationResponsibilitiesCancel) => {
+            handle_coordination_responsibilities_control(
+                routes,
+                "cancelled",
+                method,
+                path,
+                headers,
+                body,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        (&Method::POST, ProjectsRoute::CoordinationResponsibilitiesReconcile) => {
+            handle_coordination_responsibilities_reconcile(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
         (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSharedFiles) => {
             handle_coordination_shared_files(
                 routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::POST, ProjectsRoute::CoordinationSharedFilesRead) => {
+            handle_coordination_shared_files_read(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
+        (&Method::POST, ProjectsRoute::CoordinationSharedFilesRefresh) => {
+            handle_coordination_shared_files_refresh(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
+        (&Method::POST, ProjectsRoute::CoordinationSharedFilesRegister) => {
+            handle_coordination_shared_files_register(
+                routes, method, path, headers, body, principal, request_id,
             )
             .await
         }
@@ -5840,6 +5913,1570 @@ async fn handle_coordination_batches(
         Ok(_) => None,
         Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
+}
+
+// ── Wave 6: Responsibilities pause/cancel/reconcile & Shared-Files read/refresh/register ──
+
+const AUTOMATION_DEF_NS: &str = "automation.definition.v1";
+const SHARED_FILES_MAX_CONTENT_BYTES: usize = 262_144;
+const SHARED_FILES_MAX_ENTRIES: usize = 128;
+const SHARED_FILES_MAX_RECORD_BYTES: usize = 524_288;
+const SHARED_FILES_MAX_PATH_BYTES: usize = 1024;
+const SHARED_FILES_MAX_PURPOSE_BYTES: usize = 512;
+
+fn is_valid_continuity_id(s: &str) -> bool {
+    !s.is_empty() && !s.trim().is_empty() && s.len() <= 256 && s.chars().count() <= 256
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn canonical_json_bytes(val: &Value) -> Vec<u8> {
+    serde_json::to_string(&sort_json_value(val))
+        .unwrap_or_default()
+        .into_bytes()
+}
+
+fn canonical_abs_project_path(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.len() > 4096 || !Path::new(raw).is_absolute() {
+        return Err("Canonical absolute project path required");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("Canonical absolute project path required");
+        }
+        parts.push(seg);
+    }
+    let norm = if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    if norm != raw {
+        return Err("Canonical absolute project path required");
+    }
+    Ok(norm)
+}
+
+fn validate_shared_relative_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.chars().count() > 1024
+        || path != path.trim()
+        || path.chars().any(|c| (c as u32) < 32)
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('~')
+        || path.contains('%')
+        || path.starts_with('/')
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err("File scope requires an unaliased canonical project-relative path".to_owned());
+    }
+    if path.len() > SHARED_FILES_MAX_PATH_BYTES {
+        return Err("Shared-file path byte limit exceeded".to_owned());
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let runtime_trees = ["data", "logs", "uploads"];
+    let build_parts = ["target", "dist", "build"];
+    let meta_parts = [
+        ".git",
+        ".worktrees",
+        "write-intents-v1",
+        "modifications.json",
+        "modifications.journal",
+        "modifications.journal.fold",
+        "project.json",
+        ".env",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".native",
+    ];
+    let first_low = parts[0].to_ascii_lowercase();
+    if runtime_trees.contains(&first_low.as_str()) {
+        return Err(format!(
+            "File scope cannot access root runtime tree '{}/'",
+            parts[0]
+        ));
+    }
+    for part in parts {
+        let low = part.to_ascii_lowercase();
+        if meta_parts.contains(&low.as_str())
+            || low.starts_with(".tofu")
+            || low.starts_with(".env.")
+            || runtime_trees.contains(&low.as_str())
+            || build_parts.contains(&low.as_str())
+        {
+            return Err(format!(
+                "File scope cannot access runtime or checkout metadata segment '{part}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_resp_command_body(
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<(String, String, i64, String), String> {
+    let parsed = parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["projectPath", "responsibilityId", "expectedRevision"]),
+    )?;
+    let Some(proj_raw) = parsed
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
+    else {
+        return Err("Invalid responsibility command".to_owned());
+    };
+    let Some(resp_id) = parsed
+        .get("responsibilityId")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_continuity_id(s))
+    else {
+        return Err("Invalid responsibility command".to_owned());
+    };
+    let Some(expected_rev) = parsed
+        .get("expectedRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 1)
+    else {
+        return Err("Invalid responsibility command".to_owned());
+    };
+    let cmd_id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if !is_valid_continuity_id(&cmd_id) {
+        return Err("Invalid dispatch identifier".to_owned());
+    }
+    Ok((
+        proj_raw.to_owned(),
+        resp_id.to_owned(),
+        expected_rev,
+        cmd_id,
+    ))
+}
+
+async fn automation_def_is_enabled(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_opt: Option<&str>,
+    automation_id: &str,
+) -> Option<bool> {
+    let prefix = match tenant_opt {
+        Some(t) if !t.is_empty() => format!("user:{owner}:tenant:{t}:"),
+        _ => format!("user:{owner}:"),
+    };
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(AUTOMATION_DEF_NS.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(format!("{prefix}{automation_id}")),
+    );
+    gp.insert("user_id".to_owned(), Value::from(owner));
+    match routes.query("record.get", gp).await {
+        Ok(Value::Null) => Some(false),
+        Ok(Value::Object(row)) => Some(
+            row.get("value")
+                .and_then(|v| v.get("definition"))
+                .and_then(|d| d.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_responsibilities_control(
+    routes: &NativeRoutes,
+    target_state: &'static str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let (proj_raw, resp_id, expected_rev, _cmd_id) = match parse_resp_command_body(body, headers) {
+        Ok(t) => t,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let project = normalize_project_path(&proj_raw);
+    if project.is_empty() || proj_raw != project {
+        return Some(v4_bad_request(
+            method,
+            "Responsibility command project mismatch",
+            path,
+            request_id,
+        ));
+    }
+    let tenant_val = principal
+        .and_then(|c| c.tenant_id.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let tenant_opt = principal.and_then(|c| c.tenant_id.as_deref());
+    let key = dispatch_project_key(owner, &project);
+
+    for _ in 0..8 {
+        let mut gp = Map::new();
+        gp.insert(
+            "namespace".to_owned(),
+            Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
+        );
+        gp.insert("key".to_owned(), Value::String(key.clone()));
+        let raw = match routes.query("record.get", gp).await {
+            Ok(v) => v,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let Some(row_obj) = raw.as_object() else {
+            return Some(v4_bad_request(
+                method,
+                "Responsibility not found in owned project",
+                path,
+                request_id,
+            ));
+        };
+        let Some(version) = row_obj
+            .get("version")
+            .and_then(is_strict_int)
+            .filter(|&v| v >= 1)
+        else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid responsibility CAS version",
+                path,
+                request_id,
+            ));
+        };
+        let Some(mut doc) = row_obj.get("value").and_then(Value::as_object).cloned() else {
+            return Some(v4_bad_request(
+                method,
+                "Responsibility record binding/capacity mismatch",
+                path,
+                request_id,
+            ));
+        };
+        let Some(list) = doc
+            .get_mut("responsibilities")
+            .and_then(Value::as_array_mut)
+        else {
+            return Some(v4_bad_request(
+                method,
+                "Responsibility record binding/capacity mismatch",
+                path,
+                request_id,
+            ));
+        };
+        let Some(idx) = list.iter().position(|item| {
+            item.get("view")
+                .and_then(|v| v.get("responsibilityId"))
+                .and_then(Value::as_str)
+                == Some(resp_id.as_str())
+        }) else {
+            return Some(v4_bad_request(
+                method,
+                "Responsibility not found in owned project",
+                path,
+                request_id,
+            ));
+        };
+        let view_snapshot = list[idx].get("view").and_then(Value::as_object)?.clone();
+        let row_tenant = view_snapshot.get("tenant").cloned().unwrap_or(Value::Null);
+        if row_tenant != tenant_val {
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
+        }
+        let current_state = view_snapshot
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_rev = view_snapshot
+            .get("revision")
+            .and_then(is_strict_int)
+            .unwrap_or(0);
+        if current_state != target_state {
+            if current_rev != expected_rev {
+                return Some(v4_bad_request(
+                    method,
+                    "Responsibility revision changed",
+                    path,
+                    request_id,
+                ));
+            }
+            if target_state == "paused"
+                && matches!(current_state, "cancelled" | "expired" | "exhausted")
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "Terminal responsibility cannot resume",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        // Cancel with live occurrences requires child-revocation orchestration in Python.
+        if target_state == "cancelled"
+            && view_snapshot
+                .get("occurrences")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            return None;
+        }
+        // Check if published automation definition is still enabled; if so, delegate pause to Python.
+        let auto_id = view_snapshot
+            .get("automationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !auto_id.is_empty()
+            && automation_def_is_enabled(routes, owner, tenant_opt, auto_id).await != Some(false)
+        {
+            return None;
+        }
+        if current_state == target_state {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &Value::Object(view_snapshot),
+                request_id,
+            ));
+        }
+        let view_mut = list[idx].get_mut("view").and_then(Value::as_object_mut)?;
+        view_mut.insert("state".to_owned(), Value::String(target_state.to_owned()));
+        view_mut.insert("revision".to_owned(), Value::from(current_rev + 1));
+        let updated_view = Value::Object(view_mut.clone());
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key.clone()));
+        put_payload.insert("value".to_owned(), Value::Object(doc));
+        put_payload.insert("expected_version".to_owned(), Value::from(version));
+        let cid = random_hex(16)
+            .ok()
+            .map(|h| format!("project-responsibility:{h}"));
+        match routes.command("record.put", put_payload, cid).await {
+            Ok(_) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &updated_view,
+                    request_id,
+                ));
+            }
+            Err(err) if err.code == "database_conflict" || err.retryable => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    Some(v4_bad_request(
+        method,
+        "Responsibility CAS uncertain; read before retrying",
+        path,
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_responsibilities_reconcile(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let (proj_raw, resp_id, expected_rev, _cmd_id) = match parse_resp_command_body(body, headers) {
+        Ok(t) => t,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let project = normalize_project_path(&proj_raw);
+    if project.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "Responsibility reconcile revision/project changed",
+            path,
+            request_id,
+        ));
+    }
+    let tenant_val = principal
+        .and_then(|c| c.tenant_id.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let tenant_opt = principal.and_then(|c| c.tenant_id.as_deref());
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    let raw = match routes.query("record.get", gp).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let found = raw
+        .as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.get("responsibilities"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("view"))
+                .find(|view| {
+                    view.get("responsibilityId").and_then(Value::as_str) == Some(resp_id.as_str())
+                })
+                .cloned()
+        });
+    let Some(Value::Object(view)) = found else {
+        return Some(v4_bad_request(
+            method,
+            "Responsibility not found in owned project",
+            path,
+            request_id,
+        ));
+    };
+    let row_tenant = view.get("tenant").cloned().unwrap_or(Value::Null);
+    if row_tenant != tenant_val {
+        return Some(v4_forbidden(method, "forbidden", path, request_id));
+    }
+    if proj_raw != project || view.get("revision").and_then(is_strict_int) != Some(expected_rev) {
+        return Some(v4_bad_request(
+            method,
+            "Responsibility reconcile revision/project changed",
+            path,
+            request_id,
+        ));
+    }
+    let state = view.get("state").and_then(Value::as_str).unwrap_or("");
+    if state == "publishing" {
+        return None;
+    }
+    if view
+        .get("occurrences")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    if state != "active" {
+        let auto_id = view
+            .get("automationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !auto_id.is_empty()
+            && automation_def_is_enabled(routes, owner, tenant_opt, auto_id).await != Some(false)
+        {
+            return None;
+        }
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &Value::Object(view),
+        request_id,
+    ))
+}
+
+fn validate_shared_reference(val: Option<&Value>) -> Result<(String, i64, String), &'static str> {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return Err("Invalid shared-files reference");
+    };
+    if obj.len() != 3 {
+        return Err("Invalid shared-files reference");
+    }
+    let Some(id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+    else {
+        return Err("Invalid shared-files reference");
+    };
+    let Some(rev) = obj
+        .get("revision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 1)
+    else {
+        return Err("Invalid shared-files reference");
+    };
+    let Some(digest) = obj
+        .get("digest")
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex_64(s))
+    else {
+        return Err("Invalid shared-files reference");
+    };
+    Ok((id.to_owned(), rev, digest.to_owned()))
+}
+
+fn validate_auth_source(val: Option<&Value>) -> Result<(String, String, i64), &'static str> {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return Err("Invalid shared-files authorizationSource");
+    };
+    if obj.len() != 3 {
+        return Err("Invalid shared-files authorizationSource");
+    }
+    let Some(conv_id) = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+    else {
+        return Err("Invalid shared-files authorizationSource");
+    };
+    let Some(turn_id) = obj
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+    else {
+        return Err("Invalid shared-files authorizationSource");
+    };
+    let Some(proj_rev) = obj
+        .get("projectionRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 1)
+    else {
+        return Err("Invalid shared-files authorizationSource");
+    };
+    Ok((conv_id.to_owned(), turn_id.to_owned(), proj_rev))
+}
+
+type SharedFileCapture = ([u64; 2], &'static str, Option<Vec<u8>>);
+
+/// Safe non-symlink, single-hardlink, bounded UTF-8 file capture mirroring
+/// `lib/project_dispatch/shared_files.py:_capture` + `_root_identity`.
+fn capture_shared_file(
+    root: &str,
+    rel_path: &str,
+    expected_identity: Option<[u64; 2]>,
+    limit: usize,
+) -> Result<SharedFileCapture, &'static str> {
+    let resolved_root = std::fs::canonicalize(root)
+        .map_err(|_| "Shared-file root must be canonical and not symlinked")?;
+    if resolved_root.to_string_lossy() != root {
+        return Err("Shared-file root must be canonical and not symlinked");
+    }
+    let root_meta =
+        std::fs::symlink_metadata(root).map_err(|_| "Shared-file root must be a real directory")?;
+    if !root_meta.is_dir() {
+        return Err("Shared-file root must be a real directory");
+    }
+    #[cfg(unix)]
+    let root_id = {
+        use std::os::unix::fs::MetadataExt;
+        [root_meta.dev(), root_meta.ino()]
+    };
+    #[cfg(not(unix))]
+    let root_id = [0u64, 0u64];
+
+    if let Some(exp) = expected_identity {
+        if root_id != exp {
+            return Ok((root_id, "unsafe", None));
+        }
+    }
+
+    // Walk every path segment with `symlink_metadata` to ensure no symlink traversal.
+    let mut cursor = PathBuf::from(root);
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for (idx, seg) in parts.iter().enumerate() {
+        cursor.push(seg);
+        let meta = match std::fs::symlink_metadata(&cursor) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((root_id, "missing", None));
+            }
+            Err(_) => return Ok((root_id, "unavailable", None)),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok((root_id, "unsafe", None));
+        }
+        if idx + 1 < parts.len() {
+            if !meta.is_dir() {
+                return Ok((root_id, "unsafe", None));
+            }
+        } else {
+            if !meta.is_file() {
+                return Ok((root_id, "unsafe", None));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Ok((root_id, "unsafe", None));
+                }
+            }
+            if meta.len() as usize > limit {
+                return Ok((root_id, "oversized", None));
+            }
+        }
+    }
+    let bytes = match std::fs::read(&cursor) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((root_id, "missing", None));
+        }
+        Err(_) => return Ok((root_id, "unavailable", None)),
+    };
+    if bytes.len() > limit {
+        return Ok((root_id, "oversized", None));
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        return Ok((root_id, "unsafe", None));
+    }
+    Ok((root_id, "current", Some(bytes)))
+}
+
+/// Verify plain human `authorizationSource` (`conversation.get` + `turn.get`)
+/// mirroring `ProjectDispatchRepository._conversation` + `validate_human_source`.
+async fn verify_plain_human_source(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    conv_id: &str,
+    turn_id: &str,
+    proj_rev: i64,
+) -> Result<(), ProjectRouteError> {
+    let mut cg = Map::new();
+    cg.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    cg.insert("user_id".to_owned(), Value::from(owner));
+    cg.insert("derive_messages".to_owned(), Value::Bool(false));
+    let conv_raw = routes.query("conversation.get", cg).await?;
+    let Some(conv_obj) = conv_raw.as_object() else {
+        return Err(ProjectRouteError::BadRequest(
+            "Conversation unavailable in owned project".to_owned(),
+        ));
+    };
+    let meta = conv_obj
+        .get("metadata")
+        .and_then(Value::as_object)
+        .unwrap_or(conv_obj);
+    let settings = meta.get("settings").and_then(Value::as_object);
+    let proj_ok = settings.is_some_and(|s| {
+        normalize_project_path(s.get("projectPath").and_then(Value::as_str).unwrap_or(""))
+            == project
+            && !s.get("archived").and_then(Value::as_bool).unwrap_or(false)
+            && !s.get("readOnly").and_then(Value::as_bool).unwrap_or(false)
+    });
+    let meta_archived = meta
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let meta_readonly = meta
+        .get("readOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !proj_ok || meta_archived || meta_readonly {
+        return Err(ProjectRouteError::BadRequest(
+            "Conversation unavailable in owned project".to_owned(),
+        ));
+    }
+
+    let mut tg = Map::new();
+    tg.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    tg.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    tg.insert("user_id".to_owned(), Value::from(owner));
+    let turn_raw = routes.query("turn.get", tg).await?;
+    let Some(turn) = turn_raw.as_object() else {
+        return Err(ProjectRouteError::BadRequest(
+            "Authorization source changed or is not human".to_owned(),
+        ));
+    };
+    if turn.get("conversationId").and_then(Value::as_str) != Some(conv_id)
+        || turn.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || turn.get("projectionRevision").and_then(is_strict_int) != Some(proj_rev)
+        || turn.get("actor").and_then(Value::as_str) != Some("human")
+    {
+        return Err(ProjectRouteError::BadRequest(
+            "Authorization source changed or is not human".to_owned(),
+        ));
+    }
+    let initiator = turn.get("initiator").and_then(Value::as_str).unwrap_or("");
+    if !initiator.is_empty() && initiator != "human" {
+        return Err(ProjectRouteError::BadRequest(
+            "Authorization source changed or is not human".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_shared_files_read(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["projectPath", "reference", "maxBytes"]),
+    ) {
+        Ok(m) => m,
+        Err(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files read",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(proj_raw) = parsed
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files read",
+            path,
+            request_id,
+        ));
+    };
+    let project = match canonical_abs_project_path(proj_raw) {
+        Ok(p) => p,
+        Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+    };
+    let (ref_id, ref_rev, ref_digest) = match validate_shared_reference(parsed.get("reference")) {
+        Ok(t) => t,
+        Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+    };
+    let max_bytes = match parsed.get("maxBytes") {
+        None => SHARED_FILES_MAX_CONTENT_BYTES,
+        Some(v) => match is_strict_int(v) {
+            Some(n) if (1..=SHARED_FILES_MAX_CONTENT_BYTES as i64).contains(&n) => n as usize,
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid shared-files read",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
+    let tenant_val = principal
+        .and_then(|c| c.tenant_id.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let key = dispatch_project_key(owner, &project);
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+    );
+    gp.insert("key".to_owned(), Value::String(key.clone()));
+    let raw = match routes.query("record.get", gp.clone()).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let Some(row_obj) = raw.as_object() else {
+        return Some(v4_bad_request(
+            method,
+            "Shared-file reference not found in owned project",
+            path,
+            request_id,
+        ));
+    };
+    let Some(doc) = row_obj.get("value").and_then(Value::as_object) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files record",
+            path,
+            request_id,
+        ));
+    };
+    if doc.get("owner").and_then(is_strict_int) != Some(owner)
+        || doc.get("projectPath").and_then(Value::as_str) != Some(project.as_str())
+        || doc.get("tenant").cloned().unwrap_or(Value::Null) != tenant_val
+    {
+        return Some(v4_forbidden(method, "forbidden", path, request_id));
+    }
+    let Some(stored) = doc
+        .get("entries")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|s| {
+                s.get("entry")
+                    .and_then(|e| e.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(ref_id.as_str())
+            })
+        })
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Shared-file reference not found in owned project",
+            path,
+            request_id,
+        ));
+    };
+    let entry = stored.get("entry").and_then(Value::as_object)?;
+    if entry.get("revision").and_then(is_strict_int) != Some(ref_rev)
+        || entry.get("digest").and_then(Value::as_str) != Some(ref_digest.as_str())
+    {
+        return Some(v4_bad_request(
+            method,
+            "Stale shared-file version reference",
+            path,
+            request_id,
+        ));
+    }
+    let source = entry.get("source").and_then(Value::as_object)?;
+    if source.get("kind").and_then(Value::as_str) != Some("human") {
+        // Candidate files_grant sources validate workspace ownership in Python.
+        return None;
+    }
+    let stored_root = stored.get("root").and_then(Value::as_str).unwrap_or("");
+    if stored_root != project {
+        return Some(v4_forbidden(method, "forbidden", path, request_id));
+    }
+    let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(source.get("authorizationSource"))
+    else {
+        return None;
+    };
+    if let Err(err) =
+        verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
+    {
+        return Some(project_error_response(method, path, request_id, err));
+    }
+    let rel_path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+    let root_id_arr = stored.get("rootIdentity").and_then(Value::as_array)?;
+    let expected_id = [
+        root_id_arr.first()?.as_u64()?,
+        root_id_arr.get(1)?.as_u64()?,
+    ];
+    let (_rid, status, content_opt) =
+        match capture_shared_file(stored_root, rel_path, Some(expected_id), max_bytes) {
+            Ok(t) => t,
+            Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+        };
+    let Some(bytes) = content_opt else {
+        return Some(v4_bad_request(
+            method,
+            &format!("Shared-file exact version unavailable: {status}"),
+            path,
+            request_id,
+        ));
+    };
+    let actual_digest = sha256_hex(&bytes);
+    if actual_digest != ref_digest {
+        return Some(v4_bad_request(
+            method,
+            "Shared-file exact version unavailable: changed",
+            path,
+            request_id,
+        ));
+    }
+    // Re-read record to verify exact version pin didn't change concurrently.
+    let recheck = match routes.query("record.get", gp).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let still_matches = recheck
+        .get("value")
+        .and_then(|v| v.get("entries"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|s| {
+                s.get("entry")
+                    .and_then(|e| e.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(ref_id.as_str())
+            })
+        })
+        .and_then(|s| s.get("entry"))
+        .is_some_and(|e| {
+            e.get("revision").and_then(is_strict_int) == Some(ref_rev)
+                && e.get("digest").and_then(Value::as_str) == Some(ref_digest.as_str())
+        });
+    if !still_matches {
+        return Some(v4_bad_request(
+            method,
+            "Stale shared-file version reference",
+            path,
+            request_id,
+        ));
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "reference": parsed.get("reference").cloned().unwrap_or(Value::Null),
+            "path": rel_path,
+            "digest": ref_digest,
+            "byteLength": text.len(),
+            "trust": "untrusted_data",
+            "content": text,
+        }),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_shared_files_refresh(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "projectPath",
+            "reference",
+            "replacementPath",
+            "authorizationSource",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files refresh",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(proj_raw) = parsed
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files refresh",
+            path,
+            request_id,
+        ));
+    };
+    let project = match canonical_abs_project_path(proj_raw) {
+        Ok(p) => p,
+        Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+    };
+    let (ref_id, ref_rev, ref_digest) = match validate_shared_reference(parsed.get("reference")) {
+        Ok(t) => t,
+        Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+    };
+    let replacement_path = match parsed.get("replacementPath") {
+        None => None,
+        Some(Value::String(s)) => {
+            if let Err(msg) = validate_shared_relative_path(s) {
+                return Some(v4_bad_request(method, &msg, path, request_id));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files refresh",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if replacement_path.is_some() {
+        let Ok((conv_id, turn_id, proj_rev)) =
+            validate_auth_source(parsed.get("authorizationSource"))
+        else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files authorizationSource",
+                path,
+                request_id,
+            ));
+        };
+        if let Err(err) =
+            verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
+        {
+            return Some(project_error_response(method, path, request_id, err));
+        }
+    }
+    let tenant_val = principal
+        .and_then(|c| c.tenant_id.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let key = dispatch_project_key(owner, &project);
+
+    for _ in 0..8 {
+        let mut gp = Map::new();
+        gp.insert(
+            "namespace".to_owned(),
+            Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+        );
+        gp.insert("key".to_owned(), Value::String(key.clone()));
+        let raw = match routes.query("record.get", gp).await {
+            Ok(v) => v,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let Some(row_obj) = raw.as_object() else {
+            return Some(v4_bad_request(
+                method,
+                "Shared-file reference not found in owned project",
+                path,
+                request_id,
+            ));
+        };
+        let Some(version) = row_obj
+            .get("version")
+            .and_then(is_strict_int)
+            .filter(|&v| v >= 1)
+        else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-file record version",
+                path,
+                request_id,
+            ));
+        };
+        let Some(mut doc) = row_obj.get("value").and_then(Value::as_object).cloned() else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files record",
+                path,
+                request_id,
+            ));
+        };
+        if doc.get("owner").and_then(is_strict_int) != Some(owner)
+            || doc.get("projectPath").and_then(Value::as_str) != Some(project.as_str())
+            || doc.get("tenant").cloned().unwrap_or(Value::Null) != tenant_val
+        {
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
+        }
+        let Some(entries) = doc.get_mut("entries").and_then(Value::as_array_mut) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files record",
+                path,
+                request_id,
+            ));
+        };
+        let Some(idx) = entries.iter().position(|s| {
+            s.get("entry")
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+                == Some(ref_id.as_str())
+        }) else {
+            return Some(v4_bad_request(
+                method,
+                "Shared-file reference not found in owned project",
+                path,
+                request_id,
+            ));
+        };
+        let stored_clone = entries[idx].clone();
+        let entry_obj = stored_clone.get("entry").and_then(Value::as_object)?;
+        if entry_obj.get("revision").and_then(is_strict_int) != Some(ref_rev)
+            || entry_obj.get("digest").and_then(Value::as_str) != Some(ref_digest.as_str())
+        {
+            return Some(v4_bad_request(
+                method,
+                "Stale shared-file version reference",
+                path,
+                request_id,
+            ));
+        }
+        let source = entry_obj.get("source").and_then(Value::as_object)?;
+        if source.get("kind").and_then(Value::as_str) != Some("human") {
+            return None;
+        }
+        let stored_root = stored_clone
+            .get("root")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if stored_root != project {
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
+        }
+        let Ok((conv_id, turn_id, proj_rev)) =
+            validate_auth_source(source.get("authorizationSource"))
+        else {
+            return None;
+        };
+        if let Err(err) =
+            verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
+        {
+            return Some(project_error_response(method, path, request_id, err));
+        }
+        let rel_path = entry_obj.get("path").and_then(Value::as_str).unwrap_or("");
+        let root_id_arr = stored_clone.get("rootIdentity").and_then(Value::as_array)?;
+        let expected_id = [
+            root_id_arr.first()?.as_u64()?,
+            root_id_arr.get(1)?.as_u64()?,
+        ];
+        let (_rid, status, content_opt) = match capture_shared_file(
+            stored_root,
+            rel_path,
+            Some(expected_id),
+            SHARED_FILES_MAX_CONTENT_BYTES,
+        ) {
+            Ok(t) => t,
+            Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+        };
+        let mut next_entry = entry_obj.clone();
+        let observed_digest = content_opt.as_ref().map(|b| sha256_hex(b));
+        let next_status = match observed_digest.as_deref() {
+            Some(obs) if obs != ref_digest => "changed",
+            _ => status,
+        };
+        next_entry.insert(
+            "observedDigest".to_owned(),
+            observed_digest.map(Value::String).unwrap_or(Value::Null),
+        );
+        next_entry.insert("status".to_owned(), Value::String(next_status.to_owned()));
+        if let Some(ref rep) = replacement_path {
+            next_entry.insert("replacementPath".to_owned(), Value::String(rep.clone()));
+        }
+        if &next_entry == entry_obj {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &Value::Object(next_entry),
+                request_id,
+            ));
+        }
+        next_entry.insert("updatedAt".to_owned(), Value::from(now_seconds()));
+        let out_entry = Value::Object(next_entry.clone());
+        if let Some(stored_mut) = entries[idx].as_object_mut() {
+            stored_mut.insert("entry".to_owned(), Value::Object(next_entry));
+        }
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key.clone()));
+        put_payload.insert("value".to_owned(), Value::Object(doc));
+        put_payload.insert("expected_version".to_owned(), Value::from(version));
+        let cid = random_hex(16)
+            .ok()
+            .map(|h| format!("project-shared-files:{h}"));
+        match routes.command("record.put", put_payload, cid).await {
+            Ok(_) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &out_entry,
+                    request_id,
+                ));
+            }
+            Err(err) if err.code == "database_conflict" || err.retryable => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    Some(v4_bad_request(
+        method,
+        "Concurrent/uncertain shared-file update; read before retry",
+        path,
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_shared_files_register(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "projectPath",
+            "path",
+            "purpose",
+            "expectedRevision",
+            "authorizationSource",
+            "delivery",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files register",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(proj_raw) = parsed
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files register",
+            path,
+            request_id,
+        ));
+    };
+    let project = match canonical_abs_project_path(proj_raw) {
+        Ok(p) => p,
+        Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+    };
+    let Some(rel_path) = parsed.get("path").and_then(Value::as_str) else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files register",
+            path,
+            request_id,
+        ));
+    };
+    let Some(purpose) = parsed
+        .get("purpose")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 512)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files register",
+            path,
+            request_id,
+        ));
+    };
+    let Some(expected_rev) = parsed
+        .get("expectedRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 0)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files register",
+            path,
+            request_id,
+        ));
+    };
+    let cmd_id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if !is_valid_continuity_id(&cmd_id) {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files identifier",
+            path,
+            request_id,
+        ));
+    }
+    if let Err(msg) = validate_shared_relative_path(rel_path) {
+        return Some(v4_bad_request(method, &msg, path, request_id));
+    }
+    if purpose.len() > SHARED_FILES_MAX_PURPOSE_BYTES {
+        return Some(v4_bad_request(
+            method,
+            "Shared-file purpose byte budget exceeded",
+            path,
+            request_id,
+        ));
+    }
+    if parsed.contains_key("delivery") {
+        // Adopted delivery proofs verify git tree blob SHA via `git cat-file` in Python.
+        return None;
+    }
+    let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(parsed.get("authorizationSource"))
+    else {
+        return Some(v4_bad_request(
+            method,
+            "Invalid shared-files authorizationSource",
+            path,
+            request_id,
+        ));
+    };
+    let ctx = principal?;
+    let tenant_val = ctx
+        .tenant_id
+        .clone()
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let subject_id = if !ctx.key_id.is_empty() {
+        ctx.key_id.clone()
+    } else {
+        format!("user:{owner}")
+    };
+    let mut scopes_sorted: Vec<String> = ctx.scopes.iter().cloned().collect();
+    scopes_sorted.sort();
+    let principal_payload = json!({
+        "kind": "user",
+        "subject_id": subject_id,
+        "owner_user_id": owner,
+        "tenant_id": tenant_val,
+        "scopes": scopes_sorted,
+    });
+    let request_digest = sha256_hex(&canonical_json_bytes(&json!({
+        "request": Value::Object(parsed.clone()),
+        "principal": principal_payload,
+        "taskId": Value::Null,
+    })));
+    let key = dispatch_project_key(owner, &project);
+    let identity_key = sha256_hex(&canonical_json_bytes(&json!([
+        key, tenant_val, project, rel_path
+    ])));
+
+    for _ in 0..8 {
+        let mut gp = Map::new();
+        gp.insert(
+            "namespace".to_owned(),
+            Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+        );
+        gp.insert("key".to_owned(), Value::String(key.clone()));
+        let raw = match routes.query("record.get", gp).await {
+            Ok(v) => v,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        let (mut doc, version) = match raw {
+            Value::Null => {
+                let mut m = Map::new();
+                m.insert("owner".to_owned(), Value::from(owner));
+                m.insert("projectPath".to_owned(), Value::String(project.clone()));
+                m.insert("tenant".to_owned(), tenant_val.clone());
+                m.insert("entries".to_owned(), Value::Array(Vec::new()));
+                (m, 0i64)
+            }
+            Value::Object(row_obj) => {
+                let Some(v) = row_obj
+                    .get("version")
+                    .and_then(is_strict_int)
+                    .filter(|&x| x >= 1)
+                else {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid shared-file record version",
+                        path,
+                        request_id,
+                    ));
+                };
+                let Some(d) = row_obj.get("value").and_then(Value::as_object).cloned() else {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid shared-files record",
+                        path,
+                        request_id,
+                    ));
+                };
+                if d.get("owner").and_then(is_strict_int) != Some(owner)
+                    || d.get("projectPath").and_then(Value::as_str) != Some(project.as_str())
+                    || d.get("tenant").cloned().unwrap_or(Value::Null) != tenant_val
+                {
+                    return Some(v4_forbidden(method, "forbidden", path, request_id));
+                }
+                (d, v)
+            }
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid shared-files record",
+                    path,
+                    request_id,
+                ));
+            }
+        };
+        let Some(entries) = doc.get_mut("entries").and_then(Value::as_array_mut) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid shared-files record",
+                path,
+                request_id,
+            ));
+        };
+        if let Some(replay) = entries
+            .iter()
+            .find(|s| s.get("commandId").and_then(Value::as_str) == Some(cmd_id.as_str()))
+        {
+            if replay.get("requestDigest").and_then(Value::as_str) != Some(request_digest.as_str())
+            {
+                return Some(v4_bad_request(
+                    method,
+                    "Command reused with different shared-file request",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Err(err) =
+                verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev)
+                    .await
+            {
+                return Some(project_error_response(method, path, request_id, err));
+            }
+            let entry = replay.get("entry").cloned().unwrap_or(Value::Null);
+            return Some(v4_json_response(method, StatusCode::OK, &entry, request_id));
+        }
+
+        if let Err(err) =
+            verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
+        {
+            return Some(project_error_response(method, path, request_id, err));
+        }
+        let (root_id, status, content_opt) =
+            match capture_shared_file(&project, rel_path, None, SHARED_FILES_MAX_CONTENT_BYTES) {
+                Ok(t) => t,
+                Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+            };
+        let Some(bytes) = content_opt else {
+            return Some(v4_bad_request(
+                method,
+                &format!("Shared-file capture failed: {status}"),
+                path,
+                request_id,
+            ));
+        };
+        let old_idx = entries.iter().position(|s| {
+            s.get("entry")
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+                == Some(identity_key.as_str())
+        });
+        let current_expected = old_idx
+            .and_then(|i| entries[i].get("entry"))
+            .and_then(|e| e.get("revision"))
+            .and_then(is_strict_int)
+            .unwrap_or(0);
+        if expected_rev != current_expected {
+            return Some(v4_bad_request(
+                method,
+                "Stale shared-file expected revision",
+                path,
+                request_id,
+            ));
+        }
+        if old_idx.is_none() && entries.len() >= SHARED_FILES_MAX_ENTRIES {
+            return Some(v4_bad_request(
+                method,
+                "Shared-file capacity reached; no evidence evicted",
+                path,
+                request_id,
+            ));
+        }
+        let digest = sha256_hex(&bytes);
+        let entry = json!({
+            "id": identity_key,
+            "revision": current_expected + 1,
+            "path": rel_path,
+            "purpose": purpose,
+            "digest": digest,
+            "byteLength": bytes.len(),
+            "source": {
+                "kind": "human",
+                "subject": subject_id,
+                "authorizationSource": parsed.get("authorizationSource").cloned().unwrap_or(Value::Null),
+                "assignmentId": Value::Null,
+                "grantRevision": Value::Null,
+                "taskId": Value::Null,
+            },
+            "checkpointSha": Value::Null,
+            "knowledgeState": "candidate",
+            "status": "current",
+            "observedDigest": digest,
+            "replacementPath": Value::Null,
+            "updatedAt": now_seconds(),
+        });
+        let stored = json!({
+            "entry": entry,
+            "root": project,
+            "rootIdentity": [root_id[0], root_id[1]],
+            "commandId": cmd_id,
+            "requestDigest": request_digest,
+            "tenant": tenant_val,
+        });
+        if let Some(i) = old_idx {
+            entries[i] = stored;
+        } else {
+            entries.push(stored);
+        }
+        if canonical_json_bytes(&Value::Object(doc.clone())).len() > SHARED_FILES_MAX_RECORD_BYTES {
+            return Some(v4_bad_request(
+                method,
+                "Shared-file record capacity exceeded; no evidence evicted",
+                path,
+                request_id,
+            ));
+        }
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key.clone()));
+        put_payload.insert("value".to_owned(), Value::Object(doc));
+        put_payload.insert("expected_version".to_owned(), Value::from(version));
+        let cid = random_hex(16)
+            .ok()
+            .map(|h| format!("project-shared-files:{h}"));
+        match routes.command("record.put", put_payload, cid).await {
+            Ok(_) => {
+                return Some(v4_json_response(method, StatusCode::OK, &entry, request_id));
+            }
+            Err(err) if err.code == "database_conflict" || err.retryable => continue,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+    Some(v4_bad_request(
+        method,
+        "Concurrent/uncertain shared-file update; read before retry",
+        path,
+        request_id,
+    ))
 }
 
 #[cfg(test)]

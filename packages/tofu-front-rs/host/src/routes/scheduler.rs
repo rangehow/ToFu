@@ -4,33 +4,32 @@
 //! `lib/scheduler/timer/_crud.py`):
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks`
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}`
+//! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}/history`
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}/poll-log`
 //! - `GET` / `HEAD` `/api/v4/scheduler/proactive/status`
 //! - `POST` `/api/v4/scheduler/tasks/{task_id}/pause`
 //! - `POST` `/api/v4/scheduler/tasks/{task_id}/resume`
+//! - `POST` `/api/v4/scheduler/tasks/{task_id}/trigger`
 //! - `DELETE` `/api/v4/scheduler/tasks/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/timer/list`
 //! - `GET` / `HEAD` `/api/v4/timer/{timer_id}/status`
+//! - `POST` `/api/v4/timer/{timer_id}/cancel`
+//! - `POST` `/api/v4/timer/{timer_id}/check`
+//! - `POST` `/api/v4/timer/{timer_id}/trigger`
 //!
-//! Intentionally kept proxied to Python:
-//! - `GET /api/v4/scheduler/tasks/{task_id}/history`: reads Python's
-//!   in-process `self._execution_log` ring buffer, not durable storage.
-//! - `POST /api/v4/scheduler/tasks/{task_id}/trigger`: starts a live proactive
-//!   agent turn in Python.
-//! - `POST /api/v4/timer/{timer_id}/cancel`: wakes Python's in-process
-//!   `TimerWatcherHandle` and publishes `timer_changed` push invalidation.
-//! - `POST /api/v4/timer/{timer_id}/trigger` and `check`: run live continuation
-//!   / LLM readiness checks in Python.
-//! - Scheduled task reads whose row carries a project creator grant fall
-//!   through cleanly to Python so live `creator_state` attribution stays 100%
-//!   in sync with `ProjectDispatchRepository` / `ProjectCoordinationRepository`.
+//! Dynamic fallthroughs to Python:
+//! - `GET /scheduler/tasks/{id}/history` when `execution_count > 0` (reads in-process ring buffer)
+//! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
+//! - `POST /timer/{id}/{cancel,check,trigger}` when timer is `active` (wakes live watcher/check)
+//! - Scheduled task reads whose row carries a project creator grant.
 
 use crate::auth::AuthContext;
 use crate::routes::{
     civil_from_unix_secs, local_iso_now, local_now, percent_decode_segment, query_param,
-    random_hex, require_owner_id, unix_secs_from_civil, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, CivilDateTime,
-    NativeRoutes, RouteStorageError,
+    random_hex, require_owner_id, unix_secs_from_civil, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -50,13 +49,18 @@ const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 enum SchedulerRoute {
     ListTasks,
     GetTask(String),
+    TaskHistory(String),
     PollLog(String),
     ProactiveStatus,
     PauseTask(String),
     ResumeTask(String),
+    TriggerTask(String),
     DeleteTask(String),
     TimerList,
     TimerStatus(String),
+    TimerCancel(String),
+    TimerCheck(String),
+    TimerTrigger(String),
 }
 
 fn match_route(method: &Method, path: &str) -> Option<SchedulerRoute> {
@@ -72,6 +76,12 @@ fn match_route(method: &Method, path: &str) -> Option<SchedulerRoute> {
         return Some(SchedulerRoute::TimerList);
     }
     if let Some(rest) = path.strip_prefix("/api/v4/scheduler/tasks/") {
+        if let Some(raw_id) = rest.strip_suffix("/history") {
+            if matches!(method, &Method::GET | &Method::HEAD) && !raw_id.contains('/') {
+                return percent_decode_segment(raw_id).map(SchedulerRoute::TaskHistory);
+            }
+            return None;
+        }
         if let Some(raw_id) = rest.strip_suffix("/poll-log") {
             if matches!(method, &Method::GET | &Method::HEAD) && !raw_id.contains('/') {
                 return percent_decode_segment(raw_id).map(SchedulerRoute::PollLog);
@@ -90,6 +100,12 @@ fn match_route(method: &Method, path: &str) -> Option<SchedulerRoute> {
             }
             return None;
         }
+        if let Some(raw_id) = rest.strip_suffix("/trigger") {
+            if method == Method::POST && !raw_id.contains('/') {
+                return percent_decode_segment(raw_id).map(SchedulerRoute::TriggerTask);
+            }
+            return None;
+        }
         if !rest.is_empty() && !rest.contains('/') {
             let task_id = percent_decode_segment(rest)?;
             return match *method {
@@ -105,6 +121,25 @@ fn match_route(method: &Method, path: &str) -> Option<SchedulerRoute> {
             if matches!(method, &Method::GET | &Method::HEAD) && !raw_id.contains('/') {
                 return percent_decode_segment(raw_id).map(SchedulerRoute::TimerStatus);
             }
+            return None;
+        }
+        if let Some(raw_id) = rest.strip_suffix("/cancel") {
+            if method == Method::POST && !raw_id.contains('/') {
+                return percent_decode_segment(raw_id).map(SchedulerRoute::TimerCancel);
+            }
+            return None;
+        }
+        if let Some(raw_id) = rest.strip_suffix("/check") {
+            if method == Method::POST && !raw_id.contains('/') {
+                return percent_decode_segment(raw_id).map(SchedulerRoute::TimerCheck);
+            }
+            return None;
+        }
+        if let Some(raw_id) = rest.strip_suffix("/trigger") {
+            if method == Method::POST && !raw_id.contains('/') {
+                return percent_decode_segment(raw_id).map(SchedulerRoute::TimerTrigger);
+            }
+            return None;
         }
     }
     None
@@ -116,7 +151,11 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         Some(
             SchedulerRoute::PauseTask(_)
                 | SchedulerRoute::ResumeTask(_)
+                | SchedulerRoute::TriggerTask(_)
                 | SchedulerRoute::DeleteTask(_)
+                | SchedulerRoute::TimerCancel(_)
+                | SchedulerRoute::TimerCheck(_)
+                | SchedulerRoute::TimerTrigger(_)
         )
     )
 }
@@ -141,6 +180,12 @@ pub(crate) async fn handle(
             )
             .await
         }
+        SchedulerRoute::TaskHistory(task_id) => {
+            handle_task_history(
+                routes, method, path, &task_id, headers, principal, request_id,
+            )
+            .await
+        }
         SchedulerRoute::PollLog(task_id) => Some(
             handle_poll_log(
                 routes, method, path, &task_id, query, headers, principal, request_id,
@@ -156,6 +201,9 @@ pub(crate) async fn handle(
         SchedulerRoute::ResumeTask(task_id) => Some(
             handle_control_task(routes, method, path, &task_id, true, principal, request_id).await,
         ),
+        SchedulerRoute::TriggerTask(task_id) => {
+            handle_trigger_task(routes, method, path, &task_id, principal, request_id).await
+        }
         SchedulerRoute::DeleteTask(task_id) => {
             Some(handle_delete_task(routes, method, path, &task_id, principal, request_id).await)
         }
@@ -168,6 +216,15 @@ pub(crate) async fn handle(
             )
             .await,
         ),
+        SchedulerRoute::TimerCancel(timer_id) => {
+            handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await
+        }
+        SchedulerRoute::TimerCheck(timer_id) | SchedulerRoute::TimerTrigger(timer_id) => {
+            handle_timer_inactive_or_fallthrough(
+                routes, method, path, &timer_id, principal, request_id,
+            )
+            .await
+        }
     }
 }
 
@@ -887,6 +944,200 @@ async fn handle_timer_status(
         "timer": timer,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+async fn handle_task_history(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut get_payload = Map::new();
+    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    match routes.query("scheduler.task.get", get_payload).await {
+        Ok(Value::Null) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"history": []}),
+            request_id,
+        )),
+        Ok(Value::Object(obj)) => {
+            let exec_count = obj
+                .get("execution_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if exec_count == 0 {
+                Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &json!({"history": []}),
+                    request_id,
+                ))
+            } else {
+                // Task has executions that may live in Python's in-process ring buffer.
+                None
+            }
+        }
+        Ok(_) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"history": []}),
+            request_id,
+        )),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+}
+
+async fn handle_trigger_task(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    match routes.query("scheduler.task.get", get_payload).await {
+        Ok(Value::Null) => Some(v4_not_found(method, "Task not found", path, request_id)),
+        Ok(Value::Object(obj)) => {
+            if obj.get("task_type").and_then(Value::as_str) != Some("agent") {
+                return Some(v4_bad_request(
+                    method,
+                    "Not an agent task",
+                    path,
+                    request_id,
+                ));
+            }
+            // Eligible agent task — fall through to Python to execute live turn.
+            None
+        }
+        Ok(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+}
+
+async fn handle_timer_cancel(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    timer_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert("timer_id".to_owned(), Value::String(timer_id.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    match routes.query("timer.get", get_payload).await {
+        Ok(Value::Null) => Some(v4_not_found(
+            method,
+            "Active timer not found",
+            path,
+            request_id,
+        )),
+        Ok(Value::Object(obj)) => {
+            if obj.get("status").and_then(Value::as_str) != Some("active") {
+                return Some(v4_not_found(
+                    method,
+                    "Active timer not found",
+                    path,
+                    request_id,
+                ));
+            }
+            // Active timer — fall through to Python to wake TimerWatcherHandle & push event.
+            None
+        }
+        Ok(_) => Some(v4_not_found(
+            method,
+            "Active timer not found",
+            path,
+            request_id,
+        )),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+}
+
+async fn handle_timer_inactive_or_fallthrough(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    timer_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Some(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    let mut get_payload = Map::new();
+    get_payload.insert("timer_id".to_owned(), Value::String(timer_id.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    match routes.query("timer.get", get_payload).await {
+        Ok(Value::Null) => Some(v4_not_found(method, "Timer not found", path, request_id)),
+        Ok(Value::Object(obj)) => {
+            let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+            if status != "active" {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "timer_inactive",
+                    &format!("Timer is not active (status={status})"),
+                    path,
+                    request_id,
+                ));
+            }
+            // Active timer — fall through to Python to run readiness check / continuation delivery.
+            None
+        }
+        Ok(_) => Some(v4_not_found(method, "Timer not found", path, request_id)),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
 }
 
 #[cfg(test)]

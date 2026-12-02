@@ -7,8 +7,10 @@
 //! - Legacy unmigrated `.tofu/skills/` trees or nested YAML frontmatter fall
 //!   through cleanly to Python (same guard as `routes/memory.rs`).
 
+use crate::auth::AuthContext;
 use crate::routes::{
-    optional_str, parse_json_body, v4_bad_request, v4_json_response, NativeRoutes,
+    is_split_execution, optional_str, parse_json_body, percent_decode_segment, require_owner_id,
+    v4_bad_request, v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -304,17 +306,69 @@ fn dir_has_legacy_skills(project_root: &Path, data_dir: &Path) -> bool {
 }
 
 pub fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == "/api/v4/agents/memory/search"
+    if *method != Method::POST {
+        return false;
+    }
+    if path == "/api/v4/agents/memory/search" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/agents/swarm/abort/") {
+        return !rest.is_empty() && !rest.contains('/') && percent_decode_segment(rest).is_some();
+    }
+    false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/agents/paper/report/poll" && matches!(method, &Method::GET | &Method::HEAD)
+    {
+        return crate::routes::paper::handle_paper_poll_idle(
+            routes.has_recent_paper_report_start(),
+            true,
+            "task not found (may have expired)",
+            method,
+            path,
+            query,
+            principal,
+            request_id,
+        );
+    }
+    if path == "/api/v4/agents/paper/translate/poll"
+        && matches!(method, &Method::GET | &Method::HEAD)
+    {
+        return crate::routes::paper::handle_paper_poll_idle(
+            routes.has_recent_paper_translate_start(),
+            true,
+            "task not found (expired?)",
+            method,
+            path,
+            query,
+            principal,
+            request_id,
+        );
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/agents/swarm/abort/") {
+        if *method == Method::POST && !rest.is_empty() && !rest.contains('/') {
+            let _ = percent_decode_segment(rest)?;
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if is_split_execution() || routes.has_execution_activity() {
+                return None;
+            }
+            return Some(v4_not_found(method, "Swarm not found", path, request_id));
+        }
+        return None;
+    }
     if *method != Method::POST || path != "/api/v4/agents/memory/search" {
         return None;
     }

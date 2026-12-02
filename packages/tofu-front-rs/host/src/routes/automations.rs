@@ -1,7 +1,7 @@
 //! Native Rust handlers for API v4 automation read & storage-mutation routes
 //! (mirrors `routes/api_v1/automations.py` + `lib/automations/*`):
 //! - `GET` / `HEAD` `/api/v4/automations/actions`
-//! - `GET` / `HEAD` `/api/v4/automations/skill-source`
+//! - `GET` / `HEAD` / `PUT` `/api/v4/automations/skill-source`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions/{entity_id}`
 //! - `POST` `/api/v4/automations/definitions/{entity_id}/pause`
@@ -17,8 +17,7 @@
 //! - `GET` / `HEAD` `/api/v4/automations/conversations/{conv_id}/attempts/{attempt_id}/presentations`
 //!
 //! Intentionally kept proxied to Python:
-//! - `PUT /definitions/{id}` (compiles trigger/condition/schedule graphs)
-//! - `PUT /skill-source` (executes Fernet vault credential sealing).
+//! - `PUT /definitions/{id}` (compiles trigger/condition/schedule graphs).
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -108,6 +107,7 @@ fn match_route(path: &str) -> Option<AutomationRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
+        Some(AutomationRoute::SkillSource) => method == Method::PUT,
         Some(AutomationRoute::DefinitionPause(_)) => method == Method::POST,
         Some(AutomationRoute::Definition(_)) => method == Method::DELETE,
         Some(AutomationRoute::DefinitionRuns(_)) => method == Method::POST,
@@ -137,6 +137,10 @@ pub(crate) async fn handle(
         (&Method::GET | &Method::HEAD, AutomationRoute::SkillSource) => {
             Some(handle_skill_source(routes, method, path, headers, principal, request_id).await)
         }
+        (&Method::PUT, AutomationRoute::SkillSource) => Some(
+            handle_skill_source_update(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
         (&Method::GET | &Method::HEAD, AutomationRoute::Definitions) => Some(
             handle_definitions(routes, method, path, query, headers, principal, request_id).await,
         ),
@@ -385,6 +389,7 @@ fn parse_pagination(query: Option<&str>, cursor_name: &str) -> Result<(usize, St
     Ok((limit, cursor_val))
 }
 
+#[derive(Clone)]
 struct VersionedEntity {
     id: String,
     version: i64,
@@ -709,45 +714,34 @@ fn handle_actions(
     )
 }
 
-async fn handle_skill_source(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Response<BoxBody> {
-    let Some(scope) = scope_from_principal(principal) else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    let mut payload = Map::new();
-    payload.insert(
-        "namespace".to_owned(),
-        Value::String(NS_SKILL_SOURCE.to_owned()),
-    );
-    payload.insert(
-        "key".to_owned(),
-        Value::String(format!("{}{SKILL_SOURCE_ID}", scope.prefix)),
-    );
-    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    let row = match routes.query("record.get", payload).await {
-        Ok(val) => val,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-    };
-    let entity = match decode_entity(&scope, SKILL_SOURCE_ID, &row) {
-        Ok(e) => e,
-        Err(err) => return err.into_response(method, path, request_id),
-    };
-    let Some(entity) = entity else {
-        let data = json!({
-            "id": SKILL_SOURCE_ID,
-            "revision": 0,
-            "environment": "prod",
-            "active": false,
-            "credentialConfigured": false,
-        });
-        return v4_conditional_read_response(method, headers, &data, request_id);
-    };
+fn skill_source_cred_scope(owner_id: i64, tenant: &str) -> String {
+    let raw = format!("tofu.mtskills-credential-scope/v1\n{owner_id}\n{tenant}");
+    sha256_hex(raw.as_bytes())[..24].to_owned()
+}
+
+fn skill_source_cred_seal(owner_id: i64, tenant: &str, token: &str) -> String {
+    let payload = json!([
+        "tofu.mtskills-credential-content/v1",
+        owner_id,
+        tenant,
+        token
+    ]);
+    let encoded = serde_json::to_string(&payload).unwrap_or_default();
+    sha256_hex(encoded.as_bytes())
+}
+
+fn is_valid_skill_source_cred_ref(owner_id: i64, tenant: &str, reference: &str) -> bool {
+    let expected_prefix = skill_source_cred_scope(owner_id, tenant);
+    reference.split_once('_').is_some_and(|(p, hex32)| {
+        p == expected_prefix
+            && hex32.len() == 32
+            && hex32
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn validate_skill_source_entity(scope: &Scope, entity: &VersionedEntity) -> Result<Value, AutoErr> {
     let val = &entity.value;
     let exact_keys = [
         "contract",
@@ -762,21 +756,64 @@ async fn handle_skill_source(
         "updatedAt",
         "command",
     ];
+    let tenant_str = scope.tenant_opt.as_deref().unwrap_or("");
     let keys_ok = val.len() == exact_keys.len() && exact_keys.iter().all(|k| val.contains_key(*k));
+    let env_ok = val
+        .get("environment")
+        .and_then(Value::as_str)
+        .is_some_and(|e| matches!(e, "prod" | "test" | "dev"));
+    let owner_ok = val.get("ownerId").and_then(is_strict_int) == Some(scope.owner_id);
+    let tenant_ok = match &scope.tenant_opt {
+        None => val.get("tenantId").is_some_and(Value::is_null),
+        Some(t) => val.get("tenantId").and_then(Value::as_str) == Some(t.as_str()),
+    };
+    let active = val.get("active").and_then(Value::as_bool);
+    let cred_ref = val.get("credentialRef");
+    let cred_seal = val.get("credentialSeal");
+    let cred_ok = match (cred_ref, cred_seal, active) {
+        (Some(Value::Null), Some(Value::Null), Some(false)) => true,
+        (Some(Value::String(r)), Some(Value::String(s)), Some(_)) => {
+            is_valid_skill_source_cred_ref(scope.owner_id, tenant_str, r) && is_lower_hex_64(s)
+        }
+        _ => false,
+    };
+    let cmd_ok = val
+        .get("command")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.len() == 3
+                && c.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_request_id)
+                && c.get("digest")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_lower_hex_64)
+                && c.get("actorSubjectId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| !a.is_empty() && a.chars().count() <= 256)
+        });
     let valid = keys_ok
         && val.get("contract").and_then(Value::as_str) == Some(SKILL_SOURCE_CONTRACT)
         && val.get("id").and_then(Value::as_str) == Some(SKILL_SOURCE_ID)
-        && val.get("active").is_some_and(Value::is_boolean)
-        && val.get("environment").is_some_and(Value::is_string)
-        && val.get("createdAt").and_then(is_strict_int).is_some()
-        && val.get("updatedAt").and_then(is_strict_int).is_some()
+        && owner_ok
+        && tenant_ok
+        && env_ok
+        && cred_ok
+        && cmd_ok
+        && val
+            .get("createdAt")
+            .and_then(is_strict_int)
+            .is_some_and(|t| (1..=SAFE_INTEGER_MAX).contains(&t))
+        && val
+            .get("updatedAt")
+            .and_then(is_strict_int)
+            .is_some_and(|t| (1..=SAFE_INTEGER_MAX).contains(&t))
         && entity.version <= SAFE_INTEGER_MAX;
     if !valid {
-        return AutoErr::integrity("Invalid owned source record")
-            .into_response(method, path, request_id);
+        return Err(AutoErr::integrity("Invalid owned source record"));
     }
     let cred_configured = !val.get("credentialRef").is_none_or(Value::is_null);
-    let data = json!({
+    Ok(json!({
         "id": SKILL_SOURCE_ID,
         "revision": entity.version,
         "credentialConfigured": cred_configured,
@@ -784,8 +821,425 @@ async fn handle_skill_source(
         "active": val["active"],
         "createdAt": val["createdAt"],
         "updatedAt": val["updatedAt"],
-    });
-    v4_conditional_read_response(method, headers, &data, request_id)
+    }))
+}
+
+async fn fetch_skill_source_binding(
+    routes: &NativeRoutes,
+    scope: &Scope,
+) -> Result<Option<VersionedEntity>, AutoFetchErr> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(NS_SKILL_SOURCE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(format!("{}{SKILL_SOURCE_ID}", scope.prefix)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    let row = routes
+        .query("record.get", payload)
+        .await
+        .map_err(AutoFetchErr::Storage)?;
+    let entity = decode_entity(scope, SKILL_SOURCE_ID, &row).map_err(AutoFetchErr::Domain)?;
+    if let Some(ref ent) = entity {
+        validate_skill_source_entity(scope, ent).map_err(AutoFetchErr::Domain)?;
+    }
+    Ok(entity)
+}
+
+fn cleanup_obsolete_skill_source_stages(
+    config_dir: &Path,
+    owner_id: i64,
+    tenant: &str,
+    entity: &VersionedEntity,
+) {
+    let prefix = format!("skill.{}_", skill_source_cred_scope(owner_id, tenant));
+    let current_name = entity
+        .value
+        .get("credentialRef")
+        .and_then(Value::as_str)
+        .map(|r| format!("skill.{r}"));
+    for row in crate::routes::fernet::vault_list_entries_raw(config_dir) {
+        let Some(name) = row.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || current_name.as_deref() == Some(name) {
+            continue;
+        }
+        let note = row.get("note").and_then(Value::as_str).unwrap_or("");
+        let parts: Vec<&str> = note.split(':').collect();
+        if parts.len() == 3
+            && parts[0] == "as"
+            && !parts[1].is_empty()
+            && parts[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Ok(stage_rev) = parts[1].parse::<i64>() {
+                if stage_rev < entity.version {
+                    let _ = crate::routes::fernet::vault_delete_entry(config_dir, name);
+                }
+            }
+        }
+    }
+}
+
+async fn handle_skill_source(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(scope) = scope_from_principal(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let entity = match fetch_skill_source_binding(routes, &scope).await {
+        Ok(e) => e,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let Some(entity) = entity else {
+        let data = json!({
+            "id": SKILL_SOURCE_ID,
+            "revision": 0,
+            "environment": "prod",
+            "active": false,
+            "credentialConfigured": false,
+        });
+        return v4_conditional_read_response(method, headers, &data, request_id);
+    };
+    match validate_skill_source_entity(&scope, &entity) {
+        Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),
+        Err(err) => err.into_response(method, path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_skill_source_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(scope) = scope_from_principal(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if body.len() > MAX_REQUEST_BYTES {
+        return v4_payload_too_large(method, MAX_REQUEST_BYTES, path, request_id);
+    }
+    for req_scope in ["automations:read", "automations:manage", "skills:install"] {
+        if !ctx.has_scope(req_scope) {
+            return AutoErr::forbidden(format!("Missing required scope: {req_scope}"))
+                .into_response(method, path, request_id);
+        }
+    }
+    let parsed = match parse_json_body(body, headers, false, true, None) {
+        Ok(map) => map,
+        Err(_) => {
+            return AutoErr::bad_request(
+                "skills_provider_configuration",
+                "Source configuration requires an object",
+            )
+            .into_response(method, path, request_id);
+        }
+    };
+    let has_cred_key = parsed.contains_key("credential");
+    let token_opt: Option<&str> = if has_cred_key {
+        match parsed.get("credential") {
+            Some(Value::Null) => None,
+            Some(Value::String(s))
+                if !s.is_empty()
+                    && s.len() <= 8192
+                    && s.bytes().all(|b| (33..=126).contains(&b)) =>
+            {
+                Some(s.as_str())
+            }
+            _ => {
+                return AutoErr::bad_request(
+                    "skills_provider_configuration",
+                    "Invalid skill source credential",
+                )
+                .into_response(method, path, request_id);
+            }
+        }
+    } else {
+        None
+    };
+
+    let allowed_keys = [
+        "expectedRevision",
+        "requestId",
+        "environment",
+        "active",
+        "credential",
+    ];
+    let unknown_key = parsed.keys().any(|k| !allowed_keys.contains(&k.as_str()));
+    let (Some(expected_rev), Some(req_id), Some(environment), Some(active)) = (
+        parsed
+            .get("expectedRevision")
+            .and_then(is_strict_int)
+            .filter(|v| (0..=SAFE_INTEGER_MAX).contains(v)),
+        parsed
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_request_id(s)),
+        parsed
+            .get("environment")
+            .and_then(Value::as_str)
+            .filter(|e| matches!(*e, "prod" | "test" | "dev")),
+        parsed.get("active").and_then(Value::as_bool),
+    ) else {
+        return AutoErr::bad_request(
+            "invalid_management_request",
+            "Invalid skill source configuration",
+        )
+        .into_response(method, path, request_id);
+    };
+    if unknown_key {
+        return AutoErr::bad_request(
+            "invalid_management_request",
+            "Invalid skill source configuration",
+        )
+        .into_response(method, path, request_id);
+    }
+
+    let current = match fetch_skill_source_binding(routes, &scope).await {
+        Ok(e) => e,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let tenant_str = scope.tenant_opt.clone().unwrap_or_default();
+    let mut reference = current
+        .as_ref()
+        .and_then(|e| e.value.get("credentialRef"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut seal = current
+        .as_ref()
+        .and_then(|e| e.value.get("credentialSeal"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if has_cred_key {
+        if let Some(tok) = token_opt {
+            let Ok(rand_bytes) = crate::routes::fernet::random_bytes(16) else {
+                return AutoErr::bad_request(
+                    "skills_provider_configuration",
+                    "Credential staging is unavailable",
+                )
+                .into_response(method, path, request_id);
+            };
+            let suffix = hex::encode(rand_bytes);
+            reference = Some(format!(
+                "{}_{suffix}",
+                skill_source_cred_scope(scope.owner_id, &tenant_str)
+            ));
+            seal = Some(skill_source_cred_seal(scope.owner_id, &tenant_str, tok));
+        } else {
+            reference = None;
+            seal = None;
+        }
+    }
+
+    if (reference.is_none() != seal.is_none()) || (active && reference.is_none()) {
+        return AutoErr::bad_request(
+            "skills_provider_configuration",
+            "Invalid owned source configuration",
+        )
+        .into_response(method, path, request_id);
+    }
+    if let Some(ref r) = reference {
+        if !is_valid_skill_source_cred_ref(scope.owner_id, &tenant_str, r) {
+            return AutoErr::bad_request(
+                "skills_provider_configuration",
+                "Invalid owned source configuration",
+            )
+            .into_response(method, path, request_id);
+        }
+    }
+
+    let source_key = format!("{}{SKILL_SOURCE_ID}", scope.prefix);
+    let actor = actor_subject_id(ctx, scope.owner_id);
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_str.clone()));
+    payload.insert("source_key".to_owned(), Value::String(source_key));
+    payload.insert("expected_version".to_owned(), Value::from(expected_rev));
+    payload.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+    payload.insert("actor_subject_id".to_owned(), Value::String(actor));
+    payload.insert(
+        "environment".to_owned(),
+        Value::String(environment.to_owned()),
+    );
+    payload.insert("active".to_owned(), Value::Bool(active));
+    payload.insert(
+        "credential_ref".to_owned(),
+        reference.clone().map_or(Value::Null, Value::String),
+    );
+    payload.insert(
+        "credential_seal".to_owned(),
+        seal.clone().map_or(Value::Null, Value::String),
+    );
+    payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+
+    let mut digest_map = payload.clone();
+    digest_map.remove("credential_ref");
+    digest_map.remove("now_ms");
+    let digest = sha256_hex(canonical_json_str(&Value::Object(digest_map)).as_bytes());
+
+    if let Some(ref cur) = current {
+        let cur_cmd_id = cur
+            .value
+            .get("command")
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str);
+        let cur_digest = cur
+            .value
+            .get("command")
+            .and_then(|c| c.get("digest"))
+            .and_then(Value::as_str);
+        if cur.version == expected_rev + 1
+            && cur_cmd_id == Some(req_id)
+            && cur_digest == Some(digest.as_str())
+        {
+            return match validate_skill_source_entity(&scope, cur) {
+                Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+                Err(err) => err.into_response(method, path, request_id),
+            };
+        }
+    }
+
+    let config_dir = routes.config_dir();
+    if let Some(cur) = current.clone() {
+        let cfg = config_dir.clone();
+        let owner = scope.owner_id;
+        let tenant_copy = tenant_str.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_obsolete_skill_source_stages(&cfg, owner, &tenant_copy, &cur);
+        })
+        .await;
+    }
+
+    let staged: Option<String> = if has_cred_key && token_opt.is_some() {
+        reference.as_ref().map(|r| format!("skill.{r}"))
+    } else {
+        None
+    };
+    if let (Some(ref staged_name), Some(tok)) = (&staged, token_opt) {
+        let cfg = config_dir.clone();
+        let name_owned = staged_name.clone();
+        let tok_owned = tok.to_owned();
+        let note = format!("as:{expected_rev}:{digest}");
+        let stage_res = tokio::task::spawn_blocking(move || {
+            crate::routes::fernet::vault_create_entry_unique(
+                &cfg,
+                &name_owned,
+                &tok_owned,
+                Some(&note),
+            )
+        })
+        .await;
+        if !matches!(stage_res, Ok(Ok(_))) {
+            return AutoErr::bad_request(
+                "skills_provider_configuration",
+                "Credential staging is unavailable",
+            )
+            .into_response(method, path, request_id);
+        }
+    }
+
+    let accepted: VersionedEntity = match routes
+        .command("automation.skills.source.update", payload, None)
+        .await
+    {
+        Ok(row) => match decode_entity(&scope, SKILL_SOURCE_ID, &row) {
+            Ok(Some(ent)) => ent,
+            Ok(None) => {
+                return AutoErr::integrity("Skill source acknowledgement is missing")
+                    .into_response(method, path, request_id);
+            }
+            Err(err) => return err.into_response(method, path, request_id),
+        },
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "database_conflict" | "database_invalid_payload" | "database_forbidden"
+            ) =>
+        {
+            if let Some(staged_name) = staged {
+                let cfg = config_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::routes::fernet::vault_delete_entry(&cfg, &staged_name);
+                })
+                .await;
+            }
+            if err.code == "database_conflict" {
+                return AutoErr::conflict("Skill source revision or request changed")
+                    .into_response(method, path, request_id);
+            }
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "database_unavailable" | "database_timeout"
+            ) =>
+        {
+            match fetch_skill_source_binding(routes, &scope).await {
+                Ok(Some(ent))
+                    if ent.version == expected_rev + 1
+                        && ent
+                            .value
+                            .get("command")
+                            .and_then(|c| c.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(req_id)
+                        && ent
+                            .value
+                            .get("command")
+                            .and_then(|c| c.get("digest"))
+                            .and_then(Value::as_str)
+                            == Some(digest.as_str()) =>
+                {
+                    ent
+                }
+                _ => return v4_storage_problem(method, &err, path, request_id, false),
+            }
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+
+    let view = match validate_skill_source_entity(&scope, &accepted) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+
+    let accepted_ref_name = accepted
+        .value
+        .get("credentialRef")
+        .and_then(Value::as_str)
+        .map(|r| format!("skill.{r}"));
+    let cfg = config_dir;
+    let owner = scope.owner_id;
+    let tenant_copy = tenant_str;
+    let accepted_clone = accepted.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(staged_name) = staged {
+            if accepted_ref_name.as_deref() != Some(staged_name.as_str()) {
+                let _ = crate::routes::fernet::vault_delete_entry(&cfg, &staged_name);
+            }
+        }
+        cleanup_obsolete_skill_source_stages(&cfg, owner, &tenant_copy, &accepted_clone);
+    })
+    .await;
+
+    v4_json_response(method, StatusCode::OK, &view, request_id)
 }
 
 async fn handle_definitions(

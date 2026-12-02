@@ -24,8 +24,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, json_bytes_response, parse_json_body, percent_decode_segment, query_param,
-    random_hex, require_owner_id, sort_json_value, tenant_id_str, v4_bad_request,
+    is_personal_deployment, is_split_execution, is_strict_int, json_bytes_response, optional_bool,
+    optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
+    require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
     v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
 };
@@ -93,6 +94,12 @@ enum OrchRoute {
     ListTasks,
     GetOrDeleteTask(String),
     TaskEvents(String),
+    TaskAbort(String),
+    TaskResume(String),
+    RunPoll,
+    RunAbort(String),
+    RunHumanApprove,
+    RunHumanInput,
 }
 
 fn match_route(path: &str) -> Option<OrchRoute> {
@@ -115,6 +122,27 @@ fn match_route(path: &str) -> Option<OrchRoute> {
         ["tasks", raw_run_id, "events"] => {
             Some(OrchRoute::TaskEvents(percent_decode_segment(raw_run_id)?))
         }
+        ["tasks", raw_run_id, "abort"] => {
+            Some(OrchRoute::TaskAbort(percent_decode_segment(raw_run_id)?))
+        }
+        ["tasks", raw_run_id, "resume"] => {
+            Some(OrchRoute::TaskResume(percent_decode_segment(raw_run_id)?))
+        }
+        ["run", "poll", raw_task_id] => {
+            if raw_task_id.is_empty() {
+                return None;
+            }
+            let _ = percent_decode_segment(raw_task_id)?;
+            Some(OrchRoute::RunPoll)
+        }
+        ["run", "abort", raw_task_id] => {
+            if raw_task_id.is_empty() {
+                return None;
+            }
+            Some(OrchRoute::RunAbort(percent_decode_segment(raw_task_id)?))
+        }
+        ["run", "human-approve"] => Some(OrchRoute::RunHumanApprove),
+        ["run", "human-input"] => Some(OrchRoute::RunHumanInput),
         [raw_id] => {
             if RESERVED_ORCH_SINGLE_SEGMENTS.contains(raw_id) {
                 return None;
@@ -127,7 +155,14 @@ fn match_route(path: &str) -> Option<OrchRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
-        Some(OrchRoute::Layout) => method == Method::POST,
+        Some(
+            OrchRoute::Layout
+            | OrchRoute::TaskAbort(_)
+            | OrchRoute::TaskResume(_)
+            | OrchRoute::RunAbort(_)
+            | OrchRoute::RunHumanApprove
+            | OrchRoute::RunHumanInput,
+        ) => method == Method::POST,
         Some(OrchRoute::GetOrDeleteDef(_) | OrchRoute::GetOrDeleteTask(_)) => {
             method == Method::DELETE
         }
@@ -233,6 +268,71 @@ pub(crate) async fn handle(
                 routes, &run_id, method, path, query, headers, principal, request_id,
             )
             .await
+        }
+        OrchRoute::TaskAbort(run_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_abort_task(routes, &run_id, method, path, principal, request_id).await
+        }
+        OrchRoute::TaskResume(run_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_resume_task(routes, &run_id, method, path, principal, request_id).await
+        }
+        OrchRoute::RunPoll => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if routes.has_recent_orch_run_start() {
+                return None;
+            }
+            Some(v4_not_found(method, "not_found", path, request_id))
+        }
+        OrchRoute::RunAbort(task_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if routes.has_recent_orch_run_start() || !is_personal_deployment() {
+                return None;
+            }
+            let mutation = orch_mutation_envelope(
+                "abort_run",
+                false,
+                "not_found",
+                &task_id,
+                "",
+                None,
+                Some(false),
+                false,
+                true,
+            );
+            Some(raw_mutation_error(
+                method,
+                StatusCode::NOT_FOUND,
+                "Run not found",
+                mutation,
+                request_id,
+            ))
+        }
+        OrchRoute::RunHumanApprove => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_run_human_approve(routes, method, path, headers, body, principal, request_id)
+        }
+        OrchRoute::RunHumanInput => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_run_human_input(routes, method, path, headers, body, principal, request_id)
         }
     }
 }
@@ -1196,6 +1296,32 @@ async fn handle_task_events(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn orch_mutation_envelope(
+    action: &str,
+    ok: bool,
+    reason: &str,
+    target_id: &str,
+    resource_status: &str,
+    resource_terminal: Option<bool>,
+    target_exists: Option<bool>,
+    retryable: bool,
+    reconcile_required: bool,
+) -> Value {
+    json!({
+        "format": "tofu.orchestration.mutation/v1",
+        "ok": ok,
+        "action": action,
+        "reason": reason,
+        "target_id": target_id,
+        "resource_status": resource_status,
+        "resource_terminal": resource_terminal,
+        "target_exists": target_exists,
+        "retryable": retryable,
+        "reconcile_required": reconcile_required,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn delete_run_mutation_envelope(
     ok: bool,
     reason: &str,
@@ -1206,18 +1332,283 @@ fn delete_run_mutation_envelope(
     retryable: bool,
     reconcile_required: bool,
 ) -> Value {
-    json!({
-        "format": "tofu.orchestration.mutation/v1",
-        "ok": ok,
-        "action": "delete_run",
-        "reason": reason,
-        "target_id": run_id,
-        "resource_status": resource_status,
-        "resource_terminal": resource_terminal,
-        "target_exists": target_exists,
-        "retryable": retryable,
-        "reconcile_required": reconcile_required,
-    })
+    orch_mutation_envelope(
+        "delete_run",
+        ok,
+        reason,
+        run_id,
+        resource_status,
+        resource_terminal,
+        target_exists,
+        retryable,
+        reconcile_required,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_abort_task(
+    routes: &NativeRoutes,
+    run_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant = tenant_id_str(principal);
+    let mut get_payload = boundary_payload(owner_id, &tenant);
+    get_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let run_opt = match routes.query("orchestration.run.get", get_payload).await {
+        Ok(Value::Null) => None,
+        Ok(Value::Object(obj)) => Some(obj),
+        Ok(_) => None,
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(run) = run_opt else {
+        let mutation = orch_mutation_envelope(
+            "abort_run",
+            false,
+            "not_found",
+            run_id,
+            "",
+            None,
+            Some(false),
+            false,
+            true,
+        );
+        return Some(raw_mutation_error(
+            method,
+            StatusCode::NOT_FOUND,
+            "Run not found",
+            mutation,
+            request_id,
+        ));
+    };
+    let status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_terminal = run.get("terminal").and_then(Value::as_bool) == Some(true)
+        || TERMINAL_RUN_STATUSES.contains(&status.as_str());
+    if is_terminal {
+        let mutation = orch_mutation_envelope(
+            "abort_run",
+            false,
+            "terminal",
+            run_id,
+            &status,
+            Some(true),
+            Some(true),
+            false,
+            true,
+        );
+        return Some(raw_mutation_error(
+            method,
+            StatusCode::CONFLICT,
+            "Run is already terminal",
+            mutation,
+            request_id,
+        ));
+    }
+    None
+}
+
+async fn handle_resume_task(
+    routes: &NativeRoutes,
+    run_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant = tenant_id_str(principal);
+    let mut get_payload = boundary_payload(owner_id, &tenant);
+    get_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    let run_opt = match routes.query("orchestration.run.get", get_payload).await {
+        Ok(Value::Null) => None,
+        Ok(Value::Object(obj)) => Some(obj),
+        Ok(_) => None,
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "RunServiceError",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some(source) = run_opt else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    if source.get("created_by").and_then(Value::as_str) == Some("goal_run") {
+        return None;
+    }
+    let successor_id = format!("recover_{}", &sha256_hex(run_id.as_bytes())[..40]);
+    let mut succ_payload = boundary_payload(owner_id, &tenant);
+    succ_payload.insert("run_id".to_owned(), Value::String(successor_id));
+    match routes.query("orchestration.run.get", succ_payload).await {
+        Ok(Value::Object(_)) => return None,
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let status = source.get("status").and_then(Value::as_str).unwrap_or("");
+    let err_obj = source.get("error").and_then(Value::as_object);
+    let is_interrupted = status == "error"
+        && err_obj.and_then(|e| e.get("kind")).and_then(Value::as_str) == Some("worker_lost")
+        && matches!(
+            err_obj
+                .and_then(|e| e.get("source"))
+                .and_then(Value::as_str),
+            Some("orchestration.startup_recovery" | "orchestration.continuation")
+        );
+    if !is_interrupted {
+        return Some(v4_conflict(
+            method,
+            "Only a run interrupted by restart or continuation handoff can be resumed",
+            path,
+            request_id,
+        ));
+    }
+    None
+}
+
+fn handle_run_human_approve(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(body, headers, false, false, None) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let gate_id = match optional_str(&parsed, "requestId", "", Some(256)) {
+        Ok(s) => s.trim().to_owned(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if gate_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "requestId is required",
+            path,
+            request_id,
+        ));
+    }
+    let _approved = match optional_bool(&parsed, "approved", false) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if gate_id.starts_with("dg.")
+        || is_split_execution()
+        || routes.has_recent_orch_run_start()
+        || routes.has_execution_activity()
+    {
+        return None;
+    }
+    let mutation = orch_mutation_envelope(
+        "approve_gate",
+        false,
+        "not_found",
+        &gate_id,
+        "",
+        None,
+        Some(false),
+        false,
+        true,
+    );
+    Some(raw_mutation_error(
+        method,
+        StatusCode::NOT_FOUND,
+        "Approval request not found or expired",
+        mutation,
+        request_id,
+    ))
+}
+
+fn handle_run_human_input(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(body, headers, false, false, None) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let gate_id = match optional_str(&parsed, "requestId", "", Some(256)) {
+        Ok(s) => s.trim().to_owned(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if gate_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "requestId is required",
+            path,
+            request_id,
+        ));
+    }
+    let response_text = match optional_str(&parsed, "response", "", Some(8000)) {
+        Ok(s) => s,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if response_text.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "response is required",
+            path,
+            request_id,
+        ));
+    }
+    if gate_id.starts_with("dg.")
+        || is_split_execution()
+        || routes.has_recent_orch_run_start()
+        || routes.has_execution_activity()
+    {
+        return None;
+    }
+    let mutation = orch_mutation_envelope(
+        "input_gate",
+        false,
+        "not_found",
+        &gate_id,
+        "",
+        None,
+        Some(false),
+        false,
+        true,
+    );
+    Some(raw_mutation_error(
+        method,
+        StatusCode::NOT_FOUND,
+        "Input request not found or expired",
+        mutation,
+        request_id,
+    ))
 }
 
 fn raw_mutation_error(

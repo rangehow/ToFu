@@ -221,6 +221,14 @@ impl FrontHost {
             }
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
+        if let Some(routes) = &self.native_routes {
+            if matches!(
+                request.uri().path(),
+                "/api/browser/poll" | "/api/v4/browser/poll"
+            ) {
+                routes.note_browser_poll_attempt();
+            }
+        }
         let mut principal: Option<AuthContext> = None;
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
@@ -357,9 +365,13 @@ impl FrontHost {
                 // Dynamic mutation fallthrough (e.g. live running task, project
                 // router provisioning, or external witness verification): forward
                 // the collected request body untouched to the retained Python host.
-                return Ok(self
+                let fallthrough_method = parts.method.clone();
+                Self::record_proxied_liveness(routes, &fallthrough_method, &path);
+                let response = self
                     .proxy_parts(parts, full_body(body_bytes), peer, principal.as_ref(), None)
-                    .await);
+                    .await;
+                Self::record_proxied_liveness(routes, &fallthrough_method, &path);
+                return Ok(response);
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -468,48 +480,121 @@ impl FrontHost {
                 _ => {}
             }
         }
-        let req_path = request.uri().path();
-        let is_desktop_poll = matches!(req_path, "/api/desktop/poll" | "/api/v4/desktop/poll");
-        let is_browser_poll = matches!(req_path, "/api/browser/poll" | "/api/v4/browser/poll");
-        let is_mcp_bridge = matches!(
+        let req_method = request.method().clone();
+        let req_path = request.uri().path().to_owned();
+        if let Some(routes) = &self.native_routes {
+            Self::record_proxied_liveness(routes, &req_method, &req_path);
+        }
+        let response = self.proxy(request, peer, principal.as_ref()).await;
+        if let Some(routes) = &self.native_routes {
+            Self::record_proxied_liveness(routes, &req_method, &req_path);
+        }
+        Ok(response)
+    }
+
+    fn record_proxied_liveness(routes: &NativeRoutes, method: &Method, req_path: &str) {
+        if req_path.starts_with("/api/") || req_path.starts_with("/v1/") {
+            routes.note_proxied_api_traffic();
+        }
+        if matches!(req_path, "/api/desktop/poll" | "/api/v4/desktop/poll") {
+            routes.note_desktop_poll();
+        } else if matches!(req_path, "/api/browser/poll" | "/api/v4/browser/poll") {
+            routes.note_browser_poll();
+            routes.note_browser_poll_attempt();
+        } else if matches!(
             req_path,
             "/api/v4/mcp/connect"
                 | "/api/v4/mcp/disconnect"
                 | "/api/v4/mcp/catalog/install"
                 | "/api/v4/mcp/catalog/uninstall"
                 | "/api/v4/mcp/updates/apply"
-        );
-        let is_daily_report_generate = req_path == "/api/v4/daily-report/generate";
-        let is_probe_cells_start =
-            req_path.starts_with("/api/v4/providers/") && req_path.ends_with("/probe-cells/start");
-        if let Some(routes) = &self.native_routes {
-            if is_desktop_poll {
-                routes.note_desktop_poll();
-            } else if is_browser_poll {
-                routes.note_browser_poll();
-            } else if is_mcp_bridge {
-                routes.note_mcp_bridge_activity();
-            } else if is_daily_report_generate {
-                routes.note_daily_report_generate();
-            } else if is_probe_cells_start {
-                routes.note_probe_cells_start();
-            }
+        ) {
+            routes.note_mcp_bridge_activity();
+        } else if req_path == "/api/v4/daily-report/generate"
+            || req_path == "/api/v4/daily-report"
+            || req_path.starts_with("/api/v4/daily-report/backfill/")
+        {
+            routes.note_daily_report_generate();
+        } else if req_path.starts_with("/api/v4/providers/")
+            && req_path.ends_with("/probe-cells/start")
+        {
+            routes.note_probe_cells_start();
+        } else if req_path == "/api/pdf/vlm-parse" && *method == Method::POST {
+            routes.note_vlm_parse_start();
+        } else if req_path == "/api/v4/oauth/accounts/commands" && *method == Method::POST {
+            routes.note_oauth_accounts_command();
+        } else if matches!(
+            req_path,
+            "/api/v4/database/backend" | "/api/v4/database/migration/cancel"
+        ) && *method == Method::POST
+        {
+            routes.note_database_migration_mutation();
+        } else if matches!(
+            req_path,
+            "/api/v4/paper/translate/start" | "/api/v4/agents/paper/translate"
+        ) && *method == Method::POST
+        {
+            routes.note_paper_translate_start();
+        } else if matches!(
+            req_path,
+            "/api/v4/paper/report/start" | "/api/v4/agents/paper/report"
+        ) && *method == Method::POST
+        {
+            routes.note_paper_report_start();
+        } else if req_path == "/api/v4/paper/podcast/start" && *method == Method::POST {
+            routes.note_paper_podcast_start();
+        } else if req_path == "/api/v4/paper/qa/start" && *method == Method::POST {
+            routes.note_paper_qa_start();
+        } else if matches!(
+            req_path,
+            "/api/v4/paper/recommend/start" | "/api/v4/paper/recommend"
+        ) && *method == Method::POST
+        {
+            routes.note_paper_recommend_start();
+        } else if req_path == "/api/v4/paper/deepen/start" && *method == Method::POST {
+            routes.note_paper_deepen_start();
+        } else if (req_path == "/api/v4/motion/videos"
+            || req_path == "/api/v4/paper/video/start"
+            || (req_path.starts_with("/api/v4/motion/videos/")
+                && (req_path.ends_with("/regen")
+                    || req_path.ends_with("/edit")
+                    || req_path.ends_with("/revert")
+                    || req_path.ends_with("/subtitle-style"))))
+            && *method == Method::POST
+        {
+            routes.note_motion_start();
+        } else if matches!(
+            req_path,
+            "/api/v4/orchestrations/run" | "/api/v4/orchestrations/tasks"
+        ) && *method == Method::POST
+        {
+            routes.note_orch_run_start();
         }
-        let response = self.proxy(request, peer, principal.as_ref()).await;
-        if let Some(routes) = &self.native_routes {
-            if is_desktop_poll {
-                routes.note_desktop_poll();
-            } else if is_browser_poll {
-                routes.note_browser_poll();
-            } else if is_mcp_bridge {
-                routes.note_mcp_bridge_activity();
-            } else if is_daily_report_generate {
-                routes.note_daily_report_generate();
-            } else if is_probe_cells_start {
-                routes.note_probe_cells_start();
-            }
+
+        // Broad execution-activity latch: any proxied request that can spawn
+        // an in-process task, chat turn, agent, swarm, background shell
+        // command, or scheduled/timer execution activates fallthrough for
+        // live task/activity/swarm/human-io routes.
+        if *method == Method::POST
+            && (req_path.starts_with("/api/v4/chat/")
+                || req_path.starts_with("/api/v4/tasks/")
+                || req_path == "/api/v4/agent/run"
+                || req_path.starts_with("/api/v4/agents/")
+                || req_path.starts_with("/api/v4/orchestrations/")
+                || req_path.starts_with("/api/v4/scheduler/")
+                || req_path.starts_with("/api/v4/timer/")
+                || req_path.starts_with("/api/v4/research/")
+                || req_path.starts_with("/api/v4/motion/")
+                || req_path.starts_with("/api/v4/paper/")
+                || req_path.starts_with("/api/v4/translate")
+                || req_path.starts_with("/api/v4/project/coordination/")
+                || req_path.starts_with("/api/v4/project/brain/checkers/run")
+                || req_path.starts_with("/api/v4/conversations/")
+                || req_path.starts_with("/api/v4/channels/outbox/")
+                || req_path.starts_with("/v1/"))
+        {
+            routes.note_execution_activity();
         }
-        Ok(response)
     }
 
     fn health(&self, method: &Method) -> Response<BoxBody> {

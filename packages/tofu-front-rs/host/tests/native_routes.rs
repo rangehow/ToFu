@@ -1962,21 +1962,18 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 5. Login/logout/signup remain proxied to Python.
-    let login_proxy = send_body(
+    // 5. Login/signup/logout/create-user are now native in Wave 6 (`users.rs` 12/12);
+    // verify `POST /api/v4/users/login` validates natively without touching upstream.
+    let login_native = send_body(
         server.addr,
         "POST",
         "/api/v4/users/login",
         &[("Content-Type", "application/json")],
-        br#"{"email":"a@b.c","password":"secret"}"#,
+        br#"{"email":"","password":""}"#,
     )
     .await;
-    assert_eq!(login_proxy.status, 200);
-    assert_eq!(
-        login_proxy.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(login_native.status, 400);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2189,8 +2186,9 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     assert_eq!(del2.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) stay proxied.
-    let vault_proxy = send_body(
+    // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) are now
+    // native in Wave 6 and validate required fields without hitting upstream.
+    let vault_native = send_body(
         server.addr,
         "POST",
         "/api/v4/credentials",
@@ -2201,11 +2199,8 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
         b"{}",
     )
     .await;
-    assert_eq!(vault_proxy.status, 200);
-    assert_eq!(
-        vault_proxy.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(vault_native.status, 400);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2985,7 +2980,7 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
         ("GET", "/api/v4/model-routing"),
         ("GET", "/api/v4/providers/templates"),
         ("PUT", "/api/v4/model-routing"),
-        ("POST", "/api/v4/conversations/conv-diag/compact"),
+        ("POST", "/api/v4/providers"),
     ] {
         let resp = send_body(
             server.addr,

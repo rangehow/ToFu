@@ -27,11 +27,13 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, query_param, require_owner_id, v4_bad_request,
-    v4_conditional_read_response, v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    is_personal_deployment, is_split_execution, percent_decode_segment, query_param,
+    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
+    v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
-use crate::BoxBody;
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -146,10 +148,14 @@ const FOLD_CHILD_MERGE_MAX: usize = 32;
 const LEGACY_STATE_LABEL_MARKERS: [&str; 3] = ["工具结果后", "最终回复后", "Fallback"];
 
 enum TasksRoute {
+    ListTasks,
     ByConv(String),
     ConvWire(String),
     TaskGet(String),
     TaskEvents(String),
+    TaskStream(String),
+    TaskAbort(String),
+    TaskToolResult(String),
     TaskTrace(String),
     TaskRequests(String),
     TaskRequestPayload {
@@ -164,6 +170,9 @@ enum TasksRoute {
 }
 
 fn match_route(path: &str) -> Option<TasksRoute> {
+    if path == "/api/v4/tasks" {
+        return Some(TasksRoute::ListTasks);
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/tasks/by-conv/") {
         if !rest.is_empty() && !rest.contains('/') {
             let conv_id = percent_decode_segment(rest)?;
@@ -195,6 +204,27 @@ fn match_route(path: &str) -> Option<TasksRoute> {
             let task_id = percent_decode_segment(raw_task)?;
             if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
                 return Some(TasksRoute::TaskEvents(task_id));
+            }
+            None
+        }
+        [raw_task, "stream"] => {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskStream(task_id));
+            }
+            None
+        }
+        [raw_task, "abort"] => {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskAbort(task_id));
+            }
+            None
+        }
+        [raw_task, "tool_result"] => {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskToolResult(task_id));
             }
             None
         }
@@ -239,6 +269,14 @@ fn match_route(path: &str) -> Option<TasksRoute> {
     }
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match match_route(path) {
+        Some(TasksRoute::TaskAbort(_) | TasksRoute::TaskToolResult(_)) => *method == Method::POST,
+        Some(TasksRoute::TaskGet(_)) => *method == Method::DELETE,
+        _ => false,
+    }
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -248,11 +286,28 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
     match match_route(path)? {
+        TasksRoute::ListTasks => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if is_split_execution() || routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({ "tasks": [], "total": 0 }),
+                request_id,
+            ))
+        }
         TasksRoute::ByConv(conv_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let decoded_path = format!("/api/v4/tasks/by-conv/{conv_id}");
             handle_by_conv(
                 routes,
@@ -267,6 +322,9 @@ pub(crate) async fn handle(
             .await
         }
         TasksRoute::ConvWire(conv_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let decoded_path = format!("/api/v4/tasks/conv-wire/{conv_id}");
             handle_conv_wire(
                 routes,
@@ -279,21 +337,44 @@ pub(crate) async fn handle(
             )
             .await
         }
-        TasksRoute::TaskGet(task_id) => {
-            let decoded_path = format!("/api/v4/tasks/{task_id}");
-            handle_get_task(
-                routes,
-                method,
-                &decoded_path,
-                &task_id,
-                query,
-                headers,
-                principal,
-                request_id,
-            )
-            .await
-        }
+        TasksRoute::TaskGet(task_id) => match *method {
+            Method::GET | Method::HEAD => {
+                let decoded_path = format!("/api/v4/tasks/{task_id}");
+                handle_get_task(
+                    routes,
+                    method,
+                    &decoded_path,
+                    &task_id,
+                    query,
+                    headers,
+                    principal,
+                    request_id,
+                )
+                .await
+            }
+            Method::DELETE => {
+                let Some(ctx) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if !ctx.has_scope("admin") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Insufficient scope: 'admin' required",
+                        path,
+                        request_id,
+                    ));
+                }
+                if is_split_execution() || routes.has_execution_activity() {
+                    return None;
+                }
+                Some(v4_not_found(method, "Task not found", path, request_id))
+            }
+            _ => None,
+        },
         TasksRoute::TaskEvents(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let decoded_path = format!("/api/v4/tasks/{task_id}/events");
             handle_task_events(
                 routes,
@@ -307,7 +388,44 @@ pub(crate) async fn handle(
             )
             .await
         }
+        TasksRoute::TaskStream(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let decoded_path = format!("/api/v4/tasks/{task_id}/stream");
+            handle_task_stream(
+                routes,
+                method,
+                &decoded_path,
+                &task_id,
+                query,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskAbort(task_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_task_abort(routes, method, path, &task_id, principal, request_id).await
+        }
+        TasksRoute::TaskToolResult(_task_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if is_split_execution() || routes.has_execution_activity() {
+                return None;
+            }
+            Some(v4_not_found(method, "Task not found", path, request_id))
+        }
         TasksRoute::TaskTrace(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let decoded_path = format!("/api/v4/tasks/{task_id}/trace");
             handle_task_trace(
                 routes,
@@ -321,6 +439,9 @@ pub(crate) async fn handle(
             .await
         }
         TasksRoute::TaskRequests(task_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             let decoded_path = format!("/api/v4/tasks/{task_id}/requests");
             Some(
                 handle_task_requests(
@@ -336,6 +457,9 @@ pub(crate) async fn handle(
             )
         }
         TasksRoute::TaskRequestPayload { task_id, round_num } => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_task_request_payload(
                 routes, method, path, &task_id, &round_num, query, headers, principal, request_id,
             )
@@ -346,6 +470,9 @@ pub(crate) async fn handle(
             archive_id,
             part,
         } => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             handle_task_raw_archive(
                 routes,
                 method,
@@ -3572,4 +3699,177 @@ async fn handle_task_raw_archive(
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))
+}
+
+async fn handle_task_stream(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    if has_active_worker_for_task(routes, owner, task_id).await {
+        return None;
+    }
+    let requested_cursor = safe_replay_cursor(query);
+    let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
+        Ok(res) => res,
+        Err(_) => {
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Internal server error",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let Some((record, updated_at_ms)) = owned else {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    };
+    let bounds = match read_event_bounds(routes, task_id).await {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    let Ok(snapshot) = DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
+    else {
+        return None;
+    };
+    if !snapshot.is_terminal() {
+        return None;
+    }
+    if snapshot.retained_count > 128 {
+        return None;
+    }
+    let base_cursor = snapshot.base_cursor;
+    let boundary = snapshot.next_cursor;
+    let effective = requested_cursor.min(boundary).max(base_cursor);
+    let mut sse_out = String::new();
+    let mut saw_terminal_event = false;
+    if effective < boundary {
+        let rows = match read_durable_events(
+            routes,
+            task_id,
+            effective - 1,
+            DURABLE_CHAT_REPLAY_FETCH_LIMIT,
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(_) => return None,
+        };
+        for (seq, val) in rows {
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let mut ev = obj.clone();
+            ev.insert("seq".to_owned(), Value::from(seq));
+            let is_term = ev
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t));
+            let line = serde_json::to_string(&Value::Object(ev)).unwrap_or_else(|_| "{}".into());
+            sse_out.push_str(&format!("id: {seq}\ndata: {line}\n\n"));
+            if is_term {
+                saw_terminal_event = true;
+                break;
+            }
+        }
+    }
+    if !saw_terminal_event {
+        let mut terminal_payload = Map::new();
+        terminal_payload.insert("type".to_owned(), Value::String("done".to_owned()));
+        terminal_payload.insert("status".to_owned(), Value::String(snapshot.status.clone()));
+        if !snapshot.content.is_empty() {
+            terminal_payload.insert(
+                "content".to_owned(),
+                Value::String(snapshot.content.clone()),
+            );
+        }
+        if !snapshot.thinking.is_empty() {
+            terminal_payload.insert(
+                "thinking".to_owned(),
+                Value::String(snapshot.thinking.clone()),
+            );
+        }
+        if let Some(err) = &snapshot.error {
+            terminal_payload.insert("error".to_owned(), err.clone());
+        }
+        if snapshot.completed_at_ms != 0 {
+            terminal_payload.insert(
+                "finishedAt".to_owned(),
+                json!((snapshot.completed_at_ms as f64) / 1000.0),
+            );
+        }
+        if let Some(reason) = snapshot
+            .metadata
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            terminal_payload.insert("finishReason".to_owned(), Value::String(reason.to_owned()));
+        }
+        let line = serde_json::to_string(&Value::Object(terminal_payload))
+            .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
+        sse_out.push_str(&format!("data: {line}\n\n"));
+    }
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(sse_out.into_bytes()))
+    };
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(CACHE_CONTROL, "no-cache")
+            .header("X-Accel-Buffering", "no")
+            .header("X-Request-Id", request_id)
+            .body(body)
+            .unwrap(),
+    )
+}
+
+async fn handle_task_abort(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    task_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if is_split_execution() || routes.has_execution_activity() || !is_personal_deployment() {
+        return None;
+    }
+    if has_active_worker_for_task(routes, owner, task_id).await {
+        return None;
+    }
+    match owned_task_replay_record(routes, task_id, owner, false, false).await {
+        Ok(Some((rec, _))) => {
+            let status = rec
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if status == "running" || status == "pending" {
+                return None;
+            }
+            Some(v4_not_found(method, "Task not found", path, request_id))
+        }
+        Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
+        Err(_) => None,
+    }
 }

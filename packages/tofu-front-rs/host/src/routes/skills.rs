@@ -118,6 +118,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
         Some(SkillsRoute::Delete(_)) => *method == Method::DELETE,
         Some(SkillsRoute::Toggle(_)) | Some(SkillsRoute::Scope(_)) => *method == Method::POST,
+        Some(SkillsRoute::EnvList(_)) => *method == Method::PUT,
         Some(SkillsRoute::EnvDelete(_, _)) => *method == Method::DELETE,
         _ => false,
     }
@@ -156,15 +157,21 @@ pub(crate) async fn handle(
             )
             .await
         }
-        SkillsRoute::EnvList(skill_id) => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+        SkillsRoute::EnvList(skill_id) => match *method {
+            Method::GET | Method::HEAD => {
+                handle_env_list(
+                    routes, method, path, &skill_id, query, headers, principal, request_id,
+                )
+                .await
             }
-            handle_env_list(
-                routes, method, path, &skill_id, query, headers, principal, request_id,
-            )
-            .await
-        }
+            Method::PUT => {
+                handle_env_put(
+                    routes, method, path, &skill_id, query, headers, body, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
         SkillsRoute::EnvDelete(skill_id, env_name) => {
             if *method != Method::DELETE {
                 return None;
@@ -1350,6 +1357,141 @@ async fn handle_env_list(
             request_id,
         )),
         Outcome::Fallback => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_env_put(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    skill_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let project_path = decode_proxy_path_arg(query, "project_path");
+    let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
+    let data_dir = routes.data_dir();
+    let sid_check = skill_id.to_owned();
+    let skill_found = tokio::task::spawn_blocking(move || {
+        find_skill(
+            &data_dir,
+            &sid_check,
+            project_path.as_deref(),
+            skill_ref.as_deref(),
+            owner_user_id,
+        )
+    })
+    .await
+    .ok()??;
+    if skill_found.is_none() {
+        return Some(v4_not_found(
+            method,
+            "Skill package not found",
+            path,
+            request_id,
+        ));
+    }
+
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["name", "value"])) {
+        Ok(map) => map,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let env_name = match parsed.get("name").and_then(Value::as_str).map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => return Some(v4_bad_request(method, "name is required", path, request_id)),
+    };
+    let valid_env_name = {
+        let b = env_name.as_bytes();
+        !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    if !valid_env_name {
+        return Some(v4_bad_request(
+            method,
+            &format!("'{env_name}' is not a valid env var name"),
+            path,
+            request_id,
+        ));
+    }
+    let env_value = match parsed.get("value").and_then(Value::as_str).map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "value is required",
+                path,
+                request_id,
+            ))
+        }
+    };
+    if env_value.len() > crate::routes::fernet::MAX_VAULT_VALUE_BYTES {
+        return Some(v4_bad_request(
+            method,
+            &format!(
+                "value exceeds {} bytes",
+                crate::routes::fernet::MAX_VAULT_VALUE_BYTES
+            ),
+            path,
+            request_id,
+        ));
+    }
+    let config_dir = routes.config_dir();
+    let sid = skill_id.to_owned();
+
+    enum Outcome {
+        Ok(Value),
+        BadRequest(String),
+        Internal(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let norm_sid = norm_skill_id_for_vault(&sid);
+        let entry_name = format!(
+            "skill.u{owner_user_id}.{norm_sid}.{}",
+            env_name.to_ascii_lowercase()
+        );
+        let note = format!("skill {sid} env {}", env_name.to_ascii_uppercase());
+        match crate::routes::fernet::vault_set_entry(
+            &config_dir,
+            &entry_name,
+            &env_value,
+            Some(&note),
+        ) {
+            Ok(mut meta) => {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert(
+                        "name".to_owned(),
+                        Value::String(env_name.to_ascii_uppercase()),
+                    );
+                }
+                Outcome::Ok(meta)
+            }
+            Err(crate::routes::fernet::VaultError::BadInput(msg, _)) => Outcome::BadRequest(msg),
+            Err(crate::routes::fernet::VaultError::Internal(msg)) => Outcome::Internal(msg),
+        }
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        Outcome::Ok(binding) => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "binding": binding }),
+            request_id,
+        )),
+        Outcome::BadRequest(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
+        Outcome::Internal(msg) => Some(crate::routes::v4_internal_error(
+            method, &msg, path, request_id,
+        )),
     }
 }
 

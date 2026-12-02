@@ -45,15 +45,16 @@
 use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 use crate::routes::{
-    http_idempotency_command_id, if_none_match_matches, json_bytes_response, native_error_response,
-    native_storage_error_response, now_millis, parse_json_body, percent_decode_segment, random_hex,
+    http_idempotency_command_id, if_none_match_matches, is_split_execution, is_strict_int,
+    json_bytes_response, native_error_response, native_storage_error_response, now_millis,
+    optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, ETAG};
+use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, ETAG};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -240,10 +241,27 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     if method == Method::POST
         && matches!(
             path,
-            "/api/v4/chat/autopilot/arm" | "/api/v4/chat/autopilot/disarm"
+            "/api/v4/chat/autopilot/arm"
+                | "/api/v4/chat/autopilot/disarm"
+                | "/api/v4/chat/autopilot/kick"
+                | "/api/v4/chat/stdin-response"
+                | "/api/v4/chat/human-response"
         )
     {
         return true;
+    }
+    if method == Method::POST {
+        for prefix in [
+            "/api/v4/chat/abort/",
+            "/api/v4/chat/interrupt-command/",
+            "/api/v4/chat/background-command/",
+        ] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                return !rest.is_empty()
+                    && !rest.contains('/')
+                    && percent_decode_segment(rest).is_some();
+            }
+        }
     }
     if let Some(rest) = path.strip_prefix("/api/v4/conversations/") {
         if rest.is_empty() {
@@ -262,7 +280,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             [raw_id, "settings", "resolve"] => {
                 method == Method::PATCH && percent_decode_segment(raw_id).is_some()
             }
-            [raw_id, "restore"] | [raw_id, "clone"] => {
+            [raw_id, "restore"] | [raw_id, "clone"] | [raw_id, "compact"] => {
                 method == Method::POST && percent_decode_segment(raw_id).is_some()
             }
             ["branches", "classify"] | ["config", "resolve"] | ["settings", "resolve"] => {
@@ -276,7 +294,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                     && percent_decode_segment(raw_id).is_some()
                     && percent_decode_segment(raw_turn).is_some()
             }
-            [raw_id, "turns", raw_turn, "perception"] | [raw_id, "turns", raw_turn, "lanes"] => {
+            [raw_id, "turns", raw_turn, "perception"]
+            | [raw_id, "turns", raw_turn, "lanes"]
+            | [raw_id, "turns", raw_turn, "usage-recovery"] => {
                 method == Method::POST
                     && percent_decode_segment(raw_id).is_some()
                     && percent_decode_segment(raw_turn).is_some()
@@ -356,6 +376,52 @@ pub(crate) async fn handle(
         }
         return handle_autopilot_disarm(routes, method, path, headers, body, principal, request_id)
             .await;
+    }
+    if path == "/api/v4/chat/autopilot/kick" {
+        if method != Method::POST {
+            return None;
+        }
+        return handle_autopilot_kick(routes, method, path, headers, body, principal, request_id)
+            .await;
+    }
+    if path == "/api/v4/chat/stdin-response" {
+        if method != Method::POST {
+            return None;
+        }
+        return handle_chat_stdin_response(
+            routes, method, path, headers, body, principal, request_id,
+        );
+    }
+    if path == "/api/v4/chat/human-response" {
+        if method != Method::POST {
+            return None;
+        }
+        return handle_chat_human_response(
+            routes, method, path, headers, body, principal, request_id,
+        );
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/abort/") {
+        if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
+            let task_id = percent_decode_segment(rest)?;
+            return handle_chat_abort(routes, &task_id, method, path, principal, request_id).await;
+        }
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/interrupt-command/") {
+        if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
+            let _ = percent_decode_segment(rest)?;
+            return handle_chat_interrupt_command(routes, method, path, principal, request_id);
+        }
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/chat/background-command/") {
+        if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
+            let _ = percent_decode_segment(rest)?;
+            return handle_chat_background_command(
+                routes, method, path, headers, body, principal, request_id,
+            );
+        }
+        return None;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/flow-trace/") {
         if !rest.is_empty() && !rest.contains('/') && matches!(method, &Method::GET | &Method::HEAD)
@@ -678,6 +744,16 @@ pub(crate) async fn handle(
             let queue_id = percent_decode_segment(raw_queue_id)?;
             handle_queue_cancel_v3(routes, &conv_id, &queue_id, method, principal, request_id).await
         }
+        [raw_conv_id, "compact"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            handle_compact_conversation(
+                routes, &conv_id, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
         [raw_conv_id, "compact", "scheduled", raw_req_id] => {
             if method != Method::DELETE {
                 return None;
@@ -735,6 +811,25 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        [raw_conv_id, "turns", raw_turn_id, "usage-recovery"] => {
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            let turn_id = percent_decode_segment(raw_turn_id)?;
+            match *method {
+                Method::GET | Method::HEAD => {
+                    handle_usage_recovery_get_v3(
+                        routes, &conv_id, &turn_id, method, principal, request_id,
+                    )
+                    .await
+                }
+                Method::POST => {
+                    handle_usage_recovery_post_v3(
+                        routes, &conv_id, &turn_id, method, headers, body, principal, request_id,
+                    )
+                    .await
+                }
+                _ => None,
+            }
         }
         [raw_conv_id, "turns", raw_turn_id, "tool-results", raw_round] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -8352,6 +8447,913 @@ async fn handle_chat_flow_trace(
         }),
         request_id,
     ))
+}
+
+// ── Wave 6 Chat Control, Compaction & Turn Usage Recovery ─────────────
+
+const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 256;
+const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
+const PROJECT_COORDINATOR_BINDINGS_NAMESPACE: &str = "project.coordinator.bindings.v1";
+
+fn handle_chat_stdin_response(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["eof", "input", "stdinId"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let stdin_id = match optional_str(
+        &parsed,
+        "stdinId",
+        "",
+        Some(MAX_HUMAN_GATE_REQUEST_ID_LENGTH),
+    ) {
+        Ok(s) => s,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if let Err(detail) = optional_bool(&parsed, "eof", false) {
+        return Some(v4_bad_request(method, &detail, path, request_id));
+    }
+    if let Some(raw_input) = parsed.get("input") {
+        if !raw_input.is_null() {
+            let Some(s) = raw_input.as_str() else {
+                return Some(v4_bad_request(
+                    method,
+                    "'input' must be a string",
+                    path,
+                    request_id,
+                ));
+            };
+            if s.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("'input' exceeds {MAX_HUMAN_GATE_RESPONSE_LENGTH} characters"),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+    if stdin_id.is_empty() {
+        return Some(v4_bad_request(method, "No stdinId", path, request_id));
+    }
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    Some(v4_not_found(
+        method,
+        "Stdin request not found or expired",
+        path,
+        request_id,
+    ))
+}
+
+fn handle_chat_human_response(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["guidanceId", "response"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let guidance_id = match optional_str(
+        &parsed,
+        "guidanceId",
+        "",
+        Some(MAX_HUMAN_GATE_REQUEST_ID_LENGTH),
+    ) {
+        Ok(s) => s,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let response_text = match parsed.get("response") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => {
+            if s.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("'response' exceeds {MAX_HUMAN_GATE_RESPONSE_LENGTH} characters"),
+                    path,
+                    request_id,
+                ));
+            }
+            s.clone()
+        }
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "'response' must be a string",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if guidance_id.is_empty() {
+        return Some(v4_bad_request(method, "No guidanceId", path, request_id));
+    }
+    if response_text.trim().is_empty() {
+        return Some(v4_bad_request(method, "No response text", path, request_id));
+    }
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    Some(v4_not_found(
+        method,
+        "Guidance request not found or expired",
+        path,
+        request_id,
+    ))
+}
+
+async fn handle_chat_abort(
+    routes: &NativeRoutes,
+    task_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("include_terminal_payload".to_owned(), Value::Bool(false));
+    payload.insert("include_metadata".to_owned(), Value::Bool(false));
+    match routes.query("task_results.replay_get", payload).await {
+        Ok(Value::Object(obj)) => {
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if status == "running" || status == "pending" {
+                return None;
+            }
+            Some(v4_not_found(method, "Not found", path, request_id))
+        }
+        Ok(_) => Some(v4_not_found(method, "Not found", path, request_id)),
+        Err(_) => None,
+    }
+}
+
+fn handle_chat_interrupt_command(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    Some(v4_not_found(method, "Not found", path, request_id))
+}
+
+fn handle_chat_background_command(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        false,
+        Some(&["roundNum", "toolCallId"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let Some(round_num) = parsed.get("roundNum").and_then(is_strict_int) else {
+        return Some(v4_bad_request(
+            method,
+            "'roundNum' must be an integer",
+            path,
+            request_id,
+        ));
+    };
+    if round_num < 1 {
+        return Some(v4_bad_request(
+            method,
+            "'roundNum' must be >= 1",
+            path,
+            request_id,
+        ));
+    }
+    let tool_call_id = match parsed.get("toolCallId") {
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim().chars().count() <= 256 => {
+            s.trim()
+        }
+        Some(Value::String(s)) if s.trim().chars().count() > 256 => {
+            return Some(v4_bad_request(
+                method,
+                "'toolCallId' exceeds 256 characters",
+                path,
+                request_id,
+            ));
+        }
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "'toolCallId' is required",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let _ = tool_call_id;
+    if is_split_execution() || routes.has_execution_activity() {
+        return None;
+    }
+    Some(v4_not_found(method, "Not found", path, request_id))
+}
+
+async fn handle_autopilot_kick(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["config", "convId"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let conv_id = py_truthy_str(parsed.get("convId")).trim().to_owned();
+    if conv_id.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "convId is required",
+            path,
+            request_id,
+        ));
+    }
+    if is_split_execution()
+        || routes.has_execution_activity()
+        || conversation_has_active_worker_job(routes, owner_id, &conv_id).await
+    {
+        return None;
+    }
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("include_messages".to_owned(), Value::Bool(true));
+    let conv_val = match routes.query("conversation.get", conv_payload).await {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let Some(conv_obj) = conv_val.as_object() else {
+        return Some(v4_conflict(
+            method,
+            "conversation_not_found",
+            path,
+            request_id,
+        ));
+    };
+    let messages = conv_obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if messages.is_empty() {
+        return Some(v4_conflict(method, "conversation_empty", path, request_id));
+    }
+    // Populated idle conversation creates a durable continuation turn and launches Flow/LLM.
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_compact_conversation(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !body.is_empty() {
+        let Ok(raw_str) = std::str::from_utf8(body) else {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "invalid_json",
+                path,
+                request_id,
+            ));
+        };
+        let Ok(parsed_val) = serde_json::from_str::<Value>(raw_str) else {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "invalid_json",
+                path,
+                request_id,
+            ));
+        };
+        if !parsed_val.is_object() {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "invalid_body",
+                path,
+                request_id,
+            ));
+        }
+    }
+    let _ = headers;
+
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    let conv_val = match routes.query("conversation.get", conv_payload).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let Some(conv_obj) = conv_val.as_object() else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "not_found",
+            path,
+            request_id,
+        ));
+    };
+    let settings = conv_obj
+        .get("settings")
+        .or_else(|| conv_obj.get("metadata").and_then(|m| m.get("settings")));
+    let mut protection: Option<(&'static str, &'static str)> = None;
+    if conv_id.starts_with("coordinator-") {
+        protection = Some(("coordinator_context_compaction_unsupported", "coordinator"));
+    } else if let Some(project_path) = settings
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("projectPath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let mut bind_payload = Map::new();
+        bind_payload.insert(
+            "namespace".to_owned(),
+            Value::String(PROJECT_COORDINATOR_BINDINGS_NAMESPACE.to_owned()),
+        );
+        bind_payload.insert(
+            "key".to_owned(),
+            Value::String(format!(
+                "{owner_id}:{}",
+                sha256_hex_bytes(project_path.as_bytes())
+            )),
+        );
+        if let Ok(Value::Object(row)) = routes.query("record.get", bind_payload).await {
+            let ver = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let bound_conv = row
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|v| v.get("conversationId"))
+                .and_then(Value::as_str);
+            if bound_conv == Some(conv_id) {
+                protection = Some(("coordinator_context_compaction_unsupported", "coordinator"));
+            } else if ver > 0 {
+                protection = Some(("project_context_compaction_unsupported", "project"));
+            }
+        }
+    }
+
+    if let Some((reason, prot_label)) = protection {
+        if is_split_execution()
+            || routes.has_execution_activity()
+            || conversation_has_active_worker_job(routes, owner_id, conv_id).await
+        {
+            return None;
+        }
+        let key = format!("{owner_id}:{}", sha256_hex_bytes(conv_id.as_bytes()));
+        let mut get_payload = Map::new();
+        get_payload.insert(
+            "namespace".to_owned(),
+            Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
+        );
+        get_payload.insert("key".to_owned(), Value::String(key.clone()));
+        let existing = match routes.query("record.get", get_payload.clone()).await {
+            Ok(v) => v,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        if let Some(val) = existing
+            .as_object()
+            .and_then(|o| o.get("value"))
+            .and_then(Value::as_object)
+        {
+            if let (Some(req_id), Some(req_at)) = (
+                val.get("requestId").and_then(Value::as_str),
+                val.get("requestedAt").and_then(Value::as_i64),
+            ) {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "scheduled": true,
+                        "alreadyScheduled": true,
+                        "requestId": req_id,
+                        "requestedAt": req_at,
+                        "protection": prot_label,
+                        "appliesAt": "next_reply",
+                    }),
+                    request_id,
+                ));
+            }
+        }
+        let Ok(new_req_id) = random_hex(16) else {
+            return None;
+        };
+        let requested_at = now_millis();
+        let value = json!({
+            "owner": owner_id,
+            "conversationId": conv_id,
+            "requestId": new_req_id,
+            "requestedAt": requested_at,
+            "reason": reason,
+        });
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key));
+        put_payload.insert("value".to_owned(), value);
+        put_payload.insert("expected_version".to_owned(), Value::from(0));
+        let cmd_id = format!("working-view-compaction:{new_req_id}");
+        match routes
+            .command("record.put", put_payload, Some(cmd_id))
+            .await
+        {
+            Ok(_) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "scheduled": true,
+                        "alreadyScheduled": false,
+                        "requestId": new_req_id,
+                        "requestedAt": requested_at,
+                        "protection": prot_label,
+                        "appliesAt": "next_reply",
+                    }),
+                    request_id,
+                ));
+            }
+            Err(err) if err.code == "database_conflict" => {
+                if let Ok(Value::Object(row)) = routes.query("record.get", get_payload).await {
+                    if let Some(val) = row.get("value").and_then(Value::as_object) {
+                        if let (Some(req_id), Some(req_at)) = (
+                            val.get("requestId").and_then(Value::as_str),
+                            val.get("requestedAt").and_then(Value::as_i64),
+                        ) {
+                            return Some(v4_json_response(
+                                method,
+                                StatusCode::OK,
+                                &json!({
+                                    "scheduled": true,
+                                    "alreadyScheduled": true,
+                                    "requestId": req_id,
+                                    "requestedAt": req_at,
+                                    "protection": prot_label,
+                                    "appliesAt": "next_reply",
+                                }),
+                                request_id,
+                            ));
+                        }
+                    }
+                }
+                return None;
+            }
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
+    }
+
+    if is_split_execution()
+        || routes.has_execution_activity()
+        || conversation_has_active_worker_job(routes, owner_id, conv_id).await
+    {
+        return None;
+    }
+    let msg_count = conv_obj
+        .get("msgCount")
+        .or_else(|| conv_obj.get("msg_count"))
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    if msg_count == 0 {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "nothing_to_compact",
+            "nothing_to_compact",
+            path,
+            request_id,
+        ));
+    }
+    // Non-empty ordinary idle conversation calls LLM summarizer -> fall through.
+    None
+}
+
+fn compute_usage_recovery_budget(
+    config: &Map<String, Value>,
+    attempt: &Map<String, Value>,
+) -> Map<String, Value> {
+    let default_max_tokens: i64 = 100_000;
+    let max_tokens_cap: i64 = 9_007_199_254_740_991;
+    let reserve: i64 = match config.get("maxTokens") {
+        Some(Value::Number(n)) if !n.is_f64() => n.as_i64().filter(|&v| v > 0).unwrap_or(4096),
+        _ => 4096,
+    };
+    let sized = 2i64.saturating_mul(reserve);
+    let mut max_tokens = default_max_tokens.max(sized).min(max_tokens_cap);
+    let mut max_tool_calls: i64 = 100;
+    let mut duration_seconds: i64 = 900;
+    if let Some(limits) = config.get("executionLimits").and_then(Value::as_object) {
+        if let Some(cap) = limits.get("max_tokens").and_then(is_strict_int) {
+            if cap >= 0 {
+                max_tokens = max_tokens.min(cap);
+            }
+        }
+        if let Some(cap) = limits.get("max_tool_calls").and_then(is_strict_int) {
+            if cap >= 0 {
+                max_tool_calls = max_tool_calls.min(cap);
+            }
+        }
+        let deadline = limits.get("deadline").and_then(Value::as_f64);
+        let created = attempt.get("createdAt").and_then(Value::as_f64);
+        if let (Some(d), Some(c)) = (deadline, created) {
+            if d.is_finite() && c.is_finite() {
+                let dur = (d - c / 1000.0).ceil() as i64;
+                duration_seconds = duration_seconds.min(dur).max(1);
+            }
+        }
+    }
+    let mut out = Map::new();
+    out.insert("maxTokens".to_owned(), Value::from(max_tokens));
+    out.insert("maxToolCalls".to_owned(), Value::from(max_tool_calls));
+    out.insert("durationSeconds".to_owned(), Value::from(duration_seconds));
+    out
+}
+
+fn usage_recovery_preliminary(
+    conv_id: &str,
+    turn_id: &str,
+    source: &Map<String, Value>,
+    attempt: &Map<String, Value>,
+) -> (&'static str, Map<String, Value>) {
+    let empty_map = Map::new();
+    let projection = source
+        .get("projection")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let config = attempt
+        .get("config")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let budget = compute_usage_recovery_budget(config, attempt);
+    let max_tokens = budget.get("maxTokens").and_then(Value::as_i64).unwrap_or(0);
+    let actor_ok = source.get("actor").and_then(Value::as_str) == Some("assistant");
+    let status_ok = matches!(
+        source.get("status").and_then(Value::as_str),
+        Some("failed" | "interrupted")
+    );
+    let usage_incomplete = projection.get("usageComplete") == Some(&Value::Bool(false));
+    let att_status_ok = matches!(
+        attempt.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "interrupted" | "superseded")
+    );
+    let reason = if !actor_ok || !status_ok || !usage_incomplete || !att_status_ok {
+        "not_applicable"
+    } else if (!json_val_truthy(config.get("model")) && !json_val_truthy(config.get("modelRef")))
+        || max_tokens == 0
+        || attempt.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || attempt.get("conversationId").and_then(Value::as_str) != Some(conv_id)
+    {
+        "configuration_unavailable"
+    } else {
+        "check_operations"
+    };
+    (reason, budget)
+}
+
+async fn load_usage_recovery_source_and_attempt(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    owner_id: i64,
+) -> Result<(Map<String, Value>, Map<String, Value>), RouteStorageError> {
+    let mut turn_payload = Map::new();
+    turn_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    turn_payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    turn_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let turn_val = routes.query("turn.get", turn_payload).await?;
+    let Some(source) = turn_val.as_object().cloned() else {
+        return Err(RouteStorageError::new(
+            "database_not_found",
+            "Turn not found",
+            false,
+            None,
+            None,
+        ));
+    };
+    let attempt = if let Some(att_id) = source
+        .get("currentAttemptId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let mut att_payload = Map::new();
+        att_payload.insert("attempt_id".to_owned(), Value::String(att_id.to_owned()));
+        att_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        att_payload.insert("include_execution_config".to_owned(), Value::Bool(true));
+        match routes.query("attempt.get", att_payload).await {
+            Ok(Value::Object(m)) => m,
+            Ok(_) => Map::new(),
+            Err(err) => return Err(err),
+        }
+    } else {
+        Map::new()
+    };
+    Ok((source, attempt))
+}
+
+fn build_usage_recovery_preview(
+    conv_id: &str,
+    turn_id: &str,
+    source_proj_rev: i64,
+    reason: &str,
+    budget: &Map<String, Value>,
+) -> Value {
+    let mut b = budget.clone();
+    let mt = b
+        .get("maxTokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(1);
+    b.insert("maxTokens".to_owned(), Value::from(mt));
+    json!({
+        "ok": true,
+        "conversationId": conv_id,
+        "sourceTurnId": turn_id,
+        "sourceProjectionRevision": source_proj_rev,
+        "state": if reason == "ready" { "ready" } else { "blocked" },
+        "reason": reason,
+        "budget": Value::Object(b),
+    })
+}
+
+async fn handle_usage_recovery_get_v3(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    method: &Method,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        let mut resp = native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            None,
+            request_id,
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        return Some(resp);
+    };
+    let (source, attempt) =
+        match load_usage_recovery_source_and_attempt(routes, conv_id, turn_id, owner_id).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let mut resp = native_turn_command_error(
+                    method,
+                    &err,
+                    "turn.usage_recovery.inspect",
+                    request_id,
+                );
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+                return Some(resp);
+            }
+        };
+    let (reason, budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
+    if reason == "check_operations" {
+        return None;
+    }
+    let proj_rev = source
+        .get("projectionRevision")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let preview = build_usage_recovery_preview(conv_id, turn_id, proj_rev, reason, &budget);
+    let mut resp = raw_v3_ok(method, &preview);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Some(resp)
+}
+
+fn raw_v3_lifecycle_conflict(
+    method: &Method,
+    code: &str,
+    message: &str,
+    source: &Map<String, Value>,
+) -> Response<BoxBody> {
+    let mut conflict_turn = Map::new();
+    for field in [
+        "conversationId",
+        "turnId",
+        "currentAttemptId",
+        "projectionRevision",
+    ] {
+        if let Some(v) = source.get(field) {
+            conflict_turn.insert(field.to_owned(), v.clone());
+        }
+    }
+    let mut payload = Map::new();
+    payload.insert("ok".to_owned(), Value::Bool(false));
+    payload.insert(
+        "error".to_owned(),
+        json!({ "kind": code, "message": message }),
+    );
+    if !conflict_turn.is_empty() {
+        payload.insert("conflictTurn".to_owned(), Value::Object(conflict_turn));
+    }
+    let bytes =
+        serde_json::to_vec(&Value::Object(payload)).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    json_bytes_response(method, StatusCode::CONFLICT, bytes, None, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_usage_recovery_post_v3(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    turn_id: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(native_error_response(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            None,
+            request_id,
+        ));
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        false,
+        Some(&[
+            "commandId",
+            "expectedProjectionRevision",
+            "confirmed",
+            "budget",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                &detail,
+                None,
+                request_id,
+            ));
+        }
+    };
+    let cmd_ok = parsed
+        .get("commandId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 256);
+    let expected_rev = parsed
+        .get("expectedProjectionRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 0);
+    let confirmed_ok = parsed.get("confirmed") == Some(&Value::Bool(true));
+    let budget_ok = parsed
+        .get("budget")
+        .and_then(Value::as_object)
+        .is_some_and(|b| {
+            b.len() == 3
+                && b.get("maxTokens")
+                    .and_then(is_strict_int)
+                    .is_some_and(|v| (1..=9_007_199_254_740_991).contains(&v))
+                && b.get("maxToolCalls")
+                    .and_then(is_strict_int)
+                    .is_some_and(|v| (0..=9_007_199_254_740_991).contains(&v))
+                && b.get("durationSeconds")
+                    .and_then(is_strict_int)
+                    .is_some_and(|v| (1..=86_400).contains(&v))
+        });
+    if !cmd_ok || expected_rev.is_none() || !confirmed_ok || !budget_ok {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "RecoverUsageRequest contract violation",
+            None,
+            request_id,
+        ));
+    }
+    let expected_rev = expected_rev.unwrap();
+
+    let (source, attempt) =
+        match load_usage_recovery_source_and_attempt(routes, conv_id, turn_id, owner_id).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Some(native_turn_command_error(
+                    method,
+                    &err,
+                    "turn.usage_recovery",
+                    request_id,
+                ));
+            }
+        };
+    let (reason, _budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
+    let source_rev = source
+        .get("projectionRevision")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    if expected_rev != source_rev {
+        return Some(raw_v3_lifecycle_conflict(
+            method,
+            "projection_conflict",
+            "Saved progress changed. Check recovery again.",
+            &source,
+        ));
+    }
+    if reason != "check_operations" {
+        return Some(raw_v3_lifecycle_conflict(
+            method,
+            "usage_recovery_blocked",
+            reason,
+            &source,
+        ));
+    }
+    // Ready / check_operations creates a new turn and starts execution -> fall through.
+    None
 }
 
 #[cfg(test)]

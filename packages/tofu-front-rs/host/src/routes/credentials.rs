@@ -14,11 +14,15 @@
 //!   vault in `lib/credentials_vault.py`, not bearer API keys).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::routes::fernet::{
+    vault_delete_entry, vault_get_entry, vault_normalize_name, vault_set_entry, VaultError,
+};
 use crate::routes::{
     now_seconds, optional_bool, optional_int, optional_list_str, optional_str, parse_json_body,
     percent_decode_segment, random_hex, require_owner_id, require_str, sha256_hex, tenant_id_str,
-    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -60,11 +64,37 @@ fn match_key_id_path(path: &str) -> Option<String> {
     Some(decoded)
 }
 
+fn match_vault_name_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/credentials/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    percent_decode_segment(rest)
+}
+
+fn match_vault_reveal_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/credentials/")?;
+    let raw = rest.strip_suffix("/reveal")?;
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    percent_decode_segment(raw)
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     if path == "/api/v4/keys" && method == Method::POST {
         return true;
     }
     if matches!(method, &Method::PATCH | &Method::DELETE) && match_key_id_path(path).is_some() {
+        return true;
+    }
+    if path == "/api/v4/credentials" && *method == Method::POST {
+        return true;
+    }
+    if *method == Method::DELETE && match_vault_name_path(path).is_some() {
+        return true;
+    }
+    if *method == Method::POST && match_vault_reveal_path(path).is_some() {
         return true;
     }
     false
@@ -80,10 +110,34 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if path == "/api/v4/credentials" {
-        if !matches!(method, &Method::GET | &Method::HEAD) {
+        return match *method {
+            Method::GET | Method::HEAD => {
+                handle_list_vault_credentials(routes, method, headers, principal, request_id).await
+            }
+            Method::POST => Some(
+                handle_set_vault_credential(routes, method, headers, body, principal, request_id)
+                    .await,
+            ),
+            _ => None,
+        };
+    }
+    if let Some(name) = match_vault_reveal_path(path) {
+        if *method != Method::POST {
             return None;
         }
-        return handle_list_vault_credentials(routes, method, headers, principal, request_id).await;
+        return Some(
+            handle_reveal_vault_credential(routes, method, path, &name, principal, request_id)
+                .await,
+        );
+    }
+    if let Some(name) = match_vault_name_path(path) {
+        if *method != Method::DELETE {
+            return None;
+        }
+        return Some(
+            handle_delete_vault_credential(routes, method, path, &name, principal, request_id)
+                .await,
+        );
     }
     if path == "/api/v4/keys/whoami" {
         if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -227,6 +281,141 @@ async fn handle_list_vault_credentials(
         &json!({ "credentials": result }),
         request_id,
     ))
+}
+
+async fn handle_set_vault_credential(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/credentials";
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, instance, request_id);
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["name", "note", "value"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let name = match parsed.get("name").and_then(Value::as_str).map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => return v4_bad_request(method, "name is required", instance, request_id),
+    };
+    let value = match parsed.get("value").and_then(Value::as_str).map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_owned(),
+        _ => return v4_bad_request(method, "value is required", instance, request_id),
+    };
+    let note: Option<String> = match parsed.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => Some(other.to_string()),
+    };
+    if is_managed_vault_name(&name) {
+        return v4_forbidden(
+            method,
+            "Managed provider credentials require owned source configuration",
+            instance,
+            request_id,
+        );
+    }
+    let config_dir = routes.config_dir();
+    let res = tokio::task::spawn_blocking(move || {
+        vault_set_entry(&config_dir, &name, &value, note.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(meta)) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "credential": meta }),
+            request_id,
+        ),
+        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, instance, request_id),
+        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, instance, request_id),
+        Err(err) => v4_internal_error(method, &err.to_string(), instance, request_id),
+    }
+}
+
+async fn handle_delete_vault_credential(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    name: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if is_managed_vault_name(name) {
+        return v4_not_found(method, "Unknown credential", path, request_id);
+    }
+    let config_dir = routes.config_dir();
+    let owned_name = name.to_owned();
+    let res =
+        tokio::task::spawn_blocking(move || vault_delete_entry(&config_dir, &owned_name)).await;
+    match res {
+        Ok(Ok(true)) => {
+            v4_json_response(method, StatusCode::OK, &json!({ "name": name }), request_id)
+        }
+        Ok(Ok(false)) => v4_not_found(
+            method,
+            &format!("Unknown credential: {name}"),
+            path,
+            request_id,
+        ),
+        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, path, request_id),
+        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
+        Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
+    }
+}
+
+async fn handle_reveal_vault_credential(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    name: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let normalized = match vault_normalize_name(name) {
+        Ok(n) => n,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    if is_managed_vault_name(&normalized) {
+        return v4_not_found(method, "Unknown credential", path, request_id);
+    }
+    let config_dir = routes.config_dir();
+    let lookup_name = normalized.clone();
+    let res = tokio::task::spawn_blocking(move || vault_get_entry(&config_dir, &lookup_name)).await;
+    match res {
+        Ok(Ok(Some(value))) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "name": normalized, "value": value }),
+            request_id,
+        ),
+        Ok(Ok(None)) => v4_not_found(
+            method,
+            &format!("Unknown credential: {normalized}"),
+            path,
+            request_id,
+        ),
+        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, path, request_id),
+        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
+        Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
+    }
 }
 
 fn handle_whoami(

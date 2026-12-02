@@ -1,0 +1,271 @@
+//! Strict dispatch argument translation, error envelopes, and client routing (`lib/browser/dispatch.py`).
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use crate::error::BrowserError;
+use crate::url_util::{py_json_dumps_pretty, val_to_str};
+
+pub const SNAKE_TO_WIRE: &[(&str, &str)] = &[
+    ("tab_id", "tabId"),
+    ("tab_ids", "tabIds"),
+    ("max_chars", "maxChars"),
+    ("max_results", "maxResults"),
+    ("max_elements", "maxElements"),
+    ("max_scrolls", "maxScrolls"),
+    ("max_pages", "maxPages"),
+    ("observe_ms", "observeMs"),
+    ("max_depth", "maxDepth"),
+    ("session_ttl_ms", "sessionTtlMs"),
+    ("await_promise", "awaitPromise"),
+    ("context_id", "contextId"),
+    ("source_url", "sourceUrl"),
+    ("line_number", "lineNumber"),
+    ("column_number", "columnNumber"),
+    ("breakpoint_id", "breakpointId"),
+    ("call_frame_id", "callFrameId"),
+    ("script_id", "scriptId"),
+    ("session_id", "sessionId"),
+    ("full_page", "fullPage"),
+    ("right_click", "rightClick"),
+    ("scroll_to", "scrollTo"),
+    ("wait_for_load", "waitForLoad"),
+    ("wait_ms", "waitMs"),
+    ("timeout_ms", "timeoutMs"),
+    ("new_tab", "newTab"),
+    ("clear_first", "clearFirst"),
+];
+
+static FETCH_SLASH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bfetch\s*\(\s*['"`]/"#).expect("fetch slash regex"));
+
+pub fn normalize_browser_args(fn_args: &Value) -> Result<Value, BrowserError> {
+    let Some(map) = fn_args.as_object() else {
+        return Err(BrowserError::value_error(
+            "Browser tool arguments must be an object",
+        ));
+    };
+    let mut wire_keys = BTreeSet::new();
+    for (_, wire) in SNAKE_TO_WIRE {
+        if map.contains_key(*wire) {
+            wire_keys.insert(*wire);
+        }
+    }
+    if !wire_keys.is_empty() {
+        let joined: Vec<&str> = wire_keys.into_iter().collect();
+        return Err(BrowserError::value_error(format!(
+            "Browser tool arguments must use snake_case: {}",
+            joined.join(", ")
+        )));
+    }
+    let mut out = map.clone();
+    for (snake, wire) in SNAKE_TO_WIRE {
+        if let Some(val) = out.shift_remove(*snake) {
+            out.insert((*wire).to_owned(), val);
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+pub fn origin_relative_js_requires_explicit_tab(fn_name: &str, fn_args: &Value) -> bool {
+    if fn_name != "browser_execute_js" {
+        return false;
+    }
+    let Some(map) = fn_args.as_object() else {
+        return false;
+    };
+    if map.get("tabId").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    let code = val_to_str(map.get("code"));
+    for m in FETCH_SLASH_RE.find_iter(&code) {
+        // Negative lookahead `(?!/)`: next byte after matched `/` must NOT be `/`
+        if code.as_bytes().get(m.end()) != Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn terminal_access_error_spec(
+    code: &str,
+    exc_message: &str,
+    domain: &str,
+    fn_name: &str,
+    fn_args: Option<&Value>,
+) -> Value {
+    let dom = if domain.is_empty() {
+        "unknown-domain"
+    } else {
+        domain
+    };
+    let tab_id = fn_args
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("tabId").or_else(|| m.get("tab_id")))
+        .filter(|v| !v.is_null());
+    let target = match tab_id {
+        Some(tid) => format!("tab #{} on {dom}", val_to_str(Some(tid))),
+        None => dom.to_owned(),
+    };
+    let (message, next_action) = if code == "browser_write_authorization_required" {
+        let msg = if fn_name == "browser_execute_js" {
+            format!(
+                "browser_execute_js is treated as a browser write because arbitrary JavaScript can mutate the page. Write authorization is missing for {target}."
+            )
+        } else {
+            exc_message.to_owned()
+        };
+        let next = format!(
+            "Check that {target} is intended. If wrong, call browser_list_tabs and retry with explicit tab_id. If correct, ask the user to grant browser access. For read-only work use browser_read_page or browser_research_page."
+        );
+        (msg, next)
+    } else {
+        (
+            exc_message.to_owned(),
+            format!(
+                "Stop this browser action and verify the owner, device, and access policy for {target} before retrying."
+            ),
+        )
+    };
+    json!({
+        "code": code,
+        "retryable": false,
+        "message": message,
+        "next_action": next_action,
+    })
+}
+
+pub fn route_unpinned_client(owned: &[Value], default_client: Option<&str>) -> Value {
+    if owned.len() == 1 {
+        let cid = val_to_str(owned[0].get("client_id"));
+        return json!({"client_id": cid, "refusal": null});
+    }
+    let mut name_list: Vec<String> = owned
+        .iter()
+        .map(|row| {
+            let cid = val_to_str(row.get("client_id"));
+            let name = val_to_str(row.get("name"));
+            let display = if name.is_empty() { &cid } else { &name };
+            format!("{display} ({cid})")
+        })
+        .collect();
+    name_list.sort();
+    let names = name_list.join(", ");
+    if let Some(def) = default_client {
+        if !def.is_empty() {
+            if owned
+                .iter()
+                .any(|row| val_to_str(row.get("client_id")) == def)
+            {
+                return json!({"client_id": def, "refusal": null});
+            }
+            return json!({
+                "client_id": null,
+                "refusal": {
+                    "code": "device_offline",
+                    "retryable": true,
+                    "message": format!("Your default browser {def} is not connected; it is not replaced by another one. Connected browsers: {names}."),
+                    "next_action": "Report this connection blocker, or ask the owner to change the default browser on the Devices page.",
+                }
+            });
+        }
+    }
+    json!({
+        "client_id": null,
+        "refusal": {
+            "code": "device_ambiguous",
+            "retryable": false,
+            "message": format!("{} of your browsers are connected ({names}), the conversation pins none and no default browser is marked, so nothing was sent.", owned.len()),
+            "next_action": "Ask the owner to mark a default browser on the Devices page (PUT /api/v4/devices/defaults) or to pin one browser for this conversation.",
+        }
+    })
+}
+
+pub fn format_advanced_result(fn_name: &str, result: &Value, receipt: &str) -> String {
+    let Some(map) = result.as_object() else {
+        return format!("{}{receipt}", val_to_str(Some(result)));
+    };
+    if map.get("success").and_then(Value::as_bool).unwrap_or(false) {
+        let steps = map
+            .get("steps_completed")
+            .filter(|v| !v.is_null())
+            .map(|v| val_to_str(Some(v)))
+            .unwrap_or_else(|| "?".to_owned());
+        let mut parts = vec![format!("{fn_name} succeeded ({steps} steps)")];
+        if let Some(details) = map.get("details") {
+            let non_empty = match details {
+                Value::Object(m) => !m.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::String(s) => !s.is_empty(),
+                Value::Null | Value::Bool(false) => false,
+                _ => true,
+            };
+            if non_empty {
+                parts.push(py_json_dumps_pretty(details));
+            }
+        }
+        return format!("{}{receipt}", parts.join("\n"));
+    }
+    let err = map
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown error");
+    let steps = map
+        .get("steps_completed")
+        .filter(|v| !v.is_null())
+        .map(|v| val_to_str(Some(v)))
+        .unwrap_or_else(|| "0".to_owned());
+    format!("{fn_name} failed: {err} (completed {steps} steps){receipt}")
+}
+
+pub fn pick_most_recent_client(owned: &[Value]) -> String {
+    owned
+        .iter()
+        .max_by(|a, b| {
+            let la = a.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0);
+            let lb = b.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0);
+            la.total_cmp(&lb)
+        })
+        .map(|row| val_to_str(row.get("client_id")))
+        .unwrap_or_default()
+}
+
+/// Normalize a route-key payload for consistent validation across dispatch/resolve.
+pub fn validate_dispatch_owner(owner_user_id: &str) -> bool {
+    crate::url_util::is_valid_positive_owner(owner_user_id)
+}
+
+#[allow(dead_code)]
+fn _keep_map_import(_: &Map<String, Value>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_args() {
+        let out = normalize_browser_args(&json!({"tab_id": 7, "full_page": false})).unwrap();
+        assert_eq!(out["tabId"], 7);
+        assert_eq!(out["fullPage"], false);
+        assert!(normalize_browser_args(&json!({"tabId": 7})).is_err());
+    }
+
+    #[test]
+    fn test_origin_relative_fetch() {
+        assert!(origin_relative_js_requires_explicit_tab(
+            "browser_execute_js",
+            &json!({"code": "fetch('/api/items')"})
+        ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_execute_js",
+            &json!({"code": "fetch('//cdn.example/a.js')"})
+        ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_execute_js",
+            &json!({"tabId": 1, "code": "fetch('/api/items')"})
+        ));
+    }
+}

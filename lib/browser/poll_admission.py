@@ -1,19 +1,13 @@
-"""Exact browser HTTP request ownership; authentication remains middleware-owned.
-
-Legacy rate/concurrency constructor options are accepted but cannot reject
-requests. Only live leases are retained and release is idempotent. Credentials
-are reduced to keyed fingerprints; no payload or credential enters diagnostics.
-Protocol validity belongs to the current authenticated poll frame, never a
-previous request's cooldown or a client-supplied header hint.
-"""
+"""Exact browser HTTP request ownership; authentication remains middleware-owned (Rust-backed)."""
 from __future__ import annotations
-import hashlib
-import hmac
-import secrets
+
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
+
+from . import _rust_bridge
+
 
 @dataclass(frozen=True, slots=True)
 class BrowserPollAdmissionDecision:
@@ -22,45 +16,63 @@ class BrowserPollAdmissionDecision:
     retry_after_seconds: int = 0
     client_protocol_version: int = 0
 
+
 @dataclass(slots=True)
 class BrowserPollLease:
     credential_fingerprint: str
     owner_user_id: str = ''
     released: bool = False
-    identity: str = field(default_factory=lambda: secrets.token_hex(16))
+    identity: str = ''
+
 
 class BrowserPollAdmission:
     """Account for live requests without admission/rate/TTL quotas."""
+
     def __init__(self, *, max_inflight=None, max_bucket_entries=None,
                  credential_rpm=120, owner_rpm=None, global_rpm=None,
-                 protocol_cooldown_seconds=60, clock: Callable[[], float]=time.monotonic):
-        self._salt = secrets.token_bytes(32)
+                 protocol_cooldown_seconds=60, clock: Callable[[], float] = time.monotonic):
         self._lock = threading.Lock()
+        self._handle: int = int(_rust_bridge.call('poll_admission_create')['handle'])
         self._leases: dict[str, BrowserPollLease] = {}
 
-    def enter(self, *, credential: object, peer: object='',
-              reported_protocol_version: object=0):
-        material = str(credential or '').encode('utf-8', errors='replace')
-        fingerprint = hmac.new(self._salt, material, hashlib.sha256).hexdigest()[:32]
-        lease = BrowserPollLease(fingerprint)
+    def __del__(self) -> None:
+        h = getattr(self, '_handle', 0)
+        bridge = _rust_bridge
+        if h and bridge is not None:
+            bridge.queue_drop('poll_admission_drop', {'handle': h})
+
+    def enter(self, *, credential: object, peer: object = '',
+              reported_protocol_version: object = 0):
+        res = _rust_bridge.call('poll_admission_enter', {
+            'handle': self._handle,
+            'credential': '' if credential is None else str(credential),
+        })
+        lease = BrowserPollLease(
+            credential_fingerprint=str(res['state']),
+            identity=str(res['identity']),
+        )
         with self._lock:
             self._leases[lease.identity] = lease
         return BrowserPollAdmissionDecision(True), lease
 
     def admit_owner(self, lease, *, owner_user_id):
-        owner = str(owner_user_id or '').strip()
-        if not owner.isdigit() or int(owner) < 1:
-            raise ValueError('owner_user_id must be a positive integer')
         with self._lock:
             if self._leases.get(lease.identity) is not lease:
-                raise RuntimeError('Browser poll lease is released or belongs to another controller')
-            if lease.owner_user_id and lease.owner_user_id != owner:
-                raise RuntimeError('Browser poll lease owner cannot change')
-            lease.owner_user_id = owner
+                res = _rust_bridge.call('poll_admission_admit_owner', {
+                    'handle': self._handle,
+                    'identity': '',
+                    'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                })
+                return BrowserPollAdmissionDecision(True)
+            res = _rust_bridge.call('poll_admission_admit_owner', {
+                'handle': self._handle,
+                'identity': lease.identity,
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+            })
+            lease.owner_user_id = str(res['owner_user_id'])
         return BrowserPollAdmissionDecision(True)
 
     def note_protocol_rejection(self, *, credential, client_protocol_version=0):
-        # Compatibility hook: the authenticated frame owns protocol validation.
         return None
 
     def release(self, lease):
@@ -71,23 +83,17 @@ class BrowserPollAdmission:
                 return
             if self._leases.get(lease.identity) is not lease:
                 raise RuntimeError('Browser poll lease belongs to another controller')
-            self._leases.pop(lease.identity)
+            _rust_bridge.call('poll_admission_release', {
+                'handle': self._handle, 'identity': lease.identity,
+            })
+            self._leases.pop(lease.identity, None)
             lease.released = True
 
     def snapshot(self):
-        with self._lock:
-            return {
-                'active': len(self._leases),
-                'activeCredentials': len({value.credential_fingerprint for value in self._leases.values()}),
-                'activeOwners': len({value.owner_user_id for value in self._leases.values() if value.owner_user_id}),
-                'credentialBuckets': 0, 'ownerBuckets': 0, 'protocolCooldowns': 0,
-                'rejections': {},
-                'limits': {name: 0 for name in ('maxInflight', 'maxInflightPerCredential',
-                    'maxInflightPerOwner', 'credentialRpm', 'ownerRpm', 'globalRpm', 'stateEntries')},
-            }
+        return _rust_bridge.call('poll_admission_snapshot', {'handle': self._handle})
+
 
 _controller_lock = threading.Lock()
-
 _controller: BrowserPollAdmission | None = None
 
 

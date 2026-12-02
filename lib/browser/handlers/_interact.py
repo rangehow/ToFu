@@ -7,6 +7,7 @@ authority.
 import json
 import re
 
+from lib.browser import _rust_bridge
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -44,19 +45,8 @@ def _retarget_if_tab_gone(note, tab_id, fn_args, runtime):
 
 
 def _trusted_suffix(result):
-    """Annotate how an input was delivered (extension >= 4.6.0 reports it).
-
-    Trusted CDP events pass isTrusted checks (and real CSS :hover); the
-    synthetic fallback does not — the model needs to know which happened
-    when a click "did nothing".
-    """
-    trusted = result.get('trusted')
-    if trusted is True:
-        return ' [trusted CDP input]'
-    if trusted is False:
-        reason = result.get('fallbackReason') or 'CDP unavailable'
-        return f' [synthetic fallback: {reason}]'
-    return ''  # pre-4.6.0 extension — no annotation on the wire
+    """Annotate how an input was delivered (extension >= 4.6.0 reports it)."""
+    return str(_rust_bridge.call('handlers_trusted_suffix', {'result': result}, sanitize=True))
 
 
 def _read_elements(fn_args, runtime):
@@ -68,8 +58,7 @@ def _read_elements(fn_args, runtime):
         'maxElements': fn_args.get('maxElements', 200),
         'viewport': fn_args.get('viewport', False),
     }
-    result, error = runtime.send(
-        'get_interactive_elements', params, timeout=15)
+    result, error = runtime.send('get_interactive_elements', params, timeout=15)
     if error:
         return f'Error getting elements from tab {tab_id}: {error}'
     from ._tabs import _result_url_allowed
@@ -79,33 +68,36 @@ def _read_elements(fn_args, runtime):
         from lib.browser.presentation import BrowserPresentation
         presentation = BrowserPresentation(runtime.owner_user_id)
         elements = result.get('elements', [])
-        title = presentation.text(result.get('title', ''))
-        url = presentation.url(result.get('url', ''))
-        total = result.get('total', len(elements))
-        lines = [f'Tab: {title}', f'URL: {url}',
-                 f'Interactive elements ({len(elements)} shown, {total} total):\n']
-        for i, el in enumerate(elements):
-            tag = el.get('tag', '?')
-            text = presentation.text(el.get('text', ''))
-            selector = presentation.text(el.get('selector', '')[:512])
-            role = el.get('role', '')
-            extra_parts = []
-            if role: extra_parts.append(f'role={presentation.text(str(role))}')
+        projected = []
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            row = {
+                'tag': el.get('tag', '?'),
+                'text': presentation.text(el.get('text', '')),
+                'selector': presentation.text(el.get('selector', '')[:512]),
+                'pointer': bool(el.get('pointer')),
+                'disabled': bool(el.get('disabled')),
+            }
+            if el.get('role'):
+                row['role'] = presentation.text(str(el['role']))
             if el.get('href'):
-                extra_parts.append(f'href={presentation.url(el["href"])[:80]}')
-            if el.get('type'): extra_parts.append(f'type={presentation.text(el["type"])}')
+                row['href'] = presentation.url(el['href'])
+            if el.get('type'):
+                row['type'] = presentation.text(el['type'])
             if el.get('ariaLabel'):
-                extra_parts.append(f'aria-label="{presentation.text(el["ariaLabel"])}"')
-            if el.get('title'): extra_parts.append(f'title="{presentation.text(el["title"])}"')
+                row['ariaLabel'] = presentation.text(el['ariaLabel'])
+            if el.get('title'):
+                row['title'] = presentation.text(el['title'])
             if el.get('placeholder'):
-                extra_parts.append(f'placeholder="{presentation.text(el["placeholder"])}"')
-            if el.get('pointer'): extra_parts.append('cursor-pointer')
-            if el.get('disabled'): extra_parts.append('DISABLED')
-            extra = f' ({", ".join(extra_parts)})' if extra_parts else ''
-            display_text = f' "{text[:60]}"' if text else ''
-            lines.append(f'  [{i+1}] <{tag}>{display_text}{extra}')
-            lines.append(f'       selector: {selector}')
-        return '\n'.join(lines)
+                row['placeholder'] = presentation.text(el['placeholder'])
+            projected.append(row)
+        return str(_rust_bridge.call('handlers_format_interactive', {
+            'title': presentation.text(result.get('title', '')),
+            'url': presentation.url(result.get('url', '')),
+            'total': int(result.get('total', len(elements))),
+            'elements': projected,
+        }, sanitize=True))
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -355,18 +347,13 @@ def _handle_check(fn_args, runtime):
     if error:
         return f'Error setting checked in tab {tab_id}: {error}'
     if isinstance(result, dict):
-        if result.get('applied'):
-            state = result.get('checked')
-            role = result.get('role', 'checkbox')
-            already = ' (already in that state)' if result.get('already') else ''
-            receipt = action_receipt(
-                tab_id, before, route_key=runtime.route_key, send=runtime.send)
-            return (f'Set {role} to {"checked" if state else "unchecked"}'
-                    f' (selector: {selector}){already}{receipt}')
-        code = result.get('targetCode')
-        code_note = f' [{code}]' if code else ''
-        return (f'Check failed: {result.get("error", "unknown error")}'
-                f'{code_note}')
+        receipt = (
+            action_receipt(tab_id, before, route_key=runtime.route_key, send=runtime.send)
+            if result.get('applied') else ''
+        )
+        return str(_rust_bridge.call('handlers_format_check', {
+            'result': result, 'selector': str(selector), 'receipt': receipt,
+        }, sanitize=True))
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -440,21 +427,8 @@ def _handle_scroll(fn_args, runtime):
     result, error = runtime.send('scroll_page', params, timeout=10)
     if error:
         return f'Error scrolling in tab {tab_id}: {error}'
-    if not isinstance(result, dict) or not result.get('scrolled'):
-        reason = result.get('error', 'unknown error') if isinstance(result, dict) \
-            else 'unknown error'
-        return f'Scroll failed: {reason}'
-    if result.get('method') == 'scrollIntoView':
-        return (f'Scrolled "{selector}" into view '
-                f'(scrollY {result.get("scrollY")}, '
-                f'{result.get("scrollPercent")}% down the page).')
-    direction = result.get('direction', params.get('direction', 'down'))
-    moved = result.get('pixelsMoved', 0)
-    boundary = ''
-    if result.get('atBottom'):
-        boundary = ' — reached the bottom of the page'
-    elif result.get('atTop'):
-        boundary = ' — reached the top of the page'
-    return (f'Scrolled {direction} {moved}px '
-            f'(scrollY {result.get("scrollY")}, '
-            f'{result.get("scrollPercent")}% down the page){boundary}.')
+    return str(_rust_bridge.call('handlers_format_scroll', {
+        'result': result,
+        'selector': selector,
+        'direction': str(params.get('direction', 'down')),
+    }, sanitize=True))

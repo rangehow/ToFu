@@ -269,12 +269,21 @@ def _with_capability_availability(result, task, catalog, fn_args, task_cfg=None)
         return result
     from lib.mcp.connector_guidance import connector_search_availability
     from lib.tools.environment_capabilities import environment_search_availability
+    from lib.tools.gateway import disabled_tool_search_availability
     from lib.tools.optional_plugins import bundled_plugin_search_availability
+    _disabled_evidence = disabled_tool_search_availability(
+        str(fn_args.get('query') or ''),
+        str(fn_args.get('namespace') or ''),
+        task.get('_disabledTools') or (task_cfg or {}).get('disabledTools') or (),
+        task.get('_disabledCatalogToolNames') or (),
+        task.get('_executableToolNamespaceByName') or {},
+    )
     evidence = [
         *connector_search_availability(
             int(task.get('_userId') or 0), str(fn_args.get('query') or ''),
             str(fn_args.get('namespace') or ''),
             (task.get('_executableToolNamespaceByName') or {}).values()),
+        *_disabled_evidence,
         *bundled_plugin_search_availability(
             task_cfg or {}, fn_args.get('query'),
             fn_args.get('namespace'), (_schema_name(tool) for tool in catalog)),
@@ -817,6 +826,7 @@ def _execute_program(
                 if '_toolContractDocumentsByName' in task else None))
         child_counter += 1
         if error:
+            error = _annotate_disabled_gateway_error(task, error)
             from lib.tasks_pkg.tool_call_outcome import (
                 audit_gateway_rejected_call)
             audit_gateway_rejected_call(task, error, source='execute_program')
@@ -851,6 +861,8 @@ def _execute_program(
                     task.get('_toolContractDocumentsByName')
                     if '_toolContractDocumentsByName' in task else None))
             child_counter += 1
+            if error:
+                error = _annotate_disabled_gateway_error(task, error)
             prepared.append((raw, call_row, error))
             if error:
                 errors.append(error)
@@ -994,6 +1006,39 @@ def _execute_program(
         project_program_run(task, run, llm_round=llm_round, terminal=True)
 
 
+def _annotate_disabled_gateway_error(
+    task: dict[str, Any], error: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(error, dict):
+        return error
+    disabled = task.get('_disabledTools')
+    if not disabled:
+        return error
+    attempted = str(error.get('attempted') or error.get('name') or '').strip()
+    if not attempted:
+        return error
+    from lib.tools.gateway import matching_disabled_rule
+    ns = str((task.get('_executableToolNamespaceByName') or {}).get(attempted) or '')
+    matched = matching_disabled_rule(attempted, ns, disabled)
+    if not matched:
+        return error
+    return {
+        **error,
+        'code': 'tool_disabled_by_user',
+        'reason': 'disabled_by_user',
+        'retryable': False,
+        'disabled_rule': matched,
+        'message': (
+            f"Tool '{attempted}' was disabled by the user for this conversation "
+            f"(rule '{matched}') and cannot be executed."
+        ),
+        'retry_hint': (
+            'Do not call this tool again in this conversation unless the user '
+            're-enables it.'
+        ),
+    }
+
+
 def _nonretryable_batch_error(results):
     """Classify only a nonempty batch of explicit settled terminal failures."""
     from lib.tools.result_envelope import nonretryable_batch_error, tool_result_error
@@ -1069,11 +1114,15 @@ def handle_execute_tools(
             'warnings': normalized['warnings'],
         }
         if normalized['errors']:
+            annotated_errors = [
+                _annotate_disabled_gateway_error(task, _norm_error)
+                for _norm_error in normalized['errors']
+            ]
             payload['status'] = 'error'
-            payload['errors'] = normalized['errors']
+            payload['errors'] = annotated_errors
             from lib.tasks_pkg.tool_call_outcome import (
                 audit_gateway_rejected_call)
-            for _norm_error in normalized['errors']:
+            for _norm_error in annotated_errors:
                 audit_gateway_rejected_call(
                     task, _norm_error, source='execute_calls')
         elif normalized['program'] is not None:

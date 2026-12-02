@@ -30871,3 +30871,12 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
   color: var(--text-primary);
   border-color: transparent;
 }
+/* Always-present inline controls for conversation-scoped tool addition/deletion.
+ * Pure design-token CSS (adapts automatically across dark and light themes). */
+.conv-tools-trigger.has-active{color:var(--warning-text);border-color:var(--warning-border);background:var(--warning-bg)}
+.conv-tools-disabled-badge{background:var(--warning-text);color:var(--bg-primary)}
+.ptool-reject-disable-btn{display:inline-flex;align-items:center;gap:var(--space-1);padding:var(--space-1) var(--space-3);border-radius:6px;border:1px solid var(--warning-border);background:var(--warning-bg);color:var(--warning-text);font-size:var(--font-size-xs);font-weight:var(--weight-semibold);cursor:pointer;font-family:inherit;transition:color .18s ease,background-color .18s ease,border-color .18s ease}
+.ptool-reject-disable-btn:hover{background:color-mix(in srgb,var(--warning-text) 18%,transparent);border-color:color-mix(in srgb,var(--warning-text) 52%,transparent)}
+.ptool-tool-search-disable-btn{flex-shrink:0;padding:0 var(--space-2);border-radius:4px;border:1px solid var(--border-light);background:transparent;color:var(--text-tertiary);font-size:var(--font-size-xs);font-weight:var(--weight-semibold);line-height:1.5;cursor:pointer;transition:color .15s ease,background-color .15s ease,border-color .15s ease}
+.ptool-tool-search-disable-btn:hover{color:var(--warning-text);border-color:var(--warning-border);background:var(--warning-bg)}
+.ptool-tool-search-disable-btn.is-disabled{color:var(--error-text);border-color:var(--error-border);background:color-mix(in srgb,var(--error-text) 12%,transparent)}

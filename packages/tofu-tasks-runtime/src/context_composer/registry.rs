@@ -355,6 +355,16 @@ pub fn all_specs(working_facts_max_tokens: Option<i64>) -> Vec<RegistrySpec> {
             ..base_spec("project_path_change", "platform.environment.transition", "required_routing", "Observed path transition, never first sight or steady state")
         },
         RegistrySpec {
+            authority: "platform",
+            priority: 78,
+            max_tokens: Some(450),
+            required: true,
+            provenance_field: "toolCatalogDelta",
+            silent_absence_reasons: &["initial_turn", "no_tool_change"],
+            presentation: p("systemNote.reasonToolCatalogDelta", "info", "Tool changes", "wrench"),
+            ..base_spec("tool_catalog_delta", "tools.lifecycle", "required_routing", "Observed tool addition or removal transition vs previous turn baseline; never Turn 1 or steady state")
+        },
+        RegistrySpec {
             priority: 40,
             max_tokens: Some(700),
             layer: "evidence",
@@ -596,6 +606,7 @@ pub fn lookup_block_spec(block_id: &str) -> Option<RegistrySpec> {
     }
     for prefix in [
         "project_path_change",
+        "tool_catalog_delta",
         "modified_files",
         "project_scoped_rules",
     ] {

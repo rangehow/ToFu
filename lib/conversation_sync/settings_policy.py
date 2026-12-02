@@ -22,8 +22,13 @@ CATALOG_SETTING_KEYS = frozenset(
     if spec.get("catalog")
 )
 MCP_WIRE_DECLARATIONS_SETTING_KEY = "_mcpWireDeclarations"
+TOOL_WIRE_BASELINE_SETTING_KEY = "_toolWireBaseline"
 PRIVATE_CONVERSATION_SETTING_KEYS = (
-    frozenset({MCP_WIRE_DECLARATIONS_SETTING_KEY, "_portableImport"})
+    frozenset({
+        MCP_WIRE_DECLARATIONS_SETTING_KEY,
+        TOOL_WIRE_BASELINE_SETTING_KEY,
+        "_portableImport",
+    })
     | RESERVED_EXECUTION_FIELDS
 )
 _PRIVATE_KEYS_SORTED = sorted(PRIVATE_CONVERSATION_SETTING_KEYS)

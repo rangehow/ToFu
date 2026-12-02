@@ -95,3 +95,5 @@ def attach_tool_request_metadata(task, body, messages, tool_list, *, model, roun
     body['_tool_searchable_count'] = int(task.get('_toolSearchableCount') or 0)
     body['_tool_search_mode'] = str(task.get('_toolSearchMode') or body.get('_tool_search_mode') or 'local')
     body['_tool_search_fail_open'] = bool(task.get('_tool_search_fail_open'))
+    body['_soft_revoked_wire_tool_names'] = list(task.get('_softRevokedWireToolNames') or [])
+    body['_keep_gateway_on_wire'] = bool(task.get('_keepGatewayOnWire'))

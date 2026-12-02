@@ -14,11 +14,12 @@ pub const FRAME_LIMIT_FRAGMENT: &str = "frame exceeds the size limit";
 pub const SETTLEABLE_BUDGET_REFUSAL: &str =
     "Turn reconstructed state exceeds its settleable snapshot budget";
 
-pub const PROVENANCE_FIELDS: [(&str, &str); 7] = [
+pub const PROVENANCE_FIELDS: [(&str, &str); 8] = [
     ("_memoryPrefetch", "memoryPrefetch"),
     ("_mcpLoginHint", "mcpLoginHint"),
     ("_mcpToolsDelta", "mcpToolsDelta"),
     ("_projectPathChange", "projectPathChange"),
+    ("_toolCatalogDelta", "toolCatalogDelta"),
     ("_preferencesApplied", "preferencesApplied"),
     ("_preferencesLearned", "preferencesLearned"),
     ("_relatedConversations", "relatedConversations"),

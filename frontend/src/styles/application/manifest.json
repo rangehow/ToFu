@@ -581,6 +581,10 @@
     {
       "path": "39-shell-polish.css",
       "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
+    },
+    {
+      "path": "38-tool-lifecycle-controls.css",
+      "responsibility": "Always-present inline controls for conversation-scoped tool addition and deletion"
     }
   ],
   "deferredSections": [
@@ -741,6 +745,11 @@
       "path": "41-commercial-gate.css",
       "responsibility": "Lazy artisanal ToFu Studio commercial export and inline Ed25519 upgrade gate sheet",
       "featureEntry": "frontend/src/features/licensing/upgrade-gate.ts"
+    },
+    {
+      "path": "38-conversation-tools.css",
+      "responsibility": "Demand-loaded popover for conversation-scoped tool addition and deletion",
+      "featureEntry": "frontend/src/features/conversation-tools.ts"
     }
   ]
 }

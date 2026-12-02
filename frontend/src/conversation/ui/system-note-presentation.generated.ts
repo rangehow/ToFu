@@ -70,6 +70,7 @@ export const SYSTEM_NOTE_REASON_PRESENTATION: Readonly<
   "task_state_v1": { labelKey: "systemNote.reasonTaskState", tone: "info", fallback: "Task state", glyph: "checkCircle" },
   "terminal_recovery": { labelKey: "systemNote.reasonTerminalRecovery", tone: "info", fallback: "Terminal recovery", glyph: "refreshCw" },
   "todo_incomplete": { labelKey: "systemNote.reasonTodoIncomplete", tone: "ok", fallback: "Checklist continuation", glyph: "checkCircle" },
+  "tool_catalog_delta": { labelKey: "systemNote.reasonToolCatalogDelta", tone: "info", fallback: "Tool changes", glyph: "wrench" },
   "tool_progress": { labelKey: "systemNote.reasonToolProgress", tone: "warn", fallback: "No progress", glyph: "refresh" },
   "tool_repeat_reminder": { labelKey: "systemNote.reasonToolRepeat", tone: "warn", fallback: "Repeated call", glyph: "refreshCw" },
   "tool_stagnation": { labelKey: "systemNote.reasonToolStagnation", tone: "err", fallback: "Stagnation", glyph: "alertTriangle" },
@@ -369,6 +370,12 @@ export const SYSTEM_NOTE_DISPLAY_POLICY: Readonly<Record<string, SystemNoteDispl
     "groupContext": true,
     "noteKind": "todo-continuation",
     "provenanceField": ""
+  },
+  "tool_catalog_delta": {
+    "authority": "platform",
+    "groupContext": true,
+    "noteKind": "context-injection",
+    "provenanceField": "toolCatalogDelta"
   },
   "tool_progress": {
     "authority": "workflow",

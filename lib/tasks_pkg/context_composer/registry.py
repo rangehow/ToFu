@@ -125,7 +125,7 @@ def block_spec(block_id: str) -> InjectionSpec | None:
     spec = INJECTION_REGISTRY.get(block_id)
     if spec:
         return spec
-    for prefix in ('project_path_change', 'modified_files', 'project_scoped_rules'):
+    for prefix in ('project_path_change', 'tool_catalog_delta', 'modified_files', 'project_scoped_rules'):
         if block_id.startswith(prefix + '_'):
             return INJECTION_REGISTRY[prefix]
     return None

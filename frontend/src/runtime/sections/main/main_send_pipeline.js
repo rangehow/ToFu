@@ -317,6 +317,21 @@ async function sendMessage() {
     showToast(t('boot.sendPaused'), 'info');
     return;
   }
+  // Local composer slash command: `/tools` opens the conversation tools
+  // manager popover directly without sending a chat message.
+  {
+    const _slashInput = document.getElementById('userInput');
+    const _slashText = (_slashInput?.value || '').trim().toLowerCase();
+    if ((_slashText === '/tools' || _slashText === '/mcp')
+        && pendingImages.length === 0 && pendingVideos.length === 0) {
+      if (_slashInput) {
+        _slashInput.value = '';
+        _slashInput.style.height = 'auto';
+      }
+      runtimeScope.toggleConvToolsPopover?.(null, _slashText === '/mcp' ? 'mcp' : '');
+      return;
+    }
+  }
   /* A stale restore can carry both flags. Plan wins so direct artifact
    * generation cannot bypass the backend's read-only authority. */
   if (imageGenMode && !planMode) {

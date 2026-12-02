@@ -120,6 +120,51 @@ pub fn mark_execute_freeform_plan(entries: &[Value], enabled: bool) -> Vec<Value
     ops
 }
 
+/// Computes an OpenAI Responses `allowed_tools` `tool_choice` restriction when
+/// soft-revoked tools remain frozen on the top-level wire for KV prefix cache
+/// stability and the route supports `allowed_tools`.
+///
+/// Never overrides an explicit non-`"auto"` `tool_choice` (such as a named tool
+/// or `"none"`/`"required"`). Returns `None` when no restriction is needed.
+pub fn compute_allowed_tools_choice(
+    wire_names: &[String],
+    soft_revoked: &HashSet<String>,
+    existing_choice: Option<&Value>,
+    route_supports_allowed_tools: bool,
+) -> Option<Value> {
+    if !route_supports_allowed_tools || soft_revoked.is_empty() || wire_names.is_empty() {
+        return None;
+    }
+    if let Some(choice) = existing_choice {
+        if !choice.is_null() && choice.as_str() != Some("auto") {
+            return None;
+        }
+    }
+    let mut allowed: Vec<Value> = Vec::with_capacity(wire_names.len());
+    let mut has_revoked_on_wire = false;
+    for name in wire_names {
+        if name.is_empty() {
+            continue;
+        }
+        if soft_revoked.contains(name.as_str()) {
+            has_revoked_on_wire = true;
+            continue;
+        }
+        allowed.push(json!({"type": "function", "name": name}));
+    }
+    if !has_revoked_on_wire {
+        return None;
+    }
+    if allowed.is_empty() {
+        return Some(Value::String("none".to_owned()));
+    }
+    Some(json!({
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": allowed,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +180,32 @@ mod tests {
         let kept = fit_tool_name_budget_indices(&names, 25, &req).unwrap();
         assert_eq!(kept, vec![0, 2]);
         assert!(fit_tool_name_budget_indices(&names, 100, &req).is_none());
+    }
+
+    #[test]
+    fn test_compute_allowed_tools_choice_masks_soft_revoked_wire_tools() {
+        let wire = vec![
+            "read_files".to_owned(),
+            "edit_file".to_owned(),
+            "search_tools".to_owned(),
+            "execute".to_owned(),
+        ];
+        let revoked: HashSet<String> = ["edit_file".to_owned()].into_iter().collect();
+        // Disabled route => None
+        assert!(compute_allowed_tools_choice(&wire, &revoked, None, false).is_none());
+        // Explicit named choice => untouched
+        let named = json!({"type": "function", "function": {"name": "read_files"}});
+        assert!(compute_allowed_tools_choice(&wire, &revoked, Some(&named), true).is_none());
+        // Supported route + default choice => allowed_tools excluding edit_file
+        let choice = compute_allowed_tools_choice(&wire, &revoked, None, true).unwrap();
+        assert_eq!(choice["type"], "allowed_tools");
+        assert_eq!(choice["mode"], "auto");
+        let names: Vec<&str> = choice["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["read_files", "search_tools", "execute"]);
     }
 }

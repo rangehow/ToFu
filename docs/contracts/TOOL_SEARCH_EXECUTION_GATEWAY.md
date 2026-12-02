@@ -123,6 +123,25 @@ return JSON.parse(second.output);
 
 **Problem:** 打包可选插件（`production`/`papers`/`image_generation`/`local_models`）由 allow-list 控制，部署未启用时工具从可执行目录消失，模型搜索 `produce_slides` / PPT 只得到零结果，无法区分“工具名不存在”和“能力未启用”，也不知道应开哪个开关。**Decision:** `lib/tools/optional_plugins.py::bundled_plugin_search_availability` 复用 `resolve_enabled_plugins` 的同一判定，只读投影到 `capability_availability`，按插件聚合（`namespace`=插件名，`reason_code=bundled_plugin_not_enabled`，`tool_name`/`matched_tools` 指向命中的休眠工具，`recovery_hint` 携带该插件声明的 `gate` 与 `TOFU_DEFAULT_TOOL_PLUGINS` / `config.plugins` 启用方式）。namespace 等于插件名或查询含声明的独有工具/产品别名时才触发；插件已启用、工具已在可执行目录或无关查询不产生证据，命中真实休眠名时清除 `missing_name`。普通 `search_tools` 与程序内 `catalog.search` 走同一路径（`task_cfg` 传入请求配置）。**Alternatives rejected:** 默认开启内置插件破坏本契约的 fail-closed 隔离；披露休眠 schema 误导权限；BM25/关键词匹配会在通用能力词上误报。证据不授予执行权限、不启动插件。Verify with `tests/tools/test_bundled_plugin_discovery.py`。
 
+## 会话级工具动态增删与前缀保持（2026-12-02）
+
+**Problem:** 会话进行中动态新增工具、用户临时停用某个工具/工具族/MCP 服务器，或中途开关 Plan Mode 时，若直接增删或重排顶层 wire `tools` 数组，会立刻击穿所有 Provider 的提示词 KV 缓存前缀（工具声明位于缓存前缀最顶端）；若只靠提示词告知停用而不做硬拦截，则模型仍可能调用已停用工具。
+
+**Decision:** 工具生命周期协调引擎统一由纯 Rust 实现（`packages/tofu-tools/src/tool_lifecycle.rs`、`packages/tofu-tasks-runtime`、`packages/tofu-llm`、`packages/tofu-turn-lifecycle`），Python 仅保留既有桥接边界薄胶水：
+
+1. **会话级停用规则 `disabledTools`**（`contracts/conversation_settings_v1.json`）：支持精确工具名、MCP 服务器通配符（`mcp__<server>__*`）和工具族通配符（`namespace:<ns>`）；保护网关工具（`search_tools`、`execute`、`execute_tools`、`execute_program`）永不可被停用。
+2. **私有对话 wire 基线 `_toolWireBaseline`**：按 `(ownerUserId, conversationId, compactionBoundary)` 隔离存入私有 conversation settings（`PRIVATE_CONVERSATION_SETTING_KEYS` / `tofu-sql-authority` / `tofu-storage-client` 统一对公开 API 脱敏，不可被外部 PATCH 覆盖或跨会话复用）。
+   - **首轮 / 压缩后首轮（无有效基线）**：已停用工具与 Plan Mode 禁止工具直接从 `wire_tools` 与 `executable_tool_catalog` 物理剔除。
+   - **第 2+ 轮（存在冻结基线）**：
+     - **工具删除 / Plan Mode 切换（软撤销）**：保留顶层 wire `tools` 数组与顺序逐字节不变，同时从 `executable_tool_catalog` 硬剔除（`refresh_root_mcp_authority` 同样遵守停用规则）；直接调用在 dispatch 层返回 `kind="tool_unavailable", reason="disabled_by_user", retryable=false`（或 Plan Mode `plan_mode_blocked`），经 `execute` 调用返回 `code="tool_disabled_by_user", retryable=false`，`search_tools` 返回 `capability_availability`（`reason_code="tool_disabled_by_user"`）而非 `missing_name`。
+     - **工具新增（延后发现）**：新加入的非必需工具不插入顶层 wire `tools`，保持 `searchable` 策略经 `search_tools` + `execute` 调用，`keep_gateway_on_wire=true` 保证网关工具常驻。
+     - **OpenAI Responses 路由硬掩码**：在已验证支持 `responses_allowed_tools` 的官方 Responses 路由上，存在软撤销 wire 工具时由 `tofu-llm` 自动附加 `tool_choice: {type: "allowed_tools", mode: "auto", tools: [...]}`，在解码期即禁止调用软撤销工具而不改写 `tools` 声明前缀。
+     - **压缩时物理 GC**：Layer-2 压缩推进 `compactionBoundary` 并清空 `_toolWireBaseline`，压缩后下一轮自然物理回收软撤销工具的旧 schema。
+3. **尾部增量通知 `<tool_catalog_delta>`**：Context Composer 仅在相对上一轮发生真实工具集合变化时于对话尾部追加 `tool_catalog_delta_<instance>` 块并输出 `TurnProvenance.toolCatalogDelta` 芯片；首轮与稳态轮次静默不发，严格遵守 2026-11-13 MCP search-only 契约（未向模型披露的 MCP 工具增删或整服停用不向正文泄露未搜索过的 MCP 目录名）。
+4. **前端交互**：Composer 工具栏新增「工具」浮层（`#convToolsTrigger`，亦支持 `/tools` 与 `/mcp` 斜杠命令），支持按会话查看已停用规则、本会话已调用/已发现工具以及完整工具族与 MCP 服务器分组并一键停用/整组停用/恢复；待审批卡片新增「拒绝并停用」，`search_tools` 卡片新增内联「停用/已停用」按钮。
+
+**Alternatives rejected:** 直接增删顶层 `tools` 会使长对话中途每次调整都重算整段前缀 KV 缓存；仅靠 prompt 提醒而不从 `executable_tool_catalog` 硬撤销无法阻止模型误调用；把所有新增/停用的 MCP 工具名广播进 `<tool_catalog_delta>` 会违反 2026-11-13 MCP search-only 零泄露约束；在所有兼容 Responses 路由无条件发送 `allowed_tools` 会被不支持该字段的代理拒绝。规格：`tests/tools/test_prefix_stable_tool_lifecycle.py`、`packages/tofu-tools/src/tool_lifecycle.rs`、`frontend/src/features/conversation-tools/controller.test.ts`。
+
 ## 搜索结果展示
 
 Previously saved generic cached search rows may recover their presentation from the same round’s successful retained `toolContent` JSON (at most 65,536 characters). This is a bounded, render-only compatibility adapter: native catalog/availability rows and explicit totals take precedence; malformed, oversized, non-search or unfinished rounds are not reinterpreted. It never writes Turn state, changes revisions, or reruns tools. A revision-free server read repair of running Turns was rejected because it would alter the base of subsequent projection patches.

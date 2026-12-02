@@ -161,6 +161,12 @@ miss.
 
 MCP tools are search-only (owner decision 2026-11-13, [tools_execution.md](modules/tools_execution.md#mcp-boundary)): no MCP schema, name or listing is sent eagerly; the whole connected catalog stays Tool Search/dispatch authority behind `search_tools`/`execute_tools`. There is no exposure setting: `mcpToolExposure`, `mcpActiveToolLimit` and `mcpInlineToolLimit` were removed. On a default headless request with one MCP server connected this removed one schema and every “mcp” mention (85 prompt tokens), and made the request independent of host MCP configuration.
 
+### 1b. Prefix-stable mid-conversation tool addition & deletion
+
+**Problem:** Disabling a tool, toggling Plan Mode, or adding a new tool on Turn 2+ previously mutated the top-level wire `tools` array, invalidating the entire upstream KV prompt-cache prefix because tool schemas precede the conversation messages.
+**Decision:** The Rust lifecycle reconciler (`packages/tofu-tools/src/tool_lifecycle.rs`) freezes a per-`(ownerUserId, conversationId, compactionBoundary)` private `_toolWireBaseline` after Turn 1. On Turn 2+, deletions and Plan Mode toggles keep wire `tools` byte-identical (soft revocation on wire, hard revocation in `executable_tool_catalog`, dispatch, and `execute`, plus native `tool_choice.allowed_tools` masking on verified official OpenAI Responses routes via `packages/tofu-llm/src/tool_wire.rs`); newly added non-required tools stay behind `search_tools`/`execute` (`searchable`); and `context_composer` appends a compact tail `<tool_catalog_delta>` block only when the active set changes. Layer-2 compaction resets `_toolWireBaseline`, physically garbage-collecting soft-revoked schemas on the next fresh prefix.
+**Alternatives rejected:** Rewriting top-level `tools` mid-conversation destroys warm KV cache prefixes; waiting for compaction before enforcing revocation leaves disabled tools callable. Spec: `tests/tools/test_prefix_stable_tool_lifecycle.py` and [TOOL_SEARCH_EXECUTION_GATEWAY.md](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#会话级工具动态增删与前缀保持2026-12-02).
+
 ### 2. Compaction timing
 
 Automatic semantic L2 compaction uses the existing route-window safety trigger,

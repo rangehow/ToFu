@@ -418,16 +418,23 @@ export function createToolSearchPresentation(
             escapeHtmlText(snippet)
           }</div>`
           : '';
+        const matchedName = stringField(item, 'toolName')
+          || stringField(item, 'title')
+          || 'tool';
+        const toggleBtnHtml = matchedName
+          && matchedName !== 'tool'
+          && matchedName !== 'search_tools'
+          && matchedName !== 'execute'
+          && matchedName !== 'execute_tools'
+          && matchedName !== 'execute_program'
+          ? `\n          <button type="button" class="ptool-tool-search-disable-btn" data-tool-name="${escapeHtmlText(matchedName)}" data-tofu-action="event.stopPropagation();toggleConversationToolDisabled(this.dataset.toolName,this)" title="${escapeHtmlText(translate('toolSearch.disableInConvTitle'))}">${escapeHtmlText(translate('toolSearch.disableInConv'))}</button>`
+          : '';
         return `<div class="ptool-tool-search-card">
         <div class="ptool-tool-search-card-head">
-          <code class="ptool-tool-search-name">${escapeHtmlText(
-            stringField(item, 'toolName')
-              || stringField(item, 'title')
-              || 'tool',
-          )}</code>
+          <code class="ptool-tool-search-name">${escapeHtmlText(matchedName)}</code>
           <span class="ptool-tool-search-namespace">${escapeHtmlText(
             stringField(item, 'namespace') || 'general',
-          )}</span>
+          )}</span>${toggleBtnHtml}
         </div>
         ${descriptionHtml}${argumentsHtml}
       </div>`;

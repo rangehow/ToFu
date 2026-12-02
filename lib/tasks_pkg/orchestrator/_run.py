@@ -420,6 +420,7 @@ def _execute_task_invocation(
                 from lib.tools.registry import settle_stream_starts
                 settle_stream_starts(task)
             round_num = loop_result.last_round_num
+            _persist_tool_wire_baseline(task, cfg, round_num)
         # ── Post-loop success tail (slice 6 → _post_loop.finalize_after_loop).
         finalize_after_loop(
             task,
@@ -468,6 +469,58 @@ def _execute_task_invocation(
         # each step fail-soft).
         stop_prefetches(task, _prefetch_executor, cancel_pending=True)
         finalize_task_lane(task, tid=tid)
+
+
+def _persist_tool_wire_baseline(task: dict[str, Any], cfg: dict[str, Any], round_num: int) -> None:
+    """Persist the compact private `_toolWireBaseline` for owned multi-turn conversations."""
+    if (round_num < 1 or task.get('_transientRuntime') is True
+            or task.get('_inline_messages')):
+        return
+    owner_user_id = int(task.get('_userId') or cfg.get('userId') or 0)
+    conv_id = str(task.get('convId') or '').strip()
+    if owner_user_id < 1 or not conv_id:
+        return
+    wire_names: list[str] = []
+    events = task.get('events')
+    if isinstance(events, (list, tuple)):
+        for event in reversed(events):
+            if isinstance(event, dict) and event.get('type') == 'tool_wire_projection':
+                names = event.get('toolNames')
+                if isinstance(names, (list, tuple)) and names:
+                    wire_names = [str(n).strip() for n in names if str(n).strip()]
+                    break
+    if not wire_names:
+        prev = task.get('_toolLifecycleBaseline')
+        if isinstance(prev, dict) and prev.get('wireNames'):
+            wire_names = [str(n).strip() for n in prev['wireNames'] if str(n).strip()]
+        else:
+            for schema in (task.get('_tool_schema') or ()):
+                if isinstance(schema, dict):
+                    fn = schema.get('function')
+                    name = (fn.get('name') if isinstance(fn, dict) else '') or schema.get('name')
+                    if isinstance(name, str) and name.strip():
+                        wire_names.append(name.strip())
+    if not wire_names:
+        return
+    exec_names = [
+        str(((t.get('function') or {}).get('name')
+             if isinstance(t.get('function'), dict) else '')
+            or t.get('name') or '').strip()
+        for t in (task.get('_executable_tool_catalog') or ())
+        if isinstance(t, dict)
+    ]
+    from lib.tools.gateway import build_tool_wire_baseline
+    from lib.storage.mcp_declarations import save_tool_wire_baseline
+    slot = build_tool_wire_baseline(
+        owner_user_id=owner_user_id,
+        conversation_id=conv_id,
+        compaction_boundary=str(task.get('_compactionBoundary') or cfg.get('_compactionBoundary') or ''),
+        wire_names=wire_names,
+        executable_names=[n for n in exec_names if n],
+        disabled_tools=list(task.get('_disabledTools') or ()),
+        plan_mode=bool(cfg.get('planMode') is True),
+    )
+    save_tool_wire_baseline(slot, user_id=owner_user_id, conversation_id=conv_id)
 
 
 @wraps(_execute_task_invocation, assigned=(), updated=())

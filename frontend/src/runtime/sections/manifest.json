@@ -2181,6 +2181,123 @@
     "_handleTranslatePushFrame"
    ],
    "runtimeBindings": []
+  },
+  {
+   "name": "upload",
+   "output": "frontend/src/runtime/upload-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/icons.ts",
+     "bindings": [
+      "Icon"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "apiUrl",
+     "kind": "function"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "showConfirm",
+     "kind": "function"
+    },
+    {
+     "name": "updateSendButton",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "pendingImages",
+     "kind": "object"
+    },
+    {
+     "name": "projectState",
+     "kind": "object"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "_applyProjectData",
+     "kind": "function"
+    },
+    {
+     "name": "onProjectAttached",
+     "kind": "function"
+    },
+    {
+     "name": "openImagePreview",
+     "kind": "function"
+    },
+    {
+     "name": "openTextPreview",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "upload.js",
+     "path": "upload.js"
+    }
+   ],
+   "runtimeExports": [
+    "_vlmSaveState",
+    "_vlmClearState",
+    "_vlmRestoreState",
+    "handleFileUpload",
+    "_handleImageDrop",
+    "handlePDFUpload",
+    "handleArchiveUpload",
+    "handleDocUpload",
+    "_routeComposerFile",
+    "processImageFile",
+    "openVideoUrl",
+    "removeImage",
+    "removePdfText",
+    "removeVideo",
+    "renderImagePreviews",
+    "_waitForImageProcessing",
+    "_waitForPendingArchives",
+    "_waitForPendingVideos",
+    "_archivePayloadForSend",
+    "_documentPayloadForSend",
+    "_videoPayloadForSend"
+   ],
+   "runtimeBindings": []
   }
  ],
  "sections": [
@@ -2293,8 +2410,8 @@
    "path": "translation_proxy.js"
   },
   {
-   "source": "upload.js",
-   "path": "upload.js"
+   "source": "upload_proxy.js",
+   "path": "upload_proxy.js"
   },
   {
    "source": "upload_preview.js",

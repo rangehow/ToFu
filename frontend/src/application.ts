@@ -331,6 +331,9 @@ setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-run
 /* Async translation lazy runtime: loaded on demand when a user translates a
  * turn or receives/resumes an active translation task. */
 setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation-runtime.generated.js'));
+/* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
+ * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
+setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

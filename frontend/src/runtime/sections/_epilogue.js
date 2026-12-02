@@ -128,7 +128,9 @@ const ImageGenerationComposerState = Object.freeze({
   },
   get conversations() { return conversations; },
   get pendingImages() { return pendingImages; },
-  set pendingImages(value) { if (Array.isArray(value)) pendingImages = value; },
+  set pendingImages(value) {
+    if (Array.isArray(value)) pendingImages.splice(0, pendingImages.length, ...value);
+  },
   get imageGenMode() { return imageGenMode; },
   get planMode() { return planMode; },
   get delegateMode() { return delegateMode; },
@@ -267,6 +269,11 @@ Object.assign(runtimeScope, {
   normalizeTokenUsage,
   onProjectAttached,
   onProjectCleared,
+  openImagePreview,
+  openTextPreview,
+  pendingImages,
+  pendingPdfTexts,
+  pendingVideos,
   prefersReducedMotion,
   pushOnReconnect,
   pushSubscribe,

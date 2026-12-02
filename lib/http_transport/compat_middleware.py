@@ -1,5 +1,8 @@
-"""Narrow HTTP compatibility adapters and static cache policy for Quart."""
+"""Narrow HTTP compatibility adapters and static cache policy for Quart.
 
+Static MIME and Cache-Control policy lives in pure Rust
+(`tofu_server_platform::http_transport::http_policy::static_cache_headers_policy`).
+"""
 from __future__ import annotations
 
 import json
@@ -9,29 +12,18 @@ from typing import Any
 from quart import request
 
 from lib.log import get_logger
-
+from lib.runtime._rust_bridge import call as _rust_call
 
 logger = get_logger('server.lifecycle')
 _JSON_STRING_PREFIX = re.compile(br'[ \t\r\n]*"')
 
 
 async def method_override() -> None:
-    """Unwrap proxy-double-encoded JSON bodies.
-
-    The legacy ``?_method=`` query override is retired: in-tree callers send
-    real HTTP verbs through the shared transport. The hook name remains part
-    of the application-assembly lifecycle contract.
-    """
-    inbound_method = request.method
+    """Unwrap proxy-double-encoded JSON bodies."""
     content_type = request.content_type or ''
-    if inbound_method not in ('POST', 'PUT') or 'json' not in content_type:
+    if request.method not in ('POST', 'PUT') or 'json' not in content_type:
         return
     raw = await request.get_data()
-    # Only a JSON string can wrap another JSON document. Ordinary object,
-    # array and scalar bodies belong to the handler's parser; decoding them
-    # here and discarding the result doubles CPU/GIL work on the serving loop.
-    # Inspect only JSON whitespace and the first token, without copying the
-    # body (lstrip/decode would copy a potentially multi-megabyte upload).
     if _JSON_STRING_PREFIX.match(raw) is None:
         return
     try:
@@ -39,14 +31,9 @@ async def method_override() -> None:
         if isinstance(data, str):
             corrected_value = json.loads(data)
             corrected = json.dumps(corrected_value).encode('utf-8')
-            # Quart owns the buffered body through its Body container; the
-            # historical ``request._body`` assignment was a Flask-era no-op.
             request.body.clear()
             request.body.set_result(corrected)
-            request._cached_json = {
-                False: corrected_value,
-                True: corrected_value,
-            }
+            request._cached_json = {False: corrected_value, True: corrected_value}
     except (json.JSONDecodeError, TypeError) as error:
         logger.debug('[method_override] body unwrap skipped: %s', error)
 
@@ -55,40 +42,15 @@ async def add_static_cache_headers(response: Any) -> Any:
     """Apply MIME and cache policy to the explicit offloaded static route."""
     if not request.path.startswith('/static/'):
         return response
-    # Redirects and error responses must never inherit immutable static cache
-    # headers or have their error Content-Type rewritten as JS/CSS.
-    status = response.status_code
-    if status < 200:
-        return response
-    if status >= 400 or (300 <= status < 400 and status != 304):
-        response.headers['Cache-Control'] = 'no-store'
-        return response
-
-    if 200 <= status < 300:
-        if request.path.endswith(('.js', '.mjs')):
-            response.content_type = 'text/javascript; charset=utf-8'
-        elif request.path.endswith('.css'):
-            response.content_type = 'text/css; charset=utf-8'
-
-    if request.path == '/static/vite/manifest.json':
-        response.headers['Cache-Control'] = 'no-store'
-    elif request.path.startswith('/static/vite/assets/'):
-        response.headers['Cache-Control'] = (
-            'public, max-age=31536000, immutable')
-    elif request.path.endswith('.html'):
-        response.headers['Cache-Control'] = 'no-store'
-    elif '/vendor/' in request.path:
-        response.headers['Cache-Control'] = (
-            'public, max-age=31536000, immutable')
-    elif request.path.endswith(('.js', '.mjs', '.css')):
-        if 'v=' in request.query_string.decode('ascii', errors='ignore'):
-            response.headers['Cache-Control'] = (
-                'public, max-age=604800, immutable')
-        else:
-            response.headers['Cache-Control'] = (
-                'public, max-age=300, must-revalidate')
-    else:
-        response.headers['Cache-Control'] = 'public, max-age=86400'
+    policy = _rust_call('http_transport.static_cache_headers_policy', {
+        'path': request.path,
+        'status_code': int(response.status_code),
+        'query_string': request.query_string.decode('ascii', errors='ignore'),
+    })
+    if policy['content_type'] is not None:
+        response.content_type = policy['content_type']
+    if policy['cache_control'] is not None:
+        response.headers['Cache-Control'] = policy['cache_control']
     return response
 
 
@@ -111,8 +73,6 @@ def register_static_cache_headers(app: Any) -> bool:
 
 
 __all__ = [
-    'add_static_cache_headers',
-    'method_override',
-    'register_method_override',
-    'register_static_cache_headers',
+    'add_static_cache_headers', 'method_override',
+    'register_method_override', 'register_static_cache_headers',
 ]

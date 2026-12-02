@@ -1,9 +1,4 @@
-"""Cheap host-pressure probes used by the event-loop watchdog.
-
-Failures are expected on restricted containers and non-Linux hosts. They are
-aggregated into bounded metrics instead of being logged on every watchdog
-sample, keeping the boundary visible without creating log noise.
-"""
+"""Cheap host-pressure probes used by the event-loop watchdog."""
 
 from __future__ import annotations
 
@@ -11,6 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from lib.observability import record_runtime_probe_failure
+from lib.runtime._rust_bridge import call as _rust_call
 
 
 def _read_loadavg() -> str:
@@ -25,37 +21,28 @@ def _read_cgroup_pressure() -> Mapping[str, Any] | None:
 
 
 def stall_pressure_context(
-    *,
-    loadavg_reader: Callable[[], str] | None = None,
+    *, loadavg_reader: Callable[[], str] | None = None,
     pressure_reader: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> str:
-    """Return a compact, non-raising host-pressure snapshot.
-
-    Readers are injectable so failure accounting remains deterministic in
-    tests. Production uses only local ``/proc`` and cgroupfs reads.
-    """
-    parts: list[str] = []
+    """Return a compact, non-raising host-pressure snapshot."""
+    load1, raw_pct, effective_pct = None, None, None
     try:
-        load1 = (loadavg_reader or _read_loadavg)()
-        if load1:
-            parts.append(f'load1={load1}')
+        load1 = (loadavg_reader or _read_loadavg)() or None
     except Exception:
         record_runtime_probe_failure('loadavg')
 
     try:
-        pressure = (pressure_reader or _read_cgroup_pressure)()
-        if pressure:
-            raw_pct = float(pressure['pct'])
-            effective_pct = pressure.get('effective_pct')
-            if effective_pct is None:
-                parts.append('cgmem=%.1f%%' % raw_pct)
-            else:
-                parts.append(
-                    'cgmem=%.1f%%/eff=%.1f%%' % (raw_pct, float(effective_pct)))
+        reading = (pressure_reader or _read_cgroup_pressure)()
+        if reading:
+            raw_pct = float(reading['pct'])
+            eff = reading.get('effective_pct')
+            effective_pct = None if eff is None else float(eff)
     except Exception:
         record_runtime_probe_failure('cgroup_memory')
 
-    return ' '.join(parts)
+    return _rust_call('server.misc.format_stall_pressure', {
+        'load1': load1, 'pct': raw_pct, 'effective_pct': effective_pct,
+    })
 
 
 __all__ = ['stall_pressure_context']

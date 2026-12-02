@@ -1,5 +1,8 @@
-"""Global Quart HTTP error mapping with stable API/HTML wire contracts."""
+"""Global Quart HTTP error mapping with stable API/HTML wire contracts.
 
+Wire-contract planning and log classification live in pure Rust
+(`tofu_server_platform::http_transport::http_policy::plan_http_error_response`).
+"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -8,36 +11,24 @@ from quart import current_app, make_response, request, websocket
 from werkzeug.exceptions import HTTPException
 
 from lib.api_response import (
-    api_internal_error,
-    api_method_not_allowed,
-    api_not_found,
-    api_payload_too_large,
+    api_internal_error, api_method_not_allowed, api_not_found, api_payload_too_large,
 )
 from lib.log import get_logger, req_id
+from lib.runtime._rust_bridge import call as _rust_call
 
 if TYPE_CHECKING:
     from lib.storage import StorageError
-
 
 logger = get_logger('server.lifecycle')
 
 
 def _explicit_exception_info(error: BaseException) -> tuple[type, BaseException, Any]:
-    """Return logging ``exc_info`` without depending on ``sys.exc_info()``."""
     original = getattr(error, 'original_exception', None)
     failure = original if isinstance(original, BaseException) else error
     return type(failure), failure, failure.__traceback__
 
 
 def _storage_outage_cause(error: BaseException) -> StorageError | None:
-    """The storage outage a domain error was explicitly raised from, if any.
-
-    Domain adapters translate storage failures into their own taxonomy
-    (``raise ModelRoutingError(...) from storage_error``). An outage behind
-    such a wrapper is still a retryable 503, not an internal fault. Only
-    explicit ``__cause__`` links and outage codes count: an implicit context
-    or a wrapped integrity/conflict failure keeps the internal-error path.
-    """
     from lib.storage import StorageError
     from lib.storage.errors import TRANSIENT_STORAGE_CODES
 
@@ -51,28 +42,11 @@ def _storage_outage_cause(error: BaseException) -> StorageError | None:
     return None
 
 
-def _v4_problem(
-    *, status: int, code: str, title: str, detail: str,
-):
-    from lib.api_v4 import is_api_v4_path, problem_response
-    _, path = safe_method_path()
-    if not is_api_v4_path(path):
-        return None
-    return problem_response(
-        status=status,
-        code=code,
-        title=title,
-        detail=detail,
-        instance=path,
-    )
-
-
 def is_api_request() -> bool:
     return safe_method_path()[1].startswith('/api/')
 
 
 def safe_method_path() -> tuple[str, str]:
-    """Read HTTP or websocket identity without assuming either context."""
     try:
         return request.method, request.path
     except RuntimeError:
@@ -83,168 +57,83 @@ def safe_method_path() -> tuple[str, str]:
             return '?', '?'
 
 
-async def handle_not_found(_error: Any):
-    """Preserve stable API and HTML 404 response shapes."""
+async def _dispatch_error_plan(kind: str, error: Any = None, **extra: Any):
     method, path = safe_method_path()
-    if path.startswith('/.well-known/'):
-        logger.debug('404 (well-known probe): %s', path)
-    else:
-        logger.warning('404 Not Found: %s %s', method, path)
-    v4_response = _v4_problem(
-        status=404,
-        code='not_found',
-        title='Resource not found',
-        detail='The requested API v4 resource does not exist.',
-    )
-    if v4_response is not None:
-        return v4_response
-    if is_api_request():
-        return api_not_found(f'Not Found: {path}')
-    return await make_response(
-        '<h2>404 — Not Found</h2><p>The requested URL was not found.</p>', 404)
-
-
-async def handle_payload_too_large(_error: Any):
-    v4_response = _v4_problem(
-        status=413,
-        code='payload_too_large',
-        title='Payload too large',
-        detail='The request body exceeds the configured maximum size.',
-    )
-    if v4_response is not None:
-        return v4_response
-    if is_api_request():
-        return api_payload_too_large(
-            current_app.config['MAX_CONTENT_LENGTH'])
-    return await make_response('<h2>413 — Payload Too Large</h2>', 413)
-
-
-async def handle_method_not_allowed(_error: Any):
-    v4_response = _v4_problem(
-        status=405,
-        code='method_not_allowed',
-        title='Method not allowed',
-        detail='This API v4 resource does not support the requested method.',
-    )
-    if v4_response is not None:
-        return v4_response
-    if is_api_request():
+    plan = _rust_call('http_transport.plan_http_error_response', {
+        'kind': kind, 'method': method, 'path': path, 'request_id': req_id() or '-', **extra,
+    }, sanitize=True)
+    if (log_spec := plan.get('log')):
+        exc_info = _explicit_exception_info(error) if log_spec.get('exc_info') else None
+        logger.log(int(log_spec['level']), '%s', log_spec['message'], exc_info=exc_info)
+    resp = plan['response']
+    rk = resp['kind']
+    if rk == 'passthrough':
+        return error
+    if rk == 'v4_problem':
+        from lib.api_v4 import problem_response
+        return problem_response(status=resp['status'], code=resp['code'], title=resp['title'],
+                                detail=resp['detail'], instance=resp['instance'])
+    if rk == 'api_not_found':
+        return api_not_found(resp['message'])
+    if rk == 'api_payload_too_large':
+        return api_payload_too_large(current_app.config['MAX_CONTENT_LENGTH'])
+    if rk == 'api_method_not_allowed':
         return api_method_not_allowed()
-    return await make_response('<h2>405 — Method Not Allowed</h2>', 405)
-
-
-async def handle_internal_error(error: BaseException):
-    request_id = req_id() or '-'
-    method, path = safe_method_path()
-    logger.error(
-        '500 ISE: [%s] %s %s', request_id, method, path,
-        exc_info=_explicit_exception_info(error))
-    v4_response = _v4_problem(
-        status=500,
-        code='internal_error',
-        title='Internal server error',
-        detail='The server could not complete this API v4 request.',
-    )
-    if v4_response is not None:
-        return v4_response
-    if path.startswith('/api/'):
+    if rk == 'api_internal_error':
         return api_internal_error(error, log_traceback=False)
-    return await make_response(
-        f'<h2>500</h2><p>Request ID: <code>{request_id}</code></p>', 500)
+    if rk == 'api_storage_error':
+        from lib.api_response import api_error
+        return api_error(resp['code'], status=resp['status'], message=resp['message'],
+                         retryAfter=resp['retry_after'], operationId=resp['operation_id'])
+    if rk == 'api_bad_request':
+        from lib.api_response import api_bad_request
+        return api_bad_request(resp['message'], **({'field': resp['field']} if resp.get('field') else {}))
+    return await make_response(resp['body'], resp['status'])
+
+
+async def handle_not_found(_error: Any): return await _dispatch_error_plan('not_found')
+async def handle_payload_too_large(_error: Any): return await _dispatch_error_plan('payload_too_large')
+async def handle_method_not_allowed(_error: Any): return await _dispatch_error_plan('method_not_allowed')
+async def handle_internal_error(error: BaseException): return await _dispatch_error_plan('internal_error', error)
 
 
 async def handle_uncaught(error: BaseException):
     if isinstance(error, HTTPException):
-        status = int(error.code or 500)
-        if status >= 400:
-            v4_response = _v4_problem(
-                status=status,
-                code='http_error',
-                title=error.name or 'HTTP error',
-                detail=error.description or 'The API v4 request failed.',
-            )
-            if v4_response is not None:
-                return v4_response
-        return error
-    request_id = req_id() or '-'
-    method, path = safe_method_path()
-
+        return await _dispatch_error_plan(
+            'http_exception', error, status=int(error.code or 500),
+            http_name=error.name or '', http_description=error.description or '')
     from lib.storage import StorageError, http_status_for_storage_error
-    storage_error = (error if isinstance(error, StorageError)
-                     else _storage_outage_cause(error))
+    storage_error = error if isinstance(error, StorageError) else _storage_outage_cause(error)
     if storage_error is not None:
-        status = http_status_for_storage_error(storage_error)
-        storage_log = logger.error if status >= 500 else logger.warning
-        storage_log(
-            '[%s] %d storage error code=%s operation_id=%s retryable=%s '
-            'retry_after_ms=%s message=%s: %s %s',
-            request_id, status, storage_error.code, storage_error.operation_id,
-            storage_error.retryable, storage_error.retry_after_ms,
-            storage_error.message, method, path)
-        v4_response = _v4_problem(
-            status=status,
-            code='storage_unavailable',
-            title='Storage request failed',
-            detail='The storage authority could not complete this request.',
-        )
-        if v4_response is not None:
-            return v4_response
-        if path.startswith('/api/'):
-            from lib.api_response import api_error
-            return api_error(
-                storage_error.code,
-                status=status,
-                message=storage_error.message,
-                retryAfter=max(1, (storage_error.retry_after_ms or 0) // 1000),
-                operationId=storage_error.operation_id or None,
-            )
-        return await make_response(
-            f'<h2>{status}</h2><p>Storage is unavailable. '
-            f'Request ID: <code>{request_id}</code></p>', status)
-
-    # The typed client fault (request_parser field checks and application
-    # rejections alike) is a 400, not an internal error — routes without
-    # @safe_route otherwise surface it as a redacted 500.
+        return await _dispatch_error_plan(
+            'storage_error', error, status=http_status_for_storage_error(storage_error),
+            storage_code=storage_error.code, storage_operation_id=storage_error.operation_id,
+            storage_retryable=bool(storage_error.retryable),
+            storage_retry_after_ms=storage_error.retry_after_ms,
+            storage_message=storage_error.message)
     from lib.error_envelope import BadRequest
     if isinstance(error, BadRequest):
-        logger.warning('[%s] 400 Bad Request: %s %s: %s',
-                       request_id, method, path, error)
-        if path.startswith('/api/'):
-            from lib.api_response import api_bad_request
-            extras = {'field': error.field} if error.field else {}
-            return api_bad_request(str(error), **extras)
-        return await make_response(
-            f'<h2>400</h2><p>Request ID: <code>{request_id}</code></p>', 400)
-    logger.error('[%s] Uncaught: %s %s: %s',
-                 request_id, method, path, error,
-                 exc_info=_explicit_exception_info(error))
-    if path.startswith('/api/'):
-        return api_internal_error(error, log_traceback=False)
-    return await make_response(
-        f'<h2>500</h2><p>Request ID: <code>{request_id}</code></p>', 500)
+        return await _dispatch_error_plan(
+            'bad_request', error, error_text=str(error), bad_request_field=error.field or '')
+    return await _dispatch_error_plan('uncaught', error, error_text=str(error))
 
 
 def register_http_error_handlers(app: Any) -> bool:
-    """Register the global exception boundary once."""
     key = 'tofu_http_error_handlers_registered'
     if app.extensions.get(key):
         return False
-    app.register_error_handler(404, handle_not_found)
-    app.register_error_handler(413, handle_payload_too_large)
-    app.register_error_handler(405, handle_method_not_allowed)
-    app.register_error_handler(500, handle_internal_error)
-    app.register_error_handler(Exception, handle_uncaught)
+    for code, handler in (
+        (404, handle_not_found), (413, handle_payload_too_large),
+        (405, handle_method_not_allowed), (500, handle_internal_error),
+        (Exception, handle_uncaught),
+    ):
+        app.register_error_handler(code, handler)
     app.extensions[key] = True
     return True
 
 
 __all__ = [
-    'handle_internal_error',
-    'handle_method_not_allowed',
-    'handle_not_found',
-    'handle_payload_too_large',
-    'handle_uncaught',
-    'is_api_request',
-    'register_http_error_handlers',
-    'safe_method_path',
+    'handle_internal_error', 'handle_method_not_allowed', 'handle_not_found',
+    'handle_payload_too_large', 'handle_uncaught', 'is_api_request',
+    'register_http_error_handlers', 'safe_method_path',
 ]

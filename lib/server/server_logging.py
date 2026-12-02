@@ -1,14 +1,6 @@
-"""Logging runtime construction (extracted from server.py).
+"""Logging runtime construction (extracted from server.py)."""
 
-Owns the filter/handler/queue classes plus the one-shot ``build_logging_runtime``
-builder. ``server.py`` keeps the *control* functions (start/stop aggregate +
-listener lifecycle) and the module globals those functions read, fed by the
-builder's return tuple. ``build_storage_host_logging_runtime`` gives the native
-storage host (``serverctl_pkg/native_storage_host.py``) the same app sinks.
-
-This module must NOT import ``server`` (server.py imports it).
-"""
-
+from copy import copy
 import logging
 import os
 import queue as _queue_mod
@@ -16,7 +8,6 @@ import re
 import sys
 import threading
 import time
-
 from logging.handlers import (
     QueueHandler,
     QueueListener,
@@ -44,53 +35,30 @@ from lib.logging_pkg.log_retention import (
 )
 from lib.logging_pkg.log_shared_rotation import SharedRotationMixin
 from lib.logging_pkg.log_signals import LogBudgetFilter
+from lib.runtime._rust_bridge import call as _rust_call
 
 _LOG_FMT = ('%(asctime)s [%(levelname)s] %(name)s [%(threadName)s]: '
             '%(tofu_correlation_prefix)s%(tofu_coalesce_note)s%(message)s')
 _LOG_DATEFMT = '%Y-%m-%d %H:%M:%S'
+_MAILBOX_CORRELATION_EVENTS = frozenset({'swarm_mailbox_retirement', 'mailbox_input_rejection'})
 
 
 class _SinkFormatter(BoundedFormatter):
     """Persist opted-in mailbox correlation only at the physical text sink."""
 
     def format(self, record):
-        from copy import copy
-        event = getattr(record, 'tofu_event_name', '')
-        if event in {'swarm_mailbox_retirement', 'mailbox_input_rejection'}:
-            fields = getattr(record, 'tofu_event_fields', {})
-            tokens = [str(fields.get(key, '-')) for key in
-                      ('user_id', 'conversation_id', 'swarm_run_id')]
-            tokens = [token if re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', token)
-                      else '-' for token in tokens]
-            attempt = fields.get('attempt_id', '-')
-            if not isinstance(attempt, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', attempt):
-                attempt = '-'
-            pid = record.process if type(record.process) is int and 0 < record.process < 2**63 else '-'
+        if getattr(record, 'tofu_event_name', '') in _MAILBOX_CORRELATION_EVENTS:
             record = copy(record)
-            record.tofu_correlation_prefix = (
-                '[mailbox-correlation owner=%s conversation=%s run=%s attempt=%s pid=%s] '
-                % (*tokens, attempt, pid) + getattr(record, 'tofu_correlation_prefix', ''))
+            record.tofu_correlation_prefix = _rust_call(
+                'server.logging.format_mailbox_correlation_prefix', {
+                    'fields': getattr(record, 'tofu_event_fields', {}) or {},
+                    'process': record.process if type(record.process) is int and 0 < record.process < 2**63 else None,
+                    'existing_prefix': getattr(record, 'tofu_correlation_prefix', ''),
+                }, sanitize=True,
+            )
         return super().format(record)
 
-# 'tofu_search' is the extracted search/fetch library (sibling package). Its
-# loggers carry first-class business diagnostics — the per-engine result
-# counts, the streaming-fetch race-to-N decisions, the LLM content-filter
-# reductions, and the step-by-step pipeline timing breakdown that explains WHY
-# a search took N seconds. Treat it as business (→ app.log INFO, error.log
-# WARNING+), NOT vendor: routing it to vendor.log at WARNING-only (the old
-# behaviour) discarded all the INFO pipeline detail an operator needs to
-# diagnose a slow/failed search.
-#
-# 'tofu.' is this application's own structured subsystem namespace
-# (tofu.storage.supervisor / tofu.storage.runtime / tofu.storage.engine /
-# tofu.control_rpc / tofu.orchestrator). Its records are first-class
-# operational evidence: the storage supervisor's lifecycle transitions are the
-# ONLY durable account of an authority crash/recovery. Before this prefix was
-# admitted, every tofu.* record failed _BizOnly (INFO vanished entirely) and
-# WARNING+ fell through _VendorOnly into vendor.log — app.log/error.log showed
-# zero storage-supervision evidence for a whole production outage day
-# (2026-09-21). Note the prefix is 'tofu.' with a dot: 'tofu_search' /
-# 'tofu_agent' / 'tofu_db' use an underscore and keep their existing routing.
+
 _BIZ_PREFIXES = ('lib.', 'routes.', 'server', 'tofu_search', 'tofu.')
 
 
@@ -109,12 +77,8 @@ class _VendorOnly(logging.Filter):
 
 
 class _FrontendOnly(logging.Filter):
-    """The browser-console relay (/api/v1/logs/client → logger 'frontend').
-    Owns its own file: the full client stream (INFO included) is far too
-    chatty for app.log, and client warnings must not cry wolf in error.log."""
     def filter(self, record):
-        return (record.name == 'frontend'
-                or record.name.startswith('frontend.'))
+        return record.name == 'frontend' or record.name.startswith('frontend.')
 
 
 class _BizAndServerOnly(logging.Filter):
@@ -126,15 +90,10 @@ class _BizAndServerOnly(logging.Filter):
 
 class _AccessOnly(logging.Filter):
     def filter(self, record):
-        return (record.name == 'hypercorn.access'
-                or record.name == 'werkzeug')
+        return record.name == 'hypercorn.access' or record.name == 'werkzeug'
 
 
 class _QuietPollFilter(logging.Filter):
-    # Successful liveness/poll traffic is an operational metric, not durable
-    # line-by-line evidence. Repeated health failures and browser-poll 4xx
-    # responses retain first + power-of-two + five-minute checkpoints while
-    # request metrics retain the exact aggregate count.
     _NOISY_PATH_PREFIXES = (
         '/api/health', '/api/live', '/api/ready', '/api/v1/health',
         '/api/browser/commands', '/api/browser/poll',
@@ -144,8 +103,7 @@ class _QuietPollFilter(logging.Filter):
         '/health/quiescence',
     )
     _REQUEST_STATUS_RE = re.compile(
-        r'"(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+'
-        r'([^\s?"]+)[^"]*"\s+(\d{3})\b')
+        r'"(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+([^\s?"]+)[^"]*"\s+(\d{3})\b')
 
     def __init__(self):
         super().__init__()
@@ -159,35 +117,23 @@ class _QuietPollFilter(logging.Filter):
             count = self._poll_failure_counts.get(key, 0) + 1
             self._poll_failure_counts[key] = count
             last = self._poll_failure_last_emit.get(key, 0.0)
-            allowed = (
-                count <= 2
-                or (count & (count - 1)) == 0
-                or now - last >= 300.0
-            )
+            allowed = count <= 2 or (count & (count - 1)) == 0 or now - last >= 300.0
             if allowed:
                 self._poll_failure_last_emit[key] = now
             return allowed
 
     def filter(self, record):
-        msg = record.getMessage()
-        match = self._REQUEST_STATUS_RE.search(msg)
+        match = self._REQUEST_STATUS_RE.search(record.getMessage())
         if match:
             method, path, status = match.groups()
             if (status.startswith(('2', '3'))
-                    and any(path.startswith(prefix)
-                            for prefix in self._NOISY_PATH_PREFIXES)
-                    and (not path.startswith('/api/v4/conversations/')
-                         or method in ('GET', 'HEAD'))):
+                    and any(path.startswith(prefix) for prefix in self._NOISY_PATH_PREFIXES)
+                    and (not path.startswith('/api/v4/conversations/') or method in ('GET', 'HEAD'))):
                 return False
-            if (method == 'POST' and path == '/api/browser/poll'
-                    and status.startswith('4')):
-                return self._allow_poll_failure_checkpoint(
-                    f'{method}:{path}:{status}')
-            if (path in ('/api/health', '/api/live', '/api/ready',
-                         '/api/v1/health')
-                    and status.startswith(('4', '5'))):
-                return self._allow_poll_failure_checkpoint(
-                    f'{method}:{path}:{status}')
+            if method == 'POST' and path == '/api/browser/poll' and status.startswith('4'):
+                return self._allow_poll_failure_checkpoint(f'{method}:{path}:{status}')
+            if path in ('/api/health', '/api/live', '/api/ready', '/api/v1/health') and status.startswith(('4', '5')):
+                return self._allow_poll_failure_checkpoint(f'{method}:{path}:{status}')
         return True
 
 
@@ -214,13 +160,7 @@ class _PrivateRotatingFileHandler(
 
 class _SizeAndTimeRotatingFileHandler(
         SharedRotationMixin, _PrivateLogFileMixin, TimedRotatingFileHandler):
-    """Daily rotation with a per-file ceiling and a whole-family budget.
-
-    ``TimedRotatingFileHandler`` alone lets one runaway day create an
-    arbitrarily large file (9.1 GiB happened in production).  Multiple size
-    rotations within a day receive numeric suffixes, while the usual date
-    names and new-user behaviour remain intact.
-    """
+    """Daily rotation with a per-file ceiling and a whole-family budget."""
 
     def __init__(self, filename, *, max_bytes, total_budget_bytes, **kwargs):
         self.maxBytes = max(0, int(max_bytes))
@@ -248,16 +188,13 @@ class _SizeAndTimeRotatingFileHandler(
         candidate = super().rotation_filename(default_name)
         if not os.path.exists(candidate):
             return candidate
-        # A time handler normally owns one file per date. Size rotation can
-        # happen repeatedly on that date, so choose a lexically ordered unique
-        # suffix instead of deleting/replacing the earlier chunk.
-        sequence = 1
-        while sequence <= 99999:
-            numbered = f'{candidate}.{sequence:05d}'
-            if not os.path.exists(numbered):
-                return numbered
-            sequence += 1
-        return f'{candidate}.{time.time_ns()}'
+        try:
+            existing = os.listdir(os.path.dirname(candidate) or '.')
+        except OSError:
+            existing = [os.path.basename(candidate)]
+        return _rust_call('server.logging.select_rotation_filename', {
+            'candidate': candidate, 'existing_names': existing, 'fallback_ns': time.time_ns(),
+        })
 
     def doRollover(self):
         super().doRollover()
@@ -266,36 +203,33 @@ class _SizeAndTimeRotatingFileHandler(
     def getFilesToDelete(self):
         """The stock backup-count expiry, minus chunks of the current day."""
         today = current_day_start(time.time())
-        expired = []
+        entries = []
         for path in super().getFilesToDelete():
             try:
-                if os.lstat(path).st_mtime < today:
-                    expired.append(path)
+                entries.append({'path': path, 'mtime': os.lstat(path).st_mtime})
             except OSError:
                 continue
-        return expired
+        if not entries:
+            return []
+        return _rust_call('server.logging.filter_expired_before_today', {
+            'entries': entries, 'today': today,
+        })
 
     def _prune_total_budget(self):
-        """Delete oldest *rotated* chunks until the family fits its budget.
-
-        Chunks closed during the current local day are never deleted
-        (docs/LOGGING.md, "Rotations of the current day are never deleted");
-        maintenance reports a family that only today's chunks keep over budget.
-        """
+        """Delete oldest rotated chunks until the family fits its budget."""
         if self.totalBudgetBytes <= 0:
             return
         directory = os.path.dirname(self.baseFilename) or '.'
         prefix = os.path.basename(self.baseFilename) + '.'
-        rotated = []
-        total = 0
         try:
-            total += os.path.getsize(self.baseFilename)
+            initial_total = os.path.getsize(self.baseFilename)
         except OSError:
-            pass
+            initial_total = 0
         try:
             names = os.listdir(directory)
         except OSError:
             return
+        rotated = []
         for name in names:
             if not name.startswith(prefix):
                 continue
@@ -306,42 +240,35 @@ class _SizeAndTimeRotatingFileHandler(
                 stat = os.lstat(path)
             except OSError:
                 continue
-            if not os.path.isfile(path):
-                continue
-            total += stat.st_size
-            rotated.append((stat.st_mtime_ns, name, path, stat.st_size))
-        today_ns = int(current_day_start(time.time()) * 1e9)
-        for mtime_ns, _name, path, size in sorted(rotated):
-            # Oldest first: from here on every chunk is of the current day.
-            if total <= self.totalBudgetBytes or mtime_ns >= today_ns:
-                break
+            if os.path.isfile(path):
+                rotated.append({'mtime_ns': stat.st_mtime_ns, 'name': name, 'path': path, 'size': stat.st_size})
+        if not rotated:
+            return
+        plan = _rust_call('server.logging.plan_family_budget_prune', {
+            'initial_total': initial_total, 'total_budget_bytes': self.totalBudgetBytes,
+            'today_ns': int(current_day_start(time.time()) * 1e9), 'rotated': rotated,
+        })
+        for item in plan:
             try:
-                os.remove(path)
+                os.remove(item['path'])
             except OSError:
                 continue
-            log_removal(path, size=size, modified=mtime_ns / 1e9,
-                        reason='family_budget',
-                        budget_bytes=self.totalBudgetBytes,
-                        family_bytes=total)
-            total -= size
+            log_removal(
+                item['path'], size=item['size'], modified=item['modified'],
+                reason='family_budget', budget_bytes=item['budget_bytes'],
+                family_bytes=item['family_bytes'],
+            )
 
 
 def _log_queue_capacity() -> int:
     """Bound pending LogRecord memory without requiring install-time tuning."""
-    try:
-        value = int(os.environ.get('TOFU_LOG_QUEUE_MAX', '') or '20000')
-    except (TypeError, ValueError):
-        value = 20000
-    return max(1000, min(500000, value))
+    return _rust_call('server.logging.log_queue_capacity', {
+        'raw': os.environ.get('TOFU_LOG_QUEUE_MAX', '') or '',
+    })
 
 
 class _BoundedQueueHandler(QueueHandler):
-    """Shed a full async queue and summarize drops after it recovers.
-
-    The stdlib handler routes ``queue.Full`` through ``handleError``. During a
-    storm that emits a traceback per dropped record and creates another storm,
-    so Full is an expected overload signal here rather than an exception.
-    """
+    """Shed a full async queue and summarize drops after it recovers."""
 
     def __init__(self, log_queue):
         super().__init__(log_queue)
@@ -356,8 +283,7 @@ class _BoundedQueueHandler(QueueHandler):
             self.queue.put_nowait(record)
         except _queue_mod.Full:
             try:
-                occurrences = max(
-                    1, int(getattr(record, 'tofu_occurrence_delta', 1) or 1))
+                occurrences = max(1, int(getattr(record, 'tofu_occurrence_delta', 1) or 1))
             except (TypeError, ValueError, OverflowError):
                 occurrences = 1
             with self._drop_lock:
@@ -369,46 +295,34 @@ class _BoundedQueueHandler(QueueHandler):
 
         with self._drop_lock:
             dropped = self._dropped_pending
+            if not dropped:
+                return
             dropped_total = self._dropped_total
             dropped_occurrences = self._dropped_occurrences_pending
             dropped_occurrences_total = self._dropped_occurrences_total
-            if not dropped:
-                return
-            # Claim this pending batch while holding the lock. Without the
-            # claim, two simultaneous recovery writers can both snapshot and
-            # publish the same shed count, making incident/aggregate totals lie.
             self._dropped_pending = 0
             self._dropped_occurrences_pending = 0
+
+        summary = _rust_call('server.logging.format_queue_shed_notice', {
+            'dropped': dropped, 'dropped_occurrences': dropped_occurrences,
+            'capacity': self.queue.maxsize, 'dropped_total': dropped_total,
+            'dropped_occurrences_total': dropped_occurrences_total,
+        })
         notice = logging.LogRecord(
             name='server.logging', level=logging.WARNING,
-            pathname=__file__, lineno=0,
-            msg=('Async log queue recovered; shed %d physical record(s) / %d '
-                 'occurrence(s) while full (capacity=%d, total_records=%d, '
-                 'total_occurrences=%d).'),
-            args=(dropped, dropped_occurrences, self.queue.maxsize,
-                  dropped_total, dropped_occurrences_total), exc_info=None,
+            pathname=__file__, lineno=0, msg=summary['msg'], args=(), exc_info=None,
         )
-        notice.tofu_occurrence_delta = max(1, dropped_occurrences)
-        notice.tofu_window_count = max(1, dropped_occurrences_total)
+        notice.tofu_occurrence_delta = summary['occurrence_delta']
+        notice.tofu_window_count = summary['window_count']
         notice.tofu_no_coalesce = True
-        notice.tofu_event_name = 'logging.queue_shed'
-        notice.tofu_event_fields = {
-            'dropped_records': dropped,
-            'dropped_occurrences': dropped_occurrences,
-            'capacity': self.queue.maxsize,
-            'total_dropped_records': dropped_total,
-            'total_dropped_occurrences': dropped_occurrences_total,
-        }
+        notice.tofu_event_name = summary['event_name']
+        notice.tofu_event_fields = summary['event_fields']
         try:
             self.queue.put_nowait(self.prepare(notice))
         except _queue_mod.Full:
-            # Another producer consumed the last slot. Restore only the
-            # unreported batch; drops accumulated after our claim remain and
-            # combine with it for the next successful recovery checkpoint.
             with self._drop_lock:
                 self._dropped_pending += dropped
                 self._dropped_occurrences_pending += dropped_occurrences
-            return
 
 
 class _BoundedQueueListener(QueueListener):
@@ -421,7 +335,6 @@ class _BoundedQueueListener(QueueListener):
         if thread is None:
             return True
         if self._wedged:
-            # Exit handlers repeat the lifespan's stop; the sink stays stuck.
             return False
         try:
             wait_s = max(0.0, float(timeout))
@@ -430,8 +343,6 @@ class _BoundedQueueListener(QueueListener):
         try:
             self.queue.put(self._sentinel, timeout=min(1.0, wait_s))
         except _queue_mod.Full:
-            # At shutdown an undrainable queue is already lossy. Free exactly
-            # one slot so the daemon listener can observe the sentinel.
             try:
                 self.queue.get_nowait()
                 self.queue.task_done()
@@ -450,15 +361,6 @@ class _BoundedQueueListener(QueueListener):
         return True
 
     def _exclude_wedged_sinks_from_exit_flush(self):
-        """Keep interpreter exit from waiting on a sink the listener is stuck in.
-
-        ``logging.shutdown`` (an exit handler) takes every handler's lock
-        without a bound. The listener holds the lock of the sink it is blocked
-        in, so that acquire never returned: the 2026-11-18 07:16 API host,
-        whose listener waited on an app.log lock since 06:08, exited 1 at the
-        hard deadline instead of 0 (tests/chaos/test_api_host_drain.py).
-        Such a sink cannot be flushed or closed anyway.
-        """
         sinks = [sink for handler in self.handlers
                  for sink in (handler, *(getattr(handler, '_sinks', None) or ()))]
         for handler in sinks:
@@ -466,19 +368,31 @@ class _BoundedQueueListener(QueueListener):
                 if handler.lock is not None:
                     handler.lock.release()
                 continue
-            # logging.shutdown's default handler list; removing the reference
-            # is what the module does when a handler is collected.
             for reference in list(logging._handlerList):
                 if reference() is handler:
                     logging._removeHandlerRef(reference)
             try:
                 sys.stderr.write(
-                    '[Server] log sink %s is wedged in the listener; interpreter '
-                    'exit skips its flush\n' % (
-                        getattr(handler, 'baseFilename', None) or handler,))
+                    '[Server] log sink %s is wedged in the listener; interpreter exit skips its flush\n'
+                    % (getattr(handler, 'baseFilename', None) or handler,))
                 sys.stderr.flush()
             except (OSError, ValueError):
                 pass
+
+
+_FILTER_FACTORIES = {
+    'biz': _BizOnly,
+    'budget': LogBudgetFilter,
+    'access': _AccessOnly,
+    'biz_and_server': _BizAndServerOnly,
+    'vendor': _VendorOnly,
+    'frontend': _FrontendOnly,
+}
+_LEVEL_MAP = {
+    'INFO': logging.INFO,
+    'WARNING': logging.WARNING,
+    'CRITICAL_PLUS_1': logging.CRITICAL + 1,
+}
 
 
 def _app_log_handler(log_dir, formatter):
@@ -491,7 +405,6 @@ def _app_log_handler(log_dir, formatter):
     handler.setFormatter(formatter)
     handler.setLevel(logging.INFO)
     handler.addFilter(_BizOnly())
-    # ── 模块行数预算(LLM 信号层的防洪保险,lib/logging_pkg/log_signals.py) ──
     handler.addFilter(LogBudgetFilter())
     return handler
 
@@ -508,146 +421,68 @@ def _error_log_handler(log_dir, formatter):
     return handler
 
 
-def build_logging_runtime(*, log_dir, under_pytest, log_agg_enabled,
-                          log_agg_store):
-    """Build the production/pytest logging wiring and return its runtime parts.
+def _build_handler_from_spec(spec, formatter):
+    kind = spec['kind']
+    if kind == 'size_time':
+        stream = spec['stream']
+        handler = _SizeAndTimeRotatingFileHandler(
+            spec['path'], when='midnight', backupCount=stream_backup_count(stream),
+            encoding='utf-8', max_bytes=stream_max_bytes(stream),
+            total_budget_bytes=stream_family_budget_bytes(stream))
+    elif kind == 'private_rotating':
+        stream = spec['stream']
+        handler = _PrivateRotatingFileHandler(
+            spec['path'], maxBytes=stream_max_bytes(stream),
+            backupCount=stream_backup_count(stream), encoding='utf-8')
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(formatter)
+    handler.setLevel(_LEVEL_MAP[spec['level']])
+    for filter_name in spec['filters']:
+        handler.addFilter(_FILTER_FACTORIES[filter_name]())
+    return handler
 
-    Returns ``(formatter, real_log_handlers, log_queue, queue_handler,
-    coalescing_filter, listener)``. Under pytest the queue/listener are
-    ``None`` and logging stays synchronous; in production a bounded
-    QueueHandler + QueueListener decouple request-thread logging from slow
-    FUSE/NFS file I/O.
-    """
+
+def build_logging_runtime(*, log_dir, under_pytest, log_agg_enabled, log_agg_store):
+    """Build the production/pytest logging wiring and return its runtime parts."""
     formatter = _SinkFormatter(_LOG_FMT, datefmt=_LOG_DATEFMT)
-
-    app_handler = _app_log_handler(log_dir, formatter)
-
-    access_handler = _SizeAndTimeRotatingFileHandler(
-        os.path.join(log_dir, 'access.log'),
-        when='midnight', backupCount=stream_backup_count('access'), encoding='utf-8',
-        max_bytes=stream_max_bytes('access'),
-        total_budget_bytes=stream_family_budget_bytes('access'))
-    access_handler.setFormatter(formatter)
-    access_handler.setLevel(logging.INFO)
-    access_handler.addFilter(_AccessOnly())
-
-    error_handler = _error_log_handler(log_dir, formatter)
-
-    vendor_handler = _PrivateRotatingFileHandler(
-        os.path.join(log_dir, 'vendor.log'),
-        maxBytes=stream_max_bytes('vendor'),
-        backupCount=stream_backup_count('vendor'), encoding='utf-8')
-    vendor_handler.setFormatter(formatter)
-    vendor_handler.setLevel(logging.WARNING)
-    vendor_handler.addFilter(_VendorOnly())
-
-    frontend_handler = _SizeAndTimeRotatingFileHandler(
-        os.path.join(log_dir, 'frontend.log'),
-        when='midnight', backupCount=stream_backup_count('frontend'), encoding='utf-8',
-        max_bytes=stream_max_bytes('frontend'),
-        total_budget_bytes=stream_family_budget_bytes('frontend'))
-    frontend_handler.setFormatter(formatter)
-    frontend_handler.setLevel(logging.INFO)
-    frontend_handler.addFilter(_FrontendOnly())
-
-    console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setFormatter(formatter)
-    # A managed worker already has durable file sinks; its stderr is redirected
-    # to server-console.log. Mirroring every warning there duplicated hundreds
-    # of MB without adding evidence. Keep stderr available for direct
-    # writes/fatal hooks, but do not duplicate normal logging records in
-    # managed mode.
-    console_handler.setLevel(
-        logging.CRITICAL + 1 if os.environ.get('TOFU_SERVER_WORKER') == '1'
-        else logging.WARNING)
-    console_handler.addFilter(_BizAndServerOnly())
-
-    incident_handler = IncidentJournalHandler(
-        os.path.join(log_dir, STREAM_POLICIES['incident'].filename))
-
-    # ── Log fingerprint aggregation ──
-    # error.log 的加速层:文本文件保留带 occurrence delta 的人类证据,本 handler 只把每条
-    # WARNING+ 记录归一成 (level, logger, 消息模板, 异常签名) 指纹在内存计数,
-    # 后台 daemon 在有积压时每 ~15s 批量 upsert,空闲时仅按小时做 TTL——DB
-    # 失败只丢聚合、fail-open。与 error.log 共用 _BizAndServerOnly 过滤器,聚合覆盖面
-    # 恒等于 error.log。挂在 QueueListener 线程上(_real_log_handlers),归一化
-    # CPU 不占请求线程。TOFU_LOG_AGGREGATES=0 全关。
+    plan = _rust_call('server.logging.plan_runtime_handlers', {
+        'log_dir': log_dir,
+        'under_pytest': bool(under_pytest),
+        'log_agg_enabled': bool(log_agg_enabled()),
+        'is_server_worker': os.environ.get('TOFU_SERVER_WORKER') == '1',
+        'incident_filename': STREAM_POLICIES['incident'].filename,
+    })
+    real_log_handlers = [_build_handler_from_spec(spec, formatter) for spec in plan['handlers']]
+    incident_handler = IncidentJournalHandler(plan['incident_path'])
     log_agg_handler = FingerprintHandler(log_agg_store())
     log_agg_handler.setLevel(logging.WARNING)
     log_agg_handler.addFilter(_BizAndServerOnly())
 
-    real_log_handlers = [app_handler, access_handler, error_handler,
-                         vendor_handler, frontend_handler, console_handler]
-
-    if log_agg_enabled() and not under_pytest:
-        # pytest 同步模式下不挂:测试进程里聚合属噪音(测试会自建实例);
-        # 生产下它跑在 QueueListener 的 drain 线程上,emit 只做内存计数。
+    if plan['include_agg']:
         real_log_handlers.append(log_agg_handler)
-
-    if not under_pytest:
-        # Storage-independent WARNING+ index. It remains queryable when the DB
-        # or storage sidecar is the very component being debugged.
+    if plan['include_incident']:
         real_log_handlers.append(incident_handler)
 
-    log_queue = None
-    queue_handler = None
-    coalescing_filter = None
-    listener = None
-
-    if under_pytest:
-        # No producer-side QueueHandler exists in synchronous test mode, so
-        # stamp context at each actual sink. The matching route filter runs
-        # first and avoids work for records the sink does not own.
+    if not plan['use_queue']:
         for handler in real_log_handlers:
             handler.addFilter(LogContextFilter())
-        logging.basicConfig(
-            level=logging.INFO,
-            handlers=list(real_log_handlers),
-        )
-    else:
-        # SINGLE QueueHandler on the root logger. Its emit() is just a
-        # non-blocking bounded-queue put — it never touches the disk or the
-        # per-handler locks. A dedicated background thread (QueueListener)
-        # drains the queue and performs the actual file/stderr I/O.
-        log_queue = _queue_mod.Queue(maxsize=_log_queue_capacity())
-        queue_handler = _BoundedQueueHandler(log_queue)
-        queue_handler.addFilter(LogContextFilter())
-        coalescing_filter = DuplicateCoalescingFilter()
-        queue_handler.addFilter(coalescing_filter)
-        # CRITICAL: give the QueueHandler an explicit ``%(message)s`` formatter
-        # so basicConfig() does NOT attach its default BASIC_FORMAT
-        # (``LEVEL:name:message``) to it. QueueHandler.prepare() renders its
-        # formatter into record.msg before enqueueing; if that were
-        # BASIC_FORMAT, each real file handler would then format the
-        # ALREADY-formatted string a SECOND time → doubled
-        # ``[ERROR] name: ERROR:name:msg`` lines. With ``%(message)s`` the
-        # enqueued text is just the rendered message (+ any exc traceback,
-        # which Formatter appends and prepare() then clears from exc_info so
-        # it isn't duplicated), and the real handlers apply the full
-        # timestamp/level/name/thread layout exactly once.
-        queue_handler.setFormatter(BoundedFormatter('%(message)s'))
-        logging.basicConfig(
-            level=logging.INFO,
-            handlers=[queue_handler],
-        )
-        # respect_handler_level=True so each real handler still applies its own
-        # setLevel()/filters on the listener thread exactly as before.
-        listener = _BoundedQueueListener(
-            log_queue, *real_log_handlers, respect_handler_level=True)
+        logging.basicConfig(level=logging.INFO, handlers=list(real_log_handlers))
+        return (formatter, real_log_handlers, None, None, None, None)
 
-    return (formatter, real_log_handlers, log_queue, queue_handler,
-            coalescing_filter, listener)
+    log_queue = _queue_mod.Queue(maxsize=_log_queue_capacity())
+    queue_handler = _BoundedQueueHandler(log_queue)
+    queue_handler.addFilter(LogContextFilter())
+    coalescing_filter = DuplicateCoalescingFilter()
+    queue_handler.addFilter(coalescing_filter)
+    queue_handler.setFormatter(BoundedFormatter('%(message)s'))
+    logging.basicConfig(level=logging.INFO, handlers=[queue_handler])
+    listener = _BoundedQueueListener(log_queue, *real_log_handlers, respect_handler_level=True)
+    return (formatter, real_log_handlers, log_queue, queue_handler, coalescing_filter, listener)
 
 
 class _FileSinksBuiltOnFirstRecord(logging.Handler):
-    """Dispatches to file sinks that the first record builds, on its thread.
-
-    Building a file sink resolves logs/, stats, prunes and opens files there;
-    on a stalled volume each of those blocks. Built here, the wait falls on the
-    queue listener, never on the thread that installs logging. A build failure
-    is reported once through ``handleError`` (the host's stderr) and leaves the
-    other sinks of the listener running.
-    """
+    """Dispatches to file sinks that the first record builds, on its thread."""
 
     def __init__(self, build_sinks):
         super().__init__()
@@ -676,19 +511,7 @@ class _FileSinksBuiltOnFirstRecord(logging.Handler):
 
 
 def build_storage_host_logging_runtime(*, console_handler):
-    """The native storage host's logging: app sinks plus its console, one queue.
-
-    Returns ``(queue_handler, listener)``; the caller installs the handler on
-    the root logger and starts the listener. Records reach app.log, error.log
-    and the incident index, the SharedRotationMixin files the API and
-    execution hosts write too, and ``console_handler``. Every sink is written
-    by the listener thread behind the same bounded, shedding queue as
-    ``build_logging_runtime``'s, so a producer never waits for the log volume.
-    Unlike the API host there is no fingerprint aggregate (it writes through
-    the storage authority this host owns) and no duplicate coalescer (the
-    console keeps every line it had). docs/LOGGING.md, "The native storage
-    host's logs".
-    """
+    """The native storage host's logging: app sinks plus its console, one queue."""
     formatter = _SinkFormatter(_LOG_FMT, datefmt=_LOG_DATEFMT)
 
     def build_file_sinks():
@@ -698,8 +521,7 @@ def build_storage_host_logging_runtime(*, console_handler):
         return (
             _app_log_handler(log_dir, formatter),
             _error_log_handler(log_dir, formatter),
-            IncidentJournalHandler(
-                os.path.join(log_dir, STREAM_POLICIES['incident'].filename)),
+            IncidentJournalHandler(os.path.join(log_dir, STREAM_POLICIES['incident'].filename)),
         )
 
     log_queue = _queue_mod.Queue(maxsize=_log_queue_capacity())

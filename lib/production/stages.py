@@ -1,34 +1,4 @@
-"""Checkpointed, capability-neutral stage graphs for long productions.
-
-A stage declares its work and checkpoint policy:
-
-    Stage(name, run, gate, retry, resumable, resume_ttl_s, checkpoint_version)
-
-  * ``run(ctx) -> artifact``      the work; artifact must be JSON-serializable
-                                 (heavy binaries are referenced BY PATH, never
-                                 inlined).
-  * ``gate(ctx, artifact) -> []`` zero-LLM validation; a non-empty error list
-                                 fails the stage (and triggers ``retry``).
-  * ``retry``                     extra attempts on gate failure / exception.
-  * ``resumable``                 when True a COMPLETED stage recorded in the
-                                 state file is skipped on a later run.
-  * ``resume_ttl_s``              optional maximum checkpoint age. Expiring an
-                                 upstream stage invalidates its whole suffix.
-  * ``checkpoint_version``       optional semantic revision. A mismatch also
-                                 invalidates that stage and its whole suffix.
-  * ``checkpoint_contract``      optional authored workflow fingerprint;
-                                 validated legacy checkpoints adopt it in place.
-
-Each passing artifact is committed before the next stage begins. A restart
-resumes at the first unfinished, stale, or contract-invalid stage. Invalidating
-one stage invalidates its dependent suffix. See
-``docs/modules/production.md``.
-
-``run_independent_stages`` starts independent sibling stages on demand. Siblings may
-read frozen upstream artifacts but never each other; every passing sibling is
-still committed separately, and a failure stops admission of new siblings
-without discarding already completed work.
-"""
+"""Checkpointed, capability-neutral stage graphs for long productions (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -37,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from lib.log import get_logger
+from lib.runtime._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -44,8 +15,6 @@ __all__ = ['Stage', 'StageAborted', 'StageFailed', 'run_stages',
            'run_independent_stages', 'load_state', 'stage_is_done',
            'stage_artifact']
 
-#: Schema version of the state file — bump when the shape changes so a stale
-#: checkpoint is ignored rather than mis-read.
 STATE_VERSION = 1
 
 
@@ -65,7 +34,7 @@ class StageFailed(Exception):
 
 @dataclass(frozen=True)
 class Stage:
-    """One step of a production recipe. See the module docstring."""
+    """One step of a production recipe."""
 
     name: str
     run: Callable[[dict], Any]
@@ -74,25 +43,20 @@ class Stage:
     resumable: bool = True
     resume_ttl_s: Optional[float] = None
     checkpoint_version: str = ''
-    # Optional fixed-workflow lineage. Legacy checkpoints are adopted only
-    # after the current gate validates them, preserving their original age.
     checkpoint_contract: str = ''
 
 
-# ── State file (the checkpoint) ───────────────────────────
+def _ev(kind: str, stage: str, **fields) -> dict:
+    return _rust_call('production.stages.format_event',
+                      {'kind': kind, 'stage': stage, **fields}, sanitize=True)
+
 
 def load_state(state_path: str) -> dict:
     """Read the pipeline state file; a missing/corrupt file reads as empty."""
-    from lib.json_store import read_json
-    raw = read_json(state_path, default=None)
-    if not isinstance(raw, dict) or raw.get('version') != STATE_VERSION:
-        if raw is not None:
-            logger.info('[Stages] ignoring incompatible state at %s', state_path)
-        return {'version': STATE_VERSION, 'stages': {}}
-    stages = raw.get('stages')
-    if not isinstance(stages, dict):
-        stages = {}
-    return {'version': STATE_VERSION, 'stages': stages}
+    res = _rust_call('production.stages.load_state', {'state_path': state_path})
+    if res['incompatible']:
+        logger.info('[Stages] ignoring incompatible state at %s', state_path)
+    return res['state']
 
 
 def stage_is_done(state: dict, name: str) -> bool:
@@ -111,14 +75,13 @@ def _commit(state_path: str, state: dict, stage: Stage, artifact: Any) -> None:
     entries = state.setdefault('stages', {})
     missing = object()
     previous = entries.get(stage.name, missing)
-    entries[stage.name] = {
-        'ok': True,
-        'artifact': artifact,
-        'at': round(time.time(), 3),
+    entry = _rust_call('production.stages.build_commit_entry', {
+        'now': time.time(),
         'checkpoint_version': stage.checkpoint_version,
-    }
-    if stage.checkpoint_contract:
-        entries[stage.name]['checkpoint_contract'] = stage.checkpoint_contract
+        'checkpoint_contract': stage.checkpoint_contract,
+    })
+    entry['artifact'] = artifact
+    entries[stage.name] = entry
     state['version'] = STATE_VERSION
     try:
         write_json_atomic(state_path, state)
@@ -134,28 +97,20 @@ def _checkpoint_reusable(state: dict, stage: Stage, now: float) -> tuple[bool, s
     """Return whether a completed checkpoint satisfies this stage contract."""
     if not stage_is_done(state, stage.name):
         return False, 'missing'
-    entry = state['stages'][stage.name]
-    if (stage.checkpoint_version and
-            entry.get('checkpoint_version') != stage.checkpoint_version):
-        return False, 'version changed'
-    if (stage.checkpoint_contract and entry.get('checkpoint_contract') and
-            entry['checkpoint_contract'] != stage.checkpoint_contract):
-        return False, 'workflow contract changed'
-    if stage.resume_ttl_s is not None:
-        try:
-            age = max(0.0, now - float(entry['at']))
-        except (KeyError, TypeError, ValueError) as exc:
-            logger.debug('[Production] invalid checkpoint timestamp: %s', exc)
-            return False, 'checkpoint has no valid timestamp'
-        ttl = max(0.0, float(stage.resume_ttl_s))
-        if age > ttl:
-            return False, f'expired ({age:.0f}s > {ttl:.0f}s)'
-    return True, ''
+    raw_entry = state['stages'][stage.name]
+    entry_meta = {k: raw_entry[k] for k in ('at', 'checkpoint_version', 'checkpoint_contract')
+                  if k in raw_entry}
+    res = _rust_call('production.stages.checkpoint_reusable', {
+        'entry': entry_meta, 'checkpoint_version': stage.checkpoint_version,
+        'checkpoint_contract': stage.checkpoint_contract,
+        'resume_ttl_s': stage.resume_ttl_s, 'now': now,
+    }, sanitize=True)
+    if res.get('debug'):
+        logger.debug('[Production] invalid checkpoint timestamp: %s', res['debug'])
+    return bool(res['reusable']), res['reason']
 
 
-def _verify_artifact(stage, ctx, artifact, *, aborted, abort_exceptions,
-                     checkpoint=False):
-    """Validate current evidence without turning read failure into producer replay."""
+def _verify_artifact(stage, ctx, artifact, *, aborted, abort_exceptions, checkpoint=False):
     if aborted():
         raise StageAborted(f'aborted before validating stage {stage.name!r}')
     try:
@@ -173,35 +128,11 @@ def _verify_artifact(stage, ctx, artifact, *, aborted, abort_exceptions,
     return errors
 
 
-def _checked_checkpoint(state, stage, ctx, *, state_path, aborted, abort_exceptions,
-                        emit, index, total):
-    reusable, reason = _checkpoint_reusable(state, stage, time.time())
-    if not stage.resumable or not reusable:
-        return reusable, reason
-    try:
-        errors = _verify_artifact(stage, ctx, stage_artifact(state, stage.name),
-            aborted=aborted, abort_exceptions=abort_exceptions, checkpoint=True)
-        if not errors:
-            _adopt_checkpoint_contract(state_path, state, stage)
-            if aborted():
-                raise StageAborted(f'aborted after adopting stage {stage.name!r}')
-    except StageFailed as exc:
-        emit({'type': 'stage_failed', 'stage': stage.name,
-              'index': index, 'total': total, 'detail': exc.detail,
-              'errors': exc.errors[:4]})
-        raise
-    if errors:
-        return False, 'checkpoint gate rejected: ' + '; '.join(str(error) for error in errors[:4])
-    return True, ''
-
-
 def _adopt_checkpoint_contract(state_path: str, state: dict, stage: Stage) -> None:
-    """Stamp a validated legacy checkpoint without refreshing its age."""
     if stage.checkpoint_contract and not state['stages'][stage.name].get('checkpoint_contract'):
         from lib.json_store import write_json_atomic
         entry = state['stages'][stage.name]
-        adopted = dict(entry, checkpoint_contract=stage.checkpoint_contract)
-        state['stages'][stage.name] = adopted
+        state['stages'][stage.name] = dict(entry, checkpoint_contract=stage.checkpoint_contract)
         try:
             write_json_atomic(state_path, state)
         except Exception as exc:
@@ -209,48 +140,73 @@ def _adopt_checkpoint_contract(state_path: str, state: dict, stage: Stage) -> No
             raise StageFailed(stage.name, 'checkpoint contract adoption failed') from exc
 
 
-def _invalidate_suffix(state_path: str, state: dict, stages: list,
-                       start_index: int) -> list[str]:
-    """Drop a stage and every dependent checkpoint as one atomic state edit."""
-    return _invalidate_names(
-        state_path, state,
-        [stage.name for stage in stages[start_index:]],
-    )
+def _checked_checkpoint(state, stage, ctx, *, state_path, aborted, abort_exceptions,
+                        emit, index, total):
+    reusable, reason = _checkpoint_reusable(state, stage, time.time())
+    if not stage.resumable or not reusable:
+        return reusable, reason
+    try:
+        errors = _verify_artifact(stage, ctx, stage_artifact(state, stage.name),
+                                  aborted=aborted, abort_exceptions=abort_exceptions,
+                                  checkpoint=True)
+        if not errors:
+            _adopt_checkpoint_contract(state_path, state, stage)
+            if aborted():
+                raise StageAborted(f'aborted after adopting stage {stage.name!r}')
+    except StageFailed as exc:
+        emit(_ev('failed', stage.name, index=index, total=total,
+                 detail=exc.detail, errors=exc.errors))
+        raise
+    if errors:
+        return False, 'checkpoint gate rejected: ' + '; '.join(str(e) for e in errors[:4])
+    return True, ''
 
 
-def _invalidate_names(state_path: str, state: dict, names) -> list[str]:
-    """Atomically drop the named checkpoints, preserving caller order."""
-    ordered_names = list(dict.fromkeys(str(name) for name in names if name))
+def _apply_invalidation(state_path: str, state: dict, artifacts: dict, *,
+                        targets: list, pending_specs: list, total: int,
+                        mode: str, emit, dependents: tuple = ()) -> None:
     entries = state.setdefault('stages', {})
-    removed = [name for name in ordered_names if name in entries]
+    plan = _rust_call('production.stages.plan_invalidation', {
+        'existing_keys': list(entries), 'targets': targets,
+        'pending_specs': pending_specs, 'dependents': list(dependents),
+        'total': total, 'mode': mode,
+    })
+    removed = plan['removed']
     if not removed:
-        return []
+        return
     for name in removed:
         entries.pop(name, None)
+        artifacts.pop(name, None)
     from lib.json_store import write_json_atomic
     state['version'] = STATE_VERSION
     write_json_atomic(state_path, state)
-    return removed
+    label = 'dependents' if mode == 'independent' else 'suffix'
+    for ev in plan['events']:
+        logger.info('[Stages] %s: checkpoint invalidated (%s); %s=%s',
+                    ev['stage'], ev['reason'], label, ','.join(ev['stages']))
+        emit(ev)
 
 
-# ── Runner ────────────────────────────────────────────────
+def _make_emit(emit):
+    def _emit(event: dict) -> None:
+        if emit is None:
+            return
+        try:
+            emit(event)
+        except Exception as exc:
+            logger.debug('[Stages] emit failed for %s: %s', event.get('type'), exc)
+    return _emit
+
 
 def _execute_stage(stage: Stage, ctx: dict, *, index: int, total: int,
                    emit: Callable[[dict], None], aborted: Callable[[], bool],
-                   abort_exceptions: tuple = ()) \
-        -> tuple[Any, float]:
-    """Run one stage's bounded attempts without mutating checkpoint state."""
+                   abort_exceptions: tuple = ()) -> tuple[Any, float]:
     attempts = max(1, stage.retry + 1)
-    last_detail = ''
-    last_errors: list = []
-    # Kept as StageFailed.__cause__ so callers can tell an infrastructure
-    # fault in the last attempt from a gate rejection.
-    last_exc: Exception | None = None
+    last_detail, last_errors, last_exc = '', [], None
     for attempt in range(1, attempts + 1):
         if aborted():
             raise StageAborted(f'aborted in stage {stage.name!r}')
-        emit({'type': 'stage_started', 'stage': stage.name,
-              'index': index, 'total': total, 'attempt': attempt})
+        emit(_ev('started', stage.name, index=index, total=total, attempt=attempt))
         started = time.time()
         try:
             artifact = stage.run(ctx)
@@ -258,238 +214,128 @@ def _execute_stage(stage: Stage, ctx: dict, *, index: int, total: int,
             raise
         except Exception as exc:
             if aborted():
-                raise StageAborted(
-                    f'aborted in stage {stage.name!r}') from exc
-            last_detail = f'{type(exc).__name__}: {exc}'
-            last_errors = []
-            last_exc = exc
+                raise StageAborted(f'aborted in stage {stage.name!r}') from exc
+            last_detail, last_errors, last_exc = f'{type(exc).__name__}: {exc}', [], exc
             logger.warning('[Stages] %s attempt %d/%d raised: %s',
                            stage.name, attempt, attempts, exc, exc_info=True)
             continue
-
         errors = _verify_artifact(stage, ctx, artifact, aborted=aborted,
                                   abort_exceptions=abort_exceptions)
         if errors:
-            last_detail = 'gate rejected the artifact'
-            last_errors = errors
-            last_exc = None
+            last_detail, last_errors, last_exc = 'gate rejected the artifact', errors, None
             logger.warning('[Stages] %s attempt %d/%d gate errors: %s',
-                           stage.name, attempt, attempts, '; '.join(
-                               str(item) for item in errors[:4]))
+                           stage.name, attempt, attempts, '; '.join(str(e) for e in errors[:4]))
             if attempt < attempts:
-                emit({'type': 'stage_retry', 'stage': stage.name,
-                      'attempt': attempt, 'errors': errors[:4]})
+                emit(_ev('retry', stage.name, attempt=attempt, errors=errors))
             continue
         return artifact, round(time.time() - started, 2)
-
-    raise StageFailed(stage.name, last_detail or 'unknown failure',
-                      last_errors) from last_exc
+    raise StageFailed(stage.name, last_detail or 'unknown failure', last_errors) from last_exc
 
 
 def run_stages(stages: list, ctx: dict, *, state_path: str,
                emit: Optional[Callable[[dict], None]] = None,
                abort_check: Optional[Callable[[], bool]] = None,
                abort_exceptions: tuple = ()) -> dict:
-    """Run a stage graph with checkpointed resume. Returns ctx['artifacts'].
-
-    Args:
-        stages: ordered :class:`Stage` list.
-        ctx: mutable job context; ``ctx['artifacts']`` accumulates results and
-            is what later stages read.
-        state_path: checkpoint file path (JSON, atomically written).
-        emit: optional event sink — receives ``stage_started`` /
-            ``stage_skipped`` / ``stage_done`` / ``stage_retry`` dicts.
-        abort_exceptions: caller-declared exceptions that stop retries unchanged.
-        abort_check: optional zero-arg predicate; True → :class:`StageAborted`.
-
-    Raises:
-        StageAborted / StageFailed.
-    """
     artifacts = ctx.setdefault('artifacts', {})
     state = load_state(state_path)
-    total = len(stages)
-
-    def _emit(event: dict) -> None:
-        if emit is None:
-            return
-        try:
-            emit(event)
-        except Exception as e:  # an event sink must never break the pipeline
-            logger.debug('[Stages] emit failed for %s: %s', event.get('type'), e)
-
-    def _aborted() -> bool:
-        return bool(abort_check is not None and abort_check())
+    total, _emit = len(stages), _make_emit(emit)
+    _aborted = lambda: bool(abort_check is not None and abort_check())
 
     for index, stage in enumerate(stages, 1):
         if _aborted():
             raise StageAborted(f'aborted before stage {stage.name!r}')
-
         reusable, stale_reason = _checked_checkpoint(
-            state, stage, ctx, state_path=state_path,
-            aborted=_aborted, abort_exceptions=abort_exceptions,
-            emit=_emit, index=index, total=total)
+            state, stage, ctx, state_path=state_path, aborted=_aborted,
+            abort_exceptions=abort_exceptions, emit=_emit, index=index, total=total)
         if stage.resumable and reusable:
             artifacts[stage.name] = stage_artifact(state, stage.name)
             logger.info('[Stages] %s: resumed from checkpoint (skipped)', stage.name)
-            _emit({'type': 'stage_skipped', 'stage': stage.name,
-                   'index': index, 'total': total, 'resumed': True})
+            _emit(_ev('skipped', stage.name, index=index, total=total, resumed=True))
             continue
-
-        # A stage artifact and every artifact after it belong to one dependency
-        # epoch. Leaving old downstream entries in the file would let a crash
-        # after refreshed research resume into an old outline/page/export.
-        removed = _invalidate_suffix(state_path, state, stages, index - 1)
-        for name in removed:
-            artifacts.pop(name, None)
-        if removed:
-            reason = stale_reason if stage.resumable else 'stage is non-resumable'
-            logger.info('[Stages] %s: checkpoint invalidated (%s); suffix=%s',
-                        stage.name, reason, ','.join(removed))
-            _emit({'type': 'stage_checkpoint_invalidated',
-                   'stage': stage.name, 'reason': reason,
-                   'stages': removed, 'index': index, 'total': total})
-
+        _apply_invalidation(
+            state_path, state, artifacts,
+            targets=[s.name for s in stages[index - 1:]],
+            pending_specs=[{'stage': stage.name, 'index': index,
+                            'resumable': stage.resumable, 'stale_reason': stale_reason}],
+            total=total, mode='suffix', emit=_emit)
         try:
             artifact, elapsed = _execute_stage(
                 stage, ctx, index=index, total=total,
                 emit=_emit, aborted=_aborted, abort_exceptions=abort_exceptions)
         except StageFailed as exc:
-            _emit({'type': 'stage_failed', 'stage': stage.name,
-                   'index': index, 'total': total, 'detail': exc.detail,
-                   'errors': exc.errors[:4]})
+            _emit(_ev('failed', stage.name, index=index, total=total,
+                      detail=exc.detail, errors=exc.errors))
             raise
         artifacts[stage.name] = artifact
         try:
             _commit(state_path, state, stage, artifact)
         except Exception as exc:
             artifacts.pop(stage.name, None)
-            failure = StageFailed(
-                stage.name,
-                f'checkpoint commit failed: {type(exc).__name__}: {exc}',
-            )
-            _emit({'type': 'stage_failed', 'stage': stage.name,
-                   'index': index, 'total': total, 'detail': failure.detail,
-                   'errors': []})
+            failure = StageFailed(stage.name,
+                                  f'checkpoint commit failed: {type(exc).__name__}: {exc}')
+            _emit(_ev('failed', stage.name, index=index, total=total,
+                      detail=failure.detail, errors=[]))
             raise failure from exc
-        logger.info('[Stages] %s done in %.2fs (%d/%d)',
-                    stage.name, elapsed, index, total)
-        _emit({'type': 'stage_done', 'stage': stage.name, 'index': index,
-               'total': total, 'elapsed_s': elapsed})
-
+        logger.info('[Stages] %s done in %.2fs (%d/%d)', stage.name, elapsed, index, total)
+        _emit(_ev('done', stage.name, index=index, total=total, elapsed_s=elapsed))
     return artifacts
 
 
 def run_independent_stages(
-    stages: list,
-    ctx: dict,
-    *,
-    state_path: str,
-    max_workers: Optional[int] = None,
-    dependent_stage_names=(),
-    emit: Optional[Callable[[dict], None]] = None,
-    abort_check: Optional[Callable[[], bool]] = None,
-    abort_exceptions: tuple = (),
+    stages: list, ctx: dict, *, state_path: str, max_workers: Optional[int] = None,
+    dependent_stage_names=(), emit: Optional[Callable[[dict], None]] = None,
+    abort_check: Optional[Callable[[], bool]] = None, abort_exceptions: tuple = (),
 ) -> dict:
-    """Run independent sibling stages on demand with caller-owned checkpointing.
-
-    Siblings may read frozen upstream entries in ``ctx['artifacts']`` but must
-    not read or mutate one another. Each passing result is committed on the
-    caller thread. An observed failure/abort stops further submission and
-    cancels unstarted siblings; running siblings retain passing checkpoints.
-    ``max_workers`` is a legacy idle-reuse hint, never an execution ceiling.
-
-    ``dependent_stage_names`` identifies downstream checkpoints (for example
-    ``assemble``) that must be invalidated when any sibling is recomputed.
-    """
     stages = list(stages or [])
     artifacts = ctx.setdefault('artifacts', {})
     if not stages:
         return artifacts
-
-    names = [stage.name for stage in stages]
-    if len(set(names)) != len(names):
-        raise ValueError('independent stage names must be unique')
-    dependents = tuple(dict.fromkeys(
-        str(name) for name in dependent_stage_names if name))
-    overlap = set(names) & set(dependents)
-    if overlap:
-        raise ValueError(
-            'dependent stage names overlap siblings: ' + ','.join(sorted(overlap)))
+    dependents = tuple(_rust_call('production.stages.validate_independent', {
+        'names': [stage.name for stage in stages],
+        'dependent_stage_names': list(dependent_stage_names),
+    })['dependents'])
     state = load_state(state_path)
-    total = len(stages)
-
-    def _emit(event: dict) -> None:
-        if emit is None:
-            return
-        try:
-            emit(event)
-        except Exception as exc:
-            logger.debug('[Stages] emit failed for %s: %s',
-                         event.get('type'), exc)
-
-    def _aborted() -> bool:
-        return bool(abort_check is not None and abort_check())
+    total, _emit = len(stages), _make_emit(emit)
+    _aborted = lambda: bool(abort_check is not None and abort_check())
 
     pending: list[tuple[int, Stage, str]] = []
-    invalidation_names: list[str] = []
+    targets: list[str] = []
     for index, stage in enumerate(stages, 1):
         if _aborted():
-            raise StageAborted(
-                f'aborted before independent stage {stage.name!r}')
+            raise StageAborted(f'aborted before independent stage {stage.name!r}')
         reusable, stale_reason = _checked_checkpoint(
-            state, stage, ctx, state_path=state_path,
-            aborted=_aborted, abort_exceptions=abort_exceptions,
-            emit=_emit, index=index, total=total)
+            state, stage, ctx, state_path=state_path, aborted=_aborted,
+            abort_exceptions=abort_exceptions, emit=_emit, index=index, total=total)
         if stage.resumable and reusable:
             artifacts[stage.name] = stage_artifact(state, stage.name)
-            logger.info('[Stages] %s: resumed independent checkpoint (skipped)',
-                        stage.name)
-            _emit({'type': 'stage_skipped', 'stage': stage.name,
-                   'index': index, 'total': total, 'resumed': True})
+            logger.info('[Stages] %s: resumed independent checkpoint (skipped)', stage.name)
+            _emit(_ev('skipped', stage.name, index=index, total=total, resumed=True))
             continue
         pending.append((index, stage, stale_reason))
-        invalidation_names.append(stage.name)
-        invalidation_names.extend(dependents)
-
-    removed = _invalidate_names(state_path, state, invalidation_names)
-    removed_set = set(removed)
-    for name in removed:
-        artifacts.pop(name, None)
-    for index, stage, stale_reason in pending:
-        relevant_removed = [name for name in (stage.name, *dependents)
-                            if name in removed_set]
-        if not relevant_removed:
-            continue
-        reason = stale_reason if stage.resumable else 'stage is non-resumable'
-        logger.info('[Stages] %s: independent checkpoint invalidated (%s); '
-                    'dependents=%s', stage.name, reason,
-                    ','.join(relevant_removed))
-        _emit({'type': 'stage_checkpoint_invalidated',
-               'stage': stage.name, 'reason': reason,
-               'stages': relevant_removed, 'index': index, 'total': total})
-
+        targets.append(stage.name)
+        targets.extend(dependents)
+    _apply_invalidation(
+        state_path, state, artifacts, targets=targets, dependents=dependents,
+        pending_specs=[{'stage': s.name, 'index': i, 'resumable': s.resumable, 'stale_reason': r}
+                       for i, s, r in pending],
+        total=total, mode='independent', emit=_emit)
     if not pending:
         return artifacts
 
     from concurrent.futures import CancelledError, FIRST_COMPLETED, wait
     from lib.production.concurrency import production_executor
 
-    active = {}
-    failures: dict[int, StageFailed] = {}
-    abort_failure: Optional[Exception] = None
+    active, failures, abort_failure = {}, {}, None
 
     def _failed(index, stage, failure):
         failures[index] = failure
-        _emit({'type': 'stage_failed', 'stage': stage.name,
-               'index': index, 'total': total,
-               'detail': failure.detail, 'errors': failure.errors[:4]})
+        _emit(_ev('failed', stage.name, index=index, total=total,
+                  detail=failure.detail, errors=failure.errors))
 
     def _settle(done):
         nonlocal abort_failure
-        completed = sorted(
-            ((active.pop(future), future) for future in done),
-            key=lambda item: item[0][0])
-        for (index, stage), future in completed:
+        for (index, stage), future in sorted(
+                ((active.pop(f), f) for f in done), key=lambda item: item[0][0]):
             try:
                 artifact, elapsed = future.result()
             except CancelledError as exc:
@@ -511,13 +357,12 @@ def run_independent_stages(
                     _commit(state_path, state, stage, artifact)
                 except Exception as exc:
                     artifacts.pop(stage.name, None)
-                    _failed(index, stage, StageFailed(stage.name,
-                        'checkpoint commit failed: ' + f'{type(exc).__name__}: {exc}'))
+                    _failed(index, stage, StageFailed(
+                        stage.name, f'checkpoint commit failed: {type(exc).__name__}: {exc}'))
                     continue
                 logger.info('[Stages] %s done in %.2fs (independent %d/%d)',
                             stage.name, elapsed, index, total)
-                _emit({'type': 'stage_done', 'stage': stage.name,
-                       'index': index, 'total': total, 'elapsed_s': elapsed})
+                _emit(_ev('done', stage.name, index=index, total=total, elapsed_s=elapsed))
 
     def _observe_abort():
         nonlocal abort_failure
@@ -526,30 +371,27 @@ def run_independent_stages(
 
     with production_executor(name='production-stage', idle_reuse_hint=max_workers) as pool:
         for index, stage, _stale_reason in pending:
-            # Settle on the caller between submissions, without waiting for a
-            # worker slot. Failure stops work that has not been published yet.
-            _settle([future for future in active if future.done()])
+            _settle([f for f in active if f.done()])
             _observe_abort()
             if abort_failure is not None or failures:
                 break
             try:
-                future = pool.submit(_execute_stage, stage, ctx,
-                    index=index, total=total, emit=_emit, aborted=_aborted,
-                    abort_exceptions=abort_exceptions)
+                future = pool.submit(_execute_stage, stage, ctx, index=index, total=total,
+                                     emit=_emit, aborted=_aborted,
+                                     abort_exceptions=abort_exceptions)
             except (StageAborted, *abort_exceptions) as exc:
                 abort_failure = exc
                 break
             except Exception as exc:
-                _failed(index, stage, StageFailed(stage.name,
-                    'stage worker could not start: ' + f'{type(exc).__name__}: {exc}'))
+                _failed(index, stage, StageFailed(
+                    stage.name, f'stage worker could not start: {type(exc).__name__}: {exc}'))
                 break
             active[future] = (index, stage)
-
         while active:
             if abort_failure is not None or failures:
                 for future in active:
-                    future.cancel()  # Running work keeps its ownership.
-            done, _not_done = wait(active, return_when=FIRST_COMPLETED)
+                    future.cancel()
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
             _settle(done)
             _observe_abort()
 

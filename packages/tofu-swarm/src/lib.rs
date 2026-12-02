@@ -8,6 +8,8 @@ pub mod artifact_store;
 pub mod contracts;
 pub mod dag;
 pub mod execution;
+#[cfg(feature = "harness-store")]
+pub mod harness_store;
 pub mod messages;
 pub mod presentation;
 pub mod recovery;

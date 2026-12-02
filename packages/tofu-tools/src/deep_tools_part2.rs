@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::contracts::tool_schema_name;
 use crate::error::{ToolsError, ToolsResult};
 use crate::gateway_schema::{
-    execute_schema, gateway_tool_schemas, normalize_provider_tool_schema, sanitize_wire_tools,
+    execute_program_schema, execute_schema, gateway_tool_schemas, normalize_provider_tool_schema, sanitize_wire_tools,
     source_wire_tool_schema_error, wire_tool_schema_error, without_schema_annotations,
 };
 use crate::gateway_search::normalize_unified_execute_payload;
@@ -323,7 +323,11 @@ pub fn gateway_plan_ptc_wire(payload: &Value) -> ToolsResult<Value> {
         .trim()
         .to_lowercase();
     let gateway_only = exposure == "gateway_only";
-    let execute = execute_schema(include_program);
+    let execute = if include_program {
+        execute_program_schema()
+    } else {
+        execute_schema(false)
+    };
 
     let mut out: Vec<Value> = Vec::new();
     let mut added_execute = false;
@@ -980,6 +984,7 @@ pub fn tool_result_artifact_contracts_data(payload: &Value) -> Value {
                             "properties": {
                                 "artifact_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                                 "cursor": {"type": "string", "default": "0", "maxLength": 2048},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 8192},
                                 "selector": selector,
                             },
                             "required": ["artifact_ref"],
@@ -1013,6 +1018,7 @@ pub fn tool_result_artifact_contracts_data(payload: &Value) -> Value {
                                 "artifact_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                                 "query": {"type": "string", "minLength": 1, "maxLength": 200},
                                 "cursor": {"type": "string", "default": "0", "maxLength": 2048},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                             },
                             "required": ["artifact_ref", "query"],
                             "additionalProperties": false,

@@ -1,19 +1,11 @@
-"""Assemble the evidence sent to a query-aware L2 summary.
-
-Entry points: compose_summary_input, build_summary_input and the compatibility
-archive-receipt reader. This owner combines preserved intent, prior receipts and
-bounded tool evidence; the conversation repository remains the sole archive
-reader. It performs no model call or history adoption. Input policy bindings are
-explicit so existing entrypoint injections still govern formatting and degraded
-archive reads. Optional-spend quote pricing and dispatch share the pure
-composition, so a quote prices the exact request its route receives.
-"""
+"""Assemble the evidence sent to a query-aware L2 summary (Rust-backed)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
 
 from lib.log import get_logger
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._ownership import compaction_owner_key
 from lib.tasks_pkg.compaction._tokens import _human_size
 from lib.tasks_pkg.compaction._layer2._prompt import _receipt_body_from_text
@@ -47,13 +39,7 @@ class SummaryInput:
 
 
 def _archived_prior_receipt(task: dict | None) -> str:
-    """Newest owner-scoped archive summary with structured receipt sections.
-
-    Used only when live messages have no compact tool result (typical after a
-    cold rebuild that dropped the synthetic pair). Loads metadata only —
-    never the archived transcript payload. Fail-closed: any store error
-    returns ''.
-    """
+    """Newest owner-scoped archive summary with structured receipt sections."""
     if not isinstance(task, dict):
         return ''
     conv_id = compaction_owner_key(task)
@@ -66,13 +52,12 @@ def _archived_prior_receipt(task: dict | None) -> str:
     scoped = {'archive_scope': archive_scope} if archive_scope else {}
     try:
         from lib.agent_core.store import get_conversation_store
-        store = get_conversation_store()
         from lib.tasks_pkg.compaction._archive import newest_compaction_archives
+        store = get_conversation_store()
         archives = newest_compaction_archives(
             store, archive_conv_id, user_id=user_id, count=8, **scoped)
     except Exception as exc:
-        logger.debug('%s archive receipt lookup failed: %s',
-                     '[Summary]', exc)
+        logger.debug('%s archive receipt lookup failed: %s', '[Summary]', exc)
         return ''
     if not isinstance(archives, list) or not archives:
         return ''
@@ -87,8 +72,7 @@ def _archived_prior_receipt(task: dict | None) -> str:
                 archive_conv_id, archive_id, user_id=user_id,
                 include_messages=False, **scoped)
         except Exception as exc:
-            logger.debug('%s archive %s load failed: %s',
-                         '[Summary]', archive_id, exc)
+            logger.debug('%s archive %s load failed: %s', '[Summary]', archive_id, exc)
             continue
         if not isinstance(payload, dict):
             continue
@@ -106,8 +90,7 @@ def resolve_prior_receipt(
     ports: SummaryInputPorts,
 ) -> tuple[str, bool]:
     """Return ``(receipt, archived)``: the live carrier, else the archive's."""
-    receipt_messages = (source_messages if source_messages is not None
-                        else messages)
+    receipt_messages = source_messages if source_messages is not None else messages
     prior_receipt = ports.prior_receipt(receipt_messages)
     if prior_receipt:
         return prior_receipt, False
@@ -120,17 +103,9 @@ def compose_summary_input(
     source_messages: list | None, anchor_text: str, ports: SummaryInputPorts,
     prior_receipt: str | None = None, continuity_fold: frozenset = frozenset(),
 ) -> SummaryInput:
-    """Compose the summary request without clipping user messages or receipts.
-
-    Pure apart from the archive receipt read: no logging and no task writes, so
-    a preflight quote can price the request that dispatch later builds. An
-    explicit ``prior_receipt`` (a rolling pass's predecessor) replaces lookup.
-    ``continuity_fold`` names the observations the planned packet no longer
-    carries; they follow it as evidence the narrative must carry instead.
-    """
+    """Compose the summary request without clipping user messages or receipts."""
     _char_budget = ports.input_char_budget(task)
-    receipt_messages = (source_messages if source_messages is not None
-                        else messages)
+    receipt_messages = source_messages if source_messages is not None else messages
     prior_receipt_archived = False
     if prior_receipt is None:
         prior_receipt, prior_receipt_archived = resolve_prior_receipt(
@@ -141,31 +116,26 @@ def compose_summary_input(
         render_folded_observations)
     full_state = build_continuity(messages, task)
     state = fold_continuity(full_state, continuity_fold)
-    ledger = {'version': 1, 'entries': state['observations'],
-              'evidenceIds': [row['id'] for row in state['observations']],
-              'truncated': False}
-    ledger_error = None
+    ledger = _rust_bridge.call('summary_input_build_ledger', {
+        'observations': state['observations'],
+    })
     formatted_ledger = render_continuity(state)
     folded_rows = [row for row in full_state['observations']
                    if observation_key(row) in continuity_fold]
     if folded_rows:
         formatted_ledger += '\n\n' + render_folded_observations(folded_rows)
 
-    # MESSAGE-AWARE elision: pass the budget INTO the formatter so it trims by
-    # dropping middle ASSISTANT/context content while keeping EVERY real user
-    # message. The old code sliced the joined string blindly,
-    # which could cut a user turn in half or drop it entirely — losing user
-    # instructions. See _format_messages_for_summary / _elide_to_budget.
-    history_budget = max(
-        4_000,
-        _char_budget - len(formatted_ledger) - len(current_query or '')
-        - len(anchor_text or '') - len(prior_receipt)
-        - len(latest_assistant) - 900,
-    )
+    history_budget = int(_rust_bridge.call('summary_input_history_budget', {
+        'char_budget': int(_char_budget),
+        'formatted_ledger_len': len(formatted_ledger),
+        'current_query_len': len(current_query or ''),
+        'anchor_len': len(anchor_text or ''),
+        'prior_receipt_len': len(prior_receipt),
+        'latest_assistant_len': len(latest_assistant),
+    }))
     format_measurement = {}
     formatted = ports.format_history(
         messages, char_budget=history_budget, measurement_out=format_measurement)
-
     user_content = ports.user_content(
         anchor_text=anchor_text,
         latest_user_message=current_query,
@@ -174,7 +144,6 @@ def compose_summary_input(
         prior_receipt=prior_receipt,
         latest_assistant_conclusions=latest_assistant,
     )
-
     return SummaryInput(
         prompt=[
             {'role': 'system', 'content': ports.system_prompt},
@@ -187,7 +156,7 @@ def compose_summary_input(
         full_chars=format_measurement['fullChars'],
         history_budget=history_budget,
         ledger=ledger,
-        ledger_error=ledger_error,
+        ledger_error=None,
     )
 
 
@@ -201,14 +170,7 @@ def next_summary_pass(
     prior_receipt: str, capacity_tokens: int, estimate: Callable,
     continuity_fold: frozenset = frozenset(),
 ) -> tuple[list, list] | None:
-    """Split off the longest leading slice whose one request fits capacity.
-
-    Returns ``(slice, remainder)``. A slice ends on a message boundary and does
-    not open the remainder with orphaned tool results. A single user message
-    too large for any request is split verbatim at whitespace, both halves
-    marked. ``None`` means not even one part fits beside the fixed evidence
-    (query, anchor, receipt, latest conclusions, continuity ledger).
-    """
+    """Split off the longest leading slice whose one request fits capacity."""
     def fits(candidate: list) -> bool:
         composed = compose_summary_input(
             candidate, current_query, task=task, source_messages=source_messages,
@@ -225,10 +187,10 @@ def next_summary_pass(
             low = middle
         else:
             high = middle - 1
-    end = low
-    while 0 < end < len(messages) and messages[end].get('role') == 'tool':
-        end -= 1
-    end = end or low
+    roles = [str(m.get('role') or '') if isinstance(m, dict) else '' for m in messages]
+    end = int(_rust_bridge.call('summary_input_pullback_boundary', {
+        'roles': roles, 'low': low,
+    }))
     if end:
         return list(messages[:end]), list(messages[end:])
     split = _split_user_message(messages[0], fits)
@@ -257,11 +219,13 @@ def _split_user_message(message, fits: Callable) -> tuple[dict, dict] | None:
             low = middle
         else:
             high = middle - 1
-    if not low:
+    res = _rust_bridge.call('summary_input_split_user_cut', {
+        'content': content, 'low': low,
+    })
+    if not res:
         return None
-    cut = max(content.rfind(' ', 0, low), content.rfind('\n', 0, low)) + 1 or low
-    return (dict(message, content=content[:cut] + _PASS_CONTINUES),
-            dict(message, content=_PASS_CONTINUED + content[cut:]))
+    return (dict(message, content=str(res['head'])),
+            dict(message, content=str(res['tail'])))
 
 
 def build_summary_input(
@@ -276,12 +240,10 @@ def build_summary_input(
         anchor_text=anchor_text, ports=ports, prior_receipt=prior_receipt,
         continuity_fold=continuity_fold)
     if composed.prior_receipt_archived:
-        logger.info('%s Prior receipt recovered from compaction archive',
-                    log_prefix)
+        logger.info('%s Prior receipt recovered from compaction archive', log_prefix)
     if composed.ledger_error is not None:
         logger.warning('%s evidence ledger generation failed: %s',
                        log_prefix, composed.ledger_error)
-
     logger.info('%s Formatting %d messages for summary (%s; '
                 'prior_receipt=%s latest_assistant=%s)',
                 log_prefix, len(messages), _human_size(composed.formatted_chars),

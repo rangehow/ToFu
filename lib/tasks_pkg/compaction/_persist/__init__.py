@@ -30,6 +30,7 @@ import os
 
 from lib.log import get_logger
 from lib.tasks_pkg.persist_registry import register as _register_label
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._constants import (
     _DEFAULT_TOOL_RESULT_MAX,
     _PERSIST_DIR_BASE,
@@ -121,20 +122,11 @@ def _persist_to_disk(content: str, tool_name: str, tool_use_id: str = '',
 
     _register_label(filepath, tool_name, _first_meaningful_line(content))
 
-    # Default preview: first N chars truncated at newline boundary
-    preview = content[:_PERSIST_PREVIEW_CHARS]
-    last_nl = preview.rfind('\n')
-    if last_nl > _PERSIST_PREVIEW_CHARS // 2:
-        preview = preview[:last_nl]
-
-    return (
-        f'[Persisted to: {filepath}]\n'
-        f'Output too large ({_human_size(len(content))}). '
-        f'Full output saved to: {filepath}\n'
-        f'Use read_files to access the full content if needed.\n\n'
-        f'Preview:\n'
-        f'{preview}\n'
-    )
+    return str(_rust_bridge.call("persist_format_single", {
+        "content": content,
+        "filepath": filepath,
+        "preview_chars": _PERSIST_PREVIEW_CHARS,
+    }))
 
 
 # ── Facade re-exports ────────────────────────────────────────────────────

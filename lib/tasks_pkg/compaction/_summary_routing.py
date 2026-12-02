@@ -11,11 +11,11 @@ provider scope restoration, credential teardown and durable adoption.
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 
 from lib.identity import tenant_scope
 from lib.log import get_logger
 from lib.model_info.capability_taxonomy import CHAT_EXCLUDED_CAPS as _NON_CHAT
+from lib.tasks_pkg.compaction import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -40,126 +40,53 @@ def _tokens(value):
 
 
 def _bucket_aa(bucket):
-    """Lowest exact Intelligence Index across every reachable offering.
-
-    configured_model_profiles uses cached_routing_scores, which owns freshness
-    and exact canonical-model matching without inline network I/O. Ordinal role
-    profiles remain other consumers' policy, not an AA-to-summary threshold.
-    """
-    evidence = []
-    for _, profile in bucket['members']:
-        scores = _mapping(profile.get('aaScores'))
-        score = _number(scores.get('intelligence'))
-        if (scores.get('source') != 'Artificial Analysis'
-                or scores.get('match') != 'exact' or score is None):
-            return None
-        evidence.append((score, scores))
-    return min(evidence, key=lambda row: (
-        row[0], _number(row[1].get('fetched_at')) or 0,
-        str(row[1].get('aa_slug') or ''))) if evidence else None
+    """Lowest exact Intelligence Index across every reachable offering."""
+    profiles = [profile for _, profile in bucket['members']]
+    res = _rust_bridge.call('routing_bucket_aa', {'profiles': profiles})
+    if not res:
+        return None
+    return float(res['score']), dict(res['scores'])
 
 
 def _project_cost(profile, input_tokens, output_tokens):
-    """Cold-cache upper estimate, using one tier for every token component.
-
-    Do not compare blended prices or assume prefix reuse across models. When a
-    declared cache write is dearer than uncached input, reserve the entire
-    prompt at that write rate (not input PLUS write). Cache reads are zero.
-    Missing/invalid prices are unknown, never free or a global-model estimate.
-    """
+    """Cold-cache upper estimate, using one tier for every token component."""
     from lib.pricing import get_pricing_data
     from lib.pricing._provider import normalize_pricing, _choose_context_tier
 
     raw = _mapping(profile.get('declaredPricing'))
-    if (not raw or raw.get('unit', 'per_million_tokens') != 'per_million_tokens'
-            or any(key in raw for key in ('peak', 'peakMul', 'peakSchedule'))):
+    if not raw:
         return None
-    tiers = raw.get('contextTiers') or []
-    if not isinstance(tiers, list) or any(not isinstance(tier, dict) for tier in tiers):
+    try:
+        resolved = normalize_pricing('', raw)
+        selected = _choose_context_tier(resolved.get('contextTiers'), input_tokens)
+        if selected:
+            resolved.update(selected)
+        resolved_input = float(resolved['input'])
+        resolved_output = float(resolved['output'])
+        resolved_currency = str(resolved.get('currency') or raw.get('currency') or '')
+    except Exception:
         return None
-    if tiers:
-        limits = [_tokens(tier.get('maxPromptTokens')) for tier in tiers]
-        if (not all(limits) or len(set(limits)) != len(limits)
-                or input_tokens > max(limits)):
-            return None
-    # Validate before the shared resolver can coerce missing/NaN rates to zero.
-    for row in tiers or [raw]:
-        if (row.get('unit', raw.get('unit', 'per_million_tokens')) != 'per_million_tokens'
-                or any(key in row for key in ('peak', 'peakMul', 'peakSchedule'))):
-            return None
-        if any(_number(row.get(key)) is None for key in ('input', 'output')):
-            return None
-        if str(row.get('currency', raw.get('currency', ''))).upper() not in {'USD', 'CNY'}:
-            return None
-        if tiers and (not _tokens(row.get('maxPromptTokens'))):
-            return None
-        for key in ('cache_read', 'cache_write', 'cacheReadMul', 'cacheWriteMul'):
-            if key in row and _number(row[key]) is None:
-                return None
-    for key in ('cache_read', 'cache_write', 'cacheReadMul', 'cacheWriteMul'):
-        if key in raw and _number(raw[key]) is None:
-            return None
-    # Empty model prevents unrelated legacy name-derived pricing tiers from
-    # overriding an owner offering's explicit flat rate card.
-    resolved = normalize_pricing('', raw)
-    selected = _choose_context_tier(resolved.get('contextTiers'), input_tokens)
-    if selected:
-        resolved.update(selected)
-    row = raw
-    if tiers:
-        ordered = sorted(tiers, key=lambda tier: tier['maxPromptTokens'])
-        row = next((tier for tier in ordered if input_tokens <= tier['maxPromptTokens']), ordered[-1])
-    input_rate = float(resolved['input'])
-    output_rate = float(resolved['output'])
-
-    def cache_rate(absolute, multiplier):
-        if absolute in row:
-            return float(row[absolute])
-        if multiplier in row:
-            return input_rate * float(row[multiplier])
-        if absolute in raw:
-            return float(raw[absolute])
-        if multiplier in raw:
-            return input_rate * float(raw[multiplier])
+    if not (math.isfinite(resolved_input) and math.isfinite(resolved_output)):
         return None
-
-    write_rate = cache_rate('cache_write', 'cacheWriteMul')
-    read_rate = cache_rate('cache_read', 'cacheReadMul')
-    if any(_number(rate) is None for rate in
-           (input_rate, output_rate, read_rate, write_rate) if rate is not None):
+    snapshot = _mapping(get_pricing_data())
+    res = _rust_bridge.call(
+        'routing_project_cost',
+        {
+            'provider_id': str(profile.get('providerId') or ''),
+            'raw': raw,
+            'resolved_input': resolved_input,
+            'resolved_output': resolved_output,
+            'resolved_currency': resolved_currency,
+            'selected_tier_id': selected.get('id') if selected else None,
+            'input_tokens': int(input_tokens),
+            'output_tokens': int(output_tokens),
+            'usd_to_cny': snapshot.get('usdToCny'),
+            'exchange_rate_source': snapshot.get('exchangeRateSource'),
+        },
+    )
+    if not res:
         return None
-    currency = str(resolved.get('currency') or raw.get('currency')).upper()
-    exchange_rate, exchange_source = None, 'identity'
-    if currency == 'CNY':
-        # Settlement converts at the shared live rate (lib.cost); a quote at
-        # another rate would disagree with the cost it books.
-        snapshot = _mapping(get_pricing_data())
-        exchange_rate = _number(snapshot.get('usdToCny'))
-        if not exchange_rate:
-            return None
-        exchange_source = ('pricing_' + snapshot['exchangeRateSource']
-                           if snapshot.get('exchangeRateSource') in {'api', 'default'}
-                           else 'shared_pricing_state')
-    conversion = 1.0 / exchange_rate if currency == 'CNY' else 1.0
-    use_write = write_rate is not None and write_rate > input_rate
-    prompt_rate = write_rate if use_write else input_rate
-    projected = (input_tokens * prompt_rate + output_tokens * output_rate) * conversion / 1e6
-    if not math.isfinite(projected):
-        return None
-    return projected, {
-        'source': 'declared_offering_pricing', 'estimated': True,
-        'providerId': profile['providerId'], 'currency': currency,
-        'unit': 'per_million_tokens',
-        'usdToCny': exchange_rate,
-        'currencyRateSource': exchange_source,
-        'tierId': selected.get('id') if selected else None,
-        'promptTokens': input_tokens, 'outputTokens': output_tokens,
-        'uncachedInputTokens': 0 if use_write else input_tokens,
-        'cacheReadTokens': 0, 'cacheWriteTokens': input_tokens if use_write else 0,
-        'cacheAssumption': 'cold_no_reuse_upper_bound',
-        'rates': {'input': input_rate, 'output': output_rate,
-                  'cacheRead': read_rate, 'cacheWrite': write_rate},
-    }
+    return float(res['cost']), dict(res['basis'])
 
 
 def _project_route_cost(declared, *, provider_id, model_id, input_tokens, output_tokens):
@@ -194,21 +121,7 @@ def _project_route_cost(declared, *, provider_id, model_id, input_tokens, output
 
 def _authorized_buckets(dispatcher, profiles, *, owner, tenant, pin, provider,
                         allow_mixed_scope=False):
-    """Every slot reachable by the returned model+pin must pass the join.
-
-    The picker cannot pin one offering inside an execution group. Reject an
-    ambiguous group instead of qualifying just its cheapest/roomiest member.
-    """
-    index = defaultdict(list)
-    for profile in profiles:
-        provenance = _mapping(profile.get('provenance'))
-        if (profile.get('enabled') is True
-                and provenance.get('source') == 'model_routing_v2'
-                and provenance.get('identityState') == 'confirmed'
-                and provenance.get('ownerUserId') == owner
-                and provenance.get('tenantId') == tenant):
-            index[(profile.get('providerId'), provenance.get('offeringId'),
-                   profile.get('modelId'))].append(profile)
+    """Every slot reachable by the returned model+pin must pass the join."""
     with dispatcher._lock:
         slots = list(dispatcher._selection_scope(pin))
     route_keys = set()
@@ -218,61 +131,57 @@ def _authorized_buckets(dispatcher, profiles, *, owner, tenant, pin, provider,
             continue
         model = str(getattr(slot, 'logical_model', '') or getattr(slot, 'model', '') or '')
         route_keys.add((execution_pin, model))
-
-    result = {}
+    groups = []
     for key in sorted(route_keys):
-        # The strict picker may resolve aliases or match exact wire names.
-        # Qualifying only a hand-rolled logical-id grouping would miss a
-        # different logical slot reachable through that wire-id spelling.
         matcher = dispatcher._prefer_matcher(key[1])
         if not callable(matcher):
             continue
-        members = [slot for slot in slots if slot.provider_id == key[0] and matcher(slot)]
-        if not members:
-            continue
-        joined = []
-        scopes = set()
-        for slot in members:
-            caps = set(getattr(slot, 'capabilities', ()) or ())
-            actual_provider = str(getattr(slot, 'routing_provider_id', '') or slot.provider_id)
-            matches = index.get((actual_provider, getattr(slot, 'route_offering_id', ''), key[1]), [])
-            if (not key[0] or not key[1]
-                    or (provider and provider not in (key[0], actual_provider))
-                    or getattr(slot, 'routing_owner_user_id', 0) != owner
-                    or (getattr(slot, 'request_scoped', False) and not pin)
-                    or 'text' not in caps or caps & _NON_CHAT or len(matches) != 1):
-                break
-            profile = matches[0]
-            access = profile['provenance'].get('providerAccessId')
-            if not access:
-                break
-            # Legacy same-pin alternatives need one homogeneous billing scope.
-            # Native mixed parents require separate full-witness validation.
-            billing = str(getattr(slot, 'oauth', '') or 'token_api')
-            scopes.add((actual_provider, access, billing))
-            joined.append((slot, profile))
-        else:
-            if len(scopes) == 1:
-                result[key] = {'members': joined, 'scope': next(iter(scopes))}
-            elif allow_mixed_scope:
-                result[key] = {'members': joined, 'scope': ('', '', 'token_api'),
-                               'nativeOnly': True}
+        members = [
+            {
+                'slotIdx': idx,
+                'actualProvider': str(getattr(slot, 'routing_provider_id', '') or slot.provider_id),
+                'offeringId': getattr(slot, 'route_offering_id', ''),
+                'capabilities': list(getattr(slot, 'capabilities', ()) or ()),
+                'requestScoped': bool(getattr(slot, 'request_scoped', False)),
+                'ownerUserId': getattr(slot, 'routing_owner_user_id', 0),
+                'billing': str(getattr(slot, 'oauth', '') or 'token_api'),
+            }
+            for idx, slot in enumerate(slots)
+            if slot.provider_id == key[0] and matcher(slot)
+        ]
+        if members:
+            groups.append({'pin': key[0], 'model': key[1], 'members': members})
+    joined = _rust_bridge.call('routing_join_buckets', {
+        'profiles': profiles, 'groups': groups, 'owner': owner, 'tenant': tenant,
+        'pin': str(pin or ''), 'provider': str(provider or ''),
+        'allow_mixed_scope': bool(allow_mixed_scope), 'excluded_caps': list(_NON_CHAT),
+    })
+    result = {}
+    for entry in joined:
+        key = (entry['key'][0], entry['key'][1])
+        bucket = {
+            'members': [(slots[int(s)], profiles[int(p)]) for s, p in entry['pairs']],
+            'scope': tuple(entry['scope']),
+        }
+        if entry.get('nativeOnly'):
+            bucket['nativeOnly'] = True
+        result[key] = bucket
     return result
 
 
 def _fits(bucket, input_tokens, output_tokens):
     from lib.llm_dispatch.context_policy import slot_context_window
-
+    members = []
     for slot, profile in bucket['members']:
-        window = _tokens(profile.get('contextWindow'))
         declared_slot_window = _tokens(getattr(slot, 'context_window', None))
-        slot_window = _tokens(slot_context_window(slot)) if declared_slot_window else None
-        output_limit = _tokens(getattr(slot, 'max_output_tokens', None))
-        if (not window or not slot_window or not output_limit
-                or output_tokens > output_limit
-                or input_tokens + output_tokens > min(window, slot_window)):
-            return False
-    return True
+        members.append({
+            'window': _tokens(profile.get('contextWindow')),
+            'slotWindow': _tokens(slot_context_window(slot)) if declared_slot_window else None,
+            'outputLimit': _tokens(getattr(slot, 'max_output_tokens', None)),
+        })
+    return bool(_rust_bridge.call('routing_fits_bucket', {
+        'members': members, 'input_tokens': int(input_tokens), 'output_tokens': int(output_tokens),
+    }))
 
 
 def _qualify_exhausted_main(route, main, pin, input_tokens, target, allowance, exclusions):
@@ -315,23 +224,19 @@ def _parent_route_identities(bucket, *, issued_parent=None):
     """Keep the original issued group; profiles cannot replace its revision."""
     if issued_parent is not None:
         return tuple(dict(identity) for identity in issued_parent['_parentRouteIdentities'])
-    # Legacy callers have no issued-group port; retain their existing full join.
-    identities = []
+    members = []
     for slot, profile in bucket['members']:
         provenance = profile['provenance']
-        identity = {'revision': provenance.get('revision'),
-                    'providerId': profile['providerId'],
-                    'providerAccessId': provenance.get('providerAccessId')}
-        for key, field in (('offeringId', 'route_offering_id'),
-                           ('deploymentId', 'route_deployment_id'),
-                           ('connectionId', 'route_connection_id'),
-                           ('credentialId', 'route_credential_id')):
-            identity[key] = getattr(slot, field, '')
-        if identity['revision'] is None or any(not value for key, value in identity.items()
-                                               if key != 'revision'):
-            return ()
-        identities.append(identity)
-    return tuple(identities)
+        members.append({
+            'revision': provenance.get('revision'),
+            'providerId': profile['providerId'],
+            'providerAccessId': provenance.get('providerAccessId'),
+            'offeringId': getattr(slot, 'route_offering_id', ''),
+            'deploymentId': getattr(slot, 'route_deployment_id', ''),
+            'connectionId': getattr(slot, 'route_connection_id', ''),
+            'credentialId': getattr(slot, 'route_credential_id', ''),
+        })
+    return tuple(_rust_bridge.call('routing_parent_identities', {'members': members}))
 
 
 def _select_with_absent_legacy_main(result, task, dispatcher, profiles, *, owner, tenant,
@@ -393,45 +298,47 @@ def select_summary_route(task, input_tokens, output_tokens, *,
     """
     task = _mapping(task)
     config = _mapping(task.get('config'))
-
     capacity_output_tokens = (output_tokens if capacity_output_tokens is None
                               else capacity_output_tokens)
-    compaction = _mapping(config.get('compaction'))
-    requested = compaction.get('summaryPolicy', _AA_CHEAPEST)
-    policy = (_AA_CHEAPEST if requested in (_AA_CHEAPEST, _CHEAPEST_ALIAS)
-              else _MAIN)
-    disabled = bool(config.get('disableModelFallback') or task.get('disableModelFallback'))
-    if disabled:
-        policy = _MAIN
-    model = task.get('model') or config.get('model') or config.get('preset') or ''
-    model = model if isinstance(model, str) else ''
-    task_pin = str(task.get('_pinned_provider_id') or config.get('_pinned_provider_id') or '')
-    provider = str(task.get('provider_id') or config.get('providerId') or config.get('provider_id') or '')
-    result = {
-        'modelId': model, 'providerId': task_pin or provider, 'policy': policy,
-        'reason': ('main_explicit' if requested == _MAIN
-                   else 'no_eligible_cheaper_aa_route' if policy == _AA_CHEAPEST
-                   else 'invalid_summary_policy'),
-        'projectedCostUsd': None, 'costBasis': {'source': 'unknown'},
-        'selectionBasis': {},
-    }
     try:
         from lib.llm_dispatch.provider_pin import get_pinned_provider
-        pin = get_pinned_provider() or task_pin
-        result['providerId'] = pin or provider
-        config_pin = str(config.get('_pinned_provider_id') or '')
-        if task_pin and (pin != task_pin or config_pin not in ('', task_pin)):
-            result['providerId'] = task_pin
-            result['reason'] = 'conflicting_provider_pins'
-            return result
-        if not model:
-            result['reason'] = 'missing_main_model'
-            return result
-        if (_tokens(input_tokens) is None or not _tokens(output_tokens)
-                or not _tokens(capacity_output_tokens)
-                or capacity_output_tokens < output_tokens):
-            result['reason'] = 'invalid_token_budget'
-            return result
+        pinned = get_pinned_provider()
+    except Exception:
+        pinned = None
+
+    def _safe_tok_arg(v):
+        if type(v) is int:
+            return v if v.bit_length() <= 63 else '__invalid__'
+        return v if isinstance(v, (bool, type(None), float, str)) else '__invalid__'
+
+    init = _rust_bridge.call('routing_init_route', {
+        'task': {
+            k: task.get(k) for k in ('model', '_pinned_provider_id', 'provider_id', 'disableModelFallback')
+            if isinstance(task.get(k), (str, bool, int, float, type(None)))
+        },
+        'config': {
+            k: config.get(k) for k in ('model', 'preset', '_pinned_provider_id', 'providerId', 'provider_id', 'disableModelFallback')
+            if isinstance(config.get(k), (str, bool, int, float, type(None)))
+        } | ({'compaction': {'summaryPolicy': (
+                _mapping(config.get('compaction'))['summaryPolicy']
+                if isinstance(_mapping(config.get('compaction'))['summaryPolicy'], (str, bool, int, float, type(None)))
+                else '__invalid__')}}
+             if 'summaryPolicy' in _mapping(config.get('compaction'))
+             else {}),
+        'input_tokens': _safe_tok_arg(input_tokens),
+        'output_tokens': _safe_tok_arg(output_tokens),
+        'capacity_output_tokens': _safe_tok_arg(capacity_output_tokens),
+        'pinned_provider': str(pinned) if pinned else None,
+    })
+    result = dict(init['result'])
+    if init.get('earlyReturn'):
+        return result
+    policy = str(init['policy'])
+    disabled = bool(init['disabled'])
+    model = str(init['model'])
+    pin = str(init['pin'])
+    provider = str(init['provider'])
+    try:
         from lib.tasks_pkg.manager import task_user_id
         # task_user_id may stamp a compatibility principal: never mutate the
         # parent's task during speculative compaction preflight.
@@ -585,30 +492,23 @@ def select_summary_route(task, input_tokens, output_tokens, *,
             prices = _bucket_prices(bucket, input_tokens, output_tokens)
             if not prices:
                 continue
-            # Compare worst reachable candidate cost against best reachable
-            # main cost, since a provider pin cannot select one credential.
             cost, basis = max(prices, key=lambda price: price[0])
-            if cost < main_cost:
-                candidates.append((cost, aa[0], key, basis, aa[1]))
-        if not candidates:
+            candidates.append({
+                'cost': float(cost),
+                'aaScore': float(aa[0]),
+                'providerId': str(key[0]),
+                'modelId': str(key[1]),
+                'basis': basis,
+                'aaScores': aa[1],
+            })
+        chosen = _rust_bridge.call('routing_rank_legacy', {
+            'candidates': candidates,
+            'main_cost': float(main_cost),
+        })
+        if not chosen:
             result['reason'] = 'no_eligible_cheaper_aa_route'
             return result
-        # Cheapest means the exact minimum token-weighted projected cost, not
-        # a hidden price band. AA maximizes the accepted proxy only within
-        # that cost tier; route identity breaks remaining ties deterministically.
-        cost, score, key, basis, scores = min(
-            candidates, key=lambda item: (item[0], -item[1], item[2]))
-        result.update(modelId=key[1], providerId=key[0],
-                      reason='lowest_projected_cost_highest_aa',
-                      projectedCostUsd=cost, costBasis=basis,
-                      selectionBasis={
-                          'source': 'Artificial Analysis', 'metric': 'intelligence',
-                          'score': score, 'match': 'exact',
-                          'ranking': 'cost_asc_aa_desc',
-                          'eligibleRoutes': len(candidates),
-                          'fetchedAt': _number(scores.get('fetched_at')),
-                          'aaSlug': str(scores.get('aa_slug') or '')[:200],
-                      })
+        result.update(chosen)
         return result
     except Exception as exc:
         # Supply/identity/pricing failures never turn into permission to use

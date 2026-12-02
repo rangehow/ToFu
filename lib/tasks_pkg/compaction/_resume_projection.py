@@ -21,6 +21,7 @@ from lib.conversation_sync.model_context_limits import (
     MAX_ENTRY_BYTES, MAX_RESUME_ARCHIVE_CANDIDATES, json_within_bytes,
 )
 from lib.log import get_logger
+from lib.tasks_pkg.compaction import _rust_bridge
 from lib.tasks_pkg.compaction._archive import newest_compaction_archives
 from lib.tasks_pkg.inbox_delivery import UNVERIFIED_INBOX_DELIVERY
 from lib.tasks_pkg.model_replay import policy_witness
@@ -33,19 +34,28 @@ CHECKPOINT_IMPLEMENTATION = 'suspended_working_context'
 
 
 def _digest(value):
-    digest = hashlib.sha256()
-    for part in json.JSONEncoder(ensure_ascii=False, sort_keys=True,
-                                 separators=(',', ':'), allow_nan=False).iterencode(value):
-        digest.update(part.encode('utf-8'))
-    return digest.hexdigest()
+    return str(
+        _rust_bridge.call('resume_canonical_digest', {'value': value}, strict_json=True)
+    )
 
 
 def _history_digest(config):
+    if not isinstance(config, dict):
+        return None
     proof = config.get('_modelReplayHistoryProof')
     base = config.get('_modelReplayBase')
     if not isinstance(proof, dict) and not isinstance(base, list):
         return None
-    return _digest({'proof': proof} if isinstance(proof, dict) else {'turns': base})
+    return _rust_bridge.call(
+        'resume_history_digest',
+        {
+            'config': {
+                **({'_modelReplayHistoryProof': proof} if isinstance(proof, dict) else {}),
+                **({'_modelReplayBase': base} if isinstance(base, list) else {}),
+            }
+        },
+        strict_json=True,
+    )
 
 
 def resume_background_digest(receipts):
@@ -99,24 +109,27 @@ def _is_compaction_receipt(receipt):
 
 def _witness_mismatch(witness, receipt, config, rounds, history):
     """Name the first fresh source this Turn's archive no longer matches."""
-    count = witness.get('toolRoundCount')
-    if witness.get('policyDigest') != policy_witness(config):
-        return 'settings_changed'
-    if witness.get('historyDigest') != history:
-        return 'history_changed'
-    summary = receipt.get('summary') or {}
-    if _is_compaction_receipt(receipt) and (
-            summary.get('accepted') is not True or summary.get('complete') is not True):
-        return 'unavailable'
-    if (witness.get('backgroundDigest') != config.get(
-            '_resumeBackgroundDigest', resume_background_digest([]))
-            or (witness.get('executionDigest') is not None
-                and witness['executionDigest'] != config.get('_resumeExecutionDigest'))
-            or type(count) is not int or not 0 <= count <= len(rounds)
-            or witness.get('toolPrefixDigest') != _digest(
-                _reconstruct_tool_call_messages(list(rounds[:count])) or [])):
-        return 'progress_changed'
-    return None
+    count = witness.get('toolRoundCount') if isinstance(witness, dict) else None
+    actual_prefix_digest = (
+        _digest(_reconstruct_tool_call_messages(list(rounds[:count])) or [])
+        if type(count) is int and 0 <= count <= len(rounds)
+        else None
+    )
+    return _rust_bridge.call(
+        'resume_witness_mismatch',
+        {
+            'witness': witness,
+            'receipt': receipt,
+            'policy_digest': policy_witness(config),
+            'history_digest': history,
+            'expected_bg_digest': config.get(
+                '_resumeBackgroundDigest', resume_background_digest([])
+            ),
+            'expected_exec_digest': config.get('_resumeExecutionDigest'),
+            'rounds_len': len(rounds),
+            'actual_tool_prefix_digest': actual_prefix_digest,
+        },
+    )
 
 
 def restore_compacted_resume(task, config, rounds, *, fresh_messages=(), current_messages=()):
@@ -137,29 +150,24 @@ def restore_compacted_resume(task, config, rounds, *, fresh_messages=(), current
 
 
 def validated_archive_post_messages(item, expected_receipt):
-    """Validate a hydrated archive against the receipt used to select it.
-
-    No storage or adoption effects. A changed receipt must not be paired with
-    the earlier selection; callers still verify history, policy and media.
-    """
+    """Validate a hydrated archive against the receipt used to select it."""
     from lib.conversation_sync.model_context_limits import MAX_MESSAGES
-    from lib.tasks_pkg.compaction._handoff import is_compaction_handoff
 
-    if not expected_receipt or ((item or {}).get('archive') or {}).get('receipt') != expected_receipt:
+    if not isinstance(item, dict) or not expected_receipt:
         return None
     post = item.get('postMessages')
-    if (not isinstance(post, list) or not 0 < len(post) <= MAX_MESSAGES
-            or any(not isinstance(message, dict) for message in post)):
+    if not isinstance(post, list) or not 0 < len(post) <= MAX_MESSAGES or not json_within_bytes(post, MAX_ENTRY_BYTES):
         return None
-    encoded_bytes = 0
-    for part in json.JSONEncoder(ensure_ascii=False).iterencode(post):
-        encoded_bytes += len(part.encode('utf-8'))
-        if encoded_bytes > MAX_ENTRY_BYTES:
-            return None
-    if (_is_compaction_receipt(expected_receipt)
-            and not any(is_compaction_handoff(message) for message in post)):
-        return None
-    return post
+    ok = _rust_bridge.call(
+        'resume_validate_post_messages',
+        {
+            'item': item,
+            'expected_receipt': expected_receipt,
+            'max_messages': int(MAX_MESSAGES),
+            'max_entry_bytes': int(MAX_ENTRY_BYTES),
+        },
+    )
+    return post if ok else None
 
 
 def _choose_resume_archive(archives, read_receipt, task, config, rounds, history, *, measure=None):
@@ -202,26 +210,15 @@ def _detached_archive_records(items, conversation_id):
     if (not isinstance(items, list) or len(items) > MAX_RESUME_ARCHIVE_CANDIDATES
             or not json_within_bytes(items, MAX_ENTRY_BYTES)):
         return None
-    records = {}
-    order = []
-    for item in items:
-        if not isinstance(item, dict) or item.keys() != {'archive', 'postMessages'}:
-            return None
-        row, post = item['archive'], item['postMessages']
-        if (not isinstance(row, dict) or row.get('convId') != conversation_id
-                or row.get('resultStatus') != 'completed' or not isinstance(row.get('receipt'), dict)
-                or row['receipt'].get('status') != 'completed'
-                or not isinstance(row.get('id'), str) or not 0 < len(row['id']) <= 128
-                or type(row.get('createdAt')) is not int or row['createdAt'] < 0
-                or row['id'] in records or (post is not None and not isinstance(post, list))):
-            return None
-        witness = row['receipt'].get('resumeWitness')
-        if witness is not None and (not isinstance(witness, dict) or type(witness.get('version')) is not int):
-            return None
-        key = row['id'].encode('utf-8')
-        order.append((row['createdAt'], len(key), key))
-        records[row['id']] = item
-    return records if order == sorted(order, reverse=True) else None
+    return _rust_bridge.call(
+        'resume_detached_records',
+        {
+            'items': items,
+            'conversation_id': str(conversation_id or ''),
+            'max_candidates': int(MAX_RESUME_ARCHIVE_CANDIDATES),
+            'max_entry_bytes': int(MAX_ENTRY_BYTES),
+        },
+    )
 
 
 def select_retained_text_archive(items, config, rounds, *, conversation_id, user_id, turn_id):
@@ -245,9 +242,7 @@ def select_retained_text_archive(items, config, rounds, *, conversation_id, user
             from lib.tasks_pkg.message_semantics import has_nested_model_media
             post = item['postMessages']
             if (isinstance(post, list) and not has_nested_model_media(post)
-                    and all(isinstance(m, dict) and not m.get('_modelImageSources')
-                            and not m.get('attachments') and (m.get('content') is None
-                            or isinstance(m['content'], str)) for m in post)
+                    and _rust_bridge.call('resume_is_pure_text_post', {'post': post})
                     and _verified_archive_view(item, receipt, task, (), user_id, detached=True)[0] is not None):
                 # Neither storage encoding size nor derived display metadata
                 # identifies a retained execution view.
@@ -363,49 +358,31 @@ def report_compaction_resume(task, config, rounds):
 
 
 def _closed_working_view(messages, rounds, *, compacted=False):
-    """Return ``(view, settled_round_count)`` at the last protocol-valid boundary.
-
-    An interruption can stop inside a tool batch. Rewinding to the request that
-    produced that batch (the batch and its partial results are dropped) is the
-    resume contract: unfinished calls come back only as the settled receipts
-    Continue replays after the view. ``None`` means no such boundary exists.
-    An uncompacted view must hold every round it witnesses; only an accepted
-    compaction may have folded earlier rounds into its handoff.
-    """
-    from lib.tasks_pkg.compaction._handoff import has_open_tool_batch
+    """Return ``(view, settled_round_count)`` at the last protocol-valid boundary."""
     from lib.tool_results.tool_round_replay import (
         is_delegated_execution_receipt, scan_replayable_tool_round_prefix)
     prefix = scan_replayable_tool_round_prefix(rounds)
-    gap = prefix.blocked_position
-    count = len(rounds) if gap is None else gap
-    view = list(messages)
-    if has_open_tool_batch(view):
-        from lib.tasks_pkg.compaction._layer2._anchor import _apiform_tool_rounds
-        spans = _apiform_tool_rounds(view)
-        if not spans or spans[-1][1] != len(view):
-            return None
-        start = spans[-1][0]
-        open_ids = {call.get('id') for call in view[start].get('tool_calls') or []
-                    if isinstance(call, dict)}
-        view = view[:start]
-        if has_open_tool_batch(view):
-            return None
-        count = min(count, next((index for index, row in enumerate(rounds)
-                                 if row.get('toolCallId') in open_ids), len(rounds)))
-    held = {call.get('id') for message in view if message.get('role') == 'assistant'
-            for call in message.get('tool_calls') or [] if isinstance(call, dict)}
-    # Rounds after the boundary come back through replay; the view must not
-    # already hold one, or Continue would deliver it twice.
-    if any(row.get('toolCallId') in held for row in rounds[count:] if row.get('toolCallId')):
+    res = _rust_bridge.call('resume_closed_view_plan', {
+        'messages': [
+            {
+                'role': m.get('role'),
+                **({'tool_calls': [{'id': c.get('id')} for c in (m.get('tool_calls') or []) if isinstance(c, dict)]}
+                   if m.get('tool_calls') else {}),
+                **({'tool_call_id': m.get('tool_call_id')} if m.get('tool_call_id') else {}),
+            }
+            if isinstance(m, dict) else {}
+            for m in messages
+        ],
+        'round_call_ids': [r.get('toolCallId') if isinstance(r, dict) else None for r in rounds],
+        'blocked_pos': prefix.blocked_position,
+        'prefix_positions': list(prefix.positions),
+        'prefix_call_ids': [r.get('toolCallId') if isinstance(r, dict) else None for r in prefix.rounds],
+        'prefix_delegated': [bool(is_delegated_execution_receipt(r)) for r in prefix.rounds],
+        'compacted': bool(compacted),
+    })
+    if not res.get('valid'):
         return None
-    # Only model actions must be held: a gateway child's receipt (execute_tools)
-    # never had a call of its own, even when its container cannot prove
-    # coverage (a truncated artifact summary) and replay keeps the receipt.
-    if not compacted and any(row.get('toolCallId') not in held
-                             for position, row in zip(prefix.positions, prefix.rounds)
-                             if position < count and not is_delegated_execution_receipt(row)):
-        return None
-    return view, count
+    return list(messages[:int(res['viewEnd'])]), int(res['count'])
 
 
 def _resumable_root_turn(task):
@@ -435,16 +412,22 @@ def _without_repeatable_cut_batch(task, messages, rounds, *, restart_settled):
         rounds, worktree=isolated_worktree({'config': task.get('config') or {}}))
     if not batch:
         return messages, rounds
-    from lib.tasks_pkg.compaction._layer2._anchor import _apiform_tool_rounds
-    spans = _apiform_tool_rounds(messages)
-    if not spans or spans[-1][1] != len(messages):
+    start = _rust_bridge.call('resume_without_repeatable_cut', {
+        'messages': [
+            {
+                'role': m.get('role'),
+                **({'tool_calls': [{'id': c.get('id')} for c in (m.get('tool_calls') or []) if isinstance(c, dict)]}
+                   if m.get('tool_calls') else {}),
+                **({'tool_call_id': m.get('tool_call_id')} if m.get('tool_call_id') else {}),
+            }
+            if isinstance(m, dict) else {}
+            for m in messages
+        ],
+        'batch_call_ids': [str(rounds[index]['toolCallId']) for index in batch],
+    })
+    if start is None:
         return None
-    start = spans[-1][0]
-    announced = {call.get('id') for call in messages[start].get('tool_calls') or []
-                 if isinstance(call, dict)}
-    if announced != {rounds[index]['toolCallId'] for index in batch}:
-        return None
-    return list(messages[:start]), without_positions(rounds, batch)
+    return list(messages[:int(start)]), without_positions(rounds, batch)
 
 
 def durable_turn_text(task):

@@ -43,56 +43,37 @@ _HERMES_PRUNE_MIN_CHARS = 200
 
 
 def _hermes_tool_stub(msg: dict) -> str:
-    """Build a Hermes-style informative 1-line stub for a tool output, e.g.
-    ``[read_files] output (1,200 chars)`` / ``[search_files] -> N lines``.
-    Falls back to the generic placeholder Hermes uses for unknowns."""
-    name = msg.get('name', 'tool')
-    text = _content_text(msg)
-    lines = text.count('\n') + 1 if text else 0
-    if not text:
-        return '[Old tool output cleared to save context space]'
-    return f'[{name}] output cleared ({len(text):,} chars, {lines} lines)'
+    """Build a Hermes-style informative 1-line stub for a tool output."""
+    from lib.tasks_pkg.compaction import _rust_bridge
+
+    return str(_rust_bridge.call('methods_hermes_tool_stub', {'message': msg}))
 
 
 @register_step('prune_tool_outputs_hermes')
 def prune_tool_outputs_hermes(ctx: CompactionContext) -> int:
-    """Hermes pre-pass: replace OLD tool outputs (>200 chars, outside the
-    protected recent tail) with informative 1-line stubs. Keeps turns."""
-    messages = ctx.messages
-    tool_idx = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
-    if len(tool_idx) <= 2:
-        return 0
-    # Hermes protects a recent tail of tool results; emulate with the same
-    # 40k tail OpenCode uses unless overridden. (Hermes ties this to its
-    # summary tail budget; for the pre-pass a fixed recent guard suffices.)
-    protect = int(getattr(ctx.constants, 'HERMES_PRUNE_PROTECT', 20_000))
-    protect_tail: set[int] = set()
-    acc = 0
-    for i in reversed(tool_idx):
-        if acc >= protect:
-            break
-        protect_tail.add(i)
-        acc += _msg_tokens(messages[i])
+    """Hermes pre-pass: replace OLD tool outputs with informative 1-line stubs."""
+    from lib.tasks_pkg.compaction import _rust_bridge
 
-    saved = 0
-    n = 0
-    for i in tool_idx:
-        if i in protect_tail or ctx.is_in_cache_prefix(i):
-            continue
-        text = _content_text(messages[i])
-        if not text or len(text) <= _HERMES_PRUNE_MIN_CHARS:
-            continue
-        if text.startswith('[') and 'cleared' in text[:60]:
-            continue
-        stub = _hermes_tool_stub(messages[i])
-        saved += (len(text) - len(stub)) // 4
-        messages[i]['content'] = stub
-        ctx.stamp(messages[i], len(text), len(stub))
-        n += 1
-    if n:
+    messages = ctx.messages
+    protect = int(getattr(ctx.constants, 'HERMES_PRUNE_PROTECT', 20_000))
+    plan = _rust_bridge.call(
+        'methods_plan_prune_hermes',
+        {
+            'messages': messages,
+            'protect_tokens': protect,
+            'cache_prefix_count': int(ctx.cache_prefix_count),
+            'ignore_cache_prefix': bool(ctx.ignore_cache_prefix),
+        },
+    )
+    mutations = plan['mutations']
+    for m in mutations:
+        msg = messages[int(m['idx'])]
+        msg['content'] = m['newContent']
+        ctx.stamp(msg, int(m['beforeChars']), int(m['afterChars']))
+    if mutations:
         logger.info('[Hermes-prune] conv=%s stubbed %d old tool outputs',
-                    _log_id(ctx.conv_id), n)
-    return saved
+                    _log_id(ctx.conv_id), len(mutations))
+    return int(plan['tokensSaved'])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

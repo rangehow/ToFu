@@ -1,0 +1,30 @@
+[package]
+name = "tofu-compaction"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters, receipts, and CLI daemon"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_compaction"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-compaction-cli"
+path = "src/bin/tofu_compaction_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"

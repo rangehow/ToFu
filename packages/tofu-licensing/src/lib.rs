@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod crypto;
 pub mod devices;
 pub mod ledger;
@@ -13,6 +14,10 @@ pub mod model;
 pub mod policy;
 pub mod store;
 
+pub use admin::{
+    AdminError, AdminMintRequest, AdminMintResult, AdminOverview, AdminStats, IssuedLicenseRecord,
+    IssuerPublicSummary,
+};
 pub use crypto::{key_id_for_public_bytes, verify_and_evaluate, SigningKeypair};
 pub use devices::{DeviceError, DeviceSeat, DeviceSeatSummary};
 pub use ledger::{

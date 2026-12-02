@@ -168,6 +168,20 @@ live exclusively in Rust with schema authority at
   `frontend/src/hljs-lazy-langs.ts` reduced `frontend/src/main.ts` from
   `628.3 KiB` to `626.1 KiB` gzip (keeping strict `enforce` mode under the
   `628 KiB` ceiling while preserving on-demand SQL highlighting).
+- **Zero-code Commercial Operations Console (`/admin`)**
+  (`packages/tofu-licensing/src/admin.rs`,
+  `packages/tofu-front-rs/host/src/routes/licensing.rs`,
+  `frontend/src/admin/studio-console.ts`, `static/admin.html`):
+  pure-Rust admin-scoped routes (`/api/v4/licensing/admin/{overview,init-key,mint,revoke,unrevoke}`)
+  that let a solo founder initialize/rotate Ed25519 signing keys, mint single or
+  batch (`1..=100`) Pro/Lab/Trial licenses, copy bilingual WeChat/email delivery
+  scripts, export CSV code pools, monitor estimated ARR, and revoke/restore keys
+  with zero CLI or coding required.
+- **Zero-code Deployment Kit:** GitHub Pages auto-deploy workflow
+  (`.github/workflows/deploy-site.yml`), Vercel/Cloudflare Pages configs
+  (`site/vercel.json`, `site/wrangler.toml`), and 1-command HTTPS self-hosted /
+  university lab cluster stack (`deploy/docker-compose.commercial.yml`,
+  `deploy/Caddyfile`, `deploy/DEPLOY_GUIDE.md`).
 - **Public web conversion & institutional sales kit:** standalone deployable
   bilingual landing page at `site/index.html` (EN/ZH + USD/CNY toggle, interactive
   4-tab Studio Showcase, Zero-Hallucination Diff Inspector, interactive Research

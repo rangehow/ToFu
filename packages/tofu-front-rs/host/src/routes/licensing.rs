@@ -1,8 +1,15 @@
-//! Pure-Rust commercial licensing and entitlement HTTP routes on `tofu-front-host`:
+//! Pure-Rust commercial licensing, workstation seat, export-gate, and provenance
+//! certificate HTTP routes on `tofu-front-host`:
 //! - `GET` / `HEAD` `/api/v4/licensing/status` — O(1) cached owner entitlement report + plan catalog (`ETag` / `304`)
 //! - `GET` / `HEAD` `/api/v4/licensing/check?feature=<name>` — O(1) deliverable/export entitlement gate (`ETag` / `304`)
 //! - `POST` `/api/v4/licensing/activate` — fail-closed offline Ed25519 verification + atomic owner persistence
 //! - `DELETE` `/api/v4/licensing/activate` — deactivate owner's stored license back to Community Open Core
+//! - `GET` / `HEAD` `/api/v4/licensing/devices` — owner workstation seats + `max_devices` budget (`ETag` / `304`)
+//! - `POST` `/api/v4/licensing/devices` — register/heartbeat workstation seat (`409 device_seat_limit_reached` fail-closed)
+//! - `DELETE` `/api/v4/licensing/devices?device_id=<id>` — revoke workstation seat immediately
+//! - `POST` `/api/v4/licensing/export-gate` — authoritative export gate + tamper-evident SHA-256 ledger receipt
+//! - `GET` / `HEAD` `/api/v4/licensing/ledger` — O(1) cached verified deliverable ledger (`ETag` / `304`)
+//! - `GET` / `HEAD` `/api/v4/licensing/certificate` — machine-verifiable Studio Provenance Certificate (`ETag` / `304`)
 //!
 //! Authority: `packages/tofu-licensing/`, `contracts/commercial_entitlements_v1.schema.json`,
 //! `docs/COMMERCIALIZATION.md`. Zero Python backend code in this domain.
@@ -11,7 +18,10 @@ use std::str::FromStr;
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_licensing::{CommercialFeature, LicenseStatus, OwnerLicenseSnapshot, StoreError};
+use tofu_licensing::{
+    CommercialFeature, DeliverableKind, DeviceError, LicenseStatus, OwnerLicenseSnapshot,
+    StoreError,
+};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -25,6 +35,10 @@ enum LicensingRoute {
     Status,
     Check,
     Activate,
+    Devices,
+    ExportGate,
+    Ledger,
+    Certificate,
 }
 
 fn match_route(path: &str) -> Option<LicensingRoute> {
@@ -32,13 +46,22 @@ fn match_route(path: &str) -> Option<LicensingRoute> {
         "/api/v4/licensing/status" => Some(LicensingRoute::Status),
         "/api/v4/licensing/check" => Some(LicensingRoute::Check),
         "/api/v4/licensing/activate" => Some(LicensingRoute::Activate),
+        "/api/v4/licensing/devices" => Some(LicensingRoute::Devices),
+        "/api/v4/licensing/export-gate" => Some(LicensingRoute::ExportGate),
+        "/api/v4/licensing/ledger" => Some(LicensingRoute::Ledger),
+        "/api/v4/licensing/certificate" => Some(LicensingRoute::Certificate),
         _ => None,
     }
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    matches!(match_route(path), Some(LicensingRoute::Activate))
-        && matches!(*method, Method::POST | Method::DELETE)
+    match match_route(path) {
+        Some(LicensingRoute::Activate | LicensingRoute::Devices) => {
+            matches!(*method, Method::POST | Method::DELETE)
+        }
+        Some(LicensingRoute::ExportGate) => *method == Method::POST,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,6 +102,42 @@ pub(crate) async fn handle(
             )),
             _ => None,
         },
+        LicensingRoute::Devices => match *method {
+            Method::GET | Method::HEAD => Some(handle_list_devices(
+                routes, method, path, headers, principal, request_id,
+            )),
+            Method::POST => Some(handle_register_device(
+                routes, method, path, headers, body, principal, request_id,
+            )),
+            Method::DELETE => Some(handle_revoke_device(
+                routes, method, path, query, principal, request_id,
+            )),
+            _ => None,
+        },
+        LicensingRoute::ExportGate => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_export_gate(
+                routes, method, path, headers, body, principal, request_id,
+            ))
+        }
+        LicensingRoute::Ledger => {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return None;
+            }
+            Some(handle_ledger(
+                routes, method, path, headers, principal, request_id,
+            ))
+        }
+        LicensingRoute::Certificate => {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return None;
+            }
+            Some(handle_certificate(
+                routes, method, path, headers, principal, request_id,
+            ))
+        }
     }
 }
 
@@ -173,6 +232,30 @@ fn map_store_error(
             path,
             request_id,
         ),
+    }
+}
+
+fn map_device_error(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    error: DeviceError,
+) -> Response<BoxBody> {
+    match error {
+        DeviceError::InvalidDeviceId => {
+            v4_bad_request(method, &error.to_string(), path, request_id)
+        }
+        DeviceError::SeatLimitReached { used, max } => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "device_seat_limit_reached",
+            &format!(
+                "Workstation seat limit reached ({used}/{max}). Revoke an inactive device or upgrade your ToFu Studio edition."
+            ),
+            path,
+            request_id,
+        ),
+        DeviceError::Store(err) => map_store_error(method, path, request_id, err),
     }
 }
 
@@ -309,6 +392,243 @@ fn handle_deactivate(
         Ok(snapshot) => {
             let payload = status_payload(&snapshot);
             v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_list_devices(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
+    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let now = now_seconds().max(0.0) as u64;
+
+    match routes.license_store().list_devices(&owner, tenant_opt, now) {
+        Ok(summary) => {
+            let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+            v4_conditional_read_response(method, headers, &payload, request_id)
+        }
+        Err(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_register_device(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["device_id", "label", "platform"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let device_id = match require_str(&parsed, "device_id", Some(128)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let label = parsed
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("ToFu Workstation");
+    let platform = parsed
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("desktop");
+
+    let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
+    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let now = now_seconds().max(0.0) as u64;
+
+    match routes
+        .license_store()
+        .register_device(&owner, tenant_opt, &device_id, label, platform, now)
+    {
+        Ok(summary) => {
+            let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_device_error(method, path, request_id, err),
+    }
+}
+
+fn handle_revoke_device(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(device_id) = query_param(query, "device_id") else {
+        return v4_bad_request(
+            method,
+            "Missing required query parameter: device_id",
+            path,
+            request_id,
+        );
+    };
+
+    let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
+    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let now = now_seconds().max(0.0) as u64;
+
+    match routes
+        .license_store()
+        .revoke_device(&owner, tenant_opt, &device_id, now)
+    {
+        Ok(summary) => {
+            let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_device_error(method, path, request_id, err),
+    }
+}
+
+fn handle_export_gate(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["kind", "feature", "title", "pages"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_kind = match require_str(&parsed, "kind", Some(64)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let Ok(kind) = DeliverableKind::from_str(&raw_kind) else {
+        return v4_bad_request(
+            method,
+            &format!("Unknown deliverable kind: {raw_kind}"),
+            path,
+            request_id,
+        );
+    };
+    let feature = match parsed.get("feature").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match CommercialFeature::from_str(raw) {
+            Ok(f) => f,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    &format!("Unknown commercial feature: {raw}"),
+                    path,
+                    request_id,
+                )
+            }
+        },
+        _ => kind.default_feature(),
+    };
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Studio Deliverable");
+    let pages = parsed
+        .get("pages")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+
+    let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
+    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let now = now_seconds().max(0.0) as u64;
+
+    match routes
+        .license_store()
+        .evaluate_export_gate(&owner, tenant_opt, feature, kind, title, pages, now)
+    {
+        Ok(eval) => {
+            let payload = serde_json::to_value(&eval).unwrap_or_else(|_| json!({}));
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Err(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_ledger(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let owner = owner_id.to_string();
+    match routes.license_store().ledger_summary(&owner) {
+        Ok(summary) => {
+            let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+            v4_conditional_read_response(method, headers, &payload, request_id)
+        }
+        Err(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+fn handle_certificate(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
+    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let now = now_seconds().max(0.0) as u64;
+
+    match routes
+        .license_store()
+        .studio_certificate(&owner, tenant_opt, now)
+    {
+        Ok(cert) => {
+            let payload = serde_json::to_value(&cert).unwrap_or_else(|_| json!({}));
+            v4_conditional_read_response(method, headers, &payload, request_id)
         }
         Err(err) => map_store_error(method, path, request_id, err),
     }
@@ -478,7 +798,79 @@ mod tests {
             .unwrap();
         assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-        // 4. Valid Ed25519 Pro license activates and unlocks Paper Studio clean export
+        // 4. Device seat enforcement under Community (1 max -> 2nd returns 409)
+        assert!(routes.claims_mutation(&Method::POST, "/api/v4/licensing/devices"));
+        let dev1 = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/devices",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "device_id": "ws-mac-01",
+                        "label": "MacBook Pro",
+                        "platform": "macOS"
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-4a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev1.status(), StatusCode::OK);
+        assert_eq!(read_json(dev1).await["data"]["used_devices"], 1);
+
+        let dev2_blocked = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/devices",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "device_id": "ws-gpu-02",
+                        "label": "H100 Node",
+                        "platform": "Linux"
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-4b",
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev2_blocked.status(), StatusCode::CONFLICT);
+
+        // 5. Community export-gate records preview receipt in ledger
+        assert!(routes.claims_mutation(&Method::POST, "/api/v4/licensing/export-gate"));
+        let gate_comm = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/export-gate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "kind": "pdf_translation",
+                        "title": "Transformer Survey (ZH)",
+                        "pages": 12
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-4c",
+            )
+            .await
+            .unwrap();
+        assert_eq!(gate_comm.status(), StatusCode::OK);
+        let gate_comm_json = read_json(gate_comm).await;
+        assert_eq!(gate_comm_json["data"]["allowed"], false);
+        assert_eq!(gate_comm_json["data"]["mode"], "preview_only");
+        assert_eq!(gate_comm_json["data"]["ledger"]["preview_exports"], 1);
+
+        // 6. Valid Ed25519 Pro license activates and unlocks clean export + 5 device seats
         let valid = kp
             .sign_license(&LicensePayload {
                 schema: LICENSE_PAYLOAD_SCHEMA.to_owned(),
@@ -514,7 +906,106 @@ mod tests {
         assert_eq!(act_json["data"]["tier"], "pro");
         assert_eq!(act_json["data"]["status"], "active");
 
-        // 5. GET /check confirms unlocked for owner 1, preview_only for owner 2
+        // 2nd device now succeeds under Pro
+        let dev2_ok = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/devices",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "device_id": "ws-gpu-02",
+                        "label": "H100 Node",
+                        "platform": "Linux"
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-5a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev2_ok.status(), StatusCode::OK);
+        assert_eq!(read_json(dev2_ok).await["data"]["used_devices"], 2);
+
+        // Revoke 1st device
+        let revoked = routes
+            .handle(
+                &Method::DELETE,
+                "/api/v4/licensing/devices",
+                Some("device_id=ws-mac-01"),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&p1),
+                "req-5b",
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(read_json(revoked).await["data"]["used_devices"], 1);
+
+        // Pro export-gate returns clean_export and updates ledger + certificate
+        let gate_pro = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/export-gate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "kind": "slides_pptx",
+                        "title": "ICLR Oral Deck",
+                        "pages": 18
+                    }))
+                    .unwrap(),
+                ),
+                Some(&p1),
+                "req-5c",
+            )
+            .await
+            .unwrap();
+        assert_eq!(gate_pro.status(), StatusCode::OK);
+        let gate_pro_json = read_json(gate_pro).await;
+        assert_eq!(gate_pro_json["data"]["allowed"], true);
+        assert_eq!(gate_pro_json["data"]["mode"], "clean_export");
+        assert_eq!(gate_pro_json["data"]["ledger"]["clean_exports"], 1);
+
+        // GET /ledger and /certificate return ETag-cached provenance data
+        let ledger_resp = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/ledger",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&p1),
+                "req-5d",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ledger_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(ledger_resp).await["data"]["total_exports"], 2);
+
+        let cert_resp = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/certificate",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&p1),
+                "req-5e",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cert_resp.status(), StatusCode::OK);
+        let cert_json = read_json(cert_resp).await;
+        assert_eq!(cert_json["data"]["tier"], "pro");
+        assert_eq!(cert_json["data"]["used_devices"], 1);
+        assert_eq!(cert_json["data"]["total_verified_deliverables"], 2);
+
+        // 7. GET /check confirms unlocked for owner 1, preview_only for owner 2
         let check1 = routes
             .handle(
                 &Method::GET,
@@ -546,7 +1037,7 @@ mod tests {
         assert_eq!(check2.status(), StatusCode::OK);
         assert_eq!(read_json(check2).await["data"]["allowed"], false);
 
-        // 6. DELETE /activate resets owner 1 back to Community
+        // 8. DELETE /activate resets owner 1 back to Community
         let del = routes
             .handle(
                 &Method::DELETE,

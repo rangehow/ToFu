@@ -737,6 +737,11 @@
       "path": "34-coordinator-task-history.css",
       "responsibility": "Coordinator task history drawer (历史任务): every task the task board ever showed",
       "featureEntry": "frontend/src/features/coordinator-task-history.ts"
+    },
+    {
+      "path": "41-commercial-gate.css",
+      "responsibility": "Lazy artisanal ToFu Studio commercial export and inline Ed25519 upgrade gate sheet",
+      "featureEntry": "frontend/src/features/licensing/upgrade-gate.ts"
     }
   ]
 }

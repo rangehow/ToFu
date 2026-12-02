@@ -90,6 +90,17 @@ live exclusively in Rust with schema authority at
   (`expires_at` / `grace_until` / `u64::MAX`), eliminating disk reads and
   Ed25519 re-verification on hot reads while invalidating immediately on any file
   change or grace/expiry boundary without tuning knobs.
+- **Workstation seat enforcement (`packages/tofu-licensing/src/devices.rs`):**
+  owner-scoped atomic `<data_dir>/licensing/devices/<owner_id>.json` (`0o600`),
+  enforcing `max_devices` (`Community: 1`, `Pro: 5`, `Lab/Enterprise: unlimited`)
+  with idempotent workstation heartbeats, fail-closed `409 device_seat_limit_reached`,
+  and 1-click seat revocation.
+- **Tamper-evident Deliverable Provenance Ledger & Studio Certificate
+  (`packages/tofu-licensing/src/ledger.rs`):** append-only owner ledger
+  `<data_dir>/licensing/ledger/<owner_id>.jsonl` with O(1) file-stamp-cached
+  counters (`total_exports`, `clean_exports`, `preview_exports`, `by_kind`,
+  `recent`) and `ring::digest::SHA256` provenance receipts plus machine-verifiable
+  `tofu.studio-certificate/v1` certificates.
 - **Native Rust HTTP API** (`packages/tofu-front-rs/host/src/routes/licensing.rs`):
   lazily initialized via `OnceLock<Arc<LicenseStore>>` on `NativeRoutes` (zero
   startup tax) and mounted at:
@@ -102,22 +113,30 @@ live exclusively in Rust with schema authority at
     problem codes before persisting.
   - `DELETE /api/v4/licensing/activate` — removes the owner's stored token and
     returns cleanly to `community`.
+  - `GET/HEAD/POST/DELETE /api/v4/licensing/devices` — list, enroll/heartbeat
+    (`409` on seat limit), and revoke workstation seats (`ETag` / `304`).
+  - `POST /api/v4/licensing/export-gate` — authoritative export policy decision
+    (`clean_export` vs `preview_only`) + atomic SHA-256 ledger receipt recording.
+  - `GET/HEAD /api/v4/licensing/ledger` & `GET/HEAD /api/v4/licensing/certificate` —
+    O(1) cached verified deliverable ledger and Studio Provenance Certificate
+    (`ETag` / `304`).
 - **Multi-user safe:** every payload and store lookup binds an explicit
   `subject.owner_user_id` and optional `subject.tenant_id`, plus `seats` and
   `max_devices` (preserving [`ENTERPRISE_EVOLUTION.md`](ENTERPRISE_EVOLUTION.md)).
 - **No hardware-based limits:** commercial entitlements are explicit license policy,
   never CPU/RAM/RSS probes (preserving [`RESOURCE_CONTROL.md`](RESOURCE_CONTROL.md)).
-- **Immediate fulfillment CLI:** `tofu-license` (`keygen`, `mint`, `verify`,
-  `entitlements`) lets the owner mint signed licenses immediately for Paddle,
-  Stripe, Creem, institutional invoices, or domestic redeem-code orders.
+- **Immediate fulfillment CLI:** `tofu-license` (`keygen`, `mint`, `mint-batch`,
+  `verify`, `entitlements`, `quote`) lets the owner mint single or batch signed
+  licenses and generate deterministic institutional Lab quotes immediately for
+  Paddle, Stripe, Creem, university POs, or domestic redeem-code orders.
 
 ### 4. First-minute conversion & Studio Edition architecture
 
-- **Office World (`#/world`) empty state** (`frontend/src/features/world/app.ts`,
-  `world.ts`): instead of a dead text notice, clean empty state offers direct
-  one-click actions to activate the AI Office (Global Router), open Paper & Research
-  Studio, or connect existing AI subscriptions. Load failures retain the explicit
-  Retry path without hiding diagnostics.
+- **Office World (`#/world`) empty state & Studio Edition HUD**
+  (`frontend/src/features/world/app.ts`, `hud.ts`, `world.ts`): clean empty state
+  offers direct one-click actions to activate the AI Office (Global Router), open
+  Paper & Research Studio, or connect existing AI subscriptions, while the walnut
+  HUD displays a live Studio Edition pill jumping directly to `Settings → Edition`.
 - **Classic Welcome Studio Launchpad (`#welcome`)** (`index.html`,
   `frontend/src/application-shell/studio-launchpad.ts`,
   `frontend/src/styles/application/40-welcome-studio-launchpad.css`): surfaces the
@@ -125,23 +144,35 @@ live exclusively in Rust with schema authority at
   Deliverable Starter, Multi-Subscription & Devices) with numbered editorial tags,
   glide affordances, and a direct Edition & License jump strip (`jumpToSetting('edition')`),
   lazy-loaded so it adds zero eager startup weight.
-- **Settings → Edition & License (`edition`) panel**
+- **Lazy Artisanal Deliverable Export & Inline Unlock Gate**
+  (`frontend/src/features/licensing/upgrade-gate.ts`, deferred
+  `frontend/src/styles/application/41-commercial-gate.css`): wired on demand into
+  Paper Studio bilingual PDF export (`frontend/src/features/paper/fulltext.ts`)
+  and Slides Morph Editor export (`frontend/src/features/slides/view.ts`,
+  `controller.ts`). Pro/Lab owners receive immediate clean export with a SHA-256
+  provenance toast; Community users can continue with free preview or paste an
+  offline Ed25519 license in-place without leaving their document (0 bytes added
+  to `main.ts` or `static/styles.css`).
+- **Settings → Edition & License (`edition`) commercial cockpit**
   (`frontend/src/features/settings/edition.ts`,
   `frontend/src/settings-panels/edition.html`,
   `frontend/src/styles/settings/17-edition-license.css`,
   `frontend/src/api/endpoint-registry/licensing.ts`): displays an editorial
   membership certificate hero, offline Ed25519 license activation vault, live
-  USD/CNY 3-tier pricing gallery, and a 10-feature entitlement matrix backed by
-  `/api/v4/licensing/*`. Lives strictly inside the lazy `settings` Vite chunk
-  (zero bytes added to first-paint `main.ts`).
+  USD/CNY 3-tier pricing gallery, 10-feature entitlement matrix, verified
+  deliverable ledger with provenance certificate copy, active workstation seat
+  manager, and an interactive Research Lab grant-quote builder. Lives strictly
+  inside the lazy `settings` Vite chunk (zero bytes added to first-paint `main.ts`).
 - **Startup first-paint optimization:** moving the `highlight.js` `sql` grammar
   from eager `frontend/src/vendor-runtime.ts` to the shared lazy chunk
   `frontend/src/hljs-lazy-langs.ts` reduced `frontend/src/main.ts` from
   `628.3 KiB` to `626.1 KiB` gzip (keeping strict `enforce` mode under the
   `628 KiB` ceiling while preserving on-demand SQL highlighting).
-- **Public web conversion funnel:** standalone deployable bilingual landing page at
-  `site/index.html` (EN/ZH + USD/CNY toggle, interactive 4-tab Studio Showcase,
-  pricing ladder, verification proof) paired with Studio-first `README.md` and
+- **Public web conversion & institutional sales kit:** standalone deployable
+  bilingual landing page at `site/index.html` (EN/ZH + USD/CNY toggle, interactive
+  4-tab Studio Showcase, Zero-Hallucination Diff Inspector, interactive Research
+  Lab quote calculator) paired with a print-ready 1-page university procurement
+  specification sheet at `site/lab-brief.html` and Studio-first `README.md` /
   `README_CN.md`.
 
 ## Alternatives considered

@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en" data-currency="usd">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ToFu Studio — Research Lab &amp; Institutional Procurement Brief</title>
+  <style>
+    :root {
+      --paper: #f7f3eb;
+      --card: #fffdf8;
+      --walnut: #231e18;
+      --ink: #1c1916;
+      --muted: #655b4f;
+      --brass: #b8863a;
+      --sage: #246342;
+      --line: #dfd6c6;
+      --serif: "Iowan Old Style", "Georgia", "Noto Serif SC", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 28px 18px 48px;
+      background: var(--paper); color: var(--ink);
+      font-family: var(--sans); line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    html[data-lang="en"] .zh { display: none !important; }
+    html[data-lang="zh"] .en { display: none !important; }
+    html[data-currency="usd"] .cny { display: none !important; }
+    html[data-currency="cny"] .usd { display: none !important; }
+
+    .toolbar {
+      max-width: 860px; margin: 0 auto 18px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    }
+    .toolbar-group { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line);
+      background: var(--card); color: var(--ink); font-size: 13px; font-weight: 600;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn-primary { background: var(--walnut); color: #f6eedf; border-color: var(--walnut); }
+    .btn.active { border-color: var(--brass); background: rgba(184, 134, 58, 0.14); color: var(--walnut); }
+
+    .sheet {
+      max-width: 860px; margin: 0 auto; background: var(--card);
+      border: 1px solid var(--line); border-radius: 14px;
+      padding: 36px 42px; box-shadow: 0 18px 46px rgba(35, 30, 24, 0.08);
+      position: relative;
+    }
+    .sheet::before {
+      content: ""; position: absolute; top: 0; left: 42px; right: 42px; height: 3px;
+      background: linear-gradient(90deg, transparent, var(--brass), transparent);
+    }
+
+    .head {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 20px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--line); margin-bottom: 22px;
+    }
+    .kicker {
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      letter-spacing: 0.09em; text-transform: uppercase; color: var(--brass);
+    }
+    h1 {
+      margin: 6px 0 6px; font-family: var(--serif); font-size: 28px;
+      line-height: 1.18; letter-spacing: -0.02em; color: var(--walnut);
+    }
+    .subtitle { margin: 0; font-size: 14px; color: var(--muted); max-width: 560px; }
+    .seal {
+      text-align: right; font-family: var(--mono); font-size: 11px; color: var(--muted);
+      border: 1px solid rgba(184, 134, 58, 0.45); border-radius: 8px; padding: 8px 12px;
+      background: rgba(184, 134, 58, 0.07); white-space: nowrap;
+    }
+    .seal strong { display: block; color: var(--walnut); font-size: 12px; margin-bottom: 2px; }
+
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+      margin-bottom: 22px;
+    }
+    .kpi {
+      border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--paper);
+    }
+    .kpi span { display: block; font-size: 11px; color: var(--muted); font-family: var(--mono); text-transform: uppercase; }
+    .kpi strong { display: block; margin-top: 4px; font-size: 18px; color: var(--walnut); }
+
+    h2 {
+      margin: 20px 0 10px; font-size: 13px; font-family: var(--mono);
+      letter-spacing: 0.08em; text-transform: uppercase; color: var(--brass);
+    }
+    .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .box {
+      border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
+    }
+    .box h3 { margin: 0 0 8px; font-size: 14.5px; color: var(--walnut); }
+    .box ul { margin: 0; padding-left: 18px; font-size: 13px; color: var(--muted); }
+    .box li { margin-bottom: 5px; }
+
+    table {
+      width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px;
+      border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+    }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); }
+    th { background: var(--paper); font-size: 11.5px; font-family: var(--mono); text-transform: uppercase; color: var(--muted); }
+    tr:last-child td { border-bottom: none; }
+    .ok { color: var(--sage); font-weight: 700; }
+
+    .foot {
+      margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line);
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      font-size: 12.5px; color: var(--muted);
+    }
+
+    @media print {
+      body { background: #fff; padding: 0; }
+      .no-print { display: none !important; }
+      .sheet { box-shadow: none; border: none; border-radius: 0; padding: 14mm 14mm; max-width: none; }
+      .sheet::before { left: 14mm; right: 14mm; }
+    }
+    @media (max-width: 720px) {
+      .sheet { padding: 22px 18px; }
+      .kpi-row, .cols { grid-template-columns: 1fr; }
+      .head { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar no-print">
+    <div class="toolbar-group">
+      <a class="btn" href="./index.html">← <span class="en">Back to ToFu Studio</span><span class="zh">返回 ToFu Studio 首页</span></a>
+    </div>
+    <div class="toolbar-group">
+      <button type="button" class="btn active" id="bEn">EN</button>
+      <button type="button" class="btn" id="bZh">中文</button>
+      <button type="button" class="btn active" id="bUsd">USD</button>
+      <button type="button" class="btn" id="bCny">CNY</button>
+      <button type="button" class="btn btn-primary" onclick="window.print()">
+        <span class="en">Print / Save PDF</span><span class="zh">打印 / 另存为 PDF</span>
+      </button>
+    </div>
+  </div>
+
+  <article class="sheet">
+    <header class="head">
+      <div>
+        <div class="kicker">TOFU STUDIO · RESEARCH LAB &amp; INSTITUTIONAL SPECIFICATION</div>
+        <h1>
+          <span class="en">Zero-Hallucination Academic Research &amp; AI Office Platform</span>
+          <span class="zh">高校课题组零幻觉科研交付与本地 AI 协同平台</span>
+        </h1>
+        <p class="subtitle">
+          <span class="en">One-page procurement brief for Principal Investigators, University Labs, and R&amp;D Departments deploying private, air-gap-ready AI research infrastructure.</span>
+          <span class="zh">面向高校导师（PI）、重点实验室与科研团队的一页式采购与科研经费报销说明书（支持校园内网与离线 GPU 集群部署）。</span>
+        </p>
+      </div>
+      <div class="seal">
+        <strong>EDITION: RESEARCH LAB</strong>
+        <span class="usd">$2,900 / year · 25 seats</span>
+        <span class="cny">¥19,800 / 年 · 25 席</span><br />
+        <span>Ed25519 Offline License</span>
+      </div>
+    </header>
+
+    <section class="kpi-row">
+      <div class="kpi">
+        <span><span class="en">Annual Lab Cost</span><span class="zh">课题组年费</span></span>
+        <strong><span class="usd">$2,900 / yr</span><span class="cny">¥19,800 / 年</span></strong>
+      </div>
+      <div class="kpi">
+        <span><span class="en">Effective Per Seat</span><span class="zh">折合单人月均</span></span>
+        <strong><span class="usd">$9.67 / mo</span><span class="cny">¥66 / 月</span></strong>
+      </div>
+      <div class="kpi">
+        <span><span class="en">GPU / SSH Nodes</span><span class="zh">GPU / SSH 算力节点</span></span>
+        <strong><span class="en">Unlimited</span><span class="zh">不限数量</span></strong>
+      </div>
+      <div class="kpi">
+        <span><span class="en">Telemetry / Cloud Upload</span><span class="zh">云端外传与遥测</span></span>
+        <strong>0% (Air-Gap Ready)</strong>
+      </div>
+    </section>
+
+    <h2><span class="en">1. Core Research Capabilities &amp; Hard Quality Gates</span><span class="zh">一、核心科研交付能力与硬门禁保障</span></h2>
+    <div class="cols">
+      <div class="box">
+        <h3><span class="en">Zero-Hallucination Paper &amp; Citation Pipeline</span><span class="zh">顶会论文 11 阶段硬门禁写作与审稿系统</span></h3>
+        <ul>
+          <li><span class="en">Every citation resolved against real OpenAlex / Crossref PIDs (zero invented references).</span><span class="zh">每条引文强制 OpenAlex / Crossref 实名 DOI 校验，彻底消除假文献风险。</span></li>
+          <li><span class="en">Numeric provenance gate binds every table &amp; prose metric to experiment log artifacts.</span><span class="zh">数值溯源闸门将正文与表格数字绑定真实实验日志，杜绝 AI 编造消融指标。</span></li>
+          <li><span class="en">Official ACL / EMNLP / ICLR / NeurIPS / ICML LaTeX conformance + blind A/B PC review.</span><span class="zh">内置 CCF-A 官方年度 LaTeX 模板校验、纯矢量 TikZ/pgfplots 绘图与双盲模拟审稿。</span></li>
+        </ul>
+      </div>
+      <div class="box">
+        <h3><span class="en">Publication-Grade Deliverables &amp; Multi-GPU Fabric</span><span class="zh">全链路学术交付物与多机 GPU 算力织网</span></h3>
+        <ul>
+          <li><span class="en">Layout-preserving bilingual PDF translation with CJK/Latin typography &amp; math fidelity.</span><span class="zh">双栏保版式 PDF 全文精译，公式与图表不错位，大幅加速组会精读。</span></li>
+          <li><span class="en">Editable Morph PPTX conference decks, Paper Podcasts, and narrated explainer MP4s.</span><span class="zh">论文一键生成可编辑 Morph 顶会答辩 PPT、双人学术播客与配音解说视频。</span></li>
+          <li><span class="en">Resource Fabric links lab A100/H100 servers, student laptops, and existing BYOK subscriptions.</span><span class="zh">Resource Fabric 零信任串联实验室 GPU 集群与组员电脑，自带订阅/Key 零算力加价。</span></li>
+        </ul>
+      </div>
+    </div>
+
+    <h2><span class="en">2. Security, Sovereignty &amp; Licensing Architecture (Pure Rust)</span><span class="zh">二、数据主权、安全隔离与离线授权架构（纯 Rust）</span></h2>
+    <table>
+      <thead>
+        <tr>
+          <th><span class="en">Compliance Dimension</span><span class="zh">安全与合规维度</span></th>
+          <th><span class="en">ToFu Research Lab Architecture</span><span class="zh">ToFu 课题组版技术保障</span></th>
+          <th><span class="en">Status</span><span class="zh">合规状态</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="en">Unpublished Manuscript Protection</span><span class="zh">未发表论文与实验数据保护</span></td>
+          <td><span class="en">100% self-hosted on university server / VPC; local TofuDB / PostgreSQL &amp; encrypted vaults.</span><span class="zh">100% 私有部署于高校机房或实验室服务器，数据与凭据绝不离开内网。</span></td>
+          <td class="ok">✓ On-Premise</td>
+        </tr>
+        <tr>
+          <td><span class="en">Offline &amp; Air-Gap Licensing</span><span class="zh">断网与内网授权验证</span></td>
+          <td><span class="en">Pure-Rust `tofu-licensing` verifies Ed25519 signatures offline with 7-day deadline grace.</span><span class="zh">纯 Rust `tofu-licensing` 本地离线校验 Ed25519 签名，含 7 天截稿宽限期。</span></td>
+          <td class="ok">✓ Zero Phone-Home</td>
+        </tr>
+        <tr>
+          <td><span class="en">Multi-User Tenant Isolation</span><span class="zh">多成员权限与工作区隔离</span></td>
+          <td><span class="en">Fail-closed `AuthContext` per researcher, per-owner ledger &amp; SHA-256 provenance receipts.</span><span class="zh">组员独立账号隔离，每次导出写入防篡改 SHA-256 学术溯源凭证。</span></td>
+          <td class="ok">✓ Audited</td>
+        </tr>
+        <tr>
+          <td><span class="en">Procurement &amp; Cost Predictability</span><span class="zh">采购透明度与经费可控性</span></td>
+          <td><span class="en">Fixed annual software license (BYOK: 0% token markup); formal quote/invoice &amp; 14-day pilot.</span><span class="zh">固定年费无隐性算力抽成，提供正式报价单、对公协议与 14 天课题组试用。</span></td>
+          <td class="ok">✓ Grant-Ready</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2><span class="en">3. 14-Day Lab Pilot &amp; Procurement Workflow</span><span class="zh">三、14 天课题组免费试用与采购流程</span></h2>
+    <div class="cols">
+      <div class="box">
+        <h3><span class="en">Deployment in 15 Minutes</span><span class="zh">15 分钟快速部署</span></h3>
+        <ul>
+          <li><span class="en">Step 1: Deploy on one lab Linux server (`curl -fsSL ... | bash`) or Docker Compose.</span><span class="zh">第一步：在实验室任意 Linux 服务器一键部署（支持内网镜像包）。</span></li>
+          <li><span class="en">Step 2: Paste the signed 14-day Pilot Ed25519 key in Settings → Edition &amp; License.</span><span class="zh">第二步：在「设置 → 版本与授权」粘贴 14 天试用 Ed25519 离线密钥。</span></li>
+          <li><span class="en">Step 3: Run one full paper audit + bilingual PDF + conference deck across your lab.</span><span class="zh">第三步：实测一篇在投稿件的引文/数值体检与答辩 PPT 产出，满意后转年度正式授权。</span></li>
+        </ul>
+      </div>
+      <div class="box">
+        <h3><span class="en">Licensing Contact &amp; Order Reference</span><span class="zh">商务对接与对公发票</span></h3>
+        <ul>
+          <li><span class="en">Email: <strong>sales@tofu.studio</strong> · Subject: `Lab Pilot — [University / Lab Name]`</span><span class="zh">邮箱：<strong>sales@tofu.studio</strong>（邮件主题注明高校与课题组名称）</span></li>
+          <li><span class="en">Repository &amp; Open Core Source: <strong>github.com/rangehow/ToFu</strong> (MIT Core)</span><span class="zh">开源底座与架构文档：<strong>github.com/rangehow/ToFu</strong>（MIT Open Core）</span></li>
+          <li><span class="en">Multi-year grants: 10% off (2 years) · 15% off (3 years) · Custom Enterprise Overlay available.</span><span class="zh">跨年科研经费优惠：2 年付 9 折 · 3 年付 85 折 · 支持院系/企业私有插件定制。</span></li>
+        </ul>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <span><strong>ToFu Studio</strong> · Local-First AI Office &amp; Zero-Hallucination Deliverable Studio</span>
+      <span><span class="en">Valid for institutional budgeting · BYOK zero markup</span><span class="zh">适用于高校科研经费与实验室年度预算采购</span></span>
+    </footer>
+  </article>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const bEn = document.getElementById('bEn');
+      const bZh = document.getElementById('bZh');
+      const bUsd = document.getElementById('bUsd');
+      const bCny = document.getElementById('bCny');
+      function setLang(l) {
+        root.dataset.lang = l;
+        root.lang = l === 'zh' ? 'zh-CN' : 'en';
+        bEn.classList.toggle('active', l === 'en');
+        bZh.classList.toggle('active', l === 'zh');
+      }
+      function setCur(c) {
+        root.dataset.currency = c;
+        bUsd.classList.toggle('active', c === 'usd');
+        bCny.classList.toggle('active', c === 'cny');
+      }
+      bEn.onclick = () => { setLang('en'); setCur('usd'); };
+      bZh.onclick = () => { setLang('zh'); setCur('cny'); };
+      bUsd.onclick = () => setCur('usd');
+      bCny.onclick = () => setCur('cny');
+      if ((navigator.language || '').toLowerCase().startsWith('zh')) {
+        setLang('zh');
+        setCur('cny');
+      }
+    })();
+  </script>
+</body>
+</html>

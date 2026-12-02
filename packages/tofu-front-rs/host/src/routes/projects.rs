@@ -1,47 +1,50 @@
-//! Native Rust handlers for project recent history, Project Brain projections,
-//! project coordinator bindings, coordinator reports, project mailbox message
-//! receipts, and coordinator request-budget reads
-//! (mirrors `routes/api_v1/project.py:project_recent[GET]` +
-//! `routes/api_v1/project_brain.py` + `lib/conversations/{project_brain,
-//! project_coordination,coordinator_reports,project_messages,
-//! coordinator_budget}.py`):
-//! - `GET` / `HEAD` `/api/v4/project/recent`
+//! Native Rust handlers for project recent history, git-root hints, Project Brain
+//! projections & mutations, project coordinator bindings, coordinator reports,
+//! project mailbox message receipts, and coordinator request-budget reads
+//! (mirrors `routes/api_v1/project.py` + `routes/api_v1/project_brain.py` +
+//! `lib/conversations/{project_brain,project_coordination,coordinator_reports,
+//! project_messages,coordinator_budget}.py`):
+//! - `GET` / `HEAD` / `POST` / `DELETE` `/api/v4/project/recent`
+//! - `POST` `/api/v4/project/recent/relink`
+//! - `POST` `/api/v4/project/git-root-hint`
 //! - `GET` / `HEAD` `/api/v4/project/board`
 //! - `GET` / `HEAD` `/api/v4/project/feed`
 //! - `GET` / `HEAD` `/api/v4/project/charter`
+//! - `POST` `/api/v4/project/charter/decision/promote`
 //! - `GET` / `HEAD` `/api/v4/project/brain/status`
 //! - `GET` / `HEAD` `/api/v4/project/brain/summary`
 //! - `GET` / `HEAD` `/api/v4/project/brain/watch`
+//! - `POST` `/api/v4/project/brain/watch/add`
+//! - `POST` `/api/v4/project/brain/watch/update`
+//! - `POST` `/api/v4/project/brain/watch/delete`
 //! - `GET` / `HEAD` `/api/v4/project/brain/checkers`
+//! - `POST` `/api/v4/project/brain/checkers/register`
 //! - `GET` / `HEAD` `/api/v4/project/coordination`
+//! - `POST` `/api/v4/project/coordination/bind`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/reports`
+//! - `POST` `/api/v4/project/coordination/reports/read`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/messages`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/budget`
 //!
 //! Intentionally kept proxied to Python:
 //! - Filesystem/git-worktree/subprocess endpoints (`/api/v4/project/{status,set,
-//!   paths,browse,mkdir,rmdir,write,upload*,undo*,redo,rescan,git-root-hint,
-//!   gitignore/*,recent[POST/DELETE/relink]}`, `/api/v4/project/integration/*`).
-//! - Brain & coordination mutations (`watch/{add,update,delete}`,
-//!   `checkers/{register,run}`, `charter/decision/promote`,
-//!   `coordination/{bind,create,report-links,reports/read}`, `assignments/*`,
-//!   `batches/*`, `scope-changes/*`, `responsibilities/*`, `shared-files/*`).
-//! - Complex multi-domain dispatch/continuity reads (`coordination/progress*`,
-//!   `coordination/deliverables`, `coordination/conversations`,
-//!   `coordination/assignments`, `coordination/batches`,
-//!   `coordination/scope-changes`, `coordination/responsibilities*`,
-//!   `coordination/shared-files`).
+//!   paths,browse,mkdir,rmdir,write,upload*,undo*,redo,rescan,
+//!   gitignore/*}`, `/api/v4/project/integration/*`, `checkers/run`).
+//! - Complex multi-domain dispatch/continuity reads & writes (`coordination/{create,
+//!   report-links,progress*,deliverables,conversations,assignments*,batches*,
+//!   scope-changes*,responsibilities*,shared-files*}`).
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    query_param, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    is_strict_int, now_millis, parse_json_body, query_param, random_hex, require_owner_id,
+    sha256_hex, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
+    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
@@ -83,15 +86,24 @@ const TERMINAL_ATTEMPT_STATUSES: [&str; 5] = [
 
 enum ProjectsRoute {
     Recent,
+    RecentRelink,
+    GitRootHint,
     Board,
     Feed,
     Charter,
+    CharterDecisionPromote,
     BrainStatus,
     BrainSummary,
     BrainWatch,
+    BrainWatchAdd,
+    BrainWatchUpdate,
+    BrainWatchDelete,
     BrainCheckers,
+    BrainCheckersRegister,
     Coordination,
+    CoordinationBind,
     CoordinationReports,
+    CoordinationReportsRead,
     CoordinationMessages,
     CoordinationBudget,
 }
@@ -99,78 +111,149 @@ enum ProjectsRoute {
 fn match_route(path: &str) -> Option<ProjectsRoute> {
     match path {
         "/api/v4/project/recent" => Some(ProjectsRoute::Recent),
+        "/api/v4/project/recent/relink" => Some(ProjectsRoute::RecentRelink),
+        "/api/v4/project/git-root-hint" => Some(ProjectsRoute::GitRootHint),
         "/api/v4/project/board" => Some(ProjectsRoute::Board),
         "/api/v4/project/feed" => Some(ProjectsRoute::Feed),
         "/api/v4/project/charter" => Some(ProjectsRoute::Charter),
+        "/api/v4/project/charter/decision/promote" => Some(ProjectsRoute::CharterDecisionPromote),
         "/api/v4/project/brain/status" => Some(ProjectsRoute::BrainStatus),
         "/api/v4/project/brain/summary" => Some(ProjectsRoute::BrainSummary),
         "/api/v4/project/brain/watch" => Some(ProjectsRoute::BrainWatch),
+        "/api/v4/project/brain/watch/add" => Some(ProjectsRoute::BrainWatchAdd),
+        "/api/v4/project/brain/watch/update" => Some(ProjectsRoute::BrainWatchUpdate),
+        "/api/v4/project/brain/watch/delete" => Some(ProjectsRoute::BrainWatchDelete),
         "/api/v4/project/brain/checkers" => Some(ProjectsRoute::BrainCheckers),
+        "/api/v4/project/brain/checkers/register" => Some(ProjectsRoute::BrainCheckersRegister),
         "/api/v4/project/coordination" => Some(ProjectsRoute::Coordination),
+        "/api/v4/project/coordination/bind" => Some(ProjectsRoute::CoordinationBind),
         "/api/v4/project/coordination/reports" => Some(ProjectsRoute::CoordinationReports),
+        "/api/v4/project/coordination/reports/read" => Some(ProjectsRoute::CoordinationReportsRead),
         "/api/v4/project/coordination/messages" => Some(ProjectsRoute::CoordinationMessages),
         "/api/v4/project/coordination/budget" => Some(ProjectsRoute::CoordinationBudget),
         _ => None,
     }
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (&Method::POST | &Method::DELETE, "/api/v4/project/recent")
+            | (
+                &Method::POST,
+                "/api/v4/project/recent/relink"
+                    | "/api/v4/project/git-root-hint"
+                    | "/api/v4/project/charter/decision/promote"
+                    | "/api/v4/project/brain/watch/add"
+                    | "/api/v4/project/brain/watch/update"
+                    | "/api/v4/project/brain/watch/delete"
+                    | "/api/v4/project/brain/checkers/register"
+                    | "/api/v4/project/coordination/bind"
+                    | "/api/v4/project/coordination/reports/read",
+            )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
-    match match_route(path)? {
-        ProjectsRoute::Recent => {
+    let route = match_route(path)?;
+    match (method, route) {
+        (&Method::GET | &Method::HEAD, ProjectsRoute::Recent) => {
             Some(handle_recent(routes, method, path, headers, principal, request_id).await)
         }
-        ProjectsRoute::Board => Some(
+        (&Method::POST, ProjectsRoute::Recent) => Some(
+            handle_recent_post(routes, method, path, headers, body, principal, request_id).await,
+        ),
+        (&Method::DELETE, ProjectsRoute::Recent) => {
+            Some(handle_recent_delete(routes, method, path, principal, request_id).await)
+        }
+        (&Method::POST, ProjectsRoute::RecentRelink) => Some(
+            handle_recent_relink(routes, method, path, headers, body, principal, request_id).await,
+        ),
+        (&Method::POST, ProjectsRoute::GitRootHint) => {
+            Some(handle_git_root_hint(method, path, headers, body, principal, request_id).await)
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::Board) => Some(
             handle_brain_board(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::Feed => Some(
+        (&Method::GET | &Method::HEAD, ProjectsRoute::Feed) => Some(
             handle_brain_feed(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::Charter => Some(
+        (&Method::GET | &Method::HEAD, ProjectsRoute::Charter) => Some(
             handle_brain_charter(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::BrainStatus => Some(
+        (&Method::POST, ProjectsRoute::CharterDecisionPromote) => Some(
+            handle_decision_promote(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::BrainStatus) => Some(
             handle_brain_status(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::BrainSummary => Some(
+        (&Method::GET | &Method::HEAD, ProjectsRoute::BrainSummary) => Some(
             handle_brain_summary(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::BrainWatch => Some(
+        (&Method::GET | &Method::HEAD, ProjectsRoute::BrainWatch) => Some(
             handle_brain_watch(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::BrainCheckers => Some(
+        (&Method::POST, ProjectsRoute::BrainWatchAdd) => Some(
+            handle_brain_watch_add(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::POST, ProjectsRoute::BrainWatchUpdate) => Some(
+            handle_brain_watch_update(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::POST, ProjectsRoute::BrainWatchDelete) => Some(
+            handle_brain_watch_delete(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::BrainCheckers) => Some(
             handle_brain_checkers(routes, method, path, query, headers, principal, request_id)
                 .await,
         ),
-        ProjectsRoute::Coordination => Some(
+        (&Method::POST, ProjectsRoute::BrainCheckersRegister) => Some(
+            handle_checker_register(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::Coordination) => Some(
             handle_coordination(routes, method, path, query, headers, principal, request_id).await,
         ),
-        ProjectsRoute::CoordinationReports => Some(
+        (&Method::POST, ProjectsRoute::CoordinationBind) => Some(
+            handle_coordination_bind(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationReports) => Some(
             handle_coordination_reports(
                 routes, method, path, query, headers, principal, request_id,
             )
             .await,
         ),
-        ProjectsRoute::CoordinationMessages => Some(
+        (&Method::POST, ProjectsRoute::CoordinationReportsRead) => Some(
+            handle_coordination_reports_read(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationMessages) => Some(
             handle_coordination_messages(
                 routes, method, path, query, headers, principal, request_id,
             )
             .await,
         ),
-        ProjectsRoute::CoordinationBudget => Some(
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationBudget) => Some(
             handle_coordination_budget(routes, method, path, query, headers, principal, request_id)
                 .await,
         ),
+        _ => None,
     }
 }
 
@@ -2077,4 +2160,1106 @@ async fn read_coordinator_budget(
         "projectPath": project,
         "request": Value::Object(view),
     }))
+}
+
+// ── Wave 4 Project & Project Brain mutations ─────────────────────────
+
+const RECENT_PROJECT_PATH_MAX_CHARS: usize = 4096;
+const REPORT_CAS_ATTEMPTS: usize = 6;
+
+fn abs_expanded_path(raw: &str) -> String {
+    let expanded = expand_tilde(raw);
+    let path = Path::new(&expanded);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
+fn require_body_path(data: &Map<String, Value>) -> Result<String, ProjectRouteError> {
+    let raw = data
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return Err(ProjectRouteError::BadRequest("path is required".to_owned()));
+    }
+    Ok(raw.to_owned())
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn value_as_string(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_owned()
+            } else {
+                "False".to_owned()
+            }
+        }
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+async fn brain_command(
+    routes: &NativeRoutes,
+    operation: &'static str,
+    project_path: &str,
+    owner: i64,
+    command_id: String,
+    extra: Map<String, Value>,
+) -> Result<Value, RouteStorageError> {
+    let project_key = normalize_project_path(project_path);
+    let mut payload = extra;
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    payload.insert("project_key".to_owned(), Value::String(project_key.clone()));
+    let result = routes.command(operation, payload, Some(command_id)).await?;
+    if let Some(hint) = result
+        .as_object()
+        .and_then(|obj| obj.get("pushHint"))
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        routes.notify_project_push(owner, &project_key, hint);
+    }
+    Ok(result)
+}
+
+async fn handle_recent_post(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["path"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let project_path = match parsed.get("path") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(_) => return v4_bad_request(method, "path must be a string", path, request_id),
+    };
+    if !project_path.is_empty() {
+        if project_path.chars().count() > RECENT_PROJECT_PATH_MAX_CHARS {
+            return v4_bad_request(
+                method,
+                "project_path is required and bounded",
+                path,
+                request_id,
+            );
+        }
+        let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), Value::from(owner));
+        payload.insert("project_path".to_owned(), Value::String(project_path));
+        payload.insert("last_used".to_owned(), Value::from(now_millis() / 1000));
+        let cmd_id = format!(
+            "project.recent.touch:{}",
+            random_hex(16).unwrap_or_else(|_| request_id.to_owned())
+        );
+        if let Err(err) = routes
+            .command("project.recent.touch", payload, Some(cmd_id))
+            .await
+        {
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    }
+    v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+async fn handle_recent_delete(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    let cmd_id = format!(
+        "project.recent.clear:{}",
+        random_hex(16).unwrap_or_else(|_| request_id.to_owned())
+    );
+    if let Err(err) = routes
+        .command("project.recent.clear", payload, Some(cmd_id))
+        .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+async fn handle_recent_relink(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["newPath", "oldPath"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let old_path = parsed
+        .get("oldPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let new_path = parsed
+        .get("newPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if old_path.is_empty() {
+        return v4_bad_request(method, "No oldPath provided", path, request_id);
+    }
+    if new_path.is_empty() {
+        return v4_bad_request(method, "No newPath provided", path, request_id);
+    }
+    let abs_new = abs_expanded_path(&new_path);
+    let check_path = abs_new.clone();
+    let is_dir = tokio::task::spawn_blocking(move || Path::new(&check_path).is_dir())
+        .await
+        .unwrap_or(false);
+    if !is_dir {
+        return v4_bad_request(
+            method,
+            &format!("Directory not found: {abs_new}"),
+            path,
+            request_id,
+        );
+    }
+    if old_path == abs_new {
+        return v4_bad_request(
+            method,
+            "oldPath and newPath are identical",
+            path,
+            request_id,
+        );
+    }
+    if old_path.chars().count() > RECENT_PROJECT_PATH_MAX_CHARS
+        || abs_new.chars().count() > RECENT_PROJECT_PATH_MAX_CHARS
+    {
+        return v4_bad_request(
+            method,
+            "project_path is required and bounded",
+            path,
+            request_id,
+        );
+    }
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("old_path".to_owned(), Value::String(old_path));
+    payload.insert("new_path".to_owned(), Value::String(abs_new));
+    let cmd_id = format!(
+        "project.relink:{}",
+        random_hex(16).unwrap_or_else(|_| request_id.to_owned())
+    );
+    match routes
+        .command("project.relink", payload, Some(cmd_id))
+        .await
+    {
+        Ok(res) => {
+            let out = if res.is_object() { res } else { json!({}) };
+            v4_json_response(method, StatusCode::OK, &out, request_id)
+        }
+        Err(err) if err.code == "database_not_found" => v4_not_found(
+            method,
+            "Old path is not in recent projects",
+            path,
+            request_id,
+        ),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_git_root_hint(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["path"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if raw_path.is_empty() {
+        return v4_bad_request(method, "No path provided", path, request_id);
+    }
+    let abs_path = abs_expanded_path(&raw_path);
+    let probe = abs_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let root = Path::new(&probe);
+        if !root.is_dir() {
+            return None;
+        }
+        let mut current = root.to_path_buf();
+        loop {
+            if current.join(".git").exists() {
+                return Some(Some(current.to_string_lossy().into_owned()));
+            }
+            if !current.pop() {
+                return Some(None);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(git_root) = result else {
+        return v4_bad_request(
+            method,
+            &format!("Directory not found: {abs_path}"),
+            path,
+            request_id,
+        );
+    };
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"path": abs_path, "gitRoot": git_root}),
+        request_id,
+    )
+}
+
+async fn handle_brain_watch_add(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conversationId", "kind", "path", "text"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let project_path = match require_body_path(&parsed) {
+        Ok(p) => p,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let text_raw = value_as_string(parsed.get("text"));
+    let text = truncate_chars(text_raw.trim(), 4000);
+    if text.is_empty() {
+        return v4_bad_request(method, "watch text is required", path, request_id);
+    }
+    let kind_raw = value_as_string(parsed.get("kind"));
+    let kind = truncate_chars(
+        if kind_raw.is_empty() {
+            "concern"
+        } else {
+            &kind_raw
+        },
+        64,
+    );
+    let source_conv = truncate_chars(&value_as_string(parsed.get("conversationId")), 256);
+    let item_id = format!(
+        "pw_{}",
+        random_hex(10).unwrap_or_else(|_| "00000000000000000000".to_owned())
+    );
+    let now = now_millis();
+    let item = json!({
+        "id": item_id,
+        "kind": kind,
+        "text": text,
+        "status": "active",
+        "sourceConversationId": source_conv,
+        "createdAt": now,
+        "updatedAt": now,
+        "latestResult": Value::Null,
+    });
+    let mut extra = Map::new();
+    extra.insert("item".to_owned(), item.clone());
+    match brain_command(
+        routes,
+        "project_brain.watch.add",
+        &project_path,
+        owner,
+        format!("project-watch-add:{item_id}"),
+        extra,
+    )
+    .await
+    {
+        Ok(_) => v4_json_response(method, StatusCode::OK, &json!({"item": item}), request_id),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_brain_watch_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["itemId", "latestResult", "path", "status", "text"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let project_path = match require_body_path(&parsed) {
+        Ok(p) => p,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let item_id = value_as_string(parsed.get("itemId"));
+    let projection = match read_brain_projection(routes, owner, &project_path).await {
+        Ok(p) => p,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let Some(mut item) = projection
+        .get("watch")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(item_id.as_str()))
+        })
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return v4_bad_request(method, "watch item not found", path, request_id);
+    };
+    if let Some(raw_text) = parsed.get("text").filter(|v| !v.is_null()) {
+        let t = truncate_chars(value_as_string(Some(raw_text)).trim(), 4000);
+        item.insert("text".to_owned(), Value::String(t));
+    }
+    if let Some(raw_status) = parsed.get("status").filter(|v| !v.is_null()) {
+        let Some(status) = raw_status.as_str() else {
+            return v4_bad_request(
+                method,
+                "watch status must be active or resolved",
+                path,
+                request_id,
+            );
+        };
+        if !matches!(status, "active" | "resolved") {
+            return v4_bad_request(
+                method,
+                "watch status must be active or resolved",
+                path,
+                request_id,
+            );
+        }
+        item.insert("status".to_owned(), Value::String(status.to_owned()));
+    }
+    if let Some(latest_res) = parsed.get("latestResult").filter(|v| !v.is_null()) {
+        let Some(obj) = latest_res.as_object() else {
+            return v4_bad_request(method, "latestResult must be an object", path, request_id);
+        };
+        item.insert("latestResult".to_owned(), Value::Object(obj.clone()));
+    }
+    item.insert("updatedAt".to_owned(), Value::from(now_millis()));
+    let item_val = Value::Object(item);
+    let mut extra = Map::new();
+    extra.insert("item".to_owned(), item_val.clone());
+    let cmd_id = format!(
+        "project-watch-update:{item_id}:{}",
+        random_hex(16).unwrap_or_else(|_| request_id.to_owned())
+    );
+    match brain_command(
+        routes,
+        "project_brain.watch.update",
+        &project_path,
+        owner,
+        cmd_id,
+        extra,
+    )
+    .await
+    {
+        Ok(_) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"item": item_val}),
+            request_id,
+        ),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_brain_watch_delete(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["itemId", "path"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let project_path = match require_body_path(&parsed) {
+        Ok(p) => p,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let item_id = value_as_string(parsed.get("itemId"));
+    let mut extra = Map::new();
+    extra.insert("item_id".to_owned(), Value::String(item_id.clone()));
+    match brain_command(
+        routes,
+        "project_brain.watch.delete",
+        &project_path,
+        owner,
+        format!("project-watch-delete:{item_id}"),
+        extra,
+    )
+    .await
+    {
+        Ok(_) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"deleted": true}),
+            request_id,
+        ),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_checker_register(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["definition", "path"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let project_path = match require_body_path(&parsed) {
+        Ok(p) => p,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let Some(def) = parsed.get("definition").and_then(Value::as_object) else {
+        return v4_bad_request(method, "definition is required", path, request_id);
+    };
+    let checker_id = value_as_string(def.get("checkerId")).trim().to_owned();
+    let version = json_i64(def.get("version"));
+    let label = value_as_string(def.get("label")).trim().to_owned();
+    let cwd_raw = value_as_string(def.get("cwd"));
+    let cwd = if cwd_raw.trim().is_empty() {
+        ".".to_owned()
+    } else {
+        cwd_raw.trim().to_owned()
+    };
+    let timeout_ms = json_i64(def.get("timeoutMs"));
+    if checker_id.is_empty() || version < 1 || label.is_empty() {
+        return v4_bad_request(
+            method,
+            "checkerId, positive version, and label are required",
+            path,
+            request_id,
+        );
+    }
+    if checker_id.chars().count() > 128 || label.chars().count() > 256 {
+        return v4_bad_request(
+            method,
+            "checkerId and label exceed their size limits",
+            path,
+            request_id,
+        );
+    }
+    let Some(argv_arr) = def.get("argv").and_then(Value::as_array) else {
+        return v4_bad_request(
+            method,
+            "argv must contain 1-32 strings of at most 4096 chars",
+            path,
+            request_id,
+        );
+    };
+    if argv_arr.is_empty()
+        || argv_arr.len() > 32
+        || argv_arr.iter().any(|v| {
+            v.as_str()
+                .is_none_or(|s| s.is_empty() || s.chars().count() > 4096)
+        })
+    {
+        return v4_bad_request(
+            method,
+            "argv must contain 1-32 strings of at most 4096 chars",
+            path,
+            request_id,
+        );
+    }
+    let Some(globs_arr) = def.get("pathGlobs").and_then(Value::as_array) else {
+        return v4_bad_request(
+            method,
+            "pathGlobs must contain 1-64 strings of at most 4096 chars",
+            path,
+            request_id,
+        );
+    };
+    if globs_arr.is_empty()
+        || globs_arr.len() > 64
+        || globs_arr.iter().any(|v| {
+            v.as_str()
+                .is_none_or(|s| s.is_empty() || s.chars().count() > 4096)
+        })
+    {
+        return v4_bad_request(
+            method,
+            "pathGlobs must contain 1-64 strings of at most 4096 chars",
+            path,
+            request_id,
+        );
+    }
+    if cwd.chars().count() > 4096 {
+        return v4_bad_request(
+            method,
+            "cwd must contain at most 4096 chars",
+            path,
+            request_id,
+        );
+    }
+    if !(100..=3_600_000).contains(&timeout_ms) {
+        return v4_bad_request(
+            method,
+            "timeoutMs must be between 100 and 3600000",
+            path,
+            request_id,
+        );
+    }
+    let enabled = match def.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) => false,
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    };
+    let normalized = json!({
+        "checkerId": checker_id,
+        "version": version,
+        "label": label,
+        "argv": argv_arr,
+        "cwd": cwd,
+        "pathGlobs": globs_arr,
+        "timeoutMs": timeout_ms,
+        "enabled": enabled,
+    });
+    let canon = serde_json::to_string(&normalized).unwrap_or_default();
+    let digest = &sha256_hex(canon.as_bytes())[..24];
+    let mut extra = Map::new();
+    extra.insert("definition".to_owned(), normalized.clone());
+    match brain_command(
+        routes,
+        "project_brain.checker.register",
+        &project_path,
+        owner,
+        format!("project-checker-register:{checker_id}:{version}:{digest}"),
+        extra,
+    )
+    .await
+    {
+        Ok(_) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"checker": normalized}),
+            request_id,
+        ),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_decision_promote(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&[
+            "checkerRef",
+            "decisionId",
+            "path",
+            "sourceConversationId",
+            "sourceTurnId",
+            "text",
+        ]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let Some(checker_ref) = parsed.get("checkerRef").and_then(Value::as_object) else {
+        return v4_bad_request(method, "checkerRef is required", path, request_id);
+    };
+    let project_path = match require_body_path(&parsed) {
+        Ok(p) => p,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let raw_id = value_as_string(parsed.get("decisionId")).trim().to_owned();
+    let decision_id = if raw_id.is_empty() {
+        format!(
+            "pd_{}",
+            random_hex(10).unwrap_or_else(|_| "00000000000000000000".to_owned())
+        )
+    } else {
+        raw_id
+    };
+    let text = value_as_string(parsed.get("text")).trim().to_owned();
+    let source_conv = value_as_string(parsed.get("sourceConversationId"))
+        .trim()
+        .to_owned();
+    let source_turn = value_as_string(parsed.get("sourceTurnId"))
+        .trim()
+        .to_owned();
+    let checker_id = value_as_string(checker_ref.get("id"));
+    let checker_version = json_i64(checker_ref.get("version"));
+    if text.is_empty() {
+        return v4_bad_request(method, "decision text is required", path, request_id);
+    }
+    if source_conv.is_empty() || source_turn.is_empty() {
+        return v4_bad_request(
+            method,
+            "decision source conversation and turn are required",
+            path,
+            request_id,
+        );
+    }
+    if decision_id.chars().count() > 128
+        || text.chars().count() > 4000
+        || source_conv.chars().count() > 256
+        || source_turn.chars().count() > 256
+    {
+        return v4_bad_request(
+            method,
+            "decision fields exceed their size limits",
+            path,
+            request_id,
+        );
+    }
+    let projection = match read_brain_projection(routes, owner, &project_path).await {
+        Ok(p) => p,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let found_checker = projection
+        .get("checkers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.get("checkerId").and_then(Value::as_str) == Some(checker_id.as_str())
+                    && json_i64(c.get("version")) == checker_version
+            })
+        });
+    if !found_checker {
+        return v4_bad_request(method, "unknown checker version", path, request_id);
+    }
+    let decision = json!({
+        "decisionId": decision_id,
+        "text": text,
+        "checkerRef": {"id": checker_id, "version": checker_version},
+        "sourceConversationId": source_conv,
+        "sourceTurnId": source_turn,
+        "latestVerification": Value::Null,
+    });
+    let mut extra = Map::new();
+    extra.insert("decision".to_owned(), decision.clone());
+    match brain_command(
+        routes,
+        "project_brain.decision.promote",
+        &project_path,
+        owner,
+        format!("project-decision-promote:{decision_id}"),
+        extra,
+    )
+    .await
+    {
+        Ok(_) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"decision": decision}),
+            request_id,
+        ),
+        Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+async fn handle_coordination_reports_read(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["path", "conversationId", "bindingRevision", "turnId"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let (Some(raw_path), Some(conv_id), Some(binding_rev), Some(turn_id)) = (
+        parsed
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 4096),
+        parsed
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 256),
+        parsed
+            .get("bindingRevision")
+            .and_then(is_strict_int)
+            .filter(|&v| v >= 1),
+        parsed
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 256),
+    ) else {
+        return v4_bad_request(
+            method,
+            "Invalid Coordinator report reportReadRequest",
+            path,
+            request_id,
+        );
+    };
+    let project = normalize_project_path(raw_path.trim());
+    if project.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+
+    let head_key = report_head_key(owner, &project);
+    let mut updated_or_noop = false;
+    for _ in 0..REPORT_CAS_ATTEMPTS {
+        let binding = match read_coordination_binding(routes, owner, &project).await {
+            Ok(b) => b,
+            Err(err) => return project_error_response(method, path, request_id, err),
+        };
+        if binding.availability != "available"
+            || binding.conversation_id != conv_id
+            || binding.revision != binding_rev
+        {
+            return v4_forbidden(method, "forbidden", path, request_id);
+        }
+
+        let mut get_payload = Map::new();
+        get_payload.insert(
+            "namespace".to_owned(),
+            Value::String(REPORT_HEAD_NAMESPACE.to_owned()),
+        );
+        get_payload.insert("key".to_owned(), Value::String(head_key.clone()));
+        get_payload.insert("user_id".to_owned(), Value::from(owner));
+        let raw = match routes.query("record.get", get_payload).await {
+            Ok(val) => val,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if raw.is_null() {
+            updated_or_noop = true;
+            break;
+        }
+        let Some(row) = raw.as_object() else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid Coordinator report record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let Some(version) = row
+            .get("version")
+            .and_then(is_strict_int)
+            .filter(|&v| v >= 1)
+        else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid Coordinator report record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let Some(mut head) = row.get("value").and_then(Value::as_object).cloned() else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid Coordinator report record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let Some(scope) = head.get("scope").and_then(Value::as_object) else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid Coordinator report record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let scope_rev = json_i64(scope.get("bindingRevision"));
+        if scope_rev > binding_rev {
+            return v4_forbidden(method, "forbidden", path, request_id);
+        }
+        let scope_matches = scope.get("owner").and_then(Value::as_i64) == Some(owner)
+            && scope.get("projectPath").and_then(Value::as_str) == Some(project.as_str())
+            && scope.get("coordinatorId").and_then(Value::as_str) == Some(conv_id)
+            && scope_rev == binding_rev;
+        if !scope_matches {
+            updated_or_noop = true;
+            break;
+        }
+        let latest_turn = head
+            .get("latest")
+            .and_then(Value::as_object)
+            .and_then(|l| l.get("turnId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let latest_ord = head
+            .get("latest")
+            .and_then(Value::as_object)
+            .map(|l| json_i64(l.get("ordinal")))
+            .unwrap_or(-1);
+        let cur_read_ord = json_i64(head.get("readOrdinal"));
+        if latest_turn != turn_id || latest_ord <= cur_read_ord {
+            updated_or_noop = true;
+            break;
+        }
+        head.insert("readOrdinal".to_owned(), Value::from(latest_ord));
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(REPORT_HEAD_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(head_key.clone()));
+        put_payload.insert("value".to_owned(), Value::Object(head));
+        put_payload.insert("expected_version".to_owned(), Value::from(version));
+        let cmd_id = format!(
+            "coordinator-report-cas:{}",
+            random_hex(16).unwrap_or_else(|_| request_id.to_owned())
+        );
+        match routes
+            .command("record.put", put_payload, Some(cmd_id))
+            .await
+        {
+            Ok(_) => {
+                updated_or_noop = true;
+                break;
+            }
+            Err(err) if err.code == "database_conflict" || err.retryable => continue,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    }
+    if !updated_or_noop {
+        let conflict = RouteStorageError::new(
+            "database_conflict",
+            "Report attention changed; refresh before retrying",
+            false,
+            None,
+            None,
+        );
+        return v4_storage_problem(method, &conflict, path, request_id, false);
+    }
+
+    routes.notify_conv_changed(owner, conv_id, None, false);
+    routes.notify_project_push(
+        owner,
+        &project,
+        &json!({"projectKey": project, "kind": "coordinator_report"}),
+    );
+
+    match read_coordinator_reports(routes, owner, &project).await {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(err) => project_error_response(method, path, request_id, err),
+    }
+}
+
+async fn handle_coordination_bind(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["path", "conversationId", "expectedRevision"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_path = parsed.get("path").and_then(Value::as_str).unwrap_or("");
+    let (project_path, key) = match coordination_identity(owner, raw_path) {
+        Ok(pair) => pair,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let Some(conv_id) = parsed.get("conversationId").and_then(Value::as_str) else {
+        return v4_bad_request(method, "Invalid conversationId", path, request_id);
+    };
+    if conv_id.chars().count() > 256 || conv_id != conv_id.trim() {
+        return v4_bad_request(method, "Invalid conversationId", path, request_id);
+    }
+    let Some(expected_rev) = parsed
+        .get("expectedRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 0)
+    else {
+        return v4_bad_request(
+            method,
+            "expectedRevision must be a non-negative integer",
+            path,
+            request_id,
+        );
+    };
+    let cmd_id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if cmd_id.is_empty() || cmd_id.chars().count() > 256 {
+        return v4_bad_request(method, "Idempotency-Key is required", path, request_id);
+    }
+
+    if !conv_id.is_empty() {
+        let current = match read_coordination_binding(routes, owner, &project_path).await {
+            Ok(b) => b,
+            Err(err) => return project_error_response(method, path, request_id, err),
+        };
+        if current.availability == "available" && current.conversation_id == conv_id {
+            return v4_json_response(method, StatusCode::OK, &current.to_json(), request_id);
+        }
+        return v4_bad_request(
+            method,
+            "Create a new coordinator; existing conversations cannot be selected",
+            path,
+            request_id,
+        );
+    }
+
+    let receipt_key = sha256_hex(format!("{key}\0{cmd_id}").as_bytes());
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String(COORDINATION_NAMESPACE.to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert(
+        "value".to_owned(),
+        json!({
+            "user_id": owner,
+            "projectPath": project_path,
+            "conversationId": "",
+        }),
+    );
+    put_payload.insert("expected_version".to_owned(), Value::from(expected_rev));
+    if let Err(err) = routes
+        .command(
+            "record.put",
+            put_payload,
+            Some(format!("project-coordination:{receipt_key}")),
+        )
+        .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+
+    match read_coordination_binding(routes, owner, &project_path).await {
+        Ok(binding) => v4_json_response(method, StatusCode::OK, &binding.to_json(), request_id),
+        Err(err) => project_error_response(method, path, request_id, err),
+    }
 }

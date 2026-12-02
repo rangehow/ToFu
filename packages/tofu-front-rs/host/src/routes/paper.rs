@@ -15,6 +15,12 @@
 //! - `POST` `/api/v4/paper/notes`
 //! - `PATCH` `/api/v4/paper/notes/{note_id}`
 //! - `DELETE` `/api/v4/paper/notes/{note_id}`
+//! - `GET` / `HEAD` `/api/v4/paper/review/venues`
+//! - `GET` / `HEAD` `/api/v4/paper/podcast/script`
+//! - `GET` / `HEAD` `/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}` (RAW conditional/Range)
+//! - `POST` `/api/v4/paper/translate/cache`
+//! - `POST` `/api/v4/paper/report/cache` (fast-path cache miss; falls through on hit for image/sibling projection)
+//! - `POST` `/api/v4/paper/library/prune-broken` (fast-path when no `< 2048` B stub exists on disk)
 //!
 //! Dynamic fallthrough to Python:
 //! - Any library row whose PDF exists on disk with size `< 2048` bytes falls
@@ -24,9 +30,10 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, now_seconds, optional_list_str, optional_str, parse_json_body,
-    percent_decode_segment, query_param, random_hex, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    percent_decode_segment, percent_encode_component, query_param, random_hex, require_owner_id,
+    serve_conditional_file, sha256_hex, update_json_file_atomic, v4_bad_request,
+    v4_conditional_read_response, v4_internal_error, v4_json_response, v4_not_found,
+    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -46,9 +53,20 @@ enum PaperRoute {
     FolderById(String),
     LibraryList,
     LibrarySummaries,
+    LibraryPruneBroken,
     LibraryEntry(String),
     NotesListOrCreate,
     NoteById(String),
+    ReviewVenues,
+    PodcastScript,
+    PodcastAudio {
+        paper_hash: String,
+        mode: String,
+        lang: String,
+        voice: String,
+    },
+    TranslateCache,
+    ReportCache,
 }
 
 fn match_route(path: &str) -> Option<PaperRoute> {
@@ -70,8 +88,11 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     if path == "/api/v4/paper/library/summaries" {
         return Some(PaperRoute::LibrarySummaries);
     }
+    if path == "/api/v4/paper/library/prune-broken" {
+        return Some(PaperRoute::LibraryPruneBroken);
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/paper/library/") {
-        if !rest.is_empty() && !rest.contains('/') && rest != "prune-broken" {
+        if !rest.is_empty() && !rest.contains('/') {
             return Some(PaperRoute::LibraryEntry(percent_decode_segment(rest)?));
         }
         return None;
@@ -85,14 +106,42 @@ fn match_route(path: &str) -> Option<PaperRoute> {
         }
         return None;
     }
+    if path == "/api/v4/paper/review/venues" {
+        return Some(PaperRoute::ReviewVenues);
+    }
+    if path == "/api/v4/paper/podcast/script" {
+        return Some(PaperRoute::PodcastScript);
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/paper/podcast/audio/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if let [raw_hash, raw_mode, raw_lang, raw_voice] = parts.as_slice() {
+            return Some(PaperRoute::PodcastAudio {
+                paper_hash: percent_decode_segment(raw_hash)?,
+                mode: percent_decode_segment(raw_mode)?,
+                lang: percent_decode_segment(raw_lang)?,
+                voice: percent_decode_segment(raw_voice)?,
+            });
+        }
+        return None;
+    }
+    if path == "/api/v4/paper/translate/cache" {
+        return Some(PaperRoute::TranslateCache);
+    }
+    if path == "/api/v4/paper/report/cache" {
+        return Some(PaperRoute::ReportCache);
+    }
     None
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
-        Some(PaperRoute::FoldersListOrCreate | PaperRoute::FoldersReorder) => {
-            method == Method::POST
-        }
+        Some(
+            PaperRoute::FoldersListOrCreate
+            | PaperRoute::FoldersReorder
+            | PaperRoute::LibraryPruneBroken
+            | PaperRoute::TranslateCache
+            | PaperRoute::ReportCache,
+        ) => method == Method::POST,
         Some(PaperRoute::FolderById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::LibraryEntry(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::NotesListOrCreate) => method == Method::POST,
@@ -151,6 +200,12 @@ pub(crate) async fn handle(
             }
             handle_library_list(routes, true, method, path, headers, principal, request_id).await
         }
+        PaperRoute::LibraryPruneBroken => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_library_prune_broken(routes, method, path, principal, request_id).await
+        }
         PaperRoute::LibraryEntry(paper_id) => match *method {
             Method::GET | Method::HEAD => {
                 handle_library_get(
@@ -192,6 +247,60 @@ pub(crate) async fn handle(
             ),
             _ => None,
         },
+        PaperRoute::ReviewVenues => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(handle_review_venues(
+                method, path, headers, principal, request_id,
+            ))
+        }
+        PaperRoute::PodcastScript => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_podcast_script(routes, method, path, query, headers, principal, request_id).await
+        }
+        PaperRoute::PodcastAudio {
+            paper_hash,
+            mode,
+            lang,
+            voice,
+        } => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_podcast_audio(
+                    routes,
+                    &paper_hash,
+                    &mode,
+                    &lang,
+                    &voice,
+                    method,
+                    path,
+                    headers,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::TranslateCache => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_translate_cache(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
+        }
+        PaperRoute::ReportCache => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_report_cache(routes, method, path, headers, body, principal, request_id).await
+        }
     }
 }
 
@@ -1225,4 +1334,443 @@ async fn handle_note_delete(
         &json!({"deleted": note_id}),
         request_id,
     )
+}
+
+// ── Wave 4 Paper Review Venues, Podcast, Caches & Prune ───────────────
+
+fn is_safe_hash_dir(phash: &str) -> bool {
+    (8..=64).contains(&phash.len())
+        && phash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn paper_text_hash(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    sha256_hex(trimmed.as_bytes())[..32].to_owned()
+}
+
+fn handle_review_venues(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let data = json!({
+        "venues": [
+            {"key": "neurips", "name": "NeurIPS"},
+            {"key": "iclr", "name": "ICLR"},
+            {"key": "icml", "name": "ICML"},
+            {"key": "cvpr", "name": "CVPR"},
+            {"key": "iccv", "name": "ICCV"},
+            {"key": "eccv", "name": "ECCV"},
+            {"key": "acl", "name": "ACL (ARR)"},
+            {"key": "emnlp", "name": "EMNLP (ARR)"},
+            {"key": "nlpcc", "name": "NLPCC"},
+            {"key": "generic", "name": "Top-tier (generic)"},
+        ]
+    });
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+async fn handle_podcast_script(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let phash = query_param(query, "paper_hash")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let mode = query_param(query, "mode")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "short".to_owned());
+    let lang = query_param(query, "lang")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh".to_owned());
+    let voice = query_param(query, "voice")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if phash.is_empty() || !is_safe_hash_dir(&phash) {
+        return Some(v4_bad_request(
+            method,
+            "paper_hash required",
+            path,
+            request_id,
+        ));
+    }
+    // When voice is omitted, Python defaults via `tts.default_voice()` (defaults to `"alloy"` if TTS config exists).
+    let eff_voice = if voice.is_empty() {
+        let tts_cfg = routes.data_dir().join("config").join("tts.json");
+        if tts_cfg.exists() {
+            return None;
+        }
+        "alloy".to_owned()
+    } else {
+        voice
+    };
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
+    payload.insert("mode".to_owned(), Value::String(mode.clone()));
+    payload.insert("lang".to_owned(), Value::String(lang.clone()));
+    payload.insert("voice".to_owned(), Value::String(eff_voice.clone()));
+
+    let raw = match routes.query("paper.podcast.get", payload).await {
+        Ok(val) => val,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let Some(row) = raw.as_object() else {
+        return Some(v4_not_found(method, "Podcast not found", path, request_id));
+    };
+    let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+    let audio_url = if status == "done" {
+        let v_seg = if eff_voice.is_empty() {
+            "-".to_owned()
+        } else {
+            percent_encode_component(&eff_voice)
+        };
+        format!("/api/v4/paper/podcast/audio/{phash}/{mode}/{lang}/{v_seg}")
+    } else {
+        String::new()
+    };
+    let script = row
+        .get("script")
+        .or_else(|| row.get("script_json"))
+        .and_then(|v| match v {
+            Value::Object(_) => Some(v.clone()),
+            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+            _ => None,
+        })
+        .unwrap_or_else(|| json!({}));
+    let meta = row
+        .get("meta")
+        .or_else(|| row.get("meta_json"))
+        .and_then(|v| match v {
+            Value::Object(_) => Some(v.clone()),
+            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+            _ => None,
+        })
+        .unwrap_or_else(|| json!({}));
+    let duration_sec = row
+        .get("duration_sec")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!(0));
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "script": script,
+            "meta": meta,
+            "scriptOnly": status == "script_only",
+            "audioUrl": audio_url,
+            "durationSec": duration_sec,
+        }),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_podcast_audio(
+    routes: &NativeRoutes,
+    paper_hash: &str,
+    mode: &str,
+    lang: &str,
+    raw_voice: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !is_safe_hash_dir(paper_hash) {
+        return v4_bad_request(method, "invalid paper_hash", path, request_id);
+    }
+    let voice = if raw_voice == "-" { "" } else { raw_voice };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "paper_hash".to_owned(),
+        Value::String(paper_hash.to_owned()),
+    );
+    payload.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    payload.insert("lang".to_owned(), Value::String(lang.to_owned()));
+    payload.insert("voice".to_owned(), Value::String(voice.to_owned()));
+
+    let raw = match routes.query("paper.podcast.get", payload).await {
+        Ok(val) => val,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let Some(row) = raw.as_object() else {
+        return v4_not_found(method, "Podcast audio not found", path, request_id);
+    };
+    let fpath = row.get("file_path").and_then(Value::as_str).unwrap_or("");
+    if fpath.is_empty() {
+        return v4_not_found(method, "Podcast audio not found", path, request_id);
+    }
+    let root = routes
+        .uploads_dir()
+        .join("papers")
+        .join("podcast")
+        .join(owner_id.to_string())
+        .join(paper_hash);
+    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+    let file_path = PathBuf::from(fpath);
+    let real = match std::fs::canonicalize(&file_path) {
+        Ok(p) => p,
+        Err(_) => {
+            return v4_not_found(method, "Podcast audio file missing", path, request_id);
+        }
+    };
+    if !real.starts_with(&root_canon) || real == root_canon {
+        return v4_not_found(method, "Podcast audio not found", path, request_id);
+    }
+    let mime = match real
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        _ => "application/octet-stream",
+    };
+    serve_conditional_file(
+        method,
+        headers,
+        &real,
+        mime,
+        "private, no-cache",
+        &[],
+        "Podcast audio file missing",
+        path,
+        request_id,
+    )
+    .await
+}
+
+async fn handle_translate_cache(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["lang", "paper_hash", "paper_text"]),
+    ) {
+        Ok(map) => map,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let mut phash = parsed
+        .get("paper_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let lang = parsed
+        .get("lang")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if phash.is_empty() {
+        let paper_text = parsed
+            .get("paper_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if paper_text.is_empty() {
+            return v4_bad_request(
+                method,
+                "paper_hash or paper_text required",
+                path,
+                request_id,
+            );
+        }
+        phash = paper_text_hash(paper_text);
+    }
+    if lang.is_empty() {
+        return v4_bad_request(method, "lang required", path, request_id);
+    }
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
+    payload.insert("lang".to_owned(), Value::String(lang));
+
+    if let Ok(Value::Object(row)) = routes.query("paper.translation.get", payload).await {
+        if let Some(text) = row.get("text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"text": text, "paper_hash": phash}),
+                    request_id,
+                );
+            }
+        }
+    }
+    v4_json_response(method, StatusCode::OK, &json!({"ok": false}), request_id)
+}
+
+async fn handle_report_cache(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["lang", "paper_hash", "paper_text"]),
+    ) {
+        Ok(map) => map,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let mut phash = parsed
+        .get("paper_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let lang = parsed
+        .get("lang")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en")
+        .to_owned();
+    if phash.is_empty() {
+        let paper_text = parsed
+            .get("paper_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if paper_text.is_empty() {
+            return Some(v4_bad_request(
+                method,
+                "No paper_hash or paper_text",
+                path,
+                request_id,
+            ));
+        }
+        phash = paper_text_hash(paper_text);
+    }
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("paper_hash".to_owned(), Value::String(phash));
+    payload.insert("lang".to_owned(), Value::String(lang));
+
+    match routes.query("paper.report.get", payload).await {
+        Ok(Value::Object(row))
+            if row
+                .get("report")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.is_empty()) =>
+        {
+            // Cache hit: delegate to Python for full image-manifest injection & sibling projection.
+            None
+        }
+        _ => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"ok": false}),
+            request_id,
+        )),
+    }
+}
+
+async fn handle_library_prune_broken(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let rows = match routes.query("paper.library.summaries", payload).await {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let paper_dir = routes.uploads_dir().join("papers");
+    let has_small_stub = tokio::task::spawn_blocking(move || {
+        for row in rows {
+            let fn_raw = row
+                .get("pdf_filename")
+                .or_else(|| row.get("pdfFilename"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if fn_raw.is_empty() {
+                continue;
+            }
+            let Some(base) = Path::new(fn_raw).file_name() else {
+                continue;
+            };
+            let full = paper_dir.join(base);
+            if let Ok(meta) = std::fs::metadata(&full) {
+                if meta.is_file() && meta.len() < GHOST_PDF_MAX_STUB_BYTES {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(true);
+
+    if has_small_stub {
+        // Delegate to Python for `validate_pdf_bytes` inspection & stub pruning.
+        return None;
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"pruned": 0, "ids": []}),
+        request_id,
+    ))
 }

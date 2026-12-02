@@ -1,0 +1,358 @@
+[
+  {
+    "author": "Anthropic",
+    "category": "Coding",
+    "content_sha256": "c6ba7c16cc662ffd7cfe81a66079cf7376e88f7f0f51094da214fae30d3af032",
+    "description": "Anthropic’s scaffolding skill — lets the agent write new SKILL.md packages following best practices.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/skill-creator",
+    "icon": "🧪",
+    "id": "skill-creator",
+    "installable": true,
+    "name": "Skill Creator",
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/skill-creator",
+    "tags": [
+      "anthropic",
+      "meta",
+      "authoring"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Documents",
+    "content_sha256": "b863c828a5272ffd5b2fd9fc6cbd8004217fdc42cb050c5015c0881e9d3023af",
+    "description": "Create, read, and edit Word documents with full formatting — styles, tables, images.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "featured": true,
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/docx",
+    "icon": "📝",
+    "id": "docx-skill",
+    "installable": true,
+    "name": "Word (docx)",
+    "requires": {
+      "bins": [
+        "python3"
+      ]
+    },
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/docx",
+    "tags": [
+      "word",
+      "docx",
+      "document",
+      "office"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Documents",
+    "content_sha256": "263d3e7635ea8c1b4133acd5fd1add8b9f8897f1f75ea9592953d3fe6045ac37",
+    "description": "Read and write Excel workbooks with formulas, charts, and conditional formatting.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "featured": true,
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/xlsx",
+    "icon": "📊",
+    "id": "xlsx-skill",
+    "installable": true,
+    "name": "Excel (xlsx)",
+    "requires": {
+      "bins": [
+        "python3"
+      ]
+    },
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/xlsx",
+    "tags": [
+      "excel",
+      "xlsx",
+      "spreadsheet",
+      "office"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Documents",
+    "content_sha256": "d9a070202fe59ea9c65c4ae5a5fc0839028c73bea0dd0826baa5ae570e2fc597",
+    "description": "Extract, annotate, and generate PDFs with forms and tables preserved.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/pdf",
+    "icon": "📄",
+    "id": "pdf-skill",
+    "installable": true,
+    "name": "PDF",
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/pdf",
+    "tags": [
+      "pdf",
+      "document",
+      "extract"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Documents",
+    "content_sha256": "7d0814e808b46791436f59865f4b6fcba044562619e93b71fb2e32618080af8c",
+    "description": "Build, edit, and read PowerPoint decks — create from scratch (pptxgenjs) or from a template, with design-quality guidance and visual QA.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "featured": true,
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/pptx",
+    "icon": "🎥",
+    "id": "pptx-skill",
+    "install_note": "Full features also use `pptxgenjs` (npm), `markitdown[pptx]` (pip) and LibreOffice for rendering.",
+    "installable": true,
+    "name": "PowerPoint (pptx)",
+    "requires": {
+      "bins": [
+        "python3"
+      ]
+    },
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/pptx",
+    "tags": [
+      "pptx",
+      "powerpoint",
+      "slides",
+      "deck",
+      "presentation",
+      "office"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Creative",
+    "content_sha256": "aba441b53ea102937082c912ef572d4d2a18441d56fdae6fbbcb90a35ef56a3f",
+    "description": "Build polished Claude artifacts (HTML/React/SVG) with Anthropic’s recommended layout patterns.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/web-artifacts-builder",
+    "icon": "🎨",
+    "id": "artifacts-builder",
+    "installable": true,
+    "name": "Artifacts Builder",
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/web-artifacts-builder",
+    "tags": [
+      "artifacts",
+      "html",
+      "react",
+      "svg"
+    ]
+  },
+  {
+    "author": "Anthropic",
+    "category": "Coding",
+    "content_sha256": "33030bf51f9747af04995b9bcc22387b77d229bd341514cd9cfbb91cf1ce64d1",
+    "description": "Write end-to-end browser tests with Playwright inside a skill-driven workflow.",
+    "download_url": "https://codeload.github.com/anthropics/skills/zip/3b3fad96af16a10759d930941b4520ba0c40edae",
+    "homepage": "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
+    "icon": "🧪",
+    "id": "webapp-testing",
+    "installable": true,
+    "name": "Web-app Testing",
+    "requires": {
+      "bins": [
+        "node"
+      ],
+      "env": []
+    },
+    "source_revision": "3b3fad96af16a10759d930941b4520ba0c40edae",
+    "subdir": "skills/webapp-testing",
+    "tags": [
+      "playwright",
+      "testing",
+      "browser"
+    ]
+  },
+  {
+    "author": "win4r (community)",
+    "category": "Coding",
+    "content_sha256": "b4d0d841ecb1fc559a61eba3c40215a3a38fa98d40ca35416ab96ffb8a5ff09e",
+    "description": "Reference skill package demonstrating OpenClaw AgentSkills format (metadata gating, installer specs).",
+    "download_url": "https://codeload.github.com/win4r/OpenClaw-Skill/zip/73dab669ba7e293d162fad30620b05393ea9fc06",
+    "homepage": "https://github.com/win4r/OpenClaw-Skill",
+    "icon": "🐾",
+    "id": "openclaw-skill-starter",
+    "installable": true,
+    "name": "OpenClaw Skill Starter",
+    "source_revision": "73dab669ba7e293d162fad30620b05393ea9fc06",
+    "tags": [
+      "openclaw",
+      "template",
+      "agentskills"
+    ]
+  },
+  {
+    "author": "Alibaba Fliggy",
+    "category": "Productivity",
+    "content_sha256": "baa0ed6a37044afe73db0466ce18933628a6a581cc1f0cd4384ef86c18f09c9e",
+    "description": "阿里飞猪官方出行 skill：机票/火车/酒店/景点/演出的自然语言搜索，直连飞猪实时库存，结果自带可预订链接。零配置可用，填 API Key 后结果更完整。",
+    "download_url": "https://codeload.github.com/alibaba-flyai/flyai-skill/zip/f89974d2bd4822e79cf16d1906c9c2a7c900f979",
+    "featured": true,
+    "homepage": "https://github.com/alibaba-flyai/flyai-skill",
+    "icon": "🐷",
+    "id": "flyai",
+    "install_note": "八个搜索命令零配置即可用；如需更完整结果，在飞猪 AI 开放平台登录后自助领取 API Key(个人可申请，无需企业认证)，安装后在卡片上点「配置」填入。",
+    "installable": true,
+    "name": "飞猪 FlyAI（出行旅游）",
+    "requires": {
+      "bins": [
+        "node"
+      ],
+      "env": [
+        "FLYAI_API_KEY"
+      ]
+    },
+    "source_revision": "f89974d2bd4822e79cf16d1906c9c2a7c900f979",
+    "subdir": "skills/flyai",
+    "tags": [
+      "travel",
+      "china",
+      "flight",
+      "hotel",
+      "train",
+      "机票",
+      "酒店",
+      "火车票",
+      "门票",
+      "飞猪",
+      "出行"
+    ]
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "b27ac4a7c4ca7aeca6c99c04b1a83d2ef5b458ae3535c76a070834a9aff0784b",
+    "description": "HTML→video entry skill — the HyperFrames composition contract, CLI dev loop, and workflow intent router. Read-first for any video/animation task.",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "featured": true,
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "🎬",
+    "id": "hyperframes",
+    "install_note": "Render toolchain is bootstrapped separately by the motion_video_env_check tool.",
+    "installable": true,
+    "name": "HyperFrames (router)",
+    "requires": {
+      "bins": [
+        "node",
+        "ffmpeg"
+      ]
+    },
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/hyperframes",
+    "tags": [
+      "video",
+      "animation",
+      "hyperframes",
+      "motion"
+    ]
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "331b487d39fcbc3de2432b8c5fad780d2abaf2a99b268f0d733bedc47cad7b48",
+    "description": "The motion knowledge pack: 29 atomic motion rules, 13 multi-phase scene blueprints with runnable examples, transitions, and per-runtime adapters (GSAP / Lottie / Three.js / WAAPI).",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "featured": true,
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "✨",
+    "id": "hyperframes-motion",
+    "installable": false,
+    "name": "HyperFrames Motion",
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/hyperframes-motion",
+    "tags": [
+      "video",
+      "animation",
+      "motion",
+      "gsap",
+      "choreography"
+    ],
+    "unavailable_reason": "Selected package exceeds the 25 MiB installed-skill budget."
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "5bf3229d59cb75df79587d7e6764bd9b953242f962afc5b2cf45a725f35606dc",
+    "description": "Design direction for video scenes: 20+ frame presets, palettes, typography, beat planning and brand/style decisions.",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "🎨",
+    "id": "hyperframes-design",
+    "installable": true,
+    "name": "HyperFrames Design",
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/hyperframes-design",
+    "tags": [
+      "video",
+      "design",
+      "palette",
+      "typography",
+      "brand"
+    ]
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "322d75b3c4336ce232253bb0ab82ab7828466e69ea57bed7a2cd11e509ec9914",
+    "description": "Director→Builder→Finalize subagent pipeline for short design-led motion graphics (kinetic type, stat count-ups, charts, logo stings, lower-thirds).",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "📊",
+    "id": "motion-graphics",
+    "installable": true,
+    "name": "Motion Graphics (workflow)",
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/motion-graphics",
+    "tags": [
+      "video",
+      "motion-graphics",
+      "kinetic-type",
+      "workflow"
+    ]
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "c107cf7cb9d99db68c6cfeeb8be99c335b499a6b00db3077bb0541ce3bcf92ba",
+    "description": "Longer / multi-scene video workflow: design system → prompt expansion → plan → layout-before-animation → build → validate.",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "📹",
+    "id": "general-video",
+    "installable": true,
+    "name": "General Video (workflow)",
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/general-video",
+    "tags": [
+      "video",
+      "workflow",
+      "multi-scene"
+    ]
+  },
+  {
+    "author": "vibe-motion",
+    "category": "Creative",
+    "content_sha256": "e9af29a0a2643d951cb67d32f4fb9a74e6891f917098d54fda6bfe8faae4deba",
+    "description": "Single-image generation from a text prompt via the MiniMax image-01 API (script + prompt-writing guide). Requires a MINIMAX_API_KEY; tofu deployments usually prefer the built-in generate_image tool.",
+    "download_url": "https://codeload.github.com/vibe-motion/auto-motion/zip/17ead629d010f7e5495f645d46fafd6876482c32",
+    "homepage": "https://github.com/vibe-motion/auto-motion",
+    "icon": "🖼️",
+    "id": "vibe-image-gen",
+    "install_note": "The SKILL.md-derived install id is \"image-gen\" (upstream name); this catalog entry tracks it via the .catalog_id marker.",
+    "installable": true,
+    "name": "Image Gen (MiniMax)",
+    "requires": {
+      "env": [
+        "MINIMAX_API_KEY"
+      ]
+    },
+    "source_revision": "17ead629d010f7e5495f645d46fafd6876482c32",
+    "subdir": "exampleFolder/.claude/skills/image-gen",
+    "tags": [
+      "image",
+      "generation",
+      "minimax",
+      "assets"
+    ]
+  }
+]

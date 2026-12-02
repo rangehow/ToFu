@@ -3,6 +3,8 @@
 //! `lib/conversations/project_coordination.py`):
 //! - `GET` / `HEAD` `/api/v4/router`
 //! - `GET` / `HEAD` `/api/v4/router/worker-model`
+//! - `POST` `/api/v4/router/worker-model` (null clears & `workerThinkingDepth`
+//!   updates native; non-null model names fall through for model-catalog admission)
 //! - `GET` / `HEAD` `/api/v4/router/instructions`
 //! - `POST` `/api/v4/router/instructions/cancel`
 //! - `POST` `/api/v4/router/instructions/pause`
@@ -97,7 +99,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         && matches!(
             match_route(path),
             Some(
-                RouterRoute::InstructionCancel
+                RouterRoute::WorkerModel
+                    | RouterRoute::InstructionCancel
                     | RouterRoute::InstructionPause
                     | RouterRoute::InstructionResume
             )
@@ -122,15 +125,17 @@ pub(crate) async fn handle(
             }
             Some(handle_router_state(routes, method, path, headers, principal, request_id).await)
         }
-        RouterRoute::WorkerModel => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
-            }
-            Some(
+        RouterRoute::WorkerModel => match *method {
+            Method::GET | Method::HEAD => Some(
                 handle_worker_model(routes, method, path, query, headers, principal, request_id)
                     .await,
-            )
-        }
+            ),
+            Method::POST => {
+                handle_set_worker_model(routes, method, path, headers, body, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
         RouterRoute::Instructions => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -518,6 +523,243 @@ async fn handle_worker_model(
         Err(BindingError::BadRequest(msg)) => v4_bad_request(method, &msg, path, request_id),
         Err(BindingError::Storage(err)) => {
             v4_storage_problem(method, &err, path, request_id, false)
+        }
+    }
+}
+
+const WORKER_THINKING_DEPTHS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+
+async fn handle_set_worker_model(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if idem_key.is_empty() || idem_key.chars().count() > 128 {
+        return Some(v4_bad_request(
+            method,
+            "Idempotency-Key header is required",
+            path,
+            request_id,
+        ));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "path",
+            "workerModel",
+            "fastWorkerModel",
+            "reviewerModel",
+            "workerThinkingDepth",
+        ]),
+    ) {
+        Ok(map) => map,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let Some(target_path) = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 4096)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "path must be a non-empty string",
+            path,
+            request_id,
+        ));
+    };
+    let has_any_field = [
+        "workerModel",
+        "fastWorkerModel",
+        "reviewerModel",
+        "workerThinkingDepth",
+    ]
+    .iter()
+    .any(|k| parsed.contains_key(*k));
+    if !has_any_field {
+        return Some(v4_bad_request(
+            method,
+            "At least one worker policy field is required",
+            path,
+            request_id,
+        ));
+    }
+    // Non-null model values require full owner model-catalog admission in Python.
+    for key in ["workerModel", "fastWorkerModel", "reviewerModel"] {
+        if let Some(val) = parsed.get(key) {
+            if !val.is_null() {
+                return None;
+            }
+        }
+    }
+
+    let binding = match read_coordination_binding(routes, owner_id, target_path).await {
+        Ok(b) => b,
+        Err(BindingError::BadRequest(msg)) => {
+            return Some(v4_bad_request(method, &msg, path, request_id))
+        }
+        Err(BindingError::Storage(err)) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false))
+        }
+    };
+    if binding.availability != "available" || binding.conversation_id.is_empty() {
+        return Some(crate::routes::v4_forbidden(
+            method,
+            "Coordinator is unavailable",
+            path,
+            request_id,
+        ));
+    }
+    let conv_id = binding.conversation_id.as_str();
+
+    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (req_key, setting_key) in [
+        ("workerModel", "workerModel"),
+        ("fastWorkerModel", "fastWorkerModel"),
+        ("reviewerModel", "reviewerModel"),
+    ] {
+        if parsed.contains_key(req_key) {
+            updates.push((setting_key, None));
+        }
+    }
+    if let Some(raw_depth) = parsed.get("workerThinkingDepth") {
+        if raw_depth.is_null() || raw_depth.as_str() == Some("") {
+            updates.push(("workerThinkingDepth", None));
+        } else if let Some(s) = raw_depth.as_str() {
+            let trimmed = s.trim();
+            if !WORKER_THINKING_DEPTHS.contains(&trimmed) {
+                return Some(v4_bad_request(
+                    method,
+                    "workerThinkingDepth must be one of high, low, max, medium, off, or null to inherit the Coordinator thinkingDepth",
+                    path,
+                    request_id,
+                ));
+            }
+            updates.push(("workerThinkingDepth", Some(trimmed.to_owned())));
+        } else {
+            return Some(v4_bad_request(
+                method,
+                "workerThinkingDepth must be a string or null",
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    if !updates.is_empty() {
+        let mut applied_ok = false;
+        for _ in 0..8 {
+            let mut get_conv = Map::new();
+            get_conv.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+            get_conv.insert("user_id".to_owned(), Value::from(owner_id));
+            get_conv.insert("derive_messages".to_owned(), Value::Bool(false));
+            let conv_raw = match routes.query("conversation.get", get_conv).await {
+                Ok(v) => v,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
+            let Some(conv_obj) = conv_raw.as_object() else {
+                return Some(crate::routes::v4_forbidden(
+                    method,
+                    "Coordinator conversation is unavailable",
+                    path,
+                    request_id,
+                ));
+            };
+            let before = conv_obj
+                .get("metadata")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("settings"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut after = before.clone();
+            for (k, v) in &updates {
+                match v {
+                    None => {
+                        after.remove(*k);
+                    }
+                    Some(val) => {
+                        after.insert((*k).to_owned(), Value::String(val.clone()));
+                    }
+                }
+            }
+            if after == before {
+                applied_ok = true;
+                break;
+            }
+            let mut upd_payload = Map::new();
+            upd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+            upd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+            upd_payload.insert("updates".to_owned(), Value::Object(after));
+            upd_payload.insert("replace".to_owned(), Value::Bool(true));
+            upd_payload.insert("expected_settings".to_owned(), Value::Object(before));
+            let cmd_id = random_hex(12)
+                .ok()
+                .map(|s| format!("router-worker-policy:{owner_id}:{s}"));
+            match routes
+                .command("conversation.settings.update", upd_payload, cmd_id)
+                .await
+            {
+                Ok(Value::Object(res)) => {
+                    if res.get("missing").and_then(Value::as_bool) == Some(true) {
+                        return Some(crate::routes::v4_forbidden(
+                            method,
+                            "Coordinator conversation is unavailable",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    if res.get("applied").and_then(Value::as_bool) == Some(true) {
+                        routes.notify_conv_changed(owner_id, conv_id, None, false);
+                        applied_ok = true;
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    return Some(crate::routes::v4_forbidden(
+                        method,
+                        "Coordinator conversation is unavailable",
+                        path,
+                        request_id,
+                    ));
+                }
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            }
+        }
+        if !applied_ok {
+            return Some(crate::routes::v4_forbidden(
+                method,
+                "Coordinator conversation is unavailable",
+                path,
+                request_id,
+            ));
+        }
+    }
+
+    match read_coordination_binding(routes, owner_id, target_path).await {
+        Ok(updated) => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &updated.to_router_state(),
+            request_id,
+        )),
+        Err(BindingError::BadRequest(msg)) => Some(v4_bad_request(method, &msg, path, request_id)),
+        Err(BindingError::Storage(err)) => {
+            Some(v4_storage_problem(method, &err, path, request_id, false))
         }
     }
 }

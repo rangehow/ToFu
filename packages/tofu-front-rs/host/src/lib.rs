@@ -288,12 +288,13 @@ impl FrontHost {
         if let Some(routes) = &self.native_routes {
             if matches!(request.method(), &Method::GET | &Method::HEAD) {
                 if let Some(response) = routes
-                    .handle(
+                    .handle_with_peer(
                         request.method(),
                         request.uri().path(),
                         request.uri().query(),
                         request.headers(),
                         Bytes::new(),
+                        Some(peer.ip()),
                         principal.as_ref(),
                         &request_id,
                     )
@@ -339,12 +340,13 @@ impl FrontHost {
                         }
                     };
                 if let Some(response) = routes
-                    .handle(
+                    .handle_with_peer(
                         &parts.method,
                         &path,
                         query.as_deref(),
                         &parts.headers,
                         body_bytes.clone(),
+                        Some(peer.ip()),
                         principal.as_ref(),
                         &request_id,
                     )

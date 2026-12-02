@@ -22,11 +22,16 @@
 //! - Non-blocking async boundary: synchronous `StorageV2Client` RPCs run via
 //!   `tokio::task::spawn_blocking`.
 
+pub mod adapter;
+pub mod agents;
 pub mod artifacts;
+pub mod auth_sources;
 pub mod automations;
 pub mod billing;
 pub mod browser;
+pub mod capabilities;
 pub mod channels;
+pub mod client_support;
 pub mod config_surface;
 pub mod conversations;
 pub mod credentials;
@@ -35,6 +40,7 @@ pub mod devices;
 pub mod folders;
 pub mod knowledge;
 pub mod logs;
+pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod meta;
@@ -43,17 +49,25 @@ pub mod model_routing;
 pub mod motion;
 pub mod myday;
 pub mod oauth;
+pub mod oauth_accounts;
 pub mod optimizer;
 pub mod orchestrations;
 pub mod paper;
 pub mod projects;
+pub mod proof;
+pub mod providers;
 pub mod research;
 pub mod router;
 pub mod scheduler;
+pub mod site_packs;
 pub mod skills;
 pub mod slides;
 pub mod swarm;
 pub mod tasks;
+pub mod translate;
+pub mod turn_review;
+pub mod uploads;
+pub mod user_context;
 pub mod users;
 pub mod webhooks;
 
@@ -198,6 +212,10 @@ impl ApiStoragePort for StorageV2ApiPort {
 }
 
 const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
+const BROWSER_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
+const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
+const DAILY_REPORT_GENERATE_WINDOW_MS: u64 = 600_000;
+const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
@@ -209,6 +227,10 @@ pub struct NativeRoutes {
     uploads_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
+    last_browser_poll_ms: AtomicU64,
+    last_mcp_activity_ms: AtomicU64,
+    last_daily_report_generate_ms: AtomicU64,
+    last_probe_cells_start_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
 }
@@ -234,6 +256,10 @@ impl NativeRoutes {
             uploads_dir_override: None,
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
+            last_browser_poll_ms: AtomicU64::new(0),
+            last_mcp_activity_ms: AtomicU64::new(0),
+            last_daily_report_generate_ms: AtomicU64::new(0),
+            last_probe_cells_start_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
         })
@@ -363,6 +389,62 @@ impl NativeRoutes {
         }
         let now = now_millis().max(0) as u64;
         now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_browser_poll(&self) {
+        self.last_browser_poll_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_browser_poll(&self) -> bool {
+        let last = self.last_browser_poll_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= BROWSER_POLL_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_mcp_bridge_activity(&self) {
+        self.last_mcp_activity_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_mcp_activity(&self) -> bool {
+        let last = self.last_mcp_activity_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= MCP_ACTIVITY_LIVENESS_WINDOW_MS
+    }
+
+    pub fn note_daily_report_generate(&self) {
+        self.last_daily_report_generate_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_daily_report_generate(&self) -> bool {
+        let last = self.last_daily_report_generate_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= DAILY_REPORT_GENERATE_WINDOW_MS
+    }
+
+    pub fn note_probe_cells_start(&self) {
+        self.last_probe_cells_start_ms
+            .store(now_millis().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_recent_probe_cells_start(&self) -> bool {
+        let last = self.last_probe_cells_start_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = now_millis().max(0) as u64;
+        now.saturating_sub(last) <= PROBE_CELLS_START_WINDOW_MS
     }
 
     /// Best-effort push wake + SSE wake after a committed conversation mutation
@@ -533,6 +615,7 @@ impl NativeRoutes {
             || paper::claims_mutation(method, path)
             || myday::claims_mutation(method, path)
             || optimizer::claims_mutation(method, path)
+            || daily_report::claims_mutation(method, path)
             || webhooks::claims_mutation(method, path)
             || browser::claims_mutation(method, path)
             || oauth::claims_mutation(method, path)
@@ -541,6 +624,14 @@ impl NativeRoutes {
             || config_surface::claims_mutation(method, path)
             || logs::claims_mutation(method, path)
             || skills::claims_mutation(method, path)
+            || site_packs::claims_mutation(method, path)
+            || auth_sources::claims_mutation(method, path)
+            || mcp::claims_mutation(method, path)
+            || client_support::claims_mutation(method, path)
+            || turn_review::claims_mutation(method, path)
+            || proof::claims_mutation(method, path)
+            || agents::claims_mutation(method, path)
+            || user_context::claims_mutation(method, path)
     }
 
     /// Dispatch a request to the first matching native domain module.
@@ -598,6 +689,13 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = memory::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = user_context::handle(
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
@@ -673,8 +771,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            orchestrations::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = orchestrations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -712,7 +812,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            daily_report::handle(self, method, path, headers, principal, request_id).await
+            daily_report::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -754,7 +854,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = config_surface::handle(
-            self, method, path, query, headers, &body, principal, request_id,
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
         )
         .await
         {
@@ -776,6 +876,68 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            capabilities::handle(self, method, path, query, headers, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            uploads::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            translate::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            adapter::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            providers::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = site_packs::handle(self, method, path, headers, request_id).await {
+            return Some(response);
+        }
+        if let Some(response) =
+            auth_sources::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            mcp::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            client_support::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            turn_review::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            proof::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = agents::handle(self, method, path, headers, &body, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            oauth_accounts::handle(self, method, path, query, headers, principal, request_id).await
         {
             return Some(response);
         }

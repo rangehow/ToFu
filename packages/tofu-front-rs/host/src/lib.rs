@@ -468,19 +468,45 @@ impl FrontHost {
                 _ => {}
             }
         }
-        let is_desktop_poll = matches!(
-            request.uri().path(),
-            "/api/desktop/poll" | "/api/v4/desktop/poll"
+        let req_path = request.uri().path();
+        let is_desktop_poll = matches!(req_path, "/api/desktop/poll" | "/api/v4/desktop/poll");
+        let is_browser_poll = matches!(req_path, "/api/browser/poll" | "/api/v4/browser/poll");
+        let is_mcp_bridge = matches!(
+            req_path,
+            "/api/v4/mcp/connect"
+                | "/api/v4/mcp/disconnect"
+                | "/api/v4/mcp/catalog/install"
+                | "/api/v4/mcp/catalog/uninstall"
+                | "/api/v4/mcp/updates/apply"
         );
-        if is_desktop_poll {
-            if let Some(routes) = &self.native_routes {
+        let is_daily_report_generate = req_path == "/api/v4/daily-report/generate";
+        let is_probe_cells_start =
+            req_path.starts_with("/api/v4/providers/") && req_path.ends_with("/probe-cells/start");
+        if let Some(routes) = &self.native_routes {
+            if is_desktop_poll {
                 routes.note_desktop_poll();
+            } else if is_browser_poll {
+                routes.note_browser_poll();
+            } else if is_mcp_bridge {
+                routes.note_mcp_bridge_activity();
+            } else if is_daily_report_generate {
+                routes.note_daily_report_generate();
+            } else if is_probe_cells_start {
+                routes.note_probe_cells_start();
             }
         }
         let response = self.proxy(request, peer, principal.as_ref()).await;
-        if is_desktop_poll {
-            if let Some(routes) = &self.native_routes {
+        if let Some(routes) = &self.native_routes {
+            if is_desktop_poll {
                 routes.note_desktop_poll();
+            } else if is_browser_poll {
+                routes.note_browser_poll();
+            } else if is_mcp_bridge {
+                routes.note_mcp_bridge_activity();
+            } else if is_daily_report_generate {
+                routes.note_daily_report_generate();
+            } else if is_probe_cells_start {
+                routes.note_probe_cells_start();
             }
         }
         Ok(response)

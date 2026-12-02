@@ -169,6 +169,40 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/browser/clients" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if routes.has_recent_browser_poll() {
+            return None;
+        }
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"clients": []}),
+            request_id,
+        ));
+    }
+    if path == "/api/v4/browser/credit-hub-quota" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if routes.has_recent_browser_poll() {
+            return None;
+        }
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"quota": Value::Null}),
+            request_id,
+        ));
+    }
     if path != ACCESS_PATH {
         return None;
     }

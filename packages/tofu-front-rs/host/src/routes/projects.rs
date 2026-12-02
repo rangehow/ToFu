@@ -25,20 +25,33 @@
 //! - `POST` `/api/v4/project/coordination/reports/read`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/messages`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/budget`
+//! - `POST` `/api/v4/project/browse`
+//! - `POST` `/api/v4/project/mkdir`
+//! - `POST` `/api/v4/project/coordination/create`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/conversations`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/progress/history`
+//! - `POST` `/api/v4/project/coordination/report-links`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/progress` (unbound/empty-board fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/deliverables` (empty-conversation fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/assignments` (empty-dispatch fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/scope-changes` (empty-dispatch fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities/read`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/shared-files` (empty fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/batches` (empty-dispatch fast-path)
 //!
 //! Intentionally kept proxied to Python:
 //! - Filesystem/git-worktree/subprocess endpoints (`/api/v4/project/{status,set,
-//!   paths,browse,mkdir,rmdir,write,upload*,undo*,redo,rescan,
-//!   gitignore/*}`, `/api/v4/project/integration/*`, `checkers/run`).
-//! - Complex multi-domain dispatch/continuity reads & writes (`coordination/{create,
-//!   report-links,progress*,deliverables,conversations,assignments*,batches*,
-//!   scope-changes*,responsibilities*,shared-files*}`).
+//!   paths,rmdir,write,upload*,undo*,redo,rescan,gitignore/*}`,
+//!   `/api/v4/project/integration/*`, `checkers/run`).
+//! - Live multi-domain dispatch mutations & populated evidence reads.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, now_millis, parse_json_body, query_param, random_hex, require_owner_id,
-    sha256_hex, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    is_strict_int, now_millis, parse_json_body, parse_query_pairs, query_param, random_hex,
+    require_owner_id, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -48,7 +61,53 @@ use std::path::{Component, Path, PathBuf};
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
+const REPORT_LINK_NAMESPACE: &str = "project.coordinator.report_links.v1";
+const PROGRESS_HEAD_NAMESPACE: &str = "project.coordinator.progress.v1";
+const PROGRESS_HISTORY_NAMESPACE: &str = "project.coordinator.progress.history.v1";
+const RESPONSIBILITIES_NAMESPACE: &str = "project.responsibilities.v1";
+const SHARED_FILES_NAMESPACE: &str = "project.shared-files.v1";
 const REPORT_TRANSLATED_TITLE_MAX: usize = 120;
+const PROVISION_SETTING: &str = "_coordinatorProvision";
+const PROJECT_ROUTER_TITLE: &str = "Project coordinator";
+
+const BROWSE_PATH_MAX_CHARS: usize = 4096;
+const PROJECT_BROWSE_MAX_ENTRIES: usize = 1024;
+const PROJECT_BROWSE_MAX_DIRS: usize = 512;
+const PROJECT_BROWSE_RESPONSE_BYTES: usize = 96 * 1024;
+const PROGRESS_HISTORY_GROUPS: [&str; 5] = [
+    "in_progress",
+    "pending",
+    "dropped",
+    "completed",
+    "cancelled",
+];
+const PROGRESS_HISTORY_PAGE_SIZE: usize = 64;
+const COORD_CONVS_PAGE_SIZE: i64 = 64;
+const REPORT_KINDS: [&str; 4] = ["progress", "decision", "blocked", "delivery"];
+
+const FORBIDDEN_CREATE_ROOTS: [&str; 18] = [
+    "/",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/boot",
+    "/sys",
+    "/proc",
+    "/dev",
+    "/var",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/root",
+    "C:\\",
+    "C:\\Windows",
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
+];
+const FORBIDDEN_DESCENDANT_ROOTS: [&str; 11] = [
+    "/etc", "/usr", "/bin", "/sbin", "/boot", "/sys", "/proc", "/dev", "/lib", "/lib32", "/lib64",
+];
 
 const PROJECT_MESSAGES_NAMESPACE: &str = "project.conversation_messages.v1";
 const PROJECT_MESSAGES_PER_SEGMENT: usize = 128;
@@ -88,6 +147,8 @@ enum ProjectsRoute {
     Recent,
     RecentRelink,
     GitRootHint,
+    Browse,
+    Mkdir,
     Board,
     Feed,
     Charter,
@@ -102,10 +163,22 @@ enum ProjectsRoute {
     BrainCheckersRegister,
     Coordination,
     CoordinationBind,
+    CoordinationCreate,
+    CoordinationConversations,
     CoordinationReports,
     CoordinationReportsRead,
+    CoordinationReportLinks,
     CoordinationMessages,
     CoordinationBudget,
+    CoordinationProgress,
+    CoordinationProgressHistory,
+    CoordinationDeliverables,
+    CoordinationAssignments,
+    CoordinationScopeChanges,
+    CoordinationResponsibilities,
+    CoordinationResponsibilitiesRead,
+    CoordinationSharedFiles,
+    CoordinationBatches,
 }
 
 fn match_route(path: &str) -> Option<ProjectsRoute> {
@@ -113,6 +186,8 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         "/api/v4/project/recent" => Some(ProjectsRoute::Recent),
         "/api/v4/project/recent/relink" => Some(ProjectsRoute::RecentRelink),
         "/api/v4/project/git-root-hint" => Some(ProjectsRoute::GitRootHint),
+        "/api/v4/project/browse" => Some(ProjectsRoute::Browse),
+        "/api/v4/project/mkdir" => Some(ProjectsRoute::Mkdir),
         "/api/v4/project/board" => Some(ProjectsRoute::Board),
         "/api/v4/project/feed" => Some(ProjectsRoute::Feed),
         "/api/v4/project/charter" => Some(ProjectsRoute::Charter),
@@ -127,10 +202,34 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         "/api/v4/project/brain/checkers/register" => Some(ProjectsRoute::BrainCheckersRegister),
         "/api/v4/project/coordination" => Some(ProjectsRoute::Coordination),
         "/api/v4/project/coordination/bind" => Some(ProjectsRoute::CoordinationBind),
+        "/api/v4/project/coordination/create" => Some(ProjectsRoute::CoordinationCreate),
+        "/api/v4/project/coordination/conversations" => {
+            Some(ProjectsRoute::CoordinationConversations)
+        }
         "/api/v4/project/coordination/reports" => Some(ProjectsRoute::CoordinationReports),
         "/api/v4/project/coordination/reports/read" => Some(ProjectsRoute::CoordinationReportsRead),
+        "/api/v4/project/coordination/report-links" => Some(ProjectsRoute::CoordinationReportLinks),
         "/api/v4/project/coordination/messages" => Some(ProjectsRoute::CoordinationMessages),
         "/api/v4/project/coordination/budget" => Some(ProjectsRoute::CoordinationBudget),
+        "/api/v4/project/coordination/progress" => Some(ProjectsRoute::CoordinationProgress),
+        "/api/v4/project/coordination/progress/history" => {
+            Some(ProjectsRoute::CoordinationProgressHistory)
+        }
+        "/api/v4/project/coordination/deliverables" => {
+            Some(ProjectsRoute::CoordinationDeliverables)
+        }
+        "/api/v4/project/coordination/assignments" => Some(ProjectsRoute::CoordinationAssignments),
+        "/api/v4/project/coordination/scope-changes" => {
+            Some(ProjectsRoute::CoordinationScopeChanges)
+        }
+        "/api/v4/project/coordination/responsibilities" => {
+            Some(ProjectsRoute::CoordinationResponsibilities)
+        }
+        "/api/v4/project/coordination/responsibilities/read" => {
+            Some(ProjectsRoute::CoordinationResponsibilitiesRead)
+        }
+        "/api/v4/project/coordination/shared-files" => Some(ProjectsRoute::CoordinationSharedFiles),
+        "/api/v4/project/coordination/batches" => Some(ProjectsRoute::CoordinationBatches),
         _ => None,
     }
 }
@@ -143,13 +242,17 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 &Method::POST,
                 "/api/v4/project/recent/relink"
                     | "/api/v4/project/git-root-hint"
+                    | "/api/v4/project/browse"
+                    | "/api/v4/project/mkdir"
                     | "/api/v4/project/charter/decision/promote"
                     | "/api/v4/project/brain/watch/add"
                     | "/api/v4/project/brain/watch/update"
                     | "/api/v4/project/brain/watch/delete"
                     | "/api/v4/project/brain/checkers/register"
                     | "/api/v4/project/coordination/bind"
-                    | "/api/v4/project/coordination/reports/read",
+                    | "/api/v4/project/coordination/create"
+                    | "/api/v4/project/coordination/reports/read"
+                    | "/api/v4/project/coordination/report-links",
             )
     )
 }
@@ -181,6 +284,12 @@ pub(crate) async fn handle(
         ),
         (&Method::POST, ProjectsRoute::GitRootHint) => {
             Some(handle_git_root_hint(method, path, headers, body, principal, request_id).await)
+        }
+        (&Method::POST, ProjectsRoute::Browse) => {
+            Some(handle_browse(method, path, headers, body, principal, request_id).await)
+        }
+        (&Method::POST, ProjectsRoute::Mkdir) => {
+            Some(handle_mkdir(method, path, headers, body, principal, request_id).await)
         }
         (&Method::GET | &Method::HEAD, ProjectsRoute::Board) => Some(
             handle_brain_board(routes, method, path, query, headers, principal, request_id).await,
@@ -231,6 +340,16 @@ pub(crate) async fn handle(
             handle_coordination_bind(routes, method, path, headers, body, principal, request_id)
                 .await,
         ),
+        (&Method::POST, ProjectsRoute::CoordinationCreate) => Some(
+            handle_coordination_create(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationConversations) => {
+            handle_coordination_conversations(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
         (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationReports) => Some(
             handle_coordination_reports(
                 routes, method, path, query, headers, principal, request_id,
@@ -239,6 +358,12 @@ pub(crate) async fn handle(
         ),
         (&Method::POST, ProjectsRoute::CoordinationReportsRead) => Some(
             handle_coordination_reports_read(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::POST, ProjectsRoute::CoordinationReportLinks) => Some(
+            handle_coordination_report_links(
                 routes, method, path, headers, body, principal, request_id,
             )
             .await,
@@ -253,6 +378,58 @@ pub(crate) async fn handle(
             handle_coordination_budget(routes, method, path, query, headers, principal, request_id)
                 .await,
         ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationProgress) => {
+            handle_coordination_progress(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationProgressHistory) => {
+            handle_coordination_progress_history(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationDeliverables) => {
+            handle_coordination_deliverables(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationAssignments) => {
+            handle_coordination_assignments(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationScopeChanges) => {
+            handle_coordination_scope_changes(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationResponsibilities) => Some(
+            handle_coordination_responsibilities(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationResponsibilitiesRead) => Some(
+            handle_coordination_responsibilities_read(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSharedFiles) => {
+            handle_coordination_shared_files(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await
+        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationBatches) => {
+            handle_coordination_batches(routes, method, path, query, headers, principal, request_id)
+                .await
+        }
         _ => None,
     }
 }
@@ -3261,5 +3438,2453 @@ async fn handle_coordination_bind(
     match read_coordination_binding(routes, owner, &project_path).await {
         Ok(binding) => v4_json_response(method, StatusCode::OK, &binding.to_json(), request_id),
         Err(err) => project_error_response(method, path, request_id, err),
+    }
+}
+
+// ── Wave 5 Project Browse, Mkdir & Coordination Surface ──────────────
+
+fn require_scope_owner(
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    scope: &str,
+    request_id: &str,
+) -> Result<i64, Box<Response<BoxBody>>> {
+    let Some(ctx) = principal else {
+        return Err(Box::new(v4_unauthorized(method, path, request_id)));
+    };
+    let Some(owner) = require_owner_id(Some(ctx)) else {
+        return Err(Box::new(v4_unauthorized(method, path, request_id)));
+    };
+    if !ctx.has_scope(scope) {
+        return Err(Box::new(v4_forbidden(
+            method,
+            &format!("Missing required scope: {scope}"),
+            path,
+            request_id,
+        )));
+    }
+    Ok(owner)
+}
+
+fn abs_lexical_path(raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    let candidate = PathBuf::from(expanded);
+    let base = if candidate.is_absolute() {
+        candidate
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(candidate)
+    };
+    let mut out = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+fn is_forbidden_create_path(abs_path: &str) -> bool {
+    if abs_path.is_empty() {
+        return true;
+    }
+    let norm = abs_lexical_path(abs_path);
+    let p = norm.to_string_lossy();
+    let p_cmp = if p.len() > 1 && !(p.len() == 3 && p.as_bytes()[1] == b':') {
+        p.trim_end_matches('/')
+    } else {
+        p.as_ref()
+    };
+    for forb in FORBIDDEN_CREATE_ROOTS {
+        let forb_cmp = if forb.len() > 1 && !(forb.len() == 3 && forb.as_bytes()[1] == b':') {
+            forb.trim_end_matches('/')
+        } else {
+            forb
+        };
+        if p_cmp == forb_cmp {
+            return true;
+        }
+        if FORBIDDEN_DESCENDANT_ROOTS.contains(&forb) {
+            let prefix = format!("{forb}/");
+            if p_cmp.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && home != "~" {
+            let home_cmp = home.trim_end_matches('/');
+            let home_cmp = if home_cmp.is_empty() { "/" } else { home_cmp };
+            if p_cmp == home_cmp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ── Wave 5.1: POST /api/v4/project/browse ────────────────────────────
+
+async fn handle_browse(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, true, false, Some(&["path", "showHidden"])) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let req_path: Option<String> = match parsed.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.chars().count() > BROWSE_PATH_MAX_CHARS || s.contains('\0') {
+                return v4_bad_request(
+                    method,
+                    "path exceeds the project browse limit",
+                    path,
+                    request_id,
+                );
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => return v4_bad_request(method, "path must be a string", path, request_id),
+    };
+    let show_hidden = match parsed.get("showHidden") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return v4_bad_request(method, "showHidden must be a boolean", path, request_id),
+    };
+
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let raw_target = match req_path.as_deref() {
+            None | Some("~") => std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()),
+            Some(s) => s.to_owned(),
+        };
+        let abs_path_buf = abs_lexical_path(&raw_target);
+        let abs_path = abs_path_buf.to_string_lossy().into_owned();
+        if !abs_path_buf.is_dir() {
+            return Err(format!("Not a directory: {abs_path}"));
+        }
+        let parent_str = abs_path_buf
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| abs_path.clone());
+        let parent_val = if parent_str != abs_path {
+            Value::String(parent_str)
+        } else {
+            Value::Null
+        };
+
+        let entries = std::fs::read_dir(&abs_path_buf)
+            .map_err(|_| format!("Unable to browse: {abs_path}"))?;
+        let mut dirs: Vec<(String, Map<String, Value>)> = Vec::new();
+        let mut files_count: usize = 0;
+        let mut truncated = false;
+        let mut scanned_entries: usize = 0;
+        let mut response_bytes = abs_path.len() + 256;
+
+        for entry_res in entries {
+            if scanned_entries >= PROJECT_BROWSE_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            scanned_entries += 1;
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if !show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                if dirs.len() >= PROJECT_BROWSE_MAX_DIRS {
+                    truncated = true;
+                    break;
+                }
+                let entry_path = entry.path().to_string_lossy().into_owned();
+                let entry_bytes = name.len() + entry_path.len() + 128;
+                if response_bytes + entry_bytes > PROJECT_BROWSE_RESPONSE_BYTES {
+                    truncated = true;
+                    break;
+                }
+                let mut item = Map::new();
+                let hidden = name.starts_with('.');
+                let sort_key = name.to_lowercase();
+                item.insert("name".to_owned(), Value::String(name));
+                item.insert("path".to_owned(), Value::String(entry_path));
+                item.insert("itemCount".to_owned(), Value::from(0));
+                item.insert("hasCode".to_owned(), Value::Bool(false));
+                item.insert("hidden".to_owned(), Value::Bool(hidden));
+                item.insert("detailsDeferred".to_owned(), Value::Bool(true));
+                dirs.push((sort_key, item));
+                response_bytes += entry_bytes;
+            } else if ft.is_file() {
+                files_count += 1;
+            }
+        }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let dirs_val: Vec<Value> = dirs.into_iter().map(|(_, m)| Value::Object(m)).collect();
+        Ok(json!({
+            "path": abs_path,
+            "parent": parent_val,
+            "dirs": dirs_val,
+            "filesCount": files_count,
+            "showHidden": show_hidden,
+            "truncated": truncated,
+            "scannedEntries": scanned_entries,
+            "countsExact": !truncated,
+        }))
+    })
+    .await
+    .unwrap_or_else(|_| Err("Unable to browse directory".to_owned()));
+
+    match result {
+        Ok(val) => v4_json_response(method, StatusCode::OK, &val, request_id),
+        Err(msg) => v4_bad_request(method, &msg, path, request_id),
+    }
+}
+
+// ── Wave 5.2: POST /api/v4/project/mkdir ─────────────────────────────
+
+async fn handle_mkdir(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["name", "parent"])) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let parent = parsed
+        .get("parent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let name = parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if parent.is_empty() {
+        return v4_bad_request(method, "parent is required", path, request_id);
+    }
+    if name.is_empty() {
+        return v4_bad_request(method, "name is required", path, request_id);
+    }
+
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let abs_parent_buf = abs_lexical_path(&parent);
+        let abs_parent = abs_parent_buf.to_string_lossy().into_owned();
+        if !abs_parent_buf.is_dir() {
+            return Err(format!("Not a directory: {abs_parent}"));
+        }
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err("Invalid folder name — use a single name without slashes".to_owned());
+        }
+        let abs_path_buf = abs_parent_buf.join(&name);
+        if abs_path_buf.parent() != Some(abs_parent_buf.as_path()) {
+            return Err("Invalid folder name".to_owned());
+        }
+        let abs_path = abs_path_buf.to_string_lossy().into_owned();
+        if is_forbidden_create_path(&abs_path) {
+            return Err(format!(
+                "Refusing to create a folder at a system path: {abs_path}"
+            ));
+        }
+        if abs_path_buf.exists() || std::fs::symlink_metadata(&abs_path_buf).is_ok() {
+            return Err(format!("Already exists: {name}"));
+        }
+        match std::fs::create_dir(&abs_path_buf) {
+            Ok(()) => Ok(json!({
+                "path": abs_path,
+                "name": name,
+                "parent": abs_parent,
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(format!("Permission denied: {abs_parent}"))
+            }
+            Err(err) => Err(format!("Cannot create folder: {err}")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("Cannot create folder".to_owned()));
+
+    match result {
+        Ok(val) => v4_json_response(method, StatusCode::OK, &val, request_id),
+        Err(msg) => v4_bad_request(method, &msg, path, request_id),
+    }
+}
+
+// ── Wave 5.3: POST /api/v4/project/coordination/create ───────────────
+
+async fn handle_coordination_create(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["expectedRevision", "folderId", "path"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw_path.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+    let folder_id = parsed
+        .get("folderId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    // Verify folder ownership and project membership via `data/config/folders.json`.
+    let Ok(folders_list) = crate::routes::folders::list_owned_folders(routes, owner).await else {
+        return v4_internal_error(method, "Internal server error", path, request_id);
+    };
+    let folder = folders_list.into_iter().find(|row| {
+        row.get("id").and_then(Value::as_str) == Some(folder_id.as_str()) && !folder_id.is_empty()
+    });
+    let Some(folder_obj) = folder.as_ref().and_then(Value::as_object) else {
+        return v4_forbidden(method, "forbidden", path, request_id);
+    };
+    let mut folder_paths: Vec<String> = folder_obj
+        .get("projectPaths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(normalize_project_path)
+                .collect()
+        })
+        .unwrap_or_default();
+    if folder_paths.is_empty() {
+        let single = folder_obj
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        folder_paths.push(normalize_project_path(single));
+    }
+    let norm_path = normalize_project_path(raw_path);
+    if !folder_paths.iter().any(|p| p == &norm_path) {
+        return v4_bad_request(
+            method,
+            "Project does not belong to the selected folder",
+            path,
+            request_id,
+        );
+    }
+
+    let cmd_id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if cmd_id.is_empty() || cmd_id.chars().count() > 256 {
+        return v4_bad_request(method, "Idempotency-Key is required", path, request_id);
+    }
+
+    let (project_path, key) = match coordination_identity(owner, &norm_path) {
+        Ok(pair) => pair,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    let current = match read_coordination_binding(routes, owner, &project_path).await {
+        Ok(b) => b,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+
+    if current.availability != "available" {
+        // Mirror `_ensure_project_router` -> `bindings.provision(..., command_id='route-to-project')`.
+        let identity =
+            &sha256_hex(format!("{key}\0{}\0route-to-project", current.revision).as_bytes())[..32];
+        let conv_id = format!("coordinator-{identity}");
+        let mut get_p = Map::new();
+        get_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+        get_p.insert("user_id".to_owned(), Value::from(owner));
+        get_p.insert("include_messages".to_owned(), Value::Bool(false));
+        let mut existing = match routes.query("conversation.get", get_p.clone()).await {
+            Ok(v) => v,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if existing.is_null() {
+            let mut create_p = Map::new();
+            create_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+            create_p.insert("user_id".to_owned(), Value::from(owner));
+            create_p.insert(
+                "title".to_owned(),
+                Value::String(PROJECT_ROUTER_TITLE.to_owned()),
+            );
+            create_p.insert(
+                "settings".to_owned(),
+                json!({
+                    "folderId": folder_id,
+                    "projectPath": project_path,
+                    PROVISION_SETTING: identity,
+                }),
+            );
+            if let Err(err) = routes
+                .command(
+                    "conversation.create",
+                    create_p,
+                    Some(format!("coordinator-provision:{identity}")),
+                )
+                .await
+            {
+                return v4_storage_problem(method, &err, path, request_id, false);
+            }
+            existing = match routes.query("conversation.get", get_p).await {
+                Ok(v) => v,
+                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+            };
+        }
+        let actual_settings = existing
+            .get("settings")
+            .and_then(Value::as_object)
+            .or_else(|| {
+                existing
+                    .get("metadata")
+                    .and_then(|m| m.get("settings"))
+                    .and_then(Value::as_object)
+            });
+        let marker_ok = actual_settings.is_some_and(|s| {
+            s.get("projectPath").and_then(Value::as_str) == Some(project_path.as_str())
+                && s.get(PROVISION_SETTING).and_then(Value::as_str) == Some(identity)
+        });
+        if !marker_ok {
+            return v4_conflict(
+                method,
+                "Coordinator provision identity is not ours",
+                path,
+                request_id,
+            );
+        }
+        let receipt_key = sha256_hex(format!("{key}\0provision:{identity}").as_bytes());
+        let mut put_p = Map::new();
+        put_p.insert(
+            "namespace".to_owned(),
+            Value::String(COORDINATION_NAMESPACE.to_owned()),
+        );
+        put_p.insert("key".to_owned(), Value::String(key));
+        put_p.insert(
+            "value".to_owned(),
+            json!({
+                "user_id": owner,
+                "projectPath": project_path,
+                "conversationId": conv_id,
+            }),
+        );
+        put_p.insert("expected_version".to_owned(), Value::from(current.revision));
+        if let Err(err) = routes
+            .command(
+                "record.put",
+                put_p,
+                Some(format!("project-coordination:{receipt_key}")),
+            )
+            .await
+        {
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+        return match read_coordination_binding(routes, owner, &project_path).await {
+            Ok(binding) => v4_json_response(method, StatusCode::OK, &binding.to_json(), request_id),
+            Err(err) => project_error_response(method, path, request_id, err),
+        };
+    }
+
+    // Available Router already exists: replace only at exact current `expectedRevision`.
+    let Some(expected_rev) = parsed
+        .get("expectedRevision")
+        .and_then(is_strict_int)
+        .filter(|&v| v >= 0)
+    else {
+        return v4_bad_request(
+            method,
+            "expectedRevision must be a non-negative integer",
+            path,
+            request_id,
+        );
+    };
+    if folder_id.is_empty() || folder_id.chars().count() > 256 || folder_id != folder_id.trim() {
+        return v4_bad_request(method, "Invalid folderId", path, request_id);
+    }
+    if expected_rev < current.revision {
+        return v4_json_response(method, StatusCode::OK, &current.to_json(), request_id);
+    }
+    if expected_rev != current.revision {
+        return v4_conflict(
+            method,
+            "Project coordinator binding changed",
+            path,
+            request_id,
+        );
+    }
+    let identity = random_hex(16).unwrap_or_else(|_| format!("{:032x}", now_millis()));
+    let conv_id = format!("coordinator-{identity}");
+    let mut check_p = Map::new();
+    check_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    check_p.insert("user_id".to_owned(), Value::from(owner));
+    check_p.insert("include_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", check_p).await {
+        Ok(Value::Null) => {}
+        Ok(_) => {
+            return v4_conflict(
+                method,
+                "Coordinator creation identity already exists",
+                path,
+                request_id,
+            );
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    }
+    let now = now_millis();
+    let mut create_p = Map::new();
+    create_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    create_p.insert("user_id".to_owned(), Value::from(owner));
+    create_p.insert(
+        "title".to_owned(),
+        Value::String(PROJECT_ROUTER_TITLE.to_owned()),
+    );
+    create_p.insert("created_at".to_owned(), Value::from(now));
+    create_p.insert("updated_at".to_owned(), Value::from(now));
+    create_p.insert(
+        "settings".to_owned(),
+        json!({"projectPath": project_path, "folderId": folder_id}),
+    );
+    if let Err(err) = routes
+        .command(
+            "conversation.create",
+            create_p,
+            Some(format!("coordinator-create:{identity}")),
+        )
+        .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    let receipt_key = sha256_hex(format!("{key}\0create:{identity}").as_bytes());
+    let mut put_p = Map::new();
+    put_p.insert(
+        "namespace".to_owned(),
+        Value::String(COORDINATION_NAMESPACE.to_owned()),
+    );
+    put_p.insert("key".to_owned(), Value::String(key));
+    put_p.insert(
+        "value".to_owned(),
+        json!({
+            "user_id": owner,
+            "projectPath": project_path,
+            "conversationId": conv_id,
+        }),
+    );
+    put_p.insert("expected_version".to_owned(), Value::from(expected_rev));
+    if let Err(err) = routes
+        .command(
+            "record.put",
+            put_p,
+            Some(format!("project-coordination:{receipt_key}")),
+        )
+        .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    match read_coordination_binding(routes, owner, &project_path).await {
+        Ok(binding) => v4_json_response(method, StatusCode::OK, &binding.to_json(), request_id),
+        Err(err) => project_error_response(method, path, request_id, err),
+    }
+}
+
+// ── Base64url + Python JSON Digest Helpers for Wave 5 Coordination ───
+
+fn b64url_encode_no_pad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn b64url_decode_no_pad(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if bits > 0 && (buf & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn write_py_json_val(val: &Value, compact: bool, ensure_ascii: bool, out: &mut String) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if ensure_ascii {
+                out.push_str(&python_ascii_json_string(s));
+            } else {
+                out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
+            }
+        }
+        Value::Array(items) => {
+            out.push('[');
+            let sep = if compact { "," } else { ", " };
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(sep);
+                }
+                write_py_json_val(item, compact, ensure_ascii, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let sep = if compact { "," } else { ", " };
+            let kv_sep = if compact { ":" } else { ": " };
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(sep);
+                }
+                write_py_json_val(&Value::String(k.clone()), compact, ensure_ascii, out);
+                out.push_str(kv_sep);
+                write_py_json_val(v, compact, ensure_ascii, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn py_json_dumps_str(val: &Value, compact: bool, ensure_ascii: bool) -> String {
+    let mut out = String::new();
+    write_py_json_val(val, compact, ensure_ascii, &mut out);
+    out
+}
+
+fn py_val_truthy(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn collapse_ws(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn progress_head_key(owner: i64, project: &str) -> String {
+    let raw = py_json_dumps_str(&Value::String(project.to_owned()), false, false);
+    format!("{owner}:{}", sha256_hex(raw.as_bytes()))
+}
+
+fn task_history_digest_parts(parts: &[Value]) -> String {
+    let raw = py_json_dumps_str(&Value::Array(parts.to_vec()), false, false);
+    sha256_hex(raw.as_bytes())
+}
+
+fn task_history_scope_prefix(owner: i64, project: &str, coord_id: &str, rev: i64) -> String {
+    let d = task_history_digest_parts(&[
+        Value::String(project.to_owned()),
+        Value::String(coord_id.to_owned()),
+        Value::from(rev),
+    ]);
+    format!("{owner}:{d}:")
+}
+
+fn report_links_prefix(owner: i64, project: &str, coord_id: &str) -> String {
+    let d = task_history_digest_parts(&[
+        Value::String(project.to_owned()),
+        Value::String(coord_id.to_owned()),
+    ]);
+    format!("{owner}:{d}:")
+}
+
+fn history_page_fingerprint(group: Option<&str>, needle: &str) -> String {
+    task_history_digest_parts(&[
+        Value::String("history-page".to_owned()),
+        Value::String(group.unwrap_or("").to_owned()),
+        Value::String(needle.to_owned()),
+    ])[..16]
+        .to_owned()
+}
+
+fn is_lower_hex_exact(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// ── Wave 5.4: GET/HEAD /api/v4/project/coordination/conversations ────
+
+fn project_conv_scope_key(owner: i64, project: &str) -> String {
+    let raw = py_json_dumps_str(&json!([owner, project]), true, true);
+    sha256_hex(raw.as_bytes())
+}
+
+fn project_conv_encode_cursor(scope: &str, updated_at: i64, id: &str) -> String {
+    let raw = py_json_dumps_str(&json!([scope, 1, updated_at, id]), true, true);
+    b64url_encode_no_pad(raw.as_bytes())
+}
+
+fn project_conv_decode_cursor(
+    cursor: Option<&str>,
+    scope: &str,
+) -> Result<(Option<i64>, String), String> {
+    let Some(c) = cursor.filter(|s| !s.is_empty()) else {
+        return Ok((None, String::new()));
+    };
+    if c.chars().count() > 1024 {
+        return Err("Invalid project conversation cursor".to_owned());
+    }
+    let raw =
+        b64url_decode_no_pad(c).ok_or_else(|| "Invalid project conversation cursor".to_owned())?;
+    let val: Value = serde_json::from_slice(&raw)
+        .map_err(|_| "Invalid project conversation cursor".to_owned())?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Invalid project conversation cursor".to_owned())?;
+    if arr.len() != 4 || arr[0].as_str() != Some(scope) || is_strict_int(&arr[1]) != Some(1) {
+        return Err("Invalid project conversation cursor".to_owned());
+    }
+    let Some(ts) = is_strict_int(&arr[2]).filter(|&n| n >= 0) else {
+        return Err("Invalid project conversation cursor".to_owned());
+    };
+    let Some(id) = arr[3].as_str().filter(|s| {
+        let n = s.chars().count();
+        (1..=256).contains(&n)
+    }) else {
+        return Err("Invalid project conversation cursor".to_owned());
+    };
+    Ok((Some(ts), id.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_conversations(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = match require_path_arg(method, path, query, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(*resp),
+    };
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "A project path is required",
+            path,
+            request_id,
+        ));
+    }
+    let cursor = query_param(query, "cursor");
+    let scope = project_conv_scope_key(owner, &project);
+    let (timestamp, identity) = match project_conv_decode_cursor(cursor.as_deref(), &scope) {
+        Ok(pair) => pair,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+
+    let mut list_p = Map::new();
+    list_p.insert("user_id".to_owned(), Value::from(owner));
+    list_p.insert("catalog_page".to_owned(), Value::Bool(true));
+    list_p.insert("include_messages".to_owned(), Value::Bool(false));
+    list_p.insert(
+        "order_by".to_owned(),
+        Value::String("updated_at_desc".to_owned()),
+    );
+    list_p.insert("limit".to_owned(), Value::from(COORD_CONVS_PAGE_SIZE));
+    list_p.insert("before_id".to_owned(), Value::String(identity.clone()));
+    if let Some(ts) = timestamp {
+        list_p.insert("before_updated_at".to_owned(), Value::from(ts));
+    }
+    list_p.insert(
+        "settings_keys".to_owned(),
+        json!([
+            "projectPath",
+            "_coordinatorSource",
+            "archived",
+            "readOnly",
+            "folderId"
+        ]),
+    );
+
+    let page_raw = match routes.query("conversation.list", list_p).await {
+        Ok(v) => v,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let page_obj = page_raw.as_object()?;
+    let items = page_obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_more = page_obj
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Fetch live busy conversation IDs from worker_job.active.list.
+    let mut busy_ids: HashSet<String> = HashSet::new();
+    let mut wq = Map::new();
+    wq.insert("user_id".to_owned(), Value::from(owner));
+    wq.insert("task_kinds".to_owned(), json!(["conversation-attempt"]));
+    if let Ok(Value::Array(jobs)) = routes.query("worker_job.active.list", wq).await {
+        for job in jobs {
+            if let Some(cid) = job
+                .get("conversation_id")
+                .or_else(|| job.get("conversationId"))
+                .and_then(Value::as_str)
+            {
+                busy_ids.insert(cid.to_owned());
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    for row in &items {
+        let settings = row.get("settings").and_then(Value::as_object);
+        let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
+        let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
+        let row_proj = settings
+            .and_then(|s| s.get("projectPath"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if archived || read_only || normalize_project_path(row_proj) != project {
+            continue;
+        }
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let source = settings
+            .and_then(|s| s.get("_coordinatorSource"))
+            .filter(|v| py_val_truthy(Some(v)))?;
+        let coord_id = source
+            .as_str()
+            .filter(|s| {
+                let n = s.chars().count();
+                n > 0 && n <= 256
+            })
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null);
+        let folder_id = settings
+            .and_then(|s| s.get("folderId"))
+            .and_then(Value::as_str)
+            .filter(|s| {
+                let n = s.chars().count();
+                n > 0 && n <= 512
+            })
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null);
+        let title_raw = row
+            .get("title")
+            .filter(|v| py_val_truthy(Some(v)))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        let title: String = title_raw.chars().take(200).collect();
+        let turn_count = row
+            .get("msg_count")
+            .and_then(is_strict_int)
+            .unwrap_or(0)
+            .max(0);
+        let created_at = row
+            .get("created_at")
+            .and_then(is_strict_int)
+            .unwrap_or(0)
+            .max(0);
+        let updated_at = row
+            .get("updated_at")
+            .and_then(is_strict_int)
+            .unwrap_or(0)
+            .max(0);
+        let mut entry = Map::new();
+        entry.insert("conversationId".to_owned(), Value::String(id.to_owned()));
+        entry.insert("title".to_owned(), Value::String(title));
+        entry.insert("turnCount".to_owned(), Value::from(turn_count));
+        entry.insert("createdAt".to_owned(), Value::from(created_at));
+        entry.insert("updatedAt".to_owned(), Value::from(updated_at));
+        entry.insert("coordinatorId".to_owned(), coord_id);
+        entry.insert("folderId".to_owned(), folder_id);
+        if busy_ids.contains(id) {
+            entry.insert("busy".to_owned(), Value::Bool(true));
+        }
+        rows.push(Value::Object(entry));
+    }
+
+    let next_cursor = if has_more {
+        let last = items.last()?;
+        let last_ts = last.get("updated_at").and_then(is_strict_int)?;
+        let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(prev_ts) = timestamp {
+            if (last_ts, last_id) >= (prev_ts, identity.as_str()) {
+                return None;
+            }
+        }
+        Value::String(project_conv_encode_cursor(&scope, last_ts, last_id))
+    } else {
+        Value::Null
+    };
+    let coverage = if next_cursor.is_null() {
+        "complete"
+    } else {
+        "page"
+    };
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "conversations": rows,
+            "nextCursor": next_cursor,
+            "coverage": coverage,
+        }),
+        request_id,
+    ))
+}
+
+// ── Shared Progress Head & Committed Task History Helpers ────────────
+
+struct ProgressCurrentState {
+    binding: CoordinationBinding,
+    head: Option<Map<String, Value>>,
+}
+
+async fn read_progress_current(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<ProgressCurrentState, ProjectRouteError> {
+    let binding = read_coordination_binding(routes, owner, project).await?;
+    if binding.availability != "available" || binding.conversation_id.is_empty() {
+        return Ok(ProgressCurrentState {
+            binding,
+            head: None,
+        });
+    }
+    let key = progress_head_key(owner, project);
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(PROGRESS_HEAD_NAMESPACE.to_owned()),
+    );
+    gp.insert("key".to_owned(), Value::String(key));
+    let raw = routes.query("record.get", gp).await?;
+    let head = raw
+        .as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_object)
+        .filter(|val| {
+            val.get("scope")
+                .and_then(Value::as_object)
+                .is_some_and(|s| {
+                    s.get("owner").and_then(is_strict_int) == Some(owner)
+                        && s.get("projectPath").and_then(Value::as_str) == Some(project)
+                        && s.get("coordinatorId").and_then(Value::as_str)
+                            == Some(binding.conversation_id.as_str())
+                        && s.get("bindingRevision").and_then(is_strict_int)
+                            == Some(binding.revision)
+                })
+        })
+        .cloned();
+    Ok(ProgressCurrentState { binding, head })
+}
+
+fn task_history_is_indexed(row: Option<&Value>, committed: &Value) -> bool {
+    let Some(row) = row.filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let row_rev = row.get("changedRevision").and_then(is_strict_int);
+    let com_rev = committed.get("changedRevision").and_then(is_strict_int);
+    if row_rev != com_rev {
+        return row_rev > com_rev;
+    }
+    let strip = |v: &Value| {
+        let mut m = v.as_object().cloned().unwrap_or_default();
+        m.remove("translation");
+        m
+    };
+    strip(row) == strip(committed)
+}
+
+fn build_task_history_entry(
+    record: &Value,
+    board: Option<&Value>,
+    task: Option<&Value>,
+    now_ms: i64,
+) -> Value {
+    let mut entry = Map::new();
+    for name in [
+        "key",
+        "title",
+        "formerTitles",
+        "status",
+        "progress",
+        "reason",
+        "blocker",
+        "due",
+        "dueAt",
+        "firstSeenAt",
+        "lastSeenAt",
+        "changedAt",
+        "departedAt",
+        "completedAt",
+        "lastAssignmentId",
+    ] {
+        if let Some(val) = record.get(name) {
+            entry.insert(name.to_owned(), val.clone());
+        }
+    }
+    if let Some(t) = task {
+        let updated_at = board
+            .and_then(|b| b.get("updatedAt"))
+            .and_then(is_strict_int)
+            .unwrap_or(0);
+        if let Some(title) = t.get("title") {
+            entry.insert("title".to_owned(), title.clone());
+        }
+        if let Some(status) = t.get("status") {
+            entry.insert("status".to_owned(), status.clone());
+        }
+        if let Some(progress) = t.get("progress") {
+            entry.insert("progress".to_owned(), progress.clone());
+        } else {
+            entry.remove("progress");
+        }
+        if let Some(reason) = t.get("reason") {
+            entry.insert("reason".to_owned(), reason.clone());
+        } else {
+            entry.remove("reason");
+        }
+        if let Some(blocker) = t.get("blocker") {
+            entry.insert("blocker".to_owned(), blocker.clone());
+        } else {
+            entry.remove("blocker");
+        }
+        if let Some(due) = t.get("due") {
+            entry.insert("due".to_owned(), due.clone());
+        } else {
+            entry.remove("due");
+            entry.remove("dueAt");
+        }
+        entry.remove("departedAt");
+        entry.insert("lastSeenAt".to_owned(), Value::from(updated_at));
+    } else if let Some(tr) = record.get("translation") {
+        entry.insert("translation".to_owned(), tr.clone());
+    }
+    entry.insert("onBoard".to_owned(), Value::Bool(task.is_some()));
+    let status = entry
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let dropped = task.is_none() && matches!(status.as_str(), "pending" | "in_progress");
+    entry.insert("dropped".to_owned(), Value::Bool(dropped));
+    if let Some(due_at) = entry.get("dueAt").and_then(is_strict_int) {
+        let outcome = if status == "cancelled" {
+            "withdrawn"
+        } else if status == "completed" {
+            let completed_at = entry
+                .get("completedAt")
+                .or_else(|| entry.get("changedAt"))
+                .and_then(is_strict_int)
+                .unwrap_or(0);
+            if completed_at <= due_at {
+                "met"
+            } else {
+                "missed"
+            }
+        } else if now_ms > due_at {
+            "missed"
+        } else {
+            "open"
+        };
+        entry.insert("dueOutcome".to_owned(), Value::String(outcome.to_owned()));
+    }
+    Value::Object(entry)
+}
+
+async fn load_committed_history_entries(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    conversation_filter: Option<&str>,
+) -> Result<Option<(CoordinationBinding, Option<Map<String, Value>>, Vec<Value>)>, ProjectRouteError>
+{
+    let state = read_progress_current(routes, owner, project).await?;
+    let Some(ref head) = state.head else {
+        return Ok(Some((state.binding, None, Vec::new())));
+    };
+    if let Some(cid) = conversation_filter {
+        if state.binding.conversation_id != cid {
+            return Ok(Some((state.binding, None, Vec::new())));
+        }
+    }
+    let Some(board) = head.get("board") else {
+        return Ok(Some((state.binding, state.head, Vec::new())));
+    };
+    let Some(task_keys) = head.get("taskKeys").and_then(Value::as_array) else {
+        // Legacy head without taskKeys: fall through to Python's SequenceMatcher/transcript fallback.
+        return Ok(None);
+    };
+    // If any board task has `due` without precomputed `dueAt` on record, fall through for ISO parser.
+    if board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|t| t.get("due").is_some()))
+    {
+        return Ok(None);
+    }
+
+    let prefix = task_history_scope_prefix(
+        owner,
+        project,
+        &state.binding.conversation_id,
+        state.binding.revision,
+    );
+    let mut shown: HashMap<String, Value> = HashMap::new();
+    let mut after = String::new();
+    loop {
+        let mut lp = Map::new();
+        lp.insert(
+            "namespace".to_owned(),
+            Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
+        );
+        lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        lp.insert("limit".to_owned(), Value::from(1000));
+        if !after.is_empty() {
+            lp.insert("after_key".to_owned(), Value::String(after.clone()));
+        }
+        let rows = routes.query("record.list", lp).await?;
+        let arr = rows.as_array().cloned().unwrap_or_default();
+        let count = arr.len();
+        for row in &arr {
+            let rkey = row.get("key").and_then(Value::as_str).unwrap_or("");
+            let Some(val) = row.get("value") else {
+                continue;
+            };
+            let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey).to_owned();
+            shown.insert(short_key, val.clone());
+        }
+        if count < 1000 {
+            break;
+        }
+        after = arr
+            .last()
+            .and_then(|r| r.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if after.is_empty() {
+            break;
+        }
+    }
+
+    let board_rev = board.get("revision").and_then(is_strict_int).unwrap_or(0);
+    shown.retain(|_, rec| {
+        rec.get("changedRevision")
+            .and_then(is_strict_int)
+            .unwrap_or(0)
+            <= board_rev
+    });
+    if let Some(deltas) = head.get("historyDelta").and_then(Value::as_array) {
+        for rec in deltas {
+            if let Some(k) = rec.get("key").and_then(Value::as_str) {
+                if !task_history_is_indexed(shown.get(k), rec) {
+                    shown.insert(k.to_owned(), rec.clone());
+                }
+            }
+        }
+    }
+    let board_tasks = board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut on_board: HashMap<String, Value> = HashMap::new();
+    for (kval, tval) in task_keys.iter().zip(board_tasks.iter()) {
+        if let Some(k) = kval.as_str() {
+            on_board.insert(k.to_owned(), tval.clone());
+        }
+    }
+    let now = now_millis();
+    let updated_at = board.get("updatedAt").and_then(is_strict_int).unwrap_or(0);
+    let mut entries: Vec<Value> = shown
+        .iter()
+        .map(|(k, rec)| build_task_history_entry(rec, Some(board), on_board.get(k), now))
+        .collect();
+    for (k, task) in &on_board {
+        if !shown.contains_key(k) {
+            let synth = json!({
+                "key": k,
+                "title": task.get("title").cloned().unwrap_or(Value::Null),
+                "status": task.get("status").cloned().unwrap_or(Value::Null),
+                "firstSeenAt": updated_at,
+                "lastSeenAt": updated_at,
+                "changedAt": updated_at,
+            });
+            entries.push(build_task_history_entry(
+                &synth,
+                Some(board),
+                Some(task),
+                now,
+            ));
+        }
+    }
+    Ok(Some((state.binding, state.head, entries)))
+}
+
+// ── Wave 5.5: GET/HEAD /api/v4/project/coordination/progress/history ─
+
+fn parse_history_cursor(
+    cursor: &str,
+    group: Option<&str>,
+    needle: &str,
+) -> Result<(i64, i64, String), String> {
+    let parts: Vec<&str> = cursor.split('.').collect();
+    if parts.len() != 4 {
+        return Err("cursor does not belong to this history query".to_owned());
+    }
+    if !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || parts[0].is_empty()
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+        || parts[1].is_empty()
+        || !is_lower_hex_exact(parts[2], 32)
+        || !is_lower_hex_exact(parts[3], 16)
+    {
+        return Err("cursor does not belong to this history query".to_owned());
+    }
+    if parts[3] != history_page_fingerprint(group, needle) {
+        return Err("cursor does not belong to this history query".to_owned());
+    }
+    let rank: i64 = parts[0]
+        .parse()
+        .map_err(|_| "cursor does not belong to this history query".to_owned())?;
+    let changed: i64 = parts[1]
+        .parse()
+        .map_err(|_| "cursor does not belong to this history query".to_owned())?;
+    Ok((rank, -changed, parts[2].to_owned()))
+}
+
+fn history_entry_group(entry: &Value) -> &str {
+    if entry.get("dropped") == Some(&Value::Bool(true)) {
+        "dropped"
+    } else {
+        entry.get("status").and_then(Value::as_str).unwrap_or("")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_progress_history(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = match require_path_arg(method, path, query, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(*resp),
+    };
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    let group_opt = query_param(query, "group").filter(|s| !s.is_empty());
+    if let Some(ref g) = group_opt {
+        if !PROGRESS_HISTORY_GROUPS.contains(&g.as_str()) {
+            return Some(v4_bad_request(
+                method,
+                &format!(
+                    "group must be one of {}",
+                    PROGRESS_HISTORY_GROUPS.join(", ")
+                ),
+                path,
+                request_id,
+            ));
+        }
+    }
+    let q_raw = query_param(query, "q").unwrap_or_default();
+    let needle = collapse_ws(&q_raw).to_lowercase();
+    let cursor_opt = query_param(query, "cursor").filter(|s| !s.is_empty());
+    let after = match cursor_opt.as_deref() {
+        None => None,
+        Some(c) => match parse_history_cursor(c, group_opt.as_deref(), &needle) {
+            Ok(key) => Some(key),
+            Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+        },
+    };
+
+    let loaded = match load_committed_history_entries(routes, owner, &project, None).await {
+        Ok(Some(tuple)) => tuple,
+        Ok(None) => return None,
+        Err(err) => return Some(project_error_response(method, path, request_id, err)),
+    };
+    let (binding, head_opt, entries) = loaded;
+    let translation = head_opt.as_ref().and_then(|h| h.get("translation"));
+
+    let mut shown_as: HashMap<String, String> = HashMap::new();
+    if let Some(texts) = translation
+        .and_then(|t| t.get("texts"))
+        .and_then(Value::as_array)
+    {
+        for item in texts {
+            if let (Some(src), Some(txt)) = (
+                item.get("source").and_then(Value::as_str),
+                item.get("text").and_then(Value::as_str),
+            ) {
+                shown_as.insert(src.to_owned(), txt.to_owned());
+            }
+        }
+    }
+    let filtered: Vec<Value> = if needle.is_empty() {
+        entries
+    } else {
+        entries
+            .into_iter()
+            .filter(|entry| {
+                let mut written = vec![
+                    entry.get("title").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("progress").and_then(Value::as_str).unwrap_or(""),
+                    entry.get("reason").and_then(Value::as_str).unwrap_or(""),
+                ];
+                if let Some(former) = entry.get("formerTitles").and_then(Value::as_array) {
+                    for f in former {
+                        if let Some(s) = f.as_str() {
+                            written.push(s);
+                        }
+                    }
+                }
+                if written.iter().any(|t| t.to_lowercase().contains(&needle)) {
+                    return true;
+                }
+                if let Some(own) = entry
+                    .get("translation")
+                    .and_then(|tr| tr.get("texts"))
+                    .and_then(Value::as_array)
+                {
+                    if own.iter().any(|item| {
+                        item.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.to_lowercase().contains(&needle))
+                    }) {
+                        return true;
+                    }
+                }
+                written.iter().any(|t| {
+                    shown_as
+                        .get(*t)
+                        .is_some_and(|tr| tr.to_lowercase().contains(&needle))
+                })
+            })
+            .collect()
+    };
+
+    let mut counts = Map::new();
+    for g in PROGRESS_HISTORY_GROUPS {
+        counts.insert(g.to_owned(), Value::from(0));
+    }
+    for entry in &filtered {
+        let g = history_entry_group(entry);
+        if let Some(c) = counts.get_mut(g) {
+            *c = Value::from(c.as_i64().unwrap_or(0) + 1);
+        }
+    }
+    let mut scoped: Vec<Value> = match group_opt.as_deref() {
+        Some(g) => filtered
+            .into_iter()
+            .filter(|e| history_entry_group(e) == g)
+            .collect(),
+        None => filtered,
+    };
+    let rank_of = |g: &str| -> i64 {
+        PROGRESS_HISTORY_GROUPS
+            .iter()
+            .position(|&x| x == g)
+            .unwrap_or(0) as i64
+    };
+    let order_key = |entry: &Value| -> (i64, i64, String) {
+        let r = rank_of(history_entry_group(entry));
+        let ch = entry.get("changedAt").and_then(is_strict_int).unwrap_or(0);
+        let k = entry
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        (r, -ch, k)
+    };
+    scoped.sort_by_key(order_key);
+    if let Some(after_key) = after {
+        scoped.retain(|e| order_key(e) > after_key);
+    }
+    let has_more = scoped.len() > PROGRESS_HISTORY_PAGE_SIZE;
+    let page_tasks: Vec<Value> = scoped
+        .into_iter()
+        .take(PROGRESS_HISTORY_PAGE_SIZE)
+        .collect();
+    let next_cursor = if has_more {
+        page_tasks.last().map(|last| {
+            let (rank, neg_ch, key) = order_key(last);
+            Value::String(format!(
+                "{rank}.{}.{key}.{}",
+                -neg_ch,
+                history_page_fingerprint(group_opt.as_deref(), &needle)
+            ))
+        })
+    } else {
+        None
+    };
+
+    let mut page = Map::new();
+    page.insert("projectPath".to_owned(), Value::String(project));
+    page.insert(
+        "conversationId".to_owned(),
+        Value::String(binding.conversation_id),
+    );
+    page.insert("bindingRevision".to_owned(), Value::from(binding.revision));
+    page.insert("recorded".to_owned(), Value::Bool(true));
+    page.insert("counts".to_owned(), Value::Object(counts));
+    page.insert("tasks".to_owned(), Value::Array(page_tasks));
+    page.insert(
+        "nextCursor".to_owned(),
+        next_cursor.clone().unwrap_or(Value::Null),
+    );
+    page.insert(
+        "coverage".to_owned(),
+        Value::String(
+            if next_cursor.is_some() {
+                "page"
+            } else {
+                "complete"
+            }
+            .to_owned(),
+        ),
+    );
+    if let Some(tr) = translation.filter(|v| py_val_truthy(Some(v))) {
+        page.insert("translation".to_owned(), tr.clone());
+    }
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(page),
+        request_id,
+    ))
+}
+
+// ── Wave 5.6: POST /api/v4/project/coordination/report-links ─────────
+
+fn is_coordinator_report_turn(turn: &Value) -> bool {
+    let kind = turn.get("kind").and_then(Value::as_str).unwrap_or("");
+    let Some(suffix) = kind.strip_prefix("coordinator_report.") else {
+        return false;
+    };
+    REPORT_KINDS.contains(&suffix) && turn.get("actor").and_then(Value::as_str) == Some("assistant")
+}
+
+fn resolve_report_tasks_pure(known: &[Value], titles: &[String]) -> (Vec<Value>, Vec<String>) {
+    let mut wanted = Vec::new();
+    let mut seen_w = HashSet::new();
+    for t in titles {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && seen_w.insert(trimmed.to_owned()) {
+            wanted.push(trimmed.to_owned());
+        }
+    }
+    if wanted.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut sorted: Vec<&Value> = known.iter().collect();
+    sorted.sort_by_key(|entry| {
+        let on_board = py_val_truthy(entry.get("onBoard"));
+        let changed = entry.get("changedAt").and_then(is_strict_int).unwrap_or(0);
+        (!on_board, -changed)
+    });
+    let norm = |s: &str| collapse_ws(s).to_lowercase();
+    let mut found_keys = Vec::new();
+    let mut found_map: HashMap<String, Value> = HashMap::new();
+    let mut missing = Vec::new();
+    for title in wanted {
+        let exact = sorted.iter().copied().find(|entry| {
+            entry.get("title").and_then(Value::as_str) == Some(title.as_str())
+                || entry
+                    .get("formerTitles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|f| f.as_str() == Some(title.as_str())))
+        });
+        let matched = exact.or_else(|| {
+            let nt = norm(&title);
+            sorted.iter().copied().find(|entry| {
+                let t0 = entry.get("title").and_then(Value::as_str).unwrap_or("");
+                if norm(t0) == nt {
+                    return true;
+                }
+                entry
+                    .get("formerTitles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|f| norm(f) == nt))
+            })
+        });
+        match matched {
+            None => missing.push(title),
+            Some(entry) => {
+                let k = entry
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !found_map.contains_key(&k) {
+                    found_keys.push(k.clone());
+                    found_map.insert(
+                        k.clone(),
+                        json!({
+                            "key": k,
+                            "title": entry.get("title").cloned().unwrap_or(Value::Null),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let found = found_keys
+        .into_iter()
+        .filter_map(|k| found_map.remove(&k))
+        .collect();
+    (found, missing)
+}
+
+async fn handle_coordination_report_links(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["conversationId", "links", "path"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let raw_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw_path.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+    let project = raw_path.to_owned();
+    let coord_id = parsed
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let Some(links) = parsed
+        .get("links")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    else {
+        return v4_bad_request(
+            method,
+            "links must be a non-empty list of {turnId, tasks}",
+            path,
+            request_id,
+        );
+    };
+
+    // Verify `owned_conversation(coordinator_id, owner)`.
+    if coord_id.is_empty() {
+        return v4_forbidden(method, "forbidden", path, request_id);
+    }
+    let mut cg = Map::new();
+    cg.insert("conv_id".to_owned(), Value::String(coord_id.clone()));
+    cg.insert("user_id".to_owned(), Value::from(owner));
+    cg.insert("include_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", cg).await {
+        Ok(Value::Object(_)) => {}
+        Ok(_) => return v4_forbidden(method, "forbidden", path, request_id),
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "database_forbidden" | "database_not_found"
+            ) =>
+        {
+            return v4_forbidden(method, "forbidden", path, request_id);
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    }
+
+    let known_tasks = match load_committed_history_entries(
+        routes,
+        owner,
+        &normalize_project_path(&project),
+        Some(&coord_id),
+    )
+    .await
+    {
+        Ok(Some((_, _, entries))) => entries,
+        _ => Vec::new(),
+    };
+
+    let prefix = report_links_prefix(owner, &project, &coord_id);
+    let mut linked = Vec::new();
+    let mut unlinked = Vec::new();
+
+    for entry in links {
+        let turn_id = entry
+            .as_object()
+            .and_then(|o| o.get("turnId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let Some(turn_id) = turn_id else {
+            return v4_bad_request(method, "each link needs a turnId", path, request_id);
+        };
+        let mut tq = Map::new();
+        tq.insert(
+            "conversation_id".to_owned(),
+            Value::String(coord_id.clone()),
+        );
+        tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+        tq.insert("user_id".to_owned(), Value::from(owner));
+        let turn_opt = routes.query("turn.get", tq).await.ok();
+        let is_report = turn_opt.as_ref().is_some_and(is_coordinator_report_turn);
+        if !is_report {
+            unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
+            continue;
+        }
+        let titles: Vec<String> = match entry.as_object().and_then(|o| o.get("tasks")) {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (tasks, missing) = resolve_report_tasks_pure(&known_tasks, &titles);
+        for task in &tasks {
+            let tkey = task.get("key").and_then(Value::as_str).unwrap_or("");
+            let ttitle = task.get("title").and_then(Value::as_str).unwrap_or("");
+            let full_key = format!("{prefix}{turn_id}:{tkey}");
+            let mut get_p = Map::new();
+            get_p.insert(
+                "namespace".to_owned(),
+                Value::String(REPORT_LINK_NAMESPACE.to_owned()),
+            );
+            get_p.insert("key".to_owned(), Value::String(full_key.clone()));
+            let exists = matches!(
+                routes.query("record.get", get_p).await,
+                Ok(Value::Object(_))
+            );
+            if !exists {
+                let mut put_p = Map::new();
+                put_p.insert(
+                    "namespace".to_owned(),
+                    Value::String(REPORT_LINK_NAMESPACE.to_owned()),
+                );
+                put_p.insert("key".to_owned(), Value::String(full_key));
+                put_p.insert(
+                    "value".to_owned(),
+                    json!({
+                        "owner": owner,
+                        "projectPath": project,
+                        "coordinatorId": coord_id,
+                        "reportTurnId": turn_id,
+                        "task": {"key": tkey, "title": ttitle},
+                        "linkedAt": now_millis(),
+                    }),
+                );
+                put_p.insert("expected_version".to_owned(), Value::from(0));
+                let cmd_id = format!(
+                    "coordinator-report-link:{}",
+                    random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+                );
+                match routes.command("record.put", put_p, Some(cmd_id)).await {
+                    Ok(_) => {}
+                    Err(err) if err.code == "database_conflict" => {}
+                    Err(err) => {
+                        return v4_storage_problem(method, &err, path, request_id, false);
+                    }
+                }
+            }
+        }
+        if !tasks.is_empty() {
+            linked.push(json!({"turnId": turn_id, "tasks": tasks}));
+        }
+        if !missing.is_empty() {
+            unlinked.push(json!({"turnId": turn_id, "tasks": missing}));
+        }
+    }
+
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"linked": linked, "unlinked": unlinked}),
+        request_id,
+    )
+}
+
+// ── Wave 5.7: GET/HEAD /api/v4/project/coordination/progress ─────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_progress(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = match require_path_arg(method, path, query, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(*resp),
+    };
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    let state = match read_progress_current(routes, owner, &project).await {
+        Ok(s) => s,
+        Err(err) => return Some(project_error_response(method, path, request_id, err)),
+    };
+    if state.head.is_some() {
+        // Active task board: fall through to Python for full live work/progress evidence.
+        return None;
+    }
+    let data = json!({
+        "projectPath": project,
+        "conversationId": state.binding.conversation_id,
+        "bindingRevision": state.binding.revision,
+        "board": Value::Null,
+        "workEvidence": {
+            "scope": "latest_request",
+            "coverage": "unknown",
+            "requestId": Value::Null,
+            "sourceTurnId": Value::Null,
+            "rows": [],
+        },
+    });
+    Some(v4_conditional_read_response(
+        method, headers, &data, request_id,
+    ))
+}
+
+// ── Wave 5.8: GET/HEAD /api/v4/project/coordination/deliverables ─────
+
+fn validate_deliverables_query(task: Option<&str>, cursor: Option<&str>) -> Result<(), String> {
+    if let Some(t) = task {
+        if t != "other" && !is_lower_hex_exact(t, 32) {
+            return Err("Invalid deliverables task filter".to_owned());
+        }
+    }
+    if let Some(c) = cursor {
+        let Some((ts_part, hex_part)) = c.split_once(':') else {
+            return Err("Invalid deliverables cursor".to_owned());
+        };
+        if ts_part.is_empty()
+            || !ts_part.bytes().all(|b| b.is_ascii_digit())
+            || !is_lower_hex_exact(hex_part, 16)
+        {
+            return Err("Invalid deliverables cursor".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_deliverables(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let conv_id = query_param(query, "conversationId").unwrap_or_default();
+    if conv_id.is_empty() || conv_id.chars().count() > 256 {
+        return Some(v4_bad_request(
+            method,
+            "conversationId is required",
+            path,
+            request_id,
+        ));
+    }
+    let task_opt = query_param(query, "task").filter(|s| !s.is_empty());
+    let cursor_opt = query_param(query, "cursor").filter(|s| !s.is_empty());
+    if let Err(msg) = validate_deliverables_query(task_opt.as_deref(), cursor_opt.as_deref()) {
+        return Some(v4_bad_request(method, &msg, path, request_id));
+    }
+    let proj_path = decode_proxy_path_arg(query, "path");
+
+    let mut cg = Map::new();
+    cg.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    cg.insert("user_id".to_owned(), Value::from(owner));
+    cg.insert("derive_messages".to_owned(), Value::Bool(false));
+    let conv = match routes.query("conversation.get", cg).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(v4_forbidden(method, "forbidden", path, request_id)),
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "database_forbidden" | "database_not_found"
+            ) =>
+        {
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
+        }
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let meta = conv
+        .get("metadata")
+        .and_then(Value::as_object)
+        .unwrap_or(&conv);
+    let msg_count = meta
+        .get("msg_count")
+        .or_else(|| meta.get("messageCount"))
+        .and_then(is_strict_int)
+        .unwrap_or(0);
+    if msg_count > 0 {
+        // Conversation has turns: fall through to Python for turn-facts + relay projection.
+        return None;
+    }
+
+    let mut aq = Map::new();
+    aq.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    aq.insert("user_id".to_owned(), Value::from(owner));
+    aq.insert("include_deleted".to_owned(), Value::Bool(false));
+    let has_artifacts = match routes.query("artifact.list", aq).await {
+        Ok(Value::Array(arr)) => !arr.is_empty(),
+        Ok(Value::Object(obj)) => obj
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
+        _ => return None,
+    };
+    if has_artifacts {
+        return None;
+    }
+    if !proj_path.is_empty() {
+        let norm = normalize_project_path(&proj_path);
+        match read_progress_current(routes, owner, &norm).await {
+            Ok(state) if state.head.is_some() => return None,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+
+    let data = json!({
+        "conversationId": conv_id,
+        "items": [],
+        "nextCursor": Value::Null,
+        "tasks": [],
+        "otherCount": 0,
+    });
+    Some(v4_conditional_read_response(
+        method, headers, &data, request_id,
+    ))
+}
+
+// ── Shared Strict Continuity Query Helper ────────────────────────────
+
+fn parse_continuity_query(
+    query: Option<&str>,
+    allowed_keys: &[&str],
+    required_keys: &[&str],
+) -> Result<HashMap<String, String>, String> {
+    let pairs = parse_query_pairs(query);
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (k, v) in pairs {
+        if !allowed_keys.contains(&k.as_str()) || map.contains_key(&k) {
+            return Err(format!(
+                "Unexpected or repeated project continuity query field: {k}"
+            ));
+        }
+        let val = if k == "path" {
+            decode_proxy_path_arg(query, "path")
+        } else {
+            v
+        };
+        map.insert(k, val);
+    }
+    for &req in required_keys {
+        match map.get(req) {
+            Some(v) if !v.is_empty() => {}
+            _ => return Err(format!("{req} is required")),
+        }
+    }
+    if let Some(p) = map.get("path") {
+        if p.chars().count() > 4096 {
+            return Err("path exceeds maximum length".to_owned());
+        }
+    }
+    for (k, v) in &map {
+        if k != "path" && (v.is_empty() || v.chars().count() > 256) {
+            return Err(format!("Invalid {k}"));
+        }
+    }
+    Ok(map)
+}
+
+fn dispatch_project_key(owner: i64, project: &str) -> String {
+    format!("{owner}:{}", sha256_hex(project.as_bytes()))
+}
+
+// ── Wave 5.9: GET/HEAD /api/v4/project/coordination/assignments ──────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_assignments(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = match require_path_arg(method, path, query, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(*resp),
+    };
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() || project.chars().count() > 4096 {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    let command_id = query_param(query, "commandId");
+    let assignment_id = query_param(query, "assignmentId");
+    let cursor = query_param(query, "cursor");
+    let present_count = usize::from(command_id.is_some())
+        + usize::from(assignment_id.is_some())
+        + usize::from(cursor.is_some());
+    if present_count > 1 {
+        return Some(v4_bad_request(
+            method,
+            "Invalid project dispatch query parameters",
+            path,
+            request_id,
+        ));
+    }
+    if let Some(ref cid) = command_id {
+        if cid.is_empty() || cid.chars().count() > 256 {
+            return Some(v4_bad_request(
+                method,
+                "Invalid commandId",
+                path,
+                request_id,
+            ));
+        }
+    }
+    if assignment_id.is_some() || cursor.is_some() {
+        return None;
+    }
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    match routes.query("record.get", gp).await {
+        Ok(Value::Null) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"assignments": [], "olderCursor": Value::Null, "newerCursor": Value::Null}),
+            request_id,
+        )),
+        Ok(_) => None,
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+// ── Wave 5.10: GET/HEAD /api/v4/project/coordination/scope-changes ───
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_scope_changes(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let q = match parse_continuity_query(query, &["path", "commandId"], &["path"]) {
+        Ok(m) => m,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let project = normalize_project_path(&q["path"]);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    match routes.query("record.get", gp).await {
+        Ok(Value::Null) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"scopeChanges": []}),
+            request_id,
+        )),
+        Ok(Value::Object(row)) => {
+            let has_changes = row
+                .get("value")
+                .and_then(|v| v.get("scopeChanges"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_changes {
+                None
+            } else {
+                Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &json!({"scopeChanges": []}),
+                    request_id,
+                ))
+            }
+        }
+        Ok(_) => None,
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+// ── Wave 5.11: GET/HEAD /api/v4/project/coordination/responsibilities
+
+async fn handle_coordination_responsibilities(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let q = match parse_continuity_query(query, &["path"], &["path"]) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let project = normalize_project_path(&q["path"]);
+    if project.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+    let tenant = tenant_id_str(principal);
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    let raw = match routes.query("record.get", gp).await {
+        Ok(v) => v,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let list: Vec<Value> = raw
+        .as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.get("responsibilities"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("view"))
+                .filter(|view| view.get("tenant").and_then(Value::as_str).unwrap_or("") == tenant)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"responsibilities": list}),
+        request_id,
+    )
+}
+
+// ── Wave 5.12: GET/HEAD /api/v4/project/coordination/responsibilities/read
+
+async fn handle_coordination_responsibilities_read(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let q = match parse_continuity_query(
+        query,
+        &["path", "responsibilityId"],
+        &["path", "responsibilityId"],
+    ) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let project = normalize_project_path(&q["path"]);
+    if project.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+    let resp_id = &q["responsibilityId"];
+    let tenant = tenant_id_str(principal);
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    let raw = match routes.query("record.get", gp).await {
+        Ok(v) => v,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let found = raw
+        .as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.get("responsibilities"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("view"))
+                .find(|view| {
+                    view.get("responsibilityId").and_then(Value::as_str) == Some(resp_id.as_str())
+                })
+                .cloned()
+        });
+    let Some(view) = found else {
+        return v4_bad_request(
+            method,
+            "Responsibility not found in owned project",
+            path,
+            request_id,
+        );
+    };
+    if view.get("tenant").and_then(Value::as_str).unwrap_or("") != tenant {
+        return v4_forbidden(method, "forbidden", path, request_id);
+    }
+    v4_conditional_read_response(method, headers, &view, request_id)
+}
+
+// ── Wave 5.13: GET/HEAD /api/v4/project/coordination/shared-files ────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_shared_files(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let q = match parse_continuity_query(query, &["path", "cursor"], &["path"]) {
+        Ok(m) => m,
+        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    };
+    let project = normalize_project_path(&q["path"]);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    if q.contains_key("cursor") {
+        // Cursor validation + offset probing handled in Python.
+        return None;
+    }
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(SHARED_FILES_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    match routes.query("record.get", gp).await {
+        Ok(Value::Null) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "projectPath": project,
+                "revision": 0,
+                "entries": [],
+                "nextCursor": Value::Null,
+            }),
+            request_id,
+        )),
+        Ok(Value::Object(row)) => {
+            let entries_empty = row
+                .get("value")
+                .and_then(|v| v.get("entries"))
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            if !entries_empty {
+                return None;
+            }
+            let version = row.get("version").and_then(is_strict_int).unwrap_or(0);
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "projectPath": project,
+                    "revision": version,
+                    "entries": [],
+                    "nextCursor": Value::Null,
+                }),
+                request_id,
+            ))
+        }
+        Ok(_) => None,
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+// ── Wave 5.14: GET/HEAD /api/v4/project/coordination/batches ─────────
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_coordination_batches(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = decode_proxy_path_arg(query, "path");
+    let command_id = query_param(query, "commandId").unwrap_or_default();
+    if raw_path.is_empty() || raw_path.chars().count() > 4096 {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    if command_id.is_empty() || command_id.chars().count() > 256 {
+        return Some(v4_bad_request(
+            method,
+            "commandId is required",
+            path,
+            request_id,
+        ));
+    }
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+
+    let mut gp = Map::new();
+    gp.insert(
+        "namespace".to_owned(),
+        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
+    );
+    gp.insert(
+        "key".to_owned(),
+        Value::String(dispatch_project_key(owner, &project)),
+    );
+    match routes.query("record.get", gp).await {
+        Ok(Value::Null) => Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({"batch": Value::Null}),
+            request_id,
+        )),
+        Ok(_) => None,
+        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_conv_cursor_and_progress_keys_match_python_golden_vectors() {
+        assert_eq!(
+            progress_head_key(1, "/repo"),
+            "1:f6c3b2d8baf6a2a04d7aacf0da366557251a38125ce2f91b2fc0bef209f37812"
+        );
+        let scope = project_conv_scope_key(1, "/repo");
+        let cur = project_conv_encode_cursor(&scope, 1_700_000_000, "conv_abc");
+        let (ts, id) = project_conv_decode_cursor(Some(&cur), &scope).expect("valid cursor");
+        assert_eq!(ts, Some(1_700_000_000));
+        assert_eq!(id, "conv_abc");
+        assert!(project_conv_decode_cursor(Some("invalid!"), &scope).is_err());
+    }
+
+    #[test]
+    fn forbidden_create_paths_reject_system_roots() {
+        assert!(is_forbidden_create_path("/"));
+        assert!(is_forbidden_create_path("/etc"));
+        assert!(is_forbidden_create_path("/etc/myproj"));
+        assert!(!is_forbidden_create_path("/tmp/myproj_test"));
+    }
+
+    #[test]
+    fn report_task_resolution_matches_exact_and_case_insensitive_titles() {
+        let known = vec![
+            json!({"key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title": "Build UI", "onBoard": true, "changedAt": 200}),
+            json!({"key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "title": "Fix Tests", "formerTitles": ["Old Test Name"], "onBoard": false, "changedAt": 100}),
+        ];
+        let (found, missing) = resolve_report_tasks_pure(
+            &known,
+            &[
+                "build  ui".to_owned(),
+                "Old Test Name".to_owned(),
+                "Unknown Task".to_owned(),
+            ],
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0]["key"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(found[1]["key"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(missing, vec!["Unknown Task".to_owned()]);
     }
 }

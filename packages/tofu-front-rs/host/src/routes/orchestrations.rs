@@ -24,17 +24,17 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, json_bytes_response, percent_decode_segment, query_param, random_hex,
-    require_owner_id, sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_internal_error, v4_json_response, v4_json_response_with_headers, v4_not_found,
-    v4_unauthorized, NativeRoutes,
+    is_strict_int, json_bytes_response, parse_json_body, percent_decode_segment, query_param,
+    random_hex, require_owner_id, sort_json_value, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
+    v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderValue, ETAG, IF_MATCH};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 static AUTHORING_CONTRACT: OnceLock<Value> = OnceLock::new();
@@ -87,6 +87,7 @@ const INCOMPLETE_STOP_REASONS: [&str; 11] = [
 enum OrchRoute {
     AuthoringContract,
     Builtin(String),
+    Layout,
     ListDefs,
     GetOrDeleteDef(String),
     ListTasks,
@@ -106,6 +107,7 @@ fn match_route(path: &str) -> Option<OrchRoute> {
     match parts.as_slice() {
         ["authoring-contract"] => Some(OrchRoute::AuthoringContract),
         ["builtin", raw_name] => Some(OrchRoute::Builtin(percent_decode_segment(raw_name)?)),
+        ["layout"] => Some(OrchRoute::Layout),
         ["tasks"] => Some(OrchRoute::ListTasks),
         ["tasks", raw_run_id] => Some(OrchRoute::GetOrDeleteTask(percent_decode_segment(
             raw_run_id,
@@ -124,13 +126,13 @@ fn match_route(path: &str) -> Option<OrchRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    if method != Method::DELETE {
-        return false;
+    match match_route(path) {
+        Some(OrchRoute::Layout) => method == Method::POST,
+        Some(OrchRoute::GetOrDeleteDef(_) | OrchRoute::GetOrDeleteTask(_)) => {
+            method == Method::DELETE
+        }
+        _ => false,
     }
-    matches!(
-        match_route(path),
-        Some(OrchRoute::GetOrDeleteDef(_) | OrchRoute::GetOrDeleteTask(_))
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,10 +142,17 @@ pub(crate) async fn handle(
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        OrchRoute::Layout => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(handle_layout(routes, method, path, headers, body, principal, request_id).await)
+        }
         OrchRoute::AuthoringContract => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -501,6 +510,269 @@ fn run_needs_python_fallthrough(run: &Map<String, Value>) -> bool {
         }
     }
     false
+}
+
+/// Mirror `lib/orchestration/_layout.py:layout_definition` (BFS layering +
+/// 4-sweep Sugiyama barycenter crossing minimization + centered coordinates).
+fn layout_definition(defn: &mut Map<String, Value>) {
+    const X_GAP: i64 = 230;
+    const Y_GAP: i64 = 150;
+    const X0: i64 = 40;
+    const Y0: i64 = 30;
+
+    let Some(nodes) = defn.get("nodes").and_then(Value::as_array) else {
+        return;
+    };
+    if nodes.is_empty() {
+        return;
+    }
+    let edges = defn
+        .get("edges")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut node_kinds: HashMap<String, String> = HashMap::new();
+    for n in nodes {
+        if let Some(obj) = n.as_object() {
+            if let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+                if let Some(k) = obj.get("kind").and_then(Value::as_str) {
+                    node_kinds.insert(id.to_owned(), k.to_owned());
+                }
+            }
+        }
+    }
+    let id_set: HashSet<String> = ids.iter().cloned().collect();
+    let mut indeg: HashMap<String, usize> = ids.iter().map(|id| (id.clone(), 0)).collect();
+    let mut adj: HashMap<String, Vec<String>> =
+        ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+    for e in &edges {
+        let Some(obj) = e.as_object() else {
+            continue;
+        };
+        let Some(s) = obj.get("from").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(d) = obj.get("to").and_then(Value::as_str) else {
+            continue;
+        };
+        if id_set.contains(s) && id_set.contains(d) {
+            if let Some(list) = adj.get_mut(s) {
+                list.push(d.to_owned());
+            }
+            if let Some(cnt) = indeg.get_mut(d) {
+                *cnt += 1;
+            }
+        }
+    }
+
+    let mut seeds: Vec<String> = Vec::new();
+    for nid in &ids {
+        let is_start = node_kinds.get(nid).map(String::as_str) == Some("start");
+        let zero_in = indeg.get(nid).copied().unwrap_or(0) == 0;
+        if is_start || zero_in {
+            seeds.push(nid.clone());
+        }
+    }
+    if seeds.is_empty() && !ids.is_empty() {
+        seeds.push(ids[0].clone());
+    }
+
+    let mut layer: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for sid in seeds {
+        layer.insert(sid.clone(), 0);
+        queue.push_back(sid);
+    }
+    while let Some(u) = queue.pop_front() {
+        let u_lyr = layer[&u];
+        if let Some(neighbors) = adj.get(&u) {
+            for v in neighbors {
+                if !layer.contains_key(v) {
+                    layer.insert(v.clone(), u_lyr + 1);
+                    queue.push_back(v.clone());
+                }
+            }
+        }
+    }
+    let max_layer = layer.values().copied().max().unwrap_or(0);
+    for nid in &ids {
+        layer.entry(nid.clone()).or_insert(max_layer + 1);
+    }
+
+    let mut by_layer: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for nid in &ids {
+        by_layer.entry(layer[nid]).or_default().push(nid.clone());
+    }
+
+    let mut undirected: HashMap<String, Vec<String>> =
+        ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+    for e in &edges {
+        let Some(obj) = e.as_object() else {
+            continue;
+        };
+        let Some(s) = obj.get("from").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(d) = obj.get("to").and_then(Value::as_str) else {
+            continue;
+        };
+        if id_set.contains(s) && id_set.contains(d) && s != d {
+            if let Some(list) = undirected.get_mut(s) {
+                list.push(d.to_owned());
+            }
+            if let Some(list) = undirected.get_mut(d) {
+                list.push(s.to_owned());
+            }
+        }
+    }
+
+    let mut order: HashMap<String, usize> = HashMap::new();
+    for members in by_layer.values() {
+        for (i, nid) in members.iter().enumerate() {
+            order.insert(nid.clone(), i);
+        }
+    }
+
+    let layers_sorted: Vec<usize> = by_layer.keys().copied().collect();
+    for sweep in 0..4 {
+        let going_down = sweep % 2 == 0;
+        let seq: Vec<usize> = if going_down {
+            layers_sorted.clone()
+        } else {
+            layers_sorted.iter().rev().copied().collect()
+        };
+        for lyr in seq {
+            let adj_lyr: isize = if going_down {
+                lyr as isize - 1
+            } else {
+                lyr as isize + 1
+            };
+            let members = by_layer.get(&lyr).cloned().unwrap_or_default();
+            let mut keyed: Vec<(f64, usize, String)> = Vec::with_capacity(members.len());
+            for nid in members {
+                let mut refs_sum = 0usize;
+                let mut refs_cnt = 0usize;
+                if let Some(nbrs) = undirected.get(&nid) {
+                    for v in nbrs {
+                        if layer.get(v).map(|&l| l as isize) == Some(adj_lyr) {
+                            refs_sum += order.get(v).copied().unwrap_or(0);
+                            refs_cnt += 1;
+                        }
+                    }
+                }
+                let ord = order.get(&nid).copied().unwrap_or(0);
+                let bary = if refs_cnt > 0 {
+                    refs_sum as f64 / refs_cnt as f64
+                } else {
+                    ord as f64
+                };
+                keyed.push((bary, ord, nid));
+            }
+            keyed.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let new_members: Vec<String> = keyed.into_iter().map(|(_, _, nid)| nid).collect();
+            for (i, nid) in new_members.iter().enumerate() {
+                order.insert(nid.clone(), i);
+            }
+            by_layer.insert(lyr, new_members);
+        }
+    }
+
+    let widest = by_layer.values().map(Vec::len).max().unwrap_or(1) as i64;
+    let mut positions: HashMap<String, (i64, i64)> = HashMap::new();
+    for &lyr in &layers_sorted {
+        let members = &by_layer[&lyr];
+        let offset = (widest - members.len() as i64) * X_GAP / 2;
+        for (i, nid) in members.iter().enumerate() {
+            positions.insert(
+                nid.clone(),
+                (X0 + offset + (i as i64) * X_GAP, Y0 + (lyr as i64) * Y_GAP),
+            );
+        }
+    }
+
+    if let Some(nodes_mut) = defn.get_mut("nodes").and_then(Value::as_array_mut) {
+        for node in nodes_mut.iter_mut() {
+            if let Some(obj) = node.as_object_mut() {
+                if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_owned) {
+                    if let Some(&(x, y)) = positions.get(&id) {
+                        obj.insert("pos".to_owned(), json!({"x": x, "y": y}));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_layout(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, None) {
+        Ok(m) => m,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let (mut defn, source) = if let Some(Value::Object(inline)) = parsed.get("definition") {
+        (inline.clone(), "inline".to_owned())
+    } else if let Some(stored_id) = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let tenant = tenant_id_str(principal);
+        let mut get_payload = boundary_payload(owner_id, &tenant);
+        get_payload.insert(
+            "orch_id".to_owned(),
+            Value::String(stored_id.trim().to_owned()),
+        );
+        match routes
+            .query("orchestration.definition.get", get_payload)
+            .await
+        {
+            Ok(Value::Object(entry)) => {
+                if let Some(Value::Object(d)) = entry.get("definition") {
+                    (d.clone(), stored_id.trim().to_owned())
+                } else {
+                    return v4_not_found(method, "Orchestration not found", path, request_id);
+                }
+            }
+            Ok(_) => return v4_not_found(method, "Orchestration not found", path, request_id),
+            Err(_) => {
+                return v4_internal_error(method, "DefinitionServiceError", path, request_id);
+            }
+        }
+    } else {
+        return v4_bad_request(method, "definition or id is required", path, request_id);
+    };
+    layout_definition(&mut defn);
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "definition": Value::Object(defn),
+            "definitionSource": source,
+        }),
+        request_id,
+    )
 }
 
 fn error_message(err: Option<&Value>) -> String {

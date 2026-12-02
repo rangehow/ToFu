@@ -36,10 +36,10 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, now_seconds, optional_str, parse_json_body, percent_decode_path,
-    percent_decode_segment, random_hex, require_owner_id, serve_conditional_file, sha256_hex,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    percent_decode_segment, query_param, random_hex, require_owner_id, serve_conditional_file,
+    sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -51,6 +51,10 @@ use std::path::{Path, PathBuf};
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
+const NODE_CREDENTIAL_NAMESPACE: &str = "desktop.node.credential.v1";
+const PAIRING_NAMESPACE: &str = "desktop.pairing.v1";
+const PAIRING_INDEX_NAMESPACE: &str = "desktop.pairing.index.v1";
+const PAIRING_TTL_S: i64 = 300;
 const DEVICE_WAIT_NAMESPACE: &str = "desktop.device_wait.v1";
 const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
 const BRIDGE_SCOPE: &str = "agents:bridge";
@@ -74,7 +78,9 @@ enum DevicesRoute {
     DeviceWaitCancel(String),
     DesktopNodes,
     DesktopDevices,
+    DesktopPairCode,
     DesktopToken,
+    DesktopTokenRevoke(String),
     DesktopBuild,
     DesktopDownload(String),
     ClientDiag,
@@ -87,10 +93,19 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
         "/api/v4/desktop/nodes" => Some(DevicesRoute::DesktopNodes),
         "/api/v4/desktop/devices" => Some(DevicesRoute::DesktopDevices),
+        "/api/v4/desktop/pair-code" => Some(DevicesRoute::DesktopPairCode),
         "/api/v4/desktop/token" => Some(DevicesRoute::DesktopToken),
         "/api/v4/desktop/build" => Some(DevicesRoute::DesktopBuild),
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
         _ => {
+            if let Some(raw_key_id) = path.strip_prefix("/api/v4/desktop/token/") {
+                if !raw_key_id.is_empty() && !raw_key_id.contains('/') {
+                    return Some(DevicesRoute::DesktopTokenRevoke(percent_decode_segment(
+                        raw_key_id,
+                    )?));
+                }
+                return None;
+            }
             if let Some(rest) = path.strip_prefix("/api/v4/desktop/device-waits/") {
                 if let Some(raw_id) = rest.strip_suffix("/cancel") {
                     if !raw_id.is_empty() && !raw_id.contains('/') {
@@ -112,15 +127,16 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && matches!(
-            match_route(path),
-            Some(
-                DevicesRoute::DeviceWaitCancel(_)
-                    | DevicesRoute::DesktopToken
-                    | DevicesRoute::ClientDiag
-            )
-        )
+    match match_route(path) {
+        Some(
+            DevicesRoute::DeviceWaitCancel(_)
+            | DevicesRoute::DesktopPairCode
+            | DevicesRoute::DesktopToken
+            | DevicesRoute::ClientDiag,
+        ) => *method == Method::POST,
+        Some(DevicesRoute::DesktopTokenRevoke(_)) => *method == Method::DELETE,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,6 +202,17 @@ pub(crate) async fn handle(
             }
             Some(handle_desktop_devices(routes, method, path, headers, principal, request_id).await)
         }
+        DevicesRoute::DesktopPairCode => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_desktop_pair_code_mint(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
         DevicesRoute::DesktopToken => {
             if *method != Method::POST {
                 return None;
@@ -196,6 +223,12 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        DevicesRoute::DesktopTokenRevoke(key_id) => {
+            if *method != Method::DELETE {
+                return None;
+            }
+            handle_desktop_token_revoke(routes, method, path, &key_id, principal, request_id).await
         }
         DevicesRoute::DesktopBuild => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -1559,6 +1592,575 @@ async fn handle_desktop_token_mint(
         }),
         request_id,
     )
+}
+
+fn encode_urlsafe_b64_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+fn pairing_digest(kind: &str, secret: &str) -> String {
+    let material = format!("tofu-pairing/v1\0{kind}\0{secret}");
+    sha256_hex(material.as_bytes())
+}
+
+fn url_quote_strict(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn shlex_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+                )
+        })
+    {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn external_base_url(query: Option<&str>, headers: &HeaderMap) -> String {
+    let req_host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "http".to_owned());
+    let fallback = format!("{scheme}://{req_host}");
+    let Some(raw_base) = query_param(query, "base").map(|s| s.trim().to_owned()) else {
+        return fallback;
+    };
+    if raw_base.is_empty() || raw_base.contains('?') || raw_base.contains('#') {
+        return fallback;
+    }
+    let Ok(parsed) = url::Url::parse(&raw_base) else {
+        return fallback;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return fallback;
+    }
+    let Some(host) = parsed.host_str() else {
+        return fallback;
+    };
+    let netloc = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    if !netloc.eq_ignore_ascii_case(req_host) {
+        return fallback;
+    }
+    let path = parsed.path().trim_end_matches('/');
+    format!("{}://{}{}", parsed.scheme(), netloc, path)
+}
+
+fn direct_lan_candidate(headers: &HeaderMap) -> Option<String> {
+    let bind = std::env::var("_TOFU_RUNTIME_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("BIND_HOST").ok())
+        .unwrap_or_else(|| "0.0.0.0".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(bind.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return None;
+    }
+    let port: u16 = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.rsplit_once(':'))
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(format!("http://{ip}:{port}"))
+}
+
+fn random_six_digit_code() -> Result<String, String> {
+    let hex_bytes = random_hex(8)?;
+    let decoded = hex::decode(&hex_bytes).map_err(|e| e.to_string())?;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&decoded[..8]);
+    let n = u64::from_le_bytes(arr) % 1_000_000;
+    Ok(format!("{n:06}"))
+}
+
+async fn claim_pairing_index(
+    routes: &NativeRoutes,
+    kind: &str,
+    secret: &str,
+    pairing_key: &str,
+    now: f64,
+) -> Result<bool, RouteStorageError> {
+    let key = format!("{kind}:{}", pairing_digest(kind, secret));
+    let mut get_payload = Map::new();
+    get_payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
+    );
+    get_payload.insert("key".to_owned(), Value::String(key.clone()));
+    let current = routes.query("record.get", get_payload).await?;
+    let mut version = 0i64;
+    if let Some(cur_obj) = current.as_object() {
+        let holder_key = cur_obj
+            .get("value")
+            .and_then(Value::as_object)
+            .and_then(|v| v.get("pairingKey"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !holder_key.is_empty() {
+            let mut hp = Map::new();
+            hp.insert(
+                "namespace".to_owned(),
+                Value::String(PAIRING_NAMESPACE.to_owned()),
+            );
+            hp.insert("key".to_owned(), Value::String(holder_key.to_owned()));
+            if let Ok(Value::Object(holder)) = routes.query("record.get", hp).await {
+                if let Some(hv) = holder.get("value").and_then(Value::as_object) {
+                    let is_open = hv.get("state").and_then(Value::as_str) == Some("open");
+                    let exp = hv.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
+                    if is_open && exp > now {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        version = cur_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    }
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert(
+        "value".to_owned(),
+        json!({"version": 1, "pairingKey": pairing_key}),
+    );
+    put_payload.insert("expected_version".to_owned(), Value::from(version));
+    let cmd_id = random_hex(16).ok().map(|h| format!("desktop-pairing:{h}"));
+    match routes.command("record.put", put_payload, cmd_id).await {
+        Ok(_) => Ok(true),
+        Err(err) if err.code == "database_conflict" => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_desktop_pair_code_mint(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let account_user_id = principal
+        .map(|ctx| ctx.account_user_id.trim().to_owned())
+        .unwrap_or_default();
+    let tenant_opt = principal
+        .and_then(|ctx| ctx.tenant_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let now = now_seconds();
+    // Sweep expired/non-open pairings for this owner.
+    let prefix = format!("{owner}:");
+    let mut after = String::new();
+    let mut existing_rows: Vec<Value> = Vec::new();
+    loop {
+        let mut lp = Map::new();
+        lp.insert(
+            "namespace".to_owned(),
+            Value::String(PAIRING_NAMESPACE.to_owned()),
+        );
+        lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        lp.insert("after_key".to_owned(), Value::String(after.clone()));
+        lp.insert("limit".to_owned(), Value::from(RECORD_LIST_LIMIT));
+        let page = match routes.query("record.list", lp).await {
+            Ok(Value::Array(arr)) => arr,
+            Ok(_) => Vec::new(),
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        let page_len = page.len();
+        for row in page {
+            if let Some(k) = row.get("key").and_then(Value::as_str) {
+                if k.starts_with(&prefix) {
+                    after = k.to_owned();
+                    existing_rows.push(row);
+                }
+            }
+        }
+        if page_len < RECORD_LIST_LIMIT as usize {
+            break;
+        }
+    }
+    let mut open_existing = 0i64;
+    for row in existing_rows {
+        let Some(key) = row.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        let ver = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let is_open = val.get("state").and_then(Value::as_str) == Some("open");
+        let exp = val.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
+        if is_open && exp > now {
+            open_existing += 1;
+            continue;
+        }
+        // Retire finished/expired pairing record & index entries.
+        for (kind, field) in [("code", "codeDigest"), ("link", "linkDigest")] {
+            if let Some(digest) = val.get(field).and_then(Value::as_str) {
+                let idx_key = format!("{kind}:{digest}");
+                let mut gp = Map::new();
+                gp.insert(
+                    "namespace".to_owned(),
+                    Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
+                );
+                gp.insert("key".to_owned(), Value::String(idx_key.clone()));
+                if let Ok(Value::Object(idx_row)) = routes.query("record.get", gp).await {
+                    let pts_here = idx_row
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .and_then(|v| v.get("pairingKey"))
+                        .and_then(Value::as_str)
+                        == Some(key);
+                    if pts_here {
+                        let iver = idx_row.get("version").and_then(Value::as_i64).unwrap_or(0);
+                        let mut dp = Map::new();
+                        dp.insert(
+                            "namespace".to_owned(),
+                            Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
+                        );
+                        dp.insert("key".to_owned(), Value::String(idx_key));
+                        dp.insert("expected_version".to_owned(), Value::from(iver));
+                        let cid = random_hex(16)
+                            .ok()
+                            .map(|h| format!("desktop-pairing-delete:{h}"));
+                        let _ = routes.command("record.delete", dp, cid).await;
+                    }
+                }
+            }
+        }
+        let mut dp = Map::new();
+        dp.insert(
+            "namespace".to_owned(),
+            Value::String(PAIRING_NAMESPACE.to_owned()),
+        );
+        dp.insert("key".to_owned(), Value::String(key.to_owned()));
+        dp.insert("expected_version".to_owned(), Value::from(ver));
+        let cid = random_hex(16)
+            .ok()
+            .map(|h| format!("desktop-pairing-delete:{h}"));
+        let _ = routes.command("record.delete", dp, cid).await;
+    }
+
+    let raw_secret_hex = match random_hex(24) {
+        Ok(h) => h,
+        Err(msg) => {
+            return v4_storage_problem(
+                method,
+                &RouteStorageError::new("database_unavailable", msg, true, Some(100), None),
+                path,
+                request_id,
+                false,
+            );
+        }
+    };
+    let raw_secret_bytes = match hex::decode(&raw_secret_hex) {
+        Ok(b) => b,
+        Err(err) => {
+            return v4_storage_problem(
+                method,
+                &integrity_err(err.to_string()),
+                path,
+                request_id,
+                false,
+            );
+        }
+    };
+    let link_secret = encode_urlsafe_b64_no_pad(&raw_secret_bytes);
+    let pairing_id = match random_hex(16) {
+        Ok(h) => format!("pr-{h}"),
+        Err(msg) => {
+            return v4_storage_problem(
+                method,
+                &RouteStorageError::new("database_unavailable", msg, true, Some(100), None),
+                path,
+                request_id,
+                false,
+            );
+        }
+    };
+    let pairing_key = format!("{owner}:{pairing_id}");
+    let expires_at = now + PAIRING_TTL_S as f64;
+    let mut code = match random_six_digit_code() {
+        Ok(c) => c,
+        Err(msg) => {
+            return v4_storage_problem(
+                method,
+                &RouteStorageError::new("database_unavailable", msg, true, Some(100), None),
+                path,
+                request_id,
+                false,
+            );
+        }
+    };
+    let mut record = json!({
+        "version": 1,
+        "owner": owner,
+        "accountUserId": account_user_id,
+        "tenantId": tenant_opt,
+        "pairingId": pairing_id,
+        "expiresAt": expires_at,
+        "state": "open",
+        "codeDigest": pairing_digest("code", &code),
+        "linkDigest": pairing_digest("link", &link_secret),
+        "redeemedBy": Value::Null,
+    });
+
+    let mut put_rec = Map::new();
+    put_rec.insert(
+        "namespace".to_owned(),
+        Value::String(PAIRING_NAMESPACE.to_owned()),
+    );
+    put_rec.insert("key".to_owned(), Value::String(pairing_key.clone()));
+    put_rec.insert("value".to_owned(), record.clone());
+    put_rec.insert("expected_version".to_owned(), Value::from(0));
+    let cid = random_hex(16).ok().map(|h| format!("desktop-pairing:{h}"));
+    if let Err(err) = routes.command("record.put", put_rec, cid).await {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    match claim_pairing_index(routes, "link", &link_secret, &pairing_key, now).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return v4_storage_problem(
+                method,
+                &integrity_err("pairing link secret collided"),
+                path,
+                request_id,
+                false,
+            );
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    }
+    for attempt in 0..8 {
+        match claim_pairing_index(routes, "code", &code, &pairing_key, now).await {
+            Ok(true) => break,
+            Ok(false) => {
+                if attempt == 7 {
+                    return v4_storage_problem(
+                        method,
+                        &integrity_err("pairing code space exhausted"),
+                        path,
+                        request_id,
+                        false,
+                    );
+                }
+                let Ok(next_code) = random_six_digit_code() else {
+                    break;
+                };
+                code = next_code;
+                if let Some(obj) = record.as_object_mut() {
+                    obj.insert(
+                        "codeDigest".to_owned(),
+                        Value::String(pairing_digest("code", &code)),
+                    );
+                }
+                let mut gp = Map::new();
+                gp.insert(
+                    "namespace".to_owned(),
+                    Value::String(PAIRING_NAMESPACE.to_owned()),
+                );
+                gp.insert("key".to_owned(), Value::String(pairing_key.clone()));
+                let cur_ver = match routes.query("record.get", gp).await {
+                    Ok(Value::Object(r)) => r.get("version").and_then(Value::as_i64).unwrap_or(1),
+                    _ => 1,
+                };
+                let mut pp = Map::new();
+                pp.insert(
+                    "namespace".to_owned(),
+                    Value::String(PAIRING_NAMESPACE.to_owned()),
+                );
+                pp.insert("key".to_owned(), Value::String(pairing_key.clone()));
+                pp.insert("value".to_owned(), record.clone());
+                pp.insert("expected_version".to_owned(), Value::from(cur_ver));
+                let cid2 = random_hex(16).ok().map(|h| format!("desktop-pairing:{h}"));
+                if let Err(err) = routes.command("record.put", pp, cid2).await {
+                    return v4_storage_problem(method, &err, path, request_id, false);
+                }
+            }
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    }
+
+    let base = external_base_url(query, headers);
+    let mut fragment = format!("tofu-pair={}", url_quote_strict(&link_secret));
+    if let Some(direct) = direct_lan_candidate(headers) {
+        if direct != base {
+            fragment.push_str("&via=");
+            fragment.push_str(&url_quote_strict(&direct));
+        }
+    }
+    let link = format!("{base}/#{fragment}");
+    let command = format!("python -m lib.desktop_agent --join {}", shlex_quote(&link));
+    v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({
+            "code": code,
+            "link": link,
+            "command": command,
+            "expires_at": expires_at,
+            "ttl": PAIRING_TTL_S,
+            "pending": open_existing + 1,
+        }),
+        request_id,
+    )
+}
+
+async fn handle_desktop_token_revoke(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    key_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant_id = tenant_id_str(principal);
+    let mut get_payload = Map::new();
+    get_payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    get_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+    get_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+    let row = match routes.query("credential.get", get_payload).await {
+        Ok(Value::Object(obj)) if !obj.is_empty() => obj,
+        Ok(_) => {
+            return Some(v4_not_found(
+                method,
+                "bridge token not found",
+                path,
+                request_id,
+            ));
+        }
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let has_bridge = row
+        .get("scopes")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(BRIDGE_SCOPE)));
+    if !has_bridge {
+        return Some(v4_not_found(
+            method,
+            "bridge token not found",
+            path,
+            request_id,
+        ));
+    }
+    // If bound to a desktop node or a live desktop bridge poll was recently seen,
+    // fall through cleanly to Python for NodeRegistry.forget_credential + live disconnect.
+    if routes.has_recent_desktop_poll() {
+        return None;
+    }
+    let mut idx_payload = Map::new();
+    idx_payload.insert(
+        "namespace".to_owned(),
+        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
+    );
+    idx_payload.insert("key".to_owned(), Value::String(format!("{owner}:{key_id}")));
+    match routes.query("record.get", idx_payload).await {
+        Ok(Value::Null) => {}
+        Ok(_) => return None,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+
+    let suffix = match random_hex(8) {
+        Ok(h) => h,
+        Err(msg) => {
+            return Some(v4_storage_problem(
+                method,
+                &RouteStorageError::new("database_unavailable", msg, true, Some(100), None),
+                path,
+                request_id,
+                false,
+            ));
+        }
+    };
+    let mut rev_payload = Map::new();
+    rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    rev_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
+    rev_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
+    if let Err(err) = routes
+        .command(
+            "credential.revoke",
+            rev_payload,
+            Some(format!("credential.revoke:{owner}:{key_id}:{suffix}")),
+        )
+        .await
+    {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "revoked": key_id,
+            "disconnected": [],
+        }),
+        request_id,
+    ))
 }
 
 fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {

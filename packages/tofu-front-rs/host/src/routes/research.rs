@@ -50,6 +50,7 @@ enum ResearchRoute {
     Lookup,
     List,
     Workspace,
+    ManuscriptSourceZip,
     RecordsList,
     RecordGet(String),
     ActionsUnfinished,
@@ -65,6 +66,9 @@ fn match_route(path: &str) -> Option<ResearchRoute> {
         "/api/v4/research/lookup" => return Some(ResearchRoute::Lookup),
         "/api/v4/research/list" => return Some(ResearchRoute::List),
         "/api/v4/research/workspace" => return Some(ResearchRoute::Workspace),
+        "/api/v4/research/manuscript/source.zip" => {
+            return Some(ResearchRoute::ManuscriptSourceZip)
+        }
         "/api/v4/research/records" => return Some(ResearchRoute::RecordsList),
         "/api/v4/research/actions/unfinished" => return Some(ResearchRoute::ActionsUnfinished),
         _ => {}
@@ -156,7 +160,7 @@ fn percent_unquote(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn direction_read_candidates(direction: &str) -> Vec<(String, String)> {
+pub(crate) fn direction_read_candidates(direction: &str) -> Vec<(String, String)> {
     let primary = research_direction_hash(direction);
     if primary.is_empty() {
         return Vec::new();
@@ -587,6 +591,104 @@ fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn normalize_zip_rel_path(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\\', "/");
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in cleaned.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Pure-Rust deterministic ZIP archive (ZIP_STORED, DOS date 1980-01-01 00:00:00,
+/// external_attr 0o600 << 16) readable by Python `zipfile.ZipFile` and standard unzip.
+fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 };
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let offset = out.len() as u32;
+        // Local file header
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time 00:00:00
+        out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date 1980-01-01
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // made by Unix
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x0021u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        central.extend_from_slice(&(0o600u32 << 16).to_le_bytes()); // external attr
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -882,6 +984,97 @@ pub(crate) async fn handle(
             Some(v4_conditional_read_response(
                 method, headers, &empty, request_id,
             ))
+        }
+        ResearchRoute::ManuscriptSourceZip => {
+            let direction = query_param(query, "direction")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            if direction.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "'direction' is required and must be non-empty",
+                    path,
+                    request_id,
+                ));
+            }
+            let lang = query_param(query, "lang")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "en".to_owned());
+            let norm_lang = if lang == "zh" { "zh" } else { "en" };
+            let candidates = direction_read_candidates(&direction);
+            let mut source_files: Vec<(String, Vec<u8>)> = Vec::new();
+            for (phash, _) in candidates {
+                let mut payload = Map::new();
+                payload.insert("user_id".to_owned(), Value::from(owner_id));
+                payload.insert("paper_hash".to_owned(), Value::String(phash));
+                payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
+                match routes.query("research.workspace.get", payload).await {
+                    Ok(Value::Object(row)) => {
+                        if let Some(files) = row
+                            .get("workspace")
+                            .and_then(Value::as_object)
+                            .and_then(|w| w.get("source_files"))
+                            .and_then(Value::as_array)
+                        {
+                            let mut seen = BTreeSet::new();
+                            for item in files {
+                                let Some(obj) = item.as_object() else {
+                                    continue;
+                                };
+                                let raw_p =
+                                    obj.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                                let Some(norm_p) = normalize_zip_rel_path(raw_p) else {
+                                    continue;
+                                };
+                                if !seen.insert(norm_p.clone()) {
+                                    continue;
+                                }
+                                let content =
+                                    obj.get("content").and_then(Value::as_str).unwrap_or("");
+                                source_files.push((norm_p, content.as_bytes().to_vec()));
+                            }
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "internal_error",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
+            if source_files.is_empty() {
+                return Some(v4_bad_request(
+                    method,
+                    "manuscript source tree is empty",
+                    path,
+                    request_id,
+                ));
+            }
+            source_files.sort_by(|a, b| a.0.cmp(&b.0));
+            let archive = build_stored_zip(&source_files);
+            let len = archive.len();
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(Bytes::from(archive))
+            };
+            let mut resp = Response::new(body);
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            resp.headers_mut().insert(
+                CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"tofu-research-source.zip\""),
+            );
+            Some(resp)
         }
         ResearchRoute::RecordsList => {
             let limit: i64 = match query_param(query, "limit").filter(|s| !s.is_empty()) {

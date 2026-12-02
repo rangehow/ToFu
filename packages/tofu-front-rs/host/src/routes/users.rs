@@ -85,6 +85,9 @@ fn match_user_keys_path(path: &str) -> Option<String> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    if path == "/api/v4/users/logout" && *method == Method::POST {
+        return true;
+    }
     if path == "/api/v4/users/me/ui-language" && matches!(method, &Method::POST | &Method::PUT) {
         return true;
     }
@@ -108,6 +111,12 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/users/logout" {
+        if *method != Method::POST {
+            return None;
+        }
+        return Some(handle_logout(routes, method, headers, principal, request_id).await);
+    }
     if path == "/api/v4/users/me" {
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;
@@ -241,6 +250,71 @@ fn py_value_repr(value: &Value) -> String {
         Value::String(s) => py_single_quote_repr(s),
         other => other.to_string(),
     }
+}
+
+async fn handle_logout(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/logout";
+    if let Some(ctx) = principal {
+        if !ctx.key_id.is_empty() && !ctx.via_open_mode {
+            if let Some(owner_user_id) = ctx.owner_user_id {
+                let tenant_id = ctx.tenant_id.clone().unwrap_or_default();
+                let suffix = match random_hex(8) {
+                    Ok(hex) => hex,
+                    Err(msg) => {
+                        let err = RouteStorageError::new(
+                            "database_unavailable",
+                            msg,
+                            true,
+                            Some(100),
+                            None,
+                        );
+                        return v4_storage_problem(method, &err, instance, request_id, false);
+                    }
+                };
+                let mut cmd_payload = Map::new();
+                cmd_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+                cmd_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+                cmd_payload.insert(
+                    "credential_id".to_owned(),
+                    Value::String(ctx.key_id.clone()),
+                );
+                cmd_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
+                if let Err(error) = routes
+                    .command(
+                        "credential.revoke",
+                        cmd_payload,
+                        Some(format!(
+                            "credential.revoke:{owner_user_id}:{}:{suffix}",
+                            ctx.key_id
+                        )),
+                    )
+                    .await
+                {
+                    return v4_storage_problem(method, &error, instance, request_id, false);
+                }
+            }
+        }
+    }
+    let is_secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let cookie = if is_secure {
+        "tofu_session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Secure; HttpOnly; Path=/; SameSite=Lax"
+    } else {
+        "tofu_session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Path=/; SameSite=Lax"
+    };
+    let mut response = v4_json_response(method, StatusCode::OK, &json!({}), request_id);
+    if let Ok(val) = http::HeaderValue::from_str(cookie) {
+        response.headers_mut().append(http::header::SET_COOKIE, val);
+    }
+    response
 }
 
 async fn handle_me(

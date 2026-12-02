@@ -353,6 +353,27 @@ fn ensure_rows_array(value: Value) -> Result<Vec<Map<String, Value>>, ()> {
     Ok(rows)
 }
 
+pub(crate) async fn list_owned_folders(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<Vec<Value>, ()> {
+    let folders_path = routes.config_dir().join("folders.json");
+    let raw_text = match tokio::fs::read_to_string(&folders_path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let parsed: Value = serde_json::from_str(&raw_text).map_err(|_| ())?;
+    let rows = ensure_rows_array(parsed).map_err(|_| ())?;
+    let mut items = Vec::new();
+    for row in &rows {
+        if row_owner(row) == Some(owner_id) {
+            items.push(project_folder_view(row));
+        }
+    }
+    Ok(items)
+}
+
 async fn handle_list_folders(
     routes: &NativeRoutes,
     method: &Method,
@@ -365,34 +386,9 @@ async fn handle_list_folders(
         return v4_unauthorized(method, instance, request_id);
     };
 
-    let folders_path = routes.config_dir().join("folders.json");
-    let raw_text = match tokio::fs::read_to_string(&folders_path).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return v4_conditional_read_response(
-                method,
-                headers,
-                &json!({"items": []}),
-                request_id,
-            );
-        }
-        Err(_) => return v4_internal_error(method, "Internal server error", instance, request_id),
-    };
-
-    let parsed: Value = match serde_json::from_str(&raw_text) {
-        Ok(val) => val,
-        Err(_) => return v4_internal_error(method, "Internal server error", instance, request_id),
-    };
-    let Ok(rows) = ensure_rows_array(parsed) else {
+    let Ok(items) = list_owned_folders(routes, owner_id).await else {
         return v4_internal_error(method, "Internal server error", instance, request_id);
     };
-
-    let mut items = Vec::new();
-    for row in &rows {
-        if row_owner(row) == Some(owner_id) {
-            items.push(project_folder_view(row));
-        }
-    }
 
     v4_conditional_read_response(method, headers, &json!({"items": items}), request_id)
 }

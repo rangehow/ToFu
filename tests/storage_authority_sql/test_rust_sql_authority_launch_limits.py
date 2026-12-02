@@ -1,10 +1,4 @@
-"""Safety guards for launch APIs whose semantics are not yet ported.
-
-These are NOT parity/certification tests for PostgreSQL, co-container handoff
-or configured checkpoint control. Python supports those APIs. Until they are
-implemented here the Rust candidate must refuse before creating an authority,
-not ignore a required configuration and serve with weaker guarantees.
-"""
+"""Safety guards for Rust SQL authority launch validation."""
 from __future__ import annotations
 
 import json
@@ -13,17 +7,18 @@ import subprocess
 
 import pytest
 
-from tests.storage_authority_sql.test_rust_sql_authority_differential import rust_authority_binary
+from tests.support.rust_sql_authority import rust_authority_binary
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize('setting,value,diagnostic', [
-    ('TOFU_STORAGE_TEST_BACKEND', 'postgres', 'only the SQLite backend'),
+    ('TOFU_STORAGE_TEST_BACKEND', 'unknown', 'TOFU_STORAGE_TEST_BACKEND must be sqlite or postgres'),
+    ('TOFU_STORAGE_TEST_BACKEND', 'postgres', 'DSN'),
     ('TOFU_STORAGE_CONNECTION_FILE', '/unimplemented-handoff.json', 'connection-file mode'),
     ('TOFU_STORAGE_NATIVE_CHECKPOINT', '{}', 'invalid explicit SQL checkpoint configuration'),
 ])
-def test_unported_launch_requirement_cannot_be_silently_ignored(tmp_path, setting, value, diagnostic):
+def test_invalid_launch_requirement_cannot_be_silently_ignored(tmp_path, setting, value, diagnostic):
     root = tmp_path / 'must-not-open'
     environment = {
         'PATH': os.environ['PATH'],
@@ -42,5 +37,5 @@ def test_unported_launch_requirement_cannot_be_silently_ignored(tmp_path, settin
     assert completed.returncode != 0
     message = json.loads(completed.stdout)
     assert message['type'] == 'storage.error'
-    assert diagnostic in message['diagnostic']
+    assert diagnostic.lower() in message['diagnostic'].lower()
     assert not (root / 'data' / 'tofu.db').exists()

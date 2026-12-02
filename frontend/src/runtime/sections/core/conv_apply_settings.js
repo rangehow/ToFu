@@ -40,6 +40,11 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   }
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
+  if (settings.disabledTools !== undefined) {
+    conv.disabledTools = Array.isArray(settings.disabledTools)
+      ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
+      : [];
+  }
   if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
   if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
   if (settings._coordinatorSource !== undefined)

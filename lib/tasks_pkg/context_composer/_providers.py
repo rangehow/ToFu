@@ -1249,6 +1249,18 @@ def collect_context_blocks(
             _block('project_path_change', project_path_change,
                    instance=project_path_change_id.removeprefix('project_path_change_'))
         )
+    tool_delta_content, tool_delta_instance, tool_delta_reason, tool_delta_prov = (
+        _tool_catalog_delta_block(request, messages)
+    )
+    if tool_delta_content and tool_delta_instance:
+        task["_toolCatalogDelta"] = tool_delta_prov
+        blocks.append(
+            _block('tool_catalog_delta', tool_delta_content,
+                   instance=tool_delta_instance,
+                   provenance=tool_delta_prov)
+        )
+    else:
+        task.pop("_toolCatalogDelta", None)
     disclosed, disclosed_reason, disclosed_provenance = _disclosed_tools_delta(
         request)
     blocks.append(
@@ -1361,6 +1373,83 @@ def _deferred_capabilities_block(
 
 _DISCLOSED_TOOLS_MAX_SHOWN = 16
 _DISCLOSED_TOOLS_MAX_ARGS = 8
+
+
+def _history_disclosed_tool_names(
+    task: dict[str, Any], messages: list[dict[str, Any]] | None,
+) -> list[str]:
+    """Collect tool names previously disclosed or invoked in this conversation."""
+    names: set[str] = set()
+    try:
+        from lib.tools.disclosure_state import disclosed_entries
+        for entry in disclosed_entries(task):
+            name = str(entry.get('name') or '').strip()
+            if name:
+                names.add(name)
+    except Exception:
+        pass
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        for call in msg.get('tool_calls') or ():
+            if isinstance(call, dict):
+                fn = call.get('function')
+                cname = (fn.get('name') if isinstance(fn, dict) else '') or call.get('name')
+                if isinstance(cname, str) and cname.strip():
+                    names.add(cname.strip())
+        content = msg.get('content')
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get('type') in ('tool_use', 'function_call'):
+                    cname = block.get('name')
+                    if isinstance(cname, str) and cname.strip():
+                        names.add(cname.strip())
+    return sorted(names)
+
+
+def _tool_catalog_delta_block(
+    request: ComposeRequest, messages: list[dict[str, Any]] | None,
+) -> tuple[str, str, str, dict]:
+    """Compute append-only tail `<tool_catalog_delta>` via Rust."""
+    if 'tool_catalog_delta' in request.disabled_blocks:
+        return '', '', 'disabled', {}
+    task = request.task if isinstance(request.task, dict) else {}
+    previous_baseline = task.get('_toolLifecycleBaseline')
+    if not isinstance(previous_baseline, dict):
+        return '', '', 'initial_turn', {}
+    catalog = task.get('_executable_tool_catalog')
+    if not isinstance(catalog, list):
+        return '', '', 'no_tool_change', {}
+    current_exec = sorted({
+        str(((t.get('function') or {}).get('name')
+             if isinstance(t.get('function'), dict) else '')
+            or t.get('name') or '').strip()
+        for t in catalog if isinstance(t, dict)
+    } - {''})
+    gateway = ('execute' if _capability_available(request, 'execute') else
+               'execute_tools' if _capability_available(request, 'execute_tools') else '')
+    from lib.tools.gateway import compute_tool_catalog_delta
+    res = compute_tool_catalog_delta({
+        'previous_baseline': previous_baseline,
+        'current_executable_names': current_exec,
+        'current_wire_names': sorted(request.tool_names or ()),
+        'current_disabled_tools': list(task.get('_disabledTools') or ()),
+        'current_plan_mode': bool((task.get('config') or {}).get('planMode') is True),
+        'disabled_catalog_names': list(task.get('_disabledCatalogToolNames') or ()),
+        'plan_blocked_names': list(task.get('_planBlockedToolNames') or ()),
+        'disclosed_names': _history_disclosed_tool_names(task, messages),
+        'soft_revoked_wire_names': list(task.get('_softRevokedWireToolNames') or ()),
+        'prefix_preserved': bool(task.get('_toolPrefixPreserved')),
+        'gateway': gateway,
+    })
+    if not res.get('has_delta'):
+        return '', '', str(res.get('reason') or 'no_tool_change'), {}
+    return (
+        str(res.get('content') or ''),
+        str(res.get('instance') or ''),
+        '',
+        dict(res.get('provenance') or {}),
+    )
 
 
 def _disclosed_tools_delta(request: ComposeRequest) -> tuple[str, str, dict]:

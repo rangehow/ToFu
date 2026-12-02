@@ -1,33 +1,13 @@
-"""GitHub REST client for the channel adapter (docs/CHANNELS.md C8).
-
-Responsibility: one owner's authenticated, serial requests against the GitHub
-REST API: the pinned ``X-GitHub-Api-Version``, conditional requests
-(``If-None-Match`` / ``If-Modified-Since`` → ``304``), ``Link`` header
-pagination (pages are never constructed by hand), redirects that repeat the
-same request on the same origin (a POST is never turned into a GET; the token
-never leaves the configured origin), and typed refusals: ``401`` →
-``GitHubAuthError``; a primary or secondary rate limit → ``GitHubRateLimited``
-with the protocol's resume time (``retry-after``, ``x-ratelimit-reset``, or
-the documented one-minute minimum). The token is read from its source per
-request and appears only in the ``Authorization`` header: never in URLs,
-logs, exception text or return values.
-
-Entry points: ``GitHubClient``, ``GitHubResponse``, ``http_transport``,
-``rate_limit_resume_ms``, ``iso_seconds``, ``parse_time_ms``. Dependencies:
-``lib.http_transport.client`` (production transport only; tests inject a fake
-transport, so no test reaches the network).
-"""
+"""GitHub REST client for the channel adapter (docs/CHANNELS.md C8, Rust time/link/rate-limit helpers)."""
 from __future__ import annotations
 
-import email.utils
 import json
-import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import GITHUB, ChannelError
 from lib.channels.store import now_ms
 
@@ -35,7 +15,6 @@ API_VERSION = GITHUB['apiVersion']
 DEFAULT_API_BASE_URL = GITHUB['defaultApiBaseUrl']
 SECONDARY_RATE_LIMIT_WAIT_MS = int(GITHUB['secondaryRateLimitWaitS']) * 1000
 _REDIRECT_STATUSES = frozenset({301, 302, 307, 308})
-_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="([^"]+)"')
 
 
 class GitHubError(ChannelError):
@@ -95,13 +74,9 @@ class GitHubResponse:
         return http_date_ms(self.header('date'))
 
     def link(self, rel: str) -> str:
-        for url, name in _LINK_RE.findall(self.header('link')):
-            if name == rel:
-                return url
-        return ''
+        return _rust('channels.github.parse_link_rel', {'header': self.header('link'), 'rel': rel})['url']
 
     def message(self) -> str:
-        """GitHub's error ``message`` field, when the body carries one."""
         try:
             value = self.json()
         except ValueError:
@@ -113,7 +88,6 @@ Transport = Callable[[str, str, dict[str, str], 'bytes | None'], GitHubResponse]
 
 
 def http_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> GitHubResponse:
-    """Production transport: the shared proxy-aware client, redirects left to the caller."""
     from lib.http_transport.client import http_request
     response = http_request(method, url, headers=headers, data=body, allow_redirects=False)
     try:
@@ -125,53 +99,31 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
 
 
 def iso_seconds(ms: int) -> str:
-    """GitHub's ``since`` timestamp format (``YYYY-MM-DDTHH:MM:SSZ``, UTC, whole seconds)."""
-    return datetime.fromtimestamp(int(ms) // 1000, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return _rust('channels.github.iso_seconds', {'ms': int(ms)})['iso']
 
 
 def parse_time_ms(value: Any) -> int | None:
     if not isinstance(value, str) or not value:
         return None
-    try:
-        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return int(parsed.timestamp() * 1000)
+    return _rust('channels.github.parse_time_ms', {'value': value})['ms']
 
 
 def http_date_ms(value: str) -> int | None:
     if not value:
         return None
-    try:
-        return int(email.utils.parsedate_to_datetime(value).timestamp() * 1000)
-    except (TypeError, ValueError):
-        return None
+    return _rust('channels.github.http_date_ms', {'value': value})['ms']
 
 
 def rate_limit_resume_ms(response: GitHubResponse, now: int) -> int | None:
-    """When a 403/429 is a rate limit, the earliest time GitHub allows a retry.
-
-    Order of the REST rate-limit rules: ``retry-after`` seconds; else
-    ``x-ratelimit-remaining: 0`` → ``x-ratelimit-reset`` (UTC epoch seconds);
-    else a 429 or a secondary-rate-limit message → wait at least one minute.
-    A plain 403 (permission, locked conversation) is not a rate limit. The
-    reset is GitHub's clock, so the wait is measured against the response's
-    ``Date`` and applied to this host's clock (a skewed local clock must not
-    turn the wait into a retry loop).
-    """
-    if response.status not in (403, 429):
-        return None
-    retry_after = response.header('retry-after')
-    if retry_after.isdigit():
-        return now + int(retry_after) * 1000
-    reset = response.header('x-ratelimit-reset')
-    if response.header('x-ratelimit-remaining') == '0' and reset.isdigit():
-        return now + max(0, int(reset) * 1000 - (response.date_ms or now))
-    if response.status == 429 or 'rate limit' in response.message().lower():
-        return now + SECONDARY_RATE_LIMIT_WAIT_MS
-    return None
+    return _rust('channels.github.rate_limit_resume_ms', {
+        'status': response.status,
+        'retry_after': response.header('retry-after'),
+        'remaining': response.header('x-ratelimit-remaining'),
+        'reset': response.header('x-ratelimit-reset'),
+        'date_ms': response.date_ms,
+        'message': response.message() if response.status in (403, 429) else '',
+        'now': int(now),
+    })['resume_ms']
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -180,8 +132,6 @@ def _origin(url: str) -> tuple[str, str]:
 
 
 class GitHubClient:
-    """Serial REST calls for one owner. ``token`` returns the secret per request."""
-
     def __init__(self, base_url: str, token: Callable[[], str], *,
                  transport: Transport | None = None, clock: Callable[[], int] = now_ms):
         self.base_url = base_url.rstrip('/')
@@ -193,7 +143,6 @@ class GitHubClient:
     def request(self, method: str, path: str, *, params: dict[str, Any] | None = None,
                 payload: dict[str, Any] | None = None, etag: str = '', if_modified_since: str = '',
                 allow_missing: bool = False) -> GitHubResponse:
-        """One request; ``path`` is API-relative or an absolute ``Link``/redirect URL."""
         url = path if path.startswith(('https://', 'http://')) else self.base_url + path
         if params:
             url += ('&' if '?' in url else '?') + urlencode(params)
@@ -219,7 +168,6 @@ class GitHubClient:
                 raise GitHubUnavailable(type(error).__name__) from None
             location = response.header('location')
             if response.status in _REDIRECT_STATUSES and location:
-                # GitHub's REST guidance: repeat the request at the new location.
                 url = urljoin(url, location)
                 if _origin(url) != self._origin:
                     raise GitHubHTTPError(response.status, 'GitHub redirected to another origin')
@@ -244,7 +192,6 @@ class GitHubClient:
 
     def pages(self, path: str, params: dict[str, Any], *, etag: str = '',
               if_modified_since: str = '', allow_missing: bool = False) -> Iterator[GitHubResponse]:
-        """The first response (possibly 304/404), then every ``Link: rel="next"`` page."""
         response = self.request('GET', path, params=params, etag=etag,
                                 if_modified_since=if_modified_since, allow_missing=allow_missing)
         yield response

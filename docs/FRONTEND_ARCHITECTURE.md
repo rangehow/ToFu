@@ -23,9 +23,18 @@ fine-grained DOM patching on `update()`, scopes imperative listeners to an
 `AbortController` torn down in `dispose()`, and exposes mounted surfaces through
 `getMountedSurfaces()`. New surfaces stay behind lazy dynamic feature imports
 (never statically imported from `main.ts`) so the startup gzip budget
-(`BUILD_MAIN_MAX_KIB = 628 KiB`) is unaffected. `frontend/src/surfaces/world-empty/`
-is the first production consumer, mounted inside the lazy `features/world` chunk
-and tested in isolation (`world-empty.test.ts`). Shell landmarks in `index.html`
+(`BUILD_MAIN_MAX_KIB = 628 KiB`) is unaffected. `frontend/src/surfaces/world-empty/`, `frontend/src/surfaces/onboarding/`, and
+`frontend/src/surfaces/log-clean/` are production consumers mounted lazily via
+dynamic `import()` so returning users and short pastes never download `lit-html`
+or surface views on first screen (`onboarding.js` and `log-clean.js` are retired
+from eager `app-runtime.js`; synchronous gates in `application.ts` preserve the
+`.modal-overlay.open` / `_obClose` E2E dismissal contract and `< 5` line fast
+path). In addition, `artifacts.js` (~50 KiB) plus its delivery/review presenters
+are declared as the `artifacts` lazy bundle (`artifacts-runtime.generated.js`)
+behind the lightweight `artifacts_proxy.js` facade: conversations with
+`hasArtifacts === false` skip chunk fetching entirely while epoch fencing
+prevents mid-load hydration races, restoring `frontend/src/main.ts` to ~610 KiB
+gzip (safely below the 628 KiB strict ceiling). Shell landmarks in `index.html`
 also carry `data-surface` / `data-surface-owner` attributes so `designs/ui-lab/audit.py`
 can map any visual finding directly back to its owning source file.
 
@@ -33,7 +42,9 @@ can map any visual finding directly back to its owning source file.
 toolchains, add framework runtime weight to startup bundles, and conflict with
 existing native-first `frontend/src/ui/` controls; continuing to author new
 interactive cards with raw `innerHTML` templates loses fine-grained focus
-preservation and makes provenance ad-hoc.
+preservation and makes provenance ad-hoc; raising `BUILD_MAIN_MAX_KIB` above
+628 KiB would normalize startup bloat instead of splitting demand-loaded
+surfaces (`onboarding`, `log-clean`, `artifacts`) out of eager `app-runtime.js`.
 
 ## Optional plugin page delivery
 

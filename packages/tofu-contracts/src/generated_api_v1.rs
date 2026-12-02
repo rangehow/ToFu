@@ -17624,6 +17624,12 @@ pub struct ConversationSyncV3TurnProvenance {
         skip_serializing_if = "Option::is_none"
     )]
     pub related_conversations: Option<ConversationSyncV3JsonObject>,
+    #[serde(
+        rename = "toolCatalogDelta",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_catalog_delta: Option<ConversationSyncV3JsonObject>,
 }
 
 /// Selected-slot compiler evidence, not provider hidden computation or catalog inference.

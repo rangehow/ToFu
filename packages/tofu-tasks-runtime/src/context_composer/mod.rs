@@ -75,10 +75,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_60_unique_specs() {
+    fn registry_has_61_unique_specs() {
         let res = dispatch("context.registry_specs", &json!({})).unwrap();
         let specs = res["specs"].as_array().unwrap();
-        assert_eq!(specs.len(), 60);
+        assert_eq!(specs.len(), 61);
+        let found = registry::lookup_block_spec("tool_catalog_delta_abcdef012345");
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().id, "tool_catalog_delta");
     }
 
     #[test]

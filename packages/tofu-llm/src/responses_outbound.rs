@@ -280,23 +280,59 @@ pub fn convert_tool_choice(
         }));
     }
     if let Some(obj) = choice.as_object() {
-        if obj.get("type").and_then(Value::as_str) == Some("function") {
-            let name = obj
-                .get("function")
-                .and_then(Value::as_object)
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let kind = if custom_execute && name == "execute" {
-                "custom"
-            } else {
-                "function"
-            };
-            let truncated = truncate_name(name, reverse)?;
-            return Ok(json!({
-                "type": kind,
-                "name": truncated,
-            }));
+        match obj.get("type").and_then(Value::as_str) {
+            Some("function") => {
+                let name = obj
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let kind = if custom_execute && name == "execute" {
+                    "custom"
+                } else {
+                    "function"
+                };
+                let truncated = truncate_name(name, reverse)?;
+                return Ok(json!({
+                    "type": kind,
+                    "name": truncated,
+                }));
+            }
+            Some("allowed_tools") => {
+                let mode = obj
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                let mut converted_tools = Vec::new();
+                if let Some(arr) = obj.get("tools").and_then(Value::as_array) {
+                    for entry in arr {
+                        let Some(eobj) = entry.as_object() else {
+                            continue;
+                        };
+                        let name = eobj.get("name").and_then(Value::as_str).unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let kind = if custom_execute && name == "execute" {
+                            "custom"
+                        } else {
+                            eobj.get("type").and_then(Value::as_str).unwrap_or("function")
+                        };
+                        let truncated = truncate_name(name, reverse)?;
+                        converted_tools.push(json!({
+                            "type": kind,
+                            "name": truncated,
+                        }));
+                    }
+                }
+                return Ok(json!({
+                    "type": "allowed_tools",
+                    "mode": mode,
+                    "tools": converted_tools,
+                }));
+            }
+            _ => {}
         }
     }
     Ok(choice.clone())

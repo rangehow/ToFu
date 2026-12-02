@@ -13,17 +13,23 @@
 //! `tofu_search._native` extension. Kernels are single-threaded and release
 //! the GIL; callers own concurrency.
 
+#![forbid(unsafe_code)]
+
 pub mod authority;
 pub mod bm25;
 pub mod chars;
 pub mod citations;
 pub mod core;
 pub mod dedup;
+pub mod engine_ops;
 pub mod formatting;
 pub mod fusion;
+pub mod host_search;
 pub mod html;
+pub mod http_fetch;
 pub mod json_lite;
 pub mod lexical;
+pub mod mcp_server;
 pub mod passages;
 pub mod providers_api;
 #[rustfmt::skip]
@@ -32,8 +38,12 @@ pub mod pyre;
 pub mod pyurl;
 pub mod quality;
 pub mod query_plan;
+pub mod readability;
+pub mod readers;
 pub mod rerank;
+pub mod safety;
 pub mod structured;
+pub mod travel;
 #[rustfmt::skip]
 pub mod unicode_tables;
 pub mod urlkey;

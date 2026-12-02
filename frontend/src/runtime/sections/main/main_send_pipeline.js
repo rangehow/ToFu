@@ -317,6 +317,21 @@ async function sendMessage() {
     showToast(t('boot.sendPaused'), 'info');
     return;
   }
+  // Local composer slash command: `/tools` opens the conversation tools
+  // manager popover directly without sending a chat message.
+  {
+    const _slashInput = document.getElementById('userInput');
+    const _slashText = (_slashInput?.value || '').trim().toLowerCase();
+    if ((_slashText === '/tools' || _slashText === '/mcp')
+        && pendingImages.length === 0 && pendingVideos.length === 0) {
+      if (_slashInput) {
+        _slashInput.value = '';
+        _slashInput.style.height = 'auto';
+      }
+      runtimeScope.toggleConvToolsPopover?.(null, _slashText === '/mcp' ? 'mcp' : '');
+      return;
+    }
+  }
   /* A stale restore can carry both flags. Plan wins so direct artifact
    * generation cannot bypass the backend's read-only authority. */
   if (imageGenMode && !planMode) {
@@ -383,8 +398,10 @@ async function _submitComposerDraft() {
     return;
   }
 
-  if (_pendingLogClean) {
-    const cleanup = _pendingLogClean;
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
+    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  if (pendingLogClean) {
+    const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
     const applyCleanup = await showConfirm(
       t('send.logNoiseConfirm', {
@@ -402,7 +419,11 @@ async function _submitComposerDraft() {
         'success',
       );
     }
-    hideLogCleanBanner();
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
+      runtimeScope.hideLogCleanBanner();
+    } else if (typeof hideLogCleanBanner === 'function') {
+      hideLogCleanBanner();
+    }
   }
 
   if (pendingVideos.length > 0 && typeof _waitForPendingVideos === 'function') {

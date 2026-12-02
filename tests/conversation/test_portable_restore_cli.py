@@ -142,24 +142,40 @@ def test_sql_frame_preflight_blocks_confirmation(source, tmp_path, monkeypatch, 
 
 
 def test_rotated_authenticated_handoff_requires_new_preview(source, tmp_path, monkeypatch, capsys):
+    import socketserver
     import threading
     from lib.conv_ref.portable_restore_cli import main
     from lib.storage.connection_file import write_connection_file
-    from lib.storage_authority_sql.server import create_server
-    from lib.storage_authority_sql.worker_control import WorkerControl
+    from lib.storage.protocol import PROTOCOL_VERSION, recv_frame, send_frame
 
-    class Backend:
-        worker_control = WorkerControl()
-        commands = []
+    commands: list[str] = []
+    state = {'token': 'a' * 48}
 
-        def health(self):
-            return {'ready': True, 'backend': 'sqlite'}
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            req = recv_frame(self.request)
+            if req.get('auth') != state['token']:
+                send_frame(self.request, {
+                    'protocol': PROTOCOL_VERSION, 'request_id': req.get('request_id', ''),
+                    'ok': False, 'error': {'code': 'database_unauthorized', 'message': 'bad token'},
+                })
+                return
+            kind = req.get('kind')
+            if kind == 'health':
+                result = {'ready': True, 'backend': 'sqlite'}
+            elif kind == 'command':
+                commands.append(str(req.get('operation') or ''))
+                result = None
+            else:
+                result = None
+            send_frame(self.request, {
+                'protocol': PROTOCOL_VERSION, 'request_id': req.get('request_id', ''),
+                'ok': True, 'result': result,
+            })
 
-        def query(self, *_):
-            return None
-
-        def command(self, *args, **kwargs):
-            self.commands.append(args[0])
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
 
     export, *_ = source
     archive = tmp_path / 'fixture.json'
@@ -170,8 +186,7 @@ def test_rotated_authenticated_handoff_requires_new_preview(source, tmp_path, mo
     monkeypatch.setattr('runtime_path_policy.get_runtime_base', lambda: str(tmp_path))
     monkeypatch.setenv('TOFU_DEPLOYMENT_MODE', 'personal')
     monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'sqlite')
-    backend = Backend()
-    server = create_server(backend, 'a' * 48)
+    server = Server(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     args = [str(archive), '--owner', '71', '--connection-file', str(handoff),
@@ -184,13 +199,13 @@ def test_rotated_authenticated_handoff_requires_new_preview(source, tmp_path, mo
         publish('a' * 48)
         assert main(['preview', *args]) == 0
         before = json.loads(capsys.readouterr().out)
-        server.token = 'b' * 48
+        state['token'] = 'b' * 48
         publish('b' * 48)
         assert main(['apply', *args, '--confirm', before['confirmation']]) == 1
         rejected = capsys.readouterr()
         assert 'apply_confirmation_does_not_match' in rejected.err
         assert json.loads(rejected.out)['target'] == before['target']
-        assert not backend.commands
+        assert not commands
         assert main(['preview', *args]) == 0
         assert json.loads(capsys.readouterr().out)['confirmation'] != before['confirmation']
     finally:

@@ -269,3 +269,66 @@ def test_standalone_crate_manifest_and_design_principle_3():
         text = rs_file.read_text(encoding='utf-8')
         assert 'available_parallelism' not in text, f'DP3 violation in {rs_file}'
         assert 'num_cpus' not in text, f'DP3 violation in {rs_file}'
+
+
+def test_auto_build_rebuilds_when_cached_binary_is_older_than_sources(
+    monkeypatch, tmp_path,
+):
+    """Cold Green Spine checkouts rebuild stale binaries under a repo-hashed flock cache."""
+    import os
+
+    rust_dir = tmp_path / 'crate'
+    src_dir = rust_dir / 'src'
+    src_dir.mkdir(parents=True)
+    (rust_dir / 'Cargo.toml').write_text('[package]\nname = "dummy"\nversion = "0.1.0"\n', encoding='utf-8')
+    rs_file = src_dir / 'lib.rs'
+    rs_file.write_text('// updated\n', encoding='utf-8')
+    os.utime(rs_file, (2000, 2000))
+
+    temp_root = tmp_path / 'tmp'
+    temp_root.mkdir()
+
+    monkeypatch.setattr(bridge, '_RUST_DIR', rust_dir)
+    monkeypatch.setattr(bridge, '_cached_auto_bin', '')
+    monkeypatch.setattr(bridge.tempfile, 'gettempdir', lambda: str(temp_root))
+    monkeypatch.setattr(
+        bridge.shutil, 'which',
+        lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+    )
+
+    built_calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        built_calls.append(list(cmd))
+        target_dir = Path(cmd[cmd.index('--target-dir') + 1])
+        out = target_dir / 'debug' / bridge._BIN_NAME
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text('#!/bin/sh\n', encoding='utf-8')
+        out.chmod(0o755)
+        os.utime(out, (3000, 3000))
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+
+    monkeypatch.setattr(bridge.subprocess, 'run', fake_run)
+
+    first = Path(bridge._auto_build_cli())
+    assert len(built_calls) == 1
+    assert first.is_file()
+    assert (first.parents[1] / '.tofu-tasks-core-build.lock').is_file()
+
+    # Stale cached binary (older than src/lib.rs) must trigger a fresh rebuild.
+    os.utime(first, (1000, 1000))
+    monkeypatch.setattr(bridge, '_cached_auto_bin', '')
+
+    second = Path(bridge._auto_build_cli())
+    assert len(built_calls) == 2
+    assert second.stat().st_mtime >= rs_file.stat().st_mtime
+
+    # When both binary and cargo are absent, resolve_cli_bin fails closed.
+    monkeypatch.setattr(bridge, '_explicit_bin', '')
+    monkeypatch.setattr(bridge, '_initial_path_bin', '')
+    monkeypatch.setattr(bridge, '_cached_auto_bin', '')
+    monkeypatch.setattr(bridge, '_TASKS_PKG_DIR', tmp_path / 'empty_pkg')
+    monkeypatch.setattr(bridge, '_REPO_ROOT', tmp_path / 'empty_repo')
+    monkeypatch.setattr(bridge.shutil, 'which', lambda _name: None)
+    with pytest.raises(RuntimeError, match='tofu-tasks-core-cli'):
+        bridge.resolve_cli_bin()

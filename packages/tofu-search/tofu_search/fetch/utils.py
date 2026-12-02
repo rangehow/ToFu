@@ -4,10 +4,10 @@ Extracted from chatui lib/fetch.py to keep the main module focused on fetch logi
 All symbols are re-imported by tofu_search.fetch for backward compatibility.
 """
 
+import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 import ipaddress
-import os
 import re
 import socket
 import ssl
@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import requests
 import urllib3
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.fetch.cache import (
     _FetchCache, begin_cache_send, current_blocked_url, finish_cache_send,
@@ -275,223 +276,53 @@ _html_head_cache = _FetchCache(ttl=600, max_size=300, name='HtmlHead')
 
 
 # ═══════════════════════════════════════════════════════
-#  反爬检测
+#  反爬检测 / 登录墙 / 编码 / SPA / URL 规范化 / SSRF 辅助 (delegated to Rust safety.rs)
 # ═══════════════════════════════════════════════════════
 
 def _is_bot_protection(html_text):
-    """Detect bot-protection / challenge pages from raw HTML.
-
-    Checks the HTML source for indicators of Cloudflare, Akamai, DDoS-Guard,
-    and other bot-protection services.  No length ceiling — modern Cloudflare
-    challenge pages routinely exceed 8 KB with inline JS/CSS.
-    """
+    """Detect bot-protection / challenge pages from raw HTML via Rust."""
     if not html_text:
         return False
-    # Only scan the first 50 KB — sufficient for all challenge pages while
-    # avoiding perf issues on very large HTML documents.
-    lower = html_text[:51200].lower()
-    indicators = (
-        'probe.js', '/challenge', 'captcha', 'cf-browser-verification',
-        'just a moment', 'checking your browser', 'ddos-guard',
-        '_cf_chl', 'cf_chl_opt', 'turnstile', 'bot detection',
-        'security check', 'security verification',
-        'please wait', 'verify you are human', 'access denied',
-        'attention required', 'enable javascript and cookies',
-        'ray id:', 'performance &amp; security by',
-        'performance & security by cloudflare',
-        'checking if the site connection is secure',
-        'not a robot', 'verifying that you are',
-        # Chinese variants
-        '正在进行安全验证', '验证您不是自动程序', '安全服务防护',
-        '人机验证', '正在检查您的浏览器', '正在检查浏览器',
-    )
-    matched = sum(1 for s in indicators if s in lower)
-    if matched >= 1:
-        m = re.search(r'<body[^>]*>(.*?)</body>', html_text, re.DOTALL | re.I)
-        # Small body + indicator = challenge page
-        if not m or len(m.group(1).strip()) < 200:
-            return True
-        # 2+ indicators in a modest body = still very likely a challenge page
-        if matched >= 2 and len(m.group(1).strip()) < 3000:
-            return True
-    m = re.search(r'<body[^>]*>(.*?)</body>', html_text, re.DOTALL | re.I)
-    if m and len(m.group(1).strip()) < 30 and '<script' in lower:
-        return True
-    return False
-
-
-# ── Post-extraction bot-content detection ──
-# Catches pages where _is_bot_protection missed the HTML check (e.g. large
-# HTML, new Cloudflare variants) but the *extracted text* is clearly a
-# challenge / verification page.  Real articles extract to 500+ chars;
-# bot protection pages typically extract to ~50-300 chars.
-_BOT_TEXT_PATTERNS = (
-    'ray id:', 'security verification', 'verify you are human',
-    'checking your browser', 'please complete the security check',
-    'enable javascript and cookies',
-    'checking if the site connection is secure',
-    'this process is automatic',
-    'performance & security by cloudflare',
-    'performance and security by cloudflare',
-    'attention required', 'ddos protection by',
-    'just a moment', 'access denied',
-    'cf-browser-verification',
-    # ── JS-wall / robot-check / redirect stubs. Only matched against ≤600-char
-    #    extractions (see _is_bot_extracted_text), so these short phrases carry
-    #    very low false-positive risk — real articles extract far longer. ──
-    'not a robot', 'verifying that you are', 'verify that you',
-    'javascript is disabled', 'enable javascript', 'requires javascript',
-    "required part of this site", 'does not redirect automatically',
-    # ── Chinese variants (Cloudflare / bot-protection localized) ──
-    '正在进行安全验证', '安全验证', '验证您不是自动程序',
-    '安全检查', '请完成安全验证', '请稍候', '正在检查您的浏览器',
-    '正在检查浏览器', '安全服务防护', 'ddos防护', '人机验证',
-)
-
-
-_LOGIN_WALL_PATTERNS = (
-    # URL / host markers that land in extracted text of SSO redirect pages
-    'ssosv.', 'sson/login', '/sso/web/auth', 'passport.', 'accounts.google',
-    # Technical fingerprints of an SSO login bundle. These matter because a
-    # login page can be LONG (the observed one extracts to ~1900 chars, mostly
-    # inlined bootstrap JS) while carrying only ONE human-readable login phrase
-    # — corroboration has to come from somewhere, and the auth bundle's own
-    # identifiers are the most reliable second witness.
-    'sso.auth.fe', 'qr code login', 'code_challenge',
-    "get('client_id')", 'localstorage.getitem(\'_username\')',
-    # English login-form vocabulary
-    'forgot password', 'login center', 'sign in to continue',
-    'log in to continue', 'please log in', 'please sign in',
-    # Chinese login-form vocabulary
-    '忘记密码', '二维码登录', '扫码登录', '登录您的账号', '请先登录',
-    '账号登录', '密码登录', '登录后查看',
-)
+    return bool(_rb.call('safety', {'action': 'is_bot_protection_html', 'html': html_text[:60000]}))
 
 
 def _looks_like_login_wall(text):
-    """True when extracted text is a login/SSO wall rather than page content.
-
-    A login wall is a COMPLETE page, so "we got non-empty text" cannot
-    distinguish it from a successful fetch — that conflation is what made an
-    authenticated replay report the wall as its result. The judgement is
-    therefore on the CONTENT, and length-bounded: a real article that merely
-    mentions "忘记密码" in passing must not be misread as a wall, whereas a
-    genuine wall is short (the observed SSO page extracts to ~25-1900 chars).
-
-    Two or more independent markers are required past the very-short range, so
-    a single incidental phrase in a longer page cannot trip it.
-    """
+    """True when extracted text is a login/SSO wall via Rust."""
     if not text:
         return False
-    stripped = text.strip()
-    if len(stripped) > 4000:          # real content — never a bare wall
-        return False
-    lower = stripped.lower()
-    hits = [p for p in _LOGIN_WALL_PATTERNS if p in lower]
-    if not hits:
-        return False
-    # Very short + any marker = wall. Longer = demand corroboration.
-    return len(stripped) <= 600 or len(hits) >= 2
+    return bool(_rb.call('safety', {'action': 'looks_like_login_wall', 'text': text[:5000]}))
 
 
 def _is_bot_extracted_text(text):
-    """Detect bot-protection pages from *extracted* text (post-extraction).
-
-    Only checks short extractions (≤600 chars) — real content is longer.
-    Returns True if the text looks like a bot-protection / challenge page.
-    """
+    """Detect bot-protection pages from extracted text via Rust."""
     if not text or len(text) > 600:
         return False
-    lower = text.lower()
-    return any(p in lower for p in _BOT_TEXT_PATTERNS)
-
-
-# ═══════════════════════════════════════════════════════
-#  编码检测
-# ═══════════════════════════════════════════════════════
-
-# A declared BOM outranks every charset guess (HTML5 encoding sniffing).
-# UTF-32LE must precede UTF-16LE because its BOM starts with the shorter one.
-_UNICODE_BOMS = (
-    (b'\x00\x00\xfe\xff', 'utf-32'),
-    (b'\xff\xfe\x00\x00', 'utf-32'),
-    (b'\xef\xbb\xbf', 'utf-8-sig'),
-    (b'\xfe\xff', 'utf-16'),
-    (b'\xff\xfe', 'utf-16'),
-)
+    return bool(_rb.call('safety', {'action': 'is_bot_extracted_text', 'text': text}))
 
 
 def _decode_bytes(raw, hint):
-    for bom, encoding in _UNICODE_BOMS:
-        if raw.startswith(bom):
-            try:
-                return raw.decode(encoding)
-            except UnicodeDecodeError as e:
-                logger.debug('[Fetch] BOM decode failed for encoding=%s: %s',
-                             encoding, e, exc_info=True)
-                break
-    meta_enc = None
-    try:
-        m = re.search(rb'charset\s*=\s*["\']?\s*([A-Za-z0-9_-]+)', raw[:4096], re.I)
-        if m: meta_enc = m.group(1).decode('ascii', errors='ignore')
-    except Exception as e:
-        logger.debug('[Fetch] charset meta-tag extraction failed for encoding hint=%s: %s', hint, e, exc_info=True)
-    CATCHALL = frozenset({'iso-8859-1','latin-1','latin1','ascii','us-ascii'})
-    cands = []
-    if meta_enc: cands.append(meta_enc)
-    cands.append('utf-8')
-    if hint and hint.lower().replace('_','-') not in CATCHALL: cands.append(hint)
-    cands.extend(['gb18030','gbk','big5','latin-1'])
-    seen = set()
-    for enc in cands:
-        if not enc: continue
-        k = enc.lower().replace('_','-')
-        if k in seen: continue
-        seen.add(k)
-        try: return raw.decode(enc)
-        except Exception as e:
-            logger.debug('[Fetch] decode attempt failed for encoding=%s: %s', enc, e, exc_info=True)
-    return raw.decode('utf-8', errors='replace')
+    if not raw:
+        return ''
+    return _rb.call('extract-html', {
+        'action': 'decode_bytes',
+        'raw_b64': base64.b64encode(bytes(raw)).decode('ascii'),
+        'hint': str(hint or ''),
+    })
 
 
-# ═══════════════════════════════════════════════════════
-#  SPA detection helpers
-# ═══════════════════════════════════════════════════════
-
-# 已知需要 JS 渲染才能获取内容的 SPA 域名
 SPA_DOMAINS = frozenset({
     'feishu.cn', 'open.feishu.cn', 'larksuite.com',
-    'notion.so', 'notion.site',
-    'yuque.com',
-    'docs.google.com',
-    'airtable.com',
-    'figma.com',
-    'miro.com',
-    'app.slack.com',
-    'web.telegram.org',
-    'trello.com',
-    'canva.com',
-    'v0.dev',
-    'volcengine.com',
+    'notion.so', 'notion.site', 'yuque.com', 'docs.google.com',
+    'airtable.com', 'figma.com', 'miro.com', 'app.slack.com',
+    'web.telegram.org', 'trello.com', 'canva.com', 'v0.dev', 'volcengine.com',
 })
 
+
 def _is_known_spa(url):
-    """检查 URL 是否属于已知需要 JS 渲染的 SPA 域名。"""
-    try:
-        host = urlparse(url).netloc.lower()
-        return any(host == d or host.endswith('.' + d) for d in SPA_DOMAINS)
-    except Exception as e:
-        logger.debug('[Fetch] SPA domain check failed for url=%s: %s', url[:80], e, exc_info=True)
-        return False
+    return bool(_rb.call('safety', {'action': 'is_known_spa_domain', 'url': str(url or '')}))
 
 
 def _looks_like_spa_shell(raw_html, extracted_text, *, signals=None):
-    """Use the restored extraction DOM, including roots beyond a large head.
-
-    Core passes call-local signals from its existing parse. Direct diagnostic
-    callers reuse that owner lazily instead of matching application examples
-    inside script strings or inventing a separate visibility policy.
-    """
     if not raw_html:
         return False
     from tofu_search.fetch.html_rendering import needs_rendering
@@ -506,103 +337,15 @@ def _looks_like_spa_shell(raw_html, extracted_text, *, signals=None):
     return needs_rendering(len(html), extracted_text, signals)
 
 
-# ═══════════════════════════════════════════════════════
-#  Code-hosting URL normalization (GitHub/GitLab/Bitbucket → raw)
-# ═══════════════════════════════════════════════════════
-
-# GitLab:    /owner/repo/-/blob/ref/path  → /owner/repo/-/raw/ref/path
-_GITLAB_BLOB_RE = re.compile(
-    r'^(?P<base>https?://[^/]*gitlab[^/]*/'
-    r'(?:[^/]+/)+)-/blob/(?P<rest>.+)$'
-)
-# Bitbucket:  /owner/repo/src/ref/path  → /owner/repo/raw/ref/path
-_BITBUCKET_SRC_RE = re.compile(
-    r'^(?P<base>https?://bitbucket\.org/'
-    r'[^/]+/[^/]+)/src/(?P<rest>.+)$'
-)
-
-# arXiv wrapper sites — JS SPAs that overlay comments/annotations on top of
-# arXiv papers.  Static fetch returns only the SPA shell (nav buttons, toolbars),
-# not the paper.  Rewrite to canonical arxiv.org for actual content.
-# Matches: alphaxiv.org, arxiv-vanity.com, and similar wrappers
-_ARXIV_WRAPPER_RE = re.compile(
-    r'^https?://(?:www\.)?'
-    r'(?P<host>alphaxiv\.org|arxiv-vanity\.com)'
-    r'/(?P<path_type>abs|pdf|html|overview|resources)'
-    r'/(?P<paper_id>\d{4}\.\d{4,5}(?:v\d+)?)\s*$'
-)
-
-
 def _normalize_code_hosting_url(url):
-    """Rewrite code-hosting blob/view URLs to their raw-content equivalents.
-
-    GitHub, GitLab, and Bitbucket serve source files as HTML pages at
-    their default /blob/ (or /src/) URLs.  A plain HTTP GET returns
-    navigation chrome, JS loaders, and feedback widgets — not the code.
-    Rewriting to the raw endpoint gets us plain text/plain directly.
-
-    Also normalizes arXiv wrapper sites (alphaxiv.org, arxiv-vanity.com)
-    to canonical arxiv.org URLs — these wrappers are JS SPAs whose static
-    HTML contains only navigation chrome, not paper content.
-
-    Returns the rewritten URL, or the original URL unchanged if no rule matches.
-    """
-    # Strip trailing query params / fragments that don't affect raw content
-    # (e.g. ?plain=1 on GitHub is for "plain view" but raw URL doesn't need it)
-    clean = url.split('#')[0]  # strip fragment
-
-    # ── arXiv wrapper sites → canonical arxiv.org ──
-    m = _ARXIV_WRAPPER_RE.match(clean.strip())
-    if m:
-        paper_id = m.group('paper_id')
-        path_type = m.group('path_type')
-        host = m.group('host')
-        # overview/resources are alphaxiv-specific pages — map to abs
-        if path_type in ('overview', 'resources'):
-            path_type = 'abs'
-        arxiv_url = f'https://arxiv.org/{path_type}/{paper_id}'
-        logger.info('[Fetch] arXiv wrapper %s -> %s', host, arxiv_url)
-        return arxiv_url
-
-    # GitHub blob: do NOT rewrite — we extract code directly from the
-    # embedded JSON payload in the HTML page (see html_extract._try_extract_github_blob).
-    # This is more reliable than /raw/ endpoints which may be blocked by
-    # corporate proxies (raw.githubusercontent.com) or rate-limited.
-
-    # GitLab blob → raw
-    m = _GITLAB_BLOB_RE.match(clean)
-    if m:
-        raw_url = f'{m.group("base")}-/raw/{m.group("rest")}'
-        raw_url = raw_url.split('?')[0]
-        logger.debug('[Fetch] GitLab blob -> raw: %s', raw_url[:120])
-        return raw_url
-
-    # Bitbucket src → raw
-    m = _BITBUCKET_SRC_RE.match(clean)
-    if m:
-        raw_url = f'{m.group("base")}/raw/{m.group("rest")}'
-        raw_url = raw_url.split('?')[0]
-        logger.debug('[Fetch] Bitbucket src -> raw: %s', raw_url[:120])
-        return raw_url
-
-    return url
+    """Rewrite code-hosting blob/arXiv wrapper URLs via Rust."""
+    return _rb.call('safety', {'action': 'normalize_code_hosting_url', 'url': str(url or '')})
 
 
 # ═══════════════════════════════════════════════════════
 #  SSRF guard — block private / loopback / reserved targets
 # ═══════════════════════════════════════════════════════
 
-# RFC 4380 Teredo prefix (2001::/32). In mainland China, poisoned local DNS
-# resolvers inject fake AAAA records in 2001::/32 for blocked international
-# domains (e.g. news.ycombinator.com -> 2001::82d3:f96). This prefix is not
-# RFC-1918, loopback, RFC-6598, link-local, ULA, or cloud metadata; exempt it
-# ONLY on DNS-resolved hostnames (never literal IP targets).
-_TEREDO_NETWORK = ipaddress.IPv6Network('2001::/32')
-
-# Call-local set of hostnames already verified safe during one fetch call so
-# _SSRFGuardAdapter.send does not repeat a blocking getaddrinfo() on the exact
-# initial host that _should_fetch() just resolved milliseconds earlier. Every
-# redirect to a different host still resolves and checks freshly.
 _verified_safe_hosts: ContextVar[set[str] | None] = ContextVar(
     'tofu_search_verified_safe_hosts', default=None,
 )
@@ -619,61 +362,34 @@ def verified_host_scope():
 
 
 def _is_teredo_address(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
-    return isinstance(ip, ipaddress.IPv6Address) and ip in _TEREDO_NETWORK
+    return bool(_rb.call('safety', {'action': 'is_teredo', 'ip': str(ip_str or '')}))
 
 
 def _ip_is_blocked(ip_str: str) -> bool:
-    """True if ``ip_str`` is a private / loopback / link-local / reserved address."""
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
-    return (not ip.is_global or ip.is_loopback or ip.is_link_local
-            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    return bool(_rb.call('safety', {'action': 'ip_is_blocked', 'ip': str(ip_str or '')}))
 
 
 def _host_is_allowlisted(host: str) -> bool:
-    """True if ``host`` matches an entry in ``allow_private_hosts``.
-
-    Matches exactly, or as a parent-domain suffix so one entry covers a whole
-    internal zone (``example.com`` admits ``api.example.com``). Suffix matching
-    is anchored on a dot boundary, so ``evil-example.com`` does NOT match
-    ``example.com``.
-    """
     allow = getattr(get_config(), 'allow_private_hosts', None) or ()
     if not allow:
         return False
-    host = host.strip().rstrip('.').lower()
-    for entry in allow:
-        entry = str(entry or '').strip().rstrip('.').lower().lstrip('.')
-        if entry and (host == entry or host.endswith('.' + entry)):
-            return True
-    return False
+    return bool(_rb.call('safety', {
+        'action': 'host_is_allowlisted',
+        'host': str(host or ''),
+        'allow_private_hosts': [str(e) for e in allow if e],
+    }))
 
 
 def _host_is_safe(host: str) -> bool:
-    """Return False if ``host`` resolves to (or literally is) a blocked address.
-
-    Resolves the hostname and rejects the fetch if ANY resolved address is in a
-    private / loopback / link-local / reserved range. This blocks SSRF to cloud
-    metadata endpoints (169.254.169.254), localhost, and RFC-1918 networks.
-    Called for the initial URL and re-checked on every redirect hop.
-    """
+    """Return False if ``host`` resolves to (or literally is) a blocked address."""
     if not host:
         return False
-    host = host.strip().strip('[]')  # strip IPv6 brackets
-    # Literal IP?
+    host = host.strip().strip('[]')
     try:
         ipaddress.ip_address(host)
         return not _ip_is_blocked(host)
     except ValueError:
         pass
-    # Explicitly allowlisted internal host — checked AFTER the literal-IP
-    # branch so naming a host here can never launder a bare-IP target.
     if _host_is_allowlisted(host):
         logger.info('[Fetch] SSRF guard: host %s allowlisted (allow_private_hosts)', host)
         return True
@@ -681,12 +397,9 @@ def _host_is_safe(host: str) -> bool:
     verified = _verified_safe_hosts.get()
     if verified is not None and host_key in verified:
         return True
-    # Hostname → resolve all addresses; block if any is internal.
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
-        # Can't resolve locally (e.g. proxy-side DNS) — let the normal request
-        # path handle it, and avoid stalling a second time on the same host.
         if verified is not None:
             verified.add(host_key)
         return True
@@ -705,47 +418,11 @@ def _host_is_safe(host: str) -> bool:
 
 
 def _is_text_asset_ct(ct: str) -> bool:
-    """True if a Content-Type denotes a TEXT-based file asset we can return as
-    source directly (SVG, JSON, XML, YAML, CSS, JS, source code, …).
-
-    Excludes ``text/html`` (that's the trafilatura extraction path) and
-    ``text/plain`` (handled by its own dedicated branch upstream).
-    """
-    ct = (ct or '').lower()
-    if 'html' in ct:
-        return False
-    if ct.startswith('text/'):  # text/css, text/markdown, text/csv, text/x-python, …
-        return 'plain' not in ct
-    return any(m in ct for m in (
-        'image/svg', '+xml', '+json', 'application/json', 'application/xml',
-        'application/javascript', 'application/x-yaml', 'application/x-yml',
-        'application/toml',
-    ))
-
-
-# File extensions whose content is source/markup, NOT prose — fetched verbatim
-# and must NOT be run through the article noise/relevance filter.
-_TEXT_ASSET_EXTS = frozenset({
-    '.svg', '.xml', '.json', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
-    '.csv', '.tsv', '.md', '.rst', '.css', '.scss', '.less',
-    '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rb', '.go', '.rs',
-    '.java', '.kt', '.c', '.h', '.cpp', '.hpp', '.cc', '.cs', '.php', '.swift',
-    '.scala', '.sh', '.bash', '.zsh', '.sql', '.lua', '.pl', '.r',
-    '.patch', '.diff', '.gradle', '.properties', '.tf',
-})
+    return bool(_rb.call('safety', {'action': 'is_text_asset_ct', 'content_type': str(ct or '')}))
 
 
 def looks_like_text_asset(url: str) -> bool:
-    """True if ``url``'s path ends in a known source/markup file extension.
-
-    Lets a caller treat a fetched URL as a verbatim source file (skip the
-    article content filter) rather than a prose web page.
-    """
-    try:
-        ext = os.path.splitext(urlparse(url).path)[1].lower()
-    except Exception:
-        return False
-    return ext in _TEXT_ASSET_EXTS
+    return bool(_rb.call('safety', {'action': 'looks_like_text_asset', 'url': str(url or '')}))
 
 
 # JS/social apps whose pages carry no extractable text for an anonymous fetch.
@@ -764,8 +441,11 @@ SKIP_DOMAIN_DETAIL = ('URL is on the search.skip_domains blocklist (entry %r). '
 
 def fetch_skip_entry(url, cfg):
     """The built-in or configured fetch-quality skip entry matching ``url``, or None."""
-    entry = blocked_url(url, NO_TEXT_DOMAINS)
-    return entry if entry is not None else blocked_url(url, cfg.fetch_skip_domains)
+    return _rb.call('safety', {
+        'action': 'fetch_skip_entry',
+        'url': str(url or ''),
+        'extra_skip': [str(e) for e in (getattr(cfg, 'fetch_skip_domains', None) or ()) if e],
+    })
 
 
 def _should_fetch(url, diag=None):
@@ -809,11 +489,7 @@ def _should_fetch(url, diag=None):
                            'loopback / reserved address. This is an internal host — add it '
                            'to allow_private_hosts to fetch it deliberately.'
                            % (p.hostname or ''))
-        # Skip BINARY media (can't be extracted as text). ``.svg`` is text and
-        # is handled by the text-asset branch in fetch_page_content, so it is
-        # deliberately NOT in this list.
-        if any(p.path.lower().endswith(e) for e in
-               ('.jpg','.jpeg','.png','.gif','.mp4','.mp3','.zip','.tar','.gz','.exe')):
+        if _rb.call('safety', {'action': 'is_binary_media_url', 'url': str(url or '')}):
             return _refuse('binary_media',
                            'URL points at binary media that carries no extractable text.')
         # 域名级熔断检查

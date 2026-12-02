@@ -21,4 +21,5 @@ pub mod result_projections;
 pub mod result_surfaces;
 pub mod rpc;
 pub mod todo;
+pub mod tool_lifecycle;
 pub mod wire_schema;

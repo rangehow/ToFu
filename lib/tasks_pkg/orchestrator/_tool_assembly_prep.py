@@ -38,6 +38,15 @@ def _disable_tools_for_turn(task) -> None:
     task['_toolContractDocumentsByName'] = {}
     task['_frontendSelectedToolNames'] = []
     task['_toolNamespaceByName'] = {}
+    task['_disabledTools'] = []
+    task['_disabledCatalogToolNames'] = []
+    task['_disabledToolRuleByName'] = {}
+    task['_planBlockedToolNames'] = []
+    task['_softRevokedWireToolNames'] = []
+    task['_deferredAddedToolNames'] = []
+    task['_keepGatewayOnWire'] = False
+    task['_toolPrefixPreserved'] = False
+    task.pop('_toolLifecycleBaseline', None)
     task.pop('_toolExposureTelemetry', None)
 
 
@@ -429,9 +438,16 @@ def refresh_root_mcp_authority(task):
         source = (shadow.get(DELEGATION_VIEW_KEY) or {}).get('task')
         if not isinstance(target, dict) or not isinstance(source, dict):
             return
+    from lib.tools.gateway import is_tool_disabled
+    disabled_rules = list(target.get('_disabledTools') or ())
+    source_ns = source.get('_executableToolNamespaceByName') or {}
     original = target.get('_executable_tool_catalog') or []
-    refreshed = [tool for tool in source.get('_executable_tool_catalog', [])
-                 if eligible(name(tool))]
+    refreshed = [
+        tool for tool in source.get('_executable_tool_catalog', [])
+        if eligible(name(tool))
+        and not (disabled_rules and is_tool_disabled(
+            name(tool), str(source_ns.get(name(tool)) or ''), disabled_rules))
+    ]
     live_names = {name(tool) for tool in refreshed}
     # Publish the complete catalog + associated policy projection before any
     # request/streaming ingestion begins. Nothing below adds wire declarations.
@@ -503,6 +519,18 @@ def _apply_assembled_tool_policy(cfg, task, tool_list, has_real_tools):
         cfg.get('_frontendSelectedToolNames') or [])
     task['_toolNamespaceByName'] = dict(
         cfg.get('_toolNamespaceByName') or {})
+    task['_disabledTools'] = list(cfg.get('_disabledTools') or [])
+    task['_disabledCatalogToolNames'] = list(cfg.get('_disabledCatalogToolNames') or [])
+    task['_disabledToolRuleByName'] = dict(cfg.get('_disabledToolRuleByName') or {})
+    task['_planBlockedToolNames'] = list(cfg.get('_planBlockedToolNames') or [])
+    task['_softRevokedWireToolNames'] = list(cfg.get('_softRevokedWireToolNames') or [])
+    task['_deferredAddedToolNames'] = list(cfg.get('_deferredAddedToolNames') or [])
+    task['_keepGatewayOnWire'] = bool(cfg.get('_keepGatewayOnWire'))
+    task['_toolPrefixPreserved'] = bool(cfg.get('_toolPrefixPreserved'))
+    task['_toolLifecycleBaseline'] = (
+        dict(cfg['_toolLifecycleBaseline'])
+        if isinstance(cfg.get('_toolLifecycleBaseline'), dict) else None
+    )
     tool_list = _prepare_initial_tool_surface(cfg, task, tool_list, _search_mode)
     telemetry = task.get('_toolExposureTelemetry')
     if isinstance(telemetry, dict) and isinstance(task.get('_tool_schema'), list):
@@ -559,7 +587,7 @@ def _prepare_initial_tool_surface(cfg, task, tool_list, search_mode):
     from lib.conversation_sync.settled_rows import settle_items
     tool_list = settle_items(tool_list)
     task['_tool_schema'] = tool_list
-    if authority and search_mode == 'local':
+    if (authority or task.get('_keepGatewayOnWire')) and search_mode == 'local':
         flags = normalize_context_experiment_flags(cfg)['tools']
         task['_tool_schema'] = local_wire_tools(
             tool_list, discovery_catalog_size=len(authority),
@@ -567,5 +595,8 @@ def _prepare_initial_tool_surface(cfg, task, tool_list, search_mode):
             discovery_policy_by_name=policies,
             schema_budget_tokens=flags['schemaBudgetTokens'], model=cfg.get('model') or '',
             priority_names=pins, required_names=required,
-            keep_discovery=withholds_mcp_tools(authority, tool_list))
+            keep_discovery=(
+                withholds_mcp_tools(authority, tool_list)
+                or bool(task.get('_keepGatewayOnWire'))
+            ))
     return tool_list

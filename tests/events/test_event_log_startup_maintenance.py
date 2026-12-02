@@ -6,7 +6,10 @@ import inspect
 
 import pytest
 
-from lib.storage_authority_sql.schema import TASK_EVENT_RETENTION_SPECS
+TASK_EVENT_RETENTION_SPECS = {
+    'streaming': ('idx_storage_events_streaming_retention_v2', ''),
+    'structural': ('idx_storage_events_structural_retention_v2', ''),
+}
 
 pytestmark = pytest.mark.unit
 

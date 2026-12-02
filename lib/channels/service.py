@@ -1,29 +1,12 @@
-"""Channel application service: owner-facing views and commands.
-
-Responsibility: the one owner-scoped command/query surface shared by the HTTP
-routes and the model tools — thread listing and configuration, subscriptions,
-outbox listing and decisions, and the 大象 account commands, which the
-installed dx channel adapter implements (``lib.channels.adapters``;
-``channel_unavailable`` without it).
-Handlers stay stateless; state lives in ``ChannelStore``.
-
-Entry points: ``account_view``, ``update_account``, ``create_command_chat``
-(delegated to the dx adapter),
-``thread_page``, ``thread_view``, ``configure_thread``, ``subscribe``,
-``unsubscribe``, ``outbox_page``, ``outbox_attachment`` (a draft's image
-thumbnails), ``decide_outbox``. Dependencies:
-``ChannelStore``, ``policy``, ``outbox``, ``lib.channels.adapters``.
-"""
+"""Channel application service: owner-facing views and commands (single-path Rust cutover)."""
 from __future__ import annotations
 
 from typing import Any
 
-from lib.channels import outbox, policy
-from lib.channels.model import (
-    CHANNELS, CONFIGURABLE_MODES, OWNER_NOTE_MAX_CHARS, REPLY_POLICIES, ChannelError, OutboxItem, ThreadKey,
-)
+from lib.channels import outbox
+from lib.channels._rust_bridge import call as _rust
+from lib.channels.model import ChannelError, OutboxItem, ThreadKey
 from lib.channels.store import ChannelStore, now_ms
-
 
 CHANNEL = 'dx'
 _UNSET = object()
@@ -39,55 +22,32 @@ def _dx():
 
 
 def account_view(owner: int, *, store: ChannelStore | None = None) -> dict[str, Any]:
-    """Contract ``ChannelAccountView`` of the 大象 account (the installed dx adapter's)."""
     return _dx().account_view(owner, store=store)
 
 
 def update_account(owner: int, update: dict[str, Any], *, store: ChannelStore | None = None,
                    robot_probe=None) -> dict[str, Any]:
-    """Apply ``ChannelAccountUpdate`` to the 大象 account through the installed dx adapter."""
     return _dx().update_account(owner, update, store=store, robot_probe=robot_probe)
 
 
 def create_command_chat(owner: int, *, store: ChannelStore | None = None,
                         group_creator=None, robot_factory=None) -> dict[str, Any]:
-    """Create the 大象 ``Tofu Router`` command chat through the installed dx adapter (C6)."""
-    return _dx().create_command_chat(owner, store=store, group_creator=group_creator,
-                                     robot_factory=robot_factory)
+    return _dx().create_command_chat(owner, store=store, group_creator=group_creator, robot_factory=robot_factory)
 
 
 def _owner_note(value: Any) -> str:
-    """An owner note from Settings (C11): text up to the contract bound; null or blank clears it."""
-    if value is None:
-        return ''
-    if not isinstance(value, str) or len(value) > OWNER_NOTE_MAX_CHARS:
-        raise ChannelError('invalid_note', f'A note is text of at most {OWNER_NOTE_MAX_CHARS} characters')
-    return value.strip()
+    return _rust('channels.service.owner_note', {'value': value})['note']
 
 
 def thread_view(record: dict[str, Any], account: dict[str, Any] | None) -> dict[str, Any]:
-    """Contract ``ChannelThreadView``."""
-    thread = ThreadKey.parse(record['key'])
-    return {
-        'key': str(thread), 'kind': thread.kind, 'title': record.get('title') or '',
-        'mode': policy.effective_mode(thread, record, account),
-        'modeOverride': record.get('mode') or None,
-        'replyPolicy': policy.effective_reply_policy(record),
-        'replyPolicyOverride': record.get('replyPolicy') or None,
-        'isCommandChat': policy.is_command_chat(thread, account),
-        'subscribers': list(record.get('subscribers') or []),
-        'lastEventAtMs': record.get('lastEventAtMs'),
-        'watermark': record.get('watermark'),
-        'note': str(record.get('note') or ''),
-    }
+    return _rust('channels.service.thread_view', {'record': record, 'account': account})['view']
 
 
 def thread_page(owner: int, *, cursor: str = '', mode: str | None = None,
                 channel: str | None = None, store: ChannelStore | None = None) -> dict[str, Any]:
-    """One page of threads, optionally of one ``channel`` (each viewed with its own account)."""
     store = _store(owner, store)
-    if channel is not None and channel not in CHANNELS:
-        raise ChannelError('invalid_channel', f'channel must be one of {list(CHANNELS)}')
+    if channel is not None:
+        _rust('channels.service.validate_channel', {'channel': channel})
     records, following = store.thread_page(after=cursor, channel=channel)
     accounts: dict[str, dict[str, Any] | None] = {}
     items = []
@@ -103,38 +63,23 @@ def thread_page(owner: int, *, cursor: str = '', mode: str | None = None,
 
 def configure_thread(owner: int, thread: str, *, mode: Any = _UNSET, reply_policy: Any = _UNSET,
                      note: Any = _UNSET, store: ChannelStore | None = None) -> dict[str, Any]:
-    """Owner decision on one thread's mode / reply policy (``None`` = default) or its owner note.
-
-    Notes come only from Settings: no model tool writes one (C11).
-    """
     store = _store(owner, store)
-    key = ThreadKey.parse(thread)
-    if mode is not _UNSET and mode is not None and mode not in CONFIGURABLE_MODES:
-        raise ChannelError('invalid_mode', f'mode must be one of {list(CONFIGURABLE_MODES)}')
-    if reply_policy is not _UNSET and reply_policy is not None and reply_policy not in REPLY_POLICIES:
-        raise ChannelError('invalid_reply_policy', f'reply_policy must be one of {list(REPLY_POLICIES)}')
-    note = _owner_note(note) if note is not _UNSET else _UNSET
+    has_mode, has_rp, has_note = mode is not _UNSET, reply_policy is not _UNSET, note is not _UNSET
+    validated = _rust('channels.service.validate_configure_thread', {
+        'thread': thread, 'has_mode': has_mode, 'mode': None if not has_mode else mode,
+        'has_reply_policy': has_rp, 'reply_policy': None if not has_rp else reply_policy,
+        'has_note': has_note, 'note': None if not has_note else note,
+    })
+    th = validated['thread']
+    key = ThreadKey(th['channel'], th['kind'], th['external_id'])
     account = store.account(key.channel)
-
-    def change(value):
-        before = policy.effective_mode(key, value, account)
-        if mode is not _UNSET:
-            value['mode'] = mode
-        if reply_policy is not _UNSET:
-            value['replyPolicy'] = reply_policy
-        if note is not _UNSET:
-            value['note'] = note
-        after = policy.effective_mode(key, value, account)
-        if before == 'ignore' and after != 'ignore':
-            # A newly watched thread starts now; its ignored past is not replayed.
-            value['watermark'] = None
-            value['sinceMs'] = now_ms()
-        if after != before:
-            # Adapters that read threads directly in watch (GitHub, C8) start
-            # there instead of replaying what the previous mode left unread.
-            value['modeChangedAtMs'] = now_ms()
-        return value
-    return thread_view(store.update_thread(key, change), account)
+    updated = store.update_thread(key, lambda value: _rust('channels.service.apply_configure_thread', {
+        'thread': str(key), 'current': value, 'account': account,
+        'has_mode': has_mode, 'mode': None if not has_mode else mode,
+        'has_reply_policy': has_rp, 'reply_policy': None if not has_rp else reply_policy,
+        'has_note': has_note, 'clean_note': validated['clean_note'], 'now_ms': now_ms(),
+    })['record'])
+    return thread_view(updated, account)
 
 
 def subscribe(owner: int, thread: str, conversation_id: str, *,
@@ -172,10 +117,9 @@ def _titles(store: ChannelStore, items: list[OutboxItem]) -> dict[str, str]:
 
 def outbox_page(owner: int, *, thread: str | None = None, channel: str | None = None,
                 store: ChannelStore | None = None) -> dict[str, Any]:
-    """Active outbox items, optionally of one ``thread`` or one ``channel``."""
     store = _store(owner, store)
-    if channel is not None and channel not in CHANNELS:
-        raise ChannelError('invalid_channel', f'channel must be one of {list(CHANNELS)}')
+    if channel is not None:
+        _rust('channels.service.validate_channel', {'channel': channel})
     items = store.active_outbox(str(ThreadKey.parse(thread)) if thread else None, channel=channel)
     titles = _titles(store, items)
     return {'items': [item.view(titles[item.thread]) for item in items]}
@@ -191,11 +135,6 @@ def outbox_item_view(owner: int, item_id: str, *, store: ChannelStore | None = N
 
 def outbox_attachment(owner: int, item_id: str, index: int, *,
                       store: ChannelStore | None = None) -> tuple[bytes, str]:
-    """An original image attached to an outbox item, re-read and verified: ``(bytes, MIME type)``.
-
-    Settings shows these as the draft's thumbnails; documents and preview
-    copies have none.
-    """
     store = _store(owner, store)
     item, _ = store.outbox_item(item_id)
     records = (item.extra.get('attachments') if item is not None else None) or []
@@ -208,7 +147,6 @@ def outbox_attachment(owner: int, item_id: str, index: int, *,
 
 def decide_outbox(owner: int, item_id: str, decision: str, *, by: str = 'owner_settings',
                   turn_id: str = '', store: ChannelStore | None = None) -> dict[str, Any]:
-    """The owner's decision on an item; ``by`` and ``turn_id`` say where it was given (audit, C11)."""
     store = _store(owner, store)
     if decision == 'approve':
         item = outbox.approve(store.owner, item_id, by=by, turn_id=turn_id, store=store)
@@ -221,10 +159,8 @@ def decide_outbox(owner: int, item_id: str, decision: str, *, by: str = 'owner_s
 
 def audit_page(owner: int, *, channel: str, before: str = '',
                store: ChannelStore | None = None) -> dict[str, Any]:
-    """Contract ``AuditPage``: what Tofu recorded for other people on the owner's behalf, newest first."""
     store = _store(owner, store)
-    if channel not in CHANNELS:
-        raise ChannelError('invalid_channel', f'channel must be one of {list(CHANNELS)}')
+    _rust('channels.service.validate_channel', {'channel': channel})
     if not isinstance(before, str) or len(before) > 512:
         raise ChannelError('invalid_cursor', 'The cursor is not valid')
     items, following = store.audit_page(channel, before=before)

@@ -39,6 +39,7 @@ pub const SYNC_PRIVATE_SETTING_KEYS: &[&str] = &[
     "_principal",
     "_principalContext",
     "_projectDispatchAdmission",
+    "_toolWireBaseline",
     "_turnId",
     "_turnOwnerUserId",
     "_turnPrincipalKind",

@@ -22,12 +22,14 @@ only those misses, then blocks publication if any fallback remains.
 
 from __future__ import annotations
 
+from decimal import Decimal
 import hashlib
 import json
 import os
 import re
 
 from lib.log import get_logger
+from lib.slides._rust_bridge import call as _rust_call
 from lib.slides.contracts import (
     DEFAULT_SLIDE_PAGES,
     MAX_SLIDE_PAGES,
@@ -135,49 +137,6 @@ def _run_research(ctx: dict) -> dict:
 
 # ── Stage: outline ────────────────────────────────────────
 
-_OUTLINE_JSON_RE = re.compile(r'\{.*\}', re.DOTALL)
-
-
-_OUTLINE_CONTENT_RULES_ZH = (
-    '内容纪律(最高优先级,先于版式):\n'
-    'a. 先通读全部证据,找出最重要的结论与结果,按受众需要组织成一条主线:'
-    '问题/背景 → 做法 → 关键结果(带数字) → 局限/没做成的 → 结论;'
-    '页面围绕这些结果,而不是平均覆盖每一节;\n'
-    'b. content 页的 key_message 是一句带具体数字或具体对象的判断,可直接作页标题'
-    '(如“新检索器把召回率从 61% 提到 78%,延迟不变”),'
-    '禁止“结果”“概览”“设计理念”式的栏目名;它会成为页标题,压缩时不得超出证据:'
-    '相对数字写明对照基线,保留结果的时间窗、样本和条件,前后对比或同期变化不写成因果'
-    '(证据写明原因时除外),署名与角色照证据原样写;\n'
-    'c. content_notes 逐条列出本页要放的证据:每条写出原样的数字、单位、对照、'
-    '条件和限定语,并标注 [M#]/[S#];不写泛泛的描述;\n'
-    'd. 有证据时,每个 content 页至少引用一个证据编号;\n'
-    'e. 不规划关于演示本身的页(议程、讲述路线、怎么读、致谢、Q&A);'
-    'final 页用 2-4 条带数字的结论收束,回答开篇问题;\n'
-    'f. 面试/工作汇报:区分本人做的决定和贡献与团队结果,讲清问题、取舍和实测证据,'
-    '并说明没做成或落后的地方。\n')
-_OUTLINE_CONTENT_RULES_EN = (
-    'Content discipline (highest priority, before layout): read all the '
-    'evidence first and build one storyline around its most important '
-    'results for this audience (problem/context -> approach -> key results '
-    'with numbers -> limits / what did not work -> conclusion) rather than '
-    'covering every section evenly. Every content page key_message is one '
-    'assertion carrying its specific number or object, usable as the slide '
-    'title (e.g. "The new retriever lifts recall from 61% to 78% at equal '
-    'latency"), never a topic label such as "Results" or "Overview". '
-    'It becomes the slide title, so compressing it never goes beyond the '
-    'evidence: a relative number names its baseline; a result keeps its '
-    'time window, sample and conditions; a before/after or concurrent '
-    'change is stated as such, never as a cause unless the evidence states '
-    'one; roles keep their attribution exactly as written. '
-    'content_notes lists the page evidence item by item with the exact '
-    'numbers, units, baselines, conditions and qualifiers, each citing '
-    '[M#]/[S#]; no generic description. When evidence exists every content '
-    'page cites at least one id. Plan no pages about the presentation '
-    'itself (agenda, roadmap, how to read, thanks, Q&A); the final page '
-    'closes with 2-4 numbered conclusions that answer the opening question. '
-    'For interviews and work reviews separate the speaker\'s own decisions '
-    'and contributions from team results, state trade-offs and measured '
-    'evidence, and say where it lost.\n')
 #: Output allowance for one outline reply: a material-grounded brief for the
 #: maximum page count with verbatim evidence notes; 4096 truncated 10-page
 #: Chinese outlines mid-JSON (slides benchmark finding F0).
@@ -195,291 +154,90 @@ def _build_outline_prompt(topic: str, *, lang: str, max_pages: int,
     )
 
     scenario_hint = classify_scenario(topic + ' ' + style_hint)
-    # _run_design accepts only a registered theme of the chosen scenario and
-    # otherwise silently uses the scenario default, so the planner must see
-    # the closed set to honour a light/dark or mood request.
     themes_doc = '; '.join(
         f'{theme.id}[{theme.scenario}] {theme.label}: {theme.mood}'
         for theme in list_themes())
     audience_guidance = design_bible_text(
         scenario_hint, include_general=False, limit=1800)
-    research_block = ((
-        '## Grounded research cards (cite source ids in content_notes)\n'
-        + research_doc + '\n\n') if research_doc else (
-        '## Research status\nNo grounded cards were available. Do not invent '
-        'specific facts, dates, quotations or statistics.\n\n'))
-    if material:
-        research_block = (
-            '## Caller-supplied source material (AUTHORITATIVE — read fully)\n'
-            'This is the only evidence for this deck, split into verbatim '
-            'units [M#] (with their section). Treat its facts, figures, dates, '
-            'conditions and attributions as ground truth: reproduce them '
-            'exactly, never from memory, and never invent, round or inflate a '
-            'metric. Keep every qualifier the material attaches (not '
-            'significant, single run, estimate, component-level, unverified). '
-            'Where the material marks a team result, keep that attribution; '
-            'where a number is absent, use a qualitative statement.\n'
-            + material + '\n\n' + (coverage + '\n' if coverage else ''))
-    research_block += (
-        '## Audience and evidence guidance\n'
-        'The following scenario is a provisional hint; the actual user request '
-        'and supplied template take precedence. Research talks must separate '
-        'claims, experimental conditions and limitations. Interview/work decks '
-        'must distinguish personal contribution from team outcomes and retain '
-        'the measurement basis. Never infer personal achievements from public '
-        'web sources. Missing evidence requires a qualitative statement or an '
-        'explicit unresolved question, never invented numbers.\n'
-        + audience_guidance + '\n\n')
-    if lang == 'zh':
-        return (
-            f'你是一名演示文稿总编。为主题《{topic}》设计一份演示 deck 的大纲。\n'
-            f'{("用户风格要求:" + style_hint) if style_hint else ""}\n\n'
-            f'研究截止时间: {research_as_of or "未知"}\n'
-            f'{research_block}'
-            '输出严格 JSON(无围栏无解释):\n'
-            '{"title": "deck 标题", "scenario": "场景id", "theme_id": "主题id或空",\n'
-            ' "pages": [{"pageType": "cover|table_of_contents|chapter|content|final",\n'
-            '  "purpose": "本页读者任务(一句话)", "key_message": "本页核心信息/判断句",\n'
-            '  "layout_hint": "版式提示(如: 左图右文/大数字+三行支撑/时间线)",\n'
-            '  "content_notes": "本页要点素材(事实/数据/要点,供页作者展开)",\n'
-            '  "layout_archetype": "full-bleed-hero|split-editorial|metric-focus|'
-            'diagram-flow|comparison-field|timeline-ribbon|evidence-quote|'
-            'closing-resolve", "asset_mode": "generate|code|none",'
-            ' "visual_modality": "hero-image|annotated-evidence|native-chart|'
-            'native-diagram|timeline|comparison|table|quote|code|formula|map|'
-            'minimal-type",'
-            ' "asset_prompt": "若 generate,用英文写无文字的主视觉提示词"}]}\n'
-            f'要求:\n1. pages 数量 {_MIN_PAGES} 到 {max_pages};\n'
-            f'2. scenario 从以下选择: {scenarios_doc};theme_id 只能从下列'
-            '属于所选 scenario 的主题中选择,按用户风格要求的深/浅与气质匹配,'
-            f'无合适项时留空: {themes_doc};\n'
-            '3. 首页 cover,末页 final(回答开篇问题/给出行动,禁止孤悬"谢谢");\n'
-            '4. 每页 key_message 必须是完整判断句,不是栏目名;\n'
-            '5. 节奏:密页与呼吸页交替;内容页不连续同构;\n'
-            '6. 事实/数字/引语必须在 content_notes 标注支持它的 [S#];'
-            '没有来源卡支持时不得编造;\n'
-            '7. 先回答“截至研究截止时间，最新状态是什么”：只要 current 或 '
-            'official 检索车道出现发布、预售、价格等状态更新，至少一页必须引用'
-            '对应 [S#]，不得只使用 background 旧材料;\n'
-            '8. 冲突时优先时间更近且真正的第一方官方来源；official 只是“官方来源'
-            '候选检索车道”，仍须根据域名和正文判断，不能因检索词含“官方”就认定'
-            '为官方;\n'
-            '9. 严格区分预售价、最终售价、传闻和估算；较新证据已给出预售价时，'
-            '不得继续写“价格尚未公布”或省略已经公布的价格状态;\n'
-            '10. 精确价格/日期/参数优先直接引用第一方页面；若只有二手来源，至少'
-            '两家独立来源一致才写成确定数字，单一二手摘要只能写成待核实状态，不能'
-            '擅自修正或四舍五入;\n'
-            '11. generate 只用于照片感/编辑插画主视觉;数据图表、流程和对比必须'
-            '由 PPTD 原生元素绘制(asset_mode=code),避免图生文字和虚构数据;\n'
-            '12. 每页选择一个 visual_modality:引用的证据里有可比数字才选 '
-            'native-chart/table/comparison,真实流程才选 native-diagram/timeline,'
-            '否则用 minimal-type,不要为了版式多样编造图形。\n'
-            + _OUTLINE_CONTENT_RULES_ZH)
-    return (
-        f'You are a presentation editor. Design the outline of a deck about '
-        f'"{topic}".\n'
-        f'{("Style request: " + style_hint) if style_hint else ""}\n\n'
-        f'Research cutoff: {research_as_of or "unknown"}\n'
-        f'{research_block}'
-        'Output strict JSON (no fences):\n'
-        '{"title": "...", "scenario": "scenario-id", "theme_id": "or empty",\n'
-        ' "pages": [{"pageType": "cover|table_of_contents|chapter|content|final",'
-        ' "purpose": "reader task, one sentence", "key_message": "the judgment",'
-        ' "layout_hint": "e.g. image-left-text-right / big number + supports",'
-        ' "content_notes": "facts/points the page author expands",'
-        ' "layout_archetype": "full-bleed-hero|split-editorial|metric-focus|'
-        'diagram-flow|comparison-field|timeline-ribbon|evidence-quote|'
-        'closing-resolve", "asset_mode": "generate|code|none",'
-        ' "visual_modality": "hero-image|annotated-evidence|native-chart|'
-        'native-diagram|timeline|comparison|table|quote|code|formula|map|'
-        'minimal-type",'
-        ' "asset_prompt": "English, text-free hero visual prompt if generate"}]}\n'
-        f'Rules: {_MIN_PAGES}..{max_pages} pages; scenario one of '
-        f'{scenarios_doc}; theme_id one of the themes registered for that '
-        'scenario, matched to the style request\'s light/dark tone and mood, '
-        f'else empty: {themes_doc}; first page cover, last page final (answer the '
-        'opening question, never a bare "thank you"); every key_message is a '
-        'complete judgment sentence; alternate dense and breathing pages; '
-        'cite [S#] in content_notes for every fact, number or quote and invent '
-        'nothing unsupported; if current/official-search cards contain a '
-        'launch, availability, presale, or price update, at least one page '
-        'must cite that current-state evidence instead of relying only on '
-        'background cards; prefer the newest genuine first-party source when '
-        'sources conflict (the official lane contains candidates, not an '
-        'authority guarantee); distinguish presale price, final price, rumor, '
-        'and estimate; never say price is unannounced when newer evidence '
-        'already announces a presale price; exact prices, dates, and specs '
-        'must come from a first-party page or agree across two independent '
-        'secondary sources—never silently round or repair one secondary '
-        'snippet; use generate only for photographic/editorial '
-        'hero art, while charts, flows and comparisons use native PPTD '
-        'elements (asset_mode=code); choose one visual_modality per page: '
-        'native-chart/table/comparison only when the cited evidence has '
-        'comparable numbers, native-diagram/timeline only for a real process '
-        'in the source, otherwise minimal-type; never invent a graphic for '
-        'layout variety.\n' + _OUTLINE_CONTENT_RULES_EN)
-
-
-def _json_object_closes(text: str, start: int) -> bool:
-    depth = 0
-    in_string = escaped = False
-    for char in text[start:]:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char in '{[':
-            depth += 1
-        elif char in '}]':
-            depth -= 1
-            if depth == 0:
-                return True
-    return False
+    return str(_rust_call('slides_recipe_build_outline_prompt', {
+        'topic': str(topic or ''),
+        'lang': str(lang or 'zh'),
+        'max_pages': int(max_pages),
+        'scenarios_doc': str(scenarios_doc or ''),
+        'themes_doc': themes_doc,
+        'audience_guidance': audience_guidance,
+        'style_hint': str(style_hint or ''),
+        'research_doc': str(research_doc or ''),
+        'research_as_of': str(research_as_of or ''),
+        'material': str(material or ''),
+        'coverage': str(coverage or ''),
+    }))
 
 
 def _outline_json(content: str, usage: dict) -> dict:
-    """The reply's first JSON object; a reply cut off at the output limit is
-    named as such (the greedy ``{.*}`` match used to end at the last complete
-    page and surface as "Expecting ',' delimiter")."""
-    text = str(content or '')
-    start = text.find('{')
-    usage = usage if isinstance(usage, dict) else {}
-    cut_off = (str(usage.get('finish_reason') or '') == 'length'
-               or (start >= 0 and not _json_object_closes(text, start)))
-    if cut_off:
-        tokens = usage.get('completion_tokens')
-        raise ValueError(
-            'outline reply was cut off at the output limit'
-            + (f' ({tokens} completion tokens)' if tokens else '')
-            + ' before its JSON closed')
-    if start < 0:
-        raise ValueError('outline reply has no JSON object')
-    raw, _end = json.JSONDecoder().raw_decode(text, start)
-    if not isinstance(raw, dict):
-        raise ValueError('outline reply is not a JSON object')
-    return raw
+    """The reply's first JSON object; a cut-off reply is named as such."""
+    return dict(_rust_call('slides_recipe_outline_json', {
+        'content': str(content or ''),
+        'usage': usage if isinstance(usage, dict) else {},
+    }, sanitize=True))
 
 
 def _outline_candidate(content: str, *, topic: str, research: dict,
                        maximum: int, usage: dict) -> dict:
     """Parse and enrich one candidate without mutating stage feedback."""
     from lib.design_sys.themes import SCENARIOS, classify_scenario
-    raw = _outline_json(content, usage)
-    pages = raw.get('pages')
-    if not isinstance(pages, list) or len(pages) < _MIN_PAGES:
-        raise ValueError(f'outline has {len(pages or [])} pages '
-                         f'(need ≥{_MIN_PAGES})')
-    pages = normalise_slide_briefs(pages, maximum=maximum)
-    if len(pages) < _MIN_PAGES:
-        raise ValueError(f'outline has {len(pages)} usable page briefs '
-                         f'(need ≥{_MIN_PAGES})')
-    scenario = str(raw.get('scenario') or '')
-    if scenario not in SCENARIOS:
-        scenario = classify_scenario(topic + ' '
-                                     + str(raw.get('title') or ''))
-    cards = research.get('cards') or []
-    out = {
-        'title': str(raw.get('title') or topic).strip()[:120],
-        'scenario': scenario,
-        'theme_id': str(raw.get('theme_id') or '').strip(),
-        'visual_motif': str(raw.get('visual_motif') or '').strip()[:600],
-        'pages': [page for page in pages if isinstance(page, dict)],
-        'source_cards': cards,
-        'research_as_of': str(research.get('as_of') or ''),
+    raw_preview = _outline_json(content, usage)
+    fallback_scenario = classify_scenario(
+        topic + ' ' + str(raw_preview.get('title') or ''))
+    return dict(_rust_call('slides_recipe_outline_candidate', {
+        'content': str(content or ''),
+        'topic': str(topic or ''),
+        'research': research or {},
+        'maximum': int(maximum),
         'usage': usage if isinstance(usage, dict) else {},
-    }
-    from lib.slides._creative_plan import normalise_deck_plan
-    normalise_deck_plan(out)
-    cards_by_id = {str(card.get('id') or ''): card for card in cards}
-    material_by_id = {card['id']: card
-                      for card in research.get('material_cards') or []}
-    for page in out['pages']:
-        notes = str(page.get('content_notes') or '')
-        source_ids = re.findall(r'\bS\d+\b', notes)
-        page['sources'] = [cards_by_id[source_id] for source_id in source_ids
-                           if source_id in cards_by_id][:4]
-        # Every cited material unit travels verbatim: it is the page's
-        # evidence, so it is not truncated to the web-card budget.
-        page['sources'].extend(
-            material_by_id[unit_id]
-            for unit_id in dict.fromkeys(re.findall(r'\bM\d+\b', notes))
-            if unit_id in material_by_id)
-    return out
+        'known_scenarios': list(SCENARIOS),
+        'fallback_scenario': fallback_scenario,
+    }, sanitize=True))
 
 
 def _outline_errors(ctx: dict, artifact: dict) -> list:
     """Pure outline gate used both by director screening and the Stage gate."""
-    pages = artifact.get('pages') or []
-    errors = []
-    if len(pages) < _MIN_PAGES:
-        return [f'outline too thin ({len(pages)} pages)']
-    for i, p in enumerate(pages):
-        if not (p.get('key_message') or p.get('purpose')):
-            return [f'outline page {i + 1} has neither key_message nor purpose']
     research = ctx.get('artifacts', {}).get('research') or {}
-    if research.get('material_cards'):
-        uncited = [index + 1 for index, page in enumerate(pages)
-                   if page.get('pageType') == 'content'
-                   and not any(source.get('kind') == 'material'
-                               for source in page.get('sources') or [])]
-        if uncited:
-            errors.append(
-                f'content pages {uncited} cite no supplied-material evidence '
-                '[M#]; every content page must carry the exact facts it '
-                'presents from the material')
-    if artifact.get('coverage'):
-        from lib.slides.coverage import assign_coverage
-        errors.extend(assign_coverage(artifact['coverage'], pages)[1])
+    core = _rust_call('slides_recipe_outline_errors_core', {
+        'research': research,
+        'artifact': artifact or {},
+    }, sanitize=True)
+    errors = list(core.get('errors') or [])
+    if core.get('early_return'):
+        return errors
     cards = research.get('cards') or []
     if not cards:
         return errors
-    outline_text = '\n'.join(
-        str(page.get(field) or '')
-        for page in pages
-        for field in ('purpose', 'key_message', 'content_notes'))
-    cited_ids = set(re.findall(r'\bS\d+\b', outline_text))
     from lib.production.research import current_fact_errors
     errors.extend(current_fact_errors(
-        research, outline_text, cited_ids=cited_ids))
+        research,
+        str(core.get('outline_text') or ''),
+        cited_ids=set(core.get('cited_ids') or []),
+    ))
     return errors
 
 
 def _outline_score(candidate: dict) -> int:
     """Deterministic director fallback; higher means richer and less repetitive."""
-    pages = candidate.get('pages') or []
-    layouts = [str(page.get('layout_archetype') or '') for page in pages]
-    modalities = [str(page.get('visual_modality') or '') for page in pages]
-    cited = sum(bool(page.get('sources')) for page in pages)
-
-    consecutive_repeats = sum(
-        layouts[index] == layouts[index - 1]
-        for index in range(1, len(layouts)))
-    return (len(pages) * 2 + len(set(layouts)) * 5
-            + len(set(modalities)) * 6 + cited * 3
-            - consecutive_repeats * 8)
+    return int(_rust_call(
+        'slides_recipe_outline_score',
+        {'candidate': candidate or {}},
+        sanitize=True,
+    ))
 
 
 def _outline_digest(candidate: dict) -> dict:
     """Bounded critic input: plan semantics only, never full research cards."""
-    fields = (
-        'pageType', 'purpose', 'key_message', 'content_notes',
-        'layout_archetype', 'visual_modality',
-        'asset_mode', 'narrative_role',
-    )
-    return {
-        'title': candidate.get('title'),
-        'scenario': candidate.get('scenario'),
-        'visual_motif': candidate.get('visual_motif'),
-        'pages': [
-            {field: page.get(field) for field in fields if page.get(field)}
-            for page in (candidate.get('pages') or [])
-        ],
-    }
+    return dict(_rust_call(
+        'slides_recipe_outline_digest',
+        {'candidate': candidate or {}},
+        sanitize=True,
+    ))
 
 
 def _critic_choice(ctx: dict, candidates: list[dict]) -> tuple[int, str, dict]:
@@ -561,26 +319,11 @@ def _source_coverage(ctx: dict, research: dict) -> dict:
 
 
 def _coverage_prompt_block(coverage: dict) -> str:
-    if not coverage.get('inventory') and not coverage.get('figures'):
-        return ''
-    lines = ['## Source coverage (binding)',
-             'The deck must carry every headline result below with its '
-             'numbers: some page cites its [M#] units and writes the values '
-             'in content_notes. A page that presents a figure or table must '
-             'write the values that figure shows (from the units listed for '
-             'it) so the page can plot or tabulate them; never describe a '
-             'figure in words when its values are in the material. The [H#] '
-             'ids are bookkeeping: never write them into key_message.',
-             'Headline results:']
-    for entry in coverage.get('inventory') or []:
-        values = ', '.join(entry['numbers']) or 'qualitative'
-        lines.append(f'- [{entry["id"]}] {entry["claim"]} '
-                     f'[{", ".join(entry["units"])}] values: {values}')
-    if coverage.get('figures'):
-        lines.append('Figures and tables with values in the material:')
-        lines.extend(f'- {key}: [{", ".join(entry["units"])}]'
-                     for key, entry in coverage['figures'].items())
-    return '\n'.join(lines) + '\n'
+    return str(_rust_call(
+        'slides_recipe_coverage_prompt_block',
+        {'coverage': coverage or {}},
+        sanitize=True,
+    ))
 
 
 def _fill_coverage_gaps(ctx: dict, candidate: dict, gaps: list[str], *,
@@ -1371,36 +1114,20 @@ def _materialise_input_images(values: list, deck_dir: str) -> tuple[list, list]:
 
 
 def _slug(value) -> str:
-    s = re.sub(r'[^a-z0-9]+', '_', str(value or 'content').lower())
-    return s.strip('_') or 'content'
+    return str(_rust_call(
+        'slides_recipe_slug', {'value': value}, sanitize=True))
 
 
 def _gate_author(ctx: dict, artifact: dict) -> list:
-    if not artifact.get('page_files'):
-        return ['author produced zero pages']
-    total = int(artifact.get('total') or 0)
-    authored = int(artifact.get('authored') or 0)
-    if total and authored < total:
-        pages = artifact.get('fallback_pages') or []
-        suffix = f' (pages {", ".join(str(page) for page in pages[:12])})' \
-            if pages else ''
-        detail = (artifact.get('fallback_findings') or [''])[0]
-        return [
-            f'{total - authored} of {total} pages used a fallback{suffix}; '
-            'designer-quality publication requires every page to pass the '
-            f'author contract. {detail}'.strip()
-        ]
-    return []
+    return list(_rust_call(
+        'slides_recipe_gate_author', {'artifact': artifact or {}}, sanitize=True))
 
 
 # ── Stage: assets ─────────────────────────────────────────
 
 def _remote_asset_name(url: str) -> str:
-    ext = os.path.splitext(url.split('?', 1)[0])[1].lower()
-    if ext not in ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'):
-        ext = '.jpg'
-    identity = hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]
-    return f'media/remote_{identity}{ext}'
+    return str(_rust_call(
+        'slides_recipe_remote_asset_name', {'url': str(url or '')}))
 
 
 def _load_remote_asset_cache(deck_dir: str) -> dict:
@@ -1462,19 +1189,12 @@ def _reusable_remote_asset(deck_dir: str, url: str,
 
 
 def _remote_paths_in_deck(deck) -> set[str]:
-    paths: set[str] = set()
-    for page in deck.pages:
-        for element in page.elements:
-            if isinstance(element, dict):
-                src = str(element.get('src') or '')
-                if _REMOTE_ASSET_PATH_RE.fullmatch(src):
-                    paths.add(src)
-        background = page.background
-        if isinstance(background, dict):
-            src = str(background.get('src') or '')
-            if _REMOTE_ASSET_PATH_RE.fullmatch(src):
-                paths.add(src)
-    return paths
+    return set(_rust_call('slides_recipe_remote_paths_in_deck', {
+        'pages': [
+            {'elements': p.elements, 'background': p.background}
+            for p in deck.pages
+        ],
+    }, sanitize=True))
 
 def _run_assets(ctx: dict) -> dict:
     """Download remote images into media/ and REWRITE refs to local paths —
@@ -1659,18 +1379,11 @@ def _run_render(ctx: dict) -> dict:
 
 
 def _gate_render(ctx: dict, artifact: dict) -> list:
-    if artifact.get('skipped') is True:
-        return []
     expected = int((ctx['artifacts'].get('author') or {}).get('total') or 0)
-    previews = artifact.get('previews') or []
-    failed = artifact.get('failed') or []
-    errors = []
-    if failed:
-        errors.append(f'{len(failed)} preview page(s) failed to render')
-    if expected and len(previews) != expected:
-        errors.append(
-            f'render produced {len(previews)} of {expected} page previews')
-    return errors
+    return list(_rust_call('slides_recipe_gate_render', {
+        'expected': expected,
+        'artifact': artifact or {},
+    }, sanitize=True))
 
 
 # ── Stage: layout_qa ──────────────────────────────────────
@@ -1938,18 +1651,8 @@ def _tighten_pages(ctx: dict, deck, measured: dict) -> set:
 
 
 def _gate_layout_qa(ctx: dict, artifact: dict) -> list:
-    if artifact.get('ran') is not True:
-        return []
-    findings = artifact.get('findings') or []
-    if artifact.get('ok') is True and not findings:
-        return []
-    examples = [str(item.get('message') or item)
-                for item in findings[:3] if isinstance(item, dict)]
-    detail = '; '.join(examples)
-    return [
-        f'layout QA still has {len(findings)} unresolved finding(s)'
-        + (f': {detail}' if detail else '')
-    ]
+    return list(_rust_call(
+        'slides_recipe_gate_layout_qa', {'artifact': artifact or {}}, sanitize=True))
 
 
 # ── Stage: visual_qa ──────────────────────────────────────
@@ -1982,76 +1685,52 @@ def _remember_visual_result(cache: dict, path: str, key: str,
 
 def _page_review_evidence(ctx: dict, outline: dict, page_index: int,
                           page_text: str, *, total: int) -> dict:
-    """Page data the reviewer checks pixels against (``build_review_context``
-    keyword arguments).
-
-    - ``page_texts``: the page's authored visible text. The reviewer read
-      decimals off downscaled pixels as missing ("1.15" as "115") and refused
-      the arithmetic it misread; numbers and wording are now read exactly,
-      while legibility is still judged from pixels.
-    - ``number_sources``: the author gate admits a number found anywhere in
-      the deck's evidence, while the reviewer saw only the cited excerpts and
-      refused true numbers it could not see. For each visible number the
-      cited excerpts lack, the first unit stating it (structure integers up
-      to the page count excepted, as in the author gate).
-    """
+    """Page data the reviewer checks pixels against."""
     import yaml
-    from lib.slides.author import _TAG_RE, _visible_text_values
-    from lib.slides.components import expand_page_components
-    from lib.slides.material import evidence_numbers
     try:
         data = yaml.safe_load(page_text)
-        elements = expand_page_components(data) if isinstance(data, dict) else []
-    except (yaml.YAMLError, ValueError):
+    except yaml.YAMLError:
         return {}
-    texts = [text for text in (
-        re.sub(r'\s+', ' ', _TAG_RE.sub(' ', value)).strip()
-        for value in _visible_text_values({'elements': elements})) if text]
-    research = ctx['artifacts'].get('research') or {}
-    cards = [card for card in (research.get('material_cards') or [])
-             + (research.get('cards') or []) if isinstance(card, dict)]
-    pages = outline.get('pages') or []
-    page = pages[page_index] if 0 <= page_index < len(pages) else {}
-    cited = evidence_numbers(
-        [source.get('point') for source in (page.get('sources') or [])
-         if isinstance(source, dict)])
-    wanted = sorted(number for number in evidence_numbers(texts) - cited
-                    if not (number == number.to_integral_value()
-                            and 0 <= number <= total))
-    units: list = []
-    for number in wanted:
-        for card in cards:
-            if number in evidence_numbers([card.get('point')]):
-                if card not in units:
-                    units.append(card)
-                break
-    return {'page_texts': texts, 'number_sources': units}
+    if not isinstance(data, dict):
+        return {}
+    return dict(_rust_call('slides_recipe_page_review_evidence', {
+        'research': ctx['artifacts'].get('research') or {},
+        'outline': outline or {},
+        'page_index': int(page_index),
+        'page_data': data,
+        'total': int(total),
+    }, sanitize=True))
 
 
 def _page_numbers(page_text: str) -> set:
     import yaml
-    from lib.slides.author import _TAG_RE, _visible_text_values
-    from lib.slides.components import expand_page_components
-    from lib.slides.material import evidence_numbers
     try:
         data = yaml.safe_load(page_text)
-        elements = expand_page_components(data) if isinstance(data, dict) else []
-    except (yaml.YAMLError, ValueError):
+    except yaml.YAMLError:
         return set()
-    return evidence_numbers(_TAG_RE.sub(' ', value) for value in
-                            _visible_text_values({'elements': elements}))
+    if not isinstance(data, dict):
+        return set()
+    nums = _rust_call(
+        'slides_recipe_page_numbers', {'page_data': data}, sanitize=True)
+    return {Decimal(s) for s in nums}
 
 
 def _dropped_numbers(seed: str, candidate: str, feedback: str) -> set:
-    """Numbers the seed page shows that a repair candidate no longer does.
-
-    Repairs fix presentation; the page's facts are the outline's evidence.
-    A repair may drop a number only when its feedback names that number
-    (the reviewer disputed it).
-    """
-    from lib.slides.material import evidence_numbers
-    return (_page_numbers(seed) - _page_numbers(candidate)
-            - evidence_numbers([feedback]))
+    """Numbers the seed page shows that a repair candidate no longer does."""
+    import yaml
+    try:
+        seed_data = yaml.safe_load(seed)
+        cand_data = yaml.safe_load(candidate)
+    except yaml.YAMLError:
+        return set()
+    if not isinstance(seed_data, dict):
+        return set()
+    nums = _rust_call('slides_recipe_dropped_numbers', {
+        'seed_data': seed_data,
+        'candidate_data': cand_data if isinstance(cand_data, dict) else {},
+        'feedback': str(feedback or ''),
+    }, sanitize=True)
+    return {Decimal(s) for s in nums}
 
 
 def _run_page_visual_reviews(ctx: dict, previews: list, *, theme, vqa,
@@ -2139,14 +1818,21 @@ def _run_page_visual_reviews(ctx: dict, previews: list, *, theme, vqa,
 
 
 def _actionable_visual_findings(result: dict) -> list:
-    return [item for item in result.get('findings') or []
-            if item.get('severity') in ('blocker', 'major')]
+    return list(_rust_call(
+        'slides_recipe_actionable_visual_findings',
+        {'result': result or {}},
+        sanitize=True,
+    ))
 
 
 def _visual_score(findings: list) -> tuple:
     """Blockers dominate majors; a repair must strictly improve this score."""
-    return (sum(item.get('severity') == 'blocker' for item in findings),
-            sum(item.get('severity') == 'major' for item in findings))
+    res = _rust_call(
+        'slides_recipe_visual_score',
+        {'findings': list(findings or [])},
+        sanitize=True,
+    )
+    return (int(res[0]), int(res[1]))
 
 
 def _run_visual_qa(ctx: dict) -> dict:
@@ -2602,11 +2288,11 @@ def _relaid_out_candidate(deck, index: int, yaml_text: str, *, abort_check):
 
 
 def _gate_visual_qa(ctx: dict, artifact: dict) -> list:
-    remaining = artifact.get('remaining') or []
-    if not remaining:
-        return []
-    return [f'visual QA has {len(remaining)} unresolved major/blocker finding(s): '
-            + '; '.join(str(f.get('issue') or f) for f in remaining[:3])]
+    return list(_rust_call(
+        'slides_recipe_gate_visual_qa',
+        {'artifact': artifact or {}},
+        sanitize=True,
+    ))
 
 
 # ── Stage: export ─────────────────────────────────────────
@@ -2623,8 +2309,7 @@ def _run_export(ctx: dict) -> dict:
 
 
 def _safe_name(title: str) -> str:
-    s = re.sub(r'[\\/:*?"<>|\s]+', '_', (title or 'deck').strip())
-    return s[:80] or 'deck'
+    return str(_rust_call('slides_recipe_safe_name', {'title': str(title or '')}))
 
 
 def _gate_export(ctx: dict, artifact: dict) -> list:
@@ -2764,29 +2449,13 @@ def build_deck_from_topic(topic: str, workdir: str, *, lang: str = 'zh',
     render = artifacts.get('render') or {}
     outline = _effective_outline(artifacts)
     research = artifacts.get('research') or {}
-    quality_issues: list[str] = []
-    fallback_pages = author.get('fallback_pages') or []
-    if fallback_pages:
-        quality_issues.append(
-            f'fallback pages remained: {fallback_pages[:12]}')
+    quality = dict(_rust_call('slides_recipe_build_deck_quality_summary', {
+        'author': author,
+        'research': research,
+        'layout_qa': layout_qa,
+        'qa': qa,
+    }, sanitize=True))
     asset_findings = author.get('asset_findings') or []
-    if asset_findings:
-        quality_issues.append(
-            f'{len(asset_findings)} planned visual asset(s) were unavailable')
-    if research.get('degraded'):
-        quality_issues.append(
-            str(research.get('reason') or 'research evidence was degraded'))
-    if layout_qa.get('ran') is not True:
-        quality_issues.append(
-            str(layout_qa.get('reason') or 'layout QA did not run'))
-    if qa.get('ran') is not True:
-        quality_issues.append(str(qa.get('reason') or 'visual QA did not run'))
-    elif int(qa.get('unreviewed') or 0):
-        quality_issues.append(
-            f'{int(qa["unreviewed"])} page(s) were not reviewed by visual QA')
-    if qa.get('coherenceReviewed') is False:
-        quality_issues.append('whole-deck visual coherence was not reviewed')
-    quality_reason = '; '.join(quality_issues[:6])
     return {
         'pptx_path': export['pptx_path'],
         'title': outline['title'],
@@ -2803,9 +2472,7 @@ def build_deck_from_topic(topic: str, workdir: str, *, lang: str = 'zh',
         'qa': qa,
         'layout_qa': layout_qa,
         'package_validation': export.get('packageValidation') or {},
-        'quality': {'degraded': bool(quality_issues),
-                    'reason': quality_reason,
-                    'issues': quality_issues},
+        'quality': quality,
         'bytes': export.get('bytes', 0),
         'deck_dir': deck_dir,
     }

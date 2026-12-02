@@ -658,7 +658,7 @@ fn split_unquoted_or_branches(query: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if quotes_seen.is_multiple_of(2) && chars::is_space(cs[i]) {
+        if quotes_seen % 2 == 0 && chars::is_space(cs[i]) {
             let ws1_start = i;
             let mut j = i;
             while j < cs.len() && chars::is_space(cs[j]) {

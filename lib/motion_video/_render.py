@@ -1,45 +1,9 @@
-"""lib/motion_video/_render.py — HyperFrames CLI subprocess wrapper.
-
-Runs the ``hyperframes`` CLI (lint / validate / inspect / render) as a
-subprocess with the managed environment from :mod:`lib.motion_video._env`
-(ffmpeg on PATH, ``HYPERFRAMES_BROWSER_PATH``, conda GUI libs on
-``LD_LIBRARY_PATH``), a wall-clock timeout, and cooperative abort via a
-``threading.Event`` (the task runtime's ``abort_event``).
-
-Every public function returns a plain dict result (never raises) so the
-agent's self-repair loop gets structured feedback:
-
-    {'ok': bool, 'category': str, 'detail': str, ...}
-
-``category`` is one of :data:`ALL_CATEGORIES` — the structured failure
-diagnosis the design doc calls for (auto-motion leaves you reading raw
-logs; we classify).
-
-**The category taxonomy is a PARTITION with a single owner (this module).**
-Every category is either an INFRASTRUCTURE outcome (the toolchain, the host or
-the user stopped us — says nothing about the composition) or a COMPOSITION
-verdict (the frame is genuinely wrong). Consumers MUST ask
-:func:`is_infra_category` instead of hand-writing a tuple of strings.
-
-That rule is written in blood, twice. ``'infra'`` was added on 2026-07-28 to
-stop cgroup-memory noise being charged to the author — but it was added to the
-CLASSIFIER only, while both consumers
-(``engine._scene_gate_findings``, ``_scene_author._full_gate``) kept their own
-hand-copied ``('env_missing', 'aborted', 'timeout', 'chrome')``. So the new
-category existed and was exempted NOWHERE: measured 2026-07-29, 14 of 14 scene
-dirs on this host classified ``'infra'``, and two scenes of a 6-scene film had
-7.5 KB / 10.5 KB of finished, gate-clean authored work thrown away and replaced
-with a 2-node gradient card. A taxonomy split across three files always drifts;
-this module now owns it and :mod:`tests.motion_video.test_motion_video_gate_categories`
-fails if a category is left unclassified.
-"""
+"""lib/motion_video/_render.py — HyperFrames CLI subprocess wrapper (Rust-backed verdict/classification)."""
 
 from __future__ import annotations
 
 from contextlib import ExitStack
-import json
 import os
-import re
 import signal
 import subprocess
 import tempfile
@@ -47,6 +11,7 @@ import time
 
 from lib.log import get_logger
 from lib.runtime.work_process_priority import work_process_argv
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -54,56 +19,32 @@ __all__ = ['lint_project', 'validate_project', 'inspect_project',
            'check_project', 'render_project', 'is_infra_category',
            'INFRA_CATEGORIES', 'COMPOSITION_CATEGORIES', 'ALL_CATEGORIES']
 
-#: Failure categories that describe the ENVIRONMENT, not the composition.
-#:
-#: A consumer that judges composition quality must treat these as "no verdict
-#: available" and fall back to whatever it can compute itself — never as a
-#: reason to discard the author's work.
-#:
-#: ``'io'`` covers CLI spawn and output publication I/O failures, not a verdict
-#: about the composition.
 INFRA_CATEGORIES = frozenset({
-    'env_missing',   # hyperframes CLI / ffmpeg absent
-    'aborted',       # cooperative user stop
-    'timeout',       # wall-clock budget exceeded
-    'chrome',        # headless browser could not boot
-    'infra',         # cgroup memory pressure / OOM — host, not composition
-    'io',            # the CLI could not be spawned
+    'env_missing',
+    'aborted',
+    'timeout',
+    'chrome',
+    'infra',
+    'io',
 })
 
-#: Failure categories that DO name a composition defect.
-#:
-#: ``'unknown'`` is deliberately here rather than in the infra set: it means
-#: the CLI failed, named no finding, and matched no stderr heuristic. Treating
-#: an unexplained failure as "safe to ignore" would silently forgive real
-#: defects, so it stays a composition verdict until something identifies it.
-#: If it ever becomes common, classify it — do not move it wholesale.
 COMPOSITION_CATEGORIES = frozenset({'lint', 'unknown', 'continuity_failure'})
 
-#: Every category this module can emit. The two sets above MUST partition it —
-#: a category in neither is a category some consumer will silently mishandle.
 ALL_CATEGORIES = INFRA_CATEGORIES | COMPOSITION_CATEGORIES
-
-
-def is_infra_category(category: str | None) -> bool:
-    """True when ``category`` is an infrastructure outcome, not a verdict.
-
-    The single predicate both gate consumers use. Passing an empty category
-    (a clean run) returns False — there is nothing to exempt.
-    """
-    return (category or '') in INFRA_CATEGORIES
-
 
 _TAIL = 1500
 
 
+def is_infra_category(category: str | None) -> bool:
+    """True when ``category`` is an infrastructure outcome, not a verdict."""
+    return bool(_rust_call('motion_render_is_infra_category', {
+        'category': str(category or ''),
+    }))
+
+
 def _run_cli(args: list[str], *, cwd: str, timeout: int,
              abort_event=None, env: dict | None = None) -> dict:
-    """Run ``hyperframes <args>`` with timeout + abort polling.
-
-    Returns ``{'rc': int|None, 'out': str, 'err': str, 'elapsed': float,
-    'category': str}`` — category is '' on a clean exit classification.
-    """
+    """Run ``hyperframes <args>`` with timeout + abort polling."""
     from lib.motion_video._env import build_render_env
     env = env or build_render_env()
     start = time.time()
@@ -157,21 +98,11 @@ def _run_cli(args: list[str], *, cwd: str, timeout: int,
 
 def _classify_failure(res: dict) -> str:
     """Map a non-zero CLI result onto a failure category."""
-    if res['category']:
-        return res['category']
-    blob = (res['err'] + '\n' + res['out']).lower()
-    if 'ffmpeg not found' in blob or 'ffprobe not found' in blob:
-        return 'env_missing'
-    if 'chrome' in blob or 'browser' in blob or 'puppeteer' in blob:
-        return 'chrome'
-    # Memory pressure is the other way a headless-Chrome boot dies without
-    # ever naming itself: under cgroup pressure the CLI's own memory notice is
-    # all that reaches stderr (measured 2026-07-28 — the shipped 0-of-8 job).
-    # Left as 'unknown' it was charged to the composition author.
-    if 'cgroup memory' in blob or 'out of memory' in blob \
-            or 'oom' in blob.split() or 'enomem' in blob:
-        return 'infra'
-    return 'unknown'
+    return str(_rust_call('motion_render_classify_failure', {
+        'category': str(res.get('category') or ''),
+        'err': str(res.get('err') or ''),
+        'out': str(res.get('out') or ''),
+    }))
 
 
 def _cli_or_env_error() -> str:
@@ -186,42 +117,13 @@ def _env_missing_result(tool: str) -> dict:
                       f'with install=true first (before {tool})'}
 
 
-# ── Quality gates (lint / validate / inspect) ─────────────
-
-#: Sub-report keys the CLI nests its findings under (``check`` merges three
-#: gates into one payload; the individual subcommands use their own key).
-_REPORT_SECTIONS = ('lint', 'runtime', 'layout')
-
-
 def _collect_findings(data) -> tuple[list, bool]:
-    """Pull findings out of a CLI JSON report, flat or nested.
+    """Pull findings out of a CLI JSON report, flat or nested."""
+    res = _rust_call('motion_render_collect_findings', {'data': data})
+    return list(res['findings']), bool(res['ok'])
 
-    ``hyperframes check`` reports ``{ok, lint:{findings…}, runtime:{findings…},
-    layout:{findings…}}`` while the older single-purpose subcommands report a
-    top-level ``findings`` list. Reading only the flat key silently discarded
-    EVERY finding of the merged report — a composition with a fatal runtime
-    error came back ``ok=False`` with an empty error list, which upstream then
-    rendered as "no problems found". Returns ``(findings, saw_report)``;
-    ``saw_report`` is False when the payload carried no recognisable report, so
-    the caller can fall back to the exit code instead of trusting an empty list.
-    """
-    if not isinstance(data, dict):
-        return [], False
-    findings: list = []
-    saw = False
-    if isinstance(data.get('findings'), list):
-        findings.extend(data['findings'])
-        saw = True
-    for key in _REPORT_SECTIONS:
-        section = data.get(key)
-        if isinstance(section, dict) and isinstance(section.get('findings'), list):
-            for f in section['findings']:
-                if isinstance(f, dict):
-                    f = dict(f)
-                    f.setdefault('_section', key)
-                findings.append(f)
-            saw = True
-    return findings, saw
+
+_DEFAULT_COLLECT_FINDINGS = _collect_findings
 
 
 def _gate(subcmd: str, project_dir: str, *, timeout: int,
@@ -231,85 +133,23 @@ def _gate(subcmd: str, project_dir: str, *, timeout: int,
         return _env_missing_result(subcmd)
     res = _run_cli([cli, subcmd, project_dir, '--json'], cwd=project_dir,
                    timeout=timeout, abort_event=abort_event)
-    if res['category']:
-        return {'ok': False, 'category': res['category'],
-                'detail': (res['err'] or res['out'])[-_TAIL:]}
-    findings: list[dict] = []
-    parse_note = ''
-    saw_report = False
-    report_ok = None
-    try:
-        data = json.loads(res['out'])
-        findings, saw_report = _collect_findings(data)
-        if saw_report and isinstance(data.get('ok'), bool):
-            report_ok = data['ok']
-    except Exception as _e:
-        # Non-JSON output (older CLI / human format): fall back to exit code.
-        logger.debug('gate: failed (%s)', _e)
-        parse_note = 'non-json output; gated on exit code'
-    errors = [f for f in findings if f.get('severity') == 'error']
-
-    # ── Two INDEPENDENT verdict sources: the report and the exit code ──
-    # The CLI's machine-readable report is the authority on COMPOSITION
-    # quality; the exit code also fires for things that have nothing to do
-    # with the composition. Measured 2026-07-28 (the 0-of-8 job): under cgroup
-    # memory pressure the CLI emitted a complete report saying ok=true with
-    # zero findings and STILL exited 1, and because its stderr named only its
-    # own memory notice the failure classified as 'unknown' — which the
-    # engine's infrastructure exemption does not cover. Six good authored
-    # compositions were thrown away and the film shipped as eight gradient
-    # cards.
-    #
-    # So: when the CLI told us in its own report that the composition passed,
-    # believe the report. A non-zero exit alongside it is an INFRASTRUCTURE
-    # event, logged and classified as such — never charged to the author.
-    if report_ok is True and not errors:
-        if res['rc'] != 0:
-            logger.warning(
-                '[MotionVideo] %s exited %s but its JSON report says ok with '
-                'zero findings — trusting the report and classifying the '
-                'non-zero exit as infrastructure (stderr: %.200s)',
-                subcmd, res['rc'], (res['err'] or '').strip())
-        ok = True
-    else:
-        ok = res['rc'] == 0 and not errors
-    if not ok and not errors:
-        # The CLI failed but named no error-severity finding (or its report
-        # was unparseable). Surface the exit code + stderr as ONE synthetic
-        # finding: a failure carrying an empty reason list reads as SUCCESS to
-        # every consumer that inspects only the errors.
-        detail = (res['err'] or res['out'] or '').strip()[-_TAIL:]
-        errors = [{'message': (
-            f'{subcmd} failed (exit {res["rc"]}) without a machine-readable '
-            f'finding' + (f': {detail}' if detail else '')),
-            'severity': 'error'}]
-        findings = list(findings) + errors
-        if not saw_report and not parse_note:
-            parse_note = 'report carried no recognisable findings section'
-        # No named finding => the failure is UNEXPLAINED, so the stderr
-        # heuristics are the only evidence of what went wrong.
-        category = 'lint' if subcmd == 'lint' else _classify_failure(res)
-    elif not ok:
-        # The report NAMED a composition defect. That verdict owns the
-        # category: running the stderr heuristics here would relabel a real
-        # font/contrast/overflow error as 'infra' or 'chrome' merely because
-        # the CLI also printed a memory notice — and both consumers
-        # (engine._scene_gate_findings, _scene_author._full_gate) EXEMPT those
-        # categories, which would silently forgive the very defects this gate
-        # exists to catch.
-        category = 'lint'
-    else:
-        category = ''
-    return {
-        'ok': ok,
-        'category': category,
-        'errors': [f.get('message', '') for f in errors],
-        'warnings': [f.get('message', '') for f in findings
-                     if f.get('severity') == 'warning'],
-        'fix_hints': [f.get('fixHint', '') for f in errors if f.get('fixHint')],
-        'detail': parse_note or (res['err'][-_TAIL:] if not ok else ''),
-        'elapsed': round(res['elapsed'], 2),
-    }
+    override_saw = None
+    if _collect_findings is not _DEFAULT_COLLECT_FINDINGS and not res.get('category'):
+        import json as _json
+        try:
+            _findings, saw = _collect_findings(_json.loads(res.get('out') or ''))
+            override_saw = bool(saw)
+        except Exception:
+            pass
+    return dict(_rust_call('motion_render_evaluate_gate_output', {
+        'subcmd': str(subcmd or ''),
+        'rc': res.get('rc'),
+        'out': str(res.get('out') or ''),
+        'err': str(res.get('err') or ''),
+        'elapsed': float(res.get('elapsed') or 0.0),
+        'pre_category': str(res.get('category') or ''),
+        'override_saw_report': override_saw,
+    }))
 
 
 def lint_project(project_dir: str, *, timeout: int = 180, abort_event=None) -> dict:
@@ -348,14 +188,7 @@ def _with_continuity(result: dict, project_dir: str, abort_event, deadline: floa
 
 
 def check_project(project_dir: str, *, timeout: int = 300, abort_event=None) -> dict:
-    """Run all three static gates and merge the results.
-
-    Prefers the CLI's own ``check`` subcommand, which runs lint + runtime
-    validation + layout inspection in ONE headless-Chrome boot (``validate``
-    and ``inspect`` are each separately deprecated, and three boots cost ~3×
-    the wall time). Falls back to the legacy per-gate calls when ``check`` is
-    unavailable, so an older pinned CLI keeps working.
-    """
+    """Run all three static gates and merge the results."""
     deadline = time.monotonic() + timeout if timeout > 0 else None
     merged = {'ok': True, 'category': '', 'errors': [], 'warnings': [],
               'fix_hints': [], 'gates': {}, 'elapsed': 0.0}
@@ -371,11 +204,6 @@ def check_project(project_dir: str, *, timeout: int = 300, abort_event=None) -> 
             'errors': list(combined.get('errors', [])),
             'warnings': list(combined.get('warnings', [])),
             'fix_hints': [h for h in combined.get('fix_hints', []) if h],
-            # The single ``check`` gate IS the aggregate: top level already
-            # carries its errors/warnings/fix_hints, so embedding the whole
-            # gate result under ``gates.check`` serialized every diagnostic
-            # byte twice. Only ``detail`` (parse note / stderr tail) is not
-            # duplicated — promote it instead.
             'detail': combined.get('detail') or '',
             'elapsed': round(combined.get('elapsed', 0.0), 2),
         })
@@ -394,38 +222,16 @@ def check_project(project_dir: str, *, timeout: int = 300, abort_event=None) -> 
             merged['ok'] = False
             if not merged['category']:
                 merged['category'] = r.get('category', 'unknown')
-            # env_missing / aborted / timeout are fatal — stop early.
             if r.get('category') in ('env_missing', 'aborted', 'timeout'):
                 break
     merged['elapsed'] = round(merged['elapsed'], 2)
     return _with_continuity(merged, project_dir, abort_event, deadline)
 
 
-# ── Render ────────────────────────────────────────────────
-
-_RENDERED_RE = re.compile(r'rendered in ([0-9.]+)s')
-
-
 def render_project(project_dir: str, output: str, *, quality: str = 'standard',
                    fps: int | None = None, timeout: int = 1800,
                    abort_event=None) -> dict:
-    """``hyperframes render`` one composition project → MP4.
-
-    Args:
-        project_dir: hyperframes project dir. Holding ``index.html`` is
-            sufficient — the CLI needs no project manifest and the engine
-            writes only that file per scene.
-        output: MP4 output path (absolute, or relative to project_dir).
-        quality: draft | standard | high.
-        fps: optional 24/30/60 override.
-        timeout: wall-clock seconds (0 = no limit).
-        abort_event: optional threading.Event for cooperative cancel.
-
-    Post-checks: the output file exists and is non-empty (the CLI's own
-    contract — see the HyperFrames CLI skill's post-render verification).
-    Opted-in films additionally fence the receipt's source digest around the
-    CLI and publish from a private, same-filesystem stage only on success.
-    """
+    """``hyperframes render`` one composition project -> MP4."""
     deadline = time.monotonic() + timeout if timeout > 0 else None
     cli = _cli_or_env_error()
     if not cli:
@@ -448,8 +254,6 @@ def render_project(project_dir: str, output: str, *, quality: str = 'standard',
         with ExitStack() as cleanup:
             render_output = output
             if opted_in:
-                # Resolve relative destinations against the same project root
-                # used by the CLI, not against this process's working directory.
                 destination = os.path.abspath(os.path.join(project_dir, output))
                 parent = os.path.dirname(destination)
                 os.makedirs(parent, exist_ok=True)
@@ -475,10 +279,7 @@ def render_project(project_dir: str, output: str, *, quality: str = 'standard',
             res = _run_cli(args, cwd=project_dir, timeout=remaining, abort_event=abort_event)
             ok = res['rc'] == 0 and not res['category'] \
                 and os.path.isfile(render_output) and os.path.getsize(render_output) > 0
-            rendered_s = None
-            m = _RENDERED_RE.search(res['out'])
-            if m:
-                rendered_s = float(m.group(1))
+            rendered_s = _rust_call('motion_render_parse_elapsed', {'stdout': res.get('out') or ''})
             result = {
                 'ok': ok,
                 'category': '' if ok else _classify_failure(res),

@@ -134,6 +134,7 @@ _PROJECTION_PROVENANCE_FIELDS = (
     ('_mcpLoginHint', 'mcpLoginHint'),
     ('_mcpToolsDelta', 'mcpToolsDelta'),
     ('_projectPathChange', 'projectPathChange'),
+    ('_toolCatalogDelta', 'toolCatalogDelta'),
     ('_preferencesApplied', 'preferencesApplied'),
     ('_preferencesLearned', 'preferencesLearned'),
     ('_relatedConversations', 'relatedConversations'),

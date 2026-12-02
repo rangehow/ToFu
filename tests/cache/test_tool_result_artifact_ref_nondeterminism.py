@@ -116,8 +116,8 @@ def test_non_manifest_content_digests_raw_bytes_unchanged():
     other content still hash their raw bytes (no behavior change for legacy
     artifacts and non-manifest blobs)."""
     import hashlib
-    from lib.storage_authority_sql.operations_pkg._artifacts import (
-        _tool_result_content_digest)
+    from lib.storage.tofudb_migration.codecs import (
+        tool_result_content_digest as _tool_result_content_digest)
 
     raw = 'not a manifest at all'
     encoded = raw.encode('utf-8')

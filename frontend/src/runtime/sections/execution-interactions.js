@@ -21,6 +21,14 @@ async function resolveWriteApproval(approvalId, approved) {
   }
 }
 
+async function rejectAndDisableTool(approvalId, toolName) {
+  const cleanTool = String(toolName || '').trim();
+  await resolveWriteApproval(approvalId, false);
+  if (cleanTool && typeof runtimeScope.setConversationToolDisabled === 'function') {
+    runtimeScope.setConversationToolDisabled(cleanTool, true);
+  }
+}
+
 // ══════════════════════════════════════════════════════
 //  Interactive Stdin — subprocess waiting for keyboard input
 // ══════════════════════════════════════════════════════

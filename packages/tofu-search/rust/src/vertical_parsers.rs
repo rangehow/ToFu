@@ -1242,7 +1242,7 @@ pub fn parse_ddg_instant_answer_json(
 fn decode_base64url_strict(payload: &str) -> Option<Vec<u8>> {
     let pad = (4 - (payload.len() % 4)) % 4;
     let total = payload.len() + pad;
-    if !total.is_multiple_of(4) {
+    if total % 4 != 0 {
         return None;
     }
     let bytes: Vec<u8> = payload
@@ -1260,7 +1260,7 @@ fn decode_base64url_strict(payload: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((total / 4) * 3);
-    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
         let is_last = (chunk_idx + 1) * 4 == total;
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;

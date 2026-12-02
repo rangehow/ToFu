@@ -1,0 +1,52 @@
+# ToFu Studio — One-Command Commercial & University Lab Deployment
+#
+# Quick start (zero coding):
+#   1. Open http://localhost:15000/admin -> "零代码上线与部署" -> copy .env to deploy/.env
+#   2. Run: docker compose -f deploy/docker-compose.commercial.yml up -d
+#   3. Your HTTPS ToFu Studio + /admin console is live with automatic TLS!
+
+services:
+  tofu-studio:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: tofu-studio:commercial
+    container_name: tofu-studio-app
+    restart: unless-stopped
+    environment:
+      PORT: "${PORT:-15000}"
+      TOFU_LICENSE_PUBLIC_KEYS: "${TOFU_LICENSE_PUBLIC_KEYS:-}"
+      TOFU_AUTH_MODE: "${TOFU_AUTH_MODE:-multi-user}"
+    volumes:
+      - tofu_data:/app/data
+      - tofu_logs:/app/logs
+    expose:
+      - "15000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:15000/api/v4/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: tofu-studio-https
+    restart: unless-stopped
+    depends_on:
+      - tofu-studio
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      TOFU_DOMAIN: "${TOFU_DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../site:/srv/site:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  tofu_data:
+  tofu_logs:
+  caddy_data:
+  caddy_config:

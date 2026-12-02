@@ -1669,6 +1669,7 @@ components:
         # project path moved). Absent on steady-state turns.
         mcpToolsDelta: {$ref: '#/components/schemas/JsonObject'}
         projectPathChange: {$ref: '#/components/schemas/JsonObject'}
+        toolCatalogDelta: {$ref: '#/components/schemas/JsonObject'}
         preferencesApplied: {$ref: '#/components/schemas/JsonObject'}
         preferencesLearned:
           type: array

@@ -21,6 +21,7 @@ import tempfile
 from jsonschema import Draft202012Validator
 
 from lib.identity import require_user_id
+from lib.research import _rust_bridge as _rb
 from lib.storage.errors import StorageError
 
 NAMESPACE = 'research.receipt_pages.v1'
@@ -45,16 +46,11 @@ def validator(kind):
 
 
 def normalize_reference(value):
-    if not validator('receiptPageReference').is_valid(value):
-        raise ValueError('Invalid Research receipt page reference')
-    # jsonschema treats integral floats as integers; persisted counts are exact ints.
-    if type(value['count']) is not int:
-        raise ValueError('Invalid Research receipt page count')
-    return deepcopy(value)
+    return _rb.call('research_normalize_receipt_page_reference', {'value': value}, sanitize=True)
 
 
 def empty_reference():
-    return {'head': '', 'count': 0}
+    return _rb.call('research_empty_receipt_page_reference')
 
 
 class ReceiptPages:

@@ -836,24 +836,25 @@ def test_encrypted_credential_headers_share_reserved_header_guard() -> None:
         decode_credential_secret(envelope, kind='api_key')
 
 
-def test_schema_54_migrates_model_routing_authority_and_secret_tables() -> None:
+def test_schema_54_migrates_model_routing_authority_and_secret_tables(tmp_path) -> None:
     """A v53 authority gains v2 stores and publishes the current version."""
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.schema import SCHEMA_VERSION, initialize_schema
+    from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
-    connection = sqlite3.connect(':memory:')
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    initialize_schema(session)
+    db_path = tmp_path / 'schema-v53.db'
+    init_sqlite_db(db_path)
+    connection = sqlite3.connect(db_path)
     connection.execute('DROP TABLE storage_model_routing_secrets')
     connection.execute('DROP TABLE storage_model_routing_authorities')
     connection.execute(
         "UPDATE storage_meta SET meta_value = '53' "
         "WHERE meta_key = 'schema_version'"
     )
+    connection.commit()
+    connection.close()
 
-    initialize_schema(session)
+    init_sqlite_db(db_path)
 
+    connection = sqlite3.connect(db_path)
     version = connection.execute(
         "SELECT meta_value FROM storage_meta WHERE meta_key = 'schema_version'"
     ).fetchone()[0]
@@ -863,6 +864,7 @@ def test_schema_54_migrates_model_routing_authority_and_secret_tables() -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
+    connection.close()
     assert int(version) == SCHEMA_VERSION
     assert {
         'storage_model_routing_authorities',
@@ -870,18 +872,10 @@ def test_schema_54_migrates_model_routing_authority_and_secret_tables() -> None:
     } <= tables
 
 
-def test_storage_commit_acknowledgement_stays_receipt_small_for_large_authority() -> None:
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.operations_pkg._model_routing import (
-        _model_routing_commit,
-    )
-    from lib.storage_authority_sql.receipt_codec import encode_receipt_response
-    from lib.storage_authority_sql.schema import initialize_schema
+def test_storage_commit_acknowledgement_stays_receipt_small_for_large_authority(tmp_path) -> None:
+    from lib.storage.tofudb_migration.codecs import encode_receipt_response
+    from tests.support.rust_sql_authority import rust_sql_authority
 
-    connection = sqlite3.connect(':memory:')
-    connection.row_factory = sqlite3.Row
-    session = SQLiteSession(connection)
-    initialize_schema(session)
     large_document = empty_document(revision=1)
     # This operation receives an already domain-validated aggregate. Padding
     # reproduces the storage/receipt size boundary without unrelated fixtures.
@@ -890,20 +884,23 @@ def test_storage_commit_acknowledgement_stays_receipt_small_for_large_authority(
         for index in range(1800)
     ]
 
-    response = _model_routing_commit(session, {
-        'owner_user_id': 1,
-        'tenant_id': '',
-        'expected_revision': 0,
-        'document': large_document,
-        'updated_at': 123.0,
-    })
+    with rust_sql_authority(tmp_path) as authority:
+        response = authority.client.command('model_routing.commit', {
+            'owner_user_id': 1,
+            'tenant_id': '',
+            'expected_revision': 0,
+            'document': large_document,
+            'updated_at': 123.0,
+        }, 'mr-large-commit')
 
     assert response['revision'] == 1
     assert 'document' not in response
     assert len(encode_receipt_response(response)) < 1024
+    connection = sqlite3.connect(tmp_path / 'data' / 'tofu.db')
     stored = connection.execute(
         'SELECT length(document_json) FROM storage_model_routing_authorities'
     ).fetchone()[0]
+    connection.close()
     assert stored > 300_000
 
 

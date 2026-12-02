@@ -12,7 +12,7 @@ export function partitionContextProvenance(value: TurnProvenance): {
   const context: TurnProvenance = { blockId: value.blockId };
   const actions: TurnProvenance = { blockId: value.blockId };
   for (const field of ['memoryPrefetch', 'preferencesApplied', 'relatedConversations',
-    'mcpToolsDelta', 'projectPathChange'] as const) {
+    'mcpToolsDelta', 'projectPathChange', 'toolCatalogDelta'] as const) {
     if (value[field]) context[field] = value[field];
   }
   if (value.mcpLoginHint) {

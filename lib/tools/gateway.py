@@ -1085,16 +1085,102 @@ def normalize_execute_request(
             'warnings': warnings, 'errors': errors}
 
 
+def normalize_disabled_tools(raw: Any) -> list[str]:
+    """Canonicalize conversation-level ``disabledTools`` rules in Rust."""
+    return list(_bridge.call('normalize_disabled_tools', {'disabled_tools': raw}))
+
+
+def matching_disabled_rule(name: str, namespace: str, disabled_tools: Any) -> str | None:
+    """Return the canonical rule disabling *name* (or None) via Rust."""
+    res = _bridge.call('matching_disabled_rule', {
+        'name': str(name or ''),
+        'namespace': str(namespace or ''),
+        'disabled_tools': list(disabled_tools or ()),
+    })
+    return str(res) if isinstance(res, str) and res else None
+
+
+def is_tool_disabled(name: str, namespace: str, disabled_tools: Any) -> bool:
+    """Return whether *name* matches conversation-level ``disabledTools``."""
+    return bool(_bridge.call('is_tool_disabled', {
+        'name': str(name or ''),
+        'namespace': str(namespace or ''),
+        'disabled_tools': list(disabled_tools or ()),
+    }))
+
+
+def validate_tool_wire_baseline(
+    slot: Any, *, owner_user_id: int, conversation_id: str,
+    compaction_boundary: str = '',
+) -> dict[str, Any] | None:
+    """Validate a private ``_toolWireBaseline`` slot in Rust."""
+    res = _bridge.call('validate_tool_wire_baseline', {
+        'slot': slot,
+        'owner_user_id': int(owner_user_id or 0),
+        'conversation_id': str(conversation_id or ''),
+        'compaction_boundary': str(compaction_boundary or ''),
+    }, sanitize=True)
+    return dict(res) if isinstance(res, dict) else None
+
+
+def build_tool_wire_baseline(
+    *, owner_user_id: int, conversation_id: str, compaction_boundary: str = '',
+    wire_names: list[str] | tuple[str, ...],
+    executable_names: list[str] | tuple[str, ...],
+    disabled_tools: list[str] | tuple[str, ...] = (),
+    plan_mode: bool = False,
+) -> dict[str, Any]:
+    """Build a canonical private ``_toolWireBaseline`` slot in Rust."""
+    return dict(_bridge.call('build_tool_wire_baseline', {
+        'owner_user_id': int(owner_user_id or 0),
+        'conversation_id': str(conversation_id or ''),
+        'compaction_boundary': str(compaction_boundary or ''),
+        'wire_names': list(wire_names or ()),
+        'executable_names': list(executable_names or ()),
+        'disabled_tools': list(disabled_tools or ()),
+        'plan_mode': bool(plan_mode),
+    }, sanitize=True))
+
+
+def reconcile_tool_lifecycle(payload: dict[str, Any]) -> dict[str, Any]:
+    """Prefix-preserving wire + authority reconciliation in Rust."""
+    return dict(_bridge.call('reconcile_tool_lifecycle', payload, sanitize=True))
+
+
+def compute_tool_catalog_delta(payload: dict[str, Any]) -> dict[str, Any]:
+    """Compute append-only tail ``<tool_catalog_delta>`` in Rust."""
+    return dict(_bridge.call('compute_tool_catalog_delta', payload, sanitize=True))
+
+
+def disabled_tool_search_availability(
+    query: str, namespace: str, disabled_tools: Any,
+    disabled_catalog_names: Any, namespace_by_name: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Produce search ``capability_availability`` rows for disabled tools in Rust."""
+    return list(_bridge.call('disabled_tool_search_availability', {
+        'query': str(query or ''),
+        'namespace': str(namespace or ''),
+        'disabled_tools': list(disabled_tools or ()),
+        'disabled_catalog_names': list(disabled_catalog_names or ()),
+        'namespace_by_name': dict(namespace_by_name or {}),
+    }, sanitize=True))
+
+
 __all__ = [
     'EXECUTE_NAME', 'EXECUTE_TOOLS_NAME', 'EXECUTE_PROGRAM_NAME',
     'EXECUTION_GATEWAY_NAMES', 'GATEWAY_TOOL_NAMES', 'SEARCH_TOOLS_NAME',
     'CODE_CORE_DIRECT_TOOL_NAMES',
     'LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS',
-    'catalog_index', 'full_wire_tools',
-    'execute_schema', 'normalize_unified_execute_payload', 'execute_tools_schema',
+    'build_tool_wire_baseline', 'catalog_index', 'compute_tool_catalog_delta',
+    'disabled_tool_search_availability', 'full_wire_tools',
+    'execute_schema', 'is_tool_disabled', 'matching_disabled_rule',
+    'normalize_disabled_tools', 'normalize_unified_execute_payload',
+    'execute_tools_schema',
     'fit_tool_schema_budget', 'gateway_tool_schemas', 'local_wire_tools',
     'normalize_execute_request',
-    'normalize_gateway_call', 'ptc_local_wire_tools', 'resolve_catalog_name',
+    'normalize_gateway_call', 'ptc_local_wire_tools',
+    'reconcile_tool_lifecycle', 'resolve_catalog_name',
     'resolve_tool_search_backend', 'search_executable_catalog',
     'search_tools_schema', 'search_execution_notice', 'tool_schema_tokens',
+    'validate_tool_wire_baseline',
 ]

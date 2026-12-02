@@ -34,7 +34,7 @@ def validate_metadata(row):
         if not value.isascii() or not value.isdigit() or len(value) > 20 or int(value) > 2**64 - 1:
             raise ValueError('source raw archive counter is invalid')
     else:
-        from lib.storage_authority_sql.schema import SCHEMA_VERSION
+        from lib.storage.tofudb_migration.sql_schema import SCHEMA_VERSION
         try:
             valid = int(value) == SCHEMA_VERSION
         except ValueError:

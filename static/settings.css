@@ -1487,16 +1487,16 @@
   font-weight: 700;
 }
 .mcp-install-status.info {
-  background: rgba(99, 102, 241, 0.08);
-  color: #6366f1;
+  background: var(--info-bg);
+  color: var(--info-text);
 }
 .mcp-install-status.success {
-  background: rgba(34, 197, 94, 0.1);
-  color: #16a34a;
+  background: var(--success-bg);
+  color: var(--success-text);
 }
 .mcp-install-status.error {
-  background: rgba(239, 68, 68, 0.1);
-  color: #ef4444;
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 .mcp-env-input {
   width: 100%;
@@ -1758,17 +1758,15 @@
 .skills-library-warning { flex-basis:100%; white-space:pre-line; overflow-wrap:anywhere; }
 
 @keyframes skillsToastIn{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
-/* ══════════════════════════════════════
-   Dropdown Visibility — tofu list
-   ══════════════════════════════════════ */
+/* Model dropdown visibility list — strict token-only stylesheet. */
 .stg-dropdown-visibility {
   max-height: 360px;
   overflow-y: auto;
   border: var(--s-border);
   border-radius: var(--s-radius);
   box-shadow: var(--s-shadow-xs);
-  padding: 6px;
-  background: #fff;
+  padding: var(--space-2);
+  background: var(--surface-control);
 }
 /* ══════════════════════════════════════
    Batch D — search / network / advanced pages
@@ -2848,31 +2846,34 @@
 .search-deny-row input { flex: 1 1 auto; min-width: 0; }
 .search-deny-row .stg-btn-secondary { flex: none; white-space: nowrap; }
 
-/* ── Toggle switch — same recessed-track / floating-thumb language as
-   .stg-toggle so every switch in the dialog shares one physics. ── */
+/* ── Toggle switch — unified with .stg-toggle semantic tokens ── */
 .auth-src-switch { flex: none; position: relative; display: inline-block; cursor: pointer; }
 .auth-src-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
 .auth-src-switch-track {
   display: block; width: 42px; height: 24px;
-  background: linear-gradient(180deg, #ddd6c8 0%, #e9e3d6 100%);
-  border: 0;
-  border-radius: 999px;
-  box-shadow: inset 0 1.5px 3px rgba(70, 58, 35, 0.22), inset 0 -1px 0 rgba(255, 255, 255, 0.6);
-  transition: background .2s ease, box-shadow .2s ease;
+  background: var(--s-toggle-track);
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-pill);
+  box-shadow: none;
+  transition: background var(--motion-base) var(--ease-standard), border-color var(--motion-base) var(--ease-standard);
 }
 .auth-src-switch-thumb {
   position: absolute; top: 3px; left: 3px;
   width: 18px; height: 18px;
   border-radius: 50%;
-  background: linear-gradient(180deg, #ffffff 0%, #f1ede4 100%);
-  box-shadow: 0 2px 5px rgba(50, 40, 20, 0.3), 0 1px 1.5px rgba(50, 40, 20, 0.18);
-  transition: transform .26s cubic-bezier(.34, 1.45, .64, 1);
+  background: var(--s-toggle-thumb);
+  box-shadow: var(--knob-shadow);
+  transition: transform var(--motion-base) var(--ease-standard);
 }
 .auth-src-switch input:checked + .auth-src-switch-track {
-  background: linear-gradient(180deg, #0c8a80 0%, #14b8a6 100%);
-  box-shadow: inset 0 1.5px 3px rgba(0, 55, 50, 0.35), inset 0 -1px 0 rgba(255, 255, 255, 0.18);
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: none;
 }
-.auth-src-switch input:checked + .auth-src-switch-track .auth-src-switch-thumb { transform: translateX(18px); }
+.auth-src-switch input:checked + .auth-src-switch-track .auth-src-switch-thumb {
+  transform: translateX(18px);
+  background: var(--text-on-accent);
+}
 .auth-src-switch input:disabled + .auth-src-switch-track { opacity: .45; cursor: not-allowed; }
 
 /* ── Connect panel ── */
@@ -3206,8 +3207,8 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .stg-local-deploy .stg-modal-desc{margin-bottom:6px}
 .stg-local-group-label{margin-top:6px;color:var(--s-ink-soft,#3d362c);font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;opacity:.75}
 .stg-local-deploy .stg-template-grid{gap:10px;padding:0 0 var(--space-1)}
-.stg-local-deploy .stg-local-preset{position:relative;align-items:center;gap:var(--space-3);padding:var(--space-3);border:1px solid var(--s-line-strong,rgba(26,24,20,.15));border-radius:12px;background:var(--s-white,#faf8f3);box-shadow:var(--s-shadow-xs,0 1px 2px rgba(26,24,20,.05));text-align:left;transition:border-color .15s,box-shadow .15s,transform .15s,background .15s}
-.stg-local-deploy .stg-local-preset:hover{border-color:var(--s-gold,#c9993f);background:#fff;box-shadow:0 2px 5px rgba(26,24,20,.06),0 10px 24px rgba(201,153,63,.16);transform:translateY(-1px)}
+.stg-local-deploy .stg-local-preset{position:relative;align-items:center;gap:var(--space-3);padding:var(--space-3);border:1px solid var(--s-line-strong);border-radius:var(--radius);background:var(--surface-control);color:var(--s-ink);box-shadow:var(--s-shadow-xs);text-align:left;transition:border-color var(--motion-fast),box-shadow var(--motion-fast),background var(--motion-fast)}
+.stg-local-deploy .stg-local-preset:hover{border-color:var(--accent);background:var(--surface-control-hover);box-shadow:var(--s-shadow-sm)}
 .stg-local-deploy .stg-local-preset:active{transform:none;box-shadow:var(--s-shadow-xs,0 1px 2px rgba(26,24,20,.05))}
 .stg-local-deploy .stg-local-preset:focus-visible{outline:2px solid var(--s-gold,#c9993f);outline-offset:2px}
 .stg-local-preset-icon{display:grid;place-items:center;flex:0 0 auto;width:40px;height:40px;border:1px solid var(--s-line,rgba(26,24,20,.08));border-radius:10px;background:var(--s-cream,#f2ecda);transition:background .15s,border-color .15s}
@@ -3355,8 +3356,8 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .stg-matrix .stg-mx-search {
   flex: 1 1 200px; width: auto; min-width: 140px; max-width: 320px;
   min-height: 32px; margin: 0; padding: 6px 10px;
-  border: var(--s-border, 1px solid rgba(26,24,20,0.15)); border-radius: 8px;
-  background: #fff; color: var(--s-ink);
+  border: var(--s-border); border-radius: var(--radius-sm);
+  background: var(--surface-control); color: var(--s-ink);
   font: 12px/1.3 'JetBrains Mono', ui-monospace, Menlo, monospace;
   box-sizing: border-box;
 }
@@ -3686,7 +3687,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .stg-rnp-header-name, .stg-rnp-header-value { min-width: 0; }
 .stg-rnp-error { min-height: 1.2em; color: var(--error-text, #b42318); font-size: var(--font-size-xs); }
 .stg-rnp-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
-[data-theme="tofu"] .stg-rnp-card { background: #faf8f3; border: 3px solid #1a1814; }
+[data-theme="tofu"] .stg-rnp-card { background: var(--s-white); border: 1px solid var(--s-line-strong); }
 @media (max-width: 600px) {
   .stg-rnp-overlay { padding: 10px; }
   .stg-rnp-card { max-height: calc(100dvh - 20px); padding: var(--space-4); }
@@ -4017,44 +4018,158 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .stg-ld-state.is-failed{color:var(--s-blocked,#b42318);background:rgba(239,68,68,.12)}
 .stg-ld-state.is-stopped,.stg-ld-state.is-planned{color:var(--text-muted,#777);background:rgba(26,24,20,.08)}
 .stg-ld-inst-fix,.stg-ld-inst-start{flex:0 0 auto;align-self:center;white-space:nowrap}
-/* ═══ Unified dropdown (widgets/dropdown.js) — one tofu popup for native
-   selects AND custom popovers. The trigger is the visible control; the real
-   <select> stays as the value/change authority but is visually hidden. The
-   menu is body-anchored (escapes settings-panel scroll clipping), so it
-   re-declares the warm tofu tokens locally like .stg-provider-catalog does. ═══ */
+/* Unified dropdown (widgets/dropdown.js) — strict token-only stylesheet.
+ * Adapts automatically across tofu, dark, and light themes via semantic tokens. */
 
-/* Wrapper: inline-flex so the enhanced control drops into the same layout
-   slot the bare select occupied (footer rows, matrix toolbar, env fields). */
-.tofu-dd{display:inline-flex;min-width:0;max-width:100%}
-.tofu-dd-native{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;white-space:nowrap!important;border:0!important}
+.tofu-dd {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+.tofu-dd-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
 
-/* Trigger — mirrors the settings select treatment (white card, hairline
-   border, amber chevron, gold focus ring) so it reads as the same control. */
-.tofu-dd-trigger{display:inline-flex;align-items:center;gap:var(--space-2);width:100%;min-width:0;height:34px;padding:0 30px 0 var(--space-3);box-sizing:border-box;border:1px solid var(--s-line-strong,rgba(26,24,20,.18));border-radius:8px;background:#fff;color:var(--s-ink,#1a1814);font-family:inherit;font-size:var(--font-size-sm);font-weight:600;line-height:1;cursor:pointer;outline:none;position:relative;transition:border-color .12s,box-shadow .12s,background .12s}
-.tofu-dd-trigger:hover{border-color:var(--s-gold-dim,#a87d2e);background:var(--s-white,#faf8f3)}
-.tofu-dd-trigger:focus-visible{border-color:var(--s-gold,#c9993f);box-shadow:0 0 0 3px var(--s-gold-glow,rgba(201,153,63,.18))}
-.tofu-dd-trigger:disabled{opacity:.5;cursor:not-allowed}
-.tofu-dd-value{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
-.tofu-dd-value.is-placeholder{color:rgba(26,24,20,.45);font-weight:500}
-/* Chevron — identical amber glyph to the unified native-select base. */
-.tofu-dd-arrow{position:absolute;right:10px;top:50%;width:12px;height:12px;margin-top:-6px;flex:0 0 auto;pointer-events:none;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'><path d='M2.6 4.2 6 7.6l3.4-3.4' stroke='%23a87d2e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");background-repeat:no-repeat;background-position:center;background-size:12px;transition:transform .18s ease}
-.tofu-dd.open .tofu-dd-arrow{transform:rotate(180deg)}
+.tofu-dd-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  height: var(--control-h-md);
+  padding: 0 var(--space-7) 0 var(--space-3);
+  box-sizing: border-box;
+  border: var(--control-edge-inset) solid var(--s-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  color: var(--s-ink);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  cursor: pointer;
+  outline: none;
+  position: relative;
+  transition: border-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
+}
+.tofu-dd-trigger:hover {
+  border-color: var(--accent);
+  background: var(--surface-control-hover);
+}
+.tofu-dd-trigger:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+.tofu-dd-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.tofu-dd-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.tofu-dd-value.is-placeholder {
+  color: var(--text-tertiary);
+  font-weight: var(--weight-regular);
+}
+.tofu-dd-arrow {
+  position: absolute;
+  right: var(--space-3);
+  top: 50%;
+  width: var(--space-2);
+  height: var(--space-2);
+  flex: 0 0 auto;
+  pointer-events: none;
+  border-right: var(--control-edge-inset) solid var(--s-ink-soft);
+  border-bottom: var(--control-edge-inset) solid var(--s-ink-soft);
+  transform: translateY(-65%) rotate(45deg);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+.tofu-dd.open .tofu-dd-arrow {
+  transform: translateY(-35%) rotate(-135deg);
+}
 
-/* Menu — the shared tofu popover. Warm surface, hairline border, soft lift,
-   rounded items with an amber active tint + hairline inset ring (the same
-   language as the composer .preset-dropdown-item.active). */
-.tofu-dd-menu{position:fixed;z-index:12020;display:grid;gap:1px;min-width:120px;max-width:calc(100vw - 16px);max-height:min(320px,50vh);overflow-y:auto;padding:5px;border-radius:12px;border:1px solid #C2BCA4;background:#F4F2EB;box-shadow:0 12px 32px rgba(90,74,52,.18),0 2px 6px rgba(90,74,52,.10);animation:tofuDdIn .15s ease}
-@keyframes tofuDdIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
-.tofu-dd-item{display:flex;align-items:center;gap:var(--space-2);width:100%;padding:var(--space-2) 10px;border:0;border-radius:8px;background:transparent;color:#1a1814;font-family:inherit;font-size:var(--font-size-sm);font-weight:500;text-align:left;cursor:pointer;transition:background .12s,color .12s}
-.tofu-dd-item:hover:not(:disabled){background:rgba(196,149,106,.12)}
-.tofu-dd-item:focus-visible{outline:none;background:rgba(196,149,106,.16)}
-.tofu-dd-item.active{background:rgba(196,149,106,.18);color:#4A3820;font-weight:700;box-shadow:inset 0 0 0 1px rgba(138,116,80,.28)}
-.tofu-dd-item:disabled{opacity:.45;cursor:not-allowed}
-.tofu-dd-item-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tofu-dd-item-check{flex:0 0 auto;width:14px;font-size:var(--font-size-xs);font-weight:800;color:#9A6520;opacity:0}
-.tofu-dd-item.active .tofu-dd-item-check{opacity:1}
+.tofu-dd-menu {
+  position: fixed;
+  z-index: var(--z-modal);
+  display: grid;
+  gap: var(--space-0);
+  min-width: 120px;
+  max-width: calc(100vw - var(--space-4));
+  max-height: min(320px, 50vh);
+  overflow-y: auto;
+  padding: var(--space-1);
+  border-radius: var(--radius);
+  border: var(--control-edge-inset) solid var(--s-line-strong);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  animation: tofuDdIn var(--motion-fast) var(--ease-standard);
+}
+@keyframes tofuDdIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tofu-dd-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--s-ink);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.tofu-dd-item:hover:not(:disabled) { background: var(--bg-hover); }
+.tofu-dd-item:focus-visible { outline: none; background: var(--bg-hover); box-shadow: var(--focus-ring); }
+.tofu-dd-item.active {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.tofu-dd-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.tofu-dd-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tofu-dd-item-check {
+  flex: 0 0 auto;
+  width: var(--space-4);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  color: var(--accent);
+  opacity: 0;
+}
+.tofu-dd-item.active .tofu-dd-item-check { opacity: 1; }
 
-@media (prefers-reduced-motion:reduce){.tofu-dd-menu{animation:none}.tofu-dd-arrow{transition:none}}
+@media (prefers-reduced-motion: reduce) {
+  .tofu-dd-menu { animation: none; }
+  .tofu-dd-arrow { transition: none; }
+}
 /* ── 10-setting-jump: chat "jump to setting" target flash ────────────────
    Owner: frontend/src/features/settings/setting-jump.ts. After a jump, the
    control's row (.settings-field / .settings-toggle-row) pulses an accent

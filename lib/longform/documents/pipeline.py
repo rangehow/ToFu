@@ -39,8 +39,9 @@ from pathlib import Path
 from lib.log import get_logger
 from lib.production.stages import Stage
 from lib.production.workflows import AgentToolWorkflow, WorkflowNode, run_workflow
+from lib.research import _rust_bridge as _rb
 
-from .rules import (latex_syntax_errors, lint_text, numbers_in, outline_guidance,
+from .rules import (_read_data_json, latex_syntax_errors, lint_text, numbers_in, outline_guidance,
                     reported_numbers, rules_for, stated_numbers, strip_latex_arguments)
 from .types import document_type
 
@@ -224,51 +225,14 @@ _FENCED_JSON_RE = re.compile(r'```(?:json)?\s*([\[{].*?[\]}])\s*```', re.DOTALL 
 _INVALID_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
 
 
-def _decode_json_candidate(raw: str):
-    """Parse one JSON candidate, repairing raw LaTeX backslashes if needed."""
-    decoder = json.JSONDecoder()
-    for text in (raw, _INVALID_JSON_ESCAPE_RE.sub(r'\\\\', raw)):
-        try:
-            obj, _end = decoder.raw_decode(text.lstrip())
-            return obj
-        except json.JSONDecodeError:
-            continue
-    return None
-
-
 def _json_reply(content: str):
-    """Extract a JSON object or array from a model reply.
-
-    Smaller models occasionally add prose containing bracketed citations like
-    ``[1]`` before a JSON block or leave unescaped LaTeX backslashes inside
-    strings; prefer fenced JSON first, then scan balanced JSON starts.
-    """
-    text = content or ''
-    for match in _FENCED_JSON_RE.finditer(text):
-        parsed = _decode_json_candidate(match.group(1))
-        if parsed is not None:
-            return parsed
-    for match in re.finditer(r'[\[{]', text):
-        parsed = _decode_json_candidate(text[match.start():])
-        if parsed is not None:
-            return parsed
-    match = re.search(r'[\[{].*[\]}]', text, re.DOTALL)
-    if not match:
-        raise ValueError('model reply has no JSON')
-    return json.loads(match.group(0))
-
-
-_LATEX_BLOCK_RE = re.compile(r'<latex(?:\s+id="([^"]+)")?>\s*(.*?)\s*</latex>',
-                             re.DOTALL)
-_FENCED_LATEX_RE = re.compile(r'```(?:latex|tex)\s*\n(.*?)\n```', re.DOTALL | re.IGNORECASE)
+    """Extract a JSON object or array from a model reply."""
+    return _rb.call('longform_json_reply', {'content': content or ''})
 
 
 def _latex_blocks(content: str) -> list[tuple[str, str]]:
-    found = [(block_id or '', body) for block_id, body
-             in _LATEX_BLOCK_RE.findall(content or '')]
-    if found:
-        return found
-    return [('', body.strip()) for body in _FENCED_LATEX_RE.findall(content or '') if body.strip()]
+    rows = _rb.call('longform_latex_blocks', {'content': content or ''})
+    return [(a, b) for a, b in rows]
 
 
 def _feedback(ctx: dict, stage: str) -> str:
@@ -302,8 +266,7 @@ def _strengths(ctx: dict) -> dict:
 
 def _source_paths(fact: dict) -> list[str]:
     """A fact's local source files: ``source.path`` is one path or a list."""
-    path = (fact.get('source') or {}).get('path')
-    return [str(item) for item in (path if isinstance(path, list) else [path] if path else [])]
+    return _rb.call('longform_source_paths', {'fact': fact}, sanitize=True)
 
 
 def _source_text(paper_dir: Path, fact: dict) -> str:
@@ -315,69 +278,17 @@ def _source_text(paper_dir: Path, fact: dict) -> str:
 
 def _cited_lines(fact: dict, rel: str) -> tuple[int, int] | None:
     """``source.lines`` for ``rel``: ``"a-b"``, ``[a, b]`` or ``{path: ...}``."""
-    lines = (fact.get('source') or {}).get('lines')
-    if isinstance(lines, dict):
-        lines = lines.get(rel)
-    if isinstance(lines, str):
-        match = re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+))?\s*', lines)
-        lines = [int(match.group(1)), int(match.group(2) or match.group(1))] if match else None
-    if isinstance(lines, list) and len(lines) == 2 and all(isinstance(n, int) for n in lines):
-        return lines[0], lines[1]
-    return None
-
-
-def _json_leaves(value, path: str = ''):
-    if isinstance(value, dict):
-        for key, item in value.items():
-            yield from _json_leaves(item, f'{path}.{key}' if path else str(key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _json_leaves(item, f'{path}[{index}]')
-    else:
-        yield path, value
+    res = _rb.call('longform_cited_lines', {'fact': fact, 'rel': rel}, sanitize=True)
+    return (int(res[0]), int(res[1])) if res is not None else None
 
 
 def _source_excerpt(paper_dir: Path, fact: dict) -> str:
-    """The cited span of each source file, never the whole file.
-
-    The span is ``source.lines`` when given; otherwise the lines (JSON: the
-    leaves, with their key paths) holding the numbers the fact states, its
-    reported decimals and percentages first. A CSV/TSV keeps its header.
-    """
-    text = fact.get('text', '')
-    wanted = reported_numbers(text) or stated_numbers(text)
-    parts = []
-    for rel in _source_paths(fact):
-        path = paper_dir / rel
-        if not path.is_file() or path.suffix not in _TEXT_SOURCE_SUFFIXES:
-            continue
-        content = path.read_text(encoding='utf-8', errors='replace')
-        lines = content.splitlines()
-        span = _cited_lines(fact, rel)
-        rows = []
-        if span:
-            rows = [f'L{n}: {line}' for n, line in enumerate(lines, 1) if span[0] <= n <= span[1]]
-        elif path.suffix in ('.json', '.jsonl'):
-            documents = [(0, content)] if path.suffix == '.json' else list(enumerate(lines, 1))
-            for line_no, document in documents:
-                try:
-                    parsed = json.loads(document) if document.strip() else None
-                except ValueError:
-                    rows += [f'L{line_no}: {document}'] if numbers_in(document) & wanted else []
-                    continue
-                prefix = f'L{line_no} ' if line_no else ''
-                rows += [f'{prefix}{key} = {json.dumps(value, ensure_ascii=False)}'
-                         for key, value in _json_leaves(parsed)
-                         if not isinstance(value, (dict, list))
-                         and numbers_in(json.dumps(value)) & wanted]
-        else:
-            rows = [f'L{n}: {line}' for n, line in enumerate(lines, 1)
-                    if numbers_in(line) & wanted
-                    or (n == 1 and path.suffix in ('.csv', '.tsv'))]
-        parts.append(f'{rel}:\n' + '\n'.join(rows) if rows else
-                     f'{rel}: no cited span (the fact states no number found in this file '
-                     'and names no source.lines)')
-    return '\n'.join(parts)
+    """The cited span of each source file, never the whole file."""
+    return str(_rb.call(
+        'longform_source_excerpt',
+        {'paper_dir': str(paper_dir), 'fact': fact},
+        sanitize=True,
+    ))
 
 
 def _owner_directives(owner_user_id) -> dict:
@@ -567,53 +478,16 @@ def _gate_intake(ctx: dict, art: dict) -> list:
 
 
 def _brief_schema_errors(ctx: dict, brief: dict, kit: dict, draft: dict | None) -> list:
-    errors = []
-    unknown = sorted(set(brief) - set(_BRIEF_FIELDS) - set(_PAPER_FIELDS) - set(_BRIEF_OPTIONAL))
-    if unknown:
-        errors.append(f'brief fields {unknown} are not part of the brief schema '
-                      '(docs/DOCUMENT_PIPELINE.md, "Brief fields") and would be ignored; '
-                      'remove them or use a documented field')
-    role = brief.get('role', 'revise')
-    if role not in _ROLES:
-        errors.append(f'brief role {role!r} must be one of {list(_ROLES)}')
-    if role in _COPY_EDIT_ROLES and not draft:
-        errors.append(f'role={role} copy-edits an existing draft; name it with draft.main '
-                      '(or --draft)')
-    source = brief.get('source')
-    if source:
-        paper_dir = Path(ctx['paper_dir'])
-        if not draft:
-            errors.append('brief source names the draft under revision; set draft.main too')
-        elif (paper_dir / str(source)).resolve() != (paper_dir / draft['main']).resolve():
-            errors.append(f'brief source {source!r} is not the draft main file '
-                          f'{draft["main"]!r} of this paper directory')
-    return errors
+    return _rb.call(
+        'longform_brief_schema_errors',
+        {'paper_dir': str(ctx['paper_dir']), 'brief': brief, 'draft': draft},
+        sanitize=True,
+    )
 
 
 def _freshness_errors(kit: dict) -> list:
     """The venue's live pages must still say what the pinned edition records."""
-    report = kit.get('freshness') or {}
-    if report.get('verdict') == 'current':
-        return []
-    if not report:
-        return ['paper.template-freshness: the pinned edition was not re-checked against '
-                'the venue\'s pages']
-    archive, head = report.get('archive') or {}, report.get('upstream_head') or {}
-    changes = [f'archive sha256 now {archive["now"]}'] if archive.get('changed') else []
-    changes += [f'{row["rule"]}: quoted text no longer on {row["url"]}'
-                for row in report.get('rules') or [] if row.get('present') is False]
-    changes += [f'a newer edition page answers: {row["url"]}'
-                for row in report.get('newer') or [] if row.get('answers')]
-    if head.get('changed'):
-        changes.append(f'upstream branch moved to {head["now"]}')
-    errors = [f'{row["rule"]}: {row["url"]}: {row["error"]}'
-              for row in report.get('rules') or [] if row.get('error')]
-    errors += [item for item in (archive.get('error'), head.get('error')) if item]
-    what = ('the venue changed its template or rules since pinning: ' + '; '.join(changes)
-            if report.get('verdict') == 'changed' else
-            'could not verify the pinned edition is current: ' + '; '.join(errors))
-    return [f'paper.template-freshness: {report.get("conference")}: {what}. Re-pin by '
-            'docs/DOCUMENT_PIPELINE.md, "Updating a venue template".']
+    return _rb.call('longform_freshness_errors', {'kit': kit}, sanitize=True)
 
 
 # ── dossier ─────────────────────────────────────────────────────────────────
@@ -695,69 +569,16 @@ def _run_dossier(ctx: dict) -> dict:
 
 
 def _gate_dossier(ctx: dict, art: dict) -> list:
-    paper_dir = Path(ctx['paper_dir'])
-    errors = []
-    ids = [fact.get('id') for fact in art['facts']]
-    if len(ids) != len(set(ids)) or not all(ids):
-        errors.append('fact ids must be present and unique')
-    for fact in art['facts']:
-        source = fact.get('source') or {}
-        if fact.get('status') not in _FACT_STATUSES:
-            errors.append(f'fact {fact.get("id")}: status must be one of {_FACT_STATUSES}')
-        if not (source.get('path') or source.get('url') or source.get('owner')):
-            errors.append(f'dossier.sourced: fact {fact.get("id")} names no source')
-        for rel in _source_paths(fact):
-            if not (paper_dir / rel).is_file():
-                errors.append(f'dossier.sourced: fact {fact.get("id")} source '
-                              f'{rel!r} does not exist')
-        if fact.get('status') == 'confirmed' and not source.get('owner'):
-            errors.append(f'fact {fact.get("id")}: confirmed facts name the owner '
-                          'statement that confirmed them')
-    for fact_id, missing in art['number_gaps'].items():
-        errors.append(f'dossier.sourced: fact {fact_id} states {missing}, which its '
-                      'source file does not contain')
-    known = set(ids)
-    for figure in ([] if _draft_mode(ctx) else art['figures']):
-        if not str(figure.get('label', '')).startswith('fig:'):
-            errors.append(f'figure {figure.get("file")!r} needs a fig: label')
-        if not figure.get('caption'):
-            errors.append(f'figure {figure.get("label")} has no caption')
-        if not (paper_dir / str(figure.get('file') or '')).is_file():
-            errors.append(f'figure file {figure.get("file")!r} does not exist')
-        stray = [ref for ref in figure.get('supports') or [] if ref not in known]
-        if stray:
-            errors.append(f'figure {figure.get("label")} supports unknown facts {stray}')
-    if ctx['brief']['type'] == 'resume':
-        accepted_first = sum(
-            1 for fact in art['facts'] if fact.get('kind') == 'publication'
-            and fact.get('venue_status') in ('accepted', 'published')
-            and fact.get('author_role') in ('first', 'co-first'))
-        for fact in art['facts']:
-            if fact.get('kind') == 'publication' and fact.get('venue_status') not in (
-                    'accepted', 'published', 'preprint', 'under_review'):
-                errors.append(f'resume.accepted-first-author: publication '
-                              f'{fact.get("id")} needs venue_status')
-            if fact.get('counts') == 'first_author_accepted' and \
-                    fact.get('value') != accepted_first:
-                errors.append(f'resume.accepted-first-author: fact {fact.get("id")} '
-                              f'counts {fact.get("value")} first-author papers; only '
-                              f'{accepted_first} are accepted')
-    if ctx['brief']['type'] == 'paper' and art.get('appendix') is not None:
-        from . import appendix as appendix_contract
-        plan = art['appendix']
-        if not isinstance(plan, dict):
-            errors.append(f'paper.appendix-evidence: {appendix_contract.PLAN_FILE} '
-                          'must be a JSON object')
-        elif plan.get('_error'):
-            errors.append(f'paper.appendix-evidence: {plan["_error"]}')
-        else:
-            errors += [f'paper.appendix-evidence: {item}'
-                       for item in appendix_contract.plan_errors(plan, paper_dir)]
-            if (plan.get('sections') or []) and not _draft_mode(ctx):
-                errors.append('paper.appendix-evidence: appendix sections need an '
-                              'existing draft (brief.draft); fresh mode writes only '
-                              'the fixed body sections')
-    return errors
+    return _rb.call(
+        'longform_gate_dossier_core',
+        {
+            'paper_dir': str(ctx['paper_dir']),
+            'brief_type': str(ctx['brief']['type']),
+            'draft_mode': _draft_mode(ctx),
+            'art': art,
+        },
+        sanitize=True,
+    )
 
 
 # ── evidence audit ──────────────────────────────────────────────────────────
@@ -913,109 +734,48 @@ def _run_evidence(ctx: dict) -> dict:
 def _gate_evidence(ctx: dict, art: dict) -> list:
     if not art.get('applies'):
         return []
-    errors = []
-    claims = {fact['id'] for fact in _usable_facts(ctx)
-              if fact.get('kind') in ('claim', 'contribution')}
-    seen = {row['claim_id'] for row in art['rows']}
-    if claims - seen:
-        errors.append(f'evidence rows missing for claims {sorted(claims - seen)}')
-    for row in art['rows']:
-        if row['strength'] not in _STRENGTHS:
-            errors.append(f'claim {row["claim_id"]}: strength {row["strength"]!r} '
-                          f'is not one of {_STRENGTHS}')
-        if not row['evidence'] and row['strength'] != 'none':
-            errors.append(f'claim {row["claim_id"]} cites no evidence but is rated '
-                          f'{row["strength"]}')
-    if _draft_mode(ctx):
-        views = [_normalized(strip_latex_arguments(text)) for text in
-                 (_reading(ctx, _draft_text(ctx)), _draft_text(ctx))]
-        draft_rows = [row for row in art['rows'] if row.get('source') == 'draft']
-        if not draft_rows:
-            errors.append('no claim was extracted from the existing draft')
-        for row in draft_rows:
-            quote = _normalized(strip_latex_arguments(row['claim']))
-            if not quote or not any(quote in view for view in views):
-                errors.append(f'claim {row["claim_id"]} is not a verbatim quote of the draft: '
-                              f'{row["claim"][:120]!r}')
-    requested = {req['claim_id'] for req in art['requests']}
-    gaps = {row['claim_id'] for row in art['rows'] if row['strength'] in ('weak', 'none')}
-    if gaps - requested:
-        errors.append(f'gaps without experiment requests: {sorted(gaps - requested)}')
-    if any(not req['to'] for req in art['requests']):
-        errors.append('experiment requests must be addressed to the project lead')
-    if not any(row['strength'] in _SUPPORTED for row in art['rows']):
-        errors.append('paper.solid-experiments: no claim is supported by its '
-                      'evidence; the experiment requests must be answered first')
+    usable_claim_ids = [
+        fact['id'] for fact in _usable_facts(ctx)
+        if fact.get('kind') in ('claim', 'contribution')
+    ]
+    draft_views = (
+        [_reading(ctx, _draft_text(ctx)), _draft_text(ctx)]
+        if _draft_mode(ctx) else []
+    )
+    errors = _rb.call(
+        'longform_gate_evidence_core',
+        {
+            'usable_claim_ids': usable_claim_ids,
+            'draft_mode': _draft_mode(ctx),
+            'draft_views': draft_views,
+            'art': art,
+        },
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'evidence', errors)
 
 
-# ── novelty positioning ─────────────────────────────────────────────────────
-
-_TITLE_STOPWORDS = frozenset({
-    'a', 'an', 'the', 'on', 'of', 'for', 'in', 'to', 'with', 'and', 'or',
-    'towards', 'toward', 'via', 'by', 'from', 'using', 'into', 'under', 'over',
-})
-
-
 def _record_authors_list(record: dict) -> list[str]:
-    authors = record.get('authors') or []
-    if isinstance(authors, str):
-        return [part.strip() for part in re.split(r'\s+and\s+|,', authors) if part.strip()]
-    if isinstance(authors, list):
-        return [str(a.get('name') if isinstance(a, dict) else a).strip()
-                for a in authors if str(a.get('name') if isinstance(a, dict) else a).strip()]
-    return []
+    return _rb.call('longform_record_authors_list', {'record': record}, sanitize=True)
 
 
 def _canonical_bib_key(record: dict | None, used: set[str], fallback_cid: str) -> str:
     """Author-year-word BibTeX key so reviewers never see synthetic ``relatedc1`` keys."""
-    if not record:
-        base = f'related{fallback_cid}'
-    else:
-        authors = _record_authors_list(record)
-        surname = ''
-        if authors:
-            first = authors[0]
-            part = first.split(',')[0].strip() if ',' in first else first.split()[-1]
-            surname = re.sub(r'[^a-z]', '', part.lower())
-        year = str(record.get('year') or '')
-        words = [re.sub(r'[^a-z]', '', w.lower())
-                 for w in re.findall(r'[A-Za-z]+', str(record.get('title') or ''))]
-        sig = next((w for w in words if len(w) >= 3 and w not in _TITLE_STOPWORDS),
-                   words[0] if words else '')
-        base = f'{surname}{year}{sig}' if surname else (f'{sig}{year}' if sig else f'related{fallback_cid}')
-    candidate = base or f'related{fallback_cid}'
-    suffix = 0
-    while candidate in used:
-        suffix += 1
-        letter = chr(ord('a') + ((suffix - 1) % 26))
-        candidate = f'{base}{letter}' if suffix <= 26 else f'{base}{suffix}'
-    used.add(candidate)
-    return candidate
+    key = str(_rb.call(
+        'longform_canonical_bib_key',
+        {'record': record, 'used': list(used), 'fallback_cid': fallback_cid},
+        sanitize=True,
+    ))
+    used.add(key)
+    return key
 
 
 def _bib_entry(key: str, record: dict) -> str:
-    authors = record.get('authors') or []
-    if isinstance(authors, list):
-        authors = ' and '.join(str(a.get('name') if isinstance(a, dict) else a)
-                               for a in authors) or 'Anonymous'
-    fields = {'title': '{' + str(record.get('title') or '').replace('{', '').replace('}', '') + '}',
-              'author': str(authors), 'year': str(record.get('year') or '')}
-    if record.get('arxiv_id'):
-        fields['journal'] = f'arXiv preprint arXiv:{record["arxiv_id"]}'
-    elif record.get('venue'):
-        fields['journal'] = str(record['venue'])
-    body = ',\n'.join(f'  {name} = {{{value}}}' for name, value in fields.items() if value)
-    return f'@article{{{key},\n{body}\n}}\n'
+    return str(_rb.call('longform_bib_entry', {'key': key, 'record': record}, sanitize=True))
 
 
 def _record_year(record: dict) -> int | None:
-    from lib.research.literature import bibliometrics
-    year = bibliometrics(record).get('year')
-    if year is None:
-        match = re.search(r'(20\d\d)', str(record.get('published') or record.get('date') or ''))
-        year = int(match.group(1)) if match else None
-    return year
+    return _rb.call('longform_record_year', {'record': record}, sanitize=True)
 
 
 def _run_novelty(ctx: dict) -> dict:
@@ -1092,85 +852,34 @@ def _run_novelty(ctx: dict) -> dict:
 def _gate_novelty(ctx: dict, art: dict) -> list:
     if not art.get('applies'):
         return []
-    errors = []
-    answered = any(source.get('status') == 'available'
-                   for query in art['queries'] for source in query['sources'])
-    if not answered:
-        errors.append('paper.novelty: no literature source answered the search')
-    if not art['rows']:
-        errors.append('paper.novelty: no 2025-2026 work was positioned; the delta '
-                      'against closest work is unclear')
-    known = {c['cid'] for c in art['candidates']}
-    strengths = _strengths(ctx)
-    for row in art['rows']:
-        if row.get('cid') not in known:
-            errors.append(f'positioning row {row.get("cid")!r} is not a retrieved work')
-            continue
-        if not str(row.get('what_they_do') or '').strip() or \
-                not str(row.get('what_we_add') or '').strip():
-            errors.append(f'paper.novelty: {row["title"]!r} lacks what they do / what we add')
-        if row.get('delta_clear') is not True:
-            errors.append(f'paper.novelty: the delta against {row["title"]!r} is unclear')
-        backed = [ref for ref in row.get('evidence') or []
-                  if strengths.get(ref) in _SUPPORTED]
-        if not backed:
-            errors.append(f'paper.novelty: the delta against {row["title"]!r} cites no '
-                          'supported contribution')
+    errors = _rb.call(
+        'longform_gate_novelty_core',
+        {'strengths': _strengths(ctx), 'art': art},
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'novelty', errors)
 
 
-# ── outline ─────────────────────────────────────────────────────────────────
-
 def _writer_context(ctx: dict) -> str:
-    brief = ctx['brief']
-    doc_type = ctx['doc_type']
-    strengths = _strengths(ctx)
-    facts = []
-    for fact in _usable_facts(ctx):
-        row = {key: fact.get(key) for key in ('id', 'kind', 'text') if fact.get(key)}
-        if fact['id'] in strengths:
-            row['evidence_strength'] = strengths[fact['id']]
-        facts.append(row)
-    rules = rules_for(doc_type.name)
     directives = ((ctx['artifacts'].get('intake') or {}).get('owner_directives') or {}).get('items') or []
     novelty = ctx['artifacts'].get('novelty') or {}
-    parts = [
-        f'Document type: {doc_type.name}. Title: {brief["title"]}.',
-        f'Audience: {brief["audience"]}. Goal: {brief["goal"]}. Voice: {brief["voice"]}. '
-        f'Language: {brief["lang"]}. Page limit: {_page_limit(ctx)} body pages.',
-        'Rules (all mandatory):\n' + '\n'.join(
-            f'- [{rule.id}] {rule.text}' for rule in rules if rule.kind != 'checklist'),
-        outline_guidance(doc_type.name),
-        'Write only claims whose evidence_strength is strong or moderate as results; '
-        'never state a weak or unsupported claim.',
-        'Write for the venue reader: never mention these instructions, the facts list, '
-        'fact ids, sources, the project lead or requested experiments, and add no '
-        'LaTeX comments. Gaps belong in Limitations as scientific limitations.',
-        'Facts (the only facts you may use; every decimal or percentage you write '
-        'must come from here' + (' or from the existing draft' if _draft_mode(ctx) else '')
-        + '):\n' + json.dumps(facts, ensure_ascii=False),
-    ]
-    parts = [part for part in parts if part]
-    if directives:
-        parts.append('Owner directives:\n' + '\n'.join(f'- {line}' for line in directives))
-    figures = _art(ctx, 'dossier')['figures']
-    if figures:
-        parts.append('Figures (placed by the pipeline; reference them with '
-                     '\\ref{<label>}):\n' + json.dumps(
-                         [{k: f.get(k) for k in ('label', 'caption', 'supports')}
-                          for f in figures], ensure_ascii=False))
-    if novelty.get('rows'):
-        parts.append('Positioning against closest work'
-                     + (' (context only; add no new citation)' if _draft_mode(ctx)
-                        else ' (name authors/methods and cite with \\citep{bib_key})') + ':\n'
-                     + json.dumps([{k: row.get(k) for k in (
-                         'bib_key', 'authors', 'title', 'year', 'what_they_do', 'what_we_add')
-                         if row.get(k) is not None}
-                         for row in novelty['rows']], ensure_ascii=False))
-    keys = _bib_keys(ctx)
-    if keys:
-        parts.append('Bibliography keys available for \\citep/\\citet: ' + ', '.join(keys))
-    return '\n\n'.join(parts)
+    return str(_rb.call(
+        'longform_writer_context',
+        {
+            'doc_type_name': ctx['doc_type'].name,
+            'brief': ctx['brief'],
+            'page_limit': _page_limit(ctx),
+            'draft_mode': _draft_mode(ctx),
+            'usable_facts': _usable_facts(ctx),
+            'strengths': _strengths(ctx),
+            'data_rules': _read_data_json(),
+            'directives': list(directives),
+            'figures': _art(ctx, 'dossier')['figures'],
+            'novelty_rows': list(novelty.get('rows') or []),
+            'bib_keys': _bib_keys(ctx),
+        },
+        sanitize=True,
+    ))
 
 
 def _bib_keys(ctx: dict) -> list[str]:
@@ -1242,59 +951,16 @@ def _run_outline(ctx: dict) -> dict:
 
 
 def _gate_outline(ctx: dict, art: dict) -> list:
-    doc_type = ctx['doc_type']
-    errors = []
-    if art.get('existing'):
-        if not art['sections']:
-            errors.append('the existing draft has no \\section{...} before its bibliography')
-        missing = [row['id'] for row in art['sections'] if not row['takeaway'].strip()]
-        if missing:
-            errors.append(f'sections without a reader takeaway: {missing}')
-        return _record_feedback(ctx, 'outline', errors)
-    ids = [row.get('id') for row in art['sections']]
-    expected = [sid for sid, _title in doc_type.sections]
-    if ids != expected:
-        errors.append(f'outline sections {ids} must be exactly {expected}, in order')
-    takeaways = [str(row.get('takeaway') or '').strip() for row in art['sections']]
-    if not all(takeaways):
-        errors.append('every section needs a reader takeaway')
-    if len(set(t.casefold() for t in takeaways)) != len(takeaways):
-        errors.append('section takeaways must be distinct')
-    if any(not str(row.get('title') or '').strip() for row in art['sections']):
-        errors.append('every section needs a title')
-    dossier = _art(ctx, 'dossier')
-    facts = {fact['id']: fact for fact in dossier['facts']}
-    used = [fid for row in art['sections'] for fid in row.get('facts') or []]
-    unknown = sorted({fid for fid in used if fid not in facts})
-    if unknown:
-        errors.append(f'outline uses unknown facts {unknown}')
-    awaiting = sorted({fid for fid in used if fid in facts
-                       and facts[fid]['status'] not in _USABLE})
-    if awaiting:
-        errors.append(f'dossier.confirmed-only: outline uses unconfirmed facts {awaiting}')
-    strengths = _strengths(ctx)
-    weak = sorted({fid for fid in used if strengths.get(fid) in ('weak', 'none')})
-    if weak:
-        errors.append(f'paper.solid-experiments: outline states unsupported claims {weak}')
-    supported = {fid for fid, strength in strengths.items() if strength in _SUPPORTED}
-    if supported - set(used):
-        errors.append(f'supported claims left out of the outline: {sorted(supported - set(used))}')
-    placed = [label for row in art['sections'] for label in row.get('figures') or []]
-    labels = [figure['label'] for figure in dossier['figures']]
-    if sorted(placed) != sorted(labels):
-        errors.append(f'figures {sorted(labels)} must each be placed exactly once '
-                      f'(placed: {sorted(placed)})')
-    if doc_type.name == 'resume':
-        required = {fact['id'] for fact in dossier['facts']
-                    if fact.get('kind') in ('role', 'project') and fact.get('include')}
-        if required - set(used):
-            errors.append('resume.complete-coverage: the outline drops '
-                          f'{sorted(required - set(used))}')
-        unconfirmed_roles = sorted(fid for fid in used if facts.get(fid, {}).get('kind') == 'role'
-                                   and facts[fid]['status'] != 'confirmed')
-        if unconfirmed_roles:
-            errors.append('resume.org-timeline: roles must come from owner-confirmed '
-                          f'timeline facts: {unconfirmed_roles}')
+    errors = _rb.call(
+        'longform_gate_outline_core',
+        {
+            'doc_type_name': ctx['doc_type'].name,
+            'dossier': _art(ctx, 'dossier'),
+            'strengths': _strengths(ctx),
+            'art': art,
+        },
+        sanitize=True,
+    )
     return _record_feedback(ctx, 'outline', errors)
 
 
@@ -1313,9 +979,8 @@ _BIBLIOGRAPHY_ENV_RE = re.compile(
 
 
 def _without_bibliography(text: str) -> str:
-    """A source text without its manual bibliography: entries are citation
-    metadata; ``_bib_keys`` supplies their keys, never their numbers."""
-    return _BIBLIOGRAPHY_ENV_RE.sub(' ', text or '')
+    """A source text without its manual bibliography."""
+    return str(_rb.call('longform_without_bibliography', {'text': text or ''}))
 
 
 def _provenance_sources(ctx: dict) -> dict:
@@ -1359,41 +1024,26 @@ def _provenance_pool(ctx: dict):
 def _section_check(ctx: dict, section_id: str, text: str, *,
                    fragment: bool = False) -> list[str]:
     """Deterministic draft gate for one section (lint, syntax, numbers, refs, cites)."""
-    from .provenance import check
-    rules = rules_for(ctx['doc_type'].name)
-    errors = lint_text(rules, section_id, text)
-    errors += latex_syntax_errors(section_id, text, check_balance=not fragment)
-    found = check({section_id: text}, _provenance_pool(ctx))['unsourced']
-    invented = [row['value'] for row in found if row['kind'] == 'number']
-    if invented:
-        errors.append(f'draft.no-invented-numbers: section {section_id!r} states '
-                      f'{invented}, which neither the draft, a usable fact nor its '
-                      'result file states')
-    keys = set(_bib_keys(ctx))
-    cited = {key.strip() for group in re.findall(r'\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}', text)
-             for key in group.split(',') if key.strip()}
-    if cited - keys:
-        errors.append(f'section {section_id!r} cites unknown keys {sorted(cited - keys)}')
-    if re.search(r'\\(?:section|chapter)\*?\{', text):
-        errors.append(f'section {section_id!r} must not open new \\section headings')
-    if re.search(r'\bTODO\b|\bTBD\b|\?\?\?', text):
-        errors.append(f'section {section_id!r} contains a placeholder')
-    prose = strip_latex_arguments(text)
-    leaks = sorted({phrase for phrase in _PIPELINE_VOCABULARY
-                    if re.search(r'(?i)\b' + re.escape(phrase) + r'\b', prose)})
-    leaks += sorted({fact['id'] for fact in _art(ctx, 'dossier')['facts']
-                     if re.search(r'[_\d]', fact['id'])
-                     and re.search(r'(?<![\w-])' + re.escape(fact['id']) + r'(?![\w-])', prose)})
-    if leaks:
-        errors.append(f'draft.no-pipeline-leaks: section {section_id!r} mentions '
-                      f'pipeline internals {leaks}; write for the venue reader')
-    return errors
+    pool = _provenance_pool(ctx)
+    return _rb.call(
+        'longform_section_check',
+        {
+            'pool_handle': pool._handle,
+            'doc_type_name': ctx['doc_type'].name,
+            'data_rules': _read_data_json(),
+            'section_id': section_id,
+            'text': text or '',
+            'bib_keys': _bib_keys(ctx),
+            'dossier_fact_ids': [str(f.get('id') or '') for f in _art(ctx, 'dossier')['facts']],
+            'fragment': bool(fragment),
+        },
+        sanitize=True,
+    )
 
 
 def _refs(text: str) -> set[str]:
     """Labels referenced in ``text``; a cleveref list ``\\cref{a,b}`` names each."""
-    return {label.strip() for group in _REF_RE.findall(text or '')
-            for label in group.split(',') if label.strip()}
+    return set(_rb.call('longform_refs_in_text', {'text': text or ''}))
 
 
 def _defined_labels(ctx: dict, sections: dict) -> set[str]:
@@ -1512,14 +1162,7 @@ _OUTER_ABSTRACT_RE = re.compile(
 
 
 def _strip_leading_section_heading(text: str) -> str:
-    """Drop an accidental single leading \\section{...} or outer \\begin{abstract}
-    wrapper when the model was asked for only the section body; mid-body \\section
-    commands remain refused."""
-    cleaned = _LEADING_SECTION_RE.sub('', text or '', count=1).strip()
-    m = _OUTER_ABSTRACT_RE.match(cleaned)
-    if m:
-        cleaned = m.group(1).strip()
-    return cleaned
+    return str(_rb.call('longform_strip_leading_section_heading', {'text': text or ''}))
 
 
 def _draft_one_section(ctx: dict, prefix: str, row: dict, own_feedback: list[str]) -> str:
@@ -1694,16 +1337,9 @@ def _critique_sections(ctx: dict, sections: dict, *,
 
 
 def _review_badness(review: dict) -> tuple[int, int, int, int]:
-    """Finite-lattice badness for monotonic critique -> revise convergence.
-
-    Lower is strictly improved: fewer failed checklist items first, then higher
-    overall score, higher rubric total, and fewer open findings.
-    """
-    failed = sum(1 for row in (review.get('checklist') or []) if row.get('pass') is False)
-    overall = int(review.get('overall') or 0)
-    rubric_sum = sum(v for v in (review.get('scores') or {}).values() if isinstance(v, int))
-    findings = len(review.get('findings') or [])
-    return (failed, -overall, -rubric_sum, findings)
+    """Finite-lattice badness for monotonic critique -> revise convergence."""
+    a, b, c, d = _rb.call('longform_review_badness', {'review': review}, sanitize=True)
+    return int(a), int(b), int(c), int(d)
 
 
 def _run_critique(ctx: dict) -> dict:
@@ -1813,25 +1449,20 @@ def _supported_numbers(ctx: dict) -> set[str]:
 
 def _prose_words(ctx: dict, text: str) -> list[str]:
     """The words a reader reads, without markup or reference words."""
-    # A command's or environment's optional argument (float placement [!t],
-    # line-break skips \\[2pt]) is markup; brackets in running text are not.
-    text = re.sub(r'(\\(?:[A-Za-z@]+\*?(?:\{[^{}]*\})?|\\))\s*\[[^\]]*\]', r'\1',
-                  _reading(ctx, text))
-    prose = strip_latex_arguments(text)
-    prose = re.sub(r'\\[^A-Za-z@]', '', re.sub(r'\\[A-Za-z@]+\*?', ' ', prose))
-    return [word for word in re.findall(r'[^\W_]+', prose.casefold())
-            if word not in _REFERENCE_WORDS]
+    return _rb.call('longform_prose_words', {'expanded_text': _reading(ctx, text)})
 
 
 def _sentence_count(ctx: dict, text: str) -> int:
-    return len(re.findall(r'[.!?](?=\s|$)', strip_latex_arguments(_reading(ctx, text))))
+    return int(_rb.call('longform_sentence_count', {'expanded_text': _reading(ctx, text)}))
 
 
 def _anchors(ctx: dict, text: str) -> tuple:
     """Numbers, citations and references: what a copy edit never changes."""
-    return (sorted(re.findall(r'\d+(?:\.\d+)?', strip_latex_arguments(_reading(ctx, text)))),
-            sorted(key.strip() for group in _CITE_RE.findall(text) for key in group.split(',')),
-            sorted(_refs(text)))
+    nums, cites, refs = _rb.call(
+        'longform_anchors',
+        {'raw_text': text or '', 'expanded_text': _reading(ctx, text)},
+    )
+    return nums, cites, refs
 
 
 def _apply_checked_edits(ctx: dict, files: dict, proposals: list[tuple[str, dict]], *,
@@ -1948,15 +1579,16 @@ def _run_revise_existing(ctx: dict) -> dict:
 
 def _adoption_line(comparison, adopted: bool, dropped, changes: int) -> str:
     """The revision's outcome as it happened; a dropped patch is never 'not needed'."""
-    if dropped:
-        return (f'Blind adoption check: skipped — {dropped["count"]} edits dropped: '
-                f'{dropped["reason"]} ({"; ".join(dropped["errors"])}) → draft kept')
-    if comparison is None:
-        return 'Blind adoption check: not needed (no edit survived the gates) → draft kept'
-    totals = comparison.get('totals') or {}
-    return (f'Blind adoption check: {comparison["verdict"]} (rubric totals over both orders: '
-            f'revision {totals.get("candidate")}, draft {totals.get("baseline")}) → '
-            + ('revision adopted' if adopted else f'draft kept; {changes} edits not adopted'))
+    return str(_rb.call(
+        'longform_adoption_line',
+        {
+            'comparison': comparison,
+            'adopted': bool(adopted),
+            'dropped': dropped,
+            'changes': int(changes),
+        },
+        sanitize=True,
+    ))
 
 
 _CHECKLIST_SECTION_HINTS = {
@@ -2210,38 +1842,18 @@ def _render_inputs(ctx: dict):
 
 def _render_measure(report: dict) -> tuple:
     """Lexicographic badness of a render; repairs continue only while it falls."""
-    return (1 if report.get('compile_status') is None or 'pdf' not in report else 0,
-            max(0, int(report.get('body_pages') or 0) - int(report.get('page_limit') or 0)),
-            len(report.get('overfull') or []), len(report.get('undefined') or []),
-            len(report.get('failures') or []))
+    res = _rb.call('longform_render_measure', {'report': report}, sanitize=True)
+    return tuple(int(x) for x in res)
 
 
 def _located_failures(build: Path, report: dict, main_name: str = 'main.tex') -> list[str]:
     """Render failures with the section and source lines they point at."""
-    main = (build / main_name).read_text(encoding='utf-8').split('\n')
-    starts = [(index + 1, match.group(1)) for index, line in enumerate(main)
-              for match in [re.match(r'\\label\{sec:([^}]+)\}', line)] if match]
-
-    def section_at(line_no: int) -> str:
-        owner = 'preamble/abstract'
-        for start, sid in starts:
-            if start <= line_no:
-                owner = sid
-        return owner
-    located = []
-    for item in report.get('failures') or []:
-        located.append(item)
-        for match in re.finditer(r'([\d.]+)pt (?:in paragraph at lines (\d+)--(\d+)|detected at line (\d+))', item):
-            first = int(match.group(2) or match.group(4))
-            last = int(match.group(3) or match.group(4))
-            excerpt = ' '.join(main[first - 1:last])
-            located.append(f'  overfull {match.group(1)}pt in section {section_at(first)!r}: '
-                           f'"{excerpt}"')
-    if report.get('body_pages', 0) > report.get('page_limit', 0):
-        located.append(f'  the body is {report["body_pages"]} pages; cut it to '
-                       f'{report["page_limit"]} by tightening prose, merging tables or '
-                       'dropping repetition, never by removing supported results')
-    return located
+    main_tex = (build / main_name).read_text(encoding='utf-8')
+    return _rb.call(
+        'longform_located_failures',
+        {'main_tex': main_tex, 'report': report},
+        sanitize=True,
+    )
 
 
 def _repair_sections(ctx: dict, sections: dict, failures: list[str], packages: str) -> list[str]:
@@ -2475,8 +2087,7 @@ def _gate_render(ctx: dict, art: dict) -> list:
 # ── blind A/B ───────────────────────────────────────────────────────────────
 
 def _body_text(text: str) -> str:
-    match = re.search(r'\n\s*References\s*\n', text)
-    return text[:match.start()] if match else text
+    return str(_rb.call('longform_body_text_before_references', {'text': text or ''}))
 
 
 def _run_blind(ctx: dict) -> dict:
@@ -2515,12 +2126,7 @@ def _run_blind(ctx: dict) -> dict:
 
 
 def _blind_explanation(result: dict) -> str:
-    if result['verdict'] != 'no preference':
-        return 'the judge preferred the previous version in both orders'
-    if result.get('position_bias'):
-        return (f'position bias: the judge picked position '
-                f'{result["rounds"][0]["winner_position"]} in both orders')
-    return 'each version won one order'
+    return str(_rb.call('longform_blind_explanation', {'result': result}, sanitize=True))
 
 
 def _gate_blind(ctx: dict, art: dict) -> list:
@@ -2536,12 +2142,11 @@ def _gate_blind(ctx: dict, art: dict) -> list:
 # ── deliver ─────────────────────────────────────────────────────────────────
 
 def _slug(text: str) -> str:
-    return re.sub(r'[^A-Za-z0-9]+', '-', text).strip('-')[:80] or 'document'
+    return str(_rb.call('longform_pipeline_slug', {'text': text or ''}))
 
 
 def _delivered_text(ctx: dict) -> dict:
-    """``{name: text}`` the pipeline wrote: the changed files of an existing
-    draft (the rest is the owner's own text), or every written section."""
+    """``{name: text}`` the pipeline wrote."""
     render = _art(ctx, 'render')
     if _draft_mode(ctx):
         return dict(render.get('files') or {})
@@ -2549,31 +2154,11 @@ def _delivered_text(ctx: dict) -> dict:
 
 
 def _references_markdown(report: dict) -> str:
-    md = ['# Citation verification gate', '',
-          f'Checked {report["checked"]["citations"]} cited keys; '
-          f'{report["checked"]["verified"]} verified.', '']
-    if report.get('failures'):
-        md += ['## Refused', ''] + [f'- {item}' for item in report['failures']]
-    else:
-        md += ['## Verified citations', '', '| key | title | authors | year |',
-               '|---|---|---|---|']
-        md += [f'| {row["key"]} | {row["bib"]["title"]} | '
-               f'{", ".join(row["bib"]["authors"])} | {row["bib"]["year"]} |'
-               for row in report['rows']] or ['| — | — | — | — |']
-    return '\n'.join(md) + '\n'
+    return str(_rb.call('longform_references_markdown', {'report': report}, sanitize=True))
 
 
 def _provenance_markdown(report: dict) -> str:
-    from .provenance import describe
-    md = ['# Provenance gate', '',
-          f'Checked {report["checked"]["numbers"]} numbers and '
-          f'{report["checked"]["citations"]} citations in the delivered text.', '',
-          f'## Unsourced ({len(report["unsourced"])}): delivery refused if any', '']
-    md += [f'- {describe(row)}' for row in report['unsourced']] or ['- none']
-    md += ['', f'## Rounded or rescaled from a source value ({len(report["rounded"])})', '']
-    md += [f'- {row["value"]} at {row["location"]}: {row["how"]} from '
-           f'{row["source_value"]} ({row["source"]})' for row in report['rounded']] or ['- none']
-    return '\n'.join(md) + '\n'
+    return str(_rb.call('longform_provenance_markdown', {'report': report}, sanitize=True))
 
 
 def audit_provenance(workdir: str, paper_dir: str) -> dict:

@@ -148,13 +148,15 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
     if not isinstance(explicit_tools, list) or not explicit_tools:
         explicit_tools = cfg.get('tools')
     if isinstance(explicit_tools, list) and explicit_tools:
+        from lib.tools.gateway import normalize_disabled_tools
         val = _bridge.call('lifecycle_and_delivery.model_config_validate_explicit_tools', {
             'explicit_tools': explicit_tools,
+            'disabled_tools': normalize_disabled_tools(cfg.get('disabledTools')),
         }, sanitize=True)
         for i in val['dropped_indices']:
             logger.warning('[Task %s] dropping malformed tool[%d]: %r', tid, i, explicit_tools[i])
-        ok = [explicit_tools[i] for i in val['ok_indices']]
-        if ok:
+        if val['has_valid_explicit']:
+            ok = [explicit_tools[i] for i in val['ok_indices']]
             def _schema_name(tool):
                 fn = tool.get('function') or {}
                 return str((fn.get('name') if isinstance(fn, dict) else '') or tool.get('name') or '')
@@ -241,27 +243,88 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
     )
     tool_list, has_real_tools = assemble_tool_list(ctx)
 
-    # ── Plan Mode wire filter (guidance layer, NOT the authority) ──
-    # Drop mutating schemas from both initial exposure and Tool Search's
-    # executable catalog so the model is neither tempted nor charged the
-    # tokens. Dispatch still repeats the exact-call check as the final
-    # authority for late-discovered or malformed calls.
+    # ── Prefix-preserving tool lifecycle (Rust-backed) ──
+    # Unifies conversation `disabledTools`, Plan Mode filtering, and frozen
+    # conversation wire baselines in one Rust boundary (`reconcile_tool_lifecycle`).
+    # On Turn 1 / fresh post-compaction epochs, disabled & Plan-Mode-banned
+    # schemas are omitted cleanly from both wire and authority. On Turn 2+ of an
+    # owned conversation with a valid `_toolWireBaseline`, existing wire schemas
+    # stay frozen in place (soft revocation on wire, hard revocation in
+    # executable_tool_catalog) and newly added non-required tools defer behind
+    # search_tools/execute — eliminating mid-conversation prompt-cache breaks.
+    from lib.context_experiment_flags import normalize_context_experiment_flags
+    from lib.tools.gateway import (
+        normalize_disabled_tools,
+        reconcile_tool_lifecycle,
+    )
+    _live_tool_search_mode = normalize_context_experiment_flags(
+        cfg)['tools']['toolSearch']
+    _disabled_tools = normalize_disabled_tools(cfg.get('disabledTools'))
+    _plan_banned_names: list[str] = []
+    _plan_restricted_schemas: dict[str, dict] = {}
     if _plan_mode and (tool_list or ctx.executable_tool_catalog):
         from lib.tasks_pkg.tool_dispatch._flags import _registry_tool_flags
         _write_names = _registry_tool_flags()[0]
-        _kept, _dropped = plan_mode_filter_tool_schemas(
-            tool_list, _write_names, owner_user_id=ctx.owner_user_id)
-        # Tool Search reads the executable catalog rather than the initially
-        # exposed wire list. Apply the same policy to that authority snapshot.
-        _catalog, _catalog_dropped = plan_mode_filter_tool_schemas(
-            ctx.executable_tool_catalog, _write_names, owner_user_id=ctx.owner_user_id)
-        ctx.executable_tool_catalog = _catalog
-        _dropped = list(dict.fromkeys([*_dropped, *_catalog_dropped]))
-        if _dropped:
-            logger.info('[Task %s] 🗺️ Plan Mode — dropped %d mutating tool '
-                        'schema(s) from wire: %s',
-                        tid, len(_dropped), ', '.join(sorted(_dropped)))
-        tool_list = _kept
+        _plan_kept, _plan_dropped = plan_mode_filter_tool_schemas(
+            ctx.executable_tool_catalog, _write_names,
+            owner_user_id=ctx.owner_user_id)
+        _plan_info = _bridge.call('lifecycle_and_delivery.model_config_plan_restrictions', {
+            'plan_kept': list(_plan_kept),
+            'plan_dropped': list(_plan_dropped),
+        }, sanitize=True)
+        _plan_banned_names = list(_plan_info['plan_banned_names'])
+        _plan_restricted_schemas = dict(_plan_info['plan_restricted_schemas'])
+        if _plan_banned_names:
+            logger.info('[Task %s] 🗺️ Plan Mode — restricting %d mutating tool(s): %s',
+                        tid, len(_plan_banned_names), ', '.join(_plan_banned_names[:16]))
+
+    _prev_baseline = cfg.get('_toolLifecycleBaseline')
+    if (_prev_baseline is None
+            and not cfg.get('_storageFreeRuntime')
+            and ctx.owner_user_id > 0
+            and isinstance(ctx.conv_id, str)
+            and ctx.conv_id.strip()):
+        from lib.storage.mcp_declarations import read_tool_wire_baseline
+        _prev_baseline = read_tool_wire_baseline(
+            user_id=ctx.owner_user_id,
+            conversation_id=ctx.conv_id,
+            compaction_boundary=str(cfg.get('_compactionBoundary') or ''),
+        )
+
+    _reconciled = reconcile_tool_lifecycle({
+        'authority_catalog': list(ctx.executable_tool_catalog),
+        'candidate_wire_tools': list(tool_list or []),
+        'namespace_by_name': dict(ctx.tool_namespace_by_name),
+        'discovery_policy_by_name': dict(ctx.discovery_policy_by_name),
+        'disabled_tools': _disabled_tools,
+        'plan_mode': bool(_plan_mode),
+        'plan_mode_banned_names': _plan_banned_names,
+        'plan_mode_restricted_schemas': _plan_restricted_schemas,
+        'required_direct_names': sorted(ctx.direct_wire_tool_names),
+        'search_gateway_active': _live_tool_search_mode != 'off',
+        'previous_wire_names': (
+            list(_prev_baseline.get('wireNames') or [])
+            if isinstance(_prev_baseline, dict) else None
+        ),
+        'previous_wire_has_gateway': (
+            bool(_prev_baseline.get('hasGateway'))
+            if isinstance(_prev_baseline, dict) else False
+        ),
+    })
+    tool_list = list(_reconciled['wire_tools'])
+    ctx.executable_tool_catalog = list(_reconciled['executable_catalog'])
+    ctx.discovery_policy_by_name = dict(_reconciled['discovery_policy_by_name'])
+    has_real_tools = bool(tool_list) or bool(ctx.executable_tool_catalog)
+    cfg['_disabledTools'] = list(_reconciled['disabled_tools'])
+    cfg['_disabledCatalogToolNames'] = list(_reconciled['disabled_catalog_names'])
+    cfg['_disabledToolRuleByName'] = dict(_reconciled['disabled_rule_by_name'])
+    cfg['_planBlockedToolNames'] = list(_reconciled['plan_blocked_names'])
+    cfg['_softRevokedWireToolNames'] = list(_reconciled['soft_revoked_wire_names'])
+    cfg['_deferredAddedToolNames'] = list(_reconciled['deferred_added_names'])
+    cfg['_keepGatewayOnWire'] = bool(_reconciled['keep_gateway_on_wire'])
+    cfg['_toolPrefixPreserved'] = bool(_reconciled['prefix_preserved'])
+    cfg['_toolLifecycleBaseline'] = _prev_baseline if isinstance(_prev_baseline, dict) else None
+
     # Preserve the complete task-level execution authority before any routed
     # exposure is applied. Composer exposure toggles never grant authority.
     # Settled like the contract and search maps below: the per-call prefetch
@@ -271,8 +334,6 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
     cfg['_executableToolCatalog'] = settle_or_none(_catalog) or _catalog
     cfg['_requiredDirectToolNames'] = sorted(ctx.direct_wire_tool_names)
     try:
-        from lib.context_experiment_flags import (
-            normalize_context_experiment_flags)
         cfg['_toolExecutionScope'] = normalize_context_experiment_flags(
             cfg)['tools']['executionScope']
     except Exception as exc:
@@ -285,7 +346,6 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
     # Settled (deep-immutable, byte-identical JSON): readers replace these
     # maps copy-on-write, and per-call identities digest each once per
     # assembly instead of re-encoding them on every tool call.
-    from lib.conversation_sync.settled_rows import settle_or_none
     for _key, _value in (
             ('_executableToolSearchTextByName', ctx.search_text_by_name),
             ('_toolContractDocumentsByName', ctx.tool_contract_documents_by_name)):
@@ -295,8 +355,6 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
 
     # Request-local routing telemetry describes this assembly's live surface.
     try:
-        from lib.context_experiment_flags import (
-            normalize_context_experiment_flags)
         from lib.context_telemetry import stamp_tool_exposure
         _mode = normalize_context_experiment_flags(
             cfg)['tools']['nativeExposure']
@@ -314,13 +372,12 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
         logger.debug('[Task %s] tool exposure telemetry skipped: %s',
                      tid, _telemetry_exc)
 
-    from lib.context_experiment_flags import normalize_context_experiment_flags
     cfg.update(_bridge.call('lifecycle_and_delivery.model_config_project_wire_provenance', {
         'tool_list': list(tool_list or ()),
         'executable_catalog': list(ctx.executable_tool_catalog),
         'frontend_selected': sorted(ctx.frontend_selected_tool_names),
         'tool_namespace_by_name': dict(ctx.tool_namespace_by_name),
         'discovery_policy_by_name': dict(ctx.discovery_policy_by_name),
-        'tool_search_mode': normalize_context_experiment_flags(cfg)['tools']['toolSearch'],
+        'tool_search_mode': _live_tool_search_mode,
     }, sanitize=True))
     return (tool_list or None), has_real_tools

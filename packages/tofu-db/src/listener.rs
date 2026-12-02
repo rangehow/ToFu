@@ -280,13 +280,12 @@ impl LoopbackServer {
         let mut workers = Vec::with_capacity(self.config.initial_connection_reservations);
         let mut terminal_error = None;
         let stopping = Arc::new(AtomicBool::new(false));
-        let authority_admission =
-            Arc::new(crate::authority_admission::AuthorityAdmission::default());
-        let worker_control = database
-            .lock()
-            .map_err(|_| io::Error::other("authority poisoned"))?
-            .worker_control
-            .clone();
+        let (authority_admission, worker_control) = {
+            let guard = database
+                .lock()
+                .map_err(|_| io::Error::other("authority poisoned"))?;
+            (guard.authority_admission(), guard.worker_control.clone())
+        };
         let checkpoint_control = crate::daemon_checkpoint::DaemonCheckpointControl::new(
             database.clone(),
             authenticator.scope(),

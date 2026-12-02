@@ -1,12 +1,10 @@
-/* ══════════════════════════════════════
-   Dropdown Visibility — tofu list
-   ══════════════════════════════════════ */
+/* Model dropdown visibility list — strict token-only stylesheet. */
 .stg-dropdown-visibility {
   max-height: 360px;
   overflow-y: auto;
   border: var(--s-border);
   border-radius: var(--s-radius);
   box-shadow: var(--s-shadow-xs);
-  padding: 6px;
-  background: #fff;
+  padding: var(--space-2);
+  background: var(--surface-control);
 }

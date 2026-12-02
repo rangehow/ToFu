@@ -71,13 +71,22 @@ def test_every_category_the_classifier_can_return_is_classified():
     must appear in the partition.
 
     This is what makes the next ``'infra'`` impossible: adding a category to
-    ``_classify_failure`` without deciding whether it is infrastructure or a
-    composition verdict turns this test red at the moment it is written.
+    ``classify_failure`` (in Rust ``packages/tofu-media-studio/src/motion/render.rs``
+    or Python ``lib/motion_video/_render.py``) without deciding whether it is
+    infrastructure or a composition verdict turns this test red at the moment
+    it is written.
     """
     from lib.motion_video import _render
 
-    tree = ast.parse(_src('lib/motion_video/_render.py'))
     returned: set[str] = set()
+    rust_src = _src('packages/tofu-media-studio/src/motion/render.rs')
+    fn_match = re.search(
+        r'pub fn classify_failure\b.*?^\}', rust_src, re.MULTILINE | re.DOTALL)
+    if fn_match:
+        body = fn_match.group(0)
+        for lit in re.findall(r'(?:return\s+)?"([a-z_]+)"\.to_string\(\)', body):
+            returned.add(lit)
+    tree = ast.parse(_src('lib/motion_video/_render.py'))
     for fn in ast.walk(tree):
         if not isinstance(fn, ast.FunctionDef):
             continue
@@ -89,7 +98,7 @@ def test_every_category_the_classifier_can_return_is_classified():
                 if isinstance(node.value.value, str) and node.value.value:
                     returned.add(node.value.value)
 
-    assert returned, 'found no category literals — the AST scan is broken'
+    assert returned, 'found no category literals — the classifier scan is broken'
     unclassified = returned - _render.ALL_CATEGORIES
     assert not unclassified, (
         f'category/ies {sorted(unclassified)} can be returned by '

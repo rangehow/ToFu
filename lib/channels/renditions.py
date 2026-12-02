@@ -1,24 +1,4 @@
-"""Preview copies of attachments for the phone (docs/CHANNELS.md C10).
-
-Responsibility: for an attachment whose suffix is in ``x-dxAttachments``
-``renditionSources`` (pptx, docx, xlsx), make a PDF copy, and for
-``slideImageSources`` (pptx) also one PNG per slide, so a phone can glance at
-it without opening Office.
-
-The only converter in this repository and environment is Tofu's slide
-renderer (``lib.slides``), so the copies exist for a pptx exported from a Tofu
-deck: one that sits beside its ``deck.pptd`` source and is at least as new as
-that source and its page files (every Tofu edit re-exports the pptx). The
-deck is rendered fresh to one PNG per page, and the PDF is made of those
-pages (PyMuPDF). Anything else gets no copy, with the reason for the message.
-A pptx is never re-imported into a deck to render it: that import drops
-placeholders, groups and SmartArt, and a preview that misrepresents the file
-is worse than none. Copies are never uploaded anywhere but the chat.
-
-Entry points: ``converter_for`` (what would run, without running it),
-``preview_plan`` (the same for a sender), ``render``. Dependencies: PyMuPDF
-and ``lib.slides`` (both loaded lazily).
-"""
+"""Preview copies of attachments for the phone (docs/CHANNELS.md C10, Rust preview planning)."""
 from __future__ import annotations
 
 import os
@@ -27,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import DX_ATTACHMENTS
 from lib.log import get_logger
 
@@ -42,8 +23,6 @@ DECK_CHANGED = '它的 Tofu 幻灯片源文件在导出后改过，预览会与�
 
 @dataclass
 class Previews:
-    """Preview copies of one original, in send order, or why there are none."""
-
     files: list[dict[str, Any]] = field(default_factory=list)
     reason: str = ''
 
@@ -53,7 +32,6 @@ def _suffix(name: str) -> str:
 
 
 def _deck(record: dict[str, Any]) -> tuple[str, bool]:
-    """The ``deck.pptd`` beside a pptx (a real file), and whether the pptx is as new as its sources."""
     path = str((record.get('source') or {}).get('path') or '')
     if not path or _suffix(record['name']) != 'pptx':
         return '', False
@@ -77,7 +55,6 @@ def _deck(record: dict[str, Any]) -> tuple[str, bool]:
 
 
 def converter_for(record: dict[str, Any]) -> tuple[str, str]:
-    """``('slides', '')`` when a preview copy can be made for one original, else ``('', reason)``."""
     if _suffix(record['name']) not in RENDITION_SOURCES:
         return '', ''
     manifest, current = _deck(record)
@@ -87,23 +64,13 @@ def converter_for(record: dict[str, Any]) -> tuple[str, str]:
 
 
 def preview_plan(records: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """What each Office original will get when sent, for the sender (no conversion runs here)."""
-    plan = []
-    for record in records:
-        suffix = _suffix(record['name'])
-        if record.get('renditionOf') is not None or suffix not in RENDITION_SOURCES:
-            continue
-        converter, reason = converter_for(record)
-        if not converter:
-            why = ('its Tofu deck source changed after this pptx was exported' if reason == DECK_CHANGED
-                   else 'the only converter here renders pptx files exported from a Tofu deck')
-            plan.append({'name': record['name'],
-                         'preview': f'none ({why}); the message will say that no preview copy was made'})
-            continue
-        copies = 'a PDF copy and one image per slide' if suffix in SLIDE_IMAGE_SOURCES else 'a PDF copy'
-        plan.append({'name': record['name'],
-                     'preview': f"{copies}, rendered from its Tofu deck (deck.pptd) when it is sent"})
-    return plan
+    converters = []
+    for rec in records:
+        conv, reason = converter_for(rec)
+        converters.append({'converter': conv, 'reason': reason})
+    return _rust('channels.renditions.preview_plan', {
+        'records': records, 'converters': converters,
+    })['plan']
 
 
 def _pdf_from_images(images: list[str], pdf: str) -> str:
@@ -134,7 +101,6 @@ def _deck_previews(manifest: str, stem: str, out_dir: str) -> tuple[str, list[st
 
 
 def render(record: dict[str, Any], original: str, out_dir: str) -> Previews:
-    """Preview copies of the original (verified bytes at ``original``) in ``out_dir``."""
     converter, reason = converter_for(record)
     if not converter:
         return Previews(reason=reason or NO_CONVERTER)

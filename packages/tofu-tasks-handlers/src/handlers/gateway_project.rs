@@ -260,7 +260,11 @@ pub fn merge_capability_availability(
         .filter(|row| {
             matches!(
                 row.get("reason_code").and_then(Value::as_str),
-                Some("bundled_plugin_not_enabled" | "environment_capability_missing")
+                Some(
+                    "bundled_plugin_not_enabled"
+                        | "environment_capability_missing"
+                        | "tool_disabled_by_user"
+                )
             )
         })
         .filter_map(|row| row.get("tool_name").and_then(Value::as_str))

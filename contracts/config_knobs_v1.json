@@ -3512,11 +3512,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_ENABLE_FAULT_INJECTION": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_STORAGE_FASTPATH": {
       "description": "",
       "owner": "",
@@ -3527,55 +3522,10 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_FASTPATH_WAL_REBASE_MAX_MIB": {
-      "description": "Existing storage fastpath wal rebase max mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_FAULT_ONCE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_IDLE_TRIM_COOLDOWN_SECONDS": {
-      "description": "Existing storage idle trim cooldown seconds environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_IDLE_TRIM_RSS_MIB": {
-      "description": "Existing storage idle trim rss mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_KEEP_WARM_INTERVAL_SECONDS": {
       "description": "Existing storage keep warm interval seconds environment override, read through the local configuration adapter in lib/storage/warmup.py; defaults and validation remain owned there.",
       "owner": "lib/storage/warmup.py",
       "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_ACCESS": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_LOGICAL_PUBLISH_BATCH": {
-      "description": "Positive cursor page size for durable logical publication, without a fixed count-admission ceiling.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_SEGMENT_MIB": {
-      "description": "Positive logical-shadow segment rotation target in MiB; large records own a segment, and this setting never rejects a record.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_LOGICAL_SHADOW": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_LOGICAL_SHADOW_DIR": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
     },
     "TOFU_STORAGE_MIN_FREE_BYTES": {
       "description": "",
@@ -3586,16 +3536,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_STORAGE_PG_READ_POOL": {
-      "description": "Existing storage pg read pool environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_PG_WRITE_POOL": {
-      "description": "Existing storage pg write pool environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
     },
     "TOFU_STORAGE_PROJECT_ROOT": {
       "description": "",
@@ -3662,16 +3602,6 @@
       "owner": "runtime_guards.py",
       "status": "documented"
     },
-    "TOFU_STORAGE_SQLITE_READ_POOL": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_STORAGE_SQLITE_WRITER_CACHE_MIB": {
-      "description": "Existing storage sqlite writer cache mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY": {
       "description": "Cataloged process resource budget (count); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
       "owner": "runtime_guards.py",
@@ -3697,16 +3627,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_STORAGE_TRANSACTION_TIMEOUT_S": {
-      "description": "Existing storage transaction timeout s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_TURN_PROJECTION_CACHE_MIB": {
-      "description": "Existing storage turn projection cache mib environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
     "TOFU_STORAGE_WARMUP_BOOT_BUDGET_SECONDS": {
       "description": "Existing storage warmup boot budget seconds environment override, read through the local configuration adapter in lib/storage/warmup.py; defaults and validation remain owned there.",
       "owner": "lib/storage/warmup.py",
@@ -3716,16 +3636,6 @@
       "description": "",
       "owner": "",
       "status": "legacy"
-    },
-    "TOFU_STORAGE_WRITER_HARD_KILL_S": {
-      "description": "Existing storage writer hard kill s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_STORAGE_WRITER_STALL_GRACE_S": {
-      "description": "Existing storage writer stall grace s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
     },
     "TOFU_STREAMING_PERF_OUTPUT": {
       "description": "Opt-in output path for raw streaming Markdown DOM performance evidence; the measurement test skips when absent.",
@@ -3900,11 +3810,6 @@
     "TOFU_TEST_IMPACT_ROOT": {
       "description": "Checkout whose files the impact recorder attributes code execution, reads and directory listings to (defaults to the test process working directory). Internal instrumentation, not a product setting.",
       "owner": "lib/project_mod/impact_recorder.py",
-      "status": "documented"
-    },
-    "TOFU_TEST_POSTGRES_DSN": {
-      "description": "Explicit PostgreSQL DSN for optional diagnostic repository integration checks; absent configuration skips that test backend.",
-      "owner": "tests/storage/test_conversation_diagnostic_sql.py",
       "status": "documented"
     },
     "TOFU_TEST_TOFUDB_BIN": {
@@ -4098,16 +4003,6 @@
       "status": "legacy"
     },
     "TOFU_TURN_PIPELINE_OUTPUT": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_TURN_SEARCH_BACKFILL_DELAY_S": {
-      "description": "Existing turn search backfill delay s environment override, read through the local configuration adapter in lib/storage_authority_sql/config.py; defaults and validation remain owned there.",
-      "owner": "lib/storage_authority_sql/config.py",
-      "status": "documented"
-    },
-    "TOFU_TURN_SEARCH_PROJECTION_DIR": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -4643,7 +4538,7 @@
       "status": "documented"
     }
   },
-  "legacy_count": 565,
+  "legacy_count": 558,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

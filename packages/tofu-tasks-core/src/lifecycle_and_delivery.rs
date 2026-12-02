@@ -119,6 +119,9 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
         "lifecycle_and_delivery.model_config_explicit_authority_maps" => {
             model_config_explicit_authority_maps(payload)
         }
+        "lifecycle_and_delivery.model_config_plan_restrictions" => {
+            model_config_plan_restrictions(payload)
+        }
         "lifecycle_and_delivery.model_config_project_wire_provenance" => {
             model_config_project_wire_provenance(payload)
         }
@@ -1639,12 +1642,68 @@ fn durable_replay_merge_turn_projection(payload: &Value) -> RpcResult<Value> {
 //  4. Model Config
 // ═══════════════════════════════════════════════════════════════════════════
 
+const PROTECTED_GATEWAY_TOOLS: &[&str] = &[
+    "search_tools",
+    "execute",
+    "execute_tools",
+    "execute_program",
+];
+
+fn is_explicit_custom_tool_disabled(name: &str, disabled: &[String]) -> bool {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || PROTECTED_GATEWAY_TOOLS.contains(&clean_name) || disabled.is_empty()
+    {
+        return false;
+    }
+    let derived_mcp_server = clean_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(server, _)| server)
+        .unwrap_or("");
+    for rule in disabled {
+        if rule == clean_name {
+            return true;
+        }
+    }
+    for rule in disabled {
+        if let Some(prefix) = rule.strip_suffix('*') {
+            if prefix.starts_with("mcp__")
+                && prefix.ends_with("__")
+                && clean_name.starts_with(prefix)
+            {
+                return true;
+            }
+        }
+    }
+    for rule in disabled {
+        if let Some(ns) = rule.strip_prefix("namespace:") {
+            if "custom".eq_ignore_ascii_case(ns)
+                || (!derived_mcp_server.is_empty() && derived_mcp_server.eq_ignore_ascii_case(ns))
+                || (ns == "mcp" && clean_name.starts_with("mcp__"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn model_config_validate_explicit_tools(payload: &Value) -> RpcResult<Value> {
     let explicit = payload
         .get("explicit_tools")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let disabled_tools: Vec<String> = payload
+        .get("disabled_tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut has_valid_explicit = false;
     let mut ok_indices = Vec::new();
     let mut dropped_indices = Vec::new();
     let mut caller_names = BTreeSet::new();
@@ -1654,8 +1713,14 @@ fn model_config_validate_explicit_tools(payload: &Value) -> RpcResult<Value> {
                 || obj.get("type").and_then(Value::as_str) == Some("function")
         });
         if valid {
-            ok_indices.push(i);
+            has_valid_explicit = true;
             let name = extract_tool_schema_name(item);
+            if !disabled_tools.is_empty()
+                && is_explicit_custom_tool_disabled(&name, &disabled_tools)
+            {
+                continue;
+            }
+            ok_indices.push(i);
             if !name.is_empty() {
                 caller_names.insert(name);
             }
@@ -1664,9 +1729,34 @@ fn model_config_validate_explicit_tools(payload: &Value) -> RpcResult<Value> {
         }
     }
     Ok(json!({
+        "has_valid_explicit": has_valid_explicit,
         "ok_indices": ok_indices,
         "dropped_indices": dropped_indices,
         "caller_names": caller_names.into_iter().collect::<Vec<_>>(),
+    }))
+}
+
+fn model_config_plan_restrictions(payload: &Value) -> RpcResult<Value> {
+    let mut banned = BTreeSet::new();
+    if let Some(arr) = payload.get("plan_dropped").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                banned.insert(s.to_string());
+            }
+        }
+    }
+    let mut restricted = Map::new();
+    if let Some(arr) = payload.get("plan_kept").and_then(Value::as_array) {
+        for schema in arr {
+            let sname = extract_tool_schema_name(schema);
+            if sname == "desktop_clipboard" || sname == "desktop_system_info" {
+                restricted.insert(sname, schema.clone());
+            }
+        }
+    }
+    Ok(json!({
+        "plan_banned_names": banned.into_iter().collect::<Vec<_>>(),
+        "plan_restricted_schemas": restricted,
     }))
 }
 
@@ -4140,5 +4230,60 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(res["selected_indices"], json!([1, 3]));
+    }
+
+    #[test]
+    fn model_config_validate_explicit_tools_filters_disabled_and_preserves_valid_flag() {
+        let res = model_config_validate_explicit_tools(&json!({
+            "explicit_tools": [
+                {"type": "function", "function": {"name": "custom_alpha"}},
+                {"type": "function", "function": {"name": "search_tools"}},
+                {"type": "function", "function": {"name": "mcp__github__list_issues"}},
+                "malformed",
+            ],
+            "disabled_tools": ["custom_alpha", "search_tools", "mcp__github__*"],
+        }))
+        .unwrap();
+        assert_eq!(res["has_valid_explicit"], true);
+        assert_eq!(res["ok_indices"], json!([1]));
+        assert_eq!(res["dropped_indices"], json!([3]));
+        assert_eq!(res["caller_names"], json!(["search_tools"]));
+
+        let all_disabled = model_config_validate_explicit_tools(&json!({
+            "explicit_tools": [
+                {"type": "function", "function": {"name": "custom_only"}},
+            ],
+            "disabled_tools": ["namespace:custom"],
+        }))
+        .unwrap();
+        assert_eq!(all_disabled["has_valid_explicit"], true);
+        assert_eq!(all_disabled["ok_indices"], json!([]));
+        assert_eq!(all_disabled["caller_names"], json!([]));
+    }
+
+    #[test]
+    fn model_config_plan_restrictions_extracts_sorted_bans_and_desktop_schemas() {
+        let res = model_config_plan_restrictions(&json!({
+            "plan_dropped": ["run_command", "write_file", "run_command"],
+            "plan_kept": [
+                {"type": "function", "function": {"name": "read_files"}},
+                {"type": "function", "function": {"name": "desktop_clipboard", "description": "read-only"}},
+                {"type": "function", "function": {"name": "desktop_system_info", "description": "info"}},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            res["plan_banned_names"],
+            json!(["run_command", "write_file"])
+        );
+        assert_eq!(
+            res["plan_restricted_schemas"]["desktop_clipboard"]["function"]["description"],
+            "read-only"
+        );
+        assert_eq!(
+            res["plan_restricted_schemas"]["desktop_system_info"]["function"]["description"],
+            "info"
+        );
+        assert!(res["plan_restricted_schemas"].get("read_files").is_none());
     }
 }

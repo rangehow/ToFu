@@ -75,8 +75,9 @@ const diagnosticsPresenterEntries = new Set([
 ]);
 const compactionViewerEntries = new Set(['openCompactionViewer']);
 const slidesEntries = new Set(['openSlidesEditor']);
+const conversationToolsEntries = new Set(['toggleConvToolsPopover']);
 const miscEntries = new Set([
-  'resolveWriteApproval', 'submitStdinInput', 'submitStdinEof',
+  'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
   'undoConvModifications', 'undoAllModifications',
@@ -90,7 +91,7 @@ const routedFeatureEntries = new Set([
   ...projectEntries, ...browserExtensionEntries,
   ...diagnosticsPresenterEntries, ...compactionViewerEntries,
   ...miscEntries, ...paperEntries,
-  ...paperPreviewEntries, ...slidesEntries,
+  ...paperPreviewEntries, ...slidesEntries, ...conversationToolsEntries,
   'openOrchestration', '_wireConvSyncPush',
 ]);
 
@@ -111,6 +112,7 @@ const domainLoaders = Object.freeze({
   compactionViewer: () => import('./features/compaction-viewer'),
   misc: () => import('./features/misc'),
   slides: () => import('./features/slides'),
+  conversationTools: () => import('./features/conversation-tools'),
   orchestration: () => import('./features/orchestration'),
   devices: () => import('./features/devices'),
   infrastructure: () => import('./features/infrastructure'),
@@ -138,6 +140,7 @@ function domainLoader(name: string): () => Promise<DomainModule> {
   }
   if (miscEntries.has(name)) return domainLoaders.misc;
   if (slidesEntries.has(name)) return domainLoaders.slides;
+  if (conversationToolsEntries.has(name)) return domainLoaders.conversationTools;
   if (name === 'openOrchestration') {
     return domainLoaders.orchestration;
   }
@@ -262,6 +265,67 @@ registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then
 setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
   if (host) void loadStudio().then(m => { if (host.isConnected) host.innerHTML = m.renderStudioLaunchpadHtml(t); });
 });
+/* First-run onboarding wizard: synchronous dismissal gate keeps returning users
+ * from fetching the lit-html surface chunk. */
+const ONBOARD_DISMISS_KEY = 'tofu_onboarding_v1_done';
+let onboardingPromise: Promise<typeof import('./surfaces/onboarding')> | null = null;
+const loadOnboarding = () => (onboardingPromise ??= import('./surfaces/onboarding'));
+const closeOnboardingAction = (): void => {
+  try { window.localStorage.setItem(ONBOARD_DISMISS_KEY, '1'); } catch { /* private mode */ }
+  document.getElementById('onboardingModal')?.remove();
+  if (onboardingPromise) void onboardingPromise.then(m => m.closeOnboardingSurface());
+};
+setRuntimeService('_obClose', closeOnboardingAction);
+registerAction('_obClose', closeOnboardingAction);
+setRuntimeService('maybeShowOnboarding', (opts?: { force?: boolean }): boolean => {
+  const force = Boolean(opts?.force);
+  try {
+    if (!force && window.localStorage.getItem(ONBOARD_DISMISS_KEY) === '1') return false;
+  } catch { /* private mode */ }
+  if (document.getElementById('onboardingModal')) return true;
+  void loadOnboarding().then(m => m.openOnboardingSurface(opts)).catch((error: unknown) => {
+    console.warn('[onboarding] surface load failed', error);
+  });
+  return true;
+});
+/* Log noise detection & cleaning: short pastes (< 5 lines) and normal clears
+ * never fetch the lit-html surface chunk. */
+let logCleanPromise: Promise<ReturnType<typeof import('./surfaces/log-clean').getLogCleanController>> | null = null;
+const ensureLogClean = () => (
+  logCleanPromise ??= import('./surfaces/log-clean').then(m => m.getLogCleanController())
+);
+setRuntimeService('detectLogNoise', async (text: unknown) => {
+  if (!text || typeof text !== 'string' || text.split('\n').length < 5) return null;
+  return (await ensureLogClean()).detectLogNoise(text);
+});
+setRuntimeService('showLogCleanBanner', (result: unknown) => {
+  setRuntimeService('_pendingLogClean', result ?? null);
+  void ensureLogClean().then(ctrl => {
+    if (getRuntimeService('_pendingLogClean') === result) {
+      ctrl.showLogCleanBanner(result as Parameters<typeof ctrl.showLogCleanBanner>[0]);
+    }
+  });
+});
+const hideLogCleanBannerAction = () => {
+  const banner = document.getElementById('logCleanBanner');
+  if (banner) banner.style.display = 'none';
+  setRuntimeService('_pendingLogClean', null);
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.hideLogCleanBanner());
+};
+setRuntimeService('hideLogCleanBanner', hideLogCleanBannerAction);
+registerAction('hideLogCleanBanner', hideLogCleanBannerAction);
+registerAction('applyLogClean', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.applyLogClean());
+});
+registerAction('aiCompressLog', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.aiCompressLog());
+});
+registerAction('previewLogClean', () => {
+  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.previewLogClean());
+});
+/* Artifacts panel lazy runtime: loaded on demand when a conversation has
+ * artifacts or the user opens an artifact/library view. */
+setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

@@ -1,0 +1,14 @@
+{$TOFU_DOMAIN:localhost} {
+    encode zstd gzip
+
+    # Marketing website & printable Lab procurement brief at /site/*
+    handle_path /site/* {
+        root * /srv/site
+        file_server
+    }
+
+    # Main ToFu Studio app, /admin console, and Rust /api/v4/* routes
+    reverse_proxy tofu-studio:15000 {
+        flush_interval -1
+    }
+}

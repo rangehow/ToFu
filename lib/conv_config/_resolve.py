@@ -308,6 +308,13 @@ def resolve_conv_config(
         _coerce_bool(conv.get('delegateMode'), False),
         is_active=is_active,
     )
+    from lib.tools.gateway import normalize_disabled_tools
+    _raw_disabled = _pick(
+        ov.get('disabledTools') if 'disabledTools' in ov else conv.get('disabledTools'),
+        conv.get('disabledTools'),
+        is_active=is_active,
+    )
+    out['disabledTools'] = normalize_disabled_tools(_raw_disabled)
     if isinstance(_chat_mode, str) and _chat_mode.strip():
         out['chatMode'] = _chat_mode.strip().lower()
     out['activeFlow'] = active_flow if isinstance(active_flow, str) else ''
@@ -340,6 +347,11 @@ def resolve_conv_config(
             out['projectPath'] = ''
     from lib.tasks_pkg.plan_mode import normalize_interaction_mode_runtime_config
     return normalize_interaction_mode_runtime_config(out)
+
+
+def _normalize_disabled_tools_setting(raw) -> list[str]:
+    from lib.tools.gateway import normalize_disabled_tools
+    return normalize_disabled_tools(raw)
 
 
 def resolve_conv_settings(
@@ -462,6 +474,9 @@ def resolve_conv_settings(
                                  _coerce_bool(ov.get('planMode'), False)),
         'delegateMode': _coerce_bool(conv.get('delegateMode'),
                                      _coerce_bool(ov.get('delegateMode'), False)),
+        'disabledTools': _normalize_disabled_tools_setting(
+            conv.get('disabledTools') if 'disabledTools' in conv else ov.get('disabledTools')
+        ),
     }
     # Two-tier chat mode — persist the stored/override value (chat/studio). A
     # legacy air/pro value is left as-is here and normalised forward to 'chat'

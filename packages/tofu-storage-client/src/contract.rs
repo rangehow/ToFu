@@ -232,9 +232,10 @@ fn build() -> Contract {
     private_conversation_setting_keys.insert(text(
         &lifecycle["conversationExecutionWitness"]["configKey"],
     ));
-    // lib/conversation_sync/settings_policy.py MCP_WIRE_DECLARATIONS_SETTING_KEY:
-    // the durable declaration store's private slot has no contract field yet.
+    // lib/conversation_sync/settings_policy.py private wire slots:
+    // the durable declaration and wire-baseline stores have no public contract field.
     private_conversation_setting_keys.insert("_mcpWireDeclarations".to_owned());
+    private_conversation_setting_keys.insert("_toolWireBaseline".to_owned());
 
     let mut error_codes: BTreeSet<String> = STABLE_ERROR_CODES
         .iter()

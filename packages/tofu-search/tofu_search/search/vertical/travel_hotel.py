@@ -1,23 +1,13 @@
-"""Hotel vertical — provider chain: RollingGo (道旅) keyed, FlyAI (飞猪) anonymous.
+"""Hotel vertical — RollingGo (keyed) & FlyAI (anonymous), Rust-backed."""
 
-RollingGo path (``ROLLINGGO_API_KEY`` configured): single-hop ``searchHotels``
-lookup returning bookable inventory with live lowest-price confirmation.
-
-FlyAI path (travel_flyai.py): zero-config fallback — and the only path when no
-key is configured — so the hotel type is now available WITHOUT any credential.
-
-``getHotelSearchTags`` / ``getHotelDetail`` are deliberately NOT called here —
-they belong to the booking chain, which stays with the full MCP client. The
-vertical layer only does search-time enrichment.
-"""
-
+from dataclasses import asdict
 from datetime import date
 from importlib import import_module
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.search.vertical.base import logger
 
-# Leaf imports, not via the package: see base.py.
 _mcp = import_module('tofu_search.search.vertical._mcp')
 travel_flyai = import_module('tofu_search.search.vertical.travel_flyai')
 travel_slots = import_module('tofu_search.search.vertical.travel_slots')
@@ -38,18 +28,12 @@ META = {
 
 
 def _today():
-    """The current local date, isolated so tests can pin the calendar (see
-    travel_flight._today)."""
+    """The current local date, isolated so tests can pin the calendar."""
     return date.today()
 
 
 def is_available(cfg=None):
-    """True while at least one provider can serve a hotel request.
-
-    RollingGo needs ``ROLLINGGO_API_KEY``; FlyAI ships a bundled trial
-    credential, so the type is available in a zero-config deployment unless
-    FlyAI's credential has been rejected in this process.
-    """
+    """True while at least one provider can serve a hotel request."""
     cfg = cfg or get_config()
     if bool(cfg.rollinggo_api_key):
         return True
@@ -68,12 +52,7 @@ def detect(q):
 
 
 def search(identifier, params):
-    """Look up hotels for a natural-language query.
-
-    Provider chain: RollingGo first when ``ROLLINGGO_API_KEY`` is configured
-    (paid quota, live lowest-price confirmation), FlyAI as the anonymous
-    fallback — and the only path when no key is configured.
-    """
+    """Look up hotels for a natural-language query."""
     cfg = get_config()
     if not is_available(cfg):
         return None
@@ -84,8 +63,7 @@ def search(identifier, params):
         out = _search_rollinggo(slots, cfg)
         if out is not None:
             return out
-        logger.info('[Vertical] hotel: RollingGo path failed, falling back '
-                    'to FlyAI')
+        logger.info('[Vertical] hotel: RollingGo path failed, falling back to FlyAI')
     return travel_flyai.search_hotels(slots, cfg=cfg)
 
 
@@ -114,54 +92,15 @@ def _search_rollinggo(slots, cfg):
             return None
         if not isinstance(data, dict):
             return None
-        hotels = data.get('hotelInformationList') or []
-        if not hotels:
+        formatted = _rb.call('travel', {
+            'action': 'format_rollinggo_hotels',
+            'slots': asdict(slots),
+            'data': data,
+        }, sanitize=True, strict=False)
+        if formatted is None:
             logger.info('[Vertical] hotel: no inventory for %s on %s',
                         slots.place, slots.check_in_date)
-            return None
-
-        parts = [f'## 酒店 {slots.place}  {slots.check_in_date} 起 '
-                 f'{slots.stay_nights} 晚',
-                 f'**共 {len(hotels)} 条结果**（价格为参考价，以实际下单为准）']
-        for note in slots.notes:
-            parts.append(f'> {note}')
-
-        items = []
-        for h in hotels[:10]:
-            if not isinstance(h, dict):
-                continue
-            name = h.get('name') or ''
-            star = h.get('starRating')
-            price_obj = h.get('price') or {}
-            lowest = price_obj.get('lowestPrice')
-            currency = price_obj.get('currency') or 'CNY'
-            url = h.get('bookingUrl') or ''
-            price_txt = (f'{lowest:,.0f} {currency}'
-                         if isinstance(lowest, (int, float)) else '暂无报价')
-            head = f'\n### {name}'
-            if isinstance(star, (int, float)) and star:
-                head += f'  {"⭐" * int(star)}'
-            parts.append(head)
-            parts.append(f'**最低价**: {price_txt}')
-            if h.get('address'):
-                parts.append(f'**地址**: {h["address"]}')
-            amenities = h.get('hotelAmenities') or []
-            if amenities:
-                parts.append(f'**设施**: {"、".join(str(a) for a in amenities[:8])}')
-            if url:
-                parts.append(f'**预订**: {url}')
-            items.append({
-                'title': name,
-                'snippet': price_txt,
-                'url': url,
-                'type': TYPE,
-                'bookable': bool(url),
-            })
-
-        return {'domain': DOMAIN, 'type': TYPE,
-                'identifier': f'{slots.place}@{slots.check_in_date}',
-                'content': '\n'.join(parts), 'items': items,
-                'source': 'RollingGo 酒店'}
+        return formatted
     except Exception as e:
         logger.warning('[Vertical] RollingGo hotel lookup failed for %r: %s',
                        slots.place, e)

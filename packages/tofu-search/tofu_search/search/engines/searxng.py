@@ -9,19 +9,17 @@ No new pool, cache, credentials or query-rewriting path is introduced.
 import json
 import random
 import time
-from urllib.parse import urlsplit
 
 import requests
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search.config import get_config
 from tofu_search.log import get_logger
 from tofu_search.search._common import (
     HEADERS,
     EngineUnavailable,
     engine_circuit,
-    make_result,
     search_session,
-    soup_of,
 )
 from tofu_search.search.dedup import canonical_url_key
 from tofu_search.search.proxy_mode import proxy_mode_manager
@@ -46,78 +44,49 @@ class _SearxFailure(requests.RequestException):
 
 
 def _valid_url(url):
-    if not isinstance(url, str) or not url or len(url) > 8192:
+    if not isinstance(url, str):
         return False
-    try:
-        parsed = urlsplit(url)
-        return (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
-                and not parsed.username and not parsed.password
-                and not any(ord(c) <= 32 for c in url))
-    except ValueError:
-        return False
-
-
-def _html_rows(soup, max_results):
-    results = []
-    for block in soup.select('article.result, div.result'):
-        if len(results) >= max_results:
-            break
-        a = block.select_one('h3 a[href^="http"], a.url_header[href^="http"], a[href^="http"]')
-        if not a or not _valid_url(a['href']):
-            continue
-        title = a.get_text(' ', strip=True)
-        if not title:
-            continue
-        snip = block.select_one('.content, p.content')
-        results.append(make_result(title, snip.get_text(' ', strip=True) if snip else '',
-                                   a['href'], 'SearXNG'))
-    return results
+    return bool(_rb.call('engine_ops', {'action': 'searxng_valid_url', 'url': url}))
 
 
 def _searxng_parse_html(html, max_results=6):
-    """Parse source listings; search_searxng separately checks coverage/health."""
-    return _html_rows(soup_of(html), max_results)
+    """Parse source listings via pure Rust."""
+    return _rb.call('engine_ops', {
+        'action': 'searxng_parse_html',
+        'html': html or '',
+        'max_results': int(max_results),
+    })
 
 
 def _searxng_parse_json(data, max_results=6):
-    """Parse a real result envelope, refusing malformed success-shaped data."""
-    if not isinstance(data, dict) or not isinstance(data.get('results'), list) or data.get('error'):
+    """Parse a real result envelope via Rust ``parse-provider``."""
+    if not isinstance(data, dict):
         raise _SearxFailure('invalid_json_envelope')
-    results = []
-    for item in data['results']:
-        if len(results) >= max_results:
-            break
-        if not isinstance(item, dict):
-            continue
-        url, title = item.get('url'), item.get('title')
-        if not _valid_url(url) or not isinstance(title, str) or not title.strip():
-            continue
-        content = item.get('content')
-        result = make_result(title, content if isinstance(content, str) else '', url, 'SearXNG')
-        engines = item.get('engines')
-        if isinstance(engines, list):
-            upstream = list(dict.fromkeys(name for name in engines
-                                          if isinstance(name, str) and 0 < len(name) <= 64))[:32]
-            if upstream:
-                result['upstream_engines'] = upstream
-                result['engine_count'] = len(upstream)
-        results.append(result)
-    if data['results'] and not results:
-        raise _SearxFailure('invalid_result_records')
-    return results
-
-
-_BOT_WALL_MARKERS = ("making sure you", 'just a moment', 'attention required')
+    try:
+        body = json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise _SearxFailure('invalid_json_envelope') from None
+    try:
+        out = _rb.call(
+            'parse-provider',
+            {'provider': 'searxng', 'body': body, 'max_results': int(max_results)},
+        )
+    except (ValueError, RuntimeError) as exc:
+        msg = str(exc)
+        for code in ('invalid_json_envelope', 'invalid_result_records', 'invalid_json'):
+            if code in msg:
+                raise _SearxFailure(code) from None
+        if 'upstream_unavailable' in msg:
+            return []
+        raise _SearxFailure('invalid_json_envelope') from None
+    return list(out.get('rows') or [])
 
 
 def _is_bot_wall(text, *, soup=None):
-    # Titles and challenge forms describe the response. A result snippet about
-    # bot challenges is still ordinary searchable evidence.
-    if soup is None:
-        soup = soup_of(text or '')
-    title = soup.title.get_text(' ', strip=True).lower() if soup.title else ''
-    return (any(marker in title for marker in _BOT_WALL_MARKERS)
-            or soup.select_one('form#challenge-form, #anubis_challenge, #cf-challenge-running') is not None)
+    return bool(_rb.call('engine_ops', {
+        'action': 'searxng_is_bot_wall',
+        'html': str(soup) if soup is not None else (text or ''),
+    }))
 
 
 def _read_response(url, params, *, deadline, proxies, max_timeout=2.0):
@@ -153,34 +122,17 @@ def _read_response(url, params, *, deadline, proxies, max_timeout=2.0):
 
 
 def _outcome(status, headers, text, max_results):
-    """Return listings + static coverage warnings; never expose upstream errors."""
-    if headers.get('cf-mitigated') == 'challenge':
-        raise _SearxFailure('bot-wall')
-    if status in (301, 302, 303, 307, 308):
-        loc = (headers.get('location') or '').strip()
-        if loc in ('', '/'):
-            raise _SearxFailure('limiter_redirect')
-        raise _SearxFailure('http_status_%d' % status)
-    if status != 200:
-        raise _SearxFailure('http_status_%d' % status)
-    if 'json' in headers.get('content-type', '').lower():
-        try:
-            data = json.loads(text)
-        except (ValueError, RecursionError):
-            raise _SearxFailure('invalid_json') from None
-        rows = _searxng_parse_json(data, max_results)
-        unavailable = bool(data.get('unresponsive_engines'))
-    else:
-        soup = soup_of(text)
-        if _is_bot_wall(text, soup=soup):
-            raise _SearxFailure('bot-wall')
-        rows = _html_rows(soup, max_results)
-        unavailable = soup.select_one('#engines_msg .response-error') is not None
-        if not rows and not soup.select_one('#results #urls .dialog-error-block[role="alert"]'):
-            raise _SearxFailure('unrecognized_html')
-    if not rows and unavailable:
-        raise _SearxFailure('upstream_unavailable')
-    return rows, ['upstream_unavailable'] if unavailable else []
+    """Return listings + static coverage warnings via pure Rust."""
+    res = _rb.call('engine_ops', {
+        'action': 'searxng_evaluate_outcome',
+        'status': int(status),
+        'headers': {str(k).lower(): str(v) for k, v in (headers or {}).items()},
+        'text': text or '',
+        'max_results': int(max_results),
+    })
+    if not res.get('ok'):
+        raise _SearxFailure(str(res.get('code') or 'invalid_json'))
+    return list(res.get('rows') or []), list(res.get('warnings') or [])
 
 
 def search_searxng(query, max_results=6, freshness=''):

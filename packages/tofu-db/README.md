@@ -1,6 +1,11 @@
 # Tofu-DB
 
-This is the pre-authority Rust engine for Tofu's personal storage workload.
+> **Current status (2026-12-02):** `tofu-db` is Tofu's **personal default storage authority** executing all **392/392** native contract operations (`contracts/tofudb_ir_v1.json` / `contracts/storage_operations_v1.json`, superseding the historical 351-operation bring-up notes below). P0 hardening adds the O(1) dual-slot BLAKE3 format watermark (`store-format.v1`), self-describing `TDBENC02` at-rest encryption (random 96-bit CSPRNG nonces per write, append-only framed AEAD WAL, zero-reencrypt renames, full v1 read compatibility), single-sync `RealVfs` barriers (retaining `DeterministicVfs` double-sync fault certification), generation-checked `Condvar` authority admission, and production O(1) writable COW branching (`entity_branch.rs` with structural diff, 3-way merge, and GC/backup reachability).
+>
+> **External / standalone adopters:** `packages/tofu-db` is tailored to Tofu Studio's full application schema and `storage.v2` authority protocol. If you want a standalone, zero-coupling, dual-licensed (`MIT OR Apache-2.0`) pure-Rust storage kernel or Agent Harness Database for external frameworks, use [`packages/tofu-engine`](../tofu-engine/README.md) + [`packages/tofu-harness-db`](../tofu-harness-db/README.md) (with [`tofu-harness-index`](../tofu-harness-index/README.md), [`tofu-harness-py`](../tofu-harness-py/README.md), and [`tofu-harness-ts`](../tofu-harness-ts/README.md)).
+
+## Detailed Engine & Authority Technical Notes
+
 The real VFS explicitly unlocks an exclusive lease when its owning file guard
 ends, matching deterministic recovery tests; duplicated/inherited descriptors
 do not prolong that authority lifetime or unlock a subsequently acquired lease.

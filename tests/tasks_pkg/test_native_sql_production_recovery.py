@@ -20,7 +20,7 @@ def sql_application(request, tmp_path, monkeypatch):
     image = os.environ.get('TOFU_CHECKPOINT_SQL_TEST_LIBRARY')
     if not image:
         pytest.skip('explicit installed and pinned checkpoint image required')
-    from lib.storage_authority_sql.generated_checkpoint_storage_contract import SPEC
+    from lib.native_binary.generated_checkpoint_storage_contract import SPEC
     configuration = dict(format=SPEC['application']['configuration_format'], library_path=image,
         sha256=os.environ['TOFU_CHECKPOINT_SQL_TEST_SHA256'], binary_bytes=Path(image).stat().st_size,
         tenant_id=1, owner_user_id=1, document_bytes=8 << 20, identity_bytes=4096)
@@ -37,15 +37,9 @@ def sql_application(request, tmp_path, monkeypatch):
             # Initialize only this private schema, then take an actual dump
             # before publishing the confirmation consumed by production boot.
             import psycopg
-            from lib.storage_authority_sql.adapters.postgres import PostgresBackend
-            from tests.storage_authority_sql.test_sqlite_read_pool import _config
-            preparation = tmp_path/'database-preparation'
-            preparation.mkdir()
-            backend = PostgresBackend(replace(_config(preparation), backend='postgres', postgres_dsn=dsn.read_text()))
-            try:
-                backend.start()
-            finally:
-                backend.close()
+            from lib.storage.tofudb_migration.sql_schema import migrate_external_postgres
+            from tests.support.rust_sql_authority import rust_authority_binary
+            migrate_external_postgres(dsn.read_text(), binary=rust_authority_binary())
             with psycopg.connect(dsn.read_text()) as connection:
                 schema = connection.execute('SELECT current_schema()').fetchone()[0]
             backup = tmp_path/'before-project-cutover.pgdump'

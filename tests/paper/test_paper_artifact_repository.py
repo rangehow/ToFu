@@ -207,10 +207,10 @@ def test_application_boundary_uses_only_the_injected_storage_port(monkeypatch):
 
 def test_schema_33_repairs_version_32_ownerless_paper_tables(tmp_path):
     """A v32 version stamp must not hide ownerless legacy paper tables."""
-    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-    from lib.storage_authority_sql.schema import SCHEMA_VERSION, initialize_schema
+    from tests.support.rust_sql_authority import SCHEMA_VERSION, init_sqlite_db
 
-    connection = sqlite3.connect(tmp_path / 'ownerless-v32.db')
+    db_path = tmp_path / 'ownerless-v32.db'
+    connection = sqlite3.connect(db_path)
     connection.row_factory = sqlite3.Row
     connection.executescript('''
         CREATE TABLE storage_meta(
@@ -245,8 +245,12 @@ def test_schema_33_repairs_version_32_ownerless_paper_tables(tmp_path):
             'm', 'tts', '{}', 3, 4);
         INSERT INTO paper_notes VALUES ('note', 'hash', 'en', '{}', 'n', 5, 6);
     ''')
+    connection.close()
 
-    initialize_schema(SQLiteSession(connection))
+    init_sqlite_db(db_path)
+
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
 
     version = connection.execute(
         "SELECT meta_value FROM storage_meta WHERE meta_key='schema_version'"

@@ -169,6 +169,7 @@ function loadConversation(id) {
       imageGenEnabled: !!imageGenEnabled,
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
+      disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
@@ -184,10 +185,14 @@ function loadConversation(id) {
     /* Project bindings change only through explicit selection or send.
      * Compare only the captured fields, before mutating the shell: viewing an
      * unchanged conversation needs neither metadata reconciliation nor a PATCH. */
-    _needsDeferredSave = Object.entries(outgoingSettings).some(
-      ([key, value]) => prevConv[key] !== value,
-    );
-    Object.assign(prevConv, outgoingSettings);
+    _needsDeferredSave = Object.entries(outgoingSettings).some(([key, value]) => {
+      if (Array.isArray(value)) {
+        const prev = Array.isArray(prevConv[key]) ? prevConv[key] : [];
+        return prev.length !== value.length || prev.some((item, idx) => item !== value[idx]);
+      }
+      return prevConv[key] !== value;
+    });
+    if (_needsDeferredSave) Object.assign(prevConv, outgoingSettings);
   }
   activeConvId = id;
   runtimeScope.ConversationSurfacePresentation?.activateConversation?.(id);

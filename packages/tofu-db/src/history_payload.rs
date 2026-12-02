@@ -2627,8 +2627,9 @@ mod tests {
             assert_eq!(catalog.lookup(&fixture.blocks, *id).unwrap(), *expected);
         }
         let reads = std::mem::take(&mut *fixture.reads.lock().unwrap());
-        // A stored region is its plaintext and a 16-byte tag.
-        let stored_region = crate::at_rest::REGION_BYTES + 16;
+        // A v2 stored region is its 12-byte random nonce, plaintext, and
+        // 16-byte tag, preceded by the 32-byte TDBENC02 file header.
+        let stored_region = crate::at_rest::V2_STORED_REGION_BYTES;
         let per_lookup = reads.iter().map(|(_, _, length)| length).sum::<usize>() / lookups.len();
         assert!(
             reads.iter().all(|(_, _, length)| *length <= stored_region),
@@ -2641,7 +2642,9 @@ mod tests {
         let (id, location) = present[0];
         let page = catalog.root.levels[0].as_ref().unwrap().pages[0].clone();
         let field = location_offset_field(&fixture.blocks, &page, id);
-        let stored = (field / crate::at_rest::REGION_BYTES * stored_region
+        let stored = (crate::at_rest::V2_HEADER_BYTES
+            + field / crate::at_rest::REGION_BYTES * stored_region
+            + crate::at_rest::V2_NONCE_BYTES
             + field % crate::at_rest::REGION_BYTES) as u64;
         let mut file = fixture
             .vfs

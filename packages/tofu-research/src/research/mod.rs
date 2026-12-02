@@ -1,0 +1,11 @@
+//! Pure-Rust research domain modules (`lib/research/` cutover).
+
+pub mod contracts;
+pub mod decisions;
+pub mod discovery_lit;
+pub mod execution_observation;
+pub mod observation_audit;
+pub mod program;
+pub mod quality_eval;
+pub mod records_action;
+pub mod science_reduction;

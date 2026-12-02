@@ -1,0 +1,643 @@
+//! Unified transactional Hybrid Search Index (BM25 + HNSW Vector + RRF + Filtering + Temporal Boost).
+//!
+//! # Responsibility
+//!
+//! Coordinates [`Bm25Index`] and [`VectorIndex`] under a shared [`IndexScope`] inside a
+//! single transactional KV view so text postings, structured metadata, and HNSW vector
+//! embeddings are upserted, deleted, forked, and queried atomically.
+//!
+//! # Scoring & Fusion
+//!
+//! - **Reciprocal Rank Fusion (RRF)**: combines 1-based BM25 rank (`r_bm25`) and vector
+//!   ANN rank (`r_vec`) via `1 / (k + r_bm25) + 1 / (k + r_vec)` (default `k = 60.0`),
+//!   eliminating brittle cross-modality score-scale calibration.
+//! - **Exact predicate filtering**: `namespace` and `metadata_eq` predicates are enforced
+//!   against the transactional document store for BOTH BM25 and HNSW retrieval paths.
+//! - **Optional temporal boost**: monotonically boosts fresher memories via exponential
+//!   half-life decay without ever zeroing out high-relevance historical facts.
+//! - **Graceful degradation**: operates cleanly in text-only, vector-only, or true hybrid mode.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bm25::{Bm25Index, DocMeta, SearchFilter};
+use crate::kv::{KvRead, KvWrite};
+use crate::vector::{validate_vector, DistanceMetric, VectorIndex};
+use crate::{validate_doc_id, IndexError, IndexScope};
+
+/// Standard Cormack, Clarke & Buettcher (2009) Reciprocal Rank Fusion constant.
+pub const DEFAULT_RRF_K: f32 = 60.0;
+
+/// Document unit indexed transactionally by [`HybridIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridDoc {
+    pub id: String,
+    pub text: String,
+    pub embedding: Option<Vec<f32>>,
+    pub namespace: String,
+    pub metadata: Value,
+    pub created_at_ms: u64,
+}
+
+/// Optional exponential half-life recency multiplier applied on top of the RRF score.
+///
+/// Formula: `score = rrf_score * (1.0 + weight * 0.5_f64.powf(age_ms / half_life_ms))`
+/// where `age_ms = reference_time_ms.saturating_sub(created_at_ms)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TemporalBoost {
+    /// Reference timestamp in epoch milliseconds (typically query time).
+    pub reference_time_ms: u64,
+    /// Decay half-life in milliseconds (`0` disables decay contribution cleanly).
+    pub half_life_ms: u64,
+    /// Non-negative boost weight (`0.0` leaves pure RRF unchanged; e.g. `0.25` gives up to
+    /// +25% boost to brand-new memories).
+    pub weight: f64,
+}
+
+/// Unified hybrid query supporting text-only, vector-only, or RRF-fused hybrid retrieval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridQuery {
+    pub text: Option<String>,
+    pub embedding: Option<Vec<f32>>,
+    pub namespace: Option<String>,
+    pub metadata_eq: BTreeMap<String, Value>,
+    pub limit: usize,
+    pub rrf_k: f32,
+    pub temporal_boost: Option<TemporalBoost>,
+}
+
+impl Default for HybridQuery {
+    fn default() -> Self {
+        Self {
+            text: None,
+            embedding: None,
+            namespace: None,
+            metadata_eq: BTreeMap::new(),
+            limit: 10,
+            rrf_k: DEFAULT_RRF_K,
+            temporal_boost: None,
+        }
+    }
+}
+
+impl HybridQuery {
+    /// Constructs a text-only BM25 query.
+    pub fn text(query: impl Into<String>, limit: usize) -> Self {
+        Self {
+            text: Some(query.into()),
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Constructs a vector-only ANN query.
+    pub fn vector(embedding: Vec<f32>, limit: usize) -> Self {
+        Self {
+            embedding: Some(embedding),
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Constructs a true hybrid (BM25 + Vector + RRF) query.
+    pub fn hybrid(query: impl Into<String>, embedding: Vec<f32>, limit: usize) -> Self {
+        Self {
+            text: Some(query.into()),
+            embedding: Some(embedding),
+            limit,
+            ..Self::default()
+        }
+    }
+}
+
+/// Fused hybrid search hit with transparent per-modality score & rank breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridHit {
+    pub doc_id: String,
+    /// Final fused ranking score (`rrf_score` with optional [`TemporalBoost`]).
+    pub score: f64,
+    /// Pure Reciprocal Rank Fusion score before temporal adjustment.
+    pub rrf_score: f64,
+    pub bm25_score: Option<f64>,
+    pub bm25_rank: Option<usize>,
+    pub vector_score: Option<f32>,
+    pub vector_distance: Option<f32>,
+    pub vector_rank: Option<usize>,
+    pub matched_terms: Vec<String>,
+    pub namespace: String,
+    pub metadata: Value,
+    pub created_at_ms: u64,
+}
+
+/// Stateless transactional handle unifying [`Bm25Index`] and [`VectorIndex`] under one scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridIndex {
+    bm25: Bm25Index,
+    vector: VectorIndex,
+}
+
+impl HybridIndex {
+    /// Creates a hybrid index handle under `scope` using `metric` for vector similarity.
+    pub fn new(scope: IndexScope, metric: DistanceMetric) -> Self {
+        Self {
+            bm25: Bm25Index::new(scope.clone()),
+            vector: VectorIndex::new(scope, metric),
+        }
+    }
+
+    /// Creates a hybrid index handle using cosine similarity (standard for dense embeddings).
+    pub fn cosine(scope: IndexScope) -> Self {
+        Self::new(scope, DistanceMetric::Cosine)
+    }
+
+    /// Returns the index's key-prefix scope.
+    #[inline]
+    pub fn scope(&self) -> &IndexScope {
+        self.bm25.scope()
+    }
+
+    /// Returns a handle to the underlying BM25 sub-index.
+    #[inline]
+    pub fn bm25(&self) -> &Bm25Index {
+        &self.bm25
+    }
+
+    /// Returns a handle to the underlying HNSW vector sub-index.
+    #[inline]
+    pub fn vector(&self) -> &VectorIndex {
+        &self.vector
+    }
+
+    /// Atomically upserts a document's text, metadata, and optional vector embedding into `kv`.
+    ///
+    /// Pre-validates `doc.id` and `doc.embedding` (dimensions, finiteness, and metric)
+    /// before mutating any keys so invalid inputs never leave partial index state.
+    pub fn upsert<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc: HybridDoc,
+    ) -> Result<(), IndexError> {
+        validate_doc_id(&doc.id)?;
+
+        // Pre-validate vector constraints before touching BM25 keys.
+        if let Some(ref emb) = doc.embedding {
+            validate_vector(emb)?;
+            if let Some(vmeta) = self.vector.metadata(kv)? {
+                if vmeta.dim as usize != emb.len() {
+                    return Err(IndexError::DimensionMismatch {
+                        expected: vmeta.dim as usize,
+                        actual: emb.len(),
+                    });
+                }
+                if vmeta.metric != self.vector.metric() {
+                    return Err(IndexError::MetricMismatch {
+                        expected: vmeta.metric,
+                        actual: self.vector.metric(),
+                    });
+                }
+            }
+        }
+
+        self.bm25.upsert_document_with_namespace(
+            kv,
+            &doc.id,
+            &doc.text,
+            &doc.namespace,
+            doc.metadata,
+            doc.created_at_ms,
+        )?;
+
+        match doc.embedding {
+            Some(ref emb) => {
+                self.vector.upsert_vector(kv, &doc.id, emb)?;
+            }
+            None => {
+                // If an updated document drops its embedding, remove any stale vector node.
+                let _ = self.vector.delete_vector(kv, &doc.id)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Deletes a document from both the BM25 inverted index and the HNSW vector graph.
+    ///
+    /// Returns `Ok(true)` if the document existed in either sub-index.
+    pub fn delete<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+    ) -> Result<bool, IndexError> {
+        validate_doc_id(doc_id)?;
+        let removed_bm25 = self.bm25.delete_document(kv, doc_id)?;
+        let removed_vec = self.vector.delete_vector(kv, doc_id)?;
+        Ok(removed_bm25 || removed_vec)
+    }
+
+    /// Executes a text-only, vector-only, or RRF-fused hybrid search over `kv`.
+    pub fn search<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        query: &HybridQuery,
+    ) -> Result<Vec<HybridHit>, IndexError> {
+        if !query.rrf_k.is_finite() || query.rrf_k <= 0.0 {
+            return Err(IndexError::InvalidArgument(format!(
+                "rrf_k must be finite and > 0.0, got {}",
+                query.rrf_k
+            )));
+        }
+        if let Some(tb) = query.temporal_boost {
+            if !tb.weight.is_finite() || tb.weight < 0.0 {
+                return Err(IndexError::InvalidArgument(format!(
+                    "temporal_boost.weight must be finite and >= 0.0, got {}",
+                    tb.weight
+                )));
+            }
+        }
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let text_query = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let vec_query = query.embedding.as_deref();
+
+        if text_query.is_none() && vec_query.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let filter = SearchFilter {
+            namespace: query.namespace.clone(),
+            metadata_eq: query.metadata_eq.clone(),
+        };
+
+        let is_dual = text_query.is_some() && vec_query.is_some();
+        let candidate_limit = if is_dual {
+            query.limit.saturating_mul(4).max(64)
+        } else {
+            query.limit
+        };
+
+        let k = f64::from(query.rrf_k);
+
+        struct Accumulator {
+            bm25_score: Option<f64>,
+            bm25_rank: Option<usize>,
+            vector_score: Option<f32>,
+            vector_distance: Option<f32>,
+            vector_rank: Option<usize>,
+            matched_terms: Vec<String>,
+            doc_loaded: bool,
+            namespace: String,
+            metadata: Value,
+            created_at_ms: u64,
+        }
+
+        let defer_vector_doc_meta = filter.is_empty() && query.temporal_boost.is_none();
+        let mut merged: HashMap<String, Accumulator> = HashMap::new();
+
+        // 1. BM25 retrieval leg.
+        if let Some(text) = text_query {
+            let bm25_hits = self.bm25.search_bm25(kv, text, &filter, candidate_limit)?;
+            for (idx, hit) in bm25_hits.into_iter().enumerate() {
+                let rank = idx + 1;
+                merged.insert(
+                    hit.doc_id,
+                    Accumulator {
+                        bm25_score: Some(hit.score),
+                        bm25_rank: Some(rank),
+                        vector_score: None,
+                        vector_distance: None,
+                        vector_rank: None,
+                        matched_terms: hit.matched_terms,
+                        doc_loaded: true,
+                        namespace: hit.namespace,
+                        metadata: hit.metadata,
+                        created_at_ms: hit.created_at_ms,
+                    },
+                );
+            }
+        }
+
+        // 2. Vector HNSW / exact-scan retrieval leg.
+        // Fast-path unfiltered search avoids per-visited-node DocMeta JSON decodes during traversal.
+        if let Some(emb) = vec_query {
+            let mut doc_cache: HashMap<String, Option<DocMeta>> = HashMap::new();
+            let vec_hits = if filter.is_empty() {
+                self.vector.search_vectors(kv, emb, candidate_limit)?
+            } else {
+                self.vector
+                    .search_vectors_filtered(kv, emb, candidate_limit, |doc_id| {
+                        let doc_opt = match doc_cache.get(doc_id) {
+                            Some(cached) => cached.as_ref(),
+                            None => {
+                                let loaded = self.bm25.get_document(kv, doc_id)?;
+                                doc_cache.insert(doc_id.to_string(), loaded);
+                                doc_cache.get(doc_id).and_then(Option::as_ref)
+                            }
+                        };
+                        match doc_opt {
+                            Some(doc) => Ok(filter.matches(&doc.namespace, &doc.metadata)),
+                            None => Ok(false),
+                        }
+                    })?
+            };
+
+            for (idx, vhit) in vec_hits.into_iter().enumerate() {
+                let rank = idx + 1;
+                if let Some(acc) = merged.get_mut(&vhit.doc_id) {
+                    acc.vector_score = Some(vhit.score);
+                    acc.vector_distance = Some(vhit.distance);
+                    acc.vector_rank = Some(rank);
+                } else if defer_vector_doc_meta {
+                    // Defer DocMeta JSON decode until AFTER RRF ranking & truncation!
+                    merged.insert(
+                        vhit.doc_id,
+                        Accumulator {
+                            bm25_score: None,
+                            bm25_rank: None,
+                            vector_score: Some(vhit.score),
+                            vector_distance: Some(vhit.distance),
+                            vector_rank: Some(rank),
+                            matched_terms: Vec::new(),
+                            doc_loaded: false,
+                            namespace: String::new(),
+                            metadata: Value::Null,
+                            created_at_ms: 0,
+                        },
+                    );
+                } else {
+                    let doc_opt = match doc_cache.remove(&vhit.doc_id) {
+                        Some(cached) => cached,
+                        None => self.bm25.get_document(kv, &vhit.doc_id)?,
+                    };
+                    let (namespace, metadata, created_at_ms) = match doc_opt {
+                        Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
+                        None => (String::new(), Value::Null, 0),
+                    };
+                    merged.insert(
+                        vhit.doc_id,
+                        Accumulator {
+                            bm25_score: None,
+                            bm25_rank: None,
+                            vector_score: Some(vhit.score),
+                            vector_distance: Some(vhit.distance),
+                            vector_rank: Some(rank),
+                            matched_terms: Vec::new(),
+                            doc_loaded: true,
+                            namespace,
+                            metadata,
+                            created_at_ms,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Reciprocal Rank Fusion + optional temporal recency boost.
+        let mut ranked: Vec<(String, f64, f64, Accumulator)> = Vec::with_capacity(merged.len());
+        for (doc_id, acc) in merged {
+            let mut rrf_score = 0.0_f64;
+            if let Some(r) = acc.bm25_rank {
+                rrf_score += 1.0 / (k + r as f64);
+            }
+            if let Some(r) = acc.vector_rank {
+                rrf_score += 1.0 / (k + r as f64);
+            }
+
+            let score = match query.temporal_boost {
+                None => rrf_score,
+                Some(tb) => apply_temporal_boost(rrf_score, acc.created_at_ms, tb),
+            };
+
+            ranked.push((doc_id, score, rrf_score, acc));
+        }
+
+        ranked.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(query.limit);
+
+        let mut hits: Vec<HybridHit> = Vec::with_capacity(ranked.len());
+        for (doc_id, score, rrf_score, acc) in ranked {
+            let (namespace, metadata, created_at_ms) = if acc.doc_loaded {
+                (acc.namespace, acc.metadata, acc.created_at_ms)
+            } else {
+                match self.bm25.get_document(kv, &doc_id)? {
+                    Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
+                    None => (String::new(), Value::Null, 0),
+                }
+            };
+            hits.push(HybridHit {
+                doc_id,
+                score,
+                rrf_score,
+                bm25_score: acc.bm25_score,
+                bm25_rank: acc.bm25_rank,
+                vector_score: acc.vector_score,
+                vector_distance: acc.vector_distance,
+                vector_rank: acc.vector_rank,
+                matched_terms: acc.matched_terms,
+                namespace,
+                metadata,
+                created_at_ms,
+            });
+        }
+        Ok(hits)
+    }
+}
+
+#[inline]
+fn apply_temporal_boost(rrf_score: f64, created_at_ms: u64, boost: TemporalBoost) -> f64 {
+    if boost.weight == 0.0 || boost.half_life_ms == 0 {
+        return rrf_score;
+    }
+    let age_ms = boost.reference_time_ms.saturating_sub(created_at_ms) as f64;
+    let recency = 0.5_f64.powf(age_ms / boost.half_life_ms as f64);
+    rrf_score * (1.0 + boost.weight * recency)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::MemKv;
+    use serde_json::json;
+
+    fn test_hybrid() -> HybridIndex {
+        HybridIndex::cosine(IndexScope::for_owner("acme", "agent-7", "memory").unwrap())
+    }
+
+    #[test]
+    fn text_only_vector_only_and_rrf_hybrid_modes() {
+        let mut kv = MemKv::new();
+        let idx = test_hybrid();
+
+        // Strong lexical + strong semantic match -> should win RRF fusion!
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "both".to_string(),
+                text: "COW B+Tree checkpoint commit durability".to_string(),
+                embedding: Some(vec![0.95, 0.05, 0.0, 0.0]),
+                namespace: "main".to_string(),
+                metadata: json!({"tier": "core"}),
+                created_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+        // Lexical-only match (no embedding).
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "lex_only".to_string(),
+                text: "COW B+Tree checkpoint commit durability durability".to_string(),
+                embedding: None,
+                namespace: "main".to_string(),
+                metadata: json!({"tier": "core"}),
+                created_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+        // Vector-only match (unrelated text).
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "vec_only".to_string(),
+                text: "quarterly coffee budget notes".to_string(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                namespace: "main".to_string(),
+                metadata: json!({"tier": "core"}),
+                created_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        // Text-only mode.
+        let text_hits = idx
+            .search(&kv, &HybridQuery::text("checkpoint durability", 5))
+            .unwrap();
+        assert_eq!(text_hits.len(), 2);
+        assert_eq!(text_hits[0].doc_id, "lex_only");
+        assert!(text_hits[0].bm25_score.is_some());
+        assert!(text_hits[0].vector_score.is_none());
+
+        // Vector-only mode.
+        let vec_hits = idx
+            .search(&kv, &HybridQuery::vector(vec![1.0, 0.0, 0.0, 0.0], 5))
+            .unwrap();
+        assert_eq!(vec_hits.len(), 2);
+        assert_eq!(vec_hits[0].doc_id, "vec_only");
+        assert!(vec_hits[0].vector_score.is_some());
+        assert!(vec_hits[0].bm25_score.is_none());
+
+        // True hybrid RRF mode: `both` receives RRF contribution from BOTH legs and takes #1!
+        let hybrid_hits = idx
+            .search(
+                &kv,
+                &HybridQuery::hybrid("checkpoint durability", vec![1.0, 0.0, 0.0, 0.0], 5),
+            )
+            .unwrap();
+        assert_eq!(hybrid_hits.len(), 3);
+        assert_eq!(hybrid_hits[0].doc_id, "both");
+        assert!(hybrid_hits[0].bm25_score.is_some());
+        assert!(hybrid_hits[0].vector_score.is_some());
+        let expected_both_rrf = 1.0 / (60.0 + 2.0) + 1.0 / (60.0 + 2.0);
+        assert!((hybrid_hits[0].rrf_score - expected_both_rrf).abs() < 1e-12);
+    }
+
+    #[test]
+    fn temporal_boost_prefers_fresher_tie_and_delete_cleans_both_indices() {
+        let mut kv = MemKv::new();
+        let idx = test_hybrid();
+
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "old".to_string(),
+                text: "agent sandbox rollback".to_string(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                namespace: "ns".to_string(),
+                metadata: json!({}),
+                created_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "fresh".to_string(),
+                text: "agent sandbox rollback".to_string(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                namespace: "ns".to_string(),
+                metadata: json!({}),
+                created_at_ms: 100_000,
+            },
+        )
+        .unwrap();
+
+        let mut q = HybridQuery::hybrid("agent sandbox rollback", vec![1.0, 0.0, 0.0, 0.0], 5);
+        q.temporal_boost = Some(TemporalBoost {
+            reference_time_ms: 100_000,
+            half_life_ms: 10_000,
+            weight: 0.5,
+        });
+
+        let hits = idx.search(&kv, &q).unwrap();
+        assert_eq!(hits[0].doc_id, "fresh");
+        assert!(hits[0].score > hits[1].score);
+
+        // Delete both -> KV returns to completely empty!
+        assert!(idx.delete(&mut kv, "old").unwrap());
+        assert!(idx.delete(&mut kv, "fresh").unwrap());
+        assert!(kv.is_empty());
+    }
+
+    #[test]
+    fn upsert_dimension_mismatch_does_not_partially_mutate_bm25() {
+        let mut kv = MemKv::new();
+        let idx = test_hybrid();
+
+        idx.upsert(
+            &mut kv,
+            HybridDoc {
+                id: "d1".to_string(),
+                text: "first document".to_string(),
+                embedding: Some(vec![1.0, 0.0, 0.0]),
+                namespace: "ns".to_string(),
+                metadata: json!({}),
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let err = idx
+            .upsert(
+                &mut kv,
+                HybridDoc {
+                    id: "d2".to_string(),
+                    text: "second document".to_string(),
+                    embedding: Some(vec![1.0, 0.0]),
+                    namespace: "ns".to_string(),
+                    metadata: json!({}),
+                    created_at_ms: 2,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IndexError::DimensionMismatch {
+                expected: 3,
+                actual: 2
+            }
+        ));
+        assert_eq!(idx.bm25().corpus_stats(&kv).unwrap().doc_count, 1);
+        assert!(idx.bm25().get_document(&kv, "d2").unwrap().is_none());
+    }
+}

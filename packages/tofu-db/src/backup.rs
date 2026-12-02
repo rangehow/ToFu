@@ -1917,6 +1917,7 @@ fn validate_resume_layout(target_dir: &Path, vfs: &dyn Vfs) -> io::Result<()> {
                 RESTORE_MARKER
                     | "blocks"
                     | crate::block::OVERFLOW_DIRECTORY
+                    | crate::store_format::STORE_FORMAT_FILE
                     | "active.wal"
                     | "CONTROL"
                     | "LOCK"

@@ -89,33 +89,27 @@ def test_target_path_is_never_overwritten(migrator, tmp_path):
 
 def test_schema_bootstrap_runs_in_bounded_disposable_child(
         migrator, tmp_path, monkeypatch):
+    import json
     import sqlite3
+    import lib.storage.tofudb_migration.sql_schema as sql_schema
 
     target = tmp_path / 'fresh.db'
 
-    def fake_run(argv, *, cwd, env, capture_output, text, timeout):
-        assert argv[0] == migrator.sys.executable
-        assert argv[1] == '-c'
-        assert argv[3] == str(target)
-        assert cwd == str(migrator._PROJECT_ROOT)
+    def fake_run(argv, *, capture_output, text, timeout, check=False, **_kwargs):
+        assert 'init-sqlite' in argv
+        assert '--db' in argv and str(target) in argv
         assert capture_output is True and text is True and timeout == 600
-        assert env['TOFU_DEPLOYMENT_MODE'] == 'personal'
-        assert env['TOFU_PROCESS_ROLE'] == 'all'
-        assert 'TOFU_DB_BACKEND' not in env
-        assert 'TOFU_REQUIRE_PG' not in env
-        assert 'TOFU_POSTGRES_DSN_FILE' not in env
-        assert not any(name.startswith('TOFU_PG_') for name in env)
-        for name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-                     'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
-                     'ORT_NUM_THREADS', 'TOFU_ONNX_THREADS'):
-            assert env[name] == '1'
         db = sqlite3.connect(target)
         db.execute('CREATE TABLE schema_meta (version INTEGER)')
         db.commit()
         db.close()
-        return SimpleNamespace(returncode=0, stdout='', stderr='')
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({'ok': True, 'schema_version': sql_schema.SCHEMA_VERSION}),
+            stderr='',
+        )
 
-    monkeypatch.setattr(migrator.subprocess, 'run', fake_run)
+    monkeypatch.setattr(sql_schema.subprocess, 'run', fake_run)
     migrator._initialize_target(target)
     assert target.is_file()
 

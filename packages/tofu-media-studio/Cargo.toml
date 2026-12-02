@@ -1,0 +1,31 @@
+[package]
+name = "tofu-media-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust media studio engine for slides (PPTD/HTML/SVG/layout-QA/patching/authoring/coverage) and motion-video (SRT/storyboard/timeline/shot-recipes/gates/subtitles/audio-cues/FFmpeg-graphs) + JSONL CLI daemon"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_media_studio"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-media-studio-cli"
+path = "src/bin/tofu_media_studio_cli.rs"
+
+[dependencies]
+crc32fast = "1"
+flate2 = "1"
+hex = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

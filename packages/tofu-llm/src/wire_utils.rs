@@ -556,6 +556,7 @@ fn feature_protocol(feature: &str) -> Option<&'static str> {
         | "responses_compaction"
         | "responses_websocket"
         | "responses_custom_tool"
+        | "responses_allowed_tools"
         | "responses_prompt_cache"
         | "responses_cache_breakpoints"
         | "responses_safety_identifier"

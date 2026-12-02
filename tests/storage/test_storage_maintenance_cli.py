@@ -14,7 +14,7 @@ import time
 import pytest
 
 from lib.storage import StorageSupervisor
-from lib.storage_authority_sql.schema import SCHEMA_VERSION
+from tests.support.rust_sql_authority import SCHEMA_VERSION
 import scripts.storagectl as cli_module
 from scripts.storagectl import main
 

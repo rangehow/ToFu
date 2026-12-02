@@ -1,25 +1,13 @@
-"""Pinned browser-side runtime assets for motion compositions.
-
-HyperFrames renders a scene from its local directory.  Depending on a CDN at
-render time makes an otherwise deterministic composition hostage to the
-browser's proxy configuration (measured here as HTTP 407): the first frame
-still looks valid, but ``gsap`` is undefined and the whole timeline is static.
-
-GSAP is therefore a managed dependency, just like the renderer and scene
-fonts: the pinned bytes ship with the package, are verified before use, then
-copied into every scene, and authored HTML is rewritten to the scene-local
-path before any gate or render sees it. The motion cache and the CDN remain
-fallbacks for an older installed package without the vendored file.
-"""
+"""Pinned browser-side runtime assets for motion compositions (Rust-backed verification/rewrite)."""
 
 from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 
 from lib.log import get_logger
+from lib.slides._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
@@ -34,17 +22,11 @@ _MIN_GSAP_BYTES = 60_000
 
 
 def _valid(path: str) -> bool:
-    try:
-        if os.path.getsize(path) < _MIN_GSAP_BYTES:
-            return False
-        h = hashlib.sha256()
-        with open(path, 'rb') as f:
-            for chunk in iter(lambda: f.read(1 << 20), b''):
-                h.update(chunk)
-        return h.hexdigest() == GSAP_SHA256
-    except OSError as exc:
-        logger.debug('[MotionVideo] runtime asset validation failed: %s', exc)
-        return False
+    return bool(_rust_call('motion_runtime_assets_verify_gsap', {
+        'path': str(path or ''),
+        'expected_sha256': str(GSAP_SHA256),
+        'min_bytes': int(_MIN_GSAP_BYTES),
+    }))
 
 
 def _atomic_bytes(path: str, data: bytes) -> None:
@@ -54,12 +36,7 @@ def _atomic_bytes(path: str, data: bytes) -> None:
 
 def ensure_gsap(scene_dir: str, *, download: bool = True,
                 timeout: int = 30) -> str:
-    """Stage the verified GSAP runtime into ``scene_dir`` and return its path.
-
-    Returns an empty string on failure.  The engine treats that as a managed
-    dependency failure and keeps its historical HTML path available; callers
-    never receive unverified JavaScript.
-    """
+    """Stage the verified GSAP runtime into ``scene_dir`` and return its path."""
     target = os.path.join(scene_dir, *GSAP_REL_PATH.split('/'))
     if _valid(target):
         return GSAP_REL_PATH
@@ -104,27 +81,12 @@ def ensure_gsap(scene_dir: str, *, download: bool = True,
     return GSAP_REL_PATH if _valid(target) else ''
 
 
-_REMOTE_GSAP_URL = re.compile(
-    r'https?://[^"\'<>\s]*gsap[^"\'<>\s]*?\.js(?:\?[^"\'<>\s]*)?',
-    re.IGNORECASE)
-
-
 def localise_gsap_html(html: str, scene_dir: str) -> str:
-    """Make a composition independent of CDN/network access.
-
-    Existing authored documents may contain a second ``document.write`` CDN
-    fallback.  Replacing every remote GSAP URL (rather than only the first
-    script tag) closes that path too while preserving the author's markup.
-    """
+    """Make a composition independent of CDN/network access."""
     rel = ensure_gsap(scene_dir)
     if not rel:
         return html
-    out = _REMOTE_GSAP_URL.sub(rel, html or '')
-    if rel not in out:
-        tag = f'<script src="{rel}"></script>'
-        if re.search(r'</head\s*>', out, flags=re.IGNORECASE):
-            out = re.sub(r'</head\s*>', tag + '\n</head>', out, count=1,
-                         flags=re.IGNORECASE)
-        else:
-            out = tag + '\n' + out
-    return out
+    return str(_rust_call('motion_runtime_assets_localise_gsap_html', {
+        'html': html or '',
+        'rel': rel,
+    }))

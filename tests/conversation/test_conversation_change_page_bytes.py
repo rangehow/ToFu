@@ -14,16 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 
 import orjson
 import pytest
 
 from lib.conversation_sync.cursor import STREAM_START
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
-from lib.storage_authority_sql.operations_pkg._common import _dump
-from lib.storage_authority_sql.schema import initialize_schema
+from tests.support.rust_sql_authority import dump_json_doc as _dump
+from tests.conversation.test_conversation_change_storage import (
+    _RustSyncAuthority,
+    _append_conversation_change,
+    _capture_attempt_change,
+    _seed_attempt,
+    _seed_conversation,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -33,28 +37,15 @@ CONVERSATION = "conversation"
 
 @pytest.fixture()
 def session(tmp_path):
-    connection = sqlite3.connect(tmp_path / "change-pages.db")
-    connection.row_factory = sqlite3.Row
-    # A backend open's identity; sync reads report the lineage epoch it derives.
-    authority = SQLiteSession(connection, event_read_epoch="change-pages-open")
-    initialize_schema(authority)
-    authority.execute(
-        "INSERT INTO storage_conversations("
-        "id,user_id,title,messages_json,created_at_ms,updated_at_ms,"
-        "settings_json,msg_count,search_text,rev) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (CONVERSATION, 1, "pages", _dump([]), 1, 1, _dump({}), 0, "", 1),
-    )
+    authority = _RustSyncAuthority(tmp_path / "change-pages")
+    _seed_conversation(authority, CONVERSATION)
     try:
         yield authority
     finally:
-        connection.close()
+        authority.close()
 
 
-def _append(session, size: int, index: int) -> None:
-    from lib.storage_authority_sql.operations_pkg._turns_core import (
-        _append_conversation_change,
-    )
-
+def _append(session: _RustSyncAuthority, size: int, index: int) -> None:
     # Multi-byte text: the bound is UTF-8 bytes, not characters.
     _append_conversation_change(
         session, conversation_id=CONVERSATION, user_id=1,
@@ -63,7 +54,7 @@ def _append(session, size: int, index: int) -> None:
     )
 
 
-def _seed(session, sizes) -> None:
+def _seed(session: _RustSyncAuthority, sizes) -> None:
     for index, size in enumerate(sizes):
         _append(session, size, index)
 
@@ -72,11 +63,10 @@ def _encoded(event) -> int:
     return len(orjson.dumps(event))
 
 
-def _page(session, after: int, **options):
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_changes
-
-    return _turn_sync_changes(session, {
-        "conversation_id": CONVERSATION, "user_id": 1, "after": after, **options})
+def _page(session: _RustSyncAuthority, after: int, **options):
+    return session.client.query("turn.sync.changes", {
+        "conversation_id": CONVERSATION, "user_id": 1, "after": after, **options,
+    })
 
 
 def _sequences(page) -> list[int]:
@@ -95,7 +85,7 @@ def _expected_boundaries(events, max_bytes: int) -> list[int]:
     return boundaries + [last]
 
 
-def _catch_up(session, **options):
+def _catch_up(session: _RustSyncAuthority, **options):
     pages, after = [], 0
     while True:
         page = _page(session, after, **options)
@@ -137,8 +127,6 @@ def test_catch_up_across_bounded_pages_is_complete_and_ordered(session):
 
     assert events == unbounded
     assert [int(event["syncSeq"]) for event in events] == list(range(1, 9))
-    # Each page is the longest prefix that fits, so its boundaries follow
-    # from the encoded sizes alone and agree across authorities.
     boundaries = [_sequences(page)[-1] for page in pages]
     assert boundaries == _expected_boundaries(unbounded, 65_536)
     assert len(set(boundaries)) == len(boundaries) >= 5
@@ -147,12 +135,7 @@ def test_catch_up_across_bounded_pages_is_complete_and_ordered(session):
                 or sum(_encoded(event) for event in page["events"]) <= 65_536)
 
 
-def _attempt_change(session, size: int):
-    from tests.conversation.test_conversation_change_storage import (
-        _capture_attempt_change,
-        _seed_attempt,
-    )
-
+def _attempt_change(session: _RustSyncAuthority, size: int):
     attempt_event = _seed_attempt(session)
     attempt_event["payload"]["projectionPatch"]["operations"] = [
         {"op": "append", "path": ["toolRounds"], "value": {"text": "x" * size}}]
@@ -188,17 +171,13 @@ def test_mixed_references_and_inline_changes_resume_contiguously(session):
 def test_without_max_bytes_the_page_is_unchanged(session):
     _attempt_change(session, 70_000)
     _seed(session, [40_000] * 5)
-    from lib.storage_authority_sql.operations_pkg._turns_read import _turn_sync_changes
 
     page = _page(session, 0, limit=4)
 
     assert _sequences(page) == [1, 2, 3, 4]
     assert page["hasMore"] is True
     assert "maxBytesApplied" not in page
-    # A bound larger than the whole page selects the same changes.
-    bounded = _turn_sync_changes(session, {
-        "conversation_id": CONVERSATION, "user_id": 1, "after": 0, "limit": 4,
-        "max_bytes": 16_777_216})
+    bounded = _page(session, 0, limit=4, max_bytes=16_777_216)
     assert bounded["events"] == page["events"]
 
 
@@ -238,7 +217,6 @@ def test_the_repository_forwards_the_page_bound(caplog):
     with caplog.at_level(logging.WARNING, logger=repository_module.logger.name):
         repository.changes(CONVERSATION, 1, after_sequence=0, limit=500, max_bytes=262_144)
         repository.changes(CONVERSATION, 1, after_sequence=0, limit=500, max_bytes=262_144)
-    # An authority that predates the bound is tolerated and reported once.
     assert [record.message for record in caplog.records].count(
         next(record.message for record in caplog.records)) == 1
     assert "predates byte-bounded change pages" in caplog.records[0].message

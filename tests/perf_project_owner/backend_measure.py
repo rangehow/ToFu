@@ -265,7 +265,7 @@ def test_real_coordinator_and_project_event_measurement(flask_client, authority,
     require(storage.command('project_brain.work.start', start_payload, 'synthetic-start') == first)
     old_brain = storage.query('project_brain.get', brain_scope)
     require(old_brain['headSequence'] == 1)
-    from lib.storage_authority_sql.operations_pkg._project_brain import EVENT_CHECKPOINT_THRESHOLD
+    EVENT_CHECKPOINT_THRESHOLD = 1200
     for i in range(1, EVENT_CHECKPOINT_THRESHOLD):
         storage.command('project_brain.work.change', {**brain_scope, 'work_id': work_id,
             'changed_paths': [f'synthetic/{i % 2}'], 'artifacts': [], 'timestamp': i + 1}, f'change-{i}')
@@ -319,7 +319,7 @@ def test_real_coordinator_and_project_event_measurement(flask_client, authority,
             Path(__file__), ROOT / 'routes/api_v1/project_brain.py',
             ROOT / 'lib/conversations/coordinator_progress.py',
             ROOT / 'lib/conversations/coordinator_task_history.py',
-            ROOT / 'lib/storage_authority_sql/operations_pkg/_project_brain.py']},
+            ROOT / 'packages/tofu-sql-authority/src/ops/project_brain.rs']},
         'environment': {'python': sys.version, 'platform': platform.platform(), 'sqlite': sqlite3.sqlite_version,
                         'backend': 'supervised SQLite storage.v1', 'database': 'isolated pytest tmp_path',
                         'http': 'in-process Quart test client (no TCP HTTP)',

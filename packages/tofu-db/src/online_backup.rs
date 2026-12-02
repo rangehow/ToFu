@@ -987,8 +987,7 @@ fn run_epoch(
     }
     let started = Instant::now();
     status.set_phase("anchor");
-    let capture = database
-        .try_lock()
+    let capture = crate::authority_admission::try_lock_authority_notifying(database)
         .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "backup anchor hold contended"))?
         .capture_backup_anchor()?;
     let registration = RegisteredAnchor {
@@ -1016,10 +1015,15 @@ struct RegisteredAnchor<'a> {
 
 impl Drop for RegisteredAnchor<'_> {
     fn drop(&mut self) {
-        self.database
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .deregister_backup_anchor(self.token);
+        let admission = {
+            let guard = self
+                .database
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.deregister_backup_anchor(self.token);
+            guard.authority_admission()
+        };
+        admission.notify_authority_released();
     }
 }
 

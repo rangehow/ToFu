@@ -82,6 +82,11 @@ use crate::todo::{
     normalise_state, normalize_todos, render_todo_list, render_todo_snapshot, result_text,
     todo_list_command_name,
 };
+use crate::tool_lifecycle::{
+    build_tool_wire_baseline, compute_tool_catalog_delta, disabled_tool_search_availability,
+    is_tool_disabled, matching_disabled_rule, normalize_disabled_tools, reconcile_tool_lifecycle,
+    validate_tool_wire_baseline,
+};
 use crate::wire_schema::canonicalize_tool_definition;
 
 #[derive(Default)]
@@ -1216,6 +1221,74 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
                 Some(list) => Ok(json!(list)),
                 None => Ok(Value::Null),
             }
+        }
+
+        // ── tool_lifecycle (prefix-stable add/delete/baseline/delta) ─────
+        "normalize_disabled_tools" => Ok(json!(normalize_disabled_tools(
+            payload.get("disabled_tools").unwrap_or(&Value::Null)
+        ))),
+        "matching_disabled_rule" => {
+            let rules = normalize_disabled_tools(
+                payload.get("disabled_tools").unwrap_or(&Value::Null),
+            );
+            Ok(match matching_disabled_rule(
+                str_arg(payload, "name"),
+                str_arg(payload, "namespace"),
+                &rules,
+            ) {
+                Some(rule) => Value::String(rule),
+                None => Value::Null,
+            })
+        }
+        "is_tool_disabled" => {
+            let rules = normalize_disabled_tools(
+                payload.get("disabled_tools").unwrap_or(&Value::Null),
+            );
+            Ok(Value::Bool(is_tool_disabled(
+                str_arg(payload, "name"),
+                str_arg(payload, "namespace"),
+                &rules,
+            )))
+        }
+        "validate_tool_wire_baseline" => Ok(validate_tool_wire_baseline(
+            payload.get("slot").unwrap_or(&Value::Null),
+            i64_arg(payload, "owner_user_id", 0),
+            str_arg(payload, "conversation_id"),
+            str_arg(payload, "compaction_boundary"),
+        )
+        .unwrap_or(Value::Null)),
+        "build_tool_wire_baseline" => Ok(build_tool_wire_baseline(
+            i64_arg(payload, "owner_user_id", 0),
+            str_arg(payload, "conversation_id"),
+            str_arg(payload, "compaction_boundary"),
+            &string_vec_arg(payload, "wire_names"),
+            &string_vec_arg(payload, "executable_names"),
+            &string_vec_arg(payload, "disabled_tools"),
+            bool_arg(payload, "plan_mode", false),
+        )),
+        "reconcile_tool_lifecycle" => Ok(reconcile_tool_lifecycle(payload)),
+        "compute_tool_catalog_delta" => Ok(compute_tool_catalog_delta(payload)),
+        "disabled_tool_search_availability" => {
+            let rules = normalize_disabled_tools(
+                payload.get("disabled_tools").unwrap_or(&Value::Null),
+            );
+            let disabled_catalog = string_vec_arg(payload, "disabled_catalog_names");
+            let ns_map = payload
+                .get("namespace_by_name")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!(disabled_tool_search_availability(
+                str_arg(payload, "query"),
+                str_arg(payload, "namespace"),
+                &rules,
+                &disabled_catalog,
+                &ns_map,
+            )))
         }
 
         _ => Err(ToolsError::value_error(format!(

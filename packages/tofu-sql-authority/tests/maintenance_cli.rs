@@ -735,3 +735,70 @@ fn deep_clean_analyze_offline_low_space_no_vacuum_and_retire_rollback() {
     assert_eq!(retired["retired"], rollback_name);
     assert!(!retained_path.exists());
 }
+
+#[test]
+fn init_sqlite_and_settle_source_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data").join("tofu.db");
+    let db_str = db.to_str().unwrap();
+
+    // 1. init-sqlite initializes canonical schema and reports schema_version.
+    let init = parse_stdout(&run(&["init-sqlite", "--db", db_str, "--json"], &[]));
+    assert_eq!(init["ok"], true);
+    assert!(init["schema_version"].as_i64().unwrap() >= 1);
+    assert!(db.is_file());
+
+    // Seed one running conversation attempt + checkpoint.
+    {
+        let conn = Connection::open(&db).unwrap();
+        let projection = r#"{"content":"partial"}"#;
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO storage_conversations(id,user_id,created_at_ms,updated_at_ms) VALUES ('c1',1,1,1);
+             INSERT INTO storage_conversation_turns(
+                 turn_id,conversation_id,user_id,ordinal,actor,status,current_attempt_id,
+                 projection_json,projection_revision,projection_checkpoint_revision,created_at,updated_at
+             ) VALUES ('t1','c1',1,1,'assistant','running','a1','{}',1,1,1,1);
+             INSERT INTO storage_generation_attempts(
+                 attempt_id,conversation_id,turn_id,command_id,task_id,operation,status,
+                 base_projection_revision,created_at
+             ) VALUES ('a1','c1','t1','cmd1','conversation-attempt:a1','generate','running',0,1);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_turn_projection_checkpoints(
+                 turn_id,conversation_id,user_id,attempt_id,projection_revision,
+                 projection_json,projection_bytes,updated_at
+             ) VALUES ('t1','c1',1,'a1',1,?,?,1)",
+            rusqlite::params![projection, projection.len() as i64],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    // 2. settle-source dry-run reports counts and writes nothing.
+    let dry = parse_stdout(&run(&["settle-source", "--db", db_str, "--json"], &[]));
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["executed"], false);
+    assert_eq!(dry["settled"], 0);
+    assert_eq!(dry["before"]["runningAttempts"], 1);
+    assert_eq!(dry["after"]["runningAttempts"], 1);
+
+    // 3. settle-source --execute settles the turn and clears checkpoints.
+    let settled = parse_stdout(&run(&["settle-source", "--db", db_str, "--execute", "--json"], &[]));
+    assert_eq!(settled["ok"], true);
+    assert_eq!(settled["executed"], true);
+    assert_eq!(settled["settled"], 1);
+    assert_eq!(settled["after"]["runningAttempts"], 0);
+    assert_eq!(settled["after"]["projectionCheckpoints"], 0);
+
+    // 4. Relative path and .server.lock refuse cleanly.
+    let rel_err = parse_stderr_error(&run(&["settle-source", "--db", "relative/tofu.db", "--json"], &[]));
+    assert_eq!(rel_err["ok"], false);
+    assert!(rel_err["message"].as_str().unwrap().contains("absolute"));
+
+    fs::write(db.parent().unwrap().join(".server.lock"), "1@host\n").unwrap();
+    let lock_err = parse_stderr_error(&run(&["settle-source", "--db", db_str, "--json"], &[]));
+    assert_eq!(lock_err["ok"], false);
+    assert!(lock_err["message"].as_str().unwrap().contains("stop the server"));
+}

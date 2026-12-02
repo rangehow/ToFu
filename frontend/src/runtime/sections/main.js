@@ -613,6 +613,97 @@ function toggleImageGenTool() {
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
+const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+function _normalizeDisabledToolRules(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const rule = item.trim();
+    if (!rule || rule.length > 160 || _GATEWAY_TOOLS.has(rule)) continue;
+    seen.add(rule);
+  }
+  return Array.from(seen).sort();
+}
+function _applyDisabledToolsUI(list) {
+  disabledTools = _normalizeDisabledToolRules(list);
+  const count = disabledTools.length;
+  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  const badge = document.getElementById('convToolsDisabledBadge');
+  if (badge) {
+    badge.textContent = count > 0 ? `-${count}` : '';
+    badge.classList.toggle('visible', count > 0);
+    badge.hidden = count === 0;
+  }
+  document.querySelectorAll('.ptool-tool-search-disable-btn[data-tool-name]').forEach((el) => {
+    const off = _isConversationToolDisabled(el.dataset.toolName || '');
+    el.classList.toggle('is-disabled', off);
+    el.setAttribute('aria-pressed', off ? 'true' : 'false');
+    el.textContent = typeof t === 'function'
+      ? t(off ? 'toolSearch.enableInConv' : 'toolSearch.disableInConv')
+      : (off ? 'Disabled' : 'Disable');
+  });
+  runtimeScope._onConversationDisabledToolsChanged?.(disabledTools.slice());
+}
+function _isConversationToolDisabled(name, ns = '') {
+  const clean = String(name || '').trim();
+  if (!clean) return false;
+  if (disabledTools.includes(clean)) return true;
+  if (clean.startsWith('mcp__')) {
+    const srv = clean.split('__')[1];
+    if (srv && (disabledTools.includes(`mcp__${srv}__*`) || disabledTools.includes(`namespace:${srv.toLowerCase()}`))) return true;
+    if (disabledTools.includes('namespace:mcp')) return true;
+  }
+  return Boolean(ns && disabledTools.includes(`namespace:${String(ns).trim().toLowerCase()}`));
+}
+function _persistDisabledTools(nextList) {
+  _applyDisabledToolsUI(nextList);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.disabledTools = disabledTools.slice();
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+}
+function getConversationDisabledTools() { return disabledTools.slice(); }
+function setConversationToolDisabled(rule, disable) {
+  const clean = String(rule || '').trim();
+  if (!clean || _GATEWAY_TOOLS.has(clean)) return false;
+  const next = new Set(disabledTools);
+  if (disable ? next.has(clean) : !next.has(clean)) return false;
+  if (disable) next.add(clean); else next.delete(clean);
+  _persistDisabledTools(Array.from(next));
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t(disable ? 'convTools.toastDisabled' : 'convTools.toastEnabled', { name: clean }), disable ? 'info' : 'success');
+  }
+  return true;
+}
+function toggleConversationToolDisabled(rule, buttonEl) {
+  const clean = String(rule || '').trim();
+  if (!clean) return false;
+  const off = disabledTools.includes(clean);
+  const ok = setConversationToolDisabled(clean, !off);
+  buttonEl?.classList?.toggle('is-disabled', !off);
+  return ok;
+}
+function restoreAllConversationTools() {
+  if (!disabledTools.length) return false;
+  _persistDisabledTools([]);
+  if (typeof showToast === 'function' && typeof t === 'function') {
+    showToast(t('convTools.toastRestoredAll'), 'success');
+  }
+  return true;
+}
+if (typeof window !== 'undefined') {
+  Object.assign(runtimeScope, {
+    _applyDisabledToolsUI,
+    _getActiveConvId: () => getActiveConv()?.id || '',
+    getConversationDisabledTools,
+    setConversationToolDisabled,
+    toggleConversationToolDisabled,
+    restoreAllConversationTools,
+  });
+}
 function _applyHumanGuidanceUI(enabled) {
   humanGuidanceEnabled = !!enabled;
   const row = document.getElementById("humanGuidanceToggle");
@@ -695,6 +786,7 @@ function captureActiveConversationSettings() {
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
+  conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -775,6 +867,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -849,6 +942,7 @@ function _resetToolsToDefaults() {
    * any single Plan use left it ON for every subsequent new chat. Same
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
+  if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
@@ -1000,9 +1094,10 @@ function _startBuildWatch() {
     },
     composer: {
       contextIdentity: () => activeConvId,
-      pendingCleanOriginalText: () => _pendingLogClean?.originalText || null,
+      pendingCleanOriginalText: () => runtimeScope._pendingLogClean?.originalText || null,
       handleImage: _handleImageDrop, detectLogNoise: text => runtimeScope.detectLogNoise(text),
-      showLogClean: showLogCleanBanner, hideLogClean: hideLogCleanBanner,
+      showLogClean: result => runtimeScope.showLogCleanBanner?.(result),
+      hideLogClean: () => runtimeScope.hideLogCleanBanner?.(),
       reportFailure: reportInteractionFailure,
     },
     files: {

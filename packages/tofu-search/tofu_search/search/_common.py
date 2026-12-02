@@ -13,18 +13,16 @@ only own their parser and URL quirks — the HTTP envelope is DRY.
 """
 
 import random
-import re
 import threading
 import time
-import unicodedata
 from collections.abc import Callable
 from concurrent.futures import as_completed
-from html import unescape
 
 import requests
 from bs4 import BeautifulSoup
 from urllib3.util.retry import Retry
 
+from tofu_search._rust_bridge import bridge as _rb
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import get_config
 from tofu_search.log import get_logger
@@ -286,26 +284,26 @@ def soup_of(html: str) -> BeautifulSoup:
 
 def make_result(title: str, snippet: str, url: str, source: str,
                 *, title_max: int = 200, snippet_max: int = 500) -> dict:
-    """Build a cleaned, length-capped search-result dict."""
-    return {
-        'title': clean_text(title)[:title_max],
-        'snippet': clean_text(snippet)[:snippet_max],
-        'url': url,
-        'source': source,
-    }
+    """Build a cleaned, length-capped search-result dict via Rust."""
+    return _rb.call('engine_ops', {
+        'action': 'make_result',
+        'title': title or '',
+        'snippet': snippet or '',
+        'url': url or '',
+        'source': source or '',
+        'title_max': int(title_max),
+        'snippet_max': int(snippet_max),
+    })
 
 
 def clean_text(s):
-    """Clean a search result string: strip HTML, decode entities, remove junk chars."""
+    """Clean a search result string via Rust: strip HTML, decode entities, normalize."""
     if not s:
         return ''
-    s = re.sub(r'<[^>]+>', ' ', s)
-    s = unescape(s)
-    s = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', s)
-    s = re.sub(r'[\u200b\u200c\u200d\u200e\u200f\ufeff\u00ad]', '', s)
-    s = unicodedata.normalize('NFC', s)
-    s = re.sub(r'\s+', ' ', s).strip()
-    return s
+    return _rb.call('engine_ops', {
+        'action': 'clean_text',
+        'text': str(s),
+    })
 
 
 class EngineUnavailable(list):

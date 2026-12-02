@@ -373,7 +373,7 @@ def test_queued_pair_with_inline_image_activates_and_cancels(chat_sidecar):
     import os
 
     from lib.message_queue import get_queue
-    from lib.storage_authority_sql.receipt_codec import encode_receipt_response, decode_receipt_response
+    from lib.storage.tofudb_migration.codecs import encode_receipt_response, decode_receipt_response
     from lib.turn_lifecycle import (
         activate_queued_turn_pair,
         bind_task,
@@ -1978,9 +1978,7 @@ def test_checkpoint_resume_bootstrap_event_is_exempt_from_streaming_cap(chat_sid
     """
     import json
 
-    from lib.storage_authority_sql.operations_pkg._turns import (
-        _ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES,
-    )
+    _ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES = 4 * 1024 * 1024
     from lib.turn_lifecycle import (
         abort_attempt,
         bind_task,

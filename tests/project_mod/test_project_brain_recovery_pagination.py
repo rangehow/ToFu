@@ -2,35 +2,27 @@
 
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
-from lib.storage_authority_sql.operations_pkg._project_brain import (
-    _project_brain_recovery_snapshot,
-)
 from lib.storage.protocol import StorageError
+from tests.support.rust_sql_authority import rust_sql_authority
 
 
 pytestmark = pytest.mark.unit
 
 
-class Session:
-    def __init__(self, connection):
-        self.connection = connection
-
-    def fetch_all(self, sql, params=()):
-        return self.connection.execute(sql, params).fetchall()
-
-
 @pytest.fixture
-def recovery_database():
-    with sqlite3.connect(':memory:') as connection:
+def recovery_database(tmp_path):
+    root = tmp_path / 'recovery-authority'
+    with rust_sql_authority(root) as supervisor:
+        connection = sqlite3.connect(root / 'data' / 'tofu.db', isolation_level=None)
         connection.row_factory = sqlite3.Row
-        connection.execute(
-            'CREATE TABLE storage_project_brain_projects ('
-            'owner_user_id INTEGER, project_key TEXT, projection_json TEXT, '
-            'updated_at_ms INTEGER, PRIMARY KEY(owner_user_id, project_key))')
-        yield connection
+        try:
+            yield SimpleNamespace(db=connection, client=supervisor.client)
+        finally:
+            connection.close()
 
 
 @pytest.fixture(autouse=True)
@@ -43,39 +35,46 @@ def _no_history_repair(monkeypatch):
 
 
 def test_repair_walk_lists_cancelled_work_only_on_request(recovery_database):
-    db = recovery_database
+    db, client = recovery_database.db, recovery_database.client
     db.execute(
-        'INSERT INTO storage_project_brain_projects VALUES (?, ?, ?, ?)',
+        'INSERT INTO storage_project_brain_projects'
+        '(owner_user_id, project_key, head_sequence, checkpoint_sequence, projection_json, updated_at_ms) '
+        'VALUES (?, ?, 1, 0, ?, ?)',
         (1, '/history', json.dumps({'workItems': [
             {'id': 'c', 'taskId': 'c', 'status': 'cancelled'},
             {'id': 'i', 'taskId': 'i', 'status': 'interrupted'},
             {'id': 'd', 'taskId': 'd', 'status': 'completed'}]}), 50))
-    assert _project_brain_recovery_snapshot(Session(db), {}) == {
+    assert client.maintenance('project_brain.recovery.snapshot', {}) == {
         'projects': [], 'capped': False}
-    page = _project_brain_recovery_snapshot(Session(db), {'include_cancelled': True})
+    page = client.maintenance('project_brain.recovery.snapshot', {'include_cancelled': True})
     assert page['includesCancelled'] is True
     assert [item['taskId'] for item in page['projects'][0]['cancelledWorkItems']] == ['c']
     assert page['projects'][0]['workItems'] == []
     with pytest.raises(StorageError):
-        _project_brain_recovery_snapshot(Session(db), {'include_cancelled': 'yes'})
+        client.maintenance('project_brain.recovery.snapshot', {'include_cancelled': 'yes'})
 
 
 @pytest.mark.parametrize('count', [1000, 1001, 2001])
 def test_pages_include_inactive_projects_and_continue_after_settlement(
         recovery_database, count):
-    db = recovery_database
+    db, client = recovery_database.db, recovery_database.client
+    db.execute('BEGIN')
     db.executemany(
-        'INSERT INTO storage_project_brain_projects VALUES (?, ?, ?, ?)',
+        'INSERT INTO storage_project_brain_projects'
+        '(owner_user_id, project_key, head_sequence, checkpoint_sequence, projection_json, updated_at_ms) '
+        'VALUES (?, ?, 1, 0, ?, ?)',
         [(1 + i // 1000, f'/project-{i:04}', json.dumps({'workItems': [
             {'id': str(i), 'taskId': str(i), 'status': 'active'}]}), 50)
          for i in range(count)])
+    db.execute('COMMIT')
     seen = []
     payload = {}
     while True:
-        page = _project_brain_recovery_snapshot(Session(db), payload)
+        page = client.maintenance('project_brain.recovery.snapshot', payload)
         assert len(page['projects']) <= 1000
         if not seen:
             assert page['capped'] is (count > 1000)
+        db.execute('BEGIN')
         for project in page['projects']:
             identity = (project['ownerUserId'], project['projectKey'])
             seen.append(identity)
@@ -84,6 +83,7 @@ def test_pages_include_inactive_projects_and_continue_after_settlement(
                 'UPDATE storage_project_brain_projects SET updated_at_ms=100, '
                 'projection_json=? WHERE owner_user_id=? AND project_key=?',
                 (json.dumps({'workItems': []}), *identity))
+        db.execute('COMMIT')
         if not page['capped']:
             break
         payload = {'cursor': page['nextCursor']}
@@ -168,14 +168,18 @@ def test_a_recovery_page_reads_its_tasks_in_one_exchange_and_each_checkout_once(
 
 
 def test_empty_active_page_still_has_continuation(recovery_database):
-    db = recovery_database
+    db, client = recovery_database.db, recovery_database.client
+    db.execute('BEGIN')
     db.executemany(
-        'INSERT INTO storage_project_brain_projects VALUES (1, ?, ?, 50)',
+        'INSERT INTO storage_project_brain_projects'
+        '(owner_user_id, project_key, head_sequence, checkpoint_sequence, projection_json, updated_at_ms) '
+        'VALUES (1, ?, 1, 0, ?, 50)',
         [(f'/project-{i:04}', json.dumps({'workItems': []})) for i in range(1001)])
-    first = _project_brain_recovery_snapshot(Session(db), {})
+    db.execute('COMMIT')
+    first = client.maintenance('project_brain.recovery.snapshot', {})
     assert first['projects'] == []
     assert first['capped'] is True
-    last = _project_brain_recovery_snapshot(Session(db), {'cursor': first['nextCursor']})
+    last = client.maintenance('project_brain.recovery.snapshot', {'cursor': first['nextCursor']})
     assert last == {'projects': [], 'capped': False}
 
 
@@ -187,7 +191,7 @@ def test_empty_active_page_still_has_continuation(recovery_database):
     {'updatedAt': 50, 'ownerUserId': 1, 'projectKey': '/project'}])
 def test_invalid_cursor_fails_closed(recovery_database, cursor):
     with pytest.raises(StorageError):
-        _project_brain_recovery_snapshot(Session(recovery_database), {'cursor': cursor})
+        recovery_database.client.maintenance('project_brain.recovery.snapshot', {'cursor': cursor})
 
 
 def test_startup_continues_empty_pages_and_preserves_task_owner(monkeypatch):
@@ -373,10 +377,17 @@ def test_startup_does_not_synthesize_publication_authority(monkeypatch, stored, 
 
 
 def test_active_project_list_preserves_all_projects_beyond_the_old_limit(recovery_database):
-    from lib.storage_authority_sql.operations_pkg._project_brain import _project_brain_list_active
-    rows = [(1,f'/demand-{n:04}',json.dumps({'projectKey':f'/demand-{n:04}','workItems':[{'id':'work','taskId':'task','status':'active'}]}),n) for n in range(1001)]
-    recovery_database.executemany('INSERT INTO storage_project_brain_projects VALUES (?,?,?,?)',rows)
-    result = _project_brain_list_active(Session(recovery_database),{'owner_user_id':1})
+    db, client = recovery_database.db, recovery_database.client
+    rows = [(1, f'/demand-{n:04}', 1, 0, json.dumps({'projectKey': f'/demand-{n:04}', 'workItems': [{'id': 'work', 'taskId': 'task', 'status': 'active'}]}), n) for n in range(1001)]
+    db.execute('BEGIN')
+    db.executemany(
+        'INSERT INTO storage_project_brain_projects'
+        '(owner_user_id, project_key, head_sequence, checkpoint_sequence, projection_json, updated_at_ms) '
+        'VALUES (?,?,?,?,?,?)',
+        rows,
+    )
+    db.execute('COMMIT')
+    result = client.query('project_brain.active.list', {'owner_user_id': 1})
     assert len(result['projects']) == 1001
     assert result['projects'][-1]['projectKey'] == '/demand-0000'
-    assert _project_brain_list_active(Session(recovery_database),{'owner_user_id':2}) == {'projects':[]}
+    assert client.query('project_brain.active.list', {'owner_user_id': 2}) == {'projects': []}

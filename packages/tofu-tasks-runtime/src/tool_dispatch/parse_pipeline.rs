@@ -157,6 +157,44 @@ pub fn format_parse_rejection(payload: &Value) -> Value {
                 }
             })
         }
+        "disabled_by_user" => {
+            let fn_name = payload.get("fn_name").and_then(Value::as_str).unwrap_or("");
+            let rule = payload.get("rule").and_then(Value::as_str).unwrap_or(fn_name);
+            let msg = format!(
+                "Error: `{fn_name}` is disabled in this conversation by the user (matched rule: `{rule}`) and was NOT executed. Its schema may remain declared earlier for prompt-cache stability, but execution authority is revoked. Do not retry calling it or search for workarounds unless the user re-enables it."
+            );
+            json!({
+                "message": msg,
+                "meta": {
+                    "kind": "tool_unavailable",
+                    "attempted": fn_name,
+                    "suggestions": [],
+                    "reason": "disabled_by_user",
+                    "rule": rule,
+                    "declared": true,
+                    "executable": false,
+                    "retryable": false,
+                }
+            })
+        }
+        "plan_mode_soft_revoked" => {
+            let fn_name = payload.get("fn_name").and_then(Value::as_str).unwrap_or("");
+            let msg = format!(
+                "Error: `{fn_name}` is blocked in Plan Mode (read-only) and was NOT executed. Its schema remains frozen on the wire for prompt-cache stability, but mutations are disallowed until Plan Mode exits. Continue read-only exploration and present your <proposed_plan>."
+            );
+            json!({
+                "message": msg,
+                "meta": {
+                    "kind": "plan_mode_blocked",
+                    "attempted": fn_name,
+                    "suggestions": [],
+                    "reason": "plan_mode_read_only",
+                    "declared": true,
+                    "executable": false,
+                    "retryable": false,
+                }
+            })
+        }
         "dropped_artifact" => {
             let fn_name = payload.get("fn_name").and_then(Value::as_str).unwrap_or("");
             let fn_name_repr = payload

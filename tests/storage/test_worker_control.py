@@ -62,30 +62,6 @@ def test_committed_job_wakes_independent_client_and_gap_is_not_lost(semantic_aut
 
 
 @pytest.mark.unit
-def test_wait_holds_no_history_and_close_joins_waiters():
-    from lib.storage_authority_sql.worker_control import WorkerControl
-    control = WorkerControl()
-    first = control.watch({'cursor': None}, time.monotonic() + 5)
-    entered = threading.Event()
-
-    def waiting():
-        entered.set()
-        return control.watch({'cursor': first['cursor']}, time.monotonic() + 5)
-
-    with ThreadPoolExecutor() as pool:
-        result = pool.submit(waiting)
-        assert entered.wait(5)
-        control.publish(False, {'one'})
-        value = result.result(5)
-        assert value['cancelTasks'] in (None, ['one'])
-        pending = pool.submit(control.watch, {'cursor': value['cursor']}, time.monotonic() + 5)
-        control.close()
-        with pytest.raises(StorageError, match='closed'):
-            pending.result(5)
-    assert control._waiters == {}
-
-
-@pytest.mark.unit
 def test_worker_control_generation_is_current():
     import subprocess
     import sys

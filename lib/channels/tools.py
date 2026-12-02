@@ -1,30 +1,12 @@
-"""Model-facing channel tools and their single authority boundary (C3, C5, C7).
-
-Responsibility: decide which channel tools a conversation sees and may call,
-then execute them through ``lib.channels.service`` / ``outbox``. Default deny:
-every tool requires the owner's Global Router conversation, except
-``channel_read`` which a subscriber of the requested thread may also use, and
-``channel_send`` to the owner's own command chat, which a Project Router may
-also use (docs/ROUTER.md R9, "Leads reach the owner directly"; each such call,
-refusals included, is a ``lead_channel_send`` audit record).
-The owner's decisions (``channel_outbox_approve``, ``channel_configure_thread``,
-``channel_subscribe``, ``channel_unsubscribe``) additionally require that the
-current Turn's input, and every input steered into it, is genuine human input
-(``require_human_turn``), and a chat approval names the draft's code in the
-owner's own words; channel events, reports and peer messages never authorize
-them. A Turn reviewing other people's messages is confined to the threads under
-review (C11, ``lib.channels.assistant``).
-
-Entry points: ``visible_tools(owner, conversation_id)`` (catalog builder),
-``execute(name, args, task)`` (handler). Schemas: ``contracts/channels_v1``.
-"""
+"""Model-facing channel tools and their single authority boundary (C3, C5, C7, single-path Rust cutover)."""
 from __future__ import annotations
 
 import json
 from typing import Any
 
 from lib.channels import outbox, service
-from lib.channels.model import CHANNELS, TOOL_NAMES, TOOLS, ChannelError, ThreadKey, parse_event_id
+from lib.channels._rust_bridge import call as _rust
+from lib.channels.model import CHANNELS, TOOL_NAMES, TOOLS, ChannelError, ThreadKey
 from lib.channels.store import ChannelStore
 from lib.log import get_logger
 
@@ -33,8 +15,6 @@ logger = get_logger(__name__)
 CHANNEL_TOOLS = list(TOOLS)
 CHANNEL_TOOL_NAMES = TOOL_NAMES
 SUBSCRIBER_TOOLS = frozenset({'channel_read'})
-# Owner decisions: who receives a thread's messages and what Tofu may send are
-# the owner's to change, never a channel message's (C7, C11).
 HUMAN_TURN_TOOLS = frozenset({'channel_outbox_approve', 'channel_configure_thread', 'channel_subscribe',
                               'channel_unsubscribe'})
 WRITE_TOOLS = frozenset({'channel_send', 'channel_configure_thread', 'channel_subscribe',
@@ -42,7 +22,6 @@ WRITE_TOOLS = frozenset({'channel_send', 'channel_configure_thread', 'channel_su
 
 
 def _is_project_router(owner: int, conversation_id: str, project_path: str) -> bool:
-    """Whether ``conversation_id`` is the bound Project Router of ``project_path`` (never the Watchdog)."""
     if not project_path:
         return False
     from lib.conversations.project_coordination import ProjectCoordinationRepository
@@ -56,7 +35,6 @@ def _is_project_router(owner: int, conversation_id: str, project_path: str) -> b
 
 
 def visible_tools(owner: int, conversation_id: str, project_path: str = '') -> list[dict[str, Any]]:
-    """Catalog projection of the execution boundary below (fail closed)."""
     if not owner or not conversation_id:
         return []
     try:
@@ -86,16 +64,6 @@ def _identity(task: dict[str, Any]) -> tuple[int, str]:
 
 
 def _require_human_turn(task: dict[str, Any], owner: int, conversation_id: str) -> None:
-    """The current Turn answers genuine human input, and so does every steer merged into it.
-
-    Mirrors the project-dispatch source fence: user principal, the task's own
-    assistant Turn, a human parent passing ``require_human_turn``. A steered
-    input (persisted on the Turn or already consumed by the task) has no Turn
-    of its own; unless it missed this Turn and was queued as the next request,
-    its committed author must pass ``require_human_turn`` as well
-    (``steered_input_turn``). Channel events, Router reports and peer messages
-    record no author, and neither do legacy records, so all of them revoke it.
-    """
     from lib.channels.assistant import steered_records
     from lib.identity import PrincipalContext
     from lib.turn_initiation import require_human_turn, steered_input_turn
@@ -111,8 +79,7 @@ def _require_human_turn(task: dict[str, Any], owner: int, conversation_id: str) 
     if (not isinstance(output, dict) or output.get('conversationId') != conversation_id
             or output.get('turnId') != turn_id or output.get('actor') != 'assistant'):
         raise ChannelError('human_turn_required', 'The current Turn could not be verified')
-    human = get_turn(conversation_id, output.get('parentTurnId'), user_id=owner) \
-        if output.get('parentTurnId') else None
+    human = get_turn(conversation_id, output.get('parentTurnId'), user_id=owner) if output.get('parentTurnId') else None
     try:
         require_human_turn(human)
     except ValueError as error:
@@ -121,10 +88,9 @@ def _require_human_turn(task: dict[str, Any], owner: int, conversation_id: str) 
         raise refused
     for record in steered_records(task, output):
         if record.get('deliveryState') == 'queued':
-            continue  # the next request's own input, never merged into this Turn
+            continue
         try:
-            require_human_turn(steered_input_turn(output, str(record.get('commandId') or '')),
-                               user_id=owner)
+            require_human_turn(steered_input_turn(output, str(record.get('commandId') or '')), user_id=owner)
         except ValueError as error:
             raise ChannelError('human_turn_required',
                                'Input without a recorded human author (a channel event, report or '
@@ -132,46 +98,21 @@ def _require_human_turn(task: dict[str, Any], owner: int, conversation_id: str) 
                                'the decision in a new message') from error
 
 
-def _outside_review(what: str) -> ChannelError:
-    return ChannelError('outside_review', f'While reviewing other people\'s messages you may {what}; '
-                                          'anything else needs the owner (ask in the command chat)')
-
-
-def _requested_thread(args: dict[str, Any]) -> str | None:
-    thread, _ = _read_target(args)
-    return str(thread) if thread is not None else None
-
-
 def _confine_review(name: str, args: dict[str, Any], authority, owner: int) -> None:
-    """A review Turn reads and writes only the threads under review, plus the owner's command chats."""
-    from lib.channels.assistant import REVIEW_TOOLS, command_chats
-    if name not in REVIEW_TOOLS:
-        raise _outside_review('read and draft for the threads under review and tell the owner')
-    if name == 'channel_read':
-        if _requested_thread(args) not in authority.threads:
-            raise _outside_review('read only the threads under review')
-        return
-    allowed = authority.threads | set(command_chats(ChannelStore(owner)).values())
-    if name == 'channel_outbox':
-        thread = _requested_thread(args)
-        if args.get('item_id'):
-            item, _ = ChannelStore(owner).outbox_item(str(args['item_id']))
-            thread = item.thread if item is not None else thread
-        if thread is not None and thread not in allowed:
-            raise _outside_review('read the outbox of the threads under review and the command chat')
-        return
-    if name == 'channel_send':
-        if args.get('attachments') is not None:
-            raise ChannelError('attachments_not_allowed',
-                               'A reply drafted while reviewing other people\'s messages carries no files; '
-                               'the owner attaches files in their own request')
-        if _requested_thread(args) not in allowed:
-            raise _outside_review('write only to the threads under review and the command chat')
+    from lib.channels.assistant import command_chats
+    outbox_thread = None
+    if name == 'channel_outbox' and args.get('item_id'):
+        item, _ = ChannelStore(owner).outbox_item(str(args['item_id']))
+        outbox_thread = item.thread if item is not None else None
+    _rust('channels.tools.confine_review', {
+        'name': name, 'args': args,
+        'authority_threads': sorted(authority.threads),
+        'command_chat_threads': list(command_chats(ChannelStore(owner)).values()),
+        'outbox_item_thread': outbox_thread,
+    })
 
 
 def _require_owner_chat(task: dict[str, Any], owner: int, conversation_id: str, args: dict[str, Any]) -> None:
-    """A Project Router's ``channel_send`` reaches only the owner's own command chat (R9, "Leads reach
-    the owner directly"); every other conversation, and every other thread, is refused."""
     from lib.channels.assistant import command_chats
     from lib.conversations.lead_attachments import lead_scope
     scope = lead_scope(task)
@@ -195,7 +136,6 @@ def _audit_lead_send(owner: int, conversation_id: str, args: dict[str, Any], out
 
 
 def _authorize(name: str, args: dict[str, Any], task: dict[str, Any]):
-    """Return ``(owner, conversation_id, router, authority)``; authority is None for subscribers."""
     if name not in CHANNEL_TOOL_NAMES:
         raise ChannelError('unknown_tool', name)
     owner, conversation_id = _identity(task)
@@ -209,47 +149,28 @@ def _authorize(name: str, args: dict[str, Any], task: dict[str, Any]):
         if name not in SUBSCRIBER_TOOLS:
             raise ChannelError('forbidden', 'Channel tools are available only in the Global Router')
         thread, _ = _read_target(args)
-        if thread is None or conversation_id not in (
-                (ChannelStore(owner).thread(thread) or {}).get('subscribers') or []):
+        if thread is None or conversation_id not in ((ChannelStore(owner).thread(thread) or {}).get('subscribers') or []):
             raise ChannelError('forbidden', 'Subscribers may read only the threads they subscribe to')
         return owner, conversation_id, router, None
-    from lib.channels.assistant import turn_authority
+    from lib.channels.assistant import require_owner_named, turn_authority
     authority = turn_authority(task, owner, conversation_id)
     if name in HUMAN_TURN_TOOLS:
         _require_human_turn(task, owner, conversation_id)
     if authority.reviewing:
         _confine_review(name, args, authority, owner)
     if name == 'channel_outbox_approve':
-        from lib.channels.assistant import require_owner_named
         require_owner_named(authority, str(args.get('item_id') or ''))
     return owner, conversation_id, router, authority
 
 
 def _event_view(record: dict[str, Any]) -> dict[str, Any]:
-    keys = ('eventId', 'thread', 'senderId', 'senderName', 'text', 'sentAtMs', 'messageType',
-            'disposition', 'replyToExternalId', 'mentionsAll', 'mentionedIds', 'url')
-    # Media records hold the outcome and attachment ref, never the provider URL (C9).
-    view = {key: record.get(key) for key in keys} | {'senderKind': record.get('senderKind') or 'user',
-                                                     'media': record.get('media') or [],
-                                                     'deliveries': record.get('deliveries') or []}
-    # Edits are revisions of the original text, a recall removed it (channel protocol P2).
-    if record.get('revisions'):
-        view['revisions'] = record['revisions']
-    if record.get('recalled'):
-        view['recalled'] = True
-    return view
+    return _rust('channels.tools.event_view', {'record': record})['view']
 
 
 def _read_target(args: dict[str, Any]) -> tuple[ThreadKey | None, str | None]:
-    """The one thread (and event) a ``channel_read`` names; ``thread`` and ``event_id`` must agree."""
-    thread = ThreadKey.parse(str(args['thread'])) if args.get('thread') else None
-    if not args.get('event_id'):
-        return thread, None
-    event_thread, external_id = parse_event_id(args['event_id'])
-    if thread is not None and thread != event_thread:
-        raise ChannelError('invalid_arguments', 'thread and event_id name different threads; '
-                                                'give the event_id alone')
-    return event_thread, external_id
+    res = _rust('channels.tools.read_target', {'args': args})
+    th = res['thread']
+    return (ThreadKey(th['channel'], th['kind'], th['external_id']) if th else None), res['external_id']
 
 
 def _read(owner: int, args: dict[str, Any]) -> dict[str, Any]:
@@ -277,7 +198,6 @@ def execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str, 
     from lib.channels.delivery import is_global_router
     if is_global_router(owner, conversation_id):
         return _execute(name, args, task)
-    # A Project Router's send to the owner's command chat: every call, refusals included, is audited.
     try:
         result = _execute(name, args, task)
     except ChannelError as error:
@@ -288,27 +208,7 @@ def execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str, 
 
 
 def _wechat_status_note(item: dict[str, Any]) -> str:
-    lookup = json.dumps({'item_id': item['id']})
-    detail = str(item.get('errorDetail') or '').strip()
-    code = str(item.get('error') or '')
-    provider = f' Provider reason: {detail}.' if detail else ''
-    recovery = ''
-    if code == 'context_expired' or (code == 'invalid_input' and 'sendmessage returned -2' in detail
-                                     and 'prepare failed' in detail.casefold()):
-        recovery = (' The chat\'s 微信 reply context expired: the owner must send ClawBot a new message in '
-                    'this chat (a QR re-login is not needed), then send again.')
-    elif code == 'auth_failed':
-        recovery = (' The 微信 login session is not usable; check the account status and scan a new login '
-                    'code only when it says needs_login.')
-    return (f'Read channel_outbox({lookup}) for this record in any state, including after it leaves '
-            'the active queue. The default channel_outbox list contains active items only; an empty '
-            'list is not delivery evidence. queued/draft is not proof of acceptance; failed means the '
-            'recorded send failed; unknown/delivery_unconfirmed means the outcome is unconfirmed. '
-            'sent/acceptance_unverified is recorded sent, not complete-message acceptance proof; '
-            'text/caption acceptance is unverified. An attachment confirmation=provider_ack means '
-            'iLink accepted that file message only, not its caption and not handset delivery. '
-            'Handset delivery is unknown; check the chat before requesting a new send.'
-            + provider + recovery)
+    return _rust('channels.tools.wechat_status_note', {'item': item})['note']
 
 
 def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
@@ -325,7 +225,6 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
         from lib.channels.model import BOT_CHANNELS
         if args.get('attachments') is not None:
             from lib.channels import attachments
-            # A platform without files gets each one named in the text (channel protocol P5).
             files = attachments.from_tool(task, owner, conversation_id, args['attachments'],
                                           carried=channel == 'dx', generic_file=channel == 'wechat')
         item = outbox.enqueue(
@@ -333,10 +232,7 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
             reply_to=args.get('reply_to'), attachments=files,
             origin={'kind': 'tool', 'conversationId': conversation_id, 'turnId': turn_id},
             authority=authority.kind, review=authority.events if authority.reviewing else None,
-            needs_approval=args.get('needs_approval') is True,
-            # The account's durable `connected` says a session once connected; a queued bot
-            # send also needs a live executor. Refuse before recording work that cannot go out.
-            require_hosted=channel in BOT_CHANNELS)
+            needs_approval=args.get('needs_approval') is True, require_hosted=channel in BOT_CHANNELS)
         result = {'item': service.outbox_item_view(owner, item.id),
                   'note': 'queued/draft is not proof of delivery; read channel_outbox for the outcome'}
         if channel == 'wechat':
@@ -348,11 +244,7 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
     if name == 'channel_configure_thread':
         if 'mode' not in args and 'reply_policy' not in args:
             raise ChannelError('invalid_arguments', 'Provide mode and/or reply_policy')
-        kwargs = {}
-        if 'mode' in args:
-            kwargs['mode'] = args['mode']
-        if 'reply_policy' in args:
-            kwargs['reply_policy'] = args['reply_policy']
+        kwargs = {k: args[k] for k in ('mode', 'reply_policy') if k in args}
         return {'thread': service.configure_thread(owner, args.get('thread'), **kwargs)}
     if name == 'channel_subscribe':
         return {'thread': service.subscribe(owner, args.get('thread'), args.get('conversation_id'))}
@@ -376,7 +268,6 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
 
 
 def execute_json(name: str, args: dict[str, Any], task: dict[str, Any]) -> str:
-    """Handler adapter: typed refusals become actionable, failed tool results."""
     from lib.conversations.coordinator_tools import failed_result
     from lib.storage.errors import StorageError
     try:

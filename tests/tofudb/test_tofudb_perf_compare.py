@@ -766,7 +766,7 @@ def test_postgres_reset_refuses_non_disposable_database(dbname):
 
 def test_postgres_reset_drops_recreates_then_migrates(monkeypatch):
     import psycopg
-    import lib.storage_authority_sql.migrate as migrate
+    import lib.storage.tofudb_migration.sql_schema as migrate
     import scripts.tofudb_perf_compare as bench
 
     executed = []

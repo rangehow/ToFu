@@ -1,56 +1,27 @@
-"""Standing instructions: owner text frozen from a genuine human Turn (docs/ROUTER.md R4).
-
-Responsibility: create, read, page, pause, resume and cancel owner-scoped
-instruction records and record every application. Only an active instruction
-can be applied; pause and resume are owner actions (HTTP), cancellation is final. A record freezes the authored text of one
-genuine human Turn of the Global Router byte for byte, with that source Turn,
-an optional channel thread scope and an optional target project. Applying it
-(route_to_project with instruction_id) forwards exactly that text; the source
-Turn stays the authority and the triggering event travels as nonhuman evidence.
-
-Storage: portable record CAS (namespaces in contracts/router_v1.schema.json).
-One record per instruction and one per application, so application history has
-no lifetime cap and no record grows. Pages follow the project dispatch history
-page bound (get_project_workers convention).
-
-Entry points: RouterInstructions(owner, client=None) with create, read, page,
-pause, resume, cancel, record_application, applications; authored_text.
-Dependencies: lib.router.contract, lib.storage (record.* operations).
-"""
+"""Standing instructions: owner text frozen from a genuine human Turn (Rust cutover)."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-import hashlib
-import json
 import time
 import uuid
 
 from lib.agent_core.storage_errors import StorageError
+from lib.channels._rust_bridge import call as _rust
 from lib.identity import require_user_id
 
 from .contract import NAMESPACES, validate
 
-# What a replay must repeat. State, timestamps and the source projection revision
-# (display-only enrichment advances it) may differ; the original record wins.
-_FROZEN_FIELDS = ('owner', 'instructionId', 'routerConversationId', 'sourceTurnId',
-                  'text', 'label', 'projectPath', 'thread')
-
 
 def _digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-                          .encode('utf-8')).hexdigest()
+    return str(_rust('router.misc.instructions.digest', {'value': value})['digest'])
 
 
 def authored_text(turn: Mapping) -> str:
     """The owner's own words of a human Turn: the original before any input translation."""
-    projection = turn.get('projection') if isinstance(turn, Mapping) else None
-    projection = projection if isinstance(projection, Mapping) else {}
-    original = projection.get('originalContent')
-    text = original if isinstance(original, str) else projection.get('content')
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError('The source Turn has no text')
-    return text
+    return str(_rust('router.misc.instructions.authored_text', {
+        'turn': dict(turn) if isinstance(turn, Mapping) else {},
+    })['text'])
 
 
 def _page_rows() -> int:
@@ -99,7 +70,6 @@ class RouterInstructions:
 
     def create(self, *, router_conversation_id: str, source_turn: Mapping, label: str,
                project_path: str | None, thread: str | None, idempotency_key: str) -> dict:
-        """Freeze the source Turn's authored text; replay returns the original record."""
         source_turn_id = source_turn.get('turnId')
         instruction_id = 'ri-' + _digest([self.owner, router_conversation_id, source_turn_id,
                                           idempotency_key])[:32]
@@ -118,26 +88,29 @@ class RouterInstructions:
                           'router-instruction:' + _digest([key, value['createdAt']]))
                 return value
             except StorageError as error:
-                # A concurrent creator won the create-only CAS: compare with it.
                 if error.code != 'database_conflict':
                     raise
                 existing = self._row(NAMESPACES['instructions'], key, 'instruction')
                 if existing is None:
                     raise
-        if any(existing['value'][name] != value[name] for name in _FROZEN_FIELDS):
+        if not _rust('router.misc.instructions.frozen_match', {
+            'existing': existing['value'], 'candidate': value,
+        })['matches']:
             raise ValueError('idempotency_key was reused for a different instruction')
         return deepcopy(existing['value'])
 
-    def _transition(self, instruction_id: str, command: str, change) -> dict:
-        """CAS one state change; ``change`` returns the next value, or None when already there."""
+    def _transition(self, instruction_id: str, command: str) -> dict:
         key = self._key(instruction_id)
         while True:
             row = self._row(NAMESPACES['instructions'], key, 'instruction')
             if row is None:
                 raise ValueError('Unknown standing instruction')
-            value = change(deepcopy(row['value']))
-            if value is None:
+            res = _rust('router.misc.instructions.transition', {
+                'op': command, 'current': row['value'], 'now_ms': int(time.time() * 1000),
+            })
+            if res['noop']:
                 return deepcopy(row['value'])
+            value = res['value']
             try:
                 self._put(NAMESPACES['instructions'], key, validate(value, 'instruction'),
                           row['version'], f'router-instruction-{command}:' + uuid.uuid4().hex)
@@ -147,30 +120,13 @@ class RouterInstructions:
                     raise
 
     def cancel(self, instruction_id: str) -> dict:
-        """Cancel future applications; already forwarded work keeps its own authority."""
-        return self._transition(instruction_id, 'cancel', lambda value: None if value['state'] == 'cancelled'
-                                else {**value, 'state': 'cancelled', 'cancelledAt': int(time.time() * 1000)})
+        return self._transition(instruction_id, 'cancel')
 
     def pause(self, instruction_id: str) -> dict:
-        """Stop applying it until the owner resumes it; forwarded work keeps its authority."""
-        def change(value):
-            if value['state'] == 'cancelled':
-                raise ValueError('A cancelled standing instruction cannot be paused')
-            if value['state'] == 'paused':
-                return None
-            return {**value, 'state': 'paused', 'pausedAt': int(time.time() * 1000)}
-        return self._transition(instruction_id, 'pause', change)
+        return self._transition(instruction_id, 'pause')
 
     def resume(self, instruction_id: str) -> dict:
-        """Make a paused instruction applicable again; cancellation stays final."""
-        def change(value):
-            if value['state'] == 'cancelled':
-                raise ValueError('A cancelled standing instruction cannot be resumed; ask the Global '
-                                 'Router to record a new one')
-            if value['state'] == 'active':
-                return None
-            return {**value, 'state': 'active', 'pausedAt': None}
-        return self._transition(instruction_id, 'resume', change)
+        return self._transition(instruction_id, 'resume')
 
     def _list(self, namespace: str, prefix: str, cursor: str | None, definition: str):
         if cursor is not None and (not isinstance(cursor, str) or not cursor):
@@ -197,17 +153,12 @@ class RouterInstructions:
         return values, next_cursor
 
     def page(self, *, cursor: str | None = None, include_cancelled: bool = False) -> dict:
-        """One bounded page of active and paused records (and cancelled ones when asked).
-
-        A filtered page may be short yet still carry a cursor.
-        """
         values, next_cursor = self._list(NAMESPACES['instructions'], self.prefix, cursor, 'instruction')
         return {'instructions': [value for _, value in values
                                  if include_cancelled or value['state'] != 'cancelled'],
                 'nextCursor': next_cursor}
 
     def record_application(self, application: dict) -> dict:
-        """Record one application exactly once; a replay returns the original."""
         application = validate(application, 'instructionApplication')
         if application['owner'] != self.owner:
             raise PermissionError('Application belongs to another owner')

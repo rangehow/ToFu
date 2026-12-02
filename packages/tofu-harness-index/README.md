@@ -3,7 +3,8 @@
 Pure-Rust, transactional, COW-KV-backed **Hybrid Search & Memory Index** combining:
 
 - **Okapi BM25 Full-Text Search** (`k1 = 1.2`, `b = 0.75`, exact Robertson-Sparck Jones IDF)
-- **Pure-Rust HNSW Dense Vector ANN** (Malkov & Yashunin multi-layer graph with diversity heuristic Algorithm 4, Cosine / DotProduct / L2 metrics, 4-way unrolled auto-SIMD distance kernels, and exact linear scan fast-path for `<= 256` vectors)
+- **Pure-Rust HNSW Dense Vector ANN + SQ8 Scalar Quantization** (Malkov & Yashunin multi-layer graph with diversity heuristic Algorithm 4, Cosine / DotProduct / L2 metrics, 8-way unrolled auto-SIMD FP32 and asymmetric FP32-vs-SQ8 distance kernels, ~3.6–4.0× smaller vector storage with self-describing backward-compatible binary tags, and exact linear scan fast-path for `<= 256` vectors)
+- **COW-Root-Keyed Accelerated Read Cache (`HybridReadCache`)** (bounded thread-safe `RwLock` LRU cache keyed by `(IndexScope, root_fingerprint: [u8; 32])` holding contiguous vector slabs, CSR HNSW adjacency lists, bitset-visited traversal, and flat CSR BM25 postings for sub-millisecond reads with O(1) automatic COW invalidation and 100% exact parity with uncached KV search)
 - **Reciprocal Rank Fusion (RRF)** (`1 / (k + rank_bm25) + 1 / (k + rank_vec)`) with exact namespace & structured metadata filtering and optional half-life temporal recency boost
 - **Multilingual Unicode NFKC + CJK + Code-Aware Tokenizer** (`camelCase`, `PascalCase`, `ACRONYMWord`, `snake_case`, `kebab-case`, `dotted.names`, `scoped::paths`, exact symbol retention, and dictionary-free CJK unigrams + bigrams)
 
@@ -28,10 +29,10 @@ All keys are prefixed by `<prefix>` from [`IndexScope`]:
 | BM25 | `<prefix>/doc/<doc_id>` | JSON `DocMeta` |
 | BM25 | `<prefix>/df/<term>` | 8-byte LE `u64` (deleted at `0`) |
 | BM25 | `<prefix>/post/<term>\0<doc_id>` | 8-byte LE `(tf: u32, doc_token_len: u32)` (4-byte legacy readable) |
-| Vector | `<prefix>/vmeta` | 31-byte binary `VectorIndexMeta` |
+| Vector | `<prefix>/vmeta` | 32-byte binary `VectorIndexMeta` (31-byte legacy FP32 readable) |
 | Vector | `<prefix>/vid/<doc_id>` | 8-byte LE `u64` internal node ID |
 | Vector | `<prefix>/vdoc/<u64_be>` | UTF-8 `doc_id` |
-| Vector | `<prefix>/vvec/<u64_be>` | 4-byte LE L2 norm + `dim * 4`-byte LE `f32` vector |
+| Vector | `<prefix>/vvec/<u64_be>` | Self-describing FP32 (`0x01` / legacy), SQ8 (`0x02`, `14 + dim` bytes), or SQ8+FP32 (`0x03`) |
 | Vector | `<prefix>/vnode/<u64_be>/<level>` | Compact LE `Vec<u64>` neighbor list |
 
 ## Quick Example

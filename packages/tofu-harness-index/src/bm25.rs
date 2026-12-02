@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cache::HybridReadCache;
 use crate::kv::{KvRead, KvWrite};
 use crate::tokenizer::{tokenize, tokenize_with_counts};
 use crate::{validate_doc_id, IndexError, IndexScope};
@@ -57,7 +58,7 @@ impl CorpusStats {
         buf
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
         if bytes.len() != 16 {
             return Err(IndexError::Codec(format!(
                 "expected 16 bytes for BM25 corpus stats, got {}",
@@ -154,8 +155,13 @@ impl Bm25Index {
     }
 
     #[inline]
-    fn meta_key(&self) -> Vec<u8> {
+    pub(crate) fn meta_key(&self) -> Vec<u8> {
         self.scope.join_key(b"meta")
+    }
+
+    #[inline]
+    pub(crate) fn doc_prefix(&self) -> Vec<u8> {
+        self.scope.join_key(b"doc/")
     }
 
     #[inline]
@@ -164,20 +170,18 @@ impl Bm25Index {
     }
 
     #[inline]
+    pub(crate) fn df_prefix(&self) -> Vec<u8> {
+        self.scope.join_key(b"df/")
+    }
+
+    #[inline]
     fn df_key(&self, term: &str) -> Vec<u8> {
         self.scope.join_key2(b"df/", term.as_bytes())
     }
 
     #[inline]
-    fn post_prefix(&self, term: &str) -> Vec<u8> {
-        let prefix = self.scope.as_bytes();
-        let mut out = Vec::with_capacity(prefix.len() + 1 + 5 + term.len() + 1);
-        out.extend_from_slice(prefix);
-        out.push(b'/');
-        out.extend_from_slice(b"post/");
-        out.extend_from_slice(term.as_bytes());
-        out.push(0);
-        out
+    pub(crate) fn post_all_prefix(&self) -> Vec<u8> {
+        self.scope.join_key(b"post/")
     }
 
     #[inline]
@@ -360,6 +364,53 @@ impl Bm25Index {
         Ok(true)
     }
 
+    /// Executes an exact Okapi BM25 search accelerated by a COW-root-keyed [`HybridReadCache`].
+    ///
+    /// Produces 100% bit-for-bit identical results to [`Self::search_bm25`], while serving warm
+    /// snapshots directly out of contiguous in-memory inverted postings with zero KV reads.
+    pub fn search_bm25_cached<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        cache: &HybridReadCache,
+        root_fingerprint: [u8; 32],
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        cache.search_bm25(self, kv, root_fingerprint, query, filter, limit)
+    }
+
+    /// Executes Phase-1 exact Okapi BM25 scoring WITHOUT materializing `DocMeta` JSON payloads
+    /// for 8-byte postings. Used by [`crate::HybridIndex::search`] on unfiltered queries to
+    /// defer `DocMeta` fetches until after RRF truncation to `query.limit`.
+    pub(crate) fn search_bm25_deferred<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<DeferredBm25Hit>, IndexError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (query_terms, mut scored) = self.score_bm25_candidates(kv, query)?;
+        scored.truncate(limit);
+        let mut out = Vec::with_capacity(scored.len());
+        for cand in scored {
+            let matched_terms = cand
+                .term_indices
+                .into_iter()
+                .map(|idx| query_terms[idx].clone())
+                .collect();
+            out.push(DeferredBm25Hit {
+                doc_id: cand.doc_id,
+                score: cand.score,
+                matched_terms,
+                loaded_doc: cand.loaded_doc,
+            });
+        }
+        Ok(out)
+    }
+
     /// Executes an exact Okapi BM25 search with optional namespace/metadata filtering.
     ///
     /// Results are ordered descending by BM25 score, breaking ties deterministically by
@@ -375,14 +426,64 @@ impl Bm25Index {
             return Ok(Vec::new());
         }
 
+        let (query_terms, scored) = self.score_bm25_candidates(kv, query)?;
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Phase 2: Materialize `DocMeta` and apply `SearchFilter` in descending score order,
+        // stopping immediately once `limit` matching hits are collected!
+        let mut hits = Vec::with_capacity(limit.min(scored.len()));
+        for cand in scored {
+            let doc = match cand.loaded_doc {
+                Some(d) => d,
+                None => match self.get_document(kv, &cand.doc_id)? {
+                    Some(d) => d,
+                    None => {
+                        return Err(IndexError::Codec(format!(
+                            "dangling posting references missing DocMeta '{}'",
+                            cand.doc_id
+                        )));
+                    }
+                },
+            };
+            if !filter.matches(&doc.namespace, &doc.metadata) {
+                continue;
+            }
+            let matched_terms = cand
+                .term_indices
+                .into_iter()
+                .map(|idx| query_terms[idx].clone())
+                .collect();
+            hits.push(SearchHit {
+                doc_id: cand.doc_id,
+                score: cand.score,
+                matched_terms,
+                metadata: doc.metadata,
+                namespace: doc.namespace,
+                created_at_ms: doc.created_at_ms,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(hits)
+    }
+
+    fn score_bm25_candidates<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        query: &str,
+    ) -> Result<(Vec<String>, Vec<ScoredCandidate>), IndexError> {
         let query_terms = unique_query_terms(query);
         if query_terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok((query_terms, Vec::new()));
         }
 
         let stats = self.corpus_stats(kv)?;
         if stats.doc_count == 0 {
-            return Ok(Vec::new());
+            return Ok((query_terms, Vec::new()));
         }
 
         let n = stats.doc_count as f64;
@@ -392,8 +493,6 @@ impl Bm25Index {
             stats.total_tokens as f64 / n
         };
 
-        // Gather exact IDF and per-document term frequencies (+ inline token_len) across
-        // all matching query terms.
         struct CandidateAccum {
             doc_len: Option<u32>,
             postings: Vec<(usize, u32)>,
@@ -402,8 +501,19 @@ impl Bm25Index {
         let mut query_idfs: Vec<f64> = Vec::with_capacity(query_terms.len());
         let mut candidates: HashMap<String, CandidateAccum> = HashMap::new();
 
+        // Reusable key buffers to avoid per-term heap allocations.
+        let mut df_buf = self.df_prefix();
+        let df_base_len = df_buf.len();
+        let mut post_buf = self.post_all_prefix();
+        let post_base_len = post_buf.len();
+
         for (term_idx, term) in query_terms.iter().enumerate() {
-            let df = self.document_frequency(kv, term)?;
+            df_buf.truncate(df_base_len);
+            df_buf.extend_from_slice(term.as_bytes());
+            let df = match kv.get(&df_buf)? {
+                None => 0u64,
+                Some(bytes) => decode_u64_le(&bytes, "df")?,
+            };
             if df == 0 {
                 query_idfs.push(0.0);
                 continue;
@@ -413,10 +523,13 @@ impl Bm25Index {
             let idf = (1.0 + ratio).ln();
             query_idfs.push(idf);
 
-            let prefix = self.post_prefix(term);
-            let postings = kv.scan_prefix(&prefix)?;
+            post_buf.truncate(post_base_len);
+            post_buf.extend_from_slice(term.as_bytes());
+            post_buf.push(0);
+            let prefix_len = post_buf.len();
+            let postings = kv.scan_prefix(&post_buf)?;
             for (key, val) in postings {
-                let doc_id_bytes = &key[prefix.len()..];
+                let doc_id_bytes = &key[prefix_len..];
                 let doc_id = std::str::from_utf8(doc_id_bytes).map_err(|e| {
                     IndexError::Codec(format!("non-UTF8 doc_id in posting key: {e}"))
                 })?;
@@ -437,17 +550,7 @@ impl Bm25Index {
         }
 
         if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 1: Compute exact Okapi BM25 scores for all candidates using the inline
-        // `doc_token_len` (zero `DocMeta` JSON decodes on the fast path!), falling back to
-        // `get_document` only for legacy 4-byte postings.
-        struct ScoredCandidate {
-            doc_id: String,
-            score: f64,
-            term_indices: Vec<usize>,
-            loaded_doc: Option<DocMeta>,
+            return Ok((query_terms, Vec::new()));
         }
 
         let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(candidates.len());
@@ -495,44 +598,7 @@ impl Bm25Index {
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
 
-        // Phase 2: Materialize `DocMeta` and apply `SearchFilter` in descending score order,
-        // stopping immediately once `limit` matching hits are collected!
-        let mut hits = Vec::with_capacity(limit.min(scored.len()));
-        for cand in scored {
-            let doc = match cand.loaded_doc {
-                Some(d) => d,
-                None => match self.get_document(kv, &cand.doc_id)? {
-                    Some(d) => d,
-                    None => {
-                        return Err(IndexError::Codec(format!(
-                            "dangling posting references missing DocMeta '{}'",
-                            cand.doc_id
-                        )));
-                    }
-                },
-            };
-            if !filter.matches(&doc.namespace, &doc.metadata) {
-                continue;
-            }
-            let matched_terms = cand
-                .term_indices
-                .into_iter()
-                .map(|idx| query_terms[idx].clone())
-                .collect();
-            hits.push(SearchHit {
-                doc_id: cand.doc_id,
-                score: cand.score,
-                matched_terms,
-                metadata: doc.metadata,
-                namespace: doc.namespace,
-                created_at_ms: doc.created_at_ms,
-            });
-            if hits.len() >= limit {
-                break;
-            }
-        }
-
-        Ok(hits)
+        Ok((query_terms, scored))
     }
 
     fn adjust_df<K: KvWrite + ?Sized>(
@@ -562,7 +628,21 @@ impl Bm25Index {
     }
 }
 
-fn unique_query_terms(query: &str) -> Vec<String> {
+pub(crate) struct DeferredBm25Hit {
+    pub(crate) doc_id: String,
+    pub(crate) score: f64,
+    pub(crate) matched_terms: Vec<String>,
+    pub(crate) loaded_doc: Option<DocMeta>,
+}
+
+struct ScoredCandidate {
+    doc_id: String,
+    score: f64,
+    term_indices: Vec<usize>,
+    loaded_doc: Option<DocMeta>,
+}
+
+pub(crate) fn unique_query_terms(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
     for token in tokenize(query) {
@@ -573,7 +653,7 @@ fn unique_query_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn decode_u64_le(bytes: &[u8], label: &str) -> Result<u64, IndexError> {
+pub(crate) fn decode_u64_le(bytes: &[u8], label: &str) -> Result<u64, IndexError> {
     if bytes.len() != 8 {
         return Err(IndexError::Codec(format!(
             "expected 8 bytes for {label}, got {}",
@@ -592,7 +672,7 @@ fn encode_posting(tf: u32, doc_token_len: u32) -> Vec<u8> {
     out
 }
 
-fn decode_posting(bytes: &[u8]) -> Result<(u32, Option<u32>), IndexError> {
+pub(crate) fn decode_posting(bytes: &[u8]) -> Result<(u32, Option<u32>), IndexError> {
     if bytes.len() == 8 {
         let tf = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let dl = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);

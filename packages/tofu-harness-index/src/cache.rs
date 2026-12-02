@@ -1,0 +1,2065 @@
+//! COW-root-keyed accelerated in-memory read cache for [`crate::HybridIndex`],
+//! [`crate::VectorIndex`], and [`crate::Bm25Index`].
+//!
+//! # Responsibility
+//!
+//! Eliminates per-query KV tree traversals, JSON `DocMeta` parsing, and HNSW neighbor/vector
+//! deserialization by compiling immutable, cache-line-friendly contiguous memory snapshots
+//! ([`LoadedBranchIndex`]) keyed strictly by `(IndexScope, root_fingerprint: [u8; 32])`.
+//!
+//! # Exactness & Zero-Staleness Invariant
+//!
+//! In a Copy-on-Write (COW) B+Tree storage engine (such as `tofu-engine`), every committed
+//! branch state is uniquely identified by its immutable cryptographic root `BlockId` (`[u8; 32]`).
+//! Two reads with the same `(IndexScope, root_fingerprint)` observe bit-for-bit identical BM25
+//! postings and HNSW graphs, while ANY mutation on a branch produces a brand-new `root_fingerprint`,
+//! delivering **O(1) automatic invalidation** with **zero stale reads** and **zero cross-branch
+//! leakage**.
+//!
+//! # Concurrency & Memory Layout
+//!
+//! - **Lock-free concurrent cache hits**: [`HybridReadCache`] protects its map with a standard
+//!   [`RwLock`] and tracks LRU recency via per-entry [`AtomicU64`] timestamps, so cache hits
+//!   acquire ONLY a shared read lock and never serialize concurrent readers.
+//! - **Contiguous vector slabs**: uniform `Sq8` snapshots pack all quantized codes into one flat
+//!   `Vec<u8>` (`num_nodes * dim` bytes) plus flat 12-byte affine parameter structs; uniform `Fp32`
+//!   snapshots pack all floats into one flat `Vec<f32>`; mixed corpora decode seamlessly in a
+//!   unified fallback slab.
+//! - **CSR HNSW adjacency + bitset `visited`**: base-layer (`lc == 0`) adjacency lists live in two
+//!   flat `Vec<u32>` CSR arrays indexed by dense node slot `0..num_nodes`, and HNSW traversal uses
+//!   a compact `Vec<u64>` visited bitset instead of a `HashSet<u64>`.
+//! - **100% exact equivalence**: every scoring equation, IEEE-754 summation order, HNSW heap
+//!   tie-break, and RRF/temporal ranking matches the uncached KV execution path bit-for-bit.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+
+use serde_json::Value;
+
+use crate::bm25::{
+    decode_posting, decode_u64_le, unique_query_terms, Bm25Index, CorpusStats, DocMeta,
+    SearchFilter, SearchHit, BM25_B, BM25_K1,
+};
+use crate::hybrid::{apply_temporal_boost, HybridHit, HybridIndex, HybridQuery};
+use crate::kv::KvRead;
+use crate::vector::{
+    decode_neighbors_into, decode_stored_vector, effective_ef_search, metric_distance,
+    sq8_distance, stored_distance, to_vector_hit, validate_vector, DistanceMetric, QueryVector,
+    Sq8Params, StoredVector, VectorHit, VectorIndex, VectorIndexMeta, EXACT_SCAN_THRESHOLD,
+};
+use crate::{IndexError, IndexScope};
+
+/// Default maximum number of immutable `(IndexScope, root_fingerprint)` snapshots retained by
+/// [`HybridReadCache`] before LRU eviction.
+pub const DEFAULT_CACHE_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    scope: IndexScope,
+    root_fingerprint: [u8; 32],
+}
+
+#[derive(Debug)]
+struct CacheEntry {
+    snapshot: Arc<LoadedBranchIndex>,
+    last_access: AtomicU64,
+}
+
+/// Thread-safe, bounded LRU cache of compiled immutable [`LoadedBranchIndex`] snapshots keyed by
+/// `(IndexScope, root_fingerprint: [u8; 32])`.
+#[derive(Debug)]
+pub struct HybridReadCache {
+    max_entries: usize,
+    clock: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    entries: RwLock<HashMap<CacheKey, CacheEntry>>,
+}
+
+impl Default for HybridReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HybridReadCache {
+    /// Creates a read cache with [`DEFAULT_CACHE_CAPACITY`] snapshot slots.
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Creates a read cache retaining at most `max_entries` compiled branch snapshots.
+    ///
+    /// Passing `0` disables caching cleanly (every query loads a fresh snapshot without storing it).
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            clock: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            entries: RwLock::new(HashMap::with_capacity(max_entries.min(256))),
+        }
+    }
+
+    /// Returns the configured maximum number of cached snapshots.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Returns the number of currently cached `(IndexScope, root_fingerprint)` snapshots.
+    pub fn len(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns `true` if no snapshots are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the cumulative number of cache hits since creation.
+    #[inline]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the cumulative number of cache misses since creation.
+    #[inline]
+    pub fn misses(&self) -> u64 {
+        self.misses.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns `true` if a compiled snapshot is currently cached for `(scope, root_fingerprint)`.
+    pub fn contains(&self, scope: &IndexScope, root_fingerprint: [u8; 32]) -> bool {
+        let key = CacheKey {
+            scope: scope.clone(),
+            root_fingerprint,
+        };
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    /// Explicitly evicts the cached snapshot for `(scope, root_fingerprint)`, if present.
+    pub fn invalidate(&self, scope: &IndexScope, root_fingerprint: [u8; 32]) -> bool {
+        let key = CacheKey {
+            scope: scope.clone(),
+            root_fingerprint,
+        };
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some()
+    }
+
+    /// Drops all cached snapshots without resetting cumulative hit/miss counters.
+    pub fn clear(&self) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn get_snapshot(&self, key: &CacheKey) -> Option<Arc<LoadedBranchIndex>> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(key) {
+            let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            entry.last_access.store(tick, AtomicOrdering::Relaxed);
+            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return Some(Arc::clone(&entry.snapshot));
+        }
+        None
+    }
+
+    fn insert_snapshot(
+        &self,
+        key: CacheKey,
+        snapshot: Arc<LoadedBranchIndex>,
+    ) -> Arc<LoadedBranchIndex> {
+        if self.max_entries == 0 {
+            return snapshot;
+        }
+        let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            existing.last_access.store(tick, AtomicOrdering::Relaxed);
+            return Arc::clone(&existing.snapshot);
+        }
+        while guard.len() >= self.max_entries {
+            let lru_key = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone());
+            match lru_key {
+                Some(k) => {
+                    guard.remove(&k);
+                }
+                None => break,
+            }
+        }
+        guard.insert(
+            key,
+            CacheEntry {
+                snapshot: Arc::clone(&snapshot),
+                last_access: AtomicU64::new(tick),
+            },
+        );
+        snapshot
+    }
+
+    /// Executes a cached BM25 search backed by `self`.
+    pub(crate) fn search_bm25<K: KvRead + ?Sized>(
+        &self,
+        index: &Bm25Index,
+        kv: &K,
+        root_fingerprint: [u8; 32],
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_terms = unique_query_terms(query);
+        if query_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let key = CacheKey {
+            scope: index.scope().clone(),
+            root_fingerprint,
+        };
+        let (snapshot, was_miss) = match self.get_snapshot(&key) {
+            Some(s) => (s, false),
+            None => {
+                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+                (Arc::new(LoadedBranchIndex::new()), true)
+            }
+        };
+
+        let bm25_snap = snapshot.get_or_load_bm25(index, kv)?;
+        if was_miss {
+            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
+        }
+
+        let ranked = bm25_snap.search_ranked_terms(&query_terms, filter, limit);
+        let mut hits = Vec::with_capacity(ranked.len());
+        for hit in ranked {
+            let doc = &bm25_snap.docs[hit.doc_idx as usize];
+            hits.push(SearchHit {
+                doc_id: doc.doc_id.clone(),
+                score: hit.score,
+                matched_terms: hit.matched_terms,
+                metadata: doc.metadata.clone(),
+                namespace: doc.namespace.clone(),
+                created_at_ms: doc.created_at_ms,
+            });
+        }
+        Ok(hits)
+    }
+
+    /// Executes a cached vector ANN / exact search backed by `self`.
+    pub(crate) fn search_vectors<K: KvRead + ?Sized>(
+        &self,
+        index: &VectorIndex,
+        kv: &K,
+        root_fingerprint: [u8; 32],
+        query: &[f32],
+        limit: usize,
+    ) -> Result<Vec<VectorHit>, IndexError> {
+        validate_vector(query)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let key = CacheKey {
+            scope: index.scope().clone(),
+            root_fingerprint,
+        };
+        let (snapshot, was_miss) = match self.get_snapshot(&key) {
+            Some(s) => (s, false),
+            None => {
+                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+                (Arc::new(LoadedBranchIndex::new()), true)
+            }
+        };
+
+        let vec_snap = snapshot.get_or_load_vector(index, kv)?;
+        if was_miss {
+            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
+        }
+
+        let slots = vec_snap.search_slots(index.metric(), query, limit)?;
+        let Some(meta) = vec_snap.meta else {
+            return Ok(Vec::new());
+        };
+        Ok(slots
+            .into_iter()
+            .map(|(slot, dist)| {
+                to_vector_hit(vec_snap.doc_ids[slot as usize].clone(), meta.metric, dist)
+            })
+            .collect())
+    }
+
+    /// Executes a cached hybrid (BM25 + HNSW + RRF + filter + temporal boost) search backed by `self`.
+    pub(crate) fn search_hybrid<K: KvRead + ?Sized>(
+        &self,
+        index: &HybridIndex,
+        kv: &K,
+        root_fingerprint: [u8; 32],
+        query: &HybridQuery,
+    ) -> Result<Vec<HybridHit>, IndexError> {
+        if !query.rrf_k.is_finite() || query.rrf_k <= 0.0 {
+            return Err(IndexError::InvalidArgument(format!(
+                "rrf_k must be finite and > 0.0, got {}",
+                query.rrf_k
+            )));
+        }
+        if let Some(tb) = query.temporal_boost {
+            if !tb.weight.is_finite() || tb.weight < 0.0 {
+                return Err(IndexError::InvalidArgument(format!(
+                    "temporal_boost.weight must be finite and >= 0.0, got {}",
+                    tb.weight
+                )));
+            }
+        }
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let text_query = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let vec_query = query.embedding.as_deref();
+
+        if text_query.is_none() && vec_query.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let filter = SearchFilter {
+            namespace: query.namespace.clone(),
+            metadata_eq: query.metadata_eq.clone(),
+        };
+        let is_dual = text_query.is_some() && vec_query.is_some();
+        let candidate_limit = if is_dual {
+            query.limit.saturating_mul(4).max(64)
+        } else {
+            query.limit
+        };
+        let k = f64::from(query.rrf_k);
+
+        let key = CacheKey {
+            scope: index.scope().clone(),
+            root_fingerprint,
+        };
+        let (snapshot, was_miss) = match self.get_snapshot(&key) {
+            Some(s) => (s, false),
+            None => {
+                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+                (Arc::new(LoadedBranchIndex::new()), true)
+            }
+        };
+
+        // Always load BM25 metadata for HybridIndex so both BM25 scoring and vector-hit DocMeta
+        // enrichment + predicate filtering execute completely in memory with zero KV reads.
+        let bm25_snap = snapshot.get_or_load_bm25(index.bm25(), kv)?;
+
+        // 1. BM25 retrieval leg.
+        let bm25_ranked = match text_query {
+            Some(text) => {
+                let query_terms = unique_query_terms(text);
+                if query_terms.is_empty() {
+                    Vec::new()
+                } else {
+                    bm25_snap.search_ranked_terms(&query_terms, &filter, candidate_limit)
+                }
+            }
+            None => Vec::new(),
+        };
+
+        // 2. Vector retrieval leg.
+        let vec_snap_opt = match vec_query {
+            Some(emb) => {
+                validate_vector(emb)?;
+                Some(snapshot.get_or_load_vector(index.vector(), kv)?)
+            }
+            None => None,
+        };
+
+        if was_miss {
+            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
+        }
+
+        let vec_to_bm25_opt = vec_snap_opt
+            .as_ref()
+            .map(|vs| snapshot.get_or_build_vec_to_bm25(&bm25_snap, vs));
+
+        let vec_ranked = match (vec_query, &vec_snap_opt, &vec_to_bm25_opt) {
+            (Some(emb), Some(vec_snap), Some(vec_to_bm25)) => {
+                if filter.is_empty() {
+                    vec_snap.search_slots(index.vector().metric(), emb, candidate_limit)?
+                } else {
+                    vec_snap.search_slots_filtered(
+                        index.vector().metric(),
+                        emb,
+                        candidate_limit,
+                        |slot| match vec_to_bm25[slot as usize] {
+                            Some(doc_idx) => {
+                                let doc = &bm25_snap.docs[doc_idx as usize];
+                                filter.matches(&doc.namespace, &doc.metadata)
+                            }
+                            None => false,
+                        },
+                    )?
+                }
+            }
+            _ => Vec::new(),
+        };
+
+        // 3. Reciprocal Rank Fusion + optional temporal recency boost.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum MergeKey {
+            Bm25Doc(u32),
+            VecOnly(u32),
+        }
+
+        struct Accumulator {
+            bm25_doc_idx: Option<u32>,
+            vec_slot: Option<u32>,
+            bm25_score: Option<f64>,
+            bm25_rank: Option<usize>,
+            vector_score: Option<f32>,
+            vector_distance: Option<f32>,
+            vector_rank: Option<usize>,
+            matched_terms: Vec<String>,
+        }
+
+        let mut merged: HashMap<MergeKey, Accumulator> =
+            HashMap::with_capacity(bm25_ranked.len() + vec_ranked.len());
+
+        for (idx, bhit) in bm25_ranked.into_iter().enumerate() {
+            merged.insert(
+                MergeKey::Bm25Doc(bhit.doc_idx),
+                Accumulator {
+                    bm25_doc_idx: Some(bhit.doc_idx),
+                    vec_slot: None,
+                    bm25_score: Some(bhit.score),
+                    bm25_rank: Some(idx + 1),
+                    vector_score: None,
+                    vector_distance: None,
+                    vector_rank: None,
+                    matched_terms: bhit.matched_terms,
+                },
+            );
+        }
+
+        if let (Some(vec_snap), Some(vec_to_bm25)) = (&vec_snap_opt, &vec_to_bm25_opt) {
+            if let Some(meta) = vec_snap.meta {
+                for (idx, (slot, internal_dist)) in vec_ranked.into_iter().enumerate() {
+                    let rank = idx + 1;
+                    let vhit = to_vector_hit(String::new(), meta.metric, internal_dist);
+                    let mkey = match vec_to_bm25[slot as usize] {
+                        Some(doc_idx) => MergeKey::Bm25Doc(doc_idx),
+                        None => MergeKey::VecOnly(slot),
+                    };
+                    if let Some(acc) = merged.get_mut(&mkey) {
+                        acc.vec_slot = Some(slot);
+                        acc.vector_score = Some(vhit.score);
+                        acc.vector_distance = Some(vhit.distance);
+                        acc.vector_rank = Some(rank);
+                    } else {
+                        let bm25_doc_idx = match mkey {
+                            MergeKey::Bm25Doc(d) => Some(d),
+                            MergeKey::VecOnly(_) => None,
+                        };
+                        merged.insert(
+                            mkey,
+                            Accumulator {
+                                bm25_doc_idx,
+                                vec_slot: Some(slot),
+                                bm25_score: None,
+                                bm25_rank: None,
+                                vector_score: Some(vhit.score),
+                                vector_distance: Some(vhit.distance),
+                                vector_rank: Some(rank),
+                                matched_terms: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(&str, f64, f64, Accumulator)> = Vec::with_capacity(merged.len());
+        for (_, acc) in merged {
+            let mut rrf_score = 0.0_f64;
+            if let Some(r) = acc.bm25_rank {
+                rrf_score += 1.0 / (k + r as f64);
+            }
+            if let Some(r) = acc.vector_rank {
+                rrf_score += 1.0 / (k + r as f64);
+            }
+
+            let (doc_id_str, created_at_ms): (&str, u64) = match acc.bm25_doc_idx {
+                Some(doc_idx) => {
+                    let doc = &bm25_snap.docs[doc_idx as usize];
+                    (doc.doc_id.as_str(), doc.created_at_ms)
+                }
+                None => {
+                    let slot = acc.vec_slot.unwrap_or(0) as usize;
+                    let doc_id = vec_snap_opt
+                        .as_ref()
+                        .and_then(|vs| vs.doc_ids.get(slot))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    (doc_id, 0)
+                }
+            };
+
+            let score = match query.temporal_boost {
+                None => rrf_score,
+                Some(tb) => apply_temporal_boost(rrf_score, created_at_ms, tb),
+            };
+
+            ranked.push((doc_id_str, score, rrf_score, acc));
+        }
+
+        ranked.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        ranked.truncate(query.limit);
+
+        let mut hits = Vec::with_capacity(ranked.len());
+        for (doc_id_str, score, rrf_score, acc) in ranked {
+            let (namespace, metadata, created_at_ms) = match acc.bm25_doc_idx {
+                Some(doc_idx) => {
+                    let doc = &bm25_snap.docs[doc_idx as usize];
+                    (doc.namespace.clone(), doc.metadata.clone(), doc.created_at_ms)
+                }
+                None => (String::new(), Value::Null, 0),
+            };
+            hits.push(HybridHit {
+                doc_id: doc_id_str.to_string(),
+                score,
+                rrf_score,
+                bm25_score: acc.bm25_score,
+                bm25_rank: acc.bm25_rank,
+                vector_score: acc.vector_score,
+                vector_distance: acc.vector_distance,
+                vector_rank: acc.vector_rank,
+                matched_terms: acc.matched_terms,
+                namespace,
+                metadata,
+                created_at_ms,
+            });
+        }
+
+        Ok(hits)
+    }
+}
+
+/// Immutable compiled in-memory index snapshot for one `(IndexScope, root_fingerprint)` pair.
+///
+/// Sub-components (`LoadedBm25`, `LoadedVector`, and their O(1) cross-index mapping) are loaded
+/// lazily on first demand so text-only queries never scan vector blobs and vector-only queries
+/// never scan BM25 postings.
+#[derive(Debug)]
+pub struct LoadedBranchIndex {
+    bm25: RwLock<Option<Arc<LoadedBm25>>>,
+    vector: RwLock<Option<Arc<LoadedVector>>>,
+    vec_to_bm25: RwLock<Option<Arc<Vec<Option<u32>>>>>,
+}
+
+impl LoadedBranchIndex {
+    fn new() -> Self {
+        Self {
+            bm25: RwLock::new(None),
+            vector: RwLock::new(None),
+            vec_to_bm25: RwLock::new(None),
+        }
+    }
+
+    /// Returns `true` if the BM25 sub-index has been compiled into this snapshot.
+    pub fn has_bm25(&self) -> bool {
+        self.bm25
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Returns `true` if the HNSW vector sub-index has been compiled into this snapshot.
+    pub fn has_vector(&self) -> bool {
+        self.vector
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Returns the loaded BM25 document count, if BM25 has been materialized.
+    pub fn bm25_doc_count(&self) -> Option<u64> {
+        self.bm25
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.stats.doc_count)
+    }
+
+    /// Returns the loaded vector count, if the vector sub-index has been materialized.
+    pub fn vector_count(&self) -> Option<u64> {
+        self.vector
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|v| v.meta.map(|m| m.count))
+    }
+
+    fn get_or_load_bm25<K: KvRead + ?Sized>(
+        &self,
+        index: &Bm25Index,
+        kv: &K,
+    ) -> Result<Arc<LoadedBm25>, IndexError> {
+        if let Some(existing) = self
+            .bm25
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let loaded = Arc::new(LoadedBm25::load(index, kv)?);
+        let mut guard = self.bm25.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *guard = Some(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    fn get_or_load_vector<K: KvRead + ?Sized>(
+        &self,
+        index: &VectorIndex,
+        kv: &K,
+    ) -> Result<Arc<LoadedVector>, IndexError> {
+        if let Some(existing) = self
+            .vector
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let loaded = Arc::new(LoadedVector::load(index, kv)?);
+        let mut guard = self.vector.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *guard = Some(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    fn get_or_build_vec_to_bm25(
+        &self,
+        bm25: &LoadedBm25,
+        vec: &LoadedVector,
+    ) -> Arc<Vec<Option<u32>>> {
+        if let Some(existing) = self
+            .vec_to_bm25
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Arc::clone(existing);
+        }
+        let mut map = Vec::with_capacity(vec.doc_ids.len());
+        if bm25.docs.is_empty() {
+            map.resize(vec.doc_ids.len(), None);
+        } else {
+            for doc_id in &vec.doc_ids {
+                let idx = bm25
+                    .docs
+                    .binary_search_by(|d| d.doc_id.as_str().cmp(doc_id.as_str()))
+                    .ok()
+                    .and_then(|i| u32::try_from(i).ok());
+                map.push(idx);
+            }
+        }
+        let built = Arc::new(map);
+        let mut guard = self.vec_to_bm25.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        *guard = Some(Arc::clone(&built));
+        built
+    }
+}
+
+// ============================================================================
+// LoadedBm25: Compact CSR Inverted Index + Sorted Doc Table
+// ============================================================================
+
+#[derive(Debug)]
+struct LoadedDoc {
+    doc_id: String,
+    token_len: u32,
+    namespace: String,
+    metadata: Value,
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactPosting {
+    doc_idx: u32,
+    tf: u32,
+    doc_len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TermEntry {
+    df: u64,
+    offset: u32,
+    len: u32,
+}
+
+struct Bm25RankedDoc {
+    doc_idx: u32,
+    score: f64,
+    matched_terms: Vec<String>,
+}
+
+#[derive(Debug)]
+struct LoadedBm25 {
+    stats: CorpusStats,
+    /// Strictly sorted ascending by `doc_id` so `doc_idx` order equals `doc_id` order.
+    docs: Vec<LoadedDoc>,
+    /// Precomputed exact BM25 length normalization factor `k1 * (1 - b + b * (dl / avgdl))` per doc.
+    doc_length_norms: Vec<f64>,
+    terms: HashMap<String, TermEntry>,
+    postings: Vec<CompactPosting>,
+}
+
+impl LoadedBm25 {
+    fn load<K: KvRead + ?Sized>(index: &Bm25Index, kv: &K) -> Result<Self, IndexError> {
+        let stats = match kv.get(&index.meta_key())? {
+            None => CorpusStats::default(),
+            Some(bytes) => CorpusStats::decode(&bytes)?,
+        };
+        if stats.doc_count == 0 {
+            return Ok(Self {
+                stats,
+                docs: Vec::new(),
+                doc_length_norms: Vec::new(),
+                terms: HashMap::new(),
+                postings: Vec::new(),
+            });
+        }
+
+        // 1. Load and parse all DocMeta records (already ordered lexicographically by doc_id).
+        let doc_prefix = index.doc_prefix();
+        let doc_rows = kv.scan_prefix(&doc_prefix)?;
+        let mut docs: Vec<LoadedDoc> = Vec::with_capacity(doc_rows.len());
+        for (key, val) in doc_rows {
+            let doc_id_bytes = &key[doc_prefix.len()..];
+            let doc_id_key = std::str::from_utf8(doc_id_bytes)
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 doc_id in doc key: {e}")))?;
+            let meta: DocMeta = serde_json::from_slice(&val).map_err(|e| {
+                IndexError::Codec(format!("failed to decode DocMeta for '{doc_id_key}': {e}"))
+            })?;
+            docs.push(LoadedDoc {
+                doc_id: meta.doc_id,
+                token_len: meta.token_len,
+                namespace: meta.namespace,
+                metadata: meta.metadata,
+                created_at_ms: meta.created_at_ms,
+            });
+        }
+        // Guarantee ascending `doc_id` order even if a custom KvRead violates sort invariant.
+        docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+        if docs.len() > u32::MAX as usize {
+            return Err(IndexError::Codec(
+                "BM25 document count exceeds u32::MAX".to_string(),
+            ));
+        }
+
+        let n = stats.doc_count as f64;
+        let avgdl = if stats.total_tokens == 0 {
+            1.0
+        } else {
+            stats.total_tokens as f64 / n
+        };
+        let mut doc_length_norms: Vec<f64> = Vec::with_capacity(docs.len());
+        let mut doc_id_to_idx: HashMap<&str, u32> = HashMap::with_capacity(docs.len());
+        for (idx, doc) in docs.iter().enumerate() {
+            doc_id_to_idx.insert(doc.doc_id.as_str(), idx as u32);
+            let dl = f64::from(doc.token_len);
+            doc_length_norms.push(BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)));
+        }
+
+        // 2. Load exact document frequencies (`df/<term>`).
+        let df_prefix = index.df_prefix();
+        let df_rows = kv.scan_prefix(&df_prefix)?;
+        let mut df_map: HashMap<String, u64> = HashMap::with_capacity(df_rows.len());
+        for (key, val) in df_rows {
+            let term_bytes = &key[df_prefix.len()..];
+            let term = std::str::from_utf8(term_bytes)
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 term in df key: {e}")))?;
+            let df = decode_u64_le(&val, "df")?;
+            if df > 0 {
+                df_map.insert(term.to_string(), df);
+            }
+        }
+
+        // 3. Single streaming pass over `post/<term>\0<doc_id>` building flat CSR postings.
+        let post_prefix = index.post_all_prefix();
+        let post_rows = kv.scan_prefix(&post_prefix)?;
+        let mut terms: HashMap<String, TermEntry> = HashMap::with_capacity(df_map.len());
+        let mut postings: Vec<CompactPosting> = Vec::with_capacity(post_rows.len());
+
+        let mut current_term: Option<String> = None;
+        let mut current_df: u64 = 0;
+        let mut current_offset: u32 = 0;
+
+        for (key, val) in post_rows {
+            let suffix = &key[post_prefix.len()..];
+            let Some(nul_pos) = suffix.iter().position(|&b| b == 0) else {
+                return Err(IndexError::Codec(
+                    "malformed posting key missing NUL separator".to_string(),
+                ));
+            };
+            let term = std::str::from_utf8(&suffix[..nul_pos])
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 term in posting key: {e}")))?;
+            let doc_id = std::str::from_utf8(&suffix[nul_pos + 1..])
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 doc_id in posting key: {e}")))?;
+
+            let same_term = current_term.as_deref() == Some(term);
+            if !same_term {
+                if let Some(prev_term) = current_term.take() {
+                    let len = (postings.len() as u32).saturating_sub(current_offset);
+                    if len > 0 {
+                        terms.insert(
+                            prev_term,
+                            TermEntry {
+                                df: current_df,
+                                offset: current_offset,
+                                len,
+                            },
+                        );
+                    }
+                }
+                if let Some(&df) = df_map.get(term) {
+                    current_term = Some(term.to_string());
+                    current_df = df;
+                    current_offset = u32::try_from(postings.len()).map_err(|_| {
+                        IndexError::Codec("BM25 posting count exceeds u32::MAX".to_string())
+                    })?;
+                } else {
+                    current_df = 0;
+                    continue;
+                }
+            }
+            if current_df == 0 {
+                continue;
+            }
+
+            let (tf, doc_len_opt) = decode_posting(&val)?;
+            if tf == 0 {
+                continue;
+            }
+            let Some(&doc_idx) = doc_id_to_idx.get(doc_id) else {
+                return Err(IndexError::Codec(format!(
+                    "dangling posting references missing DocMeta '{doc_id}'"
+                )));
+            };
+            let doc_len = doc_len_opt.unwrap_or(docs[doc_idx as usize].token_len);
+            postings.push(CompactPosting {
+                doc_idx,
+                tf,
+                doc_len,
+            });
+        }
+
+        if let Some(prev_term) = current_term.take() {
+            let len = (postings.len() as u32).saturating_sub(current_offset);
+            if len > 0 {
+                terms.insert(
+                    prev_term,
+                    TermEntry {
+                        df: current_df,
+                        offset: current_offset,
+                        len,
+                    },
+                );
+            }
+        }
+
+        Ok(Self {
+            stats,
+            docs,
+            doc_length_norms,
+            terms,
+            postings,
+        })
+    }
+
+    #[inline]
+    fn length_norm_for(&self, doc_idx: usize, posting_doc_len: u32, avgdl: f64) -> f64 {
+        if self.docs[doc_idx].token_len == posting_doc_len {
+            self.doc_length_norms[doc_idx]
+        } else {
+            let dl = f64::from(posting_doc_len);
+            BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl))
+        }
+    }
+
+    fn search_ranked_terms(
+        &self,
+        query_terms: &[String],
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Vec<Bm25RankedDoc> {
+        if limit == 0 || query_terms.is_empty() || self.stats.doc_count == 0 {
+            return Vec::new();
+        }
+
+        let n = self.stats.doc_count as f64;
+        let avgdl = if self.stats.total_tokens == 0 {
+            1.0
+        } else {
+            self.stats.total_tokens as f64 / n
+        };
+        let has_filter = !filter.is_empty();
+
+        // Collect active `(term_idx, idf, postings_slice)` entries.
+        let mut active_terms: Vec<(usize, f64, &[CompactPosting])> =
+            Vec::with_capacity(query_terms.len());
+        let mut total_postings = 0usize;
+        for (term_idx, term) in query_terms.iter().enumerate() {
+            let Some(entry) = self.terms.get(term.as_str()) else {
+                continue;
+            };
+            if entry.df == 0 || entry.len == 0 {
+                continue;
+            }
+            let df_f = entry.df as f64;
+            let ratio = ((n - df_f + 0.5) / (df_f + 0.5)).max(0.0);
+            let idf = (1.0 + ratio).ln();
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            let slice = &self.postings[start..end];
+            total_postings += slice.len();
+            active_terms.push((term_idx, idf, slice));
+        }
+
+        if active_terms.is_empty() {
+            return Vec::new();
+        }
+
+        // Fast path for single-term queries: postings are already unique per `doc_idx`!
+        if active_terms.len() == 1 {
+            let (term_idx, idf, slice) = active_terms[0];
+            let mut scored: Vec<(f64, u32)> = Vec::with_capacity(slice.len());
+            for p in slice {
+                if p.doc_len == 0 {
+                    continue;
+                }
+                let doc_i = p.doc_idx as usize;
+                if has_filter {
+                    let doc = &self.docs[doc_i];
+                    if !filter.matches(&doc.namespace, &doc.metadata) {
+                        continue;
+                    }
+                }
+                let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
+                let tf_f = f64::from(p.tf);
+                let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
+                if score > 0.0 {
+                    scored.push((score, p.doc_idx));
+                }
+            }
+            if scored.len() > limit {
+                scored.select_nth_unstable_by(limit, |a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                scored.truncate(limit);
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let term_str = &query_terms[term_idx];
+            return scored
+                .into_iter()
+                .map(|(score, doc_idx)| Bm25RankedDoc {
+                    doc_idx,
+                    score,
+                    matched_terms: vec![term_str.clone()],
+                })
+                .collect();
+        }
+
+        // Zero-per-doc-allocation fast path for queries with <= 64 unique terms (99.99%+ of queries):
+        // tracks matched terms in a compact `u64` bitmask and uses a flat dense table whenever
+        // postings density beats hashing.
+        if query_terms.len() <= 64 {
+            #[derive(Clone, Copy)]
+            struct FastAccum {
+                doc_idx: u32,
+                length_norm: f64,
+                score: f64,
+                term_mask: u64,
+            }
+
+            let mut accums: Vec<FastAccum> =
+                Vec::with_capacity(total_postings.min(self.docs.len()));
+
+            if total_postings.saturating_mul(4) >= self.docs.len() {
+                let mut doc_to_pos: Vec<u32> = vec![u32::MAX; self.docs.len()];
+                for (term_idx, idf, slice) in active_terms {
+                    let bit = 1u64 << term_idx;
+                    for p in slice {
+                        if p.doc_len == 0 {
+                            continue;
+                        }
+                        let doc_i = p.doc_idx as usize;
+                        let pos = doc_to_pos[doc_i];
+                        if pos != u32::MAX {
+                            let acc = &mut accums[pos as usize];
+                            let tf_f = f64::from(p.tf);
+                            acc.score +=
+                                idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
+                            acc.term_mask |= bit;
+                        } else {
+                            if has_filter {
+                                let doc = &self.docs[doc_i];
+                                if !filter.matches(&doc.namespace, &doc.metadata) {
+                                    continue;
+                                }
+                            }
+                            let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
+                            let tf_f = f64::from(p.tf);
+                            let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
+                            doc_to_pos[doc_i] = accums.len() as u32;
+                            accums.push(FastAccum {
+                                doc_idx: p.doc_idx,
+                                length_norm,
+                                score,
+                                term_mask: bit,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let mut doc_to_pos: HashMap<u32, u32> =
+                    HashMap::with_capacity(total_postings.min(self.docs.len()));
+                for (term_idx, idf, slice) in active_terms {
+                    let bit = 1u64 << term_idx;
+                    for p in slice {
+                        if p.doc_len == 0 {
+                            continue;
+                        }
+                        if let Some(&pos) = doc_to_pos.get(&p.doc_idx) {
+                            let acc = &mut accums[pos as usize];
+                            let tf_f = f64::from(p.tf);
+                            acc.score +=
+                                idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
+                            acc.term_mask |= bit;
+                        } else {
+                            let doc_i = p.doc_idx as usize;
+                            if has_filter {
+                                let doc = &self.docs[doc_i];
+                                if !filter.matches(&doc.namespace, &doc.metadata) {
+                                    continue;
+                                }
+                            }
+                            let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
+                            let tf_f = f64::from(p.tf);
+                            let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
+                            doc_to_pos.insert(p.doc_idx, accums.len() as u32);
+                            accums.push(FastAccum {
+                                doc_idx: p.doc_idx,
+                                length_norm,
+                                score,
+                                term_mask: bit,
+                            });
+                        }
+                    }
+                }
+            }
+
+            accums.retain(|a| a.score > 0.0);
+            if accums.len() > limit {
+                accums.select_nth_unstable_by(limit, |a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.doc_idx.cmp(&b.doc_idx))
+                });
+                accums.truncate(limit);
+            }
+            accums.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.doc_idx.cmp(&b.doc_idx))
+            });
+
+            return accums
+                .into_iter()
+                .map(|acc| {
+                    let mut mask = acc.term_mask;
+                    let mut matched_terms = Vec::with_capacity(mask.count_ones() as usize);
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        matched_terms.push(query_terms[idx].clone());
+                        mask &= mask - 1;
+                    }
+                    Bm25RankedDoc {
+                        doc_idx: acc.doc_idx,
+                        score: acc.score,
+                        matched_terms,
+                    }
+                })
+                .collect();
+        }
+
+        // General path for arbitrarily long queries (> 64 unique terms): zero query-length cap.
+        struct DocAccum {
+            doc_idx: u32,
+            length_norm: f64,
+            score: f64,
+            term_indices: Vec<usize>,
+        }
+
+        let mut accums: Vec<DocAccum> = Vec::with_capacity(total_postings.min(self.docs.len()));
+        let mut doc_to_pos: HashMap<u32, usize> =
+            HashMap::with_capacity(total_postings.min(self.docs.len()));
+
+        for (term_idx, idf, slice) in active_terms {
+            for p in slice {
+                if p.doc_len == 0 {
+                    continue;
+                }
+                if let Some(&pos) = doc_to_pos.get(&p.doc_idx) {
+                    let acc = &mut accums[pos];
+                    let tf_f = f64::from(p.tf);
+                    acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
+                    acc.term_indices.push(term_idx);
+                } else {
+                    let doc_i = p.doc_idx as usize;
+                    if has_filter {
+                        let doc = &self.docs[doc_i];
+                        if !filter.matches(&doc.namespace, &doc.metadata) {
+                            continue;
+                        }
+                    }
+                    let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
+                    let tf_f = f64::from(p.tf);
+                    let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
+                    let pos = accums.len();
+                    doc_to_pos.insert(p.doc_idx, pos);
+                    let mut term_indices = Vec::with_capacity(4);
+                    term_indices.push(term_idx);
+                    accums.push(DocAccum {
+                        doc_idx: p.doc_idx,
+                        length_norm,
+                        score,
+                        term_indices,
+                    });
+                }
+            }
+        }
+
+        accums.retain(|a| a.score > 0.0);
+        if accums.len() > limit {
+            accums.select_nth_unstable_by(limit, |a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.doc_idx.cmp(&b.doc_idx))
+            });
+            accums.truncate(limit);
+        }
+        accums.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_idx.cmp(&b.doc_idx))
+        });
+
+        accums
+            .into_iter()
+            .map(|acc| Bm25RankedDoc {
+                doc_idx: acc.doc_idx,
+                score: acc.score,
+                matched_terms: acc
+                    .term_indices
+                    .into_iter()
+                    .map(|idx| query_terms[idx].clone())
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+// ============================================================================
+// LoadedVector: Contiguous Vector Slab + Flat CSR HNSW Graph + Bitset Visited
+// ============================================================================
+
+#[derive(Debug)]
+enum VectorSlab {
+    Empty,
+    Fp32 {
+        norms: Vec<f32>,
+        data: Vec<f32>,
+    },
+    Sq8 {
+        params: Vec<Sq8Params>,
+        codes: Vec<u8>,
+    },
+    Mixed {
+        vectors: Vec<Option<StoredVector>>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct UpperLayerCsr {
+    /// Sorted ascending by `node_slot`: `(node_slot, offset, len)`.
+    nodes: Vec<(u32, u32, u32)>,
+    neighbors: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct LoadedVector {
+    meta: Option<VectorIndexMeta>,
+    dim: usize,
+    doc_ids: Vec<String>,
+    slab: VectorSlab,
+    entry_slot: Option<u32>,
+    l0_offsets: Vec<u32>,
+    l0_neighbors: Vec<u32>,
+    upper_layers: Vec<UpperLayerCsr>,
+}
+
+impl LoadedVector {
+    fn load<K: KvRead + ?Sized>(index: &VectorIndex, kv: &K) -> Result<Self, IndexError> {
+        let meta = match kv.get(&index.vmeta_key())? {
+            None => None,
+            Some(bytes) => Some(VectorIndexMeta::decode(&bytes)?),
+        };
+        let Some(meta) = meta else {
+            return Ok(Self::empty(None));
+        };
+        if meta.count == 0 {
+            return Ok(Self::empty(Some(meta)));
+        }
+        let dim = meta.dim as usize;
+
+        // 1. Scan `vdoc/<u64_be>` -> strictly ascending `internal_ids` + `doc_ids`.
+        let vdoc_prefix = index.vdoc_prefix();
+        let vdoc_rows = kv.scan_prefix(&vdoc_prefix)?;
+        if vdoc_rows.len() > u32::MAX as usize {
+            return Err(IndexError::Codec(
+                "vector node count exceeds u32::MAX".to_string(),
+            ));
+        }
+        let num_nodes = vdoc_rows.len();
+        let mut internal_ids: Vec<u64> = Vec::with_capacity(num_nodes);
+        let mut doc_ids: Vec<String> = Vec::with_capacity(num_nodes);
+        for (key, val) in vdoc_rows {
+            if key.len() != vdoc_prefix.len() + 8 {
+                return Err(IndexError::Codec(
+                    "malformed vdoc key length while loading cache snapshot".to_string(),
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&key[vdoc_prefix.len()..]);
+            let id = u64::from_be_bytes(id_bytes);
+            let doc_id = String::from_utf8(val)
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc for id {id}: {e}")))?;
+            internal_ids.push(id);
+            doc_ids.push(doc_id);
+        }
+
+        // 2. Scan `vvec/<u64_be>` and pack into a contiguous `VectorSlab` (Sq8 / Fp32 / Mixed).
+        let vvec_prefix = index.vvec_prefix();
+        let vvec_rows = kv.scan_prefix(&vvec_prefix)?;
+        let mut decoded_slots: Vec<Option<StoredVector>> = vec![None; num_nodes];
+        let mut all_sq8 = num_nodes > 0;
+        let mut all_fp32 = num_nodes > 0;
+        let mut loaded_count = 0usize;
+
+        for (key, val) in vvec_rows {
+            if key.len() != vvec_prefix.len() + 8 {
+                return Err(IndexError::Codec(
+                    "malformed vvec key length while loading cache snapshot".to_string(),
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&key[vvec_prefix.len()..]);
+            let id = u64::from_be_bytes(id_bytes);
+            let Some(slot) = resolve_slot(&internal_ids, id) else {
+                return Err(IndexError::Codec(format!(
+                    "missing vdoc entry for internal vector id {id}"
+                )));
+            };
+            let stored = decode_stored_vector(&val, dim)?;
+            match &stored {
+                StoredVector::Sq8 { .. } => {
+                    all_fp32 = false;
+                }
+                StoredVector::Fp32 { .. } => {
+                    all_sq8 = false;
+                }
+                StoredVector::Sq8WithFp32 { .. } => {
+                    all_sq8 = false;
+                    all_fp32 = false;
+                }
+            }
+            if decoded_slots[slot as usize].is_none() {
+                loaded_count += 1;
+            }
+            decoded_slots[slot as usize] = Some(stored);
+        }
+
+        let slab = if num_nodes == 0 {
+            VectorSlab::Empty
+        } else if loaded_count == num_nodes && all_sq8 {
+            let mut params = Vec::with_capacity(num_nodes);
+            let mut codes = Vec::with_capacity(num_nodes.saturating_mul(dim));
+            for slot_vec in decoded_slots {
+                if let Some(StoredVector::Sq8 {
+                    params: p,
+                    codes: c,
+                    ..
+                }) = slot_vec
+                {
+                    params.push(p);
+                    codes.extend_from_slice(&c);
+                }
+            }
+            VectorSlab::Sq8 { params, codes }
+        } else if loaded_count == num_nodes && all_fp32 {
+            let mut norms = Vec::with_capacity(num_nodes);
+            let mut data = Vec::with_capacity(num_nodes.saturating_mul(dim));
+            for slot_vec in decoded_slots {
+                if let Some(StoredVector::Fp32 { norm, values }) = slot_vec {
+                    norms.push(norm);
+                    data.extend_from_slice(&values);
+                }
+            }
+            VectorSlab::Fp32 { norms, data }
+        } else {
+            VectorSlab::Mixed {
+                vectors: decoded_slots,
+            }
+        };
+
+        let entry_slot = meta
+            .entry_point
+            .and_then(|ep| resolve_slot(&internal_ids, ep));
+
+        // 3. Load CSR HNSW adjacency lists only when HNSW traversal is active (> EXACT_SCAN_THRESHOLD).
+        let (l0_offsets, l0_neighbors, upper_layers) = if meta.count > EXACT_SCAN_THRESHOLD {
+            let vnode_prefix = index.vnode_prefix();
+            let vnode_rows = kv.scan_prefix(&vnode_prefix)?;
+            let mut l0_lists: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+            let mut upper: Vec<UpperLayerCsr> = (0..meta.max_level as usize)
+                .map(|_| UpperLayerCsr::default())
+                .collect();
+            let mut raw_nb: Vec<u64> = Vec::with_capacity(64);
+            let mut total_l0_edges = 0usize;
+
+            for (key, val) in vnode_rows {
+                if key.len() != vnode_prefix.len() + 10 || key[vnode_prefix.len() + 8] != b'/' {
+                    return Err(IndexError::Codec(
+                        "malformed vnode key length while loading cache snapshot".to_string(),
+                    ));
+                }
+                let mut id_bytes = [0u8; 8];
+                id_bytes.copy_from_slice(&key[vnode_prefix.len()..vnode_prefix.len() + 8]);
+                let id = u64::from_be_bytes(id_bytes);
+                let level = key[vnode_prefix.len() + 9];
+                let Some(slot) = resolve_slot(&internal_ids, id) else {
+                    continue;
+                };
+                decode_neighbors_into(&val, &mut raw_nb)?;
+
+                if level == 0 {
+                    let list = &mut l0_lists[slot as usize];
+                    list.reserve(raw_nb.len());
+                    for &nb_id in &raw_nb {
+                        if let Some(nb_slot) = resolve_slot(&internal_ids, nb_id) {
+                            list.push(nb_slot);
+                        }
+                    }
+                    total_l0_edges += list.len();
+                } else {
+                    let upper_idx = (level - 1) as usize;
+                    if upper_idx >= upper.len() {
+                        upper.resize_with(upper_idx + 1, UpperLayerCsr::default);
+                    }
+                    let layer = &mut upper[upper_idx];
+                    let off = u32::try_from(layer.neighbors.len()).map_err(|_| {
+                        IndexError::Codec("HNSW upper-layer edge count exceeds u32::MAX".to_string())
+                    })?;
+                    for &nb_id in &raw_nb {
+                        if let Some(nb_slot) = resolve_slot(&internal_ids, nb_id) {
+                            layer.neighbors.push(nb_slot);
+                        }
+                    }
+                    let len = (layer.neighbors.len() as u32).saturating_sub(off);
+                    layer.nodes.push((slot, off, len));
+                }
+            }
+
+            let mut l0_offsets = Vec::with_capacity(num_nodes + 1);
+            let mut l0_neighbors = Vec::with_capacity(total_l0_edges);
+            l0_offsets.push(0u32);
+            for list in l0_lists {
+                l0_neighbors.extend_from_slice(&list);
+                let off = u32::try_from(l0_neighbors.len()).map_err(|_| {
+                    IndexError::Codec("HNSW layer-0 edge count exceeds u32::MAX".to_string())
+                })?;
+                l0_offsets.push(off);
+            }
+
+            for layer in &mut upper {
+                layer.nodes.sort_by_key(|&(slot, _, _)| slot);
+            }
+
+            (l0_offsets, l0_neighbors, upper)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        Ok(Self {
+            meta: Some(meta),
+            dim,
+            doc_ids,
+            slab,
+            entry_slot,
+            l0_offsets,
+            l0_neighbors,
+            upper_layers,
+        })
+    }
+
+    fn empty(meta: Option<VectorIndexMeta>) -> Self {
+        Self {
+            meta,
+            dim: meta.map(|m| m.dim as usize).unwrap_or(0),
+            doc_ids: Vec::new(),
+            slab: VectorSlab::Empty,
+            entry_slot: None,
+            l0_offsets: Vec::new(),
+            l0_neighbors: Vec::new(),
+            upper_layers: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        self.doc_ids.len()
+    }
+
+    #[inline]
+    fn distance_to_slot(
+        &self,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        slot: u32,
+    ) -> Option<f32> {
+        let idx = slot as usize;
+        match &self.slab {
+            VectorSlab::Empty => None,
+            VectorSlab::Sq8 { params, codes } => {
+                let start = idx * self.dim;
+                Some(sq8_distance(
+                    metric,
+                    qv,
+                    params[idx],
+                    &codes[start..start + self.dim],
+                ))
+            }
+            VectorSlab::Fp32 { norms, data } => {
+                let start = idx * self.dim;
+                Some(metric_distance(
+                    metric,
+                    qv.values,
+                    qv.norm,
+                    &data[start..start + self.dim],
+                    norms[idx],
+                ))
+            }
+            VectorSlab::Mixed { vectors } => vectors[idx]
+                .as_ref()
+                .map(|v| stored_distance(metric, qv, v)),
+        }
+    }
+
+    #[inline]
+    fn layer_neighbors(&self, slot: u32, level: u8) -> &[u32] {
+        if level == 0 {
+            let idx = slot as usize;
+            if idx + 1 >= self.l0_offsets.len() {
+                return &[];
+            }
+            let start = self.l0_offsets[idx] as usize;
+            let end = self.l0_offsets[idx + 1] as usize;
+            &self.l0_neighbors[start..end]
+        } else {
+            let upper_idx = (level - 1) as usize;
+            let Some(layer) = self.upper_layers.get(upper_idx) else {
+                return &[];
+            };
+            match layer.nodes.binary_search_by_key(&slot, |&(s, _, _)| s) {
+                Ok(pos) => {
+                    let (_, off, len) = layer.nodes[pos];
+                    &layer.neighbors[off as usize..(off + len) as usize]
+                }
+                Err(_) => &[],
+            }
+        }
+    }
+
+    fn validate_query(&self, expected_metric: DistanceMetric, query: &[f32]) -> Result<Option<VectorIndexMeta>, IndexError> {
+        let Some(meta) = self.meta else {
+            return Ok(None);
+        };
+        if meta.count == 0 {
+            return Ok(None);
+        }
+        if meta.dim as usize != query.len() {
+            return Err(IndexError::DimensionMismatch {
+                expected: meta.dim as usize,
+                actual: query.len(),
+            });
+        }
+        if meta.metric != expected_metric {
+            return Err(IndexError::MetricMismatch {
+                expected: meta.metric,
+                actual: expected_metric,
+            });
+        }
+        Ok(Some(meta))
+    }
+
+    fn search_slots(
+        &self,
+        expected_metric: DistanceMetric,
+        query: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(u32, f32)>, IndexError> {
+        let Some(meta) = self.validate_query(expected_metric, query)? else {
+            return Ok(Vec::new());
+        };
+        let qv = QueryVector::new(query);
+
+        if meta.count <= EXACT_SCAN_THRESHOLD {
+            let mut scored: Vec<(f32, u32)> = Vec::with_capacity(self.num_nodes());
+            for slot in 0..self.num_nodes() as u32 {
+                if let Some(d) = self.distance_to_slot(meta.metric, &qv, slot) {
+                    scored.push((d, slot));
+                }
+            }
+            scored.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
+            });
+            scored.truncate(limit);
+            return Ok(scored.into_iter().map(|(d, s)| (s, d)).collect());
+        }
+
+        let Some(entry_slot) = self.entry_slot else {
+            return Ok(Vec::new());
+        };
+
+        let (curr_ep, curr_dist) = if meta.max_level > 0 {
+            self.greedy_descend(meta.metric, &qv, entry_slot, meta.max_level, 1)
+        } else {
+            (entry_slot, self.distance_to_slot(meta.metric, &qv, entry_slot))
+        };
+
+        let ef = effective_ef_search(meta.count, limit);
+        let raw_hits = self.search_layer(meta.metric, &qv, curr_ep, curr_dist, ef, 0);
+
+        let mut hits: Vec<(f32, u32)> = raw_hits.into_iter().take(limit).collect();
+        hits.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
+        });
+        Ok(hits.into_iter().map(|(d, s)| (s, d)).collect())
+    }
+
+    fn search_slots_filtered<F>(
+        &self,
+        expected_metric: DistanceMetric,
+        query: &[f32],
+        limit: usize,
+        mut predicate: F,
+    ) -> Result<Vec<(u32, f32)>, IndexError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let Some(meta) = self.validate_query(expected_metric, query)? else {
+            return Ok(Vec::new());
+        };
+        let qv = QueryVector::new(query);
+
+        if meta.count <= EXACT_SCAN_THRESHOLD {
+            let mut scored: Vec<(f32, u32)> = Vec::new();
+            for slot in 0..self.num_nodes() as u32 {
+                if !predicate(slot) {
+                    continue;
+                }
+                if let Some(d) = self.distance_to_slot(meta.metric, &qv, slot) {
+                    scored.push((d, slot));
+                }
+            }
+            scored.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
+            });
+            scored.truncate(limit);
+            return Ok(scored.into_iter().map(|(d, s)| (s, d)).collect());
+        }
+
+        let Some(entry_slot) = self.entry_slot else {
+            return Ok(Vec::new());
+        };
+
+        let (curr_ep, curr_dist) = if meta.max_level > 0 {
+            self.greedy_descend(meta.metric, &qv, entry_slot, meta.max_level, 1)
+        } else {
+            (entry_slot, self.distance_to_slot(meta.metric, &qv, entry_slot))
+        };
+
+        let ef = effective_ef_search(meta.count, limit);
+        let mut hits =
+            self.search_layer_filtered(meta.metric, &qv, curr_ep, curr_dist, ef, 0, &mut predicate);
+
+        hits.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
+        });
+        hits.truncate(limit);
+        Ok(hits.into_iter().map(|(d, s)| (s, d)).collect())
+    }
+
+    fn greedy_descend(
+        &self,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        start_slot: u32,
+        from_level: u8,
+        to_level: u8,
+    ) -> (u32, Option<f32>) {
+        let mut curr_slot = start_slot;
+        let mut curr_dist_opt = self.distance_to_slot(metric, qv, curr_slot);
+        let mut curr_dist = curr_dist_opt.unwrap_or(f32::INFINITY);
+
+        for lc in (to_level..=from_level).rev() {
+            loop {
+                let neighbors = self.layer_neighbors(curr_slot, lc);
+                let mut best_slot = curr_slot;
+                let mut best_dist = curr_dist;
+                let mut best_found = curr_dist_opt.is_some();
+
+                for &nb_slot in neighbors {
+                    let Some(d) = self.distance_to_slot(metric, qv, nb_slot) else {
+                        continue;
+                    };
+                    if d.total_cmp(&best_dist) == Ordering::Less
+                        || (d.total_cmp(&best_dist) == Ordering::Equal && nb_slot < best_slot)
+                    {
+                        best_dist = d;
+                        best_slot = nb_slot;
+                        best_found = true;
+                    }
+                }
+                if best_slot == curr_slot {
+                    break;
+                }
+                curr_slot = best_slot;
+                curr_dist = best_dist;
+                curr_dist_opt = if best_found { Some(best_dist) } else { None };
+            }
+        }
+
+        (curr_slot, curr_dist_opt)
+    }
+
+    fn search_layer(
+        &self,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_slot: u32,
+        entry_dist: Option<f32>,
+        ef: usize,
+        level: u8,
+    ) -> Vec<(f32, u32)> {
+        let mut visited = VisitedBitset::new(self.num_nodes());
+        let mut candidates: BinaryHeap<MinSlotCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut results: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
+
+        if let Some(ep_dist) = entry_dist {
+            visited.insert(entry_slot);
+            candidates.push(MinSlotCand {
+                dist: ep_dist,
+                slot: entry_slot,
+            });
+            results.push(MaxSlotCand {
+                dist: ep_dist,
+                slot: entry_slot,
+            });
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && results.len() >= ef {
+                break;
+            }
+
+            for &nb_slot in self.layer_neighbors(curr.slot, level) {
+                if !visited.insert(nb_slot) {
+                    continue;
+                }
+                let Some(d) = self.distance_to_slot(metric, qv, nb_slot) else {
+                    continue;
+                };
+                let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || results.len() < ef {
+                    candidates.push(MinSlotCand {
+                        dist: d,
+                        slot: nb_slot,
+                    });
+                    results.push(MaxSlotCand {
+                        dist: d,
+                        slot: nb_slot,
+                    });
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        let mut sorted: Vec<(f32, u32)> = results.into_iter().map(|c| (c.dist, c.slot)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        sorted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_filtered<F>(
+        &self,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_slot: u32,
+        entry_dist: Option<f32>,
+        ef: usize,
+        level: u8,
+        predicate: &mut F,
+    ) -> Vec<(f32, u32)>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut visited = VisitedBitset::new(self.num_nodes());
+        let mut candidates: BinaryHeap<MinSlotCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut matched: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
+
+        if let Some(ep_dist) = entry_dist {
+            visited.insert(entry_slot);
+            candidates.push(MinSlotCand {
+                dist: ep_dist,
+                slot: entry_slot,
+            });
+            if predicate(entry_slot) {
+                matched.push(MaxSlotCand {
+                    dist: ep_dist,
+                    slot: entry_slot,
+                });
+            }
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && matched.len() >= ef {
+                break;
+            }
+
+            for &nb_slot in self.layer_neighbors(curr.slot, level) {
+                if !visited.insert(nb_slot) {
+                    continue;
+                }
+                let Some(d) = self.distance_to_slot(metric, qv, nb_slot) else {
+                    continue;
+                };
+                let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || matched.len() < ef {
+                    candidates.push(MinSlotCand {
+                        dist: d,
+                        slot: nb_slot,
+                    });
+                    if predicate(nb_slot) {
+                        matched.push(MaxSlotCand {
+                            dist: d,
+                            slot: nb_slot,
+                        });
+                        if matched.len() > ef {
+                            matched.pop();
+                        }
+                    }
+                }
+            }
+        }
+
+        matched.into_iter().map(|c| (c.dist, c.slot)).collect()
+    }
+}
+
+#[inline]
+fn resolve_slot(internal_ids: &[u64], id: u64) -> Option<u32> {
+    if let Some(&first) = internal_ids.first() {
+        if let Some(delta) = id.checked_sub(first) {
+            if let Ok(idx) = usize::try_from(delta) {
+                if internal_ids.get(idx) == Some(&id) {
+                    return u32::try_from(idx).ok();
+                }
+            }
+        }
+    }
+    internal_ids
+        .binary_search(&id)
+        .ok()
+        .and_then(|i| u32::try_from(i).ok())
+}
+
+struct VisitedBitset {
+    words: Vec<u64>,
+}
+
+impl VisitedBitset {
+    #[inline]
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            words: vec![0u64; num_nodes.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        let prev = self.words[word];
+        if (prev & mask) != 0 {
+            false
+        } else {
+            self.words[word] = prev | mask;
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MinSlotCand {
+    dist: f32,
+    slot: u32,
+}
+
+impl PartialEq for MinSlotCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.dist.total_cmp(&other.dist) == Ordering::Equal
+    }
+}
+
+impl Eq for MinSlotCand {}
+
+impl PartialOrd for MinSlotCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinSlotCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .dist
+            .total_cmp(&self.dist)
+            .then_with(|| other.slot.cmp(&self.slot))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MaxSlotCand {
+    dist: f32,
+    slot: u32,
+}
+
+impl PartialEq for MaxSlotCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.dist.total_cmp(&other.dist) == Ordering::Equal
+    }
+}
+
+impl Eq for MaxSlotCand {}
+
+impl PartialOrd for MaxSlotCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MaxSlotCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.slot.cmp(&other.slot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hybrid::{HybridDoc, HybridIndex, HybridQuery, TemporalBoost};
+    use crate::kv::MemKv;
+    use crate::vector::VectorQuantization;
+    use serde_json::json;
+
+    #[test]
+    fn lru_eviction_and_hit_miss_accounting() {
+        let cache = HybridReadCache::with_capacity(2);
+        let scope = IndexScope::for_tenant("lru", "mem").unwrap();
+        let idx = HybridIndex::cosine_sq8(scope.clone());
+
+        let mut kv1 = MemKv::new();
+        idx.upsert(
+            &mut kv1,
+            HybridDoc {
+                id: "d1".into(),
+                text: "alpha beta".into(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                namespace: "ns".into(),
+                metadata: json!({}),
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let r1 = kv1.root_fingerprint();
+
+        let mut kv2 = kv1.fork();
+        idx.upsert(
+            &mut kv2,
+            HybridDoc {
+                id: "d2".into(),
+                text: "beta gamma".into(),
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                namespace: "ns".into(),
+                metadata: json!({}),
+                created_at_ms: 2,
+            },
+        )
+        .unwrap();
+        let r2 = kv2.root_fingerprint();
+
+        let mut kv3 = kv2.fork();
+        idx.upsert(
+            &mut kv3,
+            HybridDoc {
+                id: "d3".into(),
+                text: "gamma delta".into(),
+                embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+                namespace: "ns".into(),
+                metadata: json!({}),
+                created_at_ms: 3,
+            },
+        )
+        .unwrap();
+        let r3 = kv3.root_fingerprint();
+
+        let q = HybridQuery::hybrid("beta", vec![1.0, 0.0, 0.0, 0.0], 5);
+
+        // Miss r1, miss r2 -> cache holds {r1, r2}.
+        let _ = idx.search_cached(&kv1, &cache, r1, &q).unwrap();
+        let _ = idx.search_cached(&kv2, &cache, r2, &q).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+
+        // Touch r1 so r2 becomes LRU!
+        let _ = idx.search_cached(&kv1, &cache, r1, &q).unwrap();
+        assert_eq!(cache.hits(), 1);
+
+        // Insert r3 -> evicts r2, retains r1 and r3!
+        let _ = idx.search_cached(&kv3, &cache, r3, &q).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(&scope, r1));
+        assert!(!cache.contains(&scope, r2));
+        assert!(cache.contains(&scope, r3));
+    }
+
+    #[test]
+    fn concurrent_readers_produce_exact_results_under_shared_cache() {
+        let mut kv = MemKv::new();
+        let idx = HybridIndex::with_quantization(
+            IndexScope::for_tenant("conc", "mem").unwrap(),
+            DistanceMetric::Cosine,
+            VectorQuantization::Sq8,
+        );
+        for i in 0..80usize {
+            let mut emb = vec![0.0_f32; 16];
+            emb[i % 16] = 1.0;
+            emb[(i + 3) % 16] += 0.25;
+            idx.upsert(
+                &mut kv,
+                HybridDoc {
+                    id: format!("doc_{i:03}"),
+                    text: format!("concurrent cow cache benchmark topic_{} item_{i}", i % 8),
+                    embedding: Some(emb),
+                    namespace: format!("ns_{}", i % 2),
+                    metadata: json!({"bucket": i % 4}),
+                    created_at_ms: 10_000 + i as u64,
+                },
+            )
+            .unwrap();
+        }
+
+        let root = kv.root_fingerprint();
+        let cache = Arc::new(HybridReadCache::new());
+        let mut q = HybridQuery::hybrid("cow cache topic_3", vec![0.1; 16], 10);
+        q.temporal_boost = Some(TemporalBoost {
+            reference_time_ms: 20_000,
+            half_life_ms: 5_000,
+            weight: 0.25,
+        });
+        let expected = idx.search(&kv, &q).unwrap();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let kv_ref = &kv;
+                let idx_ref = &idx;
+                let cache_ref = Arc::clone(&cache);
+                let q_ref = &q;
+                let exp_ref = &expected;
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        let got = idx_ref
+                            .search_cached(kv_ref, &cache_ref, root, q_ref)
+                            .unwrap();
+                        assert_eq!(&got, exp_ref);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(cache.len(), 1);
+        assert!(cache.hits() >= 190);
+    }
+}

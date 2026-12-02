@@ -23,8 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bm25::{Bm25Index, DocMeta, SearchFilter};
+use crate::cache::HybridReadCache;
 use crate::kv::{KvRead, KvWrite};
-use crate::vector::{validate_vector, DistanceMetric, VectorIndex};
+use crate::vector::{
+    validate_vector, DistanceMetric, VectorIndex, VectorIndexConfig, VectorQuantization,
+};
 use crate::{validate_doc_id, IndexError, IndexScope};
 
 /// Standard Cormack, Clarke & Buettcher (2009) Reciprocal Rank Fusion constant.
@@ -152,10 +155,41 @@ impl HybridIndex {
         Self::new(scope, DistanceMetric::Cosine)
     }
 
+    /// Creates a hybrid index handle with an explicit vector distance `metric` and `quantization`.
+    pub fn with_quantization(
+        scope: IndexScope,
+        metric: DistanceMetric,
+        quantization: VectorQuantization,
+    ) -> Self {
+        Self {
+            bm25: Bm25Index::new(scope.clone()),
+            vector: VectorIndex::with_quantization(scope, metric, quantization),
+        }
+    }
+
+    /// Creates a hybrid index handle configured with an explicit [`VectorIndexConfig`].
+    pub fn with_vector_config(scope: IndexScope, config: VectorIndexConfig) -> Self {
+        Self {
+            bm25: Bm25Index::new(scope.clone()),
+            vector: VectorIndex::with_config(scope, config),
+        }
+    }
+
+    /// Creates a cosine-similarity hybrid index handle using `SQ8` scalar quantization.
+    pub fn cosine_sq8(scope: IndexScope) -> Self {
+        Self::with_quantization(scope, DistanceMetric::Cosine, VectorQuantization::Sq8)
+    }
+
     /// Returns the index's key-prefix scope.
     #[inline]
     pub fn scope(&self) -> &IndexScope {
         self.bm25.scope()
+    }
+
+    /// Returns the configured write-path vector quantization mode.
+    #[inline]
+    pub fn quantization(&self) -> VectorQuantization {
+        self.vector.quantization()
     }
 
     /// Returns a handle to the underlying BM25 sub-index.
@@ -298,29 +332,57 @@ impl HybridIndex {
             created_at_ms: u64,
         }
 
-        let defer_vector_doc_meta = filter.is_empty() && query.temporal_boost.is_none();
+        let defer_doc_meta = filter.is_empty() && query.temporal_boost.is_none();
         let mut merged: HashMap<String, Accumulator> = HashMap::new();
 
-        // 1. BM25 retrieval leg.
+        // 1. BM25 retrieval leg (defers DocMeta JSON decodes when unfiltered + no temporal boost).
         if let Some(text) = text_query {
-            let bm25_hits = self.bm25.search_bm25(kv, text, &filter, candidate_limit)?;
-            for (idx, hit) in bm25_hits.into_iter().enumerate() {
-                let rank = idx + 1;
-                merged.insert(
-                    hit.doc_id,
-                    Accumulator {
-                        bm25_score: Some(hit.score),
-                        bm25_rank: Some(rank),
-                        vector_score: None,
-                        vector_distance: None,
-                        vector_rank: None,
-                        matched_terms: hit.matched_terms,
-                        doc_loaded: true,
-                        namespace: hit.namespace,
-                        metadata: hit.metadata,
-                        created_at_ms: hit.created_at_ms,
-                    },
-                );
+            if defer_doc_meta {
+                let bm25_hits = self
+                    .bm25
+                    .search_bm25_deferred(kv, text, candidate_limit)?;
+                for (idx, hit) in bm25_hits.into_iter().enumerate() {
+                    let rank = idx + 1;
+                    let (doc_loaded, namespace, metadata, created_at_ms) = match hit.loaded_doc {
+                        Some(doc) => (true, doc.namespace, doc.metadata, doc.created_at_ms),
+                        None => (false, String::new(), Value::Null, 0),
+                    };
+                    merged.insert(
+                        hit.doc_id,
+                        Accumulator {
+                            bm25_score: Some(hit.score),
+                            bm25_rank: Some(rank),
+                            vector_score: None,
+                            vector_distance: None,
+                            vector_rank: None,
+                            matched_terms: hit.matched_terms,
+                            doc_loaded,
+                            namespace,
+                            metadata,
+                            created_at_ms,
+                        },
+                    );
+                }
+            } else {
+                let bm25_hits = self.bm25.search_bm25(kv, text, &filter, candidate_limit)?;
+                for (idx, hit) in bm25_hits.into_iter().enumerate() {
+                    let rank = idx + 1;
+                    merged.insert(
+                        hit.doc_id,
+                        Accumulator {
+                            bm25_score: Some(hit.score),
+                            bm25_rank: Some(rank),
+                            vector_score: None,
+                            vector_distance: None,
+                            vector_rank: None,
+                            matched_terms: hit.matched_terms,
+                            doc_loaded: true,
+                            namespace: hit.namespace,
+                            metadata: hit.metadata,
+                            created_at_ms: hit.created_at_ms,
+                        },
+                    );
+                }
             }
         }
 
@@ -354,7 +416,7 @@ impl HybridIndex {
                     acc.vector_score = Some(vhit.score);
                     acc.vector_distance = Some(vhit.distance);
                     acc.vector_rank = Some(rank);
-                } else if defer_vector_doc_meta {
+                } else if defer_doc_meta {
                     // Defer DocMeta JSON decode until AFTER RRF ranking & truncation!
                     merged.insert(
                         vhit.doc_id,
@@ -432,6 +494,11 @@ impl HybridIndex {
             } else {
                 match self.bm25.get_document(kv, &doc_id)? {
                     Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
+                    None if acc.bm25_rank.is_some() => {
+                        return Err(IndexError::Codec(format!(
+                            "dangling posting references missing DocMeta '{doc_id}'"
+                        )));
+                    }
                     None => (String::new(), Value::Null, 0),
                 }
             };
@@ -452,10 +519,27 @@ impl HybridIndex {
         }
         Ok(hits)
     }
+
+    /// Executes a text-only, vector-only, or RRF-fused hybrid search accelerated by a
+    /// COW-root-keyed [`HybridReadCache`].
+    ///
+    /// `root_fingerprint` MUST uniquely identify the immutable KV snapshot (e.g. a COW B+Tree
+    /// root `BlockId` or [`crate::MemKv::root_fingerprint`]). On a cache hit, BM25, HNSW, RRF,
+    /// filtering, and temporal scoring run completely in memory over contiguous slabs with zero
+    /// KV deserialization while returning 100% bit-for-bit identical results to [`Self::search`].
+    pub fn search_cached<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        cache: &HybridReadCache,
+        root_fingerprint: [u8; 32],
+        query: &HybridQuery,
+    ) -> Result<Vec<HybridHit>, IndexError> {
+        cache.search_hybrid(self, kv, root_fingerprint, query)
+    }
 }
 
 #[inline]
-fn apply_temporal_boost(rrf_score: f64, created_at_ms: u64, boost: TemporalBoost) -> f64 {
+pub(crate) fn apply_temporal_boost(rrf_score: f64, created_at_ms: u64, boost: TemporalBoost) -> f64 {
     if boost.weight == 0.0 || boost.half_life_ms == 0 {
         return rrf_score;
     }

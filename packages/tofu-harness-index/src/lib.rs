@@ -56,6 +56,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bm25;
+pub mod cache;
 pub mod hybrid;
 pub mod kv;
 pub mod tokenizer;
@@ -64,13 +65,15 @@ pub mod vector;
 use serde::{Deserialize, Serialize};
 
 pub use bm25::{Bm25Index, CorpusStats, DocMeta, SearchFilter, SearchHit};
+pub use cache::{HybridReadCache, LoadedBranchIndex, DEFAULT_CACHE_CAPACITY};
 pub use hybrid::{HybridDoc, HybridHit, HybridIndex, HybridQuery, TemporalBoost, DEFAULT_RRF_K};
 pub use kv::{KvEntry, KvRead, KvWrite, MemKv};
 pub use tokenizer::{term_frequencies, tokenize};
 pub use vector::{
-    cosine_distance, dot_product, l2_norm, l2_squared, DistanceMetric, VectorHit, VectorIndex,
-    VectorIndexMeta, EXACT_SCAN_THRESHOLD, HNSW_EF_CONSTRUCTION, HNSW_EF_SEARCH, HNSW_M,
-    HNSW_M_MAX0,
+    cosine_distance, dot_f32_u8, dot_product, encode_sq8_with_fp32, l2_norm, l2_squared, sum_f32,
+    DistanceMetric, QuantizedVector, VectorHit, VectorIndex, VectorIndexConfig, VectorIndexMeta,
+    VectorQuantization, EXACT_SCAN_THRESHOLD, HNSW_EF_CONSTRUCTION, HNSW_EF_SEARCH, HNSW_M,
+    HNSW_M_MAX0, VEC_TAG_FP32, VEC_TAG_SQ8, VEC_TAG_SQ8_RERANK,
 };
 
 /// Explicit error taxonomy for all index operations.

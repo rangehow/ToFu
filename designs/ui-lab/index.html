@@ -295,6 +295,143 @@
       if (hint) hint.textContent = '';
     } else if (scene === 'onboarding') {
       mountOnboardingFixture();
+    } else if (scene === 'onboarding-api') {
+      const modal = document.createElement('div');
+      modal.id = 'onboardingModal';
+      modal.className = 'modal-overlay open';
+      modal.setAttribute('data-surface', 'onboarding');
+      modal.setAttribute('data-surface-owner', 'frontend/src/surfaces/onboarding/index.ts');
+      modal.innerHTML = `
+        <div class="stg-modal ob-modal" data-part="dialog">
+          <div class="stg-modal-header" data-part="header">
+            <span class="stg-modal-title">${tr('onboard.title', '欢迎使用 Tofu')}</span>
+            <button class="stg-modal-close" id="obCloseX" aria-label="Close">✕</button>
+          </div>
+          <div class="stg-modal-body" data-part="body">
+            <span class="ob-step-line">${tr('onboard.stepOf', '步骤 2 / 3').replace('{a}', '2').replace('{b}', '3')}</span>
+            <p class="stg-modal-desc">${tr('onboard.apiTitle', '填写服务商地址与 API Key，Tofu 会自动探测可用模型。')}</p>
+            <div class="stg-field">
+              <label>${tr('onboard.apiUrlLabel', 'API 地址')} <span class="stg-required">*</span></label>
+              <input type="text" id="obApiUrl" value="https://api.deepseek.com" placeholder="https://api.deepseek.com">
+              <span class="stg-hint">${tr('onboard.apiUrlHint', '兼容 OpenAI / Anthropic 协议的网关均可')}</span>
+            </div>
+            <div class="stg-field">
+              <label>${tr('onboard.apiKeyLabel', 'API Key')} <span class="stg-required">*</span></label>
+              <input type="password" id="obApiKey" value="sk-demo-key" placeholder="sk-...">
+            </div>
+            <div id="obApiStatus" class="stg-auto-status stg-auto-loading">${tr('onboard.apiProbing', '正在探测模型…')}</div>
+          </div>
+          <div class="stg-modal-footer" data-part="footer">
+            <button class="stg-btn-secondary" id="obBack">${tr('onboard.back', '上一步')}</button>
+            <button class="stg-btn-primary" id="obApiGo">${tr('onboard.apiProbe', '自动探测并保存')}</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+    } else if (scene === 'settings-subpanels') {
+      const modal = document.getElementById('settingsModal');
+      if (modal) modal.classList.add('open');
+      const content = modal?.querySelector('.settings-content');
+      if (content) {
+        content.innerHTML = `
+          <div class="settings-tab-panel active" style="display:block" data-surface="settings-subpanels">
+            <div class="stg-v2-intro">
+              <span class="settings-section-title">${lang === 'en' ? 'Providers & Model Controls' : '服务商与模型控制面'}</span>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button class="stg-v2-filter-chip active">${lang === 'en' ? 'All models' : '全部模型'}</button>
+                <button class="stg-v2-filter-chip">${lang === 'en' ? 'Reasoning' : '深度思考'}</button>
+              </div>
+            </div>
+            <div class="settings-row two-col" style="margin-bottom:14px">
+              <div class="settings-field">
+                <label>${lang === 'en' ? 'Custom dropdown' : '自定义下拉选择'}</label>
+                <button type="button" class="tofu-dd-trigger">Claude Sonnet 4.6</button>
+              </div>
+              <div class="settings-field">
+                <label>${lang === 'en' ? 'Auth source switch' : '扩展开关'}</label>
+                <label class="auth-src-switch" style="margin-top:4px"><input type="checkbox" checked><span class="auth-src-switch-track"><span class="auth-src-switch-thumb"></span></span></label>
+              </div>
+            </div>
+            <div class="stg-rnp-card" style="padding:14px;border-radius:10px;margin-bottom:14px">
+              <div style="font-weight:600;margin-bottom:4px">${lang === 'en' ? 'Access Matrix Rule' : '模型权限矩阵卡片'}</div>
+              <div style="font-size:12px;color:var(--s-ink-soft)">${lang === 'en' ? 'Should inherit theme surfaces in Dark, Light, and Tofu.' : '在暗色、亮色和豆腐模式下均应继承语义表面色。'}</div>
+            </div>
+            <div class="stg-local-deploy">
+              <button type="button" class="stg-local-preset" style="width:100%;display:flex">
+                <span>Ollama · Qwen 2.5 Coder 32B</span>
+              </button>
+            </div>
+          </div>
+        `;
+      }
+      const hint = document.getElementById('settingsFooterHint');
+      if (hint) hint.textContent = '';
+    } else if (scene === 'context-cards') {
+      populateConversationBar(true);
+      const chatInner = document.getElementById('chatInner');
+      if (chatInner) {
+        chatInner.innerHTML = `
+          <div class="message user" data-surface="conversation-context">
+            <div class="message-content">
+              <div class="reply-quote-badge">
+                <div class="reply-quote-badge-info">
+                  <span class="reply-quote-badge-name">${lang === 'en' ? 'Quoted reply excerpt' : '引用上文片段 · 架构重构讨论'}</span>
+                  <span class="reply-quote-badge-meta">${lang === 'en' ? 'Turn #2 · 142 chars' : '第 2 轮 · 142 字'}</span>
+                </div>
+              </div>
+              <div class="reply-quote-badge conv-ref-badge">
+                <div class="reply-quote-badge-info">
+                  <span class="reply-quote-badge-name">@ Rust Cutover Roadmap</span>
+                  <span class="reply-quote-badge-meta">${lang === 'en' ? 'Referenced conversation' : '引用对话 · 8 轮'}</span>
+                </div>
+              </div>
+              <div class="peer-msg-banner">
+                <span class="peer-msg-from">Worker · Rust Core</span>
+                <span>${lang === 'en' ? 'Shared contract update ready for verification.' : '已同步最新接口契约，请验证前端兼容。'}</span>
+              </div>
+              <div class="peer-msg-banner peer-msg-banner-operator">
+                <span class="peer-msg-from">Lead</span>
+                <span>${lang === 'en' ? 'Focus on token parity and bundle budget.' : '请优先收口样式 Token 债和首屏体积。'}</span>
+              </div>
+              <div class="forwarded-msg-banner">
+                <div class="forwarded-msg-head">
+                  <span class="forwarded-msg-label">${lang === 'en' ? 'Forwarded by Global Router' : '总负责人转发'}</span>
+                  <span class="forwarded-msg-answer">${lang === 'en' ? 'Approved Wave 2 frontend refactor' : '批准第二阶段前端架构与视觉升级'}</span>
+                </div>
+              </div>
+              <div class="brain-dispatch-card">
+                <div class="bdc-head">
+                  <span>Project Dispatch</span>
+                  <span class="bdc-answered">${lang === 'en' ? 'Verified' : '已确认'}</span>
+                  <span class="bdc-epic-id">epic-frontend-w2</span>
+                </div>
+                <div class="bdc-epic-title">${lang === 'en' ? 'Migrate onboarding & log-clean to lazy lit-html surfaces' : '将 Onboarding 与日志清理迁移为懒加载 lit-html 声明式 Surface'}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      const refContainer = document.getElementById('convRefContainer');
+      if (refContainer) {
+        refContainer.innerHTML = `
+          <div class="conv-ref-chip">
+            <span class="conv-ref-chip-icon">@</span>
+            <div class="conv-ref-chip-info">
+              <span class="conv-ref-chip-title">${lang === 'en' ? 'Rust Front Host Spec' : 'Rust Front Host 接口规范'}</span>
+              <span class="conv-ref-chip-id">conv_9a8b7c</span>
+            </div>
+            <button type="button" class="conv-ref-chip-remove">×</button>
+          </div>
+        `;
+      }
+      const banner = document.getElementById('logCleanBanner');
+      if (banner) {
+        banner.style.display = 'flex';
+        const infoEl = document.getElementById('logCleanInfo');
+        if (infoEl) infoEl.innerHTML = `<strong>${lang === 'en' ? 'Noise detected' : '检测到冗余日志'}</strong> · ${lang === 'en' ? 'Save 64% (4,820 chars)' : '可精简 64%（4,820 字符）'}`;
+        const detailsEl = document.getElementById('logCleanDetails');
+        if (detailsEl) detailsEl.innerHTML = '<span class="log-clean-tag">• ANSI escapes</span><span class="log-clean-tag">• Repeated trace frames</span>';
+      }
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
@@ -461,6 +598,14 @@
       ['onboarding-modal', '#onboardingModal .ob-modal'],
       ['onboarding-desc', '#onboardingModal .stg-modal-desc'],
       ['onboarding-skip', '#obSkip'],
+      ['onboarding-api-go', '#obApiGo'],
+      ['settings-dd-trigger', '#settingsModal.open .tofu-dd-trigger'],
+      ['settings-rnp-card', '#settingsModal.open .stg-rnp-card'],
+      ['context-brain-card', '.brain-dispatch-card .bdc-epic-title'],
+      ['context-peer-banner', '.peer-msg-banner .peer-msg-from'],
+      ['context-fwd-banner', '.forwarded-msg-banner .forwarded-msg-label'],
+      ['context-ref-chip', '.conv-ref-chip-title'],
+      ['log-clean-banner', '#logCleanBanner .log-clean-banner-info'],
       ['world-empty', '.w-empty'],
       ['world-classic', '.w-classic'],
     ];
@@ -489,10 +634,14 @@
         borderRadius: cs.borderRadius,
       };
       elements.push(entry);
-      if (theme === 'dark' && (name === 'settings-panel' || name === 'onboarding-modal') && bgLum > 0.35) {
+      if (
+        theme === 'dark' &&
+        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card'].includes(name) &&
+        bgLum > 0.35
+      ) {
         warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
       }
-      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty'].includes(name) && ratio < 4.5) {
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card'].includes(name) && ratio < 4.5) {
         warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
       }
     }

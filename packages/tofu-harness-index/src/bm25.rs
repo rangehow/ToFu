@@ -1,0 +1,693 @@
+//! Transactional KV-backed Okapi BM25 full-text inverted index.
+//!
+//! # Responsibility
+//!
+//! Stores corpus statistics, document metadata, exact document frequencies (`df`), and
+//! fine-grained per-`(term, doc)` postings strictly inside ordered key-value pairs under
+//! an [`IndexScope`] prefix.
+//!
+//! # Key Layout
+//!
+//! All keys share the scope prefix `<prefix>`:
+//! - `<prefix>/meta` -> 16-byte LE [`CorpusStats`] (`doc_count: u64`, `total_tokens: u64`)
+//! - `<prefix>/doc/<doc_id>` -> JSON [`DocMeta`]
+//! - `<prefix>/df/<term>` -> 8-byte LE `u64` (deleted when `df` reaches `0`)
+//! - `<prefix>/post/<term>\0<doc_id>` -> 4-byte LE `u32` term frequency (`tf`)
+//!
+//! # Why One Key Per `(term, doc)` Posting?
+//!
+//! In a Copy-on-Write (COW) B+Tree, updating a monolithic posting list rewrites the entire
+//! posting blob (and every page along its root-to-leaf path) on every single document insert.
+//! Storing one small key per `(term, doc)` mutates ONLY that document's term entries,
+//! minimizing COW page amplification while supporting O(1) branch forks and exact delta updates.
+//!
+//! # Scoring Formula
+//!
+//! Exact Okapi BM25 with protocol-standard constants `k1 = 1.2`, `b = 0.75` and
+//! Robertson-Sparck Jones IDF:
+//! `IDF(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::kv::{KvRead, KvWrite};
+use crate::tokenizer::{tokenize, tokenize_with_counts};
+use crate::{validate_doc_id, IndexError, IndexScope};
+
+/// Protocol-standard Okapi BM25 term-frequency saturation parameter.
+pub const BM25_K1: f64 = 1.2;
+
+/// Protocol-standard Okapi BM25 document-length normalization parameter.
+pub const BM25_B: f64 = 0.75;
+
+/// Corpus-wide statistics persisted at `<prefix>/meta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpusStats {
+    pub doc_count: u64,
+    pub total_tokens: u64,
+}
+
+impl CorpusStats {
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(&self.doc_count.to_le_bytes());
+        buf.extend_from_slice(&self.total_tokens.to_le_bytes());
+        buf
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+        if bytes.len() != 16 {
+            return Err(IndexError::Codec(format!(
+                "expected 16 bytes for BM25 corpus stats, got {}",
+                bytes.len()
+            )));
+        }
+        let mut d = [0u8; 8];
+        let mut t = [0u8; 8];
+        d.copy_from_slice(&bytes[0..8]);
+        t.copy_from_slice(&bytes[8..16]);
+        Ok(Self {
+            doc_count: u64::from_le_bytes(d),
+            total_tokens: u64::from_le_bytes(t),
+        })
+    }
+}
+
+/// Per-document metadata persisted at `<prefix>/doc/<doc_id>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocMeta {
+    pub doc_id: String,
+    pub token_len: u32,
+    /// Sorted list of unique indexed terms for O(|terms|) delete and update-diff.
+    pub terms: Vec<String>,
+    pub metadata: Value,
+    pub created_at_ms: u64,
+    pub namespace: String,
+}
+
+/// Exact structured filter applied to candidate documents during search.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    /// Optional exact namespace match.
+    pub namespace: Option<String>,
+    /// Required exact key-value matches against top-level fields of `DocMeta::metadata`.
+    pub metadata_eq: BTreeMap<String, Value>,
+}
+
+impl SearchFilter {
+    /// Returns `true` if no filter predicates are active.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.namespace.is_none() && self.metadata_eq.is_empty()
+    }
+
+    /// Evaluates whether a document with the given `namespace` and `metadata` satisfies this filter.
+    pub fn matches(&self, namespace: &str, metadata: &Value) -> bool {
+        if let Some(expected_ns) = &self.namespace {
+            if namespace != expected_ns {
+                return false;
+            }
+        }
+        if !self.metadata_eq.is_empty() {
+            let Some(obj) = metadata.as_object() else {
+                return false;
+            };
+            for (k, expected_val) in &self.metadata_eq {
+                if obj.get(k) != Some(expected_val) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Ranked BM25 full-text search hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub doc_id: String,
+    pub score: f64,
+    pub matched_terms: Vec<String>,
+    pub metadata: Value,
+    pub namespace: String,
+    pub created_at_ms: u64,
+}
+
+/// Stateless handle to a KV-backed Okapi BM25 full-text index scoped to an [`IndexScope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bm25Index {
+    scope: IndexScope,
+}
+
+impl Bm25Index {
+    /// Creates a handle targeting the given isolated [`IndexScope`].
+    pub fn new(scope: IndexScope) -> Self {
+        Self { scope }
+    }
+
+    /// Returns the index's key-prefix scope.
+    #[inline]
+    pub fn scope(&self) -> &IndexScope {
+        &self.scope
+    }
+
+    #[inline]
+    fn meta_key(&self) -> Vec<u8> {
+        self.scope.join_key(b"meta")
+    }
+
+    #[inline]
+    fn doc_key(&self, doc_id: &str) -> Vec<u8> {
+        self.scope.join_key2(b"doc/", doc_id.as_bytes())
+    }
+
+    #[inline]
+    fn df_key(&self, term: &str) -> Vec<u8> {
+        self.scope.join_key2(b"df/", term.as_bytes())
+    }
+
+    #[inline]
+    fn post_prefix(&self, term: &str) -> Vec<u8> {
+        let prefix = self.scope.as_bytes();
+        let mut out = Vec::with_capacity(prefix.len() + 1 + 5 + term.len() + 1);
+        out.extend_from_slice(prefix);
+        out.push(b'/');
+        out.extend_from_slice(b"post/");
+        out.extend_from_slice(term.as_bytes());
+        out.push(0);
+        out
+    }
+
+    #[inline]
+    fn post_key(&self, term: &str, doc_id: &str) -> Vec<u8> {
+        let prefix = self.scope.as_bytes();
+        let mut out = Vec::with_capacity(prefix.len() + 1 + 5 + term.len() + 1 + doc_id.len());
+        out.extend_from_slice(prefix);
+        out.push(b'/');
+        out.extend_from_slice(b"post/");
+        out.extend_from_slice(term.as_bytes());
+        out.push(0);
+        out.extend_from_slice(doc_id.as_bytes());
+        out
+    }
+
+    /// Reads the current [`CorpusStats`] (`{ doc_count: 0, total_tokens: 0 }` if uninitialized).
+    pub fn corpus_stats<K: KvRead + ?Sized>(&self, kv: &K) -> Result<CorpusStats, IndexError> {
+        match kv.get(&self.meta_key())? {
+            None => Ok(CorpusStats::default()),
+            Some(bytes) => CorpusStats::decode(&bytes),
+        }
+    }
+
+    /// Reads the persisted [`DocMeta`] for `doc_id`, if present.
+    pub fn get_document<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        doc_id: &str,
+    ) -> Result<Option<DocMeta>, IndexError> {
+        validate_doc_id(doc_id)?;
+        match kv.get(&self.doc_key(doc_id))? {
+            None => Ok(None),
+            Some(bytes) => {
+                let doc: DocMeta = serde_json::from_slice(&bytes).map_err(|e| {
+                    IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
+                })?;
+                Ok(Some(doc))
+            }
+        }
+    }
+
+    /// Reads the exact document frequency (`df`) for `term` (`0` if absent).
+    pub fn document_frequency<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        term: &str,
+    ) -> Result<u64, IndexError> {
+        match kv.get(&self.df_key(term))? {
+            None => Ok(0),
+            Some(bytes) => decode_u64_le(&bytes, "df"),
+        }
+    }
+
+    /// Inserts or replaces a document in the default (empty) namespace.
+    pub fn upsert_document<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+        text: &str,
+        metadata: Value,
+        created_at_ms: u64,
+    ) -> Result<(), IndexError> {
+        self.upsert_document_with_namespace(kv, doc_id, text, "", metadata, created_at_ms)
+    }
+
+    /// Inserts or replaces a document in `namespace`, keeping `df` and `CorpusStats` exact.
+    ///
+    /// When replacing an existing `doc_id`, only changed/removed/added term postings are
+    /// mutated in KV — unchanged terms keep their existing `df` without redundant writes.
+    pub fn upsert_document_with_namespace<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+        text: &str,
+        namespace: &str,
+        metadata: Value,
+        created_at_ms: u64,
+    ) -> Result<(), IndexError> {
+        validate_doc_id(doc_id)?;
+
+        let (new_token_len, new_counts) = tokenize_with_counts(text);
+        let mut stats = self.corpus_stats(kv)?;
+        let existing = self.get_document(kv, doc_id)?;
+
+        match existing {
+            None => {
+                for (term, &tf) in &new_counts {
+                    kv.put(self.post_key(term, doc_id), tf.to_le_bytes().to_vec())?;
+                    self.adjust_df(kv, term, 1)?;
+                }
+                stats.doc_count = stats.doc_count.checked_add(1).ok_or_else(|| {
+                    IndexError::Codec("BM25 corpus doc_count overflow".to_string())
+                })?;
+                stats.total_tokens = stats
+                    .total_tokens
+                    .checked_add(u64::from(new_token_len))
+                    .ok_or_else(|| {
+                        IndexError::Codec("BM25 corpus total_tokens overflow".to_string())
+                    })?;
+            }
+            Some(old_doc) => {
+                let old_terms: BTreeSet<&str> = old_doc.terms.iter().map(String::as_str).collect();
+
+                // Remove postings & decrement df for terms no longer present in the document.
+                for &old_term in &old_terms {
+                    if !new_counts.contains_key(old_term) {
+                        kv.delete(&self.post_key(old_term, doc_id))?;
+                        self.adjust_df(kv, old_term, -1)?;
+                    }
+                }
+
+                // Write postings for all current terms; only increment df for newly introduced terms.
+                for (term, &tf) in &new_counts {
+                    kv.put(self.post_key(term, doc_id), tf.to_le_bytes().to_vec())?;
+                    if !old_terms.contains(term.as_str()) {
+                        self.adjust_df(kv, term, 1)?;
+                    }
+                }
+
+                stats.total_tokens = stats
+                    .total_tokens
+                    .saturating_sub(u64::from(old_doc.token_len))
+                    .checked_add(u64::from(new_token_len))
+                    .ok_or_else(|| {
+                        IndexError::Codec("BM25 corpus total_tokens overflow".to_string())
+                    })?;
+            }
+        }
+
+        let new_doc = DocMeta {
+            doc_id: doc_id.to_string(),
+            token_len: new_token_len,
+            terms: new_counts.into_keys().collect(),
+            metadata,
+            created_at_ms,
+            namespace: namespace.to_string(),
+        };
+        let encoded_doc = serde_json::to_vec(&new_doc).map_err(|e| {
+            IndexError::Codec(format!("failed to encode DocMeta for '{doc_id}': {e}"))
+        })?;
+        kv.put(self.doc_key(doc_id), encoded_doc)?;
+        kv.put(self.meta_key(), stats.encode())?;
+        Ok(())
+    }
+
+    /// Deletes a document and cleans up every associated posting, `df` entry, and `CorpusStats`.
+    ///
+    /// Returns `Ok(true)` if the document existed and was removed, or `Ok(false)` if absent.
+    pub fn delete_document<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+    ) -> Result<bool, IndexError> {
+        validate_doc_id(doc_id)?;
+        let Some(old_doc) = self.get_document(kv, doc_id)? else {
+            return Ok(false);
+        };
+
+        for term in &old_doc.terms {
+            kv.delete(&self.post_key(term, doc_id))?;
+            self.adjust_df(kv, term, -1)?;
+        }
+        kv.delete(&self.doc_key(doc_id))?;
+
+        let mut stats = self.corpus_stats(kv)?;
+        stats.doc_count = stats.doc_count.saturating_sub(1);
+        stats.total_tokens = stats.total_tokens.saturating_sub(u64::from(old_doc.token_len));
+        if stats.doc_count == 0 {
+            kv.delete(&self.meta_key())?;
+        } else {
+            kv.put(self.meta_key(), stats.encode())?;
+        }
+
+        Ok(true)
+    }
+
+    /// Executes an exact Okapi BM25 search with optional namespace/metadata filtering.
+    ///
+    /// Results are ordered descending by BM25 score, breaking ties deterministically by
+    /// ascending `doc_id`.
+    pub fn search_bm25<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let query_terms = unique_query_terms(query);
+        if query_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let stats = self.corpus_stats(kv)?;
+        if stats.doc_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let n = stats.doc_count as f64;
+        let avgdl = if stats.total_tokens == 0 {
+            1.0
+        } else {
+            stats.total_tokens as f64 / n
+        };
+
+        // Gather exact IDF and per-document term frequencies across all matching query terms.
+        let mut query_idfs: Vec<f64> = Vec::with_capacity(query_terms.len());
+        let mut candidates: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+
+        for (term_idx, term) in query_terms.iter().enumerate() {
+            let df = self.document_frequency(kv, term)?;
+            if df == 0 {
+                query_idfs.push(0.0);
+                continue;
+            }
+            let df_f = df as f64;
+            let ratio = ((n - df_f + 0.5) / (df_f + 0.5)).max(0.0);
+            let idf = (1.0 + ratio).ln();
+            query_idfs.push(idf);
+
+            let prefix = self.post_prefix(term);
+            let postings = kv.scan_prefix(&prefix)?;
+            for (key, val) in postings {
+                let doc_id_bytes = &key[prefix.len()..];
+                let doc_id = std::str::from_utf8(doc_id_bytes).map_err(|e| {
+                    IndexError::Codec(format!("non-UTF8 doc_id in posting key: {e}"))
+                })?;
+                let tf = decode_u32_le(&val, "posting tf")?;
+                if tf > 0 {
+                    candidates
+                        .entry(doc_id.to_string())
+                        .or_default()
+                        .push((term_idx, tf));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hits = Vec::with_capacity(candidates.len());
+        for (doc_id, postings) in candidates {
+            let Some(doc) = self.get_document(kv, &doc_id)? else {
+                return Err(IndexError::Codec(format!(
+                    "dangling posting references missing DocMeta '{doc_id}'"
+                )));
+            };
+            if !filter.matches(&doc.namespace, &doc.metadata) {
+                continue;
+            }
+            if doc.token_len == 0 {
+                continue;
+            }
+
+            let dl = f64::from(doc.token_len);
+            let length_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl));
+            let mut score = 0.0_f64;
+            let mut matched_terms = Vec::with_capacity(postings.len());
+
+            for (term_idx, tf) in postings {
+                let tf_f = f64::from(tf);
+                let idf = query_idfs[term_idx];
+                score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
+                matched_terms.push(query_terms[term_idx].clone());
+            }
+
+            if score > 0.0 {
+                hits.push(SearchHit {
+                    doc_id,
+                    score,
+                    matched_terms,
+                    metadata: doc.metadata,
+                    namespace: doc.namespace,
+                    created_at_ms: doc.created_at_ms,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    fn adjust_df<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        term: &str,
+        delta: i64,
+    ) -> Result<(), IndexError> {
+        let key = self.df_key(term);
+        let current = match kv.get(&key)? {
+            None => 0u64,
+            Some(bytes) => decode_u64_le(&bytes, "df")?,
+        };
+        let next = if delta >= 0 {
+            current.checked_add(delta as u64).ok_or_else(|| {
+                IndexError::Codec(format!("df overflow for term '{term}'"))
+            })?
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        if next == 0 {
+            kv.delete(&key)?;
+        } else {
+            kv.put(key, next.to_le_bytes().to_vec())?;
+        }
+        Ok(())
+    }
+}
+
+fn unique_query_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for token in tokenize(query) {
+        if seen.insert(token.clone()) {
+            terms.push(token);
+        }
+    }
+    terms
+}
+
+fn decode_u64_le(bytes: &[u8], label: &str) -> Result<u64, IndexError> {
+    if bytes.len() != 8 {
+        return Err(IndexError::Codec(format!(
+            "expected 8 bytes for {label}, got {}",
+            bytes.len()
+        )));
+    }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn decode_u32_le(bytes: &[u8], label: &str) -> Result<u32, IndexError> {
+    if bytes.len() != 4 {
+        return Err(IndexError::Codec(format!(
+            "expected 4 bytes for {label}, got {}",
+            bytes.len()
+        )));
+    }
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(bytes);
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::MemKv;
+    use serde_json::json;
+
+    fn test_index() -> Bm25Index {
+        Bm25Index::new(IndexScope::for_tenant("acme", "memories").unwrap())
+    }
+
+    #[test]
+    fn exact_okapi_bm25_ranking_english_cjk_and_code() {
+        let mut kv = MemKv::new();
+        let idx = test_index();
+
+        idx.upsert_document(
+            &mut kv,
+            "doc_code_exact",
+            "Refactored parseHttpResponse and snake_case_router in src/bm25.rs",
+            json!({"kind": "code"}),
+            1000,
+        )
+        .unwrap();
+        idx.upsert_document(
+            &mut kv,
+            "doc_code_partial",
+            "General http response handler with router utilities",
+            json!({"kind": "code"}),
+            1001,
+        )
+        .unwrap();
+        idx.upsert_document(
+            &mut kv,
+            "doc_cjk",
+            "在纯Rust中实现事务性COW向量数据库与BM25全文检索索引",
+            json!({"lang": "zh"}),
+            1002,
+        )
+        .unwrap();
+        idx.upsert_document(
+            &mut kv,
+            "doc_cjk_noise",
+            "今天的天气很好，数据库备份完成了",
+            json!({"lang": "zh"}),
+            1003,
+        )
+        .unwrap();
+
+        // Exact camelCase symbol query ranks exact symbol match strictly above partial match.
+        let hits = idx
+            .search_bm25(&kv, "parseHttpResponse", &SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_id, "doc_code_exact");
+        assert!(hits[0].score > hits[1].score);
+        assert!(hits[0].matched_terms.contains(&"parsehttpresponse".to_string()));
+
+        // CJK compound query ranks rich match above partial overlap.
+        let cjk_hits = idx
+            .search_bm25(&kv, "向量数据库索引", &SearchFilter::default(), 10)
+            .unwrap();
+        assert!(!cjk_hits.is_empty());
+        assert_eq!(cjk_hits[0].doc_id, "doc_cjk");
+        assert!(cjk_hits[0].score > cjk_hits[1].score);
+
+        // Term prefix boundary safety: "cat" postings must never bleed into "catalog".
+        idx.upsert_document(&mut kv, "d_cat", "cat", json!({}), 1004)
+            .unwrap();
+        idx.upsert_document(&mut kv, "d_catalog", "catalog", json!({}), 1005)
+            .unwrap();
+        let cat_hits = idx
+            .search_bm25(&kv, "cat", &SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(cat_hits.len(), 1);
+        assert_eq!(cat_hits[0].doc_id, "d_cat");
+    }
+
+    #[test]
+    fn upsert_replace_and_delete_preserve_exact_df_and_leave_zero_orphans() {
+        let mut kv = MemKv::new();
+        let idx = test_index();
+
+        idx.upsert_document(&mut kv, "d1", "alpha beta gamma", json!({}), 10)
+            .unwrap();
+        idx.upsert_document(&mut kv, "d2", "beta delta", json!({}), 20)
+            .unwrap();
+
+        assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats { doc_count: 2, total_tokens: 5 });
+        assert_eq!(idx.document_frequency(&kv, "alpha").unwrap(), 1);
+        assert_eq!(idx.document_frequency(&kv, "beta").unwrap(), 2);
+        assert_eq!(idx.document_frequency(&kv, "gamma").unwrap(), 1);
+        assert_eq!(idx.document_frequency(&kv, "delta").unwrap(), 1);
+
+        // Replace d1: drop alpha & gamma, keep beta (now repeated), add epsilon.
+        idx.upsert_document(&mut kv, "d1", "beta beta epsilon", json!({"v": 2}), 30)
+            .unwrap();
+
+        assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats { doc_count: 2, total_tokens: 5 });
+        assert_eq!(idx.document_frequency(&kv, "alpha").unwrap(), 0);
+        assert_eq!(idx.document_frequency(&kv, "gamma").unwrap(), 0);
+        assert_eq!(idx.document_frequency(&kv, "beta").unwrap(), 2);
+        assert_eq!(idx.document_frequency(&kv, "epsilon").unwrap(), 1);
+        assert!(idx
+            .search_bm25(&kv, "alpha", &SearchFilter::default(), 10)
+            .unwrap()
+            .is_empty());
+
+        // Delete both docs -> KV must be completely empty (zero leaked keys!).
+        assert!(idx.delete_document(&mut kv, "d1").unwrap());
+        assert!(!idx.delete_document(&mut kv, "d1").unwrap());
+        assert!(idx.delete_document(&mut kv, "d2").unwrap());
+
+        assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats::default());
+        assert!(kv.is_empty(), "expected zero lingering KV keys after deleting all docs, got {}", kv.len());
+    }
+
+    #[test]
+    fn metadata_and_namespace_filtering() {
+        let mut kv = MemKv::new();
+        let idx = test_index();
+
+        idx.upsert_document_with_namespace(
+            &mut kv,
+            "a",
+            "database transaction checkpoint",
+            "session-1",
+            json!({"role": "assistant", "pinned": true}),
+            1,
+        )
+        .unwrap();
+        idx.upsert_document_with_namespace(
+            &mut kv,
+            "b",
+            "database transaction checkpoint",
+            "session-2",
+            json!({"role": "assistant", "pinned": false}),
+            2,
+        )
+        .unwrap();
+
+        let mut filter = SearchFilter {
+            namespace: Some("session-1".to_string()),
+            metadata_eq: BTreeMap::new(),
+        };
+        filter.metadata_eq.insert("pinned".to_string(), json!(true));
+
+        let hits = idx.search_bm25(&kv, "database checkpoint", &filter, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "a");
+    }
+
+    #[test]
+    fn corrupt_kv_payload_returns_error_without_panicking() {
+        let mut kv = MemKv::new();
+        let idx = test_index();
+        kv.put(idx.meta_key(), vec![1, 2, 3]).unwrap();
+        let err = idx.corpus_stats(&kv).unwrap_err();
+        assert!(matches!(err, IndexError::Codec(_)));
+    }
+}

@@ -1,0 +1,218 @@
+//! Shared pure-Rust helpers (Python-exact banker's rounding, path realpath,
+//! byte payload decoding, Unicode scalar slicing, SHA-256 hex).
+
+use crate::error::{StudioError, StudioResult};
+use base64::Engine as _;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// Python-exact round-half-to-even (`round(x, ndigits)`).
+pub fn py_round(value: f64, ndigits: i32) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let factor = 10f64.powi(ndigits);
+    let scaled = value * factor;
+    if !scaled.is_finite() {
+        return value;
+    }
+    let rounded = scaled.round_ties_even();
+    let out = rounded / factor;
+    if out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
+
+/// Python-exact fixed-precision decimal string (`f"{value:.{digits}f}"`)
+/// using round-half-to-even.
+pub fn py_fmt_fixed(value: f64, digits: usize) -> String {
+    let r = py_round(value, digits as i32);
+    format!("{r:.digits$}")
+}
+
+/// Compute lowercase hex SHA-256 of bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Slice a string by Unicode scalar indices (like Python `s[start:end]`).
+pub fn char_slice(s: &str, start: usize, end: Option<usize>) -> &str {
+    let mut byte_start = s.len();
+    let mut byte_end = s.len();
+    let mut seen_start = false;
+    for (idx, (bpos, _)) in s.char_indices().enumerate() {
+        if idx == start {
+            byte_start = bpos;
+            seen_start = true;
+        }
+        if let Some(e) = end {
+            if idx == e {
+                byte_end = bpos;
+                break;
+            }
+        }
+    }
+    if !seen_start {
+        return "";
+    }
+    if end.is_none() {
+        byte_end = s.len();
+    }
+    if byte_start >= byte_end {
+        ""
+    } else {
+        &s[byte_start..byte_end]
+    }
+}
+
+/// Take up to `n` Unicode scalars from the start of `s` (like Python `s[:n]`).
+pub fn char_prefix(s: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    match s.char_indices().nth(n) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Take up to `n` Unicode scalars from the end of `s` (like Python `s[-n:]`).
+pub fn char_suffix(s: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    let total = s.chars().count();
+    if total <= n {
+        return s;
+    }
+    match s.char_indices().nth(total - n) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
+/// Python-equivalent `os.path.realpath` that resolves existing symlinks along
+/// each component and lexically resolves non-existent trailing segments.
+pub fn realpath_lenient(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
+        }
+    }
+    normalize_lexical(&cur)
+}
+
+/// Pure lexical path normalization (resolves `.` and `..` without hitting disk).
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Load binary input from either a `"path"` (temp file handoff for large payloads)
+/// or `"bytes_b64"` field in an RPC payload.
+pub fn load_payload_bytes(payload: &Value, path_key: &str, b64_key: &str) -> StudioResult<Vec<u8>> {
+    if let Some(p) = payload.get(path_key).and_then(Value::as_str) {
+        if !p.is_empty() {
+            return fs::read(p)
+                .map_err(|e| StudioError::os_error(format!("failed to read {p}: {e}")));
+        }
+    }
+    if let Some(b64) = payload.get(b64_key).and_then(Value::as_str) {
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| StudioError::value_error(format!("invalid base64 in {b64_key}: {e}")));
+    }
+    Err(StudioError::value_error(format!(
+        "missing required {path_key} or {b64_key}"
+    )))
+}
+
+/// Helper to read a required string field from JSON payload.
+pub fn req_str<'a>(payload: &'a Value, key: &str) -> StudioResult<&'a str> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| StudioError::value_error(format!("missing string field '{key}'")))
+}
+
+/// Helper to read an optional string field from JSON payload.
+pub fn opt_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_py_round_half_to_even() {
+        assert_eq!(py_round(0.5, 0), 0.0);
+        assert_eq!(py_round(1.5, 0), 2.0);
+        assert_eq!(py_round(2.5, 0), 2.0);
+        assert_eq!(py_round(3.5, 0), 4.0);
+        assert_eq!(py_fmt_fixed(2.5, 0), "2");
+        assert_eq!(py_fmt_fixed(3.5, 0), "4");
+    }
+
+    #[test]
+    fn test_char_slice_and_prefix() {
+        let s = "你好世界abc";
+        assert_eq!(char_prefix(s, 2), "你好");
+        assert_eq!(char_suffix(s, 4), "界abc");
+        assert_eq!(char_slice(s, 1, Some(5)), "好世界a");
+    }
+
+    #[test]
+    fn test_realpath_lenient_nonexistent() {
+        let p = realpath_lenient(Path::new("/nonexistent_xyz_root/a/b/../c"));
+        assert!(p.ends_with("nonexistent_xyz_root/a/c"));
+    }
+}

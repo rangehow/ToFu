@@ -1,19 +1,4 @@
-"""Demand-driven owner-scoped execution for durable knowledge enrichment work.
-
-Responsibility
---------------
-Retain only owner identifiers in a lifecycle-bound process-local scheduler.  Each turn
-invokes a domain callback for at most one durable asset, then places that owner
-at the back of the queue when more work may remain.  Asset bytes and lifecycle
-authority stay in the knowledge repository.
-
-Entry points
-------------
-``schedule`` admits or revives one explicit owner; ``stop`` cancels queued work
-or signals an active callback; ``snapshot`` exposes low-cardinality budget
-evidence.  Worker threads start lazily and retire after the configured idle
-window.
-"""
+"""Demand-driven owner-scoped execution for durable knowledge enrichment work."""
 
 from __future__ import annotations
 
@@ -31,6 +16,7 @@ from lib.observability import (
     record_executor_rejection,
 )
 
+from . import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -53,11 +39,7 @@ class OwnerFairEnrichmentLane:
     """Run one durable asset per owner turn; counts only govern idle reuse."""
 
     def __init__(
-        self,
-        *,
-        max_workers: int,
-        owner_capacity: int = 0,
-        idle_seconds: float,
+        self, *, max_workers: int, owner_capacity: int = 0, idle_seconds: float,
         processor: Callable[[int, threading.Event], bool],
     ) -> None:
         if max_workers <= 0:
@@ -68,9 +50,8 @@ class OwnerFairEnrichmentLane:
             raise ValueError('idle_seconds cannot be negative')
         if not callable(processor):
             raise TypeError('processor must be callable')
-
         self.max_workers = int(max_workers)
-        self.owner_capacity = 0  # Legacy argument cannot deny ownership.
+        self.owner_capacity = 0
         self.idle_seconds = float(idle_seconds)
         self._processor = processor
         self._condition = threading.Condition(threading.RLock())
@@ -81,23 +62,16 @@ class OwnerFairEnrichmentLane:
         self._threads: set[threading.Thread] = set()
         self._thread_serial = 0
         self._halt_workers = False
-        self._accepted = 0
-        self._rejected = 0
-        self._cancelled = 0
-        self._completed_turns = 0
-        self._failed_turns = 0
-        self._retired_threads = 0
-        self._peak_owners = 0
+        self._accepted = self._rejected = self._cancelled = 0
+        self._completed_turns = self._failed_turns = 0
+        self._retired_threads = self._peak_owners = 0
         self._publish_locked()
 
     def schedule(self, owner_user_id: int) -> bool:
         """Admit one owner or revive an in-flight owner after a stop race."""
-        if isinstance(owner_user_id, bool):
+        if isinstance(owner_user_id, bool) or int(owner_user_id) <= 0:
             raise ValueError('owner_user_id must be a positive integer')
         owner_id = int(owner_user_id)
-        if owner_id <= 0:
-            raise ValueError('owner_user_id must be a positive integer')
-
         with self._condition:
             self._halt_workers = False
             state = self._states.get(owner_id)
@@ -108,9 +82,8 @@ class OwnerFairEnrichmentLane:
                     self._condition.notify_all()
                     return True
                 return False
-            state = _OwnerState(
+            self._states[owner_id] = _OwnerState(
                 stop_event=threading.Event(), queued_at=time.monotonic())
-            self._states[owner_id] = state
             self._pending.append(owner_id)
             self._pending_set.add(owner_id)
             self._accepted += 1
@@ -123,7 +96,7 @@ class OwnerFairEnrichmentLane:
                 self._accepted = max(0, self._accepted - 1)
                 self._rejected += 1
                 _observe(record_executor_rejection,
-                    'knowledge-enrichment', reason='worker_start_failed')
+                         'knowledge-enrichment', reason='worker_start_failed')
                 self._publish_locked()
                 self._condition.notify_all()
                 raise
@@ -132,10 +105,7 @@ class OwnerFairEnrichmentLane:
             return True
 
     def stop(
-        self,
-        *,
-        owner_user_id: int | None = None,
-        timeout: float = 2.0,
+        self, *, owner_user_id: int | None = None, timeout: float = 2.0,
     ) -> bool:
         """Stop one owner, or halt and drain all shared workers on shutdown."""
         try:
@@ -159,10 +129,8 @@ class OwnerFairEnrichmentLane:
                 self._condition.notify_all()
             current = threading.current_thread()
             for thread in threads:
-                if thread is current:
-                    continue
-                remaining = max(0.0, deadline - time.monotonic())
-                thread.join(remaining)
+                if thread is not current:
+                    thread.join(max(0.0, deadline - time.monotonic()))
             with self._condition:
                 stopped = not self._threads
                 if stopped:
@@ -195,24 +163,17 @@ class OwnerFairEnrichmentLane:
     def snapshot(self) -> dict[str, int | float | bool]:
         """Return lifecycle counters without owner identifiers."""
         with self._condition:
-            return {
-                'workers': max(self.max_workers, len(self._active) + len(self._pending)),
-                'idleReuseWorkers': self.max_workers,
-                'ownerCapacity': self.owner_capacity,
-                'idleSeconds': self.idle_seconds,
-                'active': len(self._active),
-                'queued': len(self._pending),
-                'retainedOwners': len(self._states),
-                'residentThreads': len(self._threads),
-                'accepted': self._accepted,
-                'rejected': self._rejected,
-                'cancelled': self._cancelled,
-                'completedTurns': self._completed_turns,
-                'failedTurns': self._failed_turns,
-                'retiredThreads': self._retired_threads,
-                'peakOwners': self._peak_owners,
+            raw = {
+                'max_workers': self.max_workers, 'owner_capacity': self.owner_capacity,
+                'idle_seconds': self.idle_seconds, 'active': len(self._active),
+                'queued': len(self._pending), 'retained_owners': len(self._states),
+                'resident_threads': len(self._threads), 'accepted': self._accepted,
+                'rejected': self._rejected, 'cancelled': self._cancelled,
+                'completed_turns': self._completed_turns, 'failed_turns': self._failed_turns,
+                'retired_threads': self._retired_threads, 'peak_owners': self._peak_owners,
                 'stopping': self._halt_workers,
             }
+        return _rust_bridge.call('knowledge_lane_format_snapshot', raw)
 
     def _remove_pending_locked(self, owner_id: int) -> bool:
         if owner_id not in self._pending_set:
@@ -231,8 +192,7 @@ class OwnerFairEnrichmentLane:
             thread = threading.Thread(
                 target=self._worker,
                 name=f'knowledge-enrichment-{self._thread_serial}',
-                daemon=True,
-            )
+                daemon=True)
             self._threads.add(thread)
             try:
                 thread.start()
@@ -268,33 +228,22 @@ class OwnerFairEnrichmentLane:
                         continue
                     self._active.add(owner_id)
                     self._publish_locked()
-
                 _observe(observe_executor_queue_wait,
-                    'knowledge-enrichment',
-                    time.monotonic() - state.queued_at,
-                )
-                more_work = False
-                failed = False
+                         'knowledge-enrichment', time.monotonic() - state.queued_at)
+                more_work = failed = False
                 try:
-                    more_work = bool(
-                        self._processor(owner_id, state.stop_event))
+                    more_work = bool(self._processor(owner_id, state.stop_event))
                 except BaseException as exc:
                     failed = True
                     logger.error(
                         '[KnowledgeVision] owner scheduler turn crashed: %s',
-                        exc,
-                        exc_info=True,
-                    )
-
+                        exc, exc_info=True)
                 with self._condition:
                     self._active.discard(owner_id)
-                    current_state = self._states.get(owner_id)
-                    if current_state is state:
+                    if self._states.get(owner_id) is state:
                         should_requeue = (
-                            not self._halt_workers
-                            and not state.stop_event.is_set()
-                            and (more_work or state.reschedule_requested)
-                        )
+                            not self._halt_workers and not state.stop_event.is_set()
+                            and (more_work or state.reschedule_requested))
                         state.reschedule_requested = False
                         if should_requeue:
                             state.queued_at = time.monotonic()
@@ -312,23 +261,17 @@ class OwnerFairEnrichmentLane:
                 self._threads.discard(current)
                 if retired_for_idle:
                     self._retired_threads += 1
-                    _observe(record_executor_idle_retirement,
-                        'knowledge-enrichment', 1)
+                    _observe(record_executor_idle_retirement, 'knowledge-enrichment', 1)
                 if not self._halt_workers:
                     self._ensure_workers_locked()
                 self._publish_locked()
                 self._condition.notify_all()
 
     def _publish_locked(self) -> None:
-        _observe(publish_executor_state,
-            'knowledge-enrichment',
-            workers=max(self.max_workers, len(self._active) + len(self._pending)),
-            queued=len(self._pending),
-            active=len(self._active),
-            resident_threads=len(self._threads),
-        )
+        _observe(publish_executor_state, 'knowledge-enrichment',
+                 workers=max(self.max_workers, len(self._active) + len(self._pending)),
+                 queued=len(self._pending), active=len(self._active),
+                 resident_threads=len(self._threads))
 
 
-__all__ = [
-    'OwnerFairEnrichmentLane',
-]
+__all__ = ['OwnerFairEnrichmentLane']

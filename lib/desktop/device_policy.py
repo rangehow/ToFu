@@ -1,27 +1,7 @@
-"""Home permission ceilings and owner-marked default devices (contracts/device_routing_v1.schema.json).
-
-Responsibility: the one owner of the durable, owner-scoped device policy a Home
-applies to tool calls: per-node ceilings (decision 6: Home ceiling AND the
-device's own switch; a node without a stored ceiling is read-only, so a new
-device starts read-only) and the owner-marked default device per kind
-(decision 7). One record per owner in portable record CAS; its record version
-is the policy ``rev``.
-
-Caching: each process keeps the owner's record after the first read and drops
-it on an explicit invalidation, never by age. The API process invalidates on
-its own commits; the execution incarnation and its shards are invalidated
-through the owner command control ``device_policy_reconcile``
-(``lib/tasks_pkg/command_controls.py``). A failed storage read fails closed:
-the enforcement boundary sees a read-only ceiling.
-
-Entry points: home_tiers, effective_tiers, permissions_view, permissions_listing,
-defaults, set_ceiling, set_defaults, forget_node, invalidate, ceiling_tiers.
-Dependencies: lib.storage (record.*), lib.desktop_wire.node_protocol (tiers).
-"""
+"""Home permission ceilings and owner-marked default devices (contracts/device_routing_v1.schema.json)."""
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import lru_cache
 import json
 from pathlib import Path
 import threading
@@ -30,6 +10,7 @@ import uuid
 from lib.agent_core.storage_errors import StorageError
 from lib.identity import require_user_id
 from lib.log import get_logger
+from serverctl_pkg._rust_bridge import call as _rust_call, sanitize_json
 
 logger = get_logger(__name__)
 
@@ -49,24 +30,15 @@ class StaleDevicePolicy(ValueError):
     """The caller's ceiling snapshot is no longer current."""
 
 
-@lru_cache(maxsize=None)
-def _validator(name: str):
-    from jsonschema import Draft202012Validator
-    return Draft202012Validator({'$schema': CONTRACT['$schema'], '$defs': CONTRACT['$defs'],
-                                 '$ref': '#/$defs/' + name})
-
-
 def validate(value, name: str):
-    error = next(_validator(name).iter_errors(value), None)
-    if error is not None:
-        location = '.'.join(str(part) for part in error.absolute_path) or name
-        raise ValueError(f'Invalid device policy {name} ({location}): {error.message}')
+    _rust_call('desktop_policy_validate', {
+        'name': name, 'value': sanitize_json(value, nonjson_as_null=False),
+    })
     return value
 
 
 def _empty(owner: int) -> dict:
-    return {'version': 1, 'owner': owner, 'ceilings': {},
-            'defaults': {kind: None for kind in KINDS}}
+    return _rust_call('desktop_policy_empty', {'owner': owner})
 
 
 def _default_client(write=False):
@@ -80,7 +52,6 @@ _generation = [0]
 
 
 def invalidate(owner=None) -> None:
-    """Drop the cached policy of one owner (or every owner)."""
     with _cache_lock:
         _generation[0] += 1
         if owner is None:
@@ -94,16 +65,15 @@ def _read(owner: int, client) -> tuple[dict, int]:
     if row is None:
         return _empty(owner), 0
     try:
-        value = validate(row['value'], 'PolicyRecord')
-        if value['owner'] != owner or type(row['version']) is not int or row['version'] < 1:
-            raise ValueError('Device policy record escaped its owner')
+        checked = _rust_call('desktop_policy_checked_row', {
+            'owner': owner, 'row': sanitize_json(row, nonjson_as_null=False),
+        })
     except (KeyError, TypeError, ValueError) as error:
         raise StorageError('database_integrity', 'Invalid device policy record') from error
-    return value, row['version']
+    return checked['value'], checked['version']
 
 
 def policy(owner, *, client=None, fresh=False) -> tuple[dict, int]:
-    """``(record, rev)`` for one owner; ``rev`` 0 means nothing was ever stored."""
     owner = require_user_id(owner, context='device policy')
     if fresh or client is not None:
         return _read(owner, client or _default_client)
@@ -114,52 +84,67 @@ def policy(owner, *, client=None, fresh=False) -> tuple[dict, int]:
         return deepcopy(cached[0]), cached[1]
     value, rev = _read(owner, _default_client)
     with _cache_lock:
-        # An invalidation that raced this read wins: keep nothing stale.
         if _generation[0] == generation:
             _cache[owner] = (value, rev)
     return deepcopy(value), rev
 
 
-def _mutate(owner, change, *, client=None, ceiling_write=None, nodes=(), keep_policy=False) -> tuple[dict, int]:
-    """Apply ``change(record)`` under CAS; returns the committed ``(record, rev)``."""
+def _mutate(
+    owner,
+    change=None,
+    *,
+    client=None,
+    ceiling_write=None,
+    nodes=(),
+    keep_policy=False,
+    op_kind=None,
+    op_args=None,
+) -> tuple[dict, int]:
     owner = require_user_id(owner, context='device policy')
     reader = client or _default_client
+    cw_payload = (
+        {'expected': ceiling_write[0], 'node_id': ceiling_write[1], 'ceiling': ceiling_write[2]}
+        if ceiling_write is not None else None
+    )
+    has_nodes = bool(nodes)
+    has_next = any('next' in node for node in nodes)
     while True:
         value, version = _read(owner, reader)
-        if ceiling_write is not None:
-            expected, node_id, ceiling = ceiling_write
-            if version != expected:
-                if (version == expected + 1 and value.get('last_ceiling_write') == node_id
-                        and value['ceilings'].get(node_id) == ceiling):
-                    # Recover a commit whose storage/HTTP acknowledgement was lost.
-                    if not nodes:
-                        invalidate(owner)
-                        _notify_changed(owner, version)
-                        return value, version
-                    return _commit_policy(owner, reader, value, version, nodes, check_only=True)
-                raise StaleDevicePolicy('Device permissions changed; reread before saving.')
-        updated = change(deepcopy(value))
-        if updated is None or updated == value:
-            if not nodes:
-                return value, version
-            if keep_policy or not any('next' in node for node in nodes):
-                try:
-                    return _commit_policy(owner, reader, value, version, nodes, check_only=True)
-                except StorageError as error:
-                    if error.code == 'database_conflict' and _read(owner, reader)[1] != version:
-                        continue
-                    raise
-        if ceiling_write is None:
-            updated.pop('last_ceiling_write', None)
-        else:
-            updated['last_ceiling_write'] = node_id
-        validate(updated, 'PolicyRecord')
-        try:
-            return _commit_policy(owner, reader, updated, version, nodes)
-        except StorageError as error:
-            if error.code == 'database_conflict':
-                if not nodes or _read(owner, reader)[1] != version:
+        updated_custom = change(deepcopy(value)) if op_kind is None and change is not None else None
+        plan = _rust_call('desktop_policy_mutate_plan', {
+            'value': value,
+            'version': version,
+            'ceiling_write': cw_payload,
+            'has_nodes': has_nodes,
+            'keep_policy': keep_policy,
+            'has_next_in_nodes': has_next,
+            'op_kind': op_kind or 'custom',
+            'op_args': op_args,
+            'updated': updated_custom,
+        })
+        action = plan['action']
+        if action == 'stale':
+            raise StaleDevicePolicy(plan['message'])
+        if action == 'recover_no_nodes':
+            invalidate(owner)
+            _notify_changed(owner, version)
+            return plan['value'], plan['version']
+        if action == 'recover_check_only':
+            return _commit_policy(owner, reader, plan['value'], plan['version'], nodes, check_only=True)
+        if action == 'return_unchanged':
+            return plan['value'], plan['version']
+        if action == 'commit_check_only':
+            try:
+                return _commit_policy(owner, reader, plan['value'], plan['version'], nodes, check_only=True)
+            except StorageError as error:
+                if error.code == 'database_conflict' and _read(owner, reader)[1] != version:
                     continue
+                raise
+        try:
+            return _commit_policy(owner, reader, plan['value'], version, nodes)
+        except StorageError as error:
+            if error.code == 'database_conflict' and (not has_nodes or _read(owner, reader)[1] != version):
+                continue
             raise
 
 
@@ -172,7 +157,6 @@ def _commit_policy(owner, reader, updated, version, nodes, *, check_only=False):
     try:
         receipt = reader(write=True).command(operation, payload, 'device-policy:' + uuid.uuid4().hex)
     except StorageError:
-        # An uncertain answer may conceal a committed revocation.
         invalidate(owner)
         raise
     rev = receipt['version'] if nodes else int((receipt or {}).get('version') or version + 1)
@@ -182,7 +166,6 @@ def _commit_policy(owner, reader, updated, version, nodes, *, check_only=False):
 
 
 def _notify_changed(owner: int, rev=None) -> None:
-    """Wake hint ``devices.changed`` on the owner's notify channel (never authority)."""
     try:
         from lib.agent_core.events import build_push_frame
         from lib.agent_core.push import push_event
@@ -196,7 +179,6 @@ def _notify_changed(owner: int, rev=None) -> None:
 
 
 def notify_devices_changed(owner) -> None:
-    """Liveness transitions publish the same hint, without a policy rev."""
     try:
         owner = require_user_id(owner, context='device policy')
     except ValueError:
@@ -204,15 +186,8 @@ def notify_devices_changed(owner) -> None:
     _notify_changed(owner)
 
 
-# ── tiers ─────────────────────────────────────────────────────────────────
-
 def ceiling_tiers(record: dict, node_id: str) -> dict:
-    """The Home column: read plus the stored ceiling; read-only when none is stored."""
-    stored = (record.get('ceilings') or {}).get(node_id) or {}
-    tiers = {'read': True}
-    for tier in CEILING_TIERS:
-        tiers[tier] = bool(stored.get(tier))
-    return tiers
+    return _rust_call('desktop_policy_ceiling_tiers', {'record': record, 'node_id': node_id}, sanitize=True)
 
 
 def device_tiers(capabilities) -> dict:
@@ -221,11 +196,10 @@ def device_tiers(capabilities) -> dict:
 
 
 def intersect(home: dict, device: dict) -> dict:
-    return {tier: bool(home.get(tier)) and bool(device.get(tier)) for tier in home}
+    return _rust_call('desktop_policy_intersect', {'home': home, 'device': device}, sanitize=True)
 
 
 def home_tiers(owner, node_id: str) -> dict:
-    """The Home ceiling for one node; a storage failure reads as read-only (fail closed)."""
     try:
         record, _rev = policy(owner)
     except (StorageError, ValueError) as error:
@@ -241,50 +215,39 @@ def effective_tiers(owner, node_id: str, capabilities) -> dict:
 
 def permissions_view(owner, node_id: str, capabilities=None, *, record=None, rev=None,
                      known=None) -> dict:
-    """DevicePermissions: Home column, device column (None if never polled), effective."""
     if record is None:
         record, rev = policy(owner)
     home = ceiling_tiers(record, node_id)
     device = None if (known is False or (known is None and capabilities is None)) \
         else device_tiers(capabilities)
-    effective = intersect(home, device) if device is not None \
-        else {tier: tier == 'read' for tier in home}
-    return validate({'node_id': node_id, 'home': home, 'device': device,
-                     'effective': effective, 'rev': int(rev or 0)}, 'DevicePermissions')
+    return _rust_call('desktop_policy_permissions_view', {
+        'node_id': node_id, 'home': home, 'device': device, 'rev': int(rev or 0),
+    })
 
 
 def permissions_listing(owner, agents, *, registered_node_ids=()) -> dict:
-    """Fresh permissions and CAS revision, independent of enforcement caching."""
     record, rev = policy(owner, fresh=True)
-    rows = {}
-    for agent in agents:
-        rows[agent['agent_id']] = permissions_view(
-            owner, agent['agent_id'], agent.get('capabilities'), record=record, rev=rev,
-            known=True)
-    for node_id in dict.fromkeys((*registered_node_ids, *record['ceilings'])):
-        if node_id not in rows:
-            rows[node_id] = permissions_view(owner, node_id, record=record, rev=rev, known=False)
-    return validate({'permissions': rows, 'rev': rev,
-                     'liveness_window_s': LIVENESS_WINDOW_S}, 'PermissionsListing')
+    by_id = {agent['agent_id']: device_tiers(agent.get('capabilities')) for agent in agents}
+    all_ids = dict.fromkeys((*by_id, *registered_node_ids, *record['ceilings']))
+    entries = [
+        {'node_id': nid, 'home': ceiling_tiers(record, nid), 'device': by_id.get(nid)}
+        for nid in all_ids
+    ]
+    return _rust_call('desktop_policy_permissions_listing', {'entries': entries, 'rev': rev})
 
-
-# ── owner commands ────────────────────────────────────────────────────────
 
 def set_ceiling(owner, node_id: str, tiers: dict, *, expected_revision: int,
                 client=None, nodes=()) -> tuple[dict, int]:
-    """Replace one node's ceiling only against the caller's observed owner rev."""
-    validate({'tiers': tiers, 'expected_revision': expected_revision}, 'CeilingRequest')
-    if type(expected_revision) is not int:
-        raise ValueError('expected_revision must be an integer')
-    if not isinstance(node_id, str) or not 1 <= len(node_id) <= 256:
-        raise ValueError('node_id is required')
-    ceiling = {tier: bool(tiers.get(tier)) for tier in CEILING_TIERS}
-
-    def change(record):
-        record['ceilings'][node_id] = ceiling
-        return record
-    return _mutate(owner, change, client=client,
-                   ceiling_write=(expected_revision, node_id, ceiling), nodes=nodes)
+    prep = _rust_call('desktop_policy_prepare_ceiling', {
+        'node_id': sanitize_json(node_id, nonjson_as_null=False),
+        'tiers': sanitize_json(tiers, nonjson_as_null=False),
+        'expected_revision': sanitize_json(expected_revision, nonjson_as_null=False),
+    })
+    return _mutate(
+        owner, client=client,
+        ceiling_write=(expected_revision, prep['node_id'], prep['ceiling']),
+        nodes=nodes, op_kind='set_ceiling', op_args=prep,
+    )
 
 
 def defaults(owner) -> dict:
@@ -293,43 +256,23 @@ def defaults(owner) -> dict:
 
 
 def set_defaults(owner, changes: dict, *, client=None, nodes=()) -> tuple[dict, int]:
-    """Set or clear (None) the default device of each named kind."""
     validate(changes, 'DefaultsRequest')
-
-    def change(record):
-        record['defaults'].update(changes)
-        return record
-    return _mutate(owner, change, client=client, nodes=nodes)
+    return _mutate(owner, client=client, nodes=nodes, op_kind='set_defaults',
+                   op_args={'changes': changes})
 
 
 def commit_node_metadata(owner, witness, *, client=None):
-    """CAS an existing node without advancing policy or reusing a stale row version."""
-    return _mutate(owner, lambda value: value, client=client, nodes=(witness,), keep_policy=True)
+    return _mutate(owner, client=client, nodes=(witness,), keep_policy=True, op_kind='noop')
 
 
 def forget_node(owner, node_id: str, *, client=None, nodes=()) -> tuple[dict, int]:
-    """A removed or re-paired node starts over read-only and stops being a default."""
-    def change(record):
-        record['ceilings'].pop(node_id, None)
-        for kind, value in record['defaults'].items():
-            if value == node_id:
-                record['defaults'][kind] = None
-        return record
-    return _mutate(owner, change, client=client, nodes=nodes)
+    return _mutate(owner, client=client, nodes=nodes, op_kind='forget_node',
+                   op_args={'node_id': node_id})
 
 
 def transfer_node(owner, old_node_id: str, new_node_id: str, *, client=None, nodes=()) -> tuple[dict, int]:
-    """A confirmed re-pair of a known device (lib/desktop/node_registry.py, predecessor):
-    the new node ID inherits the old one's ceiling (unless it has its own) and defaults."""
-    def change(record):
-        ceiling = record['ceilings'].pop(old_node_id, None)
-        if ceiling is not None:
-            record['ceilings'].setdefault(new_node_id, ceiling)
-        for kind, value in record['defaults'].items():
-            if value == old_node_id:
-                record['defaults'][kind] = new_node_id
-        return record
-    return _mutate(owner, change, client=client, nodes=nodes)
+    return _mutate(owner, client=client, nodes=nodes, op_kind='transfer_node',
+                   op_args={'old_node_id': old_node_id, 'new_node_id': new_node_id})
 
 
 __all__ = [

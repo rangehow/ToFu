@@ -1,18 +1,9 @@
-"""Bounded host-loopback relay for explicit QEMU control-plane services.
-
-The QEMU process runs in a private network namespace, so it cannot connect to
-the host loopback interface directly.  A parent-owned subprocess keeps the
-host network namespace, accepts only same-owner Unix-socket clients, and
-relays each connection to one predeclared ``127.0.0.1`` port.  The guest sees
-that Unix socket only through QEMU's ``restrict=on`` ``guestfwd`` rule.
-
-This module never accepts a hostname, non-loopback address, or task-provided
-destination.  It is a narrow control-plane seam, not a second egress proxy.
-"""
+"""Bounded host-loopback relay for explicit QEMU control-plane services."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import selectors
@@ -25,7 +16,6 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
 
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _IDLE_TIMEOUT_SECONDS = 360.0
@@ -80,10 +70,8 @@ def _relay(left: socket.socket, right: socket.socket, budget: _ByteBudget) -> No
                     payload = b""
                 if not payload:
                     selector.unregister(source)
-                    try:
+                    with contextlib.suppress(OSError):
                         target.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
                     continue
                 budget.consume(len(payload))
                 _write_with_timeout(target, payload)
@@ -95,20 +83,14 @@ def _relay(left: socket.socket, right: socket.socket, budget: _ByteBudget) -> No
 def _peer_uid(connection: socket.socket) -> int:
     try:
         _pid, uid, _gid = struct.unpack(
-            "3i",
-            connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+            "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         )
     except (OSError, struct.error):
         return -1
     return uid
 
 
-def _serve_connection(
-    connection: socket.socket,
-    *,
-    host_port: int,
-    budget: _ByteBudget,
-) -> None:
+def _serve_connection(connection: socket.socket, *, host_port: int, budget: _ByteBudget) -> None:
     upstream: socket.socket | None = None
     try:
         upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -117,8 +99,6 @@ def _serve_connection(
         upstream.settimeout(None)
         _relay(connection, upstream, budget)
     except (OSError, PermissionError):
-        # The raw guest protocol owns its own error representation.  Closing the
-        # connection is fail-closed and cannot echo host exception details.
         return
     finally:
         if upstream is not None:
@@ -127,8 +107,7 @@ def _serve_connection(
 
 
 def _child_main(listen_fd: int) -> int:
-    config_line = sys.stdin.buffer.readline(_MAX_CONFIG_BYTES)
-    config = json.loads(config_line)
+    config = json.loads(sys.stdin.buffer.readline(_MAX_CONFIG_BYTES))
     host_port = int(config["host_port"])
     maximum_bytes = int(config["maximum_bytes"])
     maximum_connections = int(config["maximum_connections"])
@@ -138,7 +117,6 @@ def _child_main(listen_fd: int) -> int:
         raise ValueError("loopback service byte budget is too small")
     if not 1 <= maximum_connections <= _MAX_CONNECTIONS:
         raise ValueError("loopback service connection limit is invalid")
-
     listener = socket.socket(fileno=listen_fd)
     listener.settimeout(0.5)
     budget = _ByteBudget(maximum_bytes, threading.Lock())
@@ -160,20 +138,13 @@ def _child_main(listen_fd: int) -> int:
                 continue
             except OSError:
                 break
-            if _peer_uid(connection) != os.getuid():
-                connection.close()
-                continue
-            if not slots.acquire(timeout=5.0):
+            if _peer_uid(connection) != os.getuid() or not slots.acquire(timeout=5.0):
                 connection.close()
                 continue
 
             def worker(client: socket.socket) -> None:
                 try:
-                    _serve_connection(
-                        client,
-                        host_port=host_port,
-                        budget=budget,
-                    )
+                    _serve_connection(client, host_port=host_port, budget=budget)
                 finally:
                     slots.release()
 
@@ -199,34 +170,28 @@ class LoopbackServiceRelay:
         maximum_bytes: int,
         maximum_connections: int,
     ) -> None:
+        from serverctl_pkg._rust_bridge import call as _rust_call
+
         self.host_port = int(host_port)
         self.maximum_bytes = int(maximum_bytes)
         self.maximum_connections = int(maximum_connections)
-        if not 1 <= self.host_port <= 65535:
-            raise ValueError("loopback service host port must be between 1 and 65535")
-        if self.maximum_bytes < 1024 * 1024:
-            raise ValueError("loopback service maximum_bytes must be at least 1 MiB")
-        if not 1 <= self.maximum_connections <= _MAX_CONNECTIONS:
-            raise ValueError(
-                f"loopback service maximum_connections must be between 1 and {_MAX_CONNECTIONS}"
-            )
-
-        parent = socket_path.expanduser().parent.resolve(strict=True)
-        parent_info = parent.stat()
-        if parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077:
-            raise PermissionError("loopback service socket parent must be private and owned")
-        self.socket_path = parent / socket_path.name
-        if self.socket_path.exists() or self.socket_path.is_symlink():
-            raise FileExistsError(
-                f"loopback service socket path already exists: {self.socket_path}"
-            )
+        plan = _rust_call(
+            "rootless_vm_loopback_init_plan",
+            {
+                "socket_path": str(socket_path),
+                "host_port": self.host_port,
+                "maximum_bytes": self.maximum_bytes,
+                "maximum_connections": self.maximum_connections,
+                "uid": os.getuid(),
+                "home": str(Path.home()),
+            },
+        )
+        parent = Path(plan["parent"])
+        self.socket_path = Path(plan["socket_path"])
         self._parent_fd: int | None = os.open(
-            parent,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
         )
-        socket_reference = (
-            f"/proc/self/fd/{self._parent_fd}/{self.socket_path.name}"
-        )
+        socket_reference = f"/proc/self/fd/{self._parent_fd}/{self.socket_path.name}"
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self._listener.bind(socket_reference)
@@ -240,31 +205,23 @@ class LoopbackServiceRelay:
         self.process: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
+        from serverctl_pkg._rust_bridge import call as _rust_call
+
         if self.process is not None:
             raise RuntimeError("loopback service relay is already started")
-        command: list[str] = []
-        prlimit = Path("/usr/bin/prlimit")
-        if prlimit.is_file():
-            command.extend(
-                [
-                    str(prlimit),
-                    "--core=0:0",
-                    "--nofile=128:128",
-                    f"--as={256 * 1024**2}:{256 * 1024**2}",
-                    "--fsize=0:0",
-                    "--",
-                ]
-            )
-        command.extend(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--listen-fd",
-                str(self._listener.fileno()),
-            ]
+        plan = _rust_call(
+            "rootless_vm_loopback_start_plan",
+            {
+                "python_executable": sys.executable,
+                "script_path": str(Path(__file__).resolve()),
+                "listen_fd": self._listener.fileno(),
+                "host_port": self.host_port,
+                "maximum_bytes": self.maximum_bytes,
+                "maximum_connections": self.maximum_connections,
+            },
         )
         self.process = subprocess.Popen(
-            command,
+            plan["argv"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -273,31 +230,13 @@ class LoopbackServiceRelay:
             env={"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"},
         )
         assert self.process.stdin is not None
-        self.process.stdin.write(
-            (
-                json.dumps(
-                    {
-                        "host_port": self.host_port,
-                        "maximum_bytes": self.maximum_bytes,
-                        "maximum_connections": self.maximum_connections,
-                    },
-                    separators=(",", ":"),
-                )
-                + "\n"
-            ).encode()
-        )
+        self.process.stdin.write(plan["config_line"].encode())
         self.process.stdin.flush()
         self._listener.close()
         time.sleep(0.05)
         if self.process.poll() is not None:
-            error = (
-                self.process.stderr.read().decode(errors="replace")
-                if self.process.stderr
-                else ""
-            )
-            raise RuntimeError(
-                f"loopback service relay failed to start: {error.strip()}"
-            )
+            error = self.process.stderr.read().decode(errors="replace") if self.process.stderr else ""
+            raise RuntimeError(f"loopback service relay failed to start: {error.strip()}")
 
     def is_alive(self) -> bool:
         return self.process is not None and self.process.poll() is None
@@ -334,8 +273,7 @@ class LoopbackServiceRelay:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen-fd", type=int, required=True)
-    args = parser.parse_args(argv)
-    return _child_main(args.listen_fd)
+    return _child_main(parser.parse_args(argv).listen_fd)
 
 
 if __name__ == "__main__":

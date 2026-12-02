@@ -1,0 +1,425 @@
+{
+  "adversarial": {
+    "definition": {
+      "edges": [
+        {
+          "from": "start",
+          "to": "producer"
+        },
+        {
+          "from": "producer",
+          "to": "reviewer"
+        },
+        {
+          "from": "reviewer",
+          "to": "synthesizer"
+        },
+        {
+          "from": "synthesizer",
+          "to": "stop"
+        }
+      ],
+      "name": "Adversarial Verify",
+      "nodes": [
+        {
+          "id": "start",
+          "kind": "start",
+          "params": {
+            "seed": ""
+          },
+          "pos": {
+            "x": 40,
+            "y": 30
+          },
+          "type": "control"
+        },
+        {
+          "id": "producer",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "Produce the change or finding.",
+            "tier": "heavy"
+          },
+          "pos": {
+            "x": 40,
+            "y": 180
+          },
+          "role": "coder",
+          "type": "role"
+        },
+        {
+          "id": "reviewer",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "Try to refute the finding against a rubric.",
+            "tier": "heavy"
+          },
+          "pos": {
+            "x": 40,
+            "y": 330
+          },
+          "role": "reviewer",
+          "type": "role"
+        },
+        {
+          "id": "synthesizer",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "Keep only findings the reviewer could not knock down.",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 40,
+            "y": 480
+          },
+          "role": "synthesizer",
+          "type": "role"
+        },
+        {
+          "id": "stop",
+          "kind": "stop",
+          "params": {},
+          "pos": {
+            "x": 40,
+            "y": 630
+          },
+          "type": "control"
+        }
+      ],
+      "schema": "tofu.orchestration/v1"
+    },
+    "inspection": {
+      "contract": {
+        "edges": 4,
+        "initialPhase": "working",
+        "nodes": 5,
+        "projection": "critic",
+        "schema": "tofu.orchestration/v1"
+      },
+      "diagnostics": [],
+      "errors": [],
+      "format": "tofu.orchestration.inspection/v1",
+      "ok": true,
+      "warnings": []
+    }
+  },
+  "autopilot": {
+    "definition": {
+      "edges": [
+        {
+          "from": "start",
+          "to": "loop"
+        },
+        {
+          "from": "loop",
+          "to": "worker"
+        },
+        {
+          "from": "worker",
+          "to": "vu"
+        },
+        {
+          "from": "vu",
+          "to": "loop"
+        },
+        {
+          "from": "loop",
+          "to": "stop"
+        }
+      ],
+      "name": "Autopilot",
+      "nodes": [
+        {
+          "id": "start",
+          "kind": "start",
+          "pos": {
+            "x": 155,
+            "y": 30
+          },
+          "type": "control"
+        },
+        {
+          "id": "loop",
+          "kind": "loop",
+          "params": {
+            "max_iterations": 40,
+            "stop_condition": "verdict:STOP",
+            "verifier": "virtual_user"
+          },
+          "pos": {
+            "x": 155,
+            "y": 180
+          },
+          "type": "control"
+        },
+        {
+          "id": "worker",
+          "params": {
+            "emits": "assistant",
+            "io": {
+              "inputs": [
+                {
+                  "from": "start",
+                  "name": "original_request",
+                  "type": "text"
+                },
+                {
+                  "from": "worker",
+                  "name": "previous_work",
+                  "type": "text"
+                },
+                {
+                  "from": "vu",
+                  "name": "latest_review",
+                  "type": "text"
+                }
+              ]
+            },
+            "isolation": "shared-context",
+            "objective": "Continue the human task using the conversation context and address the latest review. Investigate before changing state; read-only work is appropriate for explanation or diagnosis requests. Preserve verified findings, decisions, artifact locations and remaining work. Pursue the stated objective for durable long-term benefit. Diagnose and fix root causes, require concrete verification evidence, and do not substitute a temporary patch when a robust maintainable solution is within the delegated scope. Never shrink, narrow, or redefine the objective to fit what is easy to finish now: work is aligned only when it makes the full requested end state more true, and a smaller, safer, or easier-to-verify substitute that preserves a different end state is misaligned. Completion means the complete original scope is true and verified, not the largest subset that fits the moment.",
+            "tier": "heavy"
+          },
+          "pos": {
+            "x": 40,
+            "y": 330
+          },
+          "role": "worker",
+          "type": "role"
+        },
+        {
+          "id": "vu",
+          "params": {
+            "emits": "user",
+            "io": {
+              "inputs": [
+                {
+                  "from": "start",
+                  "name": "original_request",
+                  "type": "text"
+                },
+                {
+                  "from": "worker",
+                  "name": "latest_work",
+                  "type": "text"
+                }
+              ]
+            },
+            "isolation": "fresh-context",
+            "objective": "Stand in for the human and drive the task to completion per your virtual-user role. Emit [VERDICT: STOP] (or [VU: TASK_DONE]) only when the objective is genuinely met. Pursue the stated objective for durable long-term benefit. Diagnose and fix root causes, require concrete verification evidence, and do not substitute a temporary patch when a robust maintainable solution is within the delegated scope. Never shrink, narrow, or redefine the objective to fit what is easy to finish now: work is aligned only when it makes the full requested end state more true, and a smaller, safer, or easier-to-verify substitute that preserves a different end state is misaligned. Completion means the complete original scope is true and verified, not the largest subset that fits the moment.",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 155,
+            "y": 480
+          },
+          "role": "virtual_user",
+          "type": "role"
+        },
+        {
+          "id": "stop",
+          "kind": "stop",
+          "pos": {
+            "x": 270,
+            "y": 330
+          },
+          "type": "control"
+        }
+      ],
+      "schema": "tofu.orchestration/v1"
+    },
+    "inspection": {
+      "contract": {
+        "edges": 5,
+        "initialPhase": "working",
+        "nodes": 5,
+        "projection": "autopilot",
+        "schema": "tofu.orchestration/v1"
+      },
+      "diagnostics": [],
+      "errors": [],
+      "format": "tofu.orchestration.inspection/v1",
+      "ok": true,
+      "warnings": []
+    }
+  },
+  "blank": {
+    "definition": {
+      "edges": [],
+      "name": "Untitled Flow",
+      "nodes": [],
+      "schema": "tofu.orchestration/v1"
+    },
+    "inspection": {
+      "contract": {
+        "edges": 0,
+        "initialPhase": "working",
+        "nodes": 0,
+        "projection": "flow",
+        "schema": "tofu.orchestration/v1"
+      },
+      "diagnostics": [],
+      "errors": [],
+      "format": "tofu.orchestration.inspection/v1",
+      "ok": true,
+      "warnings": []
+    }
+  },
+  "fanout": {
+    "definition": {
+      "edges": [
+        {
+          "from": "start",
+          "to": "fanout"
+        },
+        {
+          "from": "fanout",
+          "to": "researcher_1"
+        },
+        {
+          "from": "fanout",
+          "to": "researcher_2"
+        },
+        {
+          "from": "fanout",
+          "to": "researcher_3"
+        },
+        {
+          "from": "researcher_1",
+          "to": "join"
+        },
+        {
+          "from": "researcher_2",
+          "to": "join"
+        },
+        {
+          "from": "researcher_3",
+          "to": "join"
+        },
+        {
+          "from": "join",
+          "to": "synthesizer"
+        },
+        {
+          "from": "synthesizer",
+          "to": "stop"
+        }
+      ],
+      "name": "Fan-out → Synthesize",
+      "nodes": [
+        {
+          "id": "start",
+          "kind": "start",
+          "params": {
+            "seed": ""
+          },
+          "pos": {
+            "x": 270,
+            "y": 30
+          },
+          "type": "control"
+        },
+        {
+          "id": "fanout",
+          "kind": "parallel",
+          "params": {},
+          "pos": {
+            "x": 270,
+            "y": 180
+          },
+          "type": "control"
+        },
+        {
+          "id": "researcher_1",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 40,
+            "y": 330
+          },
+          "role": "researcher",
+          "type": "role"
+        },
+        {
+          "id": "researcher_2",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 270,
+            "y": 330
+          },
+          "role": "researcher",
+          "type": "role"
+        },
+        {
+          "id": "researcher_3",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 500,
+            "y": 330
+          },
+          "role": "researcher",
+          "type": "role"
+        },
+        {
+          "id": "join",
+          "kind": "barrier",
+          "params": {},
+          "pos": {
+            "x": 270,
+            "y": 480
+          },
+          "type": "control"
+        },
+        {
+          "id": "synthesizer",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "Merge all findings into one cited report.",
+            "tier": "standard"
+          },
+          "pos": {
+            "x": 270,
+            "y": 630
+          },
+          "role": "synthesizer",
+          "type": "role"
+        },
+        {
+          "id": "stop",
+          "kind": "stop",
+          "params": {},
+          "pos": {
+            "x": 270,
+            "y": 780
+          },
+          "type": "control"
+        }
+      ],
+      "schema": "tofu.orchestration/v1"
+    },
+    "inspection": {
+      "contract": {
+        "edges": 9,
+        "initialPhase": "working",
+        "nodes": 8,
+        "projection": "flow",
+        "schema": "tofu.orchestration/v1"
+      },
+      "diagnostics": [],
+      "errors": [],
+      "format": "tofu.orchestration.inspection/v1",
+      "ok": true,
+      "warnings": []
+    }
+  }
+}

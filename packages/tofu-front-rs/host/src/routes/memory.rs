@@ -3,6 +3,7 @@
 //! `routes/api_v1/working_facts.py` + `lib/memory/storage/`):
 //! - `GET` / `HEAD` `/api/v4/memory`
 //! - `GET` / `HEAD` `/api/v4/memory/{memory_id}`
+//! - `GET` / `HEAD` `/api/v4/memory/actions/clear`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
 //! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact-only record &
 //!   owner decisions `confirm`/`correct`/`retract`; falls through if external
@@ -51,6 +52,7 @@ const RESERVED_MEMORY_SEGMENTS: [&str; 2] = ["merge", "actions"];
 enum MemoryRoute {
     List,
     Get(String),
+    ActionsClearPreview,
     WorkingFacts(String),
     WorkingFactConsumers(String),
 }
@@ -58,6 +60,9 @@ enum MemoryRoute {
 fn match_route(path: &str) -> Option<MemoryRoute> {
     if path == "/api/v4/memory" {
         return Some(MemoryRoute::List);
+    }
+    if path == "/api/v4/memory/actions/clear" {
+        return Some(MemoryRoute::ActionsClearPreview);
     }
     if let Some(rest) = path.strip_prefix("/api/v4/memory/") {
         if !rest.is_empty() && !rest.contains('/') {
@@ -113,6 +118,15 @@ pub(crate) async fn handle(
             }
             handle_get_memory(
                 routes, method, path, &memory_id, query, headers, principal, request_id,
+            )
+            .await
+        }
+        MemoryRoute::ActionsClearPreview => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_preview_clear_memories(
+                routes, method, path, query, headers, principal, request_id,
             )
             .await
         }
@@ -1434,9 +1448,8 @@ fn validate_memory_id(memory_id: &str) -> bool {
         && memory_id != ".."
 }
 
-/// Detect whether any legacy unmigrated directory structure exists for this
-/// root; if so, fall back to Python so its idempotent one-shot migrations run.
-fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path) -> bool {
+/// Detect whether server global memory directory still holds legacy skill packages.
+pub(crate) fn has_pending_server_legacy_migration(data_dir: &Path) -> bool {
     let server_global_mem = data_dir.join("memories").join("global");
     if let Ok(entries) = std::fs::read_dir(&server_global_mem) {
         for entry in entries.flatten() {
@@ -1449,6 +1462,15 @@ fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path) -> bool {
                 return true;
             }
         }
+    }
+    false
+}
+
+/// Detect whether any legacy unmigrated directory structure exists for this
+/// root; if so, fall back to Python so its idempotent one-shot migrations run.
+pub(crate) fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path) -> bool {
+    if has_pending_server_legacy_migration(data_dir) {
+        return true;
     }
     let legacy_global = project_path.join(".tofu").join("skills").join("global");
     if legacy_global.is_dir() {
@@ -1470,12 +1492,12 @@ fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path) -> bool {
     false
 }
 
-enum FrontmatterOutcome {
+pub(crate) enum FrontmatterOutcome {
     Parsed(BTreeMap<String, Value>, String),
     NeedsYamlFallback,
 }
 
-fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
+pub(crate) fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
     // Match `^---\s*\n(.*?)\n---\s*\n` (DOTALL).
     let Some(after_open) = text.strip_prefix("---") else {
         return FrontmatterOutcome::Parsed(BTreeMap::new(), text.to_owned());
@@ -1645,7 +1667,7 @@ fn brace_delta(line: &str) -> isize {
     opens - closes
 }
 
-fn coerce_str_list(val: Option<&Value>) -> Vec<String> {
+pub(crate) fn coerce_str_list(val: Option<&Value>) -> Vec<String> {
     match val {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) if s.is_empty() => Vec::new(),
@@ -1669,7 +1691,7 @@ fn coerce_str_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn value_as_py_str(val: Option<&Value>) -> String {
+pub(crate) fn value_as_py_str(val: Option<&Value>) -> String {
     match val {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -1679,7 +1701,7 @@ fn value_as_py_str(val: Option<&Value>) -> String {
     }
 }
 
-fn py_title_case(raw: &str) -> String {
+pub(crate) fn py_title_case(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_cased = false;
     for ch in raw.chars() {
@@ -1702,7 +1724,7 @@ fn py_title_case(raw: &str) -> String {
     out
 }
 
-fn which_binary(binary: &str) -> bool {
+pub(crate) fn which_binary(binary: &str) -> bool {
     if binary.is_empty() {
         return false;
     }
@@ -2190,6 +2212,57 @@ async fn handle_get_memory(
         ProbeOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
         ProbeOutcome::Fallback => None,
     }
+}
+
+async fn handle_preview_clear_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if routes.auth_mode_state().mode == crate::auth_mode::AuthMode::MultiUser {
+        return Some(v4_forbidden(
+            method,
+            "Bulk memory clearing is disabled in multi-user mode",
+            path,
+            request_id,
+        ));
+    }
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let memories = tokio::task::spawn_blocking(move || {
+        scan_flat_memories(&data_dir, &project_path, "all", true)
+    })
+    .await
+    .ok()??;
+
+    let total = memories.len();
+    let global = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(Value::as_str) == Some("global"))
+        .count();
+    let project = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(Value::as_str) == Some("project"))
+        .count();
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "total": total,
+            "global": global,
+            "project": project,
+            "deleted_ids": [],
+            "failed_ids": [],
+        }),
+        request_id,
+    ))
 }
 
 #[cfg(test)]

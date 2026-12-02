@@ -1,31 +1,37 @@
-//! Native Rust handlers for API v4 automation read routes
+//! Native Rust handlers for API v4 automation read & storage-mutation routes
 //! (mirrors `routes/api_v1/automations.py` + `lib/automations/*`):
 //! - `GET` / `HEAD` `/api/v4/automations/actions`
 //! - `GET` / `HEAD` `/api/v4/automations/skill-source`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions/{entity_id}`
+//! - `POST` `/api/v4/automations/definitions/{entity_id}/pause`
+//! - `DELETE` `/api/v4/automations/definitions/{entity_id}`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions/{entity_id}/runs`
 //! - `GET` / `HEAD` `/api/v4/automations/runs/{entity_id}`
+//! - `POST` `/api/v4/automations/runs/{entity_id}/cancel`
 //! - `GET` / `HEAD` `/api/v4/automations/projects`
+//! - `PUT` `/api/v4/automations/projects`
 //! - `GET` / `HEAD` `/api/v4/automations/projects/{entity_id}`
 //! - `GET` / `HEAD` `/api/v4/automations/conversations/{conv_id}/attempts/{attempt_id}/presentations`
 //!
 //! Intentionally kept proxied to Python:
-//! - Automation mutations (`PUT /definitions/{id}`, `POST /pause`, `DELETE`,
-//!   `POST /runs`, `POST /cancel`, `POST /approve`, `PUT /skill-source`,
-//!   `PUT /projects`): compile trigger/condition graphs, execute encrypted vault
-//!   staging, and wake resident automation runners.
+//! - `PUT /definitions/{id}` (compiles trigger/condition/schedule graphs)
+//! - `POST /definitions/{id}/runs` (admits new run + manual trigger evaluation)
+//! - `POST /runs/{id}/approve` (validates action JSON Schema arguments)
+//! - `PUT /skill-source` (executes Fernet vault credential sealing).
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, parse_query_pairs, percent_decode_segment, require_owner_id, sha256_hex,
-    tenant_id_str, v4_conditional_read_response, v4_problem_with_code, v4_storage_problem,
+    is_strict_int, now_millis, parse_json_body, parse_query_pairs, percent_decode_segment,
+    require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_conditional_read_response,
+    v4_json_response, v4_payload_too_large, v4_problem_with_code, v4_storage_problem,
     v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 const ACTIONS_CONTRACT_JSON: &str =
@@ -43,16 +49,19 @@ const SKILL_SOURCE_CONTRACT: &str = "tofu.automation-skill-source/v1";
 const PROJECT_CONTRACT: &str = "tofu.automation-project/v1";
 const SAFE_INTEGER_MAX: i64 = 9_007_199_254_740_991;
 const MAX_PAGE_ROWS: usize = 8;
-const PROJECT_ROOT_MAX_CHARS: usize = 4096;
-const PROJECT_LABEL_MAX_CHARS: usize = 128;
+const MAX_REQUEST_BYTES: usize = 263_168;
+const PROJECT_ROOT_MAX_CHARS: usize = 2048;
+const PROJECT_LABEL_MAX_CHARS: usize = 160;
 
 enum AutomationRoute {
     Actions,
     SkillSource,
     Definitions,
     Definition(String),
+    DefinitionPause(String),
     DefinitionRuns(String),
     Run(String),
+    RunCancel(String),
     Projects,
     Project(String),
     Presentations { conv_id: String, attempt_id: String },
@@ -71,10 +80,16 @@ fn match_route(path: &str) -> Option<AutomationRoute> {
         ["definitions", raw_id] => {
             Some(AutomationRoute::Definition(percent_decode_segment(raw_id)?))
         }
+        ["definitions", raw_id, "pause"] => Some(AutomationRoute::DefinitionPause(
+            percent_decode_segment(raw_id)?,
+        )),
         ["definitions", raw_id, "runs"] => Some(AutomationRoute::DefinitionRuns(
             percent_decode_segment(raw_id)?,
         )),
         ["runs", raw_id] => Some(AutomationRoute::Run(percent_decode_segment(raw_id)?)),
+        ["runs", raw_id, "cancel"] => {
+            Some(AutomationRoute::RunCancel(percent_decode_segment(raw_id)?))
+        }
         ["projects"] => Some(AutomationRoute::Projects),
         ["projects", raw_id] => Some(AutomationRoute::Project(percent_decode_segment(raw_id)?)),
         ["conversations", raw_conv, "attempts", raw_attempt, "presentations"] => {
@@ -87,50 +102,84 @@ fn match_route(path: &str) -> Option<AutomationRoute> {
     }
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match match_route(path) {
+        Some(AutomationRoute::DefinitionPause(_)) => method == Method::POST,
+        Some(AutomationRoute::Definition(_)) => method == Method::DELETE,
+        Some(AutomationRoute::Projects) => method == Method::PUT,
+        Some(AutomationRoute::RunCancel(_)) => method == Method::POST,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
-    match match_route(path)? {
-        AutomationRoute::Actions => {
+    let route = match_route(path)?;
+    match (method, route) {
+        (&Method::GET | &Method::HEAD, AutomationRoute::Actions) => {
             Some(handle_actions(method, path, headers, principal, request_id))
         }
-        AutomationRoute::SkillSource => {
+        (&Method::GET | &Method::HEAD, AutomationRoute::SkillSource) => {
             Some(handle_skill_source(routes, method, path, headers, principal, request_id).await)
         }
-        AutomationRoute::Definitions => Some(
+        (&Method::GET | &Method::HEAD, AutomationRoute::Definitions) => Some(
             handle_definitions(routes, method, path, query, headers, principal, request_id).await,
         ),
-        AutomationRoute::Definition(id) => {
+        (&Method::GET | &Method::HEAD, AutomationRoute::Definition(id)) => {
             Some(handle_definition(routes, &id, method, path, headers, principal, request_id).await)
         }
-        AutomationRoute::DefinitionRuns(id) => Some(
+        (&Method::POST, AutomationRoute::DefinitionPause(id)) => Some(
+            handle_definition_inactive(
+                routes, &id, false, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::DELETE, AutomationRoute::Definition(id)) => Some(
+            handle_definition_inactive(
+                routes, &id, true, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::GET | &Method::HEAD, AutomationRoute::DefinitionRuns(id)) => Some(
             handle_definition_runs(
                 routes, &id, method, path, query, headers, principal, request_id,
             )
             .await,
         ),
-        AutomationRoute::Run(id) => {
+        (&Method::GET | &Method::HEAD, AutomationRoute::Run(id)) => {
             Some(handle_run(routes, &id, method, path, headers, principal, request_id).await)
         }
-        AutomationRoute::Projects => {
+        (&Method::POST, AutomationRoute::RunCancel(id)) => Some(
+            handle_run_cancel(
+                routes, &id, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::GET | &Method::HEAD, AutomationRoute::Projects) => {
             Some(handle_projects(routes, method, path, query, headers, principal, request_id).await)
         }
-        AutomationRoute::Project(id) => {
+        (&Method::PUT, AutomationRoute::Projects) => Some(
+            handle_project_update(routes, method, path, headers, body, principal, request_id).await,
+        ),
+        (&Method::GET | &Method::HEAD, AutomationRoute::Project(id)) => {
             Some(handle_project(routes, &id, method, path, headers, principal, request_id).await)
         }
-        AutomationRoute::Presentations {
-            conv_id,
-            attempt_id,
-        } => Some(
+        (
+            &Method::GET | &Method::HEAD,
+            AutomationRoute::Presentations {
+                conv_id,
+                attempt_id,
+            },
+        ) => Some(
             handle_presentations(
                 routes,
                 &conv_id,
@@ -144,6 +193,7 @@ pub(crate) async fn handle(
             )
             .await,
         ),
+        _ => None,
     }
 }
 
@@ -169,6 +219,22 @@ impl AutoErr {
             code: "automation_not_found",
             detail: detail.into(),
             status: StatusCode::NOT_FOUND,
+        }
+    }
+
+    fn conflict(detail: impl Into<String>) -> Self {
+        Self {
+            code: "automation_conflict",
+            detail: detail.into(),
+            status: StatusCode::CONFLICT,
+        }
+    }
+
+    fn forbidden(detail: impl Into<String>) -> Self {
+        Self {
+            code: "forbidden",
+            detail: detail.into(),
+            status: StatusCode::FORBIDDEN,
         }
     }
 
@@ -1195,6 +1261,461 @@ async fn handle_presentations(
         &json!({"items": result, "nextCursor": next_cursor}),
         request_id,
     )
+}
+
+// ── Wave 4 Automation storage mutations ──────────────────────────────
+
+fn is_valid_request_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn canonical_json_str(value: &Value) -> String {
+    serde_json::to_string(&sort_json_value(value)).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn actor_subject_id(principal: &AuthContext, owner_id: i64) -> String {
+    if !principal.key_id.is_empty() {
+        principal.key_id.clone()
+    } else {
+        format!("user:{owner_id}")
+    }
+}
+
+fn require_manage_scopes(
+    principal: Option<&AuthContext>,
+) -> Result<(&AuthContext, Scope), AutoErr> {
+    let Some(ctx) = principal else {
+        return Err(AutoErr::forbidden("Missing authenticated principal"));
+    };
+    if !ctx.has_scope("automations:read") || !ctx.has_scope("automations:manage") {
+        return Err(AutoErr::forbidden("Missing required automation scopes"));
+    }
+    let Some(scope) = scope_from_principal(Some(ctx)) else {
+        return Err(AutoErr::forbidden("Missing authenticated owner"));
+    };
+    Ok((ctx, scope))
+}
+
+fn lexical_normpath(raw: &str) -> String {
+    let path = Path::new(raw);
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
+fn canonical_project_root(
+    value: &str,
+    must_exist: bool,
+    follow_aliases: bool,
+) -> Result<String, AutoErr> {
+    if value.is_empty()
+        || value.contains('\0')
+        || value.chars().count() > PROJECT_ROOT_MAX_CHARS
+        || !Path::new(value).is_absolute()
+    {
+        return Err(AutoErr::bad_request(
+            "invalid_project_root",
+            "Project root must be an absolute bounded path",
+        ));
+    }
+    let root = if follow_aliases {
+        let resolved = std::fs::canonicalize(value).map_err(|_| {
+            AutoErr::bad_request("invalid_project_root", "Project root is unavailable")
+        })?;
+        if must_exist && !resolved.is_dir() {
+            return Err(AutoErr::bad_request(
+                "invalid_project_root",
+                "Project root is unavailable",
+            ));
+        }
+        resolved.to_string_lossy().into_owned()
+    } else {
+        let norm = lexical_normpath(value);
+        if must_exist && !Path::new(&norm).is_dir() {
+            return Err(AutoErr::bad_request(
+                "invalid_project_root",
+                "Project root is unavailable",
+            ));
+        }
+        norm
+    };
+    if root.chars().count() > PROJECT_ROOT_MAX_CHARS {
+        return Err(AutoErr::bad_request(
+            "invalid_project_root",
+            "Canonical project root exceeds its bound",
+        ));
+    }
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_definition_inactive(
+    routes: &NativeRoutes,
+    entity_id: &str,
+    retire: bool,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if body.len() > MAX_REQUEST_BYTES {
+        return v4_payload_too_large(method, MAX_REQUEST_BYTES, path, request_id);
+    }
+    let (ctx, scope) = match require_manage_scopes(principal) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["expectedRevision", "requestId"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => {
+            return AutoErr::bad_request("invalid_management_request", detail)
+                .into_response(method, path, request_id)
+        }
+    };
+    let (Some(expected_rev), Some(req_id)) = (
+        parsed
+            .get("expectedRevision")
+            .and_then(is_strict_int)
+            .filter(|&v| v >= 0),
+        parsed
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_request_id(s)),
+    ) else {
+        return AutoErr::bad_request(
+            "invalid_management_request",
+            "Invalid automation RevisionRequest",
+        )
+        .into_response(method, path, request_id);
+    };
+
+    let entity = match repo_get(routes, &scope, NS_DEFINITION, entity_id).await {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return AutoErr::not_found("Automation resource does not exist")
+                .into_response(method, path, request_id)
+        }
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let cmd_id_stored = entity
+        .value
+        .get("publicationCommand")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str);
+    let cas_version = if entity.version == expected_rev {
+        entity.version
+    } else if entity.version == expected_rev + 1 && cmd_id_stored == Some(req_id) {
+        expected_rev
+    } else {
+        return AutoErr::conflict("Automation definition revision changed")
+            .into_response(method, path, request_id);
+    };
+
+    let Some(mut definition) = entity
+        .value
+        .get("definition")
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return AutoErr::integrity("Invalid automation definition")
+            .into_response(method, path, request_id);
+    };
+    definition.insert("enabled".to_owned(), Value::Bool(false));
+    let Some(actions) = entity
+        .value
+        .get("compiled")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("actions"))
+    else {
+        return AutoErr::integrity("Invalid automation definition")
+            .into_response(method, path, request_id);
+    };
+
+    let mode = if retire { "retire" } else { "pause" };
+    let tenant_str = scope.tenant_opt.clone().unwrap_or_default();
+    let def_key = format!("{}{}", scope.prefix, entity.id);
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_str));
+    payload.insert("definition_key".to_owned(), Value::String(def_key));
+    payload.insert("expected_version".to_owned(), Value::from(cas_version));
+    payload.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+    payload.insert(
+        "actor_subject_id".to_owned(),
+        Value::String(actor_subject_id(ctx, scope.owner_id)),
+    );
+    payload.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    payload.insert("record".to_owned(), Value::Null);
+    payload.insert(
+        "definition_json".to_owned(),
+        Value::String(canonical_json_str(&Value::Object(definition))),
+    );
+    payload.insert(
+        "actions_json".to_owned(),
+        Value::String(canonical_json_str(actions)),
+    );
+    payload.insert("first_due_ms".to_owned(), Value::Null);
+    payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+
+    let row = match routes
+        .command("automation.definition.update", payload, None)
+        .await
+    {
+        Ok(val) => val,
+        Err(err) if err.code == "database_conflict" => {
+            return AutoErr::conflict(err.message).into_response(method, path, request_id)
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let saved = match decode_entity(&scope, entity_id, &row) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return AutoErr::integrity("Invalid automation record envelope")
+                .into_response(method, path, request_id)
+        }
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    match definition_view(&saved) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(err) => err.into_response(method, path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_project_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if body.len() > MAX_REQUEST_BYTES {
+        return v4_payload_too_large(method, MAX_REQUEST_BYTES, path, request_id);
+    }
+    let (ctx, scope) = match require_manage_scopes(principal) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["expectedRevision", "requestId", "root", "label", "active"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => {
+            return AutoErr::bad_request("invalid_management_request", detail)
+                .into_response(method, path, request_id)
+        }
+    };
+    let (Some(expected_rev), Some(req_id), Some(raw_root), Some(label), Some(active)) = (
+        parsed
+            .get("expectedRevision")
+            .and_then(is_strict_int)
+            .filter(|v| (0..=SAFE_INTEGER_MAX).contains(v)),
+        parsed
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_request_id(s)),
+        parsed
+            .get("root")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= PROJECT_ROOT_MAX_CHARS),
+        parsed
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= PROJECT_LABEL_MAX_CHARS),
+        parsed.get("active").and_then(Value::as_bool),
+    ) else {
+        return AutoErr::bad_request(
+            "invalid_management_request",
+            "Invalid automation ProjectUpdateRequest",
+        )
+        .into_response(method, path, request_id);
+    };
+
+    let raw_root_owned = raw_root.to_owned();
+    let root = match tokio::task::spawn_blocking(move || {
+        canonical_project_root(&raw_root_owned, active, active)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => return err.into_response(method, path, request_id),
+        Err(_) => {
+            return AutoErr::bad_request("invalid_project_root", "Project root is unavailable")
+                .into_response(method, path, request_id)
+        }
+    };
+    let identity = format!("project_{}", sha256_hex(root.as_bytes()));
+    let project_key = format!("{}{identity}", scope.prefix);
+    let tenant_str = scope.tenant_opt.clone().unwrap_or_default();
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_str));
+    payload.insert("project_key".to_owned(), Value::String(project_key));
+    payload.insert("expected_version".to_owned(), Value::from(expected_rev));
+    payload.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+    payload.insert(
+        "actor_subject_id".to_owned(),
+        Value::String(actor_subject_id(ctx, scope.owner_id)),
+    );
+    payload.insert("root".to_owned(), Value::String(root));
+    payload.insert("label".to_owned(), Value::String(label.to_owned()));
+    payload.insert("active".to_owned(), Value::Bool(active));
+    payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+
+    let row = match routes
+        .command("automation.project.update", payload, None)
+        .await
+    {
+        Ok(val) => val,
+        Err(err) if err.code == "database_conflict" => {
+            return AutoErr::conflict(err.message).into_response(method, path, request_id)
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let saved = match decode_entity(&scope, &identity, &row) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return AutoErr::integrity("Invalid project binding")
+                .into_response(method, path, request_id)
+        }
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    match validate_and_project_binding(&saved) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(err) => err.into_response(method, path, request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_run_cancel(
+    routes: &NativeRoutes,
+    entity_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if body.len() > MAX_REQUEST_BYTES {
+        return v4_payload_too_large(method, MAX_REQUEST_BYTES, path, request_id);
+    }
+    let (_, scope) = match require_manage_scopes(principal) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["requestId", "reason"])) {
+        Ok(map) => map,
+        Err(detail) => {
+            return AutoErr::bad_request("invalid_management_request", detail)
+                .into_response(method, path, request_id)
+        }
+    };
+    let (Some(req_id), Some(reason)) = (
+        parsed
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_request_id(s)),
+        parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 1000),
+    ) else {
+        return AutoErr::bad_request(
+            "invalid_management_request",
+            "Invalid automation CancelRequest",
+        )
+        .into_response(method, path, request_id);
+    };
+    if !is_valid_entity_id(entity_id) {
+        return AutoErr::bad_request("invalid_entity_id", "Invalid automation entity id")
+            .into_response(method, path, request_id);
+    }
+
+    let tenant_str = scope.tenant_opt.clone().unwrap_or_default();
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_str));
+    payload.insert(
+        "run_key".to_owned(),
+        Value::String(format!("{}{entity_id}", scope.prefix)),
+    );
+    payload.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+
+    let res = match routes.command("automation.run.cancel", payload, None).await {
+        Ok(val) => val,
+        Err(err) if err.code == "database_not_found" => {
+            return AutoErr::not_found("Automation run does not exist")
+                .into_response(method, path, request_id)
+        }
+        Err(err) if err.code == "database_conflict" => {
+            return AutoErr::conflict(err.message).into_response(method, path, request_id)
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let Some(run_row) = res.get("run") else {
+        return AutoErr::integrity("Invalid automation record envelope")
+            .into_response(method, path, request_id);
+    };
+    let saved = match decode_entity(&scope, entity_id, run_row) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return AutoErr::integrity("Invalid automation record envelope")
+                .into_response(method, path, request_id)
+        }
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    match run_view(&saved) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(err) => err.into_response(method, path, request_id),
+    }
 }
 
 #[cfg(test)]

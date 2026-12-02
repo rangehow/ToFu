@@ -1,6 +1,8 @@
 //! Native Rust handlers for API v4 orchestration definition & durable-run routes
 //! (mirrors `routes/api_v1/orchestration_definition_routes.py`,
 //! `orchestration_task_routes.py`, and `orchestration_mutation_routes.py`):
+//! - `GET` / `HEAD` `/api/v4/orchestrations/authoring-contract`
+//! - `GET` / `HEAD` `/api/v4/orchestrations/builtin/{name}`
 //! - `GET` / `HEAD` `/api/v4/orchestrations`
 //! - `GET` / `HEAD` `/api/v4/orchestrations/{orch_id}` (emits strong
 //!   `ETag: "<updatedAt>"` without conditional 304 when `updatedAt` is a safe int)
@@ -32,6 +34,24 @@ use http::header::{HeaderValue, ETAG, IF_MATCH};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+static AUTHORING_CONTRACT: OnceLock<Value> = OnceLock::new();
+static BUILTINS_MAP: OnceLock<HashMap<String, Value>> = OnceLock::new();
+
+fn authoring_contract_value() -> &'static Value {
+    AUTHORING_CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!("orchestrations_authoring_contract.json"))
+            .unwrap_or_else(|_| json!({}))
+    })
+}
+
+fn builtins_map() -> &'static HashMap<String, Value> {
+    BUILTINS_MAP.get_or_init(|| {
+        serde_json::from_str(include_str!("orchestrations_builtins.json")).unwrap_or_default()
+    })
+}
 
 const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
 const MAX_RUN_LIST_LIMIT: i64 = 150;
@@ -65,6 +85,8 @@ const INCOMPLETE_STOP_REASONS: [&str; 11] = [
 ];
 
 enum OrchRoute {
+    AuthoringContract,
+    Builtin(String),
     ListDefs,
     GetOrDeleteDef(String),
     ListTasks,
@@ -82,6 +104,8 @@ fn match_route(path: &str) -> Option<OrchRoute> {
     }
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
+        ["authoring-contract"] => Some(OrchRoute::AuthoringContract),
+        ["builtin", raw_name] => Some(OrchRoute::Builtin(percent_decode_segment(raw_name)?)),
         ["tasks"] => Some(OrchRoute::ListTasks),
         ["tasks", raw_run_id] => Some(OrchRoute::GetOrDeleteTask(percent_decode_segment(
             raw_run_id,
@@ -120,6 +144,39 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        OrchRoute::AuthoringContract => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                authoring_contract_value(),
+                request_id,
+            ))
+        }
+        OrchRoute::Builtin(name) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            match builtins_map().get(&name) {
+                Some(entry) => Some(v4_conditional_read_response(
+                    method, headers, entry, request_id,
+                )),
+                None => Some(v4_not_found(
+                    method,
+                    &format!("Unknown built-in flow '{name}'"),
+                    path,
+                    request_id,
+                )),
+            }
+        }
         OrchRoute::ListDefs => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;

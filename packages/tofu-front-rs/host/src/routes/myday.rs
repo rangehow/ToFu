@@ -1,5 +1,5 @@
-//! Native Rust handlers for API v4 My Day goals CRUD routes
-//! (mirrors `routes/api_v1/myday.py` + `lib/myday/goals.py`):
+//! Native Rust handlers for API v4 My Day goals CRUD and linkable requests routes
+//! (mirrors `routes/api_v1/myday.py` + `lib/myday/{goals,evidence}.py`):
 //! - `GET` / `HEAD` `/api/v4/myday/goals`
 //! - `POST` `/api/v4/myday/goals`
 //! - `PATCH` `/api/v4/myday/goals/{goal_id}`
@@ -8,6 +8,7 @@
 //! - `DELETE` `/api/v4/myday/goals/{goal_id}/items/{item_id}`
 //! - `POST` `/api/v4/myday/goals/{goal_id}/suggestions`
 //! - `DELETE` `/api/v4/myday/goals/{goal_id}/link`
+//! - `GET` / `HEAD` `/api/v4/myday/requests`
 //!
 //! Dynamic fallthrough to Python:
 //! - Any goal carrying a non-null `link` (Coordinator request evidence) or any
@@ -16,23 +17,29 @@
 //!
 //! Intentionally kept proxied to Python:
 //! - `POST /api/v4/myday/goals/{id}/decompose` (LLM decomposition flight),
-//!   `POST /api/v4/myday/goals/{id}/link` (resolves Coordinator request),
-//!   `GET /api/v4/myday/requests` (lists linkable Coordinator requests).
+//!   `POST /api/v4/myday/goals/{id}/link` (resolves Coordinator request).
 
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
-    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response, v4_json_response,
+    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 const MYDAY_NAMESPACE: &str = "myday.goal.v1";
+const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
+const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
+const DISPATCH_STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
+const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
+const DISPATCH_HISTORY_PAGE_ROWS: i64 = 64;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_ITEMS: usize = 128;
 const LIST_PAGE: usize = 1000;
+const REQUEST_TITLE_CHARS: usize = 200;
 
 enum MyDayRoute {
     GoalsListOrCreate,
@@ -41,11 +48,15 @@ enum MyDayRoute {
     ItemUpdateOrDelete(String, String),
     SuggestionsDecide(String),
     Unlink(String),
+    RequestsList,
 }
 
 fn match_route(path: &str) -> Option<MyDayRoute> {
     if path == "/api/v4/myday/goals" {
         return Some(MyDayRoute::GoalsListOrCreate);
+    }
+    if path == "/api/v4/myday/requests" {
+        return Some(MyDayRoute::RequestsList);
     }
     let rest = path.strip_prefix("/api/v4/myday/goals/")?;
     if rest.is_empty() {
@@ -76,7 +87,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             matches!(method, &Method::PATCH | &Method::DELETE)
         }
         Some(MyDayRoute::Unlink(_)) => method == Method::DELETE,
-        None => false,
+        Some(MyDayRoute::RequestsList) | None => false,
     }
 }
 
@@ -148,6 +159,15 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_unlink(routes, &goal_id, method, path, principal, request_id).await)
+        }
+        MyDayRoute::RequestsList => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_linkable_requests(routes, method, path, headers, principal, request_id)
+                    .await,
+            )
         }
     }
 }
@@ -1129,4 +1149,410 @@ async fn handle_unlink(
     };
     let view = project_unlinked_goal_view(&updated);
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)
+}
+
+// ── GET /api/v4/myday/requests ──────────────────────────────────────────
+
+fn normalize_project_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        "/".to_owned()
+    } else {
+        without_trailing.to_owned()
+    }
+}
+
+fn router_home_and_watchdog_paths(routes: &NativeRoutes, owner: i64) -> (String, String) {
+    let base = routes
+        .data_dir()
+        .join("router_homes")
+        .join(owner.to_string());
+    let home_real = std::fs::canonicalize(&base).unwrap_or(base);
+    let home_norm = normalize_project_path(&home_real.to_string_lossy());
+    let watchdog_norm = normalize_project_path(&home_real.join(".tofu-watchdog").to_string_lossy());
+    (home_norm, watchdog_norm)
+}
+
+fn request_title(text: &str) -> String {
+    for line in text.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            return collapsed.chars().take(REQUEST_TITLE_CHARS).collect();
+        }
+    }
+    "Worker".to_owned()
+}
+
+fn authored_text_from_turn(turn: &Map<String, Value>) -> String {
+    if let Some(text) = turn.get("text").and_then(Value::as_str) {
+        if !text.trim().is_empty() {
+            return text.to_owned();
+        }
+    }
+    if let Some(content) = turn.get("content").and_then(Value::as_str) {
+        if !content.trim().is_empty() {
+            return content.to_owned();
+        }
+    }
+    if let Some(parts) = turn.get("content").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                out.push(t);
+            }
+        }
+        if !out.is_empty() {
+            return out.join("\n");
+        }
+    }
+    String::new()
+}
+
+async fn load_newest_dispatch_rows(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    let mut head_payload = Map::new();
+    head_payload.insert("user_id".to_owned(), Value::from(owner));
+    head_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+    head_payload.insert("collection".to_owned(), Value::String("head".to_owned()));
+    head_payload.insert("id".to_owned(), Value::String("root".to_owned()));
+
+    let head_raw = routes.query("project.dispatch.get", head_payload).await?;
+    let head_ready = head_raw.as_object().and_then(|row| {
+        let val = row.get("value")?.as_object()?;
+        if val.get("format").and_then(Value::as_str) != Some(DISPATCH_STORAGE_FORMAT)
+            || val.get("owner").and_then(Value::as_i64) != Some(owner)
+            || val.get("projectPath").and_then(Value::as_str) != Some(project)
+        {
+            return None;
+        }
+        let state = val.get("state")?.as_object()?;
+        if state.get("format").and_then(Value::as_str) != Some(DISPATCH_CUTOVER_FORMAT) {
+            return None;
+        }
+        (state.get("phase").and_then(Value::as_str) == Some("ready")).then_some(())
+    });
+
+    if head_ready.is_some() {
+        let mut list_payload = Map::new();
+        list_payload.insert("user_id".to_owned(), Value::from(owner));
+        list_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+        list_payload.insert("collection".to_owned(), Value::String("indexes".to_owned()));
+        list_payload.insert(
+            "prefix".to_owned(),
+            Value::String("assignments:order:".to_owned()),
+        );
+        list_payload.insert("reverse".to_owned(), Value::Bool(true));
+        list_payload.insert("after_key".to_owned(), Value::String(String::new()));
+        list_payload.insert(
+            "limit".to_owned(),
+            Value::from(DISPATCH_HISTORY_PAGE_ROWS + 1),
+        );
+        let page_raw = routes.query("project.dispatch.list", list_payload).await?;
+        let entries = page_raw.as_array().cloned().unwrap_or_default();
+        let take = entries.len().min(DISPATCH_HISTORY_PAGE_ROWS as usize);
+        let mut rows = Vec::with_capacity(take);
+        for entry in entries.into_iter().take(take) {
+            let Some(aid) = entry
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let mut get_payload = Map::new();
+            get_payload.insert("user_id".to_owned(), Value::from(owner));
+            get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+            get_payload.insert(
+                "collection".to_owned(),
+                Value::String("assignments".to_owned()),
+            );
+            get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+            let doc_raw = routes.query("project.dispatch.get", get_payload).await?;
+            if let Some(rec) = doc_raw
+                .as_object()
+                .and_then(|d| d.get("value"))
+                .and_then(Value::as_object)
+                .and_then(|v| v.get("record"))
+                .and_then(Value::as_object)
+            {
+                rows.push(rec.clone());
+            }
+        }
+        rows.reverse();
+        return Ok(rows);
+    }
+
+    // Legacy `project.dispatch.v1` fallback.
+    let key = format!("{owner}:{}", sha256_hex(project.as_bytes()));
+    let mut legacy_payload = Map::new();
+    legacy_payload.insert(
+        "namespace".to_owned(),
+        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
+    );
+    legacy_payload.insert("key".to_owned(), Value::String(key));
+    let raw = routes.query("record.get", legacy_payload).await?;
+    let Some(val) = raw
+        .as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(Vec::new());
+    };
+    let doc = if val.get("format").and_then(Value::as_str) == Some(DISPATCH_CUTOVER_FORMAT) {
+        val.get("source").and_then(Value::as_object)
+    } else {
+        Some(val)
+    };
+    let Some(assignments) = doc
+        .and_then(|d| d.get("assignments"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let skip = assignments
+        .len()
+        .saturating_sub(DISPATCH_HISTORY_PAGE_ROWS as usize);
+    Ok(assignments
+        .iter()
+        .skip(skip)
+        .filter_map(Value::as_object)
+        .cloned()
+        .collect())
+}
+
+async fn handle_linkable_requests(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let (home_norm, watchdog_norm) = router_home_and_watchdog_paths(routes, owner);
+    let prefix = format!("{owner}:");
+    let mut after = String::new();
+    let mut bound_projects: Vec<(String, String)> = Vec::new();
+
+    loop {
+        let mut list_payload = Map::new();
+        list_payload.insert(
+            "namespace".to_owned(),
+            Value::String(COORDINATION_NAMESPACE.to_owned()),
+        );
+        list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        list_payload.insert("after_key".to_owned(), Value::String(after.clone()));
+        list_payload.insert("limit".to_owned(), Value::from(LIST_PAGE as i64));
+
+        let raw = match routes.query("record.list", list_payload).await {
+            Ok(val) => val,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        let Some(rows) = raw.as_array() else {
+            let err = RouteStorageError::new(
+                "database_integrity",
+                "Invalid coordination binding page",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &err, path, request_id, false);
+        };
+        if rows.len() > LIST_PAGE {
+            let err = RouteStorageError::new(
+                "database_integrity",
+                "Invalid coordination binding page",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+        for row in rows {
+            let Some(key) = row.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(val) = row.get("value").and_then(Value::as_object) else {
+                continue;
+            };
+            if !key.starts_with(&prefix)
+                || (!after.is_empty() && key <= after.as_str())
+                || val.get("user_id").and_then(Value::as_i64) != Some(owner)
+            {
+                let err = RouteStorageError::new(
+                    "database_integrity",
+                    "Coordination binding page escaped its owner",
+                    false,
+                    None,
+                    None,
+                );
+                return v4_storage_problem(method, &err, path, request_id, false);
+            }
+            after = key.to_owned();
+            let Some(project) = val.get("projectPath").and_then(Value::as_str) else {
+                continue;
+            };
+            let proj_norm = normalize_project_path(project);
+            if proj_norm == home_norm || proj_norm == watchdog_norm {
+                continue;
+            }
+            let Some(conv_id) = val
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            // Verify coordinator conversation is available (not deleted/archived).
+            let mut conv_payload = Map::new();
+            conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+            conv_payload.insert("user_id".to_owned(), Value::from(owner));
+            let Ok(Value::Object(conv)) = routes.query("conversation.get", conv_payload).await
+            else {
+                continue;
+            };
+            let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
+                conv.get("metadata")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("settings"))
+                    .and_then(Value::as_object)
+            });
+            let archived = settings
+                .and_then(|s| s.get("archived"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !archived {
+                bound_projects.push((project.to_owned(), conv_id.to_owned()));
+            }
+        }
+        if rows.len() < LIST_PAGE {
+            break;
+        }
+    }
+
+    struct ReqGroup {
+        project_path: String,
+        coordinator_id: String,
+        source_attempt_id: String,
+        request_turn_id: String,
+        created_at: i64,
+        workers: i64,
+        brief: String,
+        steered: bool,
+    }
+
+    let mut requests: Vec<Value> = Vec::new();
+    for (project, coordinator_id) in bound_projects {
+        let Ok(rows) = load_newest_dispatch_rows(routes, owner, &project).await else {
+            continue;
+        };
+        let mut groups: HashMap<String, ReqGroup> = HashMap::new();
+        for row in rows {
+            let Some(req) = row.get("request").and_then(Value::as_object) else {
+                continue;
+            };
+            let is_coordinator_mode = req
+                .get("profile")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("mode"))
+                .and_then(Value::as_str)
+                == Some("coordinator");
+            if is_coordinator_mode {
+                continue;
+            }
+            if req.get("coordinatorId").and_then(Value::as_str) != Some(coordinator_id.as_str()) {
+                continue;
+            }
+            let Some(source) = req
+                .get("delegation")
+                .and_then(Value::as_object)
+                .and_then(|d| d.get("attemptId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(auth_source) = req.get("authorizationSource").and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let Some(turn_id) = auth_source.get("turnId").and_then(Value::as_str) else {
+                continue;
+            };
+            let created = row
+                .get("grant")
+                .and_then(Value::as_object)
+                .and_then(|g| g.get("createdAt"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                * 1000;
+            let steered =
+                auth_source.contains_key("steerId") || auth_source.contains_key("ownerDelegation");
+            let entry = groups.entry(source.to_owned()).or_insert_with(|| ReqGroup {
+                project_path: project.clone(),
+                coordinator_id: coordinator_id.clone(),
+                source_attempt_id: source.to_owned(),
+                request_turn_id: turn_id.to_owned(),
+                created_at: created,
+                workers: 0,
+                brief: req
+                    .get("brief")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                steered,
+            });
+            entry.workers += 1;
+            if created < entry.created_at {
+                entry.created_at = created;
+            }
+        }
+        for group in groups.into_values() {
+            let mut label = request_title(&group.brief);
+            if !group.steered {
+                let mut turn_payload = Map::new();
+                turn_payload.insert(
+                    "conversation_id".to_owned(),
+                    Value::String(group.coordinator_id.clone()),
+                );
+                turn_payload.insert(
+                    "turn_id".to_owned(),
+                    Value::String(group.request_turn_id.clone()),
+                );
+                turn_payload.insert("user_id".to_owned(), Value::from(owner));
+                if let Ok(Value::Object(turn_obj)) = routes.query("turn.get", turn_payload).await {
+                    let text = authored_text_from_turn(&turn_obj);
+                    if !text.is_empty() {
+                        label = request_title(&text);
+                    }
+                }
+            }
+            requests.push(json!({
+                "projectPath": group.project_path,
+                "coordinatorId": group.coordinator_id,
+                "sourceAttemptId": group.source_attempt_id,
+                "requestTurnId": group.request_turn_id,
+                "createdAt": group.created_at,
+                "workers": group.workers,
+                "label": label,
+            }));
+        }
+    }
+    requests.sort_by(|a, b| {
+        let ca = a.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+        let cb = b.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+        cb.cmp(&ca)
+    });
+
+    v4_conditional_read_response(method, headers, &json!({"requests": requests}), request_id)
 }

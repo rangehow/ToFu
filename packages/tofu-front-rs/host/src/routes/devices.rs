@@ -1,52 +1,66 @@
 //! Native Rust handlers for paired desktop/mobile device directory, device
-//! policy, device waits, and client diagnostics read routes
+//! policy, device waits, desktop distribution downloads, and client
+//! diagnostics routes
 //! (mirrors `routes/api_v1/devices.py` + `routes/api_v1/desktop.py` +
-//! `lib/desktop/{device_policy,device_waits,node_registry}.py`):
+//! `lib/desktop/{device_policy,device_waits,node_registry}.py` +
+//! `lib/desktop_dist/{store,builder,winbuilder}.py`):
 //! - `GET` / `HEAD` `/api/v4/devices/defaults`
 //! - `GET` / `HEAD` `/api/v4/devices/permissions` (falls through to Python while
 //!   a live desktop bridge poll is active within the liveness window)
 //! - `GET` / `HEAD` `/api/v4/desktop/device-waits`
+//! - `POST` `/api/v4/desktop/device-waits/{wait_id}/cancel`
 //! - `GET` / `HEAD` `/api/v4/desktop/nodes` (falls through to Python while a
 //!   live desktop bridge poll is active within the liveness window)
 //! - `GET` / `HEAD` `/api/v4/desktop/devices` (falls through to Python while a
 //!   live desktop bridge poll is active within the liveness window)
 //! - `GET` / `HEAD` `/api/v4/desktop/client-diag`
+//! - `POST` `/api/v4/desktop/client-diag`
+//! - `POST` `/api/v4/desktop/token`
+//! - `GET` / `HEAD` `/api/v4/desktop/build`
+//! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (RAW conditional/Range)
 //!
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/desktop/status` (kicks `_dist_mirror` installer refresh,
 //!   reads in-process bridge command queue and `last_poll_time`)
+//! - `POST /api/v4/desktop/build` (starts background PyInstaller/Wine build)
 //! - `GET /api/v4/devices/fabric` and `PUT /api/v4/devices/fabric/config` /
 //!   `POST /api/v4/devices/fabric/ssh-hosts/{id}/discover` (invokes `tofu-fabric`
 //!   subprocess + SSH discovery)
 //! - `GET /api/v4/desktop/streams/{cmd_id}` (in-process live stream buffer)
-//! - `GET`/`POST /api/v4/desktop/build`, `GET /api/v4/desktop/download/{filename}`
-//! - All pairing/node/policy/wait mutations (`PUT /api/v4/devices/{id}/ceiling`,
-//!   `PUT /api/v4/devices/defaults`, `POST /api/v4/desktop/{pair-code,token}`,
-//!   `POST`/`PATCH`/`DELETE /api/v4/desktop/nodes/*`,
-//!   `POST /api/v4/desktop/device-waits/{id}/cancel`, `POST /api/v4/desktop/client-diag`,
+//! - Pairing/node/policy mutations (`PUT /api/v4/devices/{id}/ceiling`,
+//!   `PUT /api/v4/devices/defaults`, `POST /api/v4/desktop/pair-code`,
+//!   `DELETE /api/v4/desktop/token/{id}`, `POST`/`PATCH`/`DELETE /api/v4/desktop/nodes/*`,
 //!   `POST /api/desktop/{pair,poll}`): execute execution-host invalidations,
 //!   push broadcasts, bridge disconnects, and pairing redemption.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    now_millis, now_seconds, optional_str, parse_json_body, percent_decode_path,
+    percent_decode_segment, random_hex, require_owner_id, serve_conditional_file, sha256_hex,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
 const DEVICE_WAIT_NAMESPACE: &str = "desktop.device_wait.v1";
 const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
 const BRIDGE_SCOPE: &str = "agents:bridge";
+const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
 const LIVENESS_WINDOW_S: i64 = 15;
 const RECORD_LIST_LIMIT: i64 = 1000;
 const DEVICE_WAIT_PAGE_ROWS: usize = 32;
 const DIAG_LIST_LIMIT: usize = 20;
+const DIAG_MAX_CHARS: usize = 200_000;
+const DIAG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
 const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
 
@@ -57,8 +71,12 @@ enum DevicesRoute {
     Defaults,
     Permissions,
     DeviceWaits,
+    DeviceWaitCancel(String),
     DesktopNodes,
     DesktopDevices,
+    DesktopToken,
+    DesktopBuild,
+    DesktopDownload(String),
     ClientDiag,
 }
 
@@ -69,51 +87,145 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
         "/api/v4/desktop/nodes" => Some(DevicesRoute::DesktopNodes),
         "/api/v4/desktop/devices" => Some(DevicesRoute::DesktopDevices),
+        "/api/v4/desktop/token" => Some(DevicesRoute::DesktopToken),
+        "/api/v4/desktop/build" => Some(DevicesRoute::DesktopBuild),
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
-        _ => None,
+        _ => {
+            if let Some(rest) = path.strip_prefix("/api/v4/desktop/device-waits/") {
+                if let Some(raw_id) = rest.strip_suffix("/cancel") {
+                    if !raw_id.is_empty() && !raw_id.contains('/') {
+                        return Some(DevicesRoute::DeviceWaitCancel(percent_decode_segment(
+                            raw_id,
+                        )?));
+                    }
+                }
+                return None;
+            }
+            if let Some(rest) = path.strip_prefix("/api/v4/desktop/download/") {
+                if !rest.is_empty() {
+                    return Some(DevicesRoute::DesktopDownload(percent_decode_path(rest)?));
+                }
+            }
+            None
+        }
     }
 }
 
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            match_route(path),
+            Some(
+                DevicesRoute::DeviceWaitCancel(_)
+                    | DevicesRoute::DesktopToken
+                    | DevicesRoute::ClientDiag
+            )
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !matches!(method, &Method::GET | &Method::HEAD) {
-        return None;
-    }
     match match_route(path)? {
         DevicesRoute::Defaults => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             Some(handle_defaults(routes, method, path, headers, principal, request_id).await)
         }
         DevicesRoute::Permissions => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             if routes.has_recent_desktop_poll() {
                 return None;
             }
             Some(handle_permissions(routes, method, path, headers, principal, request_id).await)
         }
-        DevicesRoute::DeviceWaits => Some(
-            handle_device_waits(routes, method, path, query, headers, principal, request_id).await,
-        ),
+        DevicesRoute::DeviceWaits => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_device_waits(routes, method, path, query, headers, principal, request_id)
+                    .await,
+            )
+        }
+        DevicesRoute::DeviceWaitCancel(wait_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_device_wait_cancel(routes, method, path, &wait_id, principal, request_id)
+                    .await,
+            )
+        }
         DevicesRoute::DesktopNodes => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             if routes.has_recent_desktop_poll() {
                 return None;
             }
             Some(handle_desktop_nodes(routes, method, path, headers, principal, request_id).await)
         }
         DevicesRoute::DesktopDevices => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
             if routes.has_recent_desktop_poll() {
                 return None;
             }
             Some(handle_desktop_devices(routes, method, path, headers, principal, request_id).await)
         }
-        DevicesRoute::ClientDiag => {
-            Some(handle_client_diag(routes, method, path, headers, principal, request_id).await)
+        DevicesRoute::DesktopToken => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_desktop_token_mint(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
         }
+        DevicesRoute::DesktopBuild => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(handle_desktop_build(routes, method, path, headers, principal, request_id).await)
+        }
+        DevicesRoute::DesktopDownload(filename) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_desktop_download(
+                    routes, method, path, &filename, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        DevicesRoute::ClientDiag => match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_client_diag(routes, method, path, headers, principal, request_id).await)
+            }
+            Method::POST => Some(
+                handle_client_diag_submit(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            ),
+            _ => None,
+        },
     }
 }
 
@@ -1176,4 +1288,519 @@ async fn handle_client_diag(
     };
 
     v4_conditional_read_response(method, headers, &json!({"entries": entries}), request_id)
+}
+
+// ── Wave 4 desktop distribution & mutation handlers ────────────────────
+
+async fn handle_device_wait_cancel(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    wait_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if principal.is_none_or(|ctx| !ctx.has_scope("conversations")) {
+        return v4_forbidden(method, "conversations scope required", path, request_id);
+    }
+    let key = format!("{owner}:{wait_id}");
+    let closed_record = loop {
+        let mut get_payload = Map::new();
+        get_payload.insert(
+            "namespace".to_owned(),
+            Value::String(DEVICE_WAIT_NAMESPACE.to_owned()),
+        );
+        get_payload.insert("key".to_owned(), Value::String(key.clone()));
+        get_payload.insert("user_id".to_owned(), Value::from(owner));
+
+        let raw = match routes.query("record.get", get_payload).await {
+            Ok(val) => val,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        if raw.is_null() {
+            return v4_not_found(method, "not_found", path, request_id);
+        }
+        let Some(row_obj) = raw.as_object() else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let Some(version) = row_obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 1)
+        else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let Some(val) = row_obj.get("value") else {
+            return v4_storage_problem(
+                method,
+                &integrity_err("Invalid device wait record"),
+                path,
+                request_id,
+                false,
+            );
+        };
+        let mut record = match validate_wait_record(val, owner) {
+            Ok(rec) => rec,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        if record.get("state").and_then(Value::as_str) != Some("pending") {
+            break record;
+        }
+        record.insert("state".to_owned(), Value::String("cancelled".to_owned()));
+        record.insert("closedAt".to_owned(), Value::from(now_millis()));
+        record.insert(
+            "closeReason".to_owned(),
+            Value::String("owner_cancelled".to_owned()),
+        );
+        record.insert("delivery".to_owned(), Value::Null);
+
+        let cmd_suffix = match random_hex(12) {
+            Ok(s) => s,
+            Err(msg) => {
+                let err =
+                    RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+                return v4_storage_problem(method, &err, path, request_id, false);
+            }
+        };
+        let mut put_payload = Map::new();
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(DEVICE_WAIT_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key.clone()));
+        put_payload.insert("value".to_owned(), Value::Object(record.clone()));
+        put_payload.insert("expected_version".to_owned(), Value::from(version));
+        put_payload.insert("user_id".to_owned(), Value::from(owner));
+
+        match routes
+            .command(
+                "record.put",
+                put_payload,
+                Some(format!("device-wait-cancel:{cmd_suffix}")),
+            )
+            .await
+        {
+            Ok(_) => {
+                // Best-effort pending pointer cleanup matching `DeviceWaits._close`.
+                let device_key = record
+                    .get("device")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let conv_id = record
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !device_key.is_empty() && !conv_id.is_empty() {
+                    let pointer_key = format!("{owner}:{device_key}:{conv_id}");
+                    let mut pget = Map::new();
+                    pget.insert(
+                        "namespace".to_owned(),
+                        Value::String(DEVICE_WAIT_PENDING_NAMESPACE.to_owned()),
+                    );
+                    pget.insert("key".to_owned(), Value::String(pointer_key.clone()));
+                    pget.insert("user_id".to_owned(), Value::from(owner));
+                    if let Ok(Value::Object(prow)) = routes.query("record.get", pget).await {
+                        let pwait = prow
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .and_then(|v| v.get("waitId"))
+                            .and_then(Value::as_str);
+                        let pver = prow.get("version").and_then(Value::as_i64).unwrap_or(0);
+                        if pwait == Some(wait_id) && pver >= 1 {
+                            if let Ok(dsuf) = random_hex(12) {
+                                let mut pdel = Map::new();
+                                pdel.insert(
+                                    "namespace".to_owned(),
+                                    Value::String(DEVICE_WAIT_PENDING_NAMESPACE.to_owned()),
+                                );
+                                pdel.insert("key".to_owned(), Value::String(pointer_key));
+                                pdel.insert("expected_version".to_owned(), Value::from(pver));
+                                pdel.insert("user_id".to_owned(), Value::from(owner));
+                                let _ = routes
+                                    .command(
+                                        "record.delete",
+                                        pdel,
+                                        Some(format!("device-wait-pdel:{dsuf}")),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                break record;
+            }
+            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    };
+
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &public_wait_view(&closed_record),
+        request_id,
+    )
+}
+
+async fn handle_desktop_token_mint(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["name"])) {
+        Ok(map) => map,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let raw_name = match optional_str(&parsed, "name", "", Some(80)) {
+        Ok(n) => n,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let name = if raw_name.trim().is_empty() {
+        "desktop-bridge".to_owned()
+    } else {
+        raw_name.trim().to_owned()
+    };
+
+    let token_rand = match random_hex(16) {
+        Ok(h) => h,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let key_rand = match random_hex(8) {
+        Ok(h) => h,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let plaintext = format!("tofu_live_{token_rand}");
+    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let tenant_id = tenant_id_str(principal);
+    let account_user_id = principal
+        .map(|ctx| ctx.account_user_id.trim().to_owned())
+        .unwrap_or_default();
+
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("name".to_owned(), Value::String(name.clone()));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert("scopes".to_owned(), json!([BRIDGE_SCOPE]));
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
+    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("expires_at".to_owned(), Value::Null);
+    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+
+    let row = match routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await
+    {
+        Ok(val) if !val.is_null() => val,
+        Ok(_) => {
+            return v4_storage_problem(
+                method,
+                &integrity_err("credential.create returned null"),
+                path,
+                request_id,
+                false,
+            );
+        }
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let returned_id = row
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| Value::String(key_id));
+
+    v4_json_response(
+        method,
+        StatusCode::CREATED,
+        &json!({
+            "id": returned_id,
+            "name": name,
+            "token": plaintext,
+            "scopes": [BRIDGE_SCOPE],
+        }),
+        request_id,
+    )
+}
+
+fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {
+    if let Ok(raw) = std::env::var("TOFU_DESKTOP_DIST_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    routes.data_dir().join("desktop_dist")
+}
+
+fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> {
+    let manifest_path = dist_dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return Map::new();
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(obj)) => obj,
+        _ => Map::new(),
+    }
+}
+
+async fn handle_desktop_build(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let dist_dir = desktop_dist_dir(routes);
+    let data = tokio::task::spawn_blocking(move || {
+        let manifest = load_desktop_dist_manifest(&dist_dir);
+        let linux = manifest
+            .get("build")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"state": "idle"}));
+        let windows = manifest
+            .get("winbuild")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"state": "idle"}));
+        json!({
+            "linux": linux,
+            "windows": windows,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({"linux": {"state": "idle"}, "windows": {"state": "idle"}}));
+
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+fn is_safe_dist_artifact_name(filename: &str) -> bool {
+    if filename.is_empty() || filename != filename.trim() || filename.len() > 240 {
+        return false;
+    }
+    let lower = filename.to_ascii_lowercase();
+    if filename == "."
+        || filename == ".."
+        || lower == "manifest.json"
+        || lower == "manifest.json.lock"
+        || lower.ends_with(".part")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename.bytes().any(|b| b < 32)
+    {
+        return false;
+    }
+    Path::new(filename).file_name().and_then(|s| s.to_str()) == Some(filename)
+}
+
+async fn handle_desktop_download(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    filename: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if !is_safe_dist_artifact_name(filename) {
+        return v4_not_found(method, "not_found", path, request_id);
+    }
+    let dist_dir = desktop_dist_dir(routes);
+    let fname = filename.to_owned();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let manifest = load_desktop_dist_manifest(&dist_dir);
+        let has_entry = manifest
+            .get("artifacts")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get(&fname))
+            .is_some_and(|v| !v.is_null());
+        if !has_entry {
+            return None;
+        }
+        let target = dist_dir.join(&fname);
+        let meta = fs::symlink_metadata(&target).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        Some(target)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(file_path) = resolved else {
+        return v4_not_found(method, "not_found", path, request_id);
+    };
+    let mime = crate::routes::guess_mime_type(filename);
+    let extra = vec![(
+        http::header::CONTENT_DISPOSITION,
+        crate::routes::attachment_content_disposition(filename),
+    )];
+    serve_conditional_file(
+        method,
+        headers,
+        &file_path,
+        mime,
+        "private, no-cache",
+        &extra,
+        "not_found",
+        path,
+        request_id,
+    )
+    .await
+}
+
+fn append_client_diag_line(diag_path: &Path, line: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = diag_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(diag_path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-diag log must not be a symlink",
+            ));
+        }
+        if meta.len().saturating_add(line.len() as u64) > DIAG_ROTATE_BYTES {
+            let backup = diag_path.with_extension("log.1");
+            let _ = fs::copy(diag_path, &backup);
+            let _ = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(diag_path);
+        }
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(diag_path)?;
+    f.write_all(line)?;
+    f.flush()?;
+    Ok(())
+}
+
+async fn handle_client_diag_submit(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["text"])) {
+        Ok(map) => map,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let Some(raw_text) = parsed.get("text").and_then(Value::as_str) else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "bad_diag",
+            "bad_diag",
+            path,
+            request_id,
+        );
+    };
+    let text = raw_text.trim().to_owned();
+    let char_len = text.chars().count();
+    if char_len > DIAG_MAX_CHARS {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "diag_too_large",
+            "diag_too_large",
+            path,
+            request_id,
+        );
+    }
+    if text.is_empty() {
+        return v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "empty_diag",
+            "empty_diag",
+            path,
+            request_id,
+        );
+    }
+
+    let entry = json!({
+        "ts": now_seconds(),
+        "owner_user_id": owner,
+        "text": text,
+    });
+    let mut line = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_owned());
+    line.push('\n');
+    let diag_path = routes.logs_dir().join("desktop_client_diag.log");
+    let write_res =
+        tokio::task::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes()))
+            .await;
+
+    match write_res {
+        Ok(Ok(())) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"received": char_len}),
+            request_id,
+        ),
+        _ => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "diag_store_failed",
+            "diag_store_failed",
+            path,
+            request_id,
+        ),
+    }
 }

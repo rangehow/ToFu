@@ -80,7 +80,35 @@ pub fn path_has_any_operation(path: &str) -> bool {
     })
 }
 
-/// Match a Flask rule (`/a/<int:id>`, `/a/<path:rest>`) against a request path.
+/// Match a single segment that may combine literal prefix/suffix with a
+/// Flask placeholder (e.g. `<int:n>.png`, `<id>`, `prefix-<slug>-suffix`).
+fn segment_matches_placeholder(rule_segment: &str, path_segment: &str) -> bool {
+    let Some(open) = rule_segment.find('<') else {
+        return rule_segment == path_segment;
+    };
+    let Some(close_rel) = rule_segment[open + 1..].find('>') else {
+        return rule_segment == path_segment;
+    };
+    let close = open + 1 + close_rel;
+    let prefix = &rule_segment[..open];
+    let converter = &rule_segment[open + 1..close];
+    let suffix = &rule_segment[close + 1..];
+    let Some(after_prefix) = path_segment.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(inner) = after_prefix.strip_suffix(suffix) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    if converter.starts_with("int:") {
+        return inner.bytes().all(|b| b.is_ascii_digit());
+    }
+    true
+}
+
+/// Match a Flask rule (`/a/<int:id>`, `/a/<path:rest>`, `/a/<int:n>.png`) against a request path.
 pub fn rule_matches(rule: &str, path: &str) -> bool {
     let rule_segments: Vec<&str> = rule.trim_matches('/').split('/').collect();
     let path_segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -90,7 +118,7 @@ pub fn rule_matches(rule: &str, path: &str) -> bool {
         if rule_segment.starts_with('<') && rule_segment.ends_with('>') {
             let converter = &rule_segment[1..rule_segment.len() - 1];
             if converter.starts_with("path:") {
-                return index + 1 < path_segments.len()
+                return index < path_segments.len()
                     && path_segments[index..]
                         .iter()
                         .all(|segment| !segment.is_empty());
@@ -101,7 +129,9 @@ pub fn rule_matches(rule: &str, path: &str) -> bool {
             index += 1;
             continue;
         }
-        if index >= path_segments.len() || rule_segment != path_segments[index] {
+        if index >= path_segments.len()
+            || !segment_matches_placeholder(rule_segment, path_segments[index])
+        {
             return false;
         }
         index += 1;
@@ -232,9 +262,22 @@ mod tests {
             "/api/v4/conversations/abc/turns/def"
         ));
         assert!(rule_matches("/files/<path:rest>", "/files/a/b/c"));
+        assert!(rule_matches("/files/<path:rest>", "/files/single.bin"));
         assert!(!rule_matches("/files/<path:rest>", "/files"));
+        assert!(rule_matches(
+            "/api/v4/desktop/download/<path:filename>",
+            "/api/v4/desktop/download/tofu-desktop-linux.AppImage"
+        ));
         assert!(!rule_matches("/a/<int:id>", "/a/1/b"));
         assert!(!rule_matches("/a/<int:id>", "/a/"));
+        assert!(rule_matches(
+            "/api/v4/slides/<task_id>/pages/<int:n>.png",
+            "/api/v4/slides/sld_1/pages/1.png"
+        ));
+        assert!(!rule_matches(
+            "/api/v4/slides/<task_id>/pages/<int:n>.png",
+            "/api/v4/slides/sld_1/pages/abc.png"
+        ));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Native Rust handlers for durable task state, cursor event replay, turn trace,
-//! conversation task listings, and metadata-only request inspector reads
+//! conversation task listings, metadata-only request inspector reads, per-round
+//! snapshot payload reads, and raw archive chunk reads
 //! (mirrors `routes/api_v1/tasks.py` + `lib/tasks_pkg/{durable_chat_replay,
 //! request_inspector,turn_trace,event_log}.py` + `lib/task_replay/task_replay.py`):
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
@@ -7,18 +8,18 @@
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/events`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/trace`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/requests`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/requests/{round_num}`
+//! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/raw-archives/{archive_id}/{part}`
 //!
 //! When `?view=current` (default) hits an actively running worker job in
 //! `worker_job.active.list`, or when `/trace` has live events without a settled
-//! attempt summary, the handler falls through cleanly to Python so live
-//! in-process task registries and full event-log span folds remain authoritative.
+//! attempt summary, or when `/requests/{round_num}` hits a huge truncated event
+//! stream or complex toolsRef delta, the handler falls through cleanly to Python.
 //!
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
 //! - `GET /api/v4/tasks/{id}/stream` (live SSE replay over `TaskRuntime`)
-//! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/requests/{round_num}`,
-//!   `/raw-archives/{archive_id}/{part}`, `/proof` (full delta snapshot
-//!   reconstruction, raw archive chunking, proof assembly)
+//! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/proof`
 //! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
@@ -148,6 +149,15 @@ enum TasksRoute {
     TaskEvents(String),
     TaskTrace(String),
     TaskRequests(String),
+    TaskRequestPayload {
+        task_id: String,
+        round_num: String,
+    },
+    TaskRawArchive {
+        task_id: String,
+        archive_id: String,
+        part: String,
+    },
 }
 
 fn match_route(path: &str) -> Option<TasksRoute> {
@@ -162,40 +172,61 @@ fn match_route(path: &str) -> Option<TasksRoute> {
     if rest.is_empty() {
         return None;
     }
-    if let Some(raw_task) = rest.strip_suffix("/events") {
-        if !raw_task.is_empty() && !raw_task.contains('/') {
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [raw_task] => {
+            let task_id = percent_decode_segment(raw_task)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskGet(task_id));
+            }
+            None
+        }
+        [raw_task, "events"] => {
             let task_id = percent_decode_segment(raw_task)?;
             if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
                 return Some(TasksRoute::TaskEvents(task_id));
             }
+            None
         }
-        return None;
-    }
-    if let Some(raw_task) = rest.strip_suffix("/trace") {
-        if !raw_task.is_empty() && !raw_task.contains('/') {
+        [raw_task, "trace"] => {
             let task_id = percent_decode_segment(raw_task)?;
             if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
                 return Some(TasksRoute::TaskTrace(task_id));
             }
+            None
         }
-        return None;
-    }
-    if let Some(raw_task) = rest.strip_suffix("/requests") {
-        if !raw_task.is_empty() && !raw_task.contains('/') {
+        [raw_task, "requests"] => {
             let task_id = percent_decode_segment(raw_task)?;
             if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
                 return Some(TasksRoute::TaskRequests(task_id));
             }
+            None
         }
-        return None;
-    }
-    if !rest.contains('/') {
-        let task_id = percent_decode_segment(rest)?;
-        if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
-            return Some(TasksRoute::TaskGet(task_id));
+        [raw_task, "requests", raw_round] if !raw_round.is_empty() => {
+            let task_id = percent_decode_segment(raw_task)?;
+            let round_num = percent_decode_segment(raw_round)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskRequestPayload { task_id, round_num });
+            }
+            None
         }
+        [raw_task, "raw-archives", raw_archive, raw_part]
+            if !raw_archive.is_empty() && !raw_part.is_empty() =>
+        {
+            let task_id = percent_decode_segment(raw_task)?;
+            let archive_id = percent_decode_segment(raw_archive)?;
+            let part = percent_decode_segment(raw_part)?;
+            if !RESERVED_TASK_SEGMENTS.contains(&task_id.as_str()) {
+                return Some(TasksRoute::TaskRawArchive {
+                    task_id,
+                    archive_id,
+                    part,
+                });
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 pub(crate) async fn handle(
@@ -280,6 +311,31 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        TasksRoute::TaskRequestPayload { task_id, round_num } => {
+            handle_task_request_payload(
+                routes, method, path, &task_id, &round_num, query, headers, principal, request_id,
+            )
+            .await
+        }
+        TasksRoute::TaskRawArchive {
+            task_id,
+            archive_id,
+            part,
+        } => {
+            handle_task_raw_archive(
+                routes,
+                method,
+                path,
+                &task_id,
+                &archive_id,
+                &part,
+                query,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
         }
     }
 }
@@ -2871,4 +2927,528 @@ async fn handle_task_requests(
     }
 
     v4_conditional_read_response(method, headers, &Value::Object(out), request_id)
+}
+
+// ── Wave 4 Request Inspector per-round payload & raw archive chunks ──
+
+fn inspector_task_path(raw_task_id: &str) -> String {
+    let bytes = raw_task_id.as_bytes();
+    let lower = raw_task_id.to_ascii_lowercase();
+    if let Some(pos) = lower.find("%23agent%3a") {
+        let prefix = &raw_task_id[..pos];
+        let suffix = &raw_task_id[pos + "%23agent%3a".len()..];
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        if valid_seg(prefix) && valid_seg(suffix) && bytes.len() == raw_task_id.len() {
+            return format!("{prefix}#agent:{suffix}");
+        }
+    }
+    raw_task_id.to_owned()
+}
+
+fn inspector_turn_query(raw_turn: &str) -> String {
+    let lower = raw_turn.to_ascii_lowercase();
+    if let Some(pos) = lower.find("%3a") {
+        let prefix = &raw_turn[..pos];
+        let suffix = &raw_turn[pos + 3..];
+        let pbytes = prefix.as_bytes();
+        let prefix_ok = !pbytes.is_empty()
+            && pbytes.len() <= 64
+            && pbytes[0].is_ascii_alphabetic()
+            && pbytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        let suffix_ok = suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if prefix_ok && suffix_ok {
+            return format!("{prefix}:{suffix}");
+        }
+    }
+    raw_turn.to_owned()
+}
+
+async fn request_inspector_task_accessible(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+) -> bool {
+    if let Some((parent, _)) = task_id.split_once("#agent:") {
+        persisted_task_accessible(routes, parent, owner).await
+            && inspector_child_belongs_to_parent(routes, task_id, parent).await
+    } else {
+        persisted_task_accessible(routes, task_id, owner).await
+    }
+}
+
+/// Read full `messages_snapshot` & `tool_wire_projection` events without projection.
+/// Returns `Ok(Some(rows))` if complete, `Ok(None)` if truncated/needs Python fallthrough,
+/// `Err(())` on storage error.
+async fn read_full_snapshot_events(
+    routes: &NativeRoutes,
+    task_id: &str,
+) -> Result<Option<Vec<StructuralEventRow>>, ()> {
+    let mut rows_out: Vec<StructuralEventRow> = Vec::new();
+    let mut after = -1i64;
+    let mut scanned = 0usize;
+    let mut page_limit = 1000i64;
+    let event_types = json!(["messages_snapshot", "tool_wire_projection"]);
+
+    loop {
+        let mut payload = Map::new();
+        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        payload.insert("after_sequence".to_owned(), Value::from(after));
+        payload.insert("limit".to_owned(), Value::from(page_limit));
+        payload.insert("payload_types".to_owned(), event_types.clone());
+        let raw = routes.query("event.list", payload).await.map_err(|_| ())?;
+        let Value::Array(batch) = raw else {
+            return Err(());
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        scanned += batch_len;
+        let mut last_seq = after;
+        for item in batch {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let seq = json_i64(obj.get("sequence"));
+            if seq <= last_seq {
+                return Err(());
+            }
+            last_seq = seq;
+            let (event_type, ev_payload, ts_ms) =
+                if let Some(inner) = obj.get("event").and_then(Value::as_object) {
+                    let et = inner
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let ts = obj
+                        .get("created_at_ms")
+                        .map(|v| json_i64(Some(v)))
+                        .unwrap_or_else(|| json_i64(inner.get("ts")));
+                    (et, inner.clone(), ts)
+                } else {
+                    let et = obj
+                        .get("event_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let pl = obj
+                        .get("payload")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let ts = json_i64(obj.get("created_at_ms"));
+                    (et, pl, ts)
+                };
+            rows_out.push(StructuralEventRow {
+                event_type,
+                payload: ev_payload,
+                ts_ms,
+            });
+        }
+        after = last_seq;
+        if batch_len < page_limit as usize {
+            break;
+        }
+        page_limit = (page_limit * 2).min(4000);
+        if rows_out.len() >= 10_000 || scanned >= 100_000 {
+            // Huge stream: let Python's cached slice scanner handle it.
+            return Ok(None);
+        }
+    }
+    Ok(Some(rows_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_task_request_payload(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    raw_task_id: &str,
+    round_num: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let task_id = inspector_task_path(raw_task_id);
+    if has_active_worker_for_task(routes, owner, &task_id).await {
+        return None;
+    }
+    if !request_inspector_task_accessible(routes, &task_id, owner).await {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    }
+
+    let kind = query_param(query, "kind").unwrap_or_else(|| "request".to_owned());
+    let turn = inspector_turn_query(&query_param(query, "turn").unwrap_or_default());
+    let fold_raw = query_param(query, "fold").unwrap_or_default();
+    let fold = matches!(fold_raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+
+    if !matches!(kind.as_str(), "request" | "state") {
+        return Some(v4_not_found(
+            method,
+            "Round snapshot not found",
+            path,
+            request_id,
+        ));
+    }
+
+    let events = match read_full_snapshot_events(routes, &task_id).await {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return None,
+        Err(()) => {
+            return Some(crate::routes::v4_service_unavailable(
+                method,
+                "Round evidence temporarily unavailable",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    // Reconstruct snapshots in-order; fall through to Python if any row uses
+    // toolsRef / complex delta formats we do not expand natively.
+    let mut prev_msgs_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut prev_tools_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut rebuilt: Vec<(i64, Map<String, Value>)> = Vec::new();
+    let mut wire_projections: Vec<Value> = Vec::new();
+
+    for ev in events {
+        if ev.event_type == "tool_wire_projection" {
+            let p = &ev.payload;
+            if round_key_str(p.get("roundNum")) != round_num {
+                continue;
+            }
+            if !turn.is_empty() && p.get("turn").and_then(Value::as_str).unwrap_or("") != turn {
+                continue;
+            }
+            wire_projections.push(Value::Object(wire_projection_payload(p)));
+            continue;
+        }
+        if ev.event_type != "messages_snapshot" {
+            continue;
+        }
+        let mut p = ev.payload;
+        if p.contains_key("toolsRef") || p.contains_key("deltaFormat") {
+            return None;
+        }
+        let t_key = p
+            .get("turn")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if p.contains_key(DELTA_MARKER) {
+            let prefix_len = p.get(DELTA_MARKER).and_then(Value::as_u64)? as usize;
+            let prev = prev_msgs_by_turn.get(&t_key)?;
+            if prefix_len > prev.len() {
+                return None;
+            }
+            let delta = p
+                .get("newMessages")
+                .or_else(|| p.get("deltaMessages"))
+                .or_else(|| p.get("messages"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut full = prev[..prefix_len].to_vec();
+            full.extend(delta);
+            p.insert("messages".to_owned(), Value::Array(full.clone()));
+            prev_msgs_by_turn.insert(t_key.clone(), full);
+        } else if let Some(msgs) = p.get("messages").and_then(Value::as_array).cloned() {
+            prev_msgs_by_turn.insert(t_key.clone(), msgs);
+        }
+        if let Some(tools) = p.get("tools").and_then(Value::as_array).cloned() {
+            prev_tools_by_turn.insert(t_key.clone(), tools);
+        } else if let Some(prev_tools) = prev_tools_by_turn.get(&t_key) {
+            p.insert("tools".to_owned(), Value::Array(prev_tools.clone()));
+        }
+        rebuilt.push((ev.ts_ms, p));
+    }
+
+    let find_latest = |target_round: &str| -> Option<(i64, &Map<String, Value>)> {
+        let mut best = None;
+        for (ts_ms, p) in &rebuilt {
+            if snapshot_kind(p) != kind {
+                continue;
+            }
+            if round_key_str(p.get("roundNum")) != target_round {
+                continue;
+            }
+            if !turn.is_empty() && p.get("turn").and_then(Value::as_str).unwrap_or("") != turn {
+                continue;
+            }
+            best = Some((*ts_ms, p));
+        }
+        best
+    };
+
+    let Some((ts_ms, best)) = find_latest(round_num) else {
+        return Some(v4_not_found(
+            method,
+            "Round snapshot not found",
+            path,
+            request_id,
+        ));
+    };
+
+    let msgs = best
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Map::new();
+    out.insert("taskId".to_owned(), Value::String(task_id.clone()));
+    out.insert(
+        "roundNum".to_owned(),
+        best.get("roundNum").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("kind".to_owned(), Value::String(kind.clone()));
+    out.insert("ts".to_owned(), Value::from(ts_ms));
+    out.insert(
+        "model".to_owned(),
+        Value::String(
+            best.get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    out.insert(
+        "turn".to_owned(),
+        Value::String(
+            best.get("turn")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    out.insert(
+        "params".to_owned(),
+        best.get("params")
+            .and_then(Value::as_object)
+            .cloned()
+            .map(Value::Object)
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    );
+    out.insert(
+        "label".to_owned(),
+        Value::String(
+            best.get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    out.insert("messages".to_owned(), Value::Array(msgs.clone()));
+    out.insert(
+        "tools".to_owned(),
+        best.get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    out.insert(
+        "contextManifest".to_owned(),
+        best.get("contextManifest")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    if let Some(lineage) = best
+        .get("contextLineage")
+        .filter(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+    {
+        out.insert("contextLineage".to_owned(), lineage.clone());
+    }
+
+    if fold && !msgs.is_empty() {
+        if let Ok(rn_int) = round_num.parse::<i64>() {
+            let prev_num = rn_int - 1;
+            if prev_num >= 1 {
+                if let Some((_, prev_p)) = find_latest(&prev_num.to_string()) {
+                    if let Some(prev_msgs) = prev_p.get("messages").and_then(Value::as_array) {
+                        if !prev_msgs.is_empty() {
+                            let k = shared_prefix_len(prev_msgs, &msgs);
+                            if k > 0 {
+                                out.insert("foldPrefix".to_owned(), Value::from(k));
+                                out.insert(
+                                    "diffBase".to_owned(),
+                                    Value::String(format!("R{prev_num}")),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if wire_projections.len() == 1 {
+        out.insert("wireProjection".to_owned(), wire_projections.remove(0));
+        out.insert(
+            "wireProjectionStatus".to_owned(),
+            Value::String("unique_round".to_owned()),
+        );
+    } else if !wire_projections.is_empty() {
+        out.insert("wireProjections".to_owned(), Value::Array(wire_projections));
+        out.insert(
+            "wireProjectionStatus".to_owned(),
+            Value::String("ambiguous".to_owned()),
+        );
+    } else {
+        out.insert(
+            "wireProjectionStatus".to_owned(),
+            Value::String("missing".to_owned()),
+        );
+    }
+
+    if best.get("degraded").and_then(Value::as_bool) == Some(true) {
+        out.insert("degraded".to_owned(), Value::Bool(true));
+        out.insert(
+            "degradedReason".to_owned(),
+            Value::String(
+                best.get("degradedReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
+        );
+    }
+
+    if kind == "request" {
+        let mut archives_vec = Vec::new();
+        if let Ok(rn_int) = round_num.parse::<i64>() {
+            let mut ap = Map::new();
+            ap.insert("user_id".to_owned(), Value::from(owner));
+            ap.insert("task_id".to_owned(), Value::String(task_id));
+            ap.insert("round_num".to_owned(), Value::from(rn_int));
+            ap.insert("limit".to_owned(), Value::from(32));
+            if let Ok(Value::Object(obj)) = routes.query("raw_archive.list", ap).await {
+                if let Some(arr) = obj.get("archives").and_then(Value::as_array) {
+                    archives_vec = arr.clone();
+                }
+            }
+        }
+        out.insert("rawArchives".to_owned(), Value::Array(archives_vec));
+    }
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &Value::Object(out),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_task_raw_archive(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    raw_task_id: &str,
+    archive_id: &str,
+    part: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let task_id = inspector_task_path(raw_task_id);
+    if !request_inspector_task_accessible(routes, &task_id, owner).await {
+        if has_active_worker_for_task(routes, owner, &task_id).await {
+            return None;
+        }
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    }
+    if !matches!(part, "request" | "response") {
+        return Some(v4_bad_request(
+            method,
+            "part must be request or response",
+            path,
+            request_id,
+        ));
+    }
+    let offset: i64 = match query_param(query, "offset") {
+        None => 0,
+        Some(s) if s.is_empty() => 0,
+        Some(s) => match s.trim().parse::<i64>() {
+            Ok(v) => v.max(0),
+            Err(_) => {
+                return Some(v4_bad_request(
+                    method,
+                    "offset and limit must be integers",
+                    path,
+                    request_id,
+                ))
+            }
+        },
+    };
+    let limit: i64 = match query_param(query, "limit") {
+        None => 256 * 1024,
+        Some(s) if s.is_empty() => 256 * 1024,
+        Some(s) => match s.trim().parse::<i64>() {
+            Ok(v) => v.clamp(1, 1024 * 1024),
+            Err(_) => {
+                return Some(v4_bad_request(
+                    method,
+                    "offset and limit must be integers",
+                    path,
+                    request_id,
+                ))
+            }
+        },
+    };
+
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("task_id".to_owned(), Value::String(task_id));
+    payload.insert(
+        "archive_id".to_owned(),
+        Value::String(archive_id.to_owned()),
+    );
+    payload.insert("part".to_owned(), Value::String(part.to_owned()));
+    payload.insert("offset".to_owned(), Value::from(offset));
+    payload.insert("limit".to_owned(), Value::from(limit));
+    let raw = match routes.query("raw_archive.read", payload).await {
+        Ok(val) => val,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let data = if let Some(mut obj) = raw.as_object().cloned() {
+        obj.insert("archiveId".to_owned(), Value::String(archive_id.to_owned()));
+        obj.insert("state".to_owned(), Value::String("retained".to_owned()));
+        Value::Object(obj)
+    } else {
+        json!({
+            "archive": Value::Null,
+            "archiveId": archive_id,
+            "part": part,
+            "state": "expired",
+            "offset": offset,
+            "nextOffset": offset,
+            "hasMore": false,
+            "availableBytes": 0,
+            "dataBase64": "",
+        })
+    };
+    Some(v4_conditional_read_response(
+        method, headers, &data, request_id,
+    ))
 }

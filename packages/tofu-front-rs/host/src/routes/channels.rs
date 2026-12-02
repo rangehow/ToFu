@@ -7,6 +7,7 @@
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
+//! - `POST` `/api/v4/channels/outbox/{item_id}/discard`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
 //! Intentionally kept proxied to Python:
@@ -14,8 +15,8 @@
 //!   (out-of-tree Meituan dx adapter).
 //! - `PUT /api/v4/channels/{github,wecom,qq,wechat}` (live GitHub/QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `POST /api/v4/channels/outbox/{id}/{approve,discard}` (wakes resident
-//!   channel outbox executors) and `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//! - `POST /api/v4/channels/outbox/{id}/approve` (wakes resident channel outbox
+//!   executors) and `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
 
 use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
@@ -52,6 +53,7 @@ enum ChannelRoute {
     Threads(&'static str),
     UpdateThread(&'static str, String),
     Outbox,
+    OutboxDiscard(String),
     Audit,
 }
 
@@ -66,6 +68,16 @@ fn match_bot_channel(raw: &str) -> Option<&'static str> {
 fn match_route(path: &str) -> Option<ChannelRoute> {
     if path == "/api/v4/channels/outbox" {
         return Some(ChannelRoute::Outbox);
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/channels/outbox/") {
+        if let Some(raw_item_id) = rest.strip_suffix("/discard") {
+            if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
+                return Some(ChannelRoute::OutboxDiscard(percent_decode_segment(
+                    raw_item_id,
+                )?));
+            }
+        }
+        return None;
     }
     if path == "/api/v4/channels/audit" {
         return Some(ChannelRoute::Audit);
@@ -101,7 +113,11 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    method == Method::PUT && matches!(match_route(path), Some(ChannelRoute::UpdateThread(_, _)))
+    match match_route(path) {
+        Some(ChannelRoute::UpdateThread(_, _)) => *method == Method::PUT,
+        Some(ChannelRoute::OutboxDiscard(_)) => *method == Method::POST,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,6 +182,12 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_outbox(routes, method, path, query, headers, principal, request_id).await)
+        }
+        ChannelRoute::OutboxDiscard(item_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_discard_outbox(routes, &item_id, method, path, principal, request_id).await)
         }
         ChannelRoute::Audit => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -1324,6 +1346,128 @@ async fn handle_outbox(
         }
     }
     v4_conditional_read_response(method, headers, &json!({"items": views}), request_id)
+}
+
+async fn store_delete_quietly(routes: &NativeRoutes, key: &str, expected_version: i64) {
+    let Ok(suffix) = random_hex(16) else {
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(CHANNELS_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    let _ = routes
+        .command(
+            "record.delete",
+            payload,
+            Some(format!("channels-del:{suffix}")),
+        )
+        .await;
+}
+
+async fn handle_discard_outbox(
+    routes: &NativeRoutes,
+    item_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
+    let updated_item = loop {
+        let (item_opt, version) = match store_get(routes, &outbox_key).await {
+            Ok(pair) => pair,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        let Some(mut item) = item_opt else {
+            return channel_error(
+                method,
+                "not_found",
+                "Outbox item not found",
+                path,
+                request_id,
+            );
+        };
+        let state = item
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if state == "discarded" {
+            break item;
+        }
+        if !matches!(state.as_str(), "draft" | "queued" | "failed") {
+            return channel_error(
+                method,
+                "invalid_state",
+                &format!("Item in state {state} may already be sent; it cannot be discarded"),
+                path,
+                request_id,
+            );
+        }
+        let now = now_millis();
+        item.insert("state".to_owned(), Value::String("discarded".to_owned()));
+        item.insert("updatedAtMs".to_owned(), Value::from(now));
+        item.insert(
+            "decision".to_owned(),
+            json!({
+                "kind": "discarded",
+                "by": "owner_settings",
+                "atMs": now,
+                "turnId": "",
+            }),
+        );
+
+        match store_put(routes, &outbox_key, item.clone(), version).await {
+            Ok(_) => {
+                // Best-effort unindex from active outbox index matching `ChannelStore._unindex_active`.
+                if let Some(thread) = item.get("thread").and_then(Value::as_str) {
+                    let active_prefix = format!("u{owner_id}/outbox-active/{thread}/");
+                    if let Ok(rows) = store_scan(routes, &active_prefix).await {
+                        for row in rows {
+                            let matches_item = row
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .and_then(|v| v.get("itemId"))
+                                .and_then(Value::as_str)
+                                == Some(item_id);
+                            if matches_item {
+                                if let Some(k) = row.get("key").and_then(Value::as_str) {
+                                    let ver =
+                                        row.get("version").and_then(Value::as_i64).unwrap_or(0);
+                                    store_delete_quietly(routes, k, ver).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                break item;
+            }
+            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    };
+
+    let titles =
+        match hydrate_thread_titles(routes, owner_id, std::slice::from_ref(&updated_item)).await {
+            Ok(t) => t,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+    let thread_str = updated_item
+        .get("thread")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = titles.get(thread_str).map(String::as_str).unwrap_or("");
+    match outbox_item_view(&updated_item, title) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(msg) => channel_error(method, "invalid_outbox_item", msg, path, request_id),
+    }
 }
 
 async fn handle_audit(

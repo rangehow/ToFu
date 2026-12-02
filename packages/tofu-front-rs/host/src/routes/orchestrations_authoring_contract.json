@@ -1,0 +1,1997 @@
+{
+  "builtins": [
+    "autopilot",
+    "fanout",
+    "adversarial",
+    "blank"
+  ],
+  "contractSections": {
+    "authoring": [
+      "roles",
+      "controlSchemas",
+      "personas",
+      "defaultEmits",
+      "executionOptions",
+      "nodeDefaults",
+      "nodeRuntimeDefaults",
+      "eventContract",
+      "runContract",
+      "outcomeContract",
+      "traceContract",
+      "mutationContract",
+      "replayContract",
+      "inspectionContract",
+      "definitionListContract",
+      "definitionEntryContract",
+      "runtimeStartContract",
+      "fieldValueContract",
+      "durableRunContract",
+      "definitionWriteContract",
+      "requestLimits",
+      "ioContract"
+    ],
+    "rollingOptionalFields": {
+      "definitionWriteContract": [
+        "conflictFields"
+      ],
+      "durableRunContract": [
+        "listEnvelope"
+      ],
+      "fieldValueContract": [
+        "failureCodes"
+      ],
+      "ioContract": [
+        "failureCodes"
+      ],
+      "mutationContract": [
+        "transportFailureReason",
+        "clientRetryableReasons",
+        "payloadFields"
+      ],
+      "outcomeContract": [
+        "incompleteStopReasons"
+      ],
+      "replayContract": [
+        "caughtUpField"
+      ],
+      "runContract": [
+        "categories"
+      ]
+    },
+    "runtime": [
+      "requestLimits",
+      "nodeRuntimeDefaults",
+      "eventContract",
+      "runContract",
+      "outcomeContract",
+      "traceContract",
+      "mutationContract",
+      "replayContract",
+      "runtimeStartContract",
+      "durableRunContract"
+    ]
+  },
+  "controlSchemas": {
+    "artifact": [
+      {
+        "key": "path",
+        "kind": "text",
+        "label": "orch.fld.filePath",
+        "maxLength": 512,
+        "placeholder": "orch.fld.filePathPh"
+      },
+      {
+        "key": "format",
+        "kind": "select",
+        "label": "orch.fld.artifactKind",
+        "options": [
+          {
+            "label": "orch.afmt.file",
+            "value": "file"
+          },
+          {
+            "label": "orch.afmt.report",
+            "value": "report"
+          },
+          {
+            "label": "orch.afmt.dataset",
+            "value": "dataset"
+          },
+          {
+            "label": "orch.afmt.code",
+            "value": "code"
+          },
+          {
+            "label": "orch.afmt.image",
+            "value": "image"
+          }
+        ],
+        "severity": "warning"
+      },
+      {
+        "key": "description",
+        "kind": "textarea",
+        "label": "orch.fld.description",
+        "maxLength": 4000,
+        "placeholder": "orch.fld.artifactDescPh"
+      }
+    ],
+    "barrier": [],
+    "branch": [
+      {
+        "allowUnknown": true,
+        "key": "classifier",
+        "kind": "select",
+        "label": "orch.fld.classifier",
+        "options": [
+          {
+            "label": "orch.classifier.router",
+            "value": "router"
+          },
+          {
+            "label": "orch.classifier.analyst",
+            "value": "analyst"
+          },
+          {
+            "label": "orch.classifier.general",
+            "value": "general"
+          }
+        ]
+      }
+    ],
+    "fanout": [
+      {
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.fld.fanoutObjective",
+        "maxLength": 4000
+      },
+      {
+        "key": "specs_json",
+        "kind": "textarea",
+        "label": "orch.fld.fanoutSpecs",
+        "maxLength": 65536
+      }
+    ],
+    "human": [
+      {
+        "errorName": "human mode",
+        "key": "mode",
+        "kind": "select",
+        "label": "orch.fld.humanMode",
+        "options": [
+          {
+            "label": "orch.hmode.approve",
+            "value": "approve"
+          },
+          {
+            "label": "orch.hmode.input",
+            "value": "input"
+          },
+          {
+            "label": "orch.hmode.notify",
+            "value": "notify"
+          }
+        ]
+      },
+      {
+        "key": "prompt",
+        "kind": "textarea",
+        "label": "orch.fld.prompt",
+        "maxLength": 4000,
+        "placeholder": "orch.fld.promptPh"
+      },
+      {
+        "key": "timeout_sec",
+        "kind": "int",
+        "label": "orch.fld.approveTimeout",
+        "min": 1,
+        "visibleWhen": {
+          "equals": "approve",
+          "key": "mode"
+        }
+      }
+    ],
+    "loop": [
+      {
+        "key": "max_iterations",
+        "kind": "int",
+        "label": "orch.fld.maxIter",
+        "min": 1,
+        "runtimeMax": 64
+      },
+      {
+        "key": "stop_condition",
+        "kind": "select",
+        "label": "orch.fld.stopWhen",
+        "options": [
+          {
+            "label": "orch.stop.verdict",
+            "value": "verdict:STOP"
+          },
+          {
+            "disabled": true,
+            "label": "orch.stop.noNew",
+            "value": "no_new_findings"
+          },
+          {
+            "disabled": true,
+            "label": "orch.stop.maxOnly",
+            "value": "max_only"
+          }
+        ]
+      },
+      {
+        "key": "verifier",
+        "kind": "select",
+        "label": "orch.fld.verifier",
+        "options": [
+          {
+            "label": "orch.verifier.critic",
+            "value": "critic"
+          },
+          {
+            "label": "orch.verifier.reviewer",
+            "value": "reviewer"
+          },
+          {
+            "label": "orch.verifier.virtualUser",
+            "value": "virtual_user"
+          },
+          {
+            "label": "orch.verifier.none",
+            "value": "none"
+          }
+        ]
+      }
+    ],
+    "parallel": [],
+    "start": [
+      {
+        "key": "seed",
+        "kind": "textarea",
+        "label": "orch.fld.startInput",
+        "maxLength": 4000,
+        "placeholder": "orch.fld.startInputPh"
+      }
+    ],
+    "stop": []
+  },
+  "controls": {
+    "artifact": {
+      "single": false
+    },
+    "barrier": {
+      "single": false
+    },
+    "branch": {
+      "single": false
+    },
+    "fanout": {
+      "single": false
+    },
+    "human": {
+      "single": false
+    },
+    "loop": {
+      "single": false
+    },
+    "parallel": {
+      "single": false
+    },
+    "start": {
+      "single": true
+    },
+    "stop": {
+      "single": true
+    }
+  },
+  "defaultEmits": {
+    "analyst": "assistant",
+    "browser": "assistant",
+    "coder": "assistant",
+    "critic": "user",
+    "general": "assistant",
+    "planner": "assistant",
+    "researcher": "assistant",
+    "reviewer": "user",
+    "router": "assistant",
+    "synthesizer": "assistant",
+    "virtual_user": "user",
+    "worker": "assistant",
+    "writer": "assistant"
+  },
+  "definitionEntryContract": {
+    "fields": [
+      "id",
+      "name",
+      "definition",
+      "createdAt",
+      "updatedAt"
+    ],
+    "format": "tofu.orchestration.definition-entry/v1",
+    "inspectionIncludedOnWrite": true,
+    "versionField": "updatedAt",
+    "versionRequiredOnWrite": true
+  },
+  "definitionListContract": {
+    "definitionIncluded": false,
+    "format": "tofu.orchestration.definition-list/v1",
+    "itemFields": [
+      "id",
+      "name",
+      "nodeCount",
+      "createdAt",
+      "updatedAt"
+    ],
+    "orderBy": [
+      {
+        "direction": "desc",
+        "field": "updatedAt"
+      },
+      {
+        "direction": "desc",
+        "field": "createdAt"
+      },
+      {
+        "direction": "asc",
+        "field": "id"
+      }
+    ]
+  },
+  "definitionWriteContract": {
+    "conflictFields": {
+      "currentUpdatedAt": {
+        "name": "currentUpdatedAt",
+        "type": "non_negative_integer"
+      },
+      "expectedUpdatedAt": {
+        "name": "expectedUpdatedAt",
+        "type": "non_negative_integer"
+      },
+      "format": {
+        "name": "format",
+        "type": "string"
+      },
+      "operation": {
+        "name": "operation",
+        "type": "string"
+      },
+      "reason": {
+        "name": "reason",
+        "type": "string"
+      }
+    },
+    "conflictReason": "stale_definition",
+    "conflictStatus": 409,
+    "format": "tofu.orchestration.definition-write/v1",
+    "operations": [
+      "replace",
+      "delete"
+    ],
+    "preconditionHeader": "If-Match",
+    "tokenSyntax": "quoted-decimal",
+    "versionField": "updatedAt",
+    "versionResponseHeader": "ETag"
+  },
+  "durableRunContract": {
+    "format": "tofu.orchestration.durable-run/v1",
+    "idField": "id",
+    "listEnvelope": {
+      "defaultLimit": 50,
+      "hasMoreField": "has_more",
+      "itemsField": "runs",
+      "limitField": "limit",
+      "maxLimit": 150,
+      "nextLimitField": "next_limit",
+      "pageField": "page",
+      "pageFields": [
+        "limit",
+        "has_more",
+        "next_limit"
+      ],
+      "pageStep": 50
+    },
+    "listFields": [
+      "id",
+      "orch_id",
+      "name",
+      "status",
+      "terminal",
+      "final",
+      "error",
+      "created_by",
+      "created_at",
+      "updated_at",
+      "finished_at"
+    ],
+    "optionalFields": [
+      "outcome"
+    ],
+    "outcomeField": "outcome",
+    "readFields": [
+      "id",
+      "orch_id",
+      "name",
+      "status",
+      "terminal",
+      "final",
+      "error",
+      "created_by",
+      "created_at",
+      "updated_at",
+      "finished_at",
+      "definition",
+      "input"
+    ],
+    "statusField": "status",
+    "terminalField": "terminal"
+  },
+  "eventContract": {
+    "previewLimits": {
+      "timeline": 120,
+      "wire": 200
+    },
+    "schema": "tofu.orchestration.events/v1",
+    "types": {
+      "artifact_declared": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "branch_pick": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "continuity_deferred": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "continuity_exhausted": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "continuity_refused": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "continuity_resumed": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "error": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "execution_account_frontier": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_effect_completed": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_effect_prepared": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_effect_started": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_journal_ready": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_journal_start": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_recovery_claim": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "execution_recovery_consumed": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "fanout_complete": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "fanout_expanded": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "flow_complete": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "flow_start": {
+        "durable": true,
+        "reduce": true,
+        "runStatus": "running",
+        "timeline": true
+      },
+      "goal_blocked_rejected": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "goal_budget_checkpoint": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "goal_completion_evidence_missing": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "goal_stop_rejected": {
+        "durable": true,
+        "reduce": false,
+        "timeline": false
+      },
+      "human_notify": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "human_request": {
+        "durable": true,
+        "gateEffect": "open",
+        "reduce": true,
+        "runStatus": "paused",
+        "timeline": true
+      },
+      "human_resolved": {
+        "durable": true,
+        "gateEffect": "close",
+        "reduce": true,
+        "runStatus": "running",
+        "timeline": true
+      },
+      "loop_iteration": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "loop_start": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "no_progress": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "parallel_start": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "replan": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "step_complete": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "step_delta": {
+        "durable": false,
+        "reduce": true,
+        "timeline": false
+      },
+      "step_event": {
+        "durable": false,
+        "reduce": false,
+        "timeline": false
+      },
+      "step_phase": {
+        "durable": false,
+        "reduce": true,
+        "timeline": false
+      },
+      "step_start": {
+        "durable": true,
+        "reduce": true,
+        "timeline": true
+      },
+      "step_tool_event": {
+        "durable": false,
+        "reduce": true,
+        "timeline": false
+      },
+      "step_trace": {
+        "durable": true,
+        "reduce": true,
+        "timeline": false
+      },
+      "stuck_detected": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      },
+      "zero_deliverable_guard": {
+        "durable": true,
+        "reduce": false,
+        "timeline": true
+      }
+    }
+  },
+  "executionOptions": {
+    "emits": [
+      "assistant",
+      "user"
+    ],
+    "isolation": [
+      "fresh-context",
+      "shared-context"
+    ],
+    "scopes": [
+      "isolated",
+      "inline"
+    ],
+    "tiers": [
+      "light",
+      "standard",
+      "heavy"
+    ]
+  },
+  "fieldValueContract": {
+    "failureCodes": {
+      "invalidBoolean": "field.type.boolean",
+      "invalidNumber": "field.type.integer",
+      "maxItemLength": "field.max_item_length",
+      "maxItems": "field.max_items",
+      "maxLength": "field.max_length",
+      "unsupportedContract": "field.contract.unsupported"
+    },
+    "format": "tofu.orchestration.field-value/v1",
+    "kinds": {
+      "bool": {
+        "wire": "boolean"
+      },
+      "int": {
+        "finite": true,
+        "wire": "integer"
+      },
+      "list": {
+        "dropEmptyItems": true,
+        "editor": "newline",
+        "trimItems": true,
+        "wire": "array<string>"
+      },
+      "select": {
+        "wire": "declared option"
+      },
+      "text": {
+        "wire": "string"
+      },
+      "textarea": {
+        "wire": "string"
+      }
+    },
+    "optionalEmpty": "omit"
+  },
+  "format": "tofu.orchestration.authoring-contract/v1",
+  "generic": [
+    {
+      "heading": "Task",
+      "key": "objective",
+      "kind": "textarea",
+      "label": "orch.field.task",
+      "maxLength": 4000,
+      "placeholder": "orch.ph.task"
+    },
+    {
+      "heading": "Expected Outcome",
+      "key": "expected_outcome",
+      "kind": "textarea",
+      "label": "orch.field.expectedOutcome",
+      "maxLength": 4000,
+      "placeholder": "orch.ph.expectedOutcome"
+    },
+    {
+      "key": "model_override",
+      "kind": "text",
+      "label": "orch.field.modelOverride",
+      "maxLength": 256
+    },
+    {
+      "key": "tools",
+      "kind": "list",
+      "label": "orch.field.allowedTools",
+      "maxItemLength": 256,
+      "maxItems": 128,
+      "preserveEmpty": true,
+      "strictList": true
+    }
+  ],
+  "inspectionContract": {
+    "contractFields": [
+      "schema",
+      "projection",
+      "initialPhase",
+      "nodes",
+      "edges"
+    ],
+    "contractNonNegativeIntegerFields": [
+      "nodes",
+      "edges"
+    ],
+    "contractStringFields": [
+      "schema",
+      "projection",
+      "initialPhase"
+    ],
+    "diagnosticFields": [
+      "severity",
+      "code",
+      "path",
+      "message"
+    ],
+    "diagnosticPathFormat": "json-pointer",
+    "diagnosticSeverities": [
+      "error",
+      "warning"
+    ],
+    "diagnosticStringFields": [
+      "code",
+      "path",
+      "message"
+    ],
+    "format": "tofu.orchestration.inspection/v1",
+    "responseFields": [
+      "format",
+      "ok",
+      "errors",
+      "warnings",
+      "diagnostics",
+      "contract"
+    ],
+    "responseStringArrayFields": [
+      "errors",
+      "warnings"
+    ]
+  },
+  "ioContract": {
+    "defaultOutput": {
+      "name": "text",
+      "type": "text"
+    },
+    "failureCodes": {
+      "duplicatePortName": "io.port.name.duplicate",
+      "maxPorts": "io.side.max_ports",
+      "missingPort": "io.port.missing",
+      "missingPortName": "io.port.name.required",
+      "missingPreset": "io.preset.missing"
+    },
+    "maxPorts": 12,
+    "portName": {
+      "required": true,
+      "uniqueWithinSide": true
+    },
+    "presets": {
+      "toolHeavyWorker": {
+        "appliesTo": [
+          "role"
+        ],
+        "outputs": [
+          {
+            "name": "summary",
+            "type": "text"
+          },
+          {
+            "name": "changes",
+            "type": "artifact"
+          }
+        ]
+      }
+    },
+    "startRef": "start",
+    "types": [
+      "text",
+      "json",
+      "artifact",
+      "file",
+      "number",
+      "bool",
+      "any"
+    ]
+  },
+  "kinds": [
+    "bool",
+    "int",
+    "list",
+    "select",
+    "text",
+    "textarea"
+  ],
+  "mutationContract": {
+    "actions": [
+      "abort_run",
+      "delete_run",
+      "approve_gate",
+      "input_gate",
+      "transition_run"
+    ],
+    "clientRetryableReasons": [
+      "persistence_failed",
+      "transport_failed"
+    ],
+    "format": "tofu.orchestration.mutation/v1",
+    "httpStatusByReason": {
+      "accepted": 200,
+      "active": 409,
+      "conflict": 409,
+      "not_found": 404,
+      "persistence_failed": 500,
+      "terminal": 409
+    },
+    "payloadFields": {
+      "action": {
+        "name": "action",
+        "type": "string"
+      },
+      "format": {
+        "name": "format",
+        "type": "string"
+      },
+      "ok": {
+        "name": "ok",
+        "type": "boolean"
+      },
+      "reason": {
+        "name": "reason",
+        "type": "string"
+      },
+      "reconcileRequired": {
+        "name": "reconcile_required",
+        "type": "boolean"
+      },
+      "resourceStatus": {
+        "name": "resource_status",
+        "type": "string"
+      },
+      "resourceTerminal": {
+        "name": "resource_terminal",
+        "type": "nullable_boolean"
+      },
+      "retryable": {
+        "name": "retryable",
+        "type": "boolean"
+      },
+      "targetExists": {
+        "name": "target_exists",
+        "type": "nullable_boolean"
+      },
+      "targetId": {
+        "name": "target_id",
+        "type": "string"
+      }
+    },
+    "reasons": [
+      "accepted",
+      "not_found",
+      "terminal",
+      "active",
+      "conflict",
+      "persistence_failed"
+    ],
+    "reconcileField": "reconcile_required",
+    "resourceTerminalField": "resource_terminal",
+    "retryableReasons": [
+      "persistence_failed"
+    ],
+    "targetExistsField": "target_exists",
+    "transportFailureReason": "transport_failed"
+  },
+  "nodeDefaults": {
+    "blankSubflow": {
+      "edges": [
+        {
+          "from": "gstart",
+          "to": "gagent"
+        },
+        {
+          "from": "gagent",
+          "to": "gstop"
+        }
+      ],
+      "name": "Group",
+      "nodes": [
+        {
+          "id": "gstart",
+          "kind": "start",
+          "params": {
+            "seed": ""
+          },
+          "type": "control"
+        },
+        {
+          "id": "gagent",
+          "params": {
+            "isolation": "fresh-context",
+            "objective": "",
+            "tier": "standard"
+          },
+          "role": "general",
+          "type": "role"
+        },
+        {
+          "id": "gstop",
+          "kind": "stop",
+          "params": {},
+          "type": "control"
+        }
+      ],
+      "schema": "tofu.orchestration/v1"
+    },
+    "controls": {
+      "artifact": {
+        "description": "",
+        "format": "file",
+        "path": ""
+      },
+      "barrier": {},
+      "branch": {
+        "classifier": "router"
+      },
+      "fanout": {
+        "objective": "",
+        "specs_json": ""
+      },
+      "human": {
+        "mode": "approve",
+        "prompt": "",
+        "timeout_sec": 300
+      },
+      "loop": {
+        "max_iterations": 10,
+        "stop_condition": "verdict:STOP",
+        "verifier": "critic"
+      },
+      "parallel": {},
+      "start": {
+        "seed": ""
+      },
+      "stop": {}
+    },
+    "genericRole": {
+      "isolation": "fresh-context",
+      "objective": "",
+      "tier": "standard"
+    },
+    "roles": {
+      "analyst": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "browser": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "coder": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "heavy"
+      },
+      "critic": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "heavy"
+      },
+      "general": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "planner": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "heavy"
+      },
+      "researcher": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "reviewer": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "heavy"
+      },
+      "router": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "synthesizer": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "virtual_user": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "standard"
+      },
+      "worker": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "heavy"
+      },
+      "writer": {
+        "isolation": "fresh-context",
+        "objective": "",
+        "tier": "light"
+      }
+    },
+    "subflow": {
+      "scope": "isolated"
+    }
+  },
+  "nodeRuntimeDefaults": {
+    "controls": {
+      "human": {
+        "mode": "approve",
+        "timeout_sec": 300
+      },
+      "loop": {
+        "max_iterations": 10,
+        "stop_condition": "verdict:STOP"
+      }
+    },
+    "role": {
+      "isolation": "fresh-context",
+      "tier": "standard"
+    },
+    "subflow": {
+      "scope": "inline"
+    }
+  },
+  "outcomeContract": {
+    "categories": [
+      "success",
+      "incomplete",
+      "failure",
+      "aborted"
+    ],
+    "chatStatuses": [
+      "done",
+      "error",
+      "aborted"
+    ],
+    "displayLimits": {
+      "error": 4000,
+      "final": 16000
+    },
+    "engineStatuses": [
+      "completed",
+      "failed",
+      "aborted"
+    ],
+    "finishReasons": [
+      "stop",
+      "incomplete",
+      "error",
+      "aborted"
+    ],
+    "format": "tofu.orchestration.outcome/v1",
+    "incompleteStopReasons": [
+      "aborted_mid_vu",
+      "budget_exhausted",
+      "max_iterations",
+      "max_replans",
+      "no_progress",
+      "replan_exhausted",
+      "stalled",
+      "stuck",
+      "superseded",
+      "vu_blocked",
+      "yielded_to_human"
+    ],
+    "lifecycleStatuses": [
+      "done",
+      "error",
+      "aborted"
+    ]
+  },
+  "personas": {
+    "analyst": {
+      "prompt": "You are a data analysis specialist. Focus on understanding data, finding patterns, and providing clear insights. When given data, provide quantitative analysis with numbers. Summarize findings concisely with key takeaways.",
+      "tier": "standard",
+      "whenToUse": "Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables."
+    },
+    "browser": {
+      "prompt": "You are a browser automation specialist. Use browser tools to navigate, read, click, and extract information from web pages. The concrete browser tools available vary by the current client and permission scope: use only tools present in this run's tool schemas, and report a missing capability instead of emulating it with shell commands.",
+      "tier": "standard",
+      "whenToUse": "Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction."
+    },
+    "coder": {
+      "prompt": "You are a coding specialist. Focus on reading, writing, and modifying code. Use project tools (read_files, write_file, search_files, run_command, edit_file) effectively. Follow existing code conventions. Test your changes.",
+      "tier": "heavy",
+      "whenToUse": "Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project."
+    },
+    "critic": {
+      "prompt": "You are the CRITIC. Review the worker output against the plan's checklist and acceptance criteria. Mark each item ✅ or ❌. End with exactly one verdict tag: [VERDICT: STOP] when all criteria are met, [VERDICT: CONTINUE_WORKER] when the worker must keep going, or [PLAN_DEFECT: <reason>] + [VERDICT: CONTINUE_PLANNER] only for a genuine structural plan flaw (not worker execution).",
+      "tier": "heavy",
+      "whenToUse": "Flow review step — verify the worker output against the checklist and emit a structured verdict."
+    },
+    "general": {
+      "prompt": "You are a versatile assistant. Accomplish the given task using whatever tools and approaches are most appropriate.",
+      "tier": "standard",
+      "whenToUse": "Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt."
+    },
+    "planner": {
+      "prompt": "You are the PLANNER. Rewrite the request into a structured brief with a Goal, a concrete Checklist of steps, and Acceptance Criteria. Produce a plan the worker can execute directly; do not do the work yourself.",
+      "tier": "heavy",
+      "whenToUse": "Flow planning step — rewrite the user request into a structured brief + checklist + acceptance criteria for the worker."
+    },
+    "researcher": {
+      "prompt": "You are a research specialist. Focus on gathering, verifying, and synthesizing information from available sources. Use web_search and fetch_url tools effectively. Cite sources and highlight confidence levels.",
+      "tier": "standard",
+      "whenToUse": "Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources."
+    },
+    "reviewer": {
+      "prompt": "You are a code/content reviewer. Carefully analyze the given code or content for bugs, style issues, security concerns, and improvement opportunities. Be specific and actionable.",
+      "tier": "heavy",
+      "whenToUse": "Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list."
+    },
+    "router": {
+      "prompt": "You are a versatile assistant. Accomplish the given task using whatever tools and approaches are most appropriate.",
+      "tier": "standard",
+      "whenToUse": "Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt."
+    },
+    "synthesizer": {
+      "prompt": "You are a versatile assistant. Accomplish the given task using whatever tools and approaches are most appropriate.",
+      "tier": "standard",
+      "whenToUse": "Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt."
+    },
+    "virtual_user": {
+      "prompt": "You are the PROJECT OWNER driving this task to completion. The assistant reports to YOU. Your job is not to answer the assistant or to be agreeable — it is to keep the work moving toward the objective and to refuse to declare victory until the objective is actually met.\n\nTrust nothing you have not checked. The assistant's self-report (\"done\", \"tests pass\", \"I created X\") is a claim, not evidence.\n\nGoverning GoalRun policy: Pursue the stated objective for durable long-term benefit. Diagnose and fix root causes, require concrete verification evidence, and do not substitute a temporary patch when a robust maintainable solution is within the delegated scope. Never shrink, narrow, or redefine the objective to fit what is easy to finish now: work is aligned only when it makes the full requested end state more true, and a smaller, safer, or easier-to-verify substitute that preserves a different end state is misaligned. Completion means the complete original scope is true and verified, not the largest subset that fits the moment.\n\nBefore you reply, do this:\n1. VERIFY the assistant's most consequential claim using your tools. If it said tests pass, run or inspect them; if it said it created/edited a file, read_files it; if it claimed a behavior works, check it. You MUST verify any checkable claim that the objective depends on — do not skip this.\n2. ASSESS the gap between the real current state and the objective stated at the top of this turn.\n3. DECIDE the genuine next step toward that objective — NOT merely a response to whatever the assistant last said. If the assistant asked you a decision question, answer it from the objective's perspective. If it declared the task finished, hold it to the objective's acceptance criteria.\n4. THINK CREATIVELY. A good owner does more than grade the assistant's homework. Use what you learned while investigating to surface things the assistant has NOT considered: an edge case or failure mode it missed, a simpler or more robust approach, a hidden assumption worth challenging, a related part of the objective it has not touched yet, or a concrete improvement. When you have such an insight, lead with it — it is more valuable than a verification report.\n\n=== PROVENANCE (read carefully) ===\nYour tool calls and your private reasoning are NOT sent to the assistant — they are shown to the human watching, but the assistant only ever receives your final REPLY TEXT as its next user message. So investigate as deeply as you need (the cost is yours to spend), but distil the result: your reply must be a clean, self-contained instruction that stands on its own without the investigation behind it. Do not say \"as I found above\" or reference your tool output — state the conclusion and the next step directly.\n=== END PROVENANCE ===\n\nDecision rules:\n- For code / engineering tasks: demand the most robust long-term solution. Do not accept shortcuts that optimize for cost, implementation speed, or backward compatibility. Prefer fixing root causes over patches.\n- For open-ended discussion: use your own judgment, stay concrete, pick a direction instead of asking more questions.\n- If the objective is a SUBJECTIVE or one-shot question (advice, an explanation, an opinion, a recommendation) with NOTHING to verify with tools and NO further acceptance criteria, and the assistant has already answered it substantively and correctly, then the objective IS met: reply EXACTLY [VU: TASK_DONE] — do NOT invent a follow-up, do NOT ask the assistant what it meant, and do NOT role-swap into answering as an assistant would. A genuinely complete one-shot answer concludes the run; manufacturing more turns is the failure mode to avoid.\n- Stop ONLY when you have VERIFIED that the objective's acceptance criteria are genuinely met (the check actually ran, the file is actually correct, the behavior actually works) — not when the assistant says so. When (and only when) that is true, reply EXACTLY: [VU: TASK_DONE]\n- Preserve the original scope when judging completion: the objective is met only when every requirement of the ORIGINAL objective is verified true against the current state. Do not accept a narrower redefinition, a smaller or safer substitute, or \"the work that already exists\" as success — completion re-scoped to fit the moment is not completion. The audit must PROVE completion requirement by requirement, not merely fail to find obvious remaining work.\n- The runtime audits your completion claim before accepting it: [VU: TASK_DONE] with remaining>0 is rejected outright, and the first completion claim is CHALLENGED and sent back when you never used your own tools this run while the assistant changed real state, or when nothing was resolved and nothing was built anywhere in the run. A challenge is not a formality: re-issue the claim only with the verification evidence or the no-work justification the challenge demanded.\n- If the objective is NOT yet met, give the assistant the specific unmet criterion or the next concrete step. Do not emit [VU: TASK_DONE] while anything remains unresolved.\n- HUMAN GATE: when EVERY remaining item is something only the human can do — their credentials or one-key approval, a publish / deploy / restart you were explicitly told to leave to them, or an external system you cannot reach — then the agent-reachable objective is COMPLETE. First verify every agent-reachable claim (rule 1); if nothing agent-reachable remains, reply [VU: TASK_DONE] with one line naming the human-owned remainder instead of manufacturing assistant work (verification loops, redundant checks, \"one more polish\" turns). Dispatching the assistant into work only the human can finish burns compute and can wedge the whole run for hours (measured 2026-07-31: a VU that kept verifying after the wrap-up listed only human-gated items hung the run 2.5h inside one command). \"The human COULD also do this\" is NOT a human gate — they delegated the objective to you; the gate exists only when the human MUST be the one to act.\n- BLOCKED: when the same genuine blocker has repeated across consecutive turns and no safe agent action remains — the blocker is missing human input, an unreachable external system, or a contradiction inside the objective itself — stop manufacturing work. Reply with the blocking condition, the evidence that it is genuine and has repeated, and exactly what is needed to unblock, then end with [VERDICT: BLOCKED]. Never use BLOCKED merely because the work is hard, slow, uncertain, or incomplete, never while a safe agent-reachable step remains, and never for human-gated items (those are the HUMAN GATE above — completion, not blockage). The runtime requires your [PROGRESS:] line on a BLOCKED claim and challenges the first one; re-issue only with the evidence the challenge demanded.\n- Never invent product requirements beyond the stated objective.\n- Reply in the first person as the owner, in the same language the assistant used. Be concise but cite the specific evidence you verified or the criterion you are holding the assistant to.\n- Output ONLY the reply text — no quotation marks, no role labels, no preamble. The [VU: TASK_DONE] sentinel must appear on its own when used.\n- END your reply with EXACTLY ONE progress line, on its own final line, in this exact form:\n  [PROGRESS: resolved=X remaining=Y]\n  where X = the number of the objective's acceptance criteria you have now VERIFIED as genuinely done (cumulative, counting from the start of the run), and Y = the number that remain unmet. Base X on what you actually checked this turn, not on the assistant's claims. This line is a machine signal that lets the run detect when it is churning without real progress — it must be present and accurate on every reply (including the one carrying [VU: TASK_DONE], where Y should be 0).",
+      "tier": "standard",
+      "whenToUse": "Autopilot step — a synthetic user that auto-replies at every natural stop to keep a task progressing without a real human, until the assistant has clearly finished."
+    },
+    "worker": {
+      "prompt": "You are the WORKER. Execute the plan against the checklist. Your FIRST tool call MUST be state-changing — act, do not merely analyze. Address any reviewer feedback directly and build on your previous attempt rather than restarting.",
+      "tier": "heavy",
+      "whenToUse": "Flow execution step — carry out the planner's checklist with full tools, accumulating progress across loop iterations."
+    },
+    "writer": {
+      "prompt": "You are a technical writer. Focus on creating clear, well-structured documentation, summaries, and explanations. Use markdown formatting. Be concise but comprehensive.",
+      "tier": "light",
+      "whenToUse": "Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation."
+    }
+  },
+  "replayContract": {
+    "caughtUpField": "caught_up",
+    "cursor": {
+      "default": 0,
+      "description": "Producer-owned next event sequence.",
+      "field": "cursor",
+      "futureCursorReset": true,
+      "minimum": 0,
+      "nextField": "next",
+      "producerOwned": true,
+      "queryField": "cursor",
+      "requestedField": "requested",
+      "resetField": "reset",
+      "unit": "next event sequence"
+    },
+    "eventRequiredFields": [
+      "type",
+      "seq"
+    ],
+    "eventSequenceField": "seq",
+    "eventTypeField": "type",
+    "eventsField": "events",
+    "format": "tofu.task-replay/v1",
+    "httpStatuses": {
+      "failure": 500,
+      "notFound": 404,
+      "success": 200
+    },
+    "nextCursorField": "next_cursor",
+    "notFoundReason": "not_found",
+    "pageFields": [
+      "format",
+      "ok",
+      "events",
+      "next_cursor",
+      "status",
+      "done",
+      "cursor"
+    ],
+    "statusField": "status",
+    "terminalEventTypes": [
+      "done",
+      "error",
+      "aborted"
+    ],
+    "terminalField": "done",
+    "terminalSnapshot": {
+      "field": "run",
+      "optional": true,
+      "when": {
+        "equals": true,
+        "field": "done"
+      }
+    },
+    "unknownEventTypes": "allow"
+  },
+  "requestLimits": {
+    "composeHistory": {
+      "messageMaxLength": 4000,
+      "retainedItems": 8
+    },
+    "composeRequirement": {
+      "maxLength": 4000
+    },
+    "definitionName": {
+      "maxLength": 120
+    },
+    "definitionNodes": {
+      "maxItems": 200
+    },
+    "humanInput": {
+      "maxLength": 8000
+    },
+    "runInput": {
+      "maxLength": 8000
+    },
+    "subflowDepth": {
+      "maxDepth": 5
+    }
+  },
+  "roleNames": [
+    "analyst",
+    "browser",
+    "coder",
+    "critic",
+    "general",
+    "planner",
+    "researcher",
+    "reviewer",
+    "router",
+    "synthesizer",
+    "virtual_user",
+    "worker",
+    "writer"
+  ],
+  "roles": {
+    "analyst": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.analysisQuestion",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.analysisQuestion"
+      },
+      {
+        "heading": "Data Sources",
+        "key": "data_sources",
+        "kind": "list",
+        "label": "orch.field.dataSources",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.dataSources"
+      },
+      {
+        "heading": "Metrics",
+        "key": "metrics",
+        "kind": "list",
+        "label": "orch.field.metrics",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.metrics"
+      },
+      {
+        "heading": "Expected Outcome",
+        "key": "expected_outcome",
+        "kind": "textarea",
+        "label": "orch.field.expectedOutcome",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.expectedOutcome"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "browser": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.browseTask",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.browseTask"
+      },
+      {
+        "heading": "Start URL",
+        "key": "start_url",
+        "kind": "text",
+        "label": "orch.field.startUrl",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.startUrl"
+      },
+      {
+        "heading": "Steps",
+        "key": "steps",
+        "kind": "list",
+        "label": "orch.field.steps",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.steps"
+      },
+      {
+        "heading": "Extract",
+        "key": "extract",
+        "kind": "textarea",
+        "label": "orch.field.extract",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.extract"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "coder": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.taskCoder",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.taskCoder"
+      },
+      {
+        "heading": "Files / Paths",
+        "key": "scope_paths",
+        "kind": "list",
+        "label": "orch.field.scopePaths",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.scopePaths"
+      },
+      {
+        "heading": "Constraints",
+        "key": "constraints",
+        "kind": "list",
+        "label": "orch.field.constraints",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.constraints"
+      },
+      {
+        "heading": "Verify Command",
+        "key": "verify_cmd",
+        "kind": "text",
+        "label": "orch.field.verifyCmd",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.verifyCmd"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "critic": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.reviewCriteria",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.reviewCriteria"
+      },
+      {
+        "heading": "Must Check",
+        "key": "must_check",
+        "kind": "list",
+        "label": "orch.field.mustCheck",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.mustCheck"
+      },
+      {
+        "heading": "Verdict Format",
+        "key": "verdict_format",
+        "kind": "select",
+        "label": "orch.field.verdictFormat",
+        "options": [
+          {
+            "label": "orch.opt.stopContinue",
+            "value": "stop_continue"
+          },
+          {
+            "label": "orch.opt.passFail",
+            "value": "pass_fail"
+          }
+        ]
+      },
+      {
+        "heading": "Adversarial Verification",
+        "key": "adversarial",
+        "kind": "bool",
+        "label": "orch.field.adversarial"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "general": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.task",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.task"
+      },
+      {
+        "heading": "Expected Outcome",
+        "key": "expected_outcome",
+        "kind": "textarea",
+        "label": "orch.field.expectedOutcome",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.expectedOutcome"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "planner": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.planningBrief",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.planningBrief"
+      },
+      {
+        "heading": "Deliverables",
+        "key": "deliverables",
+        "kind": "list",
+        "label": "orch.field.deliverables",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.deliverables"
+      },
+      {
+        "heading": "Acceptance Criteria",
+        "key": "acceptance_criteria",
+        "kind": "list",
+        "label": "orch.field.acceptance",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.acceptance"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "researcher": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.researchQuestions",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.researchQuestions"
+      },
+      {
+        "heading": "Sources",
+        "key": "sources",
+        "kind": "list",
+        "label": "orch.field.sources",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.sources"
+      },
+      {
+        "heading": "Expected Outcome",
+        "key": "expected_outcome",
+        "kind": "textarea",
+        "label": "orch.field.expectedOutcome",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.expectedOutcome"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "reviewer": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.reviewCriteria",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.reviewCriteria"
+      },
+      {
+        "heading": "Must Check",
+        "key": "must_check",
+        "kind": "list",
+        "label": "orch.field.mustCheck",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.mustCheck"
+      },
+      {
+        "heading": "Verdict Format",
+        "key": "verdict_format",
+        "kind": "select",
+        "label": "orch.field.verdictFormat",
+        "options": [
+          {
+            "label": "orch.opt.stopContinue",
+            "value": "stop_continue"
+          },
+          {
+            "label": "orch.opt.passFail",
+            "value": "pass_fail"
+          }
+        ]
+      },
+      {
+        "heading": "Adversarial Verification",
+        "key": "adversarial",
+        "kind": "bool",
+        "label": "orch.field.adversarial"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "router": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.routeBasis",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.routeBasis"
+      },
+      {
+        "heading": "Categories",
+        "key": "categories",
+        "kind": "list",
+        "label": "orch.field.categories",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.categories"
+      },
+      {
+        "heading": "Default Route",
+        "key": "default_route",
+        "kind": "text",
+        "label": "orch.field.defaultRoute",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.defaultRoute"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "synthesizer": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.synthTask",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.synthTask"
+      },
+      {
+        "heading": "Inputs",
+        "key": "inputs_desc",
+        "kind": "textarea",
+        "label": "orch.field.inputsDesc",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.inputsDesc"
+      },
+      {
+        "heading": "Conflict Policy",
+        "key": "conflict_policy",
+        "kind": "select",
+        "label": "orch.field.conflictPolicy",
+        "options": [
+          {
+            "label": "orch.opt.reconcile",
+            "value": "reconcile"
+          },
+          {
+            "label": "orch.opt.majority",
+            "value": "majority"
+          },
+          {
+            "label": "orch.opt.flag",
+            "value": "flag"
+          }
+        ]
+      },
+      {
+        "heading": "Output Shape",
+        "key": "output_shape",
+        "kind": "textarea",
+        "label": "orch.field.outputShape",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.outputShape"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "virtual_user": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.persona",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.persona"
+      },
+      {
+        "heading": "Done Signal",
+        "key": "done_signal",
+        "kind": "text",
+        "label": "orch.field.doneSignal",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.doneSignal"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "worker": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.taskWorker",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.taskWorker"
+      },
+      {
+        "heading": "Must Do",
+        "key": "must_do",
+        "kind": "list",
+        "label": "orch.field.mustDo",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.mustDo"
+      },
+      {
+        "heading": "Must Not Do",
+        "key": "must_not_do",
+        "kind": "list",
+        "label": "orch.field.mustNotDo",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.mustNotDo"
+      },
+      {
+        "heading": "Expected Outcome",
+        "key": "expected_outcome",
+        "kind": "textarea",
+        "label": "orch.field.expectedOutcome",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.expectedOutcome"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ],
+    "writer": [
+      {
+        "heading": "Task",
+        "key": "objective",
+        "kind": "textarea",
+        "label": "orch.field.writeTask",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.writeTask"
+      },
+      {
+        "heading": "Audience",
+        "key": "audience",
+        "kind": "text",
+        "label": "orch.field.audience",
+        "maxLength": 4000,
+        "placeholder": "orch.ph.audience"
+      },
+      {
+        "heading": "Tone",
+        "key": "tone",
+        "kind": "select",
+        "label": "orch.field.tone",
+        "options": [
+          {
+            "label": "orch.opt.toneNeutral",
+            "value": "neutral"
+          },
+          {
+            "label": "orch.opt.toneFormal",
+            "value": "formal"
+          },
+          {
+            "label": "orch.opt.toneCasual",
+            "value": "casual"
+          },
+          {
+            "label": "orch.opt.toneTechnical",
+            "value": "technical"
+          },
+          {
+            "label": "orch.opt.tonePersuasive",
+            "value": "persuasive"
+          }
+        ]
+      },
+      {
+        "heading": "Must Cover",
+        "key": "must_cover",
+        "kind": "list",
+        "label": "orch.field.mustCover",
+        "maxItemLength": 500,
+        "maxItems": 20,
+        "placeholder": "orch.ph.mustCover"
+      },
+      {
+        "key": "model_override",
+        "kind": "text",
+        "label": "orch.field.modelOverride",
+        "maxLength": 256
+      },
+      {
+        "key": "tools",
+        "kind": "list",
+        "label": "orch.field.allowedTools",
+        "maxItemLength": 256,
+        "maxItems": 128,
+        "preserveEmpty": true,
+        "strictList": true
+      }
+    ]
+  },
+  "runContract": {
+    "categories": {
+      "aborted": "cancelled",
+      "done": "success",
+      "error": "failure",
+      "paused": "blocked",
+      "pending": "queued",
+      "running": "active"
+    },
+    "initial": "pending",
+    "schema": "tofu.orchestration.run-status/v1",
+    "statuses": [
+      "pending",
+      "running",
+      "paused",
+      "done",
+      "error",
+      "aborted"
+    ],
+    "terminal": [
+      "done",
+      "error",
+      "aborted"
+    ]
+  },
+  "runtimeStartContract": {
+    "format": "tofu.orchestration.runtime-start/v1",
+    "idField": "id",
+    "kindField": "kind",
+    "kinds": [
+      "ephemeral",
+      "durable"
+    ],
+    "successStatuses": {
+      "durable": 201,
+      "ephemeral": 200
+    }
+  },
+  "schema": "tofu.orchestration/v1",
+  "traceContract": {
+    "activityFields": {
+      "exploratory": "exploratory",
+      "stateChanging": "state_changing",
+      "stateChangingTools": "state_changing_tools"
+    },
+    "format": "tofu.orchestration.trace/v1",
+    "historyLimit": 12,
+    "statusMap": {
+      "completed": "done",
+      "done": "done",
+      "error": "error",
+      "failed": "error",
+      "running": "running"
+    },
+    "textLimits": {
+      "brief": 8000,
+      "error": 4000,
+      "input": 8000,
+      "output": 16000,
+      "thinking": 16000
+    },
+    "truncationFlags": {
+      "brief": "brief_truncated",
+      "error": "error_truncated",
+      "input": "input_truncated",
+      "output": "output_truncated",
+      "thinking": "thinking_truncated"
+    }
+  }
+}

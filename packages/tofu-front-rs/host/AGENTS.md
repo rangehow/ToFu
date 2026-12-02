@@ -41,7 +41,7 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     from `contracts/api_v4.yaml` + `tofu_storage_client::contract()`) and
     `GET`/`HEAD` `/api/v4/auth/mode` (`credential.exists` + `auth_mode.rs` +
     conditional weak `ETag`).
-  - `routes/conversations.rs` (17 endpoints: 10 reads + 7 writes): `GET`/`HEAD`
+  - `routes/conversations.rs` (25 endpoints: 11 reads + 14 writes): `GET`/`HEAD`
     `/api/v4/conversations` (owner-scoped catalog page, strong `ETag`, `X-Total-Count`,
     `Cache-Control: private, max-age=5`, best-effort `worker_job.active.list` busy
     projection, optional `prefetch`), `GET`/`HEAD` `/api/v4/conversations/{id}`
@@ -54,15 +54,21 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     through), `GET`/`HEAD` `/api/v4/conversations/{id}/turns/rounds`, `GET`/`HEAD`
     `/api/v4/conversations/{id}/turns/history` (`segmentPayload=full` natively;
     `segmentPayload=refs` proxied), `GET`/`HEAD` `/api/v4/conversations/{id}/turns/{turnId}`,
-    `GET`/`HEAD` `/api/v4/chat/queue/{conv_id}`, plus native CRUD mutations
+    `GET`/`HEAD` `/api/v4/chat/queue/{conv_id}`, `GET`/`HEAD`
+    `/api/v4/chat/autopilot/report`, plus native CRUD mutations
     `PATCH /api/v4/conversations/{id}/title`, `PATCH /api/v4/conversations/{id}/settings`,
+    `PATCH /api/v4/chat/tool-state/{conv_id}`, `POST /api/v4/conversations/branches/classify`,
     `DELETE /api/v4/conversations/{id}` (falls through when an active durable worker
     job exists; otherwise executes `conversation.delete`, best-effort cancels desktop
     device waits, and emits `ConversationWakeBroker` + `PushHub` `conv_changed` wakes),
     `POST /api/v4/conversations/{id}/restore`, `POST /api/v4/conversations/{id}/clone`,
-    `DELETE /api/v4/chat/queue/{conv_id}/{queue_id}`, and
-    `DELETE /api/v4/chat/queue/{conv_id}` (queue deletes fall through when a queued
-    row carries a live `attemptId`).
+    `DELETE /api/v4/chat/queue/{conv_id}/{queue_id}`,
+    `DELETE /api/v4/chat/queue/{conv_id}`, `DELETE /api/v4/conversations/{id}/compact/scheduled/{request_id}`,
+    and raw `conversation-sync/v3` mutations `POST /api/v4/conversations/{id}/turns/delete`,
+    `POST /api/v4/conversations/{id}/turns/{tid}/lanes`,
+    `DELETE /api/v4/conversations/{id}/turns/{tid}/lanes/{lid}`, and
+    `DELETE /api/v4/conversations/{id}/queue/{qid}` (queue deletes fall through when a
+    queued row carries a live `attemptId` or an active worker job exists).
   - `routes/users.rs` (8 endpoints: 4 reads + 4 writes): `GET`/`HEAD` `/api/v4/users/me`
     (principal & tenant user introspection via `tenant.user.get`), `GET`/`HEAD`
     `/api/v4/users` (admin tenant listing via `tenant.user.list`), `GET`/`HEAD`
@@ -89,17 +95,17 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     JSON file write + `PushHub` `folders_changed` broadcast; `POST`/`PUT` with a
     non-empty `projectPath`/`projectPaths` root dynamically fall through to Python so
     `ProjectLifecycle._ensure_project_router` provisions the project router).
-  - `routes/memory.rs` (5 endpoints: 4 reads + 1 write): `GET`/`HEAD` `/api/v4/memory`
-    and `GET`/`HEAD` `/api/v4/memory/{memory_id}` (global/project flat experience
-    markdown reads from `<data_dir>/memories/global/` and `<project>/.tofu/memories/`;
-    legacy unmigrated `.tofu/skills/` trees or nested-YAML frontmatter fall through
-    to proxy), `GET`/`HEAD` & `POST` `/api/v4/conversations/{conv_id}/working-facts`
-    (owner-checked `conversation.get` + `record.get`/`record.put` in `working_facts_v1`
-    for fact-only `record` and owner decisions `confirm`/`correct`/`retract`; active
-    facts or commands citing external `file`/`tool_result`/`artifact`/`criterion`
-    witnesses fall through to proxy), and `GET`/`HEAD`
-    `/api/v4/conversations/{conv_id}/working-facts/consumers`. Flat memory writes,
-    `/owner-memory*`, `/context*`, `/profile*`, and `/agents/memory/search` stay proxied.
+  - `routes/memory.rs` (6 endpoints: 5 reads + 1 write): `GET`/`HEAD` `/api/v4/memory`,
+    `/api/v4/memory/{memory_id}`, and `/api/v4/memory/actions/clear` (403 in multi-user
+    mode; global/project flat experience markdown reads from `<data_dir>/memories/global/`
+    and `<project>/.tofu/memories/`; legacy unmigrated `.tofu/skills/` trees or
+    nested-YAML frontmatter fall through to proxy), `GET`/`HEAD` & `POST`
+    `/api/v4/conversations/{conv_id}/working-facts` (owner-checked `conversation.get` +
+    `record.get`/`record.put` in `working_facts_v1` for fact-only `record` and owner
+    decisions `confirm`/`correct`/`retract`; active facts or commands citing external
+    `file`/`tool_result`/`artifact`/`criterion` witnesses fall through to proxy), and
+    `GET`/`HEAD` `/api/v4/conversations/{conv_id}/working-facts/consumers`. Flat memory
+    writes, `/owner-memory*`, `/context*`, `/profile*`, and `/agents/memory/search` stay proxied.
   - `routes/scheduler.rs` (9 endpoints): `GET`/`HEAD` `/api/v4/scheduler/tasks`,
     `GET`/`HEAD` & `DELETE` `/api/v4/scheduler/tasks/{id}`, `GET`/`HEAD`
     `/api/v4/scheduler/tasks/{id}/poll-log`, `GET`/`HEAD`
@@ -122,122 +128,133 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     and provider mutations, `GET /api/v4/providers/templates`, and conversation
     settings patches stay proxied for registration admission, secret encryption,
     dispatcher hot-reload, and push broadcast parity.
-  - `routes/tasks.rs` (5 endpoints): `GET`/`HEAD` `/api/v4/tasks/by-conv/{conv_id}`,
+  - `routes/tasks.rs` (7 endpoints: 7 reads): `GET`/`HEAD` `/api/v4/tasks/by-conv/{conv_id}`,
     `GET`/`HEAD` `/api/v4/tasks/{task_id}`, `GET`/`HEAD` `/api/v4/tasks/{task_id}/events`
     (cursor event replay capped at 128 events / 1 MiB per page), `GET`/`HEAD`
-    `/api/v4/tasks/{task_id}/trace`, and `GET`/`HEAD` `/api/v4/tasks/{task_id}/requests`
-    (metadata-only request inspector read). Active worker jobs from
-    `worker_job.active.list` on `?view=current` (or `/by-conv/{id}` first page) and
-    unsettled `/trace` reads fall through cleanly to Python so live in-process task
-    registries remain authoritative. `GET /api/v4/tasks`, `/tasks/{id}/stream`,
-    `/tasks/conv-wire/{conv_id}`, `/requests/{round_num}`, `/raw-archives/{id}/{part}`,
-    `/proof`, and all task start/abort/tool-result/delete mutations stay proxied.
-  - `routes/projects.rs` (12 endpoints): `GET`/`HEAD` `/api/v4/project/recent`,
-    `GET`/`HEAD` `/api/v4/project/board`, `GET`/`HEAD` `/api/v4/project/feed`,
-    `GET`/`HEAD` `/api/v4/project/charter`, `GET`/`HEAD` `/api/v4/project/brain/status`,
-    `GET`/`HEAD` `/api/v4/project/brain/summary`, `GET`/`HEAD` `/api/v4/project/brain/watch`,
-    `GET`/`HEAD` `/api/v4/project/brain/checkers`, `GET`/`HEAD` `/api/v4/project/coordination`,
-    `GET`/`HEAD` `/api/v4/project/coordination/reports`, `GET`/`HEAD`
-    `/api/v4/project/coordination/messages`, and `GET`/`HEAD`
-    `/api/v4/project/coordination/budget` (over `project.recent.list`,
-    `project_brain.state.get`, `record.get`, `record.list`, `conversation.get`,
-    `turn.list`, `turn.get`, and `task_results.summary_list`). Filesystem/git-worktree/
-    subprocess routes (`/api/v4/project/{status,set,paths,browse,mkdir,rmdir,write,
-    upload*,undo*,redo,rescan,git-root-hint,gitignore/*,integration/*}`), all brain/
-    coordination mutations, and multi-domain continuity/dispatch reads
-    (`coordination/{progress*,deliverables,conversations,assignments,batches,
-    scope-changes,responsibilities*,shared-files}`) stay proxied.
-  - `routes/swarm.rs` (3 endpoints): `GET`/`HEAD` `/api/v4/swarm/config`,
+    `/api/v4/tasks/{task_id}/trace`, `GET`/`HEAD` `/api/v4/tasks/{task_id}/requests`,
+    `GET`/`HEAD` `/api/v4/tasks/{task_id}/requests/{round_num}` (full snapshot payload
+    with `fold=1` shared prefix + `rawArchives`; huge/toolsRef streams or active workers
+    fall through), and `GET`/`HEAD` `/api/v4/tasks/{task_id}/raw-archives/{archive_id}/{part}`.
+    Active worker jobs from `worker_job.active.list` on `?view=current` (or `/by-conv/{id}`
+    first page) and unsettled `/trace` reads fall through cleanly to Python.
+    `GET /api/v4/tasks`, `/tasks/{id}/stream`, `/tasks/conv-wire/{conv_id}`, `/proof`,
+    and all task start/abort/tool-result/delete mutations stay proxied.
+  - `routes/projects.rs` (23 endpoints: 12 reads + 11 writes): `GET`/`HEAD`/`POST`/`DELETE`
+    `/api/v4/project/recent`, `POST /api/v4/project/recent/relink`,
+    `POST /api/v4/project/git-root-hint`, `GET`/`HEAD` `/api/v4/project/board`,
+    `/project/feed`, `/project/charter`, `POST /api/v4/project/charter/decision/promote`,
+    `GET`/`HEAD` `/api/v4/project/brain/{status,summary,watch,checkers}`,
+    `POST /api/v4/project/brain/watch/{add,update,delete}`,
+    `POST /api/v4/project/brain/checkers/register`, `GET`/`HEAD`
+    `/api/v4/project/coordination{,/reports,/messages,/budget}`,
+    `POST /api/v4/project/coordination/bind`, and
+    `POST /api/v4/project/coordination/reports/read` (emitting `PushHub` `project` and
+    `conv_changed` hints). Filesystem/git-worktree/subprocess routes
+    (`/api/v4/project/{status,set,paths,browse,mkdir,rmdir,write,upload*,undo*,redo,
+    rescan,gitignore/*,integration/*}`, `checkers/run`) and multi-domain dispatch/continuity
+    routes stay proxied.
+  - `routes/swarm.rs` (3 endpoints: 3 reads): `GET`/`HEAD` `/api/v4/swarm/config`,
     `GET`/`HEAD` `/api/v4/swarm/status/{task_id}`, and `GET`/`HEAD`
     `/api/v4/agents/swarm/status/{task_id}` (over `swarm.session.get`,
     `swarm.agents.page`, `record.get` in `swarm.run_results.v1`, `turn.get`, and
     `worker_job.active.list`). Running non-interrupted durable sessions and active
-    worker jobs fall through cleanly to Python for live execution-host progress.
-    Swarm abort/stop mutations (`POST /api/v4/swarm/abort/{id}`,
-    `/agents/swarm/abort/{id}`, `/swarm/runs/{id}/agents/{id}/stop`) stay proxied.
-  - `routes/knowledge.rs` (4 endpoints): `GET`/`HEAD` `/api/v4/knowledge`,
-    `GET`/`HEAD` `/api/v4/knowledge/activity`, `GET`/`HEAD`
-    `/api/v4/knowledge/documents/{document_id}/content`, and `GET`/`HEAD`
-    `/api/v4/knowledge/assets/{asset_id}` (raw binary asset reads over
-    `knowledge.asset.get` + owner-isolated `<data_dir>/knowledge/...` files with
-    `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`;
-    `?thumbnail=1|true|yes` falls through to Python for Pillow resizing). Multipart
-    upload/ingest, reindex, delete, settings, and BM25 search stay proxied.
-  - `routes/billing.rs` (4 endpoints): `GET`/`HEAD` `/api/v4/billing/wallet`,
-    `GET`/`HEAD` `/api/v4/billing/ledger`, `GET`/`HEAD` `/api/v4/billing/redeem-codes`,
-    and `GET`/`HEAD` `/api/v4/billing/payments` (owner-scoped over
-    `billing.wallet.get`, `billing.ledger.list`, `billing.redeem.list`,
-    `billing.payment.list`, with admin-only cross-user `?user_id=` / redeem-code
-    checks). `GET /api/v4/billing/pricing` (dynamic rate-card engine), all billing
-    mutations/checkout/webhooks, and `GET /api/v4/usage` + `/api/v4/usage/summary`
-    (Python's in-process `lib/usage_tracker.py` ring buffer) stay proxied.
-  - `routes/devices.rs` (6 endpoints): `GET`/`HEAD` `/api/v4/devices/defaults`,
-    `GET`/`HEAD` `/api/v4/devices/permissions`, `GET`/`HEAD`
-    `/api/v4/desktop/device-waits`, `GET`/`HEAD` `/api/v4/desktop/nodes`,
-    `GET`/`HEAD` `/api/v4/desktop/devices`, and `GET`/`HEAD`
-    `/api/v4/desktop/client-diag` (over `record.get`/`record.list` in
-    `desktop.{device_policy,node,device_wait,device_wait.pending}.v1`,
-    `credential.list`, and owner-filtered `<logs_dir>/desktop_client_diag.log`).
-    `FrontHost` notes proxied `POST /api/desktop/poll` (and `/api/v4/desktop/poll`)
-    activity so `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`
-    fall through cleanly to Python during the 30s live bridge presence window.
-    `/desktop/status`, `/devices/fabric*`, `/desktop/streams/*`, `/desktop/build`,
-    `/desktop/download/*`, and all pairing/node/policy/wait mutations stay proxied.
-  - `routes/channels.rs` (16 endpoints: 11 reads + 5 writes): `GET`/`HEAD`
-    `/api/v4/channels/{github,wecom,qq,wechat}` (WeChat `login.state == "waiting"` QR
-    payloads fall through), `GET`/`HEAD` & `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads*`
-    (CAS thread mode/replyPolicy/note updates over `channels.v1`, supporting multi-segment
-    GitHub `<path:thread_key>`), `GET`/`HEAD` `/api/v4/channels/outbox`, and
-    `GET`/`HEAD` `/api/v4/channels/audit`. `GET`/`PUT /channels/dx`, account network-probing
-    `PUT`s, and outbox `approve`/`discard` stay proxied.
-  - `routes/automations.rs` (9 endpoints: 9 reads): `GET`/`HEAD`
-    `/api/v4/automations/actions` (embedded `contracts/automation_actions_v1.json`),
-    `/skill-source`, `/definitions`, `/definitions/{id}`, `/definitions/{id}/runs`,
-    `/runs/{id}`, `/projects`, `/projects/{id}`, and
-    `/conversations/{conv_id}/attempts/{attempt_id}/presentations` (strict
-    `automations:read` scope + owner/tenant prefix isolation).
-  - `routes/orchestrations.rs` (7 endpoints: 5 reads + 2 writes): `GET`/`HEAD`
-    `/api/v4/orchestrations`, `GET`/`HEAD` & `DELETE` `/api/v4/orchestrations/{id}`
-    (strong `ETag: "<updatedAt>"` on read; `If-Match` precondition on delete),
-    `GET`/`HEAD` `/api/v4/orchestrations/tasks`, `GET`/`HEAD` & `DELETE`
+    worker jobs fall through cleanly to Python.
+  - `routes/knowledge.rs` (7 endpoints: 4 reads + 3 writes): `GET`/`HEAD` `/api/v4/knowledge`,
+    `/knowledge/activity`, `/knowledge/documents/{id}/content`, `/knowledge/assets/{id}`
+    (`?thumbnail=1|true|yes` falls through), `POST /api/v4/knowledge/settings` (`enabled`
+    natively; `visual_enrichment` falls through), `POST /api/v4/knowledge/search` (lexical
+    BM25 + 5-shingle dedup), and `DELETE /api/v4/knowledge/documents/{id}`.
+  - `routes/billing.rs` (9 endpoints: 4 reads + 5 writes): `GET`/`HEAD` `/api/v4/billing/{wallet,ledger,redeem-codes,payments}`,
+    `POST /api/v4/billing/{redeem,deposit,debit,redeem-codes}`, and
+    `PUT /api/v4/billing/pricing` (explicit `require_owner_id` + `admin` scope check +
+    atomic `pricing.json` update). `GET /api/v4/billing/pricing`, checkout/webhooks, and
+    `/usage*` stay proxied.
+  - `routes/devices.rs` (11 endpoints: 8 reads + 3 writes): `GET`/`HEAD`
+    `/api/v4/devices/{defaults,permissions}`, `/desktop/{device-waits,nodes,devices,client-diag,build}`,
+    `GET`/`HEAD` `/api/v4/desktop/download/{filename}` (conditional/Range raw download),
+    `POST /api/v4/desktop/device-waits/{wait_id}/cancel`, `POST /api/v4/desktop/token`,
+    and `POST /api/v4/desktop/client-diag`. Live desktop poll presence falls through for
+    `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`.
+  - `routes/channels.rs` (17 endpoints: 11 reads + 6 writes): `GET`/`HEAD`
+    `/api/v4/channels/{github,wecom,qq,wechat}`, `GET`/`HEAD`/`PUT`
+    `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads*`, `GET`/`HEAD`
+    `/api/v4/channels/{outbox,audit}`, and `POST /api/v4/channels/outbox/{item_id}/discard`.
+  - `routes/automations.rs` (13 endpoints: 9 reads + 4 writes): `GET`/`HEAD`
+    `/api/v4/automations/{actions,skill-source,definitions,definitions/{id},definitions/{id}/runs,runs/{id},projects,projects/{id},conversations/{conv_id}/attempts/{attempt_id}/presentations}`,
+    plus `POST /api/v4/automations/definitions/{id}/pause`,
+    `DELETE /api/v4/automations/definitions/{id}`, `PUT /api/v4/automations/projects`,
+    and `POST /api/v4/automations/runs/{id}/cancel`.
+  - `routes/orchestrations.rs` (9 endpoints: 7 reads + 2 writes): `GET`/`HEAD`
+    `/api/v4/orchestrations`, `/orchestrations/authoring-contract`,
+    `/orchestrations/builtin/{name}`, `GET`/`HEAD`/`DELETE` `/api/v4/orchestrations/{id}`,
+    `GET`/`HEAD` `/api/v4/orchestrations/tasks`, `GET`/`HEAD`/`DELETE`
     `/api/v4/orchestrations/tasks/{run_id}`, and `GET`/`HEAD`
-    `/api/v4/orchestrations/tasks/{run_id}/events` (paused runs or unlaid-out
-    definitions fall through cleanly to Python).
-  - `routes/router.rs` (10 endpoints: 7 reads + 3 writes): `GET`/`HEAD` `/api/v4/router`,
-    `/router/worker-model`, `/router/instructions`, `/router/watchdog`,
-    `/router/portfolio`, `/router/owner-delegation`, `/router/owner-delegation/history`
-    (restarting actions needing Python `boot_identity` fall through), plus
-    `POST /api/v4/router/instructions/{cancel,pause,resume}` (enforcing
-    `Idempotency-Key` + CAS transitions over `router.instruction.v1`).
+    `/api/v4/orchestrations/tasks/{run_id}/events`.
+  - `routes/router.rs` (11 endpoints: 7 reads + 4 writes): `GET`/`HEAD` `/api/v4/router`,
+    `/router/{worker-model,instructions,watchdog,portfolio,owner-delegation,owner-delegation/history}`,
+    `POST /api/v4/router/instructions/{cancel,pause,resume}`, and
+    `POST /api/v4/router/worker-model` (null clears + `workerThinkingDepth` via CAS;
+    non-null model names fall through for route admission).
   - `routes/artifacts.rs` (5 endpoints: 3 reads + 2 writes): `GET`/`HEAD`
-    `/api/v4/artifacts`, `/artifacts/{id}`, `/artifacts/{id}/versions`,
-    `POST /api/v4/artifacts/{id}/pin`, and `DELETE /api/v4/artifacts/{id}`
-    (`source == "response_file"` rows fall through for full provenance schema validation).
-  - `routes/paper.rs` (14 endpoints: 6 reads + 8 writes): `GET`/`HEAD`/`POST`
+    `/api/v4/artifacts{,/{id},/{id}/versions}`, `POST /api/v4/artifacts/{id}/pin`, and
+    `DELETE /api/v4/artifacts/{id}`.
+  - `routes/paper.rs` (20 endpoints: 9 reads + 11 writes): `GET`/`HEAD`/`POST`
     `/api/v4/paper-folders`, `PUT`/`DELETE` `/api/v4/paper-folders/{id}`,
-    `POST /api/v4/paper-folders/reorder`, `GET`/`HEAD` `/api/v4/paper/library`,
-    `/paper/library/summaries`, `GET`/`HEAD`/`PUT`/`DELETE` `/api/v4/paper/library/{id}`
-    (small `< 2048`-byte local PDF stubs fall through for `validate_pdf_bytes`), and
-    `GET`/`HEAD`/`POST` `/api/v4/paper/notes`, `PATCH`/`DELETE` `/api/v4/paper/notes/{id}`.
-  - `routes/myday.rs` (8 endpoints: 1 read + 7 writes): `GET`/`HEAD`/`POST`
-    `/api/v4/myday/goals`, `PATCH /api/v4/myday/goals/{id}`, `POST /goals/{id}/items`,
-    `PATCH`/`DELETE /goals/{id}/items/{item_id}`, `POST /goals/{id}/suggestions`,
-    and `DELETE /goals/{id}/link` (linked goals and `w-*` Worker evidence items fall
-    through cleanly to Python).
-  - `routes/optimizer.rs` (2 endpoints: 2 reads): `GET`/`HEAD`
-    `/api/v4/optimizer/proposals` and `/api/v4/optimizer/proposals/{id}`.
+    `POST /api/v4/paper-folders/reorder`, `GET`/`HEAD` `/api/v4/paper/library{,/summaries}`,
+    `GET`/`HEAD`/`PUT`/`DELETE` `/api/v4/paper/library/{id}`, `GET`/`HEAD`/`POST`
+    `/api/v4/paper/notes`, `PATCH`/`DELETE` `/api/v4/paper/notes/{id}`,
+    `GET`/`HEAD` `/api/v4/paper/review/venues`, `/paper/podcast/script`,
+    `/paper/podcast/audio/{hash}/{mode}/{lang}/{voice}` (conditional/Range raw audio),
+    `POST /api/v4/paper/{translate/cache,report/cache,library/prune-broken}`.
+  - `routes/myday.rs` (9 endpoints: 2 reads + 7 writes): `GET`/`HEAD` `/api/v4/myday/requests`,
+    `GET`/`HEAD`/`POST` `/api/v4/myday/goals`, `PATCH /api/v4/myday/goals/{id}`,
+    `POST /goals/{id}/items`, `PATCH`/`DELETE` `/goals/{id}/items/{item_id}`,
+    `POST /goals/{id}/suggestions`, and `DELETE /goals/{id}/link`.
+  - `routes/optimizer.rs` (3 endpoints: 2 reads + 1 write): `GET`/`HEAD`
+    `/api/v4/optimizer/proposals{,/{id}}`, and `POST /api/v4/optimizer/proposals/{id}/reject`.
   - `routes/daily_report.rs` (2 endpoints: 2 reads): `GET`/`HEAD`
-    `/api/v4/daily-report/conv-count/{date}` and `/api/v4/daily-report/{date}`
-    (missing report with inherited yesterday todos falls through for quote selection).
-  - Cumulative native surface: **163 native API v4 endpoints** (**114 reads + 49 writes**)
-    across 23 domain modules (`meta`, `conversations`, `users`, `credentials`, `folders`,
+    `/api/v4/daily-report/conv-count/{date}` and `/api/v4/daily-report/{date}`.
+  - `routes/webhooks.rs` (2 endpoints: 1 read + 1 write): `GET`/`HEAD` `/api/v4/webhooks`
+    and `DELETE /api/v4/webhooks/{sub_id}` (`POST /webhooks` stays proxied).
+  - `routes/browser.rs` (2 endpoints: 1 read + 1 write): `GET`/`HEAD`/`PUT`
+    `/api/v4/browser/access` (`grant` / new `write_grants` fall through).
+  - `routes/oauth.rs` (2 endpoints: 1 read + 1 write): `GET`/`HEAD`/`POST`
+    `/api/v4/oauth/egress-agent` (falls through on recent desktop poll presence).
+  - `routes/slides.rs` (2 endpoints: 2 reads): `GET`/`HEAD`
+    `/api/v4/slides/{task_id}/file` and `/api/v4/slides/{task_id}/pages/{n}.png`
+    (conditional/Range raw file serving).
+  - `routes/motion.rs` (5 endpoints: 5 reads): `GET`/`HEAD`
+    `/api/v4/motion/{shot-recipes,audio-contract,videos/{id}/file,videos/{id}/scenes,videos/{id}/scenes/{sid}/file}`.
+  - `routes/media.rs` (4 endpoints: 3 reads + 1 write): `GET`/`HEAD`/`DELETE`
+    `/api/v4/media/attachments/{id}`, `GET`/`HEAD` `/api/v4/media/attachments/{id}/source`,
+    and `GET`/`HEAD` `/api/v4/videos/{id}`.
+  - `routes/mobile.rs` (5 endpoints: 4 reads + 1 write): `GET`/`HEAD`
+    `/api/v4/mobile/{android/apk,android,connect,client-report}` and
+    `POST /api/v4/mobile/client-report`.
+  - `routes/config_surface.rs` (5 endpoints: 4 reads + 1 write): `GET`/`HEAD`
+    `/api/v4/private-hosts`, `POST /api/v4/database/preferences`, `GET`/`HEAD`
+    `/api/v4/update/lifecycle-approvals{,/{id}}`, and `GET`/`HEAD` `/api/v4/audio/capabilities`.
+  - `routes/research.rs` (11 endpoints: 11 reads): `GET`/`HEAD`
+    `/api/v4/research/{lookup,list,workspace,records,records/{id},actions/unfinished,actions/{id}/terminal,actions/{id}/observations,actions/{id}/effects,actions/{id}/model-calls,actions/{id}/observations/{ordinal}/original}`
+    (active/recoverable records fall through for `_research_runtime`).
+  - `routes/logs.rs` (5 endpoints: 2 reads + 3 writes): `GET`/`HEAD`
+    `/api/v4/logs/{aggregates,digest}`, `POST /api/v4/messages/extract-file-changes{,/batch}`,
+    and `POST /api/v4/text/detect-language`.
+  - `routes/skills.rs` (8 endpoints: 4 reads + 4 writes): `GET`/`HEAD`
+    `/api/v4/skills`, `/skills/catalog`, `/skills/{id}/files`, `/skills/{id}/env`,
+    `DELETE /api/v4/skills/{id}/env/{env_name}`, `POST /api/v4/skills/{id}/toggle`,
+    `POST /api/v4/skills/{id}/scope`, and `DELETE /api/v4/skills/{id}`.
+  - Cumulative native surface: **265 native API v4 endpoints** (**163 reads + 102 writes**)
+    across **34 domain modules** (`meta`, `conversations`, `users`, `credentials`, `folders`,
     `memory`, `scheduler`, `model_routing`, `tasks`, `projects`, `swarm`, `knowledge`,
     `billing`, `devices`, `channels`, `automations`, `orchestrations`, `router`,
-    `artifacts`, `paper`, `myday`, `optimizer`, `daily_report`). Claimed mutations that
-    return `None` for dynamic fallthrough transparently forward the buffered body to
-    `FrontHost::proxy_parts`. `v4_conditional_read_response` escapes non-ASCII JSON
-    code points (`\uXXXX` / surrogate pairs) before hashing weak ETags to match
-    Quart's `DefaultJSONProvider(ensure_ascii=True)` byte-for-byte.
+    `artifacts`, `paper`, `myday`, `optimizer`, `daily_report`, `webhooks`, `browser`,
+    `oauth`, `slides`, `motion`, `media`, `mobile`, `config_surface`, `research`,
+    `logs`, `skills`). Claimed mutations that return `None` for dynamic fallthrough
+    transparently forward the buffered body to `FrontHost::proxy_parts`.
+    `v4_conditional_read_response` escapes non-ASCII JSON code points (`\uXXXX` /
+    surrogate pairs) before hashing weak ETags to match Quart's
+    `DefaultJSONProvider(ensure_ascii=True)` byte-for-byte.
 - `static_http.rs` implements deterministic strong Adler-32 `ETag`
   (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
   HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,

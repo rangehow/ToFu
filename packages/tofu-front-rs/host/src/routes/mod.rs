@@ -25,26 +25,37 @@
 pub mod artifacts;
 pub mod automations;
 pub mod billing;
+pub mod browser;
 pub mod channels;
+pub mod config_surface;
 pub mod conversations;
 pub mod credentials;
 pub mod daily_report;
 pub mod devices;
 pub mod folders;
 pub mod knowledge;
+pub mod logs;
+pub mod media;
 pub mod memory;
 pub mod meta;
+pub mod mobile;
 pub mod model_routing;
+pub mod motion;
 pub mod myday;
+pub mod oauth;
 pub mod optimizer;
 pub mod orchestrations;
 pub mod paper;
 pub mod projects;
+pub mod research;
 pub mod router;
 pub mod scheduler;
+pub mod skills;
+pub mod slides;
 pub mod swarm;
 pub mod tasks;
 pub mod users;
+pub mod webhooks;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::{AuthMode, AuthModeState};
@@ -195,6 +206,7 @@ pub struct NativeRoutes {
     server_build: String,
     data_dir_override: Option<PathBuf>,
     logs_dir_override: Option<PathBuf>,
+    uploads_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
@@ -219,6 +231,7 @@ impl NativeRoutes {
             server_build,
             data_dir_override: None,
             logs_dir_override: None,
+            uploads_dir_override: None,
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             push_hub: None,
@@ -279,6 +292,14 @@ impl NativeRoutes {
         self
     }
 
+    /// Override the resolved `uploads/` directory (used by deterministic tests).
+    pub fn with_uploads_dir(mut self: Arc<Self>, uploads_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("uploads dir attaches before NativeRoutes is shared")
+            .uploads_dir_override = Some(uploads_dir.into());
+        self
+    }
+
     /// Override the default project root for memory lookups (used by tests).
     pub fn with_project_root(mut self: Arc<Self>, root: impl Into<PathBuf>) -> Arc<Self> {
         Arc::get_mut(&mut self)
@@ -305,6 +326,15 @@ impl NativeRoutes {
         self.logs_dir_override.clone().unwrap_or_else(|| {
             let data = self.data_dir();
             data.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+        })
+    }
+
+    pub(crate) fn uploads_dir(&self) -> PathBuf {
+        self.uploads_dir_override.clone().unwrap_or_else(|| {
+            let data = self.data_dir();
+            data.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("uploads")
         })
     }
 
@@ -373,6 +403,38 @@ impl NativeRoutes {
                 );
             }
         }
+    }
+
+    /// Best-effort push wake on the `"project"` channel
+    /// (mirrors `lib/conversations/project_identity.py:project_channel_key` + `push_event`).
+    pub(crate) fn notify_project_push(
+        &self,
+        owner_user_id: i64,
+        project_key: &str,
+        payload: &Value,
+    ) {
+        let Some(hub) = &self.push_hub else {
+            return;
+        };
+        let task_key = project_channel_key(project_key);
+        if task_key.is_empty() {
+            return;
+        }
+        let mut obj = payload.as_object().cloned().unwrap_or_default();
+        obj.entry("channel".to_owned())
+            .or_insert_with(|| Value::String("project".to_owned()));
+        obj.entry("taskId".to_owned())
+            .or_insert_with(|| Value::String(task_key.clone()));
+        let Ok(text) = serde_json::to_string(&Value::Object(obj)) else {
+            return;
+        };
+        hub.deliver(
+            "project",
+            &task_key,
+            &owner_user_id.to_string(),
+            None,
+            Arc::from(text),
+        );
     }
 
     /// Best-effort push wake after a committed folder mutation
@@ -459,12 +521,26 @@ impl NativeRoutes {
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
             || conversations::claims_mutation(method, path)
+            || projects::claims_mutation(method, path)
+            || knowledge::claims_mutation(method, path)
+            || billing::claims_mutation(method, path)
+            || devices::claims_mutation(method, path)
             || channels::claims_mutation(method, path)
+            || automations::claims_mutation(method, path)
             || orchestrations::claims_mutation(method, path)
             || router::claims_mutation(method, path)
             || artifacts::claims_mutation(method, path)
             || paper::claims_mutation(method, path)
             || myday::claims_mutation(method, path)
+            || optimizer::claims_mutation(method, path)
+            || webhooks::claims_mutation(method, path)
+            || browser::claims_mutation(method, path)
+            || oauth::claims_mutation(method, path)
+            || media::claims_mutation(method, path)
+            || mobile::claims_mutation(method, path)
+            || config_surface::claims_mutation(method, path)
+            || logs::claims_mutation(method, path)
+            || skills::claims_mutation(method, path)
     }
 
     /// Dispatch a request to the first matching native domain module.
@@ -480,6 +556,24 @@ impl NativeRoutes {
         query: Option<&str>,
         headers: &HeaderMap,
         body: Bytes,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Option<Response<BoxBody>> {
+        self.handle_with_peer(
+            method, path, query, headers, body, None, principal, request_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_with_peer(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: Bytes,
+        peer_ip: Option<std::net::IpAddr>,
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
@@ -532,8 +626,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            projects::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = projects::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -542,18 +638,24 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            knowledge::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = knowledge::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
-        if let Some(response) =
-            billing::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = billing::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
-        if let Some(response) =
-            devices::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = devices::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -564,8 +666,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            automations::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = automations::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -600,13 +704,78 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            optimizer::handle(self, method, path, query, headers, principal, request_id).await
+        if let Some(response) = optimizer::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
         if let Some(response) =
             daily_report::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            webhooks::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            browser::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            oauth::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            slides::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            motion::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            media::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = mobile::handle(
+            self, method, path, query, headers, &body, peer_ip, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = config_surface::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            research::handle(self, method, path, query, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) = logs::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = skills::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -645,6 +814,193 @@ pub(crate) fn sha256_hex(value: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value);
     hex::encode(hasher.finalize())
+}
+
+/// Pure safe-Rust FIPS 180-4 SHA-1 hex digest (lowercase 40 hex chars).
+/// Used for `project_channel_key` (`sha1(normalized_path)[:16]`), matching
+/// `lib/conversations/project_identity.py` with zero extra Cargo crates.
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (idx, word) in w.iter_mut().take(16).enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Mirror `lib/conversations/project_identity.py:project_channel_key`.
+pub(crate) fn project_channel_key(project_path: &str) -> String {
+    let normalized = normalize_project_path(project_path);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    sha1_hex(normalized.as_bytes())[..16].to_owned()
+}
+
+/// Percent-encode a string matching Python `urllib.parse.quote(s, safe="")`.
+pub(crate) fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Guess MIME type from filename extension (matching Python `mimetypes.guess_type`
+/// for common document/media/archive types served by native file routes).
+pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "txt" | "log" | "md" | "markdown" | "rst" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "json" | "jsonl" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "srt" => "application/x-subrip",
+        "vtt" => "text/vtt",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "apk" => "application/vnd.android.package-archive",
+        "exe" => "application/vnd.microsoft.portable-executable",
+        "msi" => "application/x-msi",
+        "dmg" => "application/x-apple-diskimage",
+        "deb" => "application/vnd.debian.binary-package",
+        "rpm" => "application/x-rpm",
+        "appimage" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve a local file via `static_http::serve_file_result` with conditional
+/// ETag/Last-Modified (`304`) and Range (`206`/`416`) support, attaching extra
+/// response headers and returning RFC 7807 `404`/`500` on failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_conditional_file(
+    method: &Method,
+    request_headers: &HeaderMap,
+    file: &Path,
+    content_type: &str,
+    cache_control: &'static str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    not_found_detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let options = crate::static_http::StaticOptions {
+        content_type: Some(ct),
+        cache_control,
+        is_font: false,
+        advertise_accept_ranges: true,
+    };
+    match crate::static_http::serve_file_result(method, request_headers, file, options).await {
+        Ok(mut response) => {
+            for (name, value) in extra_headers {
+                response.headers_mut().insert(name.clone(), value.clone());
+            }
+            response
+        }
+        Err(StatusCode::NOT_FOUND) => v4_not_found(method, not_found_detail, instance, request_id),
+        Err(_) => v4_internal_error(method, "Internal server error", instance, request_id),
+    }
+}
+
+/// Format an HTTP `Content-Disposition: attachment; filename="..."` header
+/// sanitized against CR/LF/quote injection.
+pub(crate) fn attachment_content_disposition(download_name: &str) -> HeaderValue {
+    let safe: String = download_name
+        .chars()
+        .filter(|&c| {
+            c >= ' ' && c != '\x7f' && c != '"' && c != '\\' && c != '/' && c != '\r' && c != '\n'
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "download"
+    } else {
+        safe.as_str()
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
 /// Extract explicit `owner_user_id` from the validated principal.
@@ -978,7 +1334,7 @@ pub(crate) fn v4_json_response_with_headers(
 /// Python's `json.dumps(..., ensure_ascii=True)` used by Quart's
 /// `DefaultJSONProvider` when hashing the pre-envelope `api_ok(...)` payload
 /// for weak ETag derivation.
-fn escape_json_ascii(json: &str) -> String {
+pub(crate) fn escape_json_ascii(json: &str) -> String {
     if json.is_ascii() {
         return json.to_owned();
     }
@@ -1209,6 +1565,44 @@ pub(crate) fn v4_internal_error(
         "internal_error",
         "Internal server error",
         detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_service_unavailable(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Service unavailable",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_payload_too_large(
+    method: &Method,
+    max_bytes: usize,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let detail = format!(
+        "Payload too large (max {:.1} MB)",
+        max_bytes as f64 / (1024.0 * 1024.0)
+    );
+    v4_problem(
+        method,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "Payload too large",
+        &detail,
         instance,
         request_id,
     )
@@ -2053,5 +2447,18 @@ mod tests {
 
         let empty = parse_json_body(b"", &headers, false, false, Some(&["name"]));
         assert_eq!(empty.unwrap(), Map::new());
+    }
+
+    #[test]
+    fn sha1_hex_and_project_channel_key_match_python() {
+        // Known FIPS 180-4 test vectors.
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        // `project_channel_key('/tmp/demo/')` normalizes trailing slash and
+        // returns the first 16 hex chars of SHA-1 (matching `lib/conversations/project_identity.py`).
+        let key_a = project_channel_key("/tmp/demo");
+        let key_b = project_channel_key("/tmp/demo/");
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a, sha1_hex(b"/tmp/demo")[..16]);
     }
 }
